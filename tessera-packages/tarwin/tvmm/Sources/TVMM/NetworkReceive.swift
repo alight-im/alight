@@ -11,7 +11,7 @@ public struct NetRxOffer: Equatable {
   public var frameBytes: Int
   /// A frame may leave its transport checksum to the guest.
   public var checksum: Bool
-  /// The largest TCP/IPv4 packet given whole, zero when none may be.
+  /// The largest TCP packet given whole, zero when none may be.
   public var largeBytes: Int
 
   public init(frameBytes: Int, checksum: Bool = false, largeBytes: Int = 0) {
@@ -25,8 +25,9 @@ public struct NetRxOffer: Equatable {
 /// checksum field, `checksumOffset` bytes past it, holds the sum of the
 /// pseudo-header only and the sum from `checksumStart` to the end of the
 /// frame is still to be folded in. With `segmentSize` set the frame is a
-/// TCP/IPv4 packet of `headerLength` bytes of headers and more payload than
-/// one segment of that size; its checksum is then always left partial.
+/// TCP/IPv4 or TCP/IPv6 packet of `headerLength` bytes of headers and more
+/// payload than one segment of that size; its checksum is then always left
+/// partial.
 public struct NetRxPacket: Equatable {
   public var frame: [UInt8]
   public var checksumStart: UInt16
@@ -65,65 +66,137 @@ extension NetHost {
 
 extension NetTxPacket {
   /// The whole Ethernet frames a host link transmits for this packet. An
-  /// unsegmented packet is already one frame; a TCP/IPv4 large-send packet
-  /// is divided with corrected IPv4 and TCP headers and whole checksums.
-  /// Nil is a description the device accepted but cannot truthfully put on
-  /// an Ethernet link, which the link may drop as it may any transmitted
-  /// frame after accepting it.
+  /// unsegmented packet is already one frame; a TCP/IPv4 or TCP/IPv6
+  /// large-send packet is divided with corrected IP and TCP headers and
+  /// whole checksums. Nil is a description the device accepted but cannot
+  /// truthfully put on an Ethernet link, which the link may drop as it may
+  /// any transmitted frame after accepting it.
   public func plainFrames() -> [[UInt8]]? {
     guard gsoType != 0 else { return [frame] }
-    guard gsoType == 1 else { return nil }
+    let base = gsoType & 0x7f
+    guard base == 1 || base == 4 else { return nil }
     return NetSegmenter.frames(
       of: NetRxPacket(
         frame: frame, checksumStart: checksumStart, checksumOffset: checksumOffset,
-        headerLength: headerLength, segmentSize: segmentSize))
+        headerLength: headerLength, segmentSize: segmentSize),
+      version: base == 1 ? 4 : 6)
   }
 }
 
 enum NetSegmenter {
-  /// The largest packet a link may give whole: an IPv4 datagram of the
-  /// greatest length behind an Ethernet header with as many as two VLAN tags.
+  /// The largest TCP/IPv4 large-packet description a link may give whole:
+  /// an IPv4 datagram of the greatest length behind an Ethernet header with
+  /// as many as two VLAN tags. The segmentation parser enforces the exact
+  /// per-version limit against the parsed header's own position.
   static let largeLimit = 14 + 8 + 65_535
 
-  /// Where the headers of a large packet lie, nil for a packet that is not
-  /// TCP over IPv4 over Ethernet described the way `NetRxPacket` says.
-  /// `internetHeader` is where the IPv4 header begins; `internetBytes` is
-  /// that header's length.
-  private static func layout(
-    _ packet: NetRxPacket
-  ) -> (internetHeader: Int, internetBytes: Int, transport: Int)? {
-    let frame = packet.frame
-    let header = Int(packet.headerLength)
-    guard packet.large, frame.count > header, frame.count <= largeLimit, header >= 54,
-      frame.count >= 14
-    else { return nil }
-    var internetHeader = 14
-    var type = UInt16(frame[12]) << 8 | UInt16(frame[13])
-    var tags = 0
-    while (type == 0x8100 || type == 0x88a8) && tags < 2 {
-      // A tag is its TCI and the encapsulated type before the next header.
-      guard frame.count >= internetHeader + 4 else { return nil }
-      type = UInt16(frame[internetHeader + 2]) << 8 | UInt16(frame[internetHeader + 3])
-      internetHeader += 4
-      tags += 1
-    }
-    guard type == 0x0800, frame.count > internetHeader, frame[internetHeader] >> 4 == 4
-    else { return nil }
-    let internetBytes = Int(frame[internetHeader] & 15) * 4
-    let transport = internetHeader + internetBytes
-    guard internetBytes >= 20, frame.count > internetHeader + 9,
-      frame[internetHeader + 9] == 6, header >= transport + 20
-    else { return nil }
-    let offset = Int(frame[transport + 12] >> 4) * 4
-    guard offset >= 20, header == transport + offset,
-      // Not a fragment: a fragment has no segments of its own.
-      (UInt16(frame[internetHeader + 6]) << 8 | UInt16(frame[internetHeader + 7])) & 0x3fff == 0,
-      Int(packet.checksumStart) == transport, packet.checksumOffset == 16
-    else { return nil }
-    return (internetHeader, internetBytes, transport)
+  /// The exact Ethernet/IP/TCP header shape of a large packet. `network` is
+  /// where the IP header starts after every VLAN or provider tag;
+  /// `transport` is where TCP starts after any length-encoded IPv6
+  /// extension headers.
+  private struct Layout {
+    var network: Int
+    var transport: Int
+    var transportHeaderBytes: Int
+    var version: UInt8
+    var headerBytes: Int { transport + transportHeaderBytes }
   }
 
-  static func valid(_ packet: NetRxPacket) -> Bool { layout(packet) != nil }
+  private static func word(_ frame: [UInt8], _ at: Int) -> UInt16? {
+    guard at >= 0, at + 1 < frame.count else { return nil }
+    return UInt16(frame[at]) << 8 | UInt16(frame[at + 1])
+  }
+
+  /// Locate TCP in one Ethernet/IPv4/IPv6 frame. VLAN and provider tags
+  /// move the network header by their own bytes; length-encoded IPv6
+  /// extension headers are walked. Fragmented, encrypted or indeterminate
+  /// shapes have no one transport header the device may segment around.
+  private static func parse(_ frame: [UInt8]) -> Layout? {
+    guard frame.count >= 14, var type = word(frame, 12) else { return nil }
+    var network = 14
+    while type == 0x8100 || type == 0x88a8 || type == 0x9100 {
+      guard let encapsulated = word(frame, network + 2) else { return nil }
+      type = encapsulated
+      network += 4
+    }
+
+    let transport: Int
+    let version: UInt8
+    if type == 0x0800 {
+      guard network + 20 <= frame.count, frame[network] >> 4 == 4,
+        let fragment = word(frame, network + 6), frame[network + 9] == 6
+      else { return nil }
+      let internet = Int(frame[network] & 15) * 4
+      guard internet >= 20, network + internet <= frame.count,
+        fragment & 0x3fff == 0
+      else { return nil }
+      transport = network + internet
+      version = 4
+    } else if type == 0x86dd {
+      guard network + 40 <= frame.count, frame[network] >> 4 == 6 else { return nil }
+      var next = frame[network + 6]
+      var cursor = network + 40
+      // Hop-by-hop, routing, destination options, mobility, HIP and Shim6
+      // encode length in eight-byte units after the first eight. AH uses
+      // 32-bit words minus two. A fragment header ends the exact-transport
+      // shape; ESP and unknown headers hide what follows.
+      while next == 0 || next == 43 || next == 44 || next == 51 || next == 60
+        || next == 135 || next == 139 || next == 140
+      {
+        if next == 44 { return nil }
+        guard cursor + 2 <= frame.count else { return nil }
+        let following = frame[cursor]
+        let encodedLength = frame[cursor + 1]
+        let length = next == 51
+          ? (Int(encodedLength) + 2) * 4
+          : (Int(encodedLength) + 1) * 8
+        guard length >= 8, cursor + length <= frame.count else { return nil }
+        next = following
+        cursor += length
+      }
+      guard next == 6 else { return nil }
+      transport = cursor
+      version = 6
+    } else {
+      return nil
+    }
+
+    guard transport + 20 <= frame.count else { return nil }
+    let tcpHeader = Int(frame[transport + 12] >> 4) * 4
+    guard tcpHeader >= 20, transport + tcpHeader <= frame.count else { return nil }
+    return Layout(
+      network: network, transport: transport, transportHeaderBytes: tcpHeader,
+      version: version)
+  }
+
+  private static func largeLimit(_ layout: Layout) -> Int {
+    layout.version == 6
+      ? layout.network + 40 + 65_535
+      : layout.network + 65_535
+  }
+
+  /// Where the headers of a large packet lie, nil for a packet that is not
+  /// TCP over IPv4 or IPv6 over Ethernet described the way `NetRxPacket`
+  /// says. The prototype packet's own IP length field is deliberately not
+  /// enforced for a superframe: segmentation metadata, not that field,
+  /// decides its wire meaning.
+  private static func layout(_ packet: NetRxPacket) -> Layout? {
+    let frame = packet.frame
+    let header = Int(packet.headerLength)
+    guard packet.large, frame.count > header, let parsed = parse(frame),
+      header == parsed.headerBytes, frame.count <= largeLimit(parsed),
+      Int(packet.checksumStart) == parsed.transport, packet.checksumOffset == 16
+    else { return nil }
+    return parsed
+  }
+
+  static func valid(_ packet: NetRxPacket, version expected: UInt8? = nil) -> Bool {
+    guard let parsed = layout(packet) else { return false }
+    return expected == nil || parsed.version == expected
+  }
+
+  /// The IP version of a valid large packet: 4 or 6.
+  static func version(_ packet: NetRxPacket) -> UInt8? { layout(packet)?.version }
 
   /// Whether a partial checksum's field lies inside the frame.
   static func checksumInside(_ packet: NetRxPacket) -> Bool {
@@ -147,18 +220,29 @@ enum NetSegmenter {
 
   /// The frames a large packet is on a link without offload, each one
   /// segment with whole checksums; nil for a packet that is not a valid
-  /// large packet.
-  static func frames(of packet: NetRxPacket) -> [[UInt8]]? {
-    guard let (internetHeader, internetBytes, transport) = layout(packet) else { return nil }
+  /// large packet of `version` when one is named. IPv4 segments carry
+  /// their own total length, identification and header checksum; IPv6
+  /// segments carry their own payload length and no header checksum, as
+  /// IPv6 has none.
+  static func frames(of packet: NetRxPacket, version expected: UInt8? = nil) -> [[UInt8]]? {
+    guard let parsed = layout(packet), expected == nil || parsed.version == expected
+    else { return nil }
     let frame = packet.frame
     let header = Int(packet.headerLength)
     let size = Int(packet.segmentSize)
-    let options = header - transport
+    let network = parsed.network
+    let transport = parsed.transport
+    let transportHeader = header - transport
     let sequence = natWord32(frame[...], transport + 4)
-    let identification = natWord16(frame[...], internetHeader + 4)
     let flags = frame[transport + 13]
-    // Addresses and protocol of the pseudo-header; each segment adds its length.
-    let pseudo = natSum(frame[(internetHeader + 12)..<(internetHeader + 20)], 6)
+    // Addresses and protocol of the pseudo-header; each segment adds its
+    // own transport length. IPv4 addresses are the eight bytes at network
+    // offset 12, IPv6 addresses the thirty-two at offset 8.
+    let version6 = parsed.version == 6
+    let pseudo = version6
+      ? natSum(frame[(network + 8)..<(network + 40)], 6)
+      : natSum(frame[(network + 12)..<(network + 20)], 6)
+    let identification = version6 ? 0 : natWord16(frame[...], network + 4)
     var frames: [[UInt8]] = []
     frames.reserveCapacity((frame.count - header + size - 1) / size)
     var at = header
@@ -168,12 +252,18 @@ enum NetSegmenter {
       out.reserveCapacity(header + take)
       out += frame[0..<header]
       out += frame[at..<(at + take)]
-      out.natSet16(internetHeader + 2, UInt16(internetBytes + options + take))
-      out.natSet16(
-        internetHeader + 4, identification &+ UInt16(truncatingIfNeeded: frames.count))
-      out.natSet16(internetHeader + 10, 0)
-      out.natSet16(
-        internetHeader + 10, natFold(natSum(out[internetHeader..<transport])))
+      if version6 {
+        // The payload length counts extension headers with the transport
+        // bytes: everything after the fixed forty-byte header.
+        out.natSet16(network + 4, UInt16(header - network - 40 + take))
+      } else {
+        let internet = transport - network
+        out.natSet16(network + 2, UInt16(internet + transportHeader + take))
+        out.natSet16(
+          network + 4, identification &+ UInt16(truncatingIfNeeded: frames.count))
+        out.natSet16(network + 10, 0)
+        out.natSet16(network + 10, natFold(natSum(out[network..<transport])))
+      }
       let moved = sequence &+ UInt32(at - header)
       out.natSet16(transport + 4, UInt16(moved >> 16))
       out.natSet16(transport + 6, UInt16(truncatingIfNeeded: moved))
@@ -181,7 +271,8 @@ enum NetSegmenter {
       if at + take < frame.count { out[transport + 13] = flags & ~0x09 }
       out.natSet16(transport + 16, 0)
       out.natSet16(
-        transport + 16, natFold(natSum(out[transport...], pseudo &+ UInt32(options + take))))
+        transport + 16,
+        natFold(natSum(out[transport...], pseudo &+ UInt32(transportHeader + take))))
       frames.append(out)
       at += take
     }
@@ -201,7 +292,7 @@ enum NetSegmenter {
       put(8, packet.checksumOffset)
     }
     if packet.large {
-      bytes[1] = 1
+      bytes[1] = version(packet) == 6 ? 4 : 1
       put(2, packet.headerLength)
       put(4, packet.segmentSize)
     }

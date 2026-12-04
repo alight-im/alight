@@ -161,8 +161,9 @@ public let usage = """
   named by --tap (KVM backend): Ethernet frames cross that interface as
   they are, while its bridge membership, addresses, routes and firewall
   rules are the host network administrator's. The interface may already
-  exist or be created where tvmm's credentials permit it. TCP/IPv4 large
-  sends are divided into ordinary frames before they reach it.
+  exist or be created where tvmm's credentials permit it. TCP/IPv4 and
+  TCP/IPv6 large sends are divided into ordinary frames before they reach
+  it.
 
   --share gives the guest the host folder <dir> as a virtio-fs device it
   mounts by <tag> (mount -t virtiofs <tag> <where>): the guest reads and
