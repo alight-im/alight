@@ -55,6 +55,17 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack release --package <archive> --output <release-directory>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack releasecheck --release <release-directory>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -99,7 +110,8 @@ var arguments = Array(CommandLine.arguments.dropFirst())
 guard let mode = arguments.first,
   [
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
-    "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
+    "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck", "release",
+    "releasecheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -111,6 +123,7 @@ var directory: String?
 var metadataPath: String?
 var mediaPath: String?
 var imagePath: String?
+var releasePath: String?
 var recoveryBootSetPath: String?
 var recoverySignaturePath: String?
 var drivers: [String] = []
@@ -131,6 +144,7 @@ while !arguments.isEmpty {
   case "--metadata": metadataPath = value
   case "--media": mediaPath = value
   case "--image": imagePath = value
+  case "--release": releasePath = value
   case "--recovery-boot-set": recoveryBootSetPath = value
   case "--recovery-signature": recoverySignaturePath = value
   case "--boot-driver": drivers.append(value)
@@ -186,6 +200,17 @@ func printBootableReport(_ report: BootableRecoveryMediaReport) {
   print("recovery kernel digest \(hex(report.bootSet.kernelDigest))")
   print("recovery kernel options \(report.bootSet.kernelOptions)")
   print("recovery debug image \(report.bootSet.debugImage)")
+}
+
+func printReleaseReport(_ report: TrainReleaseLayoutReport) {
+  printReport(report.train)
+  print("recovery security version \(report.bootSet.securityVersion)")
+  print("recovery system root \(hex(report.bootSet.systemRoot))")
+  print("recovery kernel digest \(hex(report.bootSet.kernelDigest))")
+  for (name, object) in zip(trainReleaseLayoutObjectNames, report.inventory.objectsInCanonicalOrder) {
+    print("\(name)\t\(object.size)\t\(hex(object.digest))")
+  }
+  print(trainReleaseInventoryObjectName)
 }
 
 do {
@@ -255,6 +280,18 @@ do {
         package: package, recoveryBootSet: recoveryBootSetPath,
         recoverySignature: recoverySignaturePath, image: imagePath,
         options: validationOptions()))
+  case "release":
+    guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printReleaseReport(
+      try stageTrainReleaseLayout(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, output: output,
+        options: validationOptions()))
+  case "releasecheck":
+    guard let releasePath else { usage() }
+    printReleaseReport(
+      try validateTrainReleaseLayout(release: releasePath, options: validationOptions()))
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {
@@ -266,6 +303,8 @@ do {
 } catch let error as TrainPackageValidationError {
   stop(1, error.description)
 } catch let error as TrainRecoveryMediaError {
+  stop(1, error.description)
+} catch let error as TrainReleaseLayoutError {
   stop(1, error.description)
 } catch {
   stop(1, "\(error)")

@@ -130,7 +130,7 @@ public struct KernelRandom: ~Copyable {
       epoch = nil
       return false
     }
-    let blocks = output.count / 32 + (output.count % 32 == 0 ? 0 : 1)
+    let blocks = stream.freshBlockCount(for: output.count)
     guard blocks <= remainingBlocks else { return false }
     remainingBlocks -= blocks
     stream.fill(output)

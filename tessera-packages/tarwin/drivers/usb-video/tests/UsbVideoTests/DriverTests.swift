@@ -163,6 +163,20 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testBulkFramesAreStampedWithTheTimeTheyWereCaptured() throws {
+    var options = SimulatedCamera.Options()
+    options.bulk = true
+    let rig = try Rig(options)
+    try rig.start()
+    try rig.stream(jpeg)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 8 }
+    for (frame, capture) in zip(rig.client.taken, rig.camera.captureTimes) {
+      let expected = rig.clockOffset + capture * 1000
+      XCTAssertLessThan(abs(Int64(frame.timestamp) - Int64(expected)), 1_000_000)
+    }
+    rig.assertClean()
+  }
+
   func testACameraWhoseClockDriftsKeepsCaptureTimeStamps() throws {
     var options = SimulatedCamera.Options()
     options.clockDriftPPM = 400

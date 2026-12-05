@@ -1,0 +1,96 @@
+import KCore
+import Tarboot
+import TarbootSet
+import TarwinImage
+import TarwinImageLink
+import Testing
+
+private let bootSetTrain = KernelImageVersion(year: 26, month: 11, week: 1)
+private let bootDriverPath = "drivers/nvme"
+
+private func bootSetImage(_ role: ImageRole) throws -> [UInt8] {
+  var link = StaticLink(architecture: .aarch64)
+  link.relocatedSlots = 64
+  var metadata = KernelImageMetadata.baseline(
+    .aarch64, buildTrain: bootSetTrain, tirVersion: bootSetTrain,
+    expiryTrain: bootSetTrain)!
+  metadata.role = role
+  return try linkKernelImage(link.bytes(), architecture: .aarch64, metadata: metadata).bytes
+}
+
+private struct VerificationArchiveBytes: ByteSource {
+  let bytes: UnsafeRawBufferPointer
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+}
+
+private func kernelOffset(in archive: [UInt8]) -> Int? {
+  let member = archive.withUnsafeBytes { raw in
+    Array("kernel".utf8).withUnsafeBytes { name in
+      findBootMember(
+        VerificationArchiveBytes(bytes: raw), name: VerificationArchiveBytes(bytes: name))
+    }
+  }
+  guard member.validArchive, member.found, member.offset <= UInt64(Int.max) else { return nil }
+  return Int(member.offset)
+}
+
+private func verificationBootSet(driver: [UInt8]? = nil) throws -> (archive: [UInt8], kernel: [UInt8]) {
+  let kernel = try bootSetImage(.kernel)
+  let configuration =
+    "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,4],\"securityVersion\":3,\"slot\":\"A\"}"
+  let archive = try packCompleteBootSetArchive(
+    [
+      BootSetMember(path: "kernel", bytes: kernel),
+      BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
+      BootSetMember(path: "tessera.init", bytes: bootSetImage(.systemExecutable)),
+      BootSetMember(path: "devicekit.manager", bytes: bootSetImage(.systemExecutable)),
+      BootSetMember(path: "LibTessera", bytes: bootSetImage(.systemFramework)),
+      BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
+      BootSetMember(path: bootDriverPath, bytes: driver ?? bootSetImage(.driver)),
+    ], driverNames: [bootDriverPath])
+  return (archive, kernel)
+}
+
+@Suite struct BootSetVerificationTests {
+  /// A complete archive is evidence only when tarboot's inventory and every
+  /// native image role verify together under the target architecture.
+  @Test func completeBootSetVerifiesInventoryAndEveryNativeImage() throws {
+    let fixture = try verificationBootSet()
+    let verified = try verifyBootSetArtifact(
+      fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    let kernel = try verifyImageArtifact(fixture.kernel, architecture: .aarch64, role: .kernel)
+    #expect(
+      verified.archiveBytes == fixture.archive.count && verified.kernel == kernel
+        && verified.driverCount == 1 && verified.drivers.count == 1
+        && verified.slot == 0 && verified.flags == 1 && verified.kernelOptions == 0x13
+        && verified.securityVersion == 3 && verified.systemRootHash.count == 32)
+  }
+
+  /// Changing a member after packing is the exact member-digest refusal of
+  /// the boot consumer, not an image-format accident.
+  @Test func tamperedBootSetMemberFailsItsDigest() throws {
+    var archive = try verificationBootSet().archive
+    let verified = try verifyBootSetArtifact(
+      archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    #expect(verified.kernel.buildID.count == 32)
+    let offset = try #require(kernelOffset(in: archive))
+    archive[offset] ^= 1
+    #expect(throws: BootSetVerificationRejection.inventory(.digestInvalid(.kernel))) {
+      try verifyBootSetArtifact(archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    }
+  }
+
+  /// Early-image roles are part of the boot-set contract: a driver member
+  /// carrying a system executable is refused as that member.
+  @Test func wrongNativeImageRoleIsRefusedAsTheDriverMember() throws {
+    let fixture = try verificationBootSet(driver: bootSetImage(.systemExecutable))
+    #expect(
+      throws: BootSetVerificationRejection.image(
+        member: bootDriverPath, rejection: .roleMismatch(profile: 1, kind: 0)))
+    {
+      try verifyBootSetArtifact(
+        fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    }
+  }
+}

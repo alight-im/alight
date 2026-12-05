@@ -20,6 +20,11 @@ final class RandomTests: XCTestCase {
       XCTAssertEqual(rng.remainingBlocks, KernelRandom.blocksPerSample - 1)
       var data = [UInt8](repeating: 0, count: rng.remainingBlocks * 32)
       data.withUnsafeMutableBytes { XCTAssertTrue(rng.fill($0, generation: .physical)) }
+      // The first word consumed only eight bytes of the first block. The
+      // large fill generated every remaining fresh block and left the final
+      // 24 bytes of the last generated block still deliverable.
+      var tail = [UInt8](repeating: 0, count: 24)
+      tail.withUnsafeMutableBytes { XCTAssertTrue(rng.fill($0, generation: .physical)) }
       XCTAssertNil(rng.word(generation: .physical))
       XCTAssertTrue(rng.reseed(hardware: sample, source: .physicalHardware, generation: .physical))
       XCTAssertNotNil(rng.word(generation: .physical))
@@ -63,12 +68,74 @@ final class RandomTests: XCTestCase {
         + "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
     var s = ChaChaStream(keyWords: .init(repeating: 0))
     var bytes = [UInt8](repeating: 0, count: 63)
-    bytes.withUnsafeMutableBytes { s.fill($0) }
+    _ = bytes.withUnsafeMutableBytes { s.fill($0) }
     XCTAssertEqual(
       hex(bytes),
       "da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586"
         + "afbdad2845b93cdbb2fe6463d2fe162adae0f6e676f0494218f5ce0596e79f")
   }
+  func testChunkedFillsAreTheSameContinuousOutputStream() {
+    var key = InlineArray<8, UInt32>(repeating: 0)
+    for index in 0..<8 { key[index] = UInt32(index &+ 1) &* 0x9e37_79b9 }
+    var whole = ChaChaStream(keyWords: key)
+    var split = ChaChaStream(keyWords: key)
+    var expected = [UInt8](repeating: 0, count: 193)
+    var actual = [UInt8](repeating: 0xa5, count: 193)
+    let wholeBlocks = expected.withUnsafeMutableBytes { whole.fill($0) }
+    XCTAssertEqual(wholeBlocks, 7)
+
+    var position = 0
+    for length in [1, 31, 0, 32, 17, 15, 64, 33] {
+      guard length != 0 else { continue }
+      actual.withUnsafeMutableBytes { output in
+        let chunk = UnsafeMutableRawBufferPointer(rebasing: output[position..<(position + length)])
+        _ = split.fill(chunk)
+      }
+      position += length
+    }
+    XCTAssertEqual(position, expected.count)
+    XCTAssertEqual(actual, expected)
+
+    var zeroLength = [UInt8]()
+    XCTAssertEqual(
+      zeroLength.withUnsafeMutableBytes { split.fill($0) }, 0,
+      "an empty fill neither emits nor advances a block")
+  }
+
+  func testFreshBlockBudgetFollowsTheContinuousStreamPosition() {
+    var stream = ChaChaStream(keyWords: .init(repeating: 7))
+    XCTAssertEqual(stream.freshBlockCount(for: 0), 0)
+    XCTAssertEqual(stream.freshBlockCount(for: 1), 1)
+    XCTAssertEqual(stream.freshBlockCount(for: 32), 1)
+    XCTAssertEqual(stream.freshBlockCount(for: 33), 2)
+
+    var one = [UInt8](repeating: 0, count: 1)
+    XCTAssertEqual(one.withUnsafeMutableBytes { stream.fill($0) }, 1)
+    XCTAssertEqual(stream.freshBlockCount(for: 31), 0)
+    XCTAssertEqual(stream.freshBlockCount(for: 32), 1)
+    var thirtyOne = [UInt8](repeating: 0, count: 31)
+    XCTAssertEqual(thirtyOne.withUnsafeMutableBytes { stream.fill($0) }, 0)
+    XCTAssertEqual(stream.freshBlockCount(for: 1), 1)
+  }
+
+  func testKernelBudgetChargesBlocksOnlyOnceAcrossSmallFills() {
+    [UInt8](0..<64).withUnsafeBytes { boot in
+      let sample = UnsafeRawBufferPointer(rebasing: boot[..<32])
+      guard
+        var random = KernelRandom(
+          policy: .certified, bootSeed: boot, hardware: sample,
+          source: .physicalHardware, generation: .physical)
+      else { return XCTFail("valid seed refused") }
+      var byte = [UInt8](repeating: 0, count: 1)
+      for _ in 0..<32 {
+        byte.withUnsafeMutableBytes { XCTAssertTrue(random.fill($0, generation: .physical)) }
+      }
+      XCTAssertEqual(random.remainingBlocks, KernelRandom.blocksPerSample - 1)
+      byte.withUnsafeMutableBytes { XCTAssertTrue(random.fill($0, generation: .physical)) }
+      XCTAssertEqual(random.remainingBlocks, KernelRandom.blocksPerSample - 2)
+    }
+  }
+
   func testCredentialAndGenerationChecks() {
     let before = RandomEpoch.virtualMachine(low: 1, high: 2)
     let after = RandomEpoch.virtualMachine(low: 3, high: 4)

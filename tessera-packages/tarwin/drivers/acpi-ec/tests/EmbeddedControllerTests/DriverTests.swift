@@ -260,6 +260,82 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(try bench.endpoint.takeQueries().get(), [])
   }
 
+  func testAControllerWithoutALineIsPolledForItsEvents() async throws {
+    let bench = Bench()
+    bench.environment.line = nil
+    bench.model.raise(0x30)
+    try await bench.start()
+    // What was raised before the start is already there; the first poll is
+    // armed for what comes after.
+    XCTAssertEqual(try bench.endpoint.takeQueries().get(), [0x30])
+    XCTAssertEqual(bench.environment.polls, [20])
+    bench.model.raise(0x10)
+    bench.model.raise(0x21)
+    bench.driver.poll()
+    XCTAssertEqual(bench.environment.signals, 2)
+    XCTAssertEqual(try bench.endpoint.takeQueries().get(), [0x10, 0x21])
+    XCTAssertEqual(bench.environment.polls, [20, 20])
+    // A poll with nothing to say wakes nobody but is asked again.
+    let signals = bench.environment.signals
+    bench.driver.poll()
+    XCTAssertEqual(bench.environment.signals, signals)
+    XCTAssertEqual(bench.environment.polls, [20, 20, 20])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAPacedControllerWithoutALineIsDrainedByPollingAndTaking() async throws {
+    let bench = Bench()
+    bench.environment.line = nil
+    try await bench.start()
+    let raised = (0..<200).map { UInt8(1 + $0 % 200) }
+    for number in raised { bench.model.raise(number) }
+    bench.driver.poll()
+    var taken = try bench.endpoint.takeQueries().get()
+    var rounds = 0
+    while taken.count < raised.count, rounds < 10 {
+      rounds += 1
+      bench.driver.poll()
+      taken += try bench.endpoint.takeQueries().get()
+    }
+    XCTAssertEqual(taken, raised)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testPollingPausesAcrossSleepAndEndsWithTheDriver() async throws {
+    let bench = Bench()
+    bench.environment.line = nil
+    try await bench.start()
+    XCTAssertEqual(bench.environment.polls, [20])
+    try await bench.driver.suspend(target: .standby).get()
+    XCTAssertEqual(bench.environment.polls, [20, nil])
+    // A timer already armed when the system slept fires to no effect.
+    bench.model.raise(0x10)
+    let before = bench.model.accesses
+    bench.driver.poll()
+    XCTAssertEqual(bench.model.accesses, before)
+    XCTAssertEqual(bench.environment.polls, [20, nil])
+    try await bench.driver.resume().get()
+    XCTAssertEqual(bench.environment.polls, [20, nil, 20])
+    XCTAssertEqual(try bench.endpoint.takeQueries().get(), [0x10])
+    try await bench.driver.stop(reason: .unbind).get()
+    XCTAssertEqual(bench.environment.polls.last!, nil)
+    let stopped = bench.model.accesses
+    bench.driver.poll()
+    XCTAssertEqual(bench.model.accesses, stopped)
+  }
+
+  func testAControllerWithALineIsNeverPolled() async throws {
+    var bench = Bench()
+    try await bench.start()
+    bench.model.raise(0x10)
+    XCTAssertTrue(bench.deliver())
+    bench.driver.poll()
+    try await bench.driver.suspend(target: .standby).get()
+    try await bench.driver.resume().get()
+    try await bench.driver.stop(reason: .unbind).get()
+    XCTAssertEqual(bench.environment.polls, [])
+  }
+
   /// Benchmark: an interrupt costs the same port accesses after any number
   /// of them.
   func testInterruptCostStaysFlat() async throws {

@@ -1,0 +1,174 @@
+import KCore
+import Tarboot
+import TarwinImage
+
+// Verification of one complete TIRA boot-set artifact (Tarwin §6.3). The
+// archive itself carries no detached platform signature, so this proof is
+// intentionally narrower than tarboot's boot admission: it uses tarboot's
+// complete inventory scan, exact member digests and canonical configuration
+// parser, then verifies every native image member with the independent image
+// proof of ImageVerification.swift. Archive-signature enrollment and signer
+// policy remain the release pipeline's separate decision, exactly as chain
+// enrollment does for one image.
+
+private struct BootSetBytes: ByteSource {
+  let bytes: UnsafeRawBufferPointer
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    precondition(offset < UInt64(bytes.count))
+    return bytes[Int(offset)]
+  }
+}
+
+/// Why a boot-set archive cannot be reported as verified.
+public enum BootSetVerificationRejection: Error, Equatable, Sendable {
+  /// tarboot's complete archive scan, fixed-member inventory, member digests
+  /// or canonical configuration refused the archive. The associated refusal
+  /// is the boot consumer's exact evidence.
+  case inventory(BootSetAuthenticationRefusal)
+  /// A member whose extent was just authenticated cannot be read from the
+  /// byte array being verified. This is impossible for a well-formed call,
+  /// but remains checked rather than assumed.
+  case memberExtentUnreadable(String)
+  /// A native image member does not verify as the role section 6.3 assigns
+  /// to it.
+  case image(member: String, rejection: ImageVerificationRejection)
+}
+
+/// What boot-set verification established, all of it carried in or proven
+/// over the archive's own bytes.
+public struct BootSetVerification: Equatable, Sendable {
+  public var archiveBytes: Int
+  /// The canonical release configuration: slot byte, signer-assigned flags,
+  /// requested kernel options and anti-rollback version.
+  public var slot: UInt8
+  public var flags: UInt64
+  public var kernelOptions: UInt64
+  public var securityVersion: UInt64
+  /// The nonzero 32-byte system-image root hash member.
+  public var systemRootHash: [UInt8]
+  public var driverCount: Int
+  public var deviceTreeOverlayCount: Int
+  /// Independent image proofs in the consumer's deterministic order.
+  public var kernel: ImageVerification
+  public var initProcess: ImageVerification
+  public var deviceKitManager: ImageVerification
+  public var libTessera: ImageVerification
+  public var drivers: [ImageVerification]
+}
+
+private func bootSetAuthentication(
+  archive: UnsafeRawBufferPointer, driverNames: [String]
+) -> BootSetAuthentication {
+  let nameBytes = driverNames.map { Array($0.utf8) }
+
+  func withNames(
+    _ index: Int, _ buffers: inout [UnsafeRawBufferPointer],
+    _ body: (UnsafeBufferPointer<UnsafeRawBufferPointer>) -> BootSetAuthentication
+  ) -> BootSetAuthentication {
+    if index == nameBytes.count {
+      return buffers.withUnsafeBufferPointer(body)
+    }
+    return nameBytes[index].withUnsafeBytes { raw in
+      buffers.append(UnsafeRawBufferPointer(raw))
+      defer { buffers.removeLast() }
+      return withNames(index + 1, &buffers, body)
+    }
+  }
+
+  var buffers: [UnsafeRawBufferPointer] = []
+  return withNames(0, &buffers) { drivers in
+    var configurationScratch = [UInt8](repeating: 0, count: 4096)
+    var digestScratch = BootBlake3Scratch()
+    return configurationScratch.withUnsafeMutableBytes { scratch in
+      authenticateBootSetWithBlake3(
+        archive: BootSetBytes(bytes: archive),
+        driverNames: drivers,
+        scratch: scratch,
+        digestScratch: &digestScratch,
+        // The archive's detached signature and the signer's class are outside
+        // the TIRA bytes. Internal verification uses the train's maximum
+        // release-signer allowance so that canonical flags and options are
+        // checked for format without claiming the external policy proof.
+        allowedKernelOptions: { bootCommandOptionAssignmentMask },
+        flagBit: { bootFlagBit($0, signer: .tesseraRelease) },
+        archiveSignature: { _ in true })
+    }
+  }
+}
+
+/// Verify one TIRA boot-set archive's internal artifact consistency and the
+/// native images it carries for `architecture`.
+///
+/// `driverNames` is the installation policy in load order, as tarboot's
+/// inventory admission requires. The verification is deliberately not an
+/// archive-signature or signer-policy decision: the archive-signature hook
+/// is structural here because TIRA carries no signature bytes. A release
+/// pipeline must authenticate the detached signature separately before
+/// treating this result as boot authority.
+public func verifyBootSetArtifact(
+  _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String]
+) throws(BootSetVerificationRejection) -> BootSetVerification {
+  let authentication = archive.withUnsafeBytes { raw in
+    bootSetAuthentication(archive: raw, driverNames: driverNames)
+  }
+  let bootSet: AuthenticatedBootSet
+  switch authentication {
+  case .authenticated(let authenticated): bootSet = authenticated
+  case .refused(let refusal): throw .inventory(refusal)
+  }
+
+  func memberBytes(_ member: BootMember, _ name: String) throws(BootSetVerificationRejection)
+    -> [UInt8]
+  {
+    guard member.offset <= UInt64(Int.max), member.size <= UInt64(Int.max),
+      member.offset <= UInt64(archive.count), member.size <= UInt64(archive.count) - member.offset
+    else { throw .memberExtentUnreadable(name) }
+    let lower = Int(member.offset)
+    let upper = lower + Int(member.size)
+    return Array(archive[lower..<upper])
+  }
+
+  func image(_ member: BootMember, _ name: String, role: ImageRole)
+    throws(BootSetVerificationRejection) -> ImageVerification
+  {
+    let bytes = try memberBytes(member, name)
+    do {
+      return try verifyImageArtifact(bytes, architecture: architecture, role: role)
+    } catch let rejection {
+      throw .image(member: name, rejection: rejection)
+    }
+  }
+
+  let inventory = bootSet.inventory
+  var drivers: [ImageVerification] = []
+  drivers.reserveCapacity(inventory.driverCount)
+  for index in 0..<inventory.driverCount {
+    guard let driver = inventory.bootDriver(index) else {
+      throw .inventory(.missing(.bootDriver(index)))
+    }
+    drivers.append(try image(driver, driverNames[index], role: .driver))
+  }
+
+  var rootHash: [UInt8] = []
+  rootHash.reserveCapacity(32)
+  for index in 0..<32 { rootHash.append(inventory.systemImageRootHash[index]) }
+
+  return BootSetVerification(
+    archiveBytes: archive.count,
+    slot: bootSet.configuration.slot,
+    flags: bootSet.configuration.flags,
+    kernelOptions: bootSet.configuration.kernelOptions,
+    securityVersion: bootSet.configuration.securityVersion,
+    systemRootHash: rootHash,
+    driverCount: inventory.driverCount,
+    deviceTreeOverlayCount: inventory.deviceTreeOverlayCount,
+    kernel: try image(inventory.kernel, "kernel", role: .kernel),
+    initProcess: try image(inventory.initProcess, "tessera.init", role: .systemExecutable),
+    deviceKitManager: try image(
+      inventory.deviceKitManager, "devicekit.manager", role: .systemExecutable),
+    libTessera: try image(inventory.libTessera, "LibTessera", role: .systemFramework),
+    drivers: drivers)
+}

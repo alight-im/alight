@@ -23,6 +23,14 @@ package=$1
 product=$2
 output=${3:-}
 
+# Validate the path's shape before touching the filesystem with it: a
+# malformed invocation must be refused as a usage error whether or not the
+# path happens to resolve, and nothing outside the checkout is even stat'ed.
+if [[ $package == /* || $package =~ (^|/)\.\.(/|$) ]]; then
+    echo "package path must be a relative path inside the checkout" >&2
+    exit 2
+fi
+
 if [ ! -f "$package/Package.swift" ]; then
     echo "$package has no Package.swift in this checkout" >&2
     exit 1
@@ -32,11 +40,6 @@ if command -v sha256sum >/dev/null 2>&1; then
     hash_of() { sha256sum "$1" | awk '{print $1}'; }
 else
     hash_of() { shasum -a 256 "$1" | awk '{print $1}'; }
-fi
-
-if [[ $package == /* || $package =~ (^|/)\.\.(/|$) ]]; then
-    echo "package path must be a relative path inside the checkout" >&2
-    exit 2
 fi
 
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {

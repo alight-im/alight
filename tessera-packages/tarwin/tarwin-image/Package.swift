@@ -29,6 +29,8 @@ let package = Package(
       name: "TarwinImageLink",
       dependencies: [
         "TarwinImage",
+        .product(name: "KCore", package: "kcore"),
+        .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
@@ -61,6 +63,7 @@ let package = Package(
       name: "TarwinImageLinkTests",
       dependencies: [
         "TarwinImage", "TarwinImageLink", "TarwinImageStage",
+        .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarbootSet", package: "tarboot"),

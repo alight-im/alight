@@ -23,9 +23,10 @@ root as its only trust anchor.
 - x64 and rv64: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
   image of the machine (one executable page holding a landing pad and a
   return, a writable data fragment with RELR, authenticated, function-import,
-  runtime-entry, dispatch and TLS slots and one CPU feature byte, a small
-  PT_TLS template, the loader-record directory for those slots, candidates,
-  offset and byte, and the machine's baseline target note) and
+  runtime-entry, dispatch and TLS slots and one CPU feature byte, file and
+  zero-filled TLS storage described by a small PT_TLS template, the
+  loader-record directory for those slots, dispatch candidates, TLS record
+  and feature byte, and the machine's baseline target note) and
   signs it with the kernel's own
   Ed25519 and ML-DSA-65 code under a probe-only root (decision LD-128). It
   writes nothing unless the loader admits the image on the host.

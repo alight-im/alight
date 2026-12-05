@@ -133,18 +133,21 @@ embedded_swift_capable() {
 }
 
 # Some execution harnesses require a bin directory carrying the compiler's
-# companions (`swift`, `clang` and `ld.lld`) beside `swiftc`. A toolchain
-# manager commonly makes `swiftc` a proxy instead, and Xcode does not carry
-# `ld.lld` beside its Clang at all. Resolve the compiler's own toolchain and
-# the host's LLVM tools once, then materialize ordinary executable shims in
-# the harness temporary directory; no probe has to know which toolchain
-# manager or LLVM installation the host uses.
+# companions (`swift`, `clang`, `ld.lld` and the LLVM object tools)
+# beside `swiftc`. A toolchain manager commonly makes `swiftc` a proxy
+# instead, and Xcode does not carry `ld.lld` beside its Clang at all.
+# Resolve the compiler's own toolchain and the host's LLVM tools once,
+# then materialize ordinary executable shims in the harness temporary
+# directory; no probe has to know which toolchain manager or LLVM
+# installation the host uses.
 embedded_toolchain_state=
 embedded_toolchain_dir=
 embedded_toolchain_swift=
 embedded_toolchain_swiftc=
 embedded_toolchain_clang=
 embedded_toolchain_ld_lld=
+embedded_toolchain_llvm_nm=
+embedded_toolchain_llvm_objcopy=
 
 embedded_toolchain() {
     if [ -z "$embedded_toolchain_state" ]; then
@@ -177,6 +180,20 @@ embedded_toolchain() {
                     embedded_toolchain_ld_lld=$(command -v ld.lld 2>/dev/null || true)
                 fi
             fi
+            embedded_toolchain_llvm_nm=$toolchain_bin/llvm-nm
+            if [ ! -x "$embedded_toolchain_llvm_nm" ]; then
+                embedded_toolchain_llvm_nm=
+                if llvm_tool llvm-nm; then
+                    embedded_toolchain_llvm_nm=$(command -v llvm-nm 2>/dev/null || true)
+                fi
+            fi
+            embedded_toolchain_llvm_objcopy=$toolchain_bin/llvm-objcopy
+            if [ ! -x "$embedded_toolchain_llvm_objcopy" ]; then
+                embedded_toolchain_llvm_objcopy=
+                if llvm_tool llvm-objcopy; then
+                    embedded_toolchain_llvm_objcopy=$(command -v llvm-objcopy 2>/dev/null || true)
+                fi
+            fi
             if [ -n "$embedded_toolchain_swift" ] && [ -n "$embedded_toolchain_swiftc" ] &&
                 [ -n "$embedded_toolchain_clang" ] && [ -n "$embedded_toolchain_ld_lld" ]; then
                 shimdir=$out/embedded-toolchain-shims
@@ -186,6 +203,14 @@ embedded_toolchain() {
                 printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_CLANG" "$@"' >"$shimdir/clang"
                 printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD" "$@"' >"$shimdir/ld.lld"
                 chmod +x "$shimdir/swift" "$shimdir/swiftc" "$shimdir/clang" "$shimdir/ld.lld"
+                if [ -n "$embedded_toolchain_llvm_nm" ]; then
+                    printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM" "$@"' >"$shimdir/llvm-nm"
+                    chmod +x "$shimdir/llvm-nm"
+                fi
+                if [ -n "$embedded_toolchain_llvm_objcopy" ]; then
+                    printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY" "$@"' >"$shimdir/llvm-objcopy"
+                    chmod +x "$shimdir/llvm-objcopy"
+                fi
                 embedded_toolchain_dir=$shimdir
                 embedded_toolchain_state=yes
             fi
@@ -206,6 +231,8 @@ run_script_embedded() {
           export TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC="$embedded_toolchain_swiftc"
           export TARWIN_EMBEDDED_TOOLCHAIN_CLANG="$embedded_toolchain_clang"
           export TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD="$embedded_toolchain_ld_lld"
+          export TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM="$embedded_toolchain_llvm_nm"
+          export TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY="$embedded_toolchain_llvm_objcopy"
           PATH="$embedded_toolchain_dir:$PATH"
           export PATH
           if [ -z "${SWIFT_TOOLCHAIN:-}" ]; then export SWIFT_TOOLCHAIN="$embedded_toolchain_dir"; fi
@@ -214,7 +241,7 @@ run_script_embedded() {
     fi
     if [ "$compiler_path" = "$host_swiftc" ]; then
         run_script "$script" "$@"
-        return 0
+        return "$?"
     fi
     shimdir=$out/embedded-swift-shims
     mkdir -p "$shimdir"
@@ -347,6 +374,11 @@ run_embedded_script "$root/tarwin-syscall/tests/check-kernel-profile.sh" aarch64
 run_embedded_script "$root/tarwin-net/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-panic/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-panic/faults/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
+    run_embedded_script "$root/tarwin-panic/recovery/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+else
+    echo "recovery embedded compile and link: not run on this host (no complete swift, swiftc, clang, ld.lld and llvm-nm toolchain)" >&2
+fi
 run_embedded_script "$root/tarwin-panic/recovery/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-device/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-gpu/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
@@ -472,6 +504,49 @@ else
 fi
 run_embedded_multiarch_probe "$root/tarwin-probe/tests/NativeHitProbe/run.sh"
 run_embedded_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
+
+# The live recovery probe boots the production recovery program itself: bare
+# on the aarch64 and rv64 machines and as the x64 machine's firmware, then
+# drives the real serial recovery wire with tarwin-recover and verifies the
+# device state from the emulator's memory. It is boot evidence beside the
+# panic probe above and the section 6 recovery-chain matrix below, never
+# host-only wire evidence.
+if [ -z "$guest_archs" ] || ! have timeout || ! have nice; then
+    echo "live recovery probe: not run on this host (no QEMU system emulator, timeout or nice is on PATH)" >&2
+else
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    select_embedded_archs $guest_archs
+    if [ -n "$embedded_missing_archs" ]; then
+        echo "live recovery probe: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+    fi
+    if [ -z "$embedded_selected_archs" ]; then
+        echo "live recovery probe: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)" >&2
+    elif embedded_toolchain; then
+        recovery_probe_archs=
+        recovery_probe_objcopy_missing=
+        for recovery_arch in $embedded_selected_archs; do
+            if [ "$recovery_arch" = x64 ] && [ -z "$embedded_toolchain_llvm_objcopy" ]; then
+                recovery_probe_objcopy_missing=yes
+            else
+                recovery_probe_archs="$recovery_probe_archs $recovery_arch"
+            fi
+        done
+        recovery_probe_archs=${recovery_probe_archs# }
+        if [ -n "$recovery_probe_objcopy_missing" ]; then
+            echo "live recovery probe: not run for x64 on this host (llvm-objcopy is not available)" >&2
+        fi
+        if [ -n "$recovery_probe_archs" ]; then
+            mkdir -p "$out/recovery-probe-build"
+            # The architecture list is a deliberate word split: one argument per ISA.
+            # shellcheck disable=SC2086
+            ( export RECOVERY_PROBE_SCRATCH="$out/recovery-probe-build"
+              run_script_embedded "$root/tarwin-panic/recovery/LiveRecoveryProbe/run.sh" $recovery_probe_archs )
+        fi
+    else
+        echo "live recovery probe: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)" >&2
+    fi
+fi
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"

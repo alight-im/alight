@@ -26,7 +26,7 @@ final class FuzzTests: XCTestCase {
       else { return nil }
       core = ECCore(
         environment: environment, log: Silent(), slot: DeviceSlotHandle(rawValue: 3)!,
-        shared: false, interrupt: source, controller: controller)
+        shared: false, interrupt: source, pollMilliseconds: 20, controller: controller)
       core.begin()
     }
 

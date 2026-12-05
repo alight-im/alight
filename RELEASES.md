@@ -65,12 +65,15 @@ Day-to-day binaries do not come from tagged releases. When a main push dirties
 a package registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs
 build its registered executable products release-mode and upload them as
 Actions artifacts for both Linux x86_64 and Linux aarch64. Those artifacts
-belong to the run that built them and expire after 30 days. An incremental run
-does not carry artifacts for packages it did not dirty, so the current binary
-for an undisturbed package is on the latest main run whose dirty closure
-included it and whose binary leg for that product succeeded, not automatically
-on the newest main run. Mirror CI is deliberately Linux-only; macOS arm64
-builds are the release workflow's job.
+belong to the run that built them and expire after 30 days. The matrix groups
+a package's products by architecture into one build job so they share the
+checkout and incremental release object tree, but the distribution contract
+is unchanged: upload fans out into one `<product>-linux-<arch>` artifact per
+product. An incremental run does not carry artifacts for packages it did not
+dirty, so the current binary for an undisturbed package is on the latest main
+run whose dirty closure included it and whose binary leg for that product
+succeeded, not automatically on the newest main run. Mirror CI is deliberately
+Linux-only; macOS arm64 builds are the release workflow's job.
 
 The high-frequency workflow runs on main pushes, pull requests, manual
 dispatches and a weekly schedule. Push and pull-request runs use the event
@@ -110,9 +113,14 @@ must succeed, a platform matrix may skip only when it planned no binaries, and
 publication never runs after a failed, cancelled or unexpectedly skipped leg.
 It validates object format and machine architecture, requires exactly the
 planned artifact set, publishes `checksums.txt`, reconciles the uploaded asset
-set and downloads it back for a byte-for-byte comparison. A tag already
-pointing at the same commit resumes publication; the same tag at any other
-commit is a conflict.
+set and downloads it back for a byte-for-byte comparison. Checkouts, artifact
+uploads and downloads, read-only tag and asset-state checks, and the
+publication mutation each retry once across a transient network failure;
+partial downloads are discarded before retrying. Publication is idempotent,
+so a response lost after GitHub applied a create or upload resumes through
+the existing release and clobbering upload rather than being hidden as a
+false release verdict. A tag already pointing at the same commit resumes
+publication; the same tag at any other commit is a conflict.
 
 Tarwin packages carry no manifest version: the numeric version in their tag
 must have a nonempty train section in

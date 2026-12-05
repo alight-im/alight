@@ -102,8 +102,8 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   private var needsZeroLength = false
   private var frameNumber = 0
   private var microframe = 0
-  /// The bus time at which the stream began: frame one is captured one
-  /// frame interval later.
+  /// The bus time at which the stream began and its first frame is
+  /// captured; each next frame follows one frame interval later.
   private var captureBase: UInt64 = 0
   /// Whether the frame on its way has had the clock reference of its
   /// first bytes put in its payloads.
@@ -424,7 +424,15 @@ public final class SimulatedCamera: SimulatedUsbDevice {
         prepare()
       }
     }
-    if !anchored { anchor() }
+    if !anchored {
+      // A frame's first bytes go on the bus when their capture is behind
+      // the sensor pipeline, never before: the sensor exposes a frame
+      // every frame interval however fast the host asks.
+      guard let capture = captureTimes.last,
+        clock.microseconds >= capture + UInt64(options.pipelineMicroseconds)
+      else { return .nak }
+      anchor()
+    }
     let payload = payloads[nextPayload]
     let count = min(length, payload.count - payloadOffset)
     let part = Array(payload[payloadOffset..<payloadOffset + count])

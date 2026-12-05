@@ -33,6 +33,8 @@ final class Environment: ECDriverEnvironment, @unchecked Sendable {
   /// Port accesses made without the firmware lock while it was required.
   var unlocked = 0
   var refuseLock = false
+  /// The interval each `schedulePoll` asked for, in order; nil is a cancel.
+  var polls: [UInt32?] = []
 
   init(model: SimulatedEmbeddedController) { self.model = model }
 
@@ -71,6 +73,7 @@ final class Environment: ECDriverEnvironment, @unchecked Sendable {
     precondition(held)
     held = false
   }
+  func schedulePoll(afterMilliseconds: UInt32?) { polls.append(afterMilliseconds) }
   func signalQueries() { signals += 1 }
 }
 
