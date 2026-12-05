@@ -199,12 +199,14 @@ public struct VirtioInputDevice: Equatable, Sendable {
     return true
   }
 
-  private mutating func takePendingEvents(limit: Int) -> [VirtioInputEvent] {
+  private func pendingEventsPrefix(limit: Int) -> [VirtioInputEvent] {
     let count = min(limit, pendingEventCount)
     guard count != 0 else { return [] }
-    let end = pendingOffset + count
-    let events = Array(pendingEvents[pendingOffset..<end])
-    pendingOffset = end
+    return Array(pendingEvents[pendingOffset..<(pendingOffset + count)])
+  }
+
+  private mutating func dropPendingEvents(_ count: Int) {
+    pendingOffset += count
     // Keep the front slice bounded without copying on every single event.
     if pendingOffset == pendingEvents.count {
       pendingEvents = []
@@ -213,7 +215,6 @@ public struct VirtioInputDevice: Equatable, Sendable {
       pendingEvents.removeFirst(pendingOffset)
       pendingOffset = 0
     }
-    return events
   }
 
   /// Write one eventq buffer. A buffer carries as many complete input events
@@ -238,7 +239,7 @@ public struct VirtioInputDevice: Equatable, Sendable {
       return .completed(interrupt: interrupt)
     }
     let limit = min(capacity, UInt64(pendingEventCount), UInt64(Int.max))
-    let events = takePendingEvents(limit: Int(limit))
+    let events = pendingEventsPrefix(limit: Int(limit))
     var bytes: [UInt8] = []
     bytes.reserveCapacity(events.count * 8)
     for event in events { bytes += event.bytes }
@@ -246,6 +247,11 @@ public struct VirtioInputDevice: Equatable, Sendable {
     let interrupt = try eventQueue.complete(
       chain, bytesWritten: UInt64(bytes.count), layout: layout, memory: memory,
       features: state.acceptedFeatures)
+    // Input events leave the device only after the used record that hands
+    // them to the driver exists. Before then they remain device-owned;
+    // whatever an interrupted scatter put in an unpublished buffer is not
+    // observable input.
+    dropPendingEvents(events.count)
     return .completed(interrupt: interrupt)
   }
 

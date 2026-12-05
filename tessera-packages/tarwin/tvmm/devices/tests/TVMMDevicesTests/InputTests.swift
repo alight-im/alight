@@ -11,6 +11,29 @@ private final class InputBackend: VirtioInputBackend, @unchecked Sendable {
   }
 }
 
+private final class FailOnceWriteMemory: VirtioMemory, @unchecked Sendable {
+  let memory: ByteMemory
+  let failingAddress: UInt64
+  var fails = true
+
+  init(memory: ByteMemory, failingAddress: UInt64) {
+    self.memory = memory
+    self.failingAddress = failingAddress
+  }
+
+  func readBytes(at address: UInt64, count: Int) throws -> [UInt8] {
+    try memory.readBytes(at: address, count: count)
+  }
+
+  func writeBytes(at address: UInt64, bytes: [UInt8]) throws {
+    if fails, address == failingAddress {
+      fails = false
+      throw VirtioMemoryError.invalidAddress
+    }
+    try memory.writeBytes(at: address, bytes: bytes)
+  }
+}
+
 final class InputTests: XCTestCase {
   private func layout() -> SplitVirtqueueLayout {
     guard let layout = SplitVirtqueueLayout(
@@ -159,6 +182,30 @@ final class InputTests: XCTestCase {
     }
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
     XCTAssertEqual(device.pendingEventCount, 1)
+  }
+
+  func testInterruptedEventScatterKeepsInputDeviceOwned() throws {
+    let bytes = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let memory = FailOnceWriteMemory(memory: bytes, failingAddress: 0x5000)
+    var device = try device()
+    let event = VirtioInputEvent(type: 1, code: 30, value: 1)
+    XCTAssertTrue(device.enqueueInputSequence([event]))
+    try descriptor(bytes, index: 0, address: 0x5000, length: 8, flags: 2)
+    try descriptor(bytes, index: 1, address: 0x5100, length: 8, flags: 2)
+    try publish(bytes, layout: layout, heads: [0, 1])
+
+    XCTAssertThrowsError(try device.processEvent(layout: layout, memory: memory))
+    XCTAssertEqual(device.pendingEventCount, 1)
+    XCTAssertEqual(try bytes.readUInt16(at: layout.usedIndexAddress), 0)
+
+    guard case .completed = try device.processEvent(layout: layout, memory: memory) else {
+      XCTFail("the retained input event was not completed into the next buffer")
+      return
+    }
+    XCTAssertEqual(try bytes.readBytes(at: 0x5100, count: 8), event.bytes)
+    XCTAssertEqual(device.pendingEventCount, 0)
+    XCTAssertEqual(try bytes.readUInt16(at: layout.usedIndexAddress), 1)
   }
 
   func testStatusBatchWaitsAtomicallyAndRetriesTheSameSnapshot() throws {

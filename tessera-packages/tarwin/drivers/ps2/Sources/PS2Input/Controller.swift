@@ -66,8 +66,10 @@ public enum PS2DeviceKind: Equatable, Sendable {
   case mouse(wheel: Bool, extraButtons: Bool)
   /// A Synaptics touchpad in its native absolute mode.
   case synapticsTouchpad(PS2SynapticsTouchpadInfo)
-  /// A hardware-version-4 Elantech touchpad in its native absolute mode.
+  /// An Elantech touchpad in its native absolute mode.
   case elantechTouchpad(PS2ElantechTouchpadInfo)
+  /// A Cypress touchpad in its native absolute mode.
+  case cypressTouchpad(PS2CypressTouchpadInfo)
 }
 
 public enum PS2Limits {
@@ -551,6 +553,138 @@ public final class I8042Controller {
     }
   }
 
+  // MARK: Cypress touchpads
+
+  /// The response-status byte Cypress firmware returns for mode-changing
+  /// extension commands: no SMBus or scaling bits, stream mode, a valid
+  /// resolution and a valid sample rate. Query commands are answers rather
+  /// than mode changes and do not carry this status shape.
+  private func cypressAnswerValid(command: UInt8, answer: [UInt8]) -> Bool {
+    if command == 0x00 || command == 0x01 || command == 0x20 { return true }
+    guard answer.count >= 3 else { return false }
+    guard answer[0] & 0x88 == 0, answer[0] & 0x40 == 0 else { return false }
+    return [0, 1, 2, 3].contains(answer[1])
+      && [10, 20, 40, 60, 100, 200].contains(answer[2])
+  }
+
+  /// One Cypress extension command. The command byte travels four
+  /// resolution-setting pairs at a time, least significant nibble first,
+  /// followed by GET_INFO. Metrics answers are eight bytes; all others are
+  /// three. The whole conversation is retried with the firmware's delay
+  /// because a touchpad can reject it while it recalibrates.
+  private func cypressExtendedCommand(
+    _ port: PS2Port, _ command: UInt8, responseBytes: Int = 3
+  ) throws(DriverError) -> [UInt8] {
+    let nibbles = [
+      command & 3,
+      command >> 2 & 3,
+      command >> 4 & 3,
+      command >> 6 & 3,
+    ]
+    var lastError = DriverError.deviceNotResponding
+    for attempt in 0..<3 {
+      do throws(DriverError) {
+        for nibble in nibbles { try send(port, [0xe8, nibble]) }
+        let answer = try send(port, [0xe9], expecting: responseBytes)
+        guard answer.count == responseBytes else { throw .deviceNotResponding }
+        guard cypressAnswerValid(command: command, answer: answer) else {
+          throw .deviceNotResponding
+        }
+        return answer
+      } catch {
+        guard error != .deviceRemoved else { throw error }
+        lastError = error
+        if attempt < 2 { delay.wait(microseconds: 500_000) }
+      }
+    }
+    throw lastError
+  }
+
+  /// Whether the device answers the Cypress identity query with the
+  /// signature 33 CC. A mute or wrong answer is another pointing device,
+  /// not a controller failure.
+  private func cypressDetected(_ port: PS2Port) throws(DriverError) -> Bool {
+    do throws(DriverError) {
+      let answer = try cypressExtendedCommand(port, 0x00)
+      return answer.count >= 2 && answer[0] == 0x33 && answer[1] == 0xcc
+    } catch {
+      guard error == .deviceNotResponding else { throw error }
+      return false
+    }
+  }
+
+  /// Reads the identity and, when this firmware's metrics answer is
+  /// trustworthy, the geometry it reports. Firmware without metrics uses
+  /// the geometry of the common Cypress surface: 1600 by 900 units over
+  /// 97 by 59 millimetres and pressure from zero through 255.
+  private func cypressHardware(_ port: PS2Port) throws(DriverError) -> PS2CypressTouchpadInfo {
+    let identity = try cypressExtendedCommand(port, 0x00)
+    guard identity.count >= 3, identity[0] == 0x33, identity[1] == 0xcc else {
+      throw .unsupported("not a Cypress touchpad")
+    }
+    let firmware = Int(identity[2] & 0x7f)
+    let metricsSupported = identity[2] & 0x80 != 0 && firmware < 11
+
+    var xMaximum = 1600
+    var yMaximum = 900
+    var pressureMinimum = 0
+    var pressureMaximum = 255
+    if metricsSupported, let metrics = try? cypressExtendedCommand(port, 0x01, responseBytes: 8),
+      metrics.count == 8
+    {
+      xMaximum = Int(metrics[0]) | Int(metrics[1]) << 8
+      yMaximum = Int(metrics[2]) | Int(metrics[3]) << 8
+      pressureMinimum = Int(metrics[4])
+      pressureMaximum = Int(metrics[5])
+    }
+    let width = 97
+    let height = 59
+    guard pressureMaximum > 0, pressureMaximum >= pressureMinimum,
+      xMaximum > 0, xMaximum >= width, yMaximum > 0, yMaximum >= height
+    else { throw .unsupported("touchpad metrics are not valid") }
+    return PS2CypressTouchpadInfo(
+      firmwareVersion: firmware, metricsSupported: metricsSupported,
+      width: width, height: height,
+      xMaximum: xMaximum, yMaximum: yMaximum,
+      pressureMinimum: pressureMinimum, pressureMaximum: pressureMaximum,
+      xResolution: xMaximum / width, yResolution: yMaximum / height)
+  }
+
+  /// Selects the absolute packet form with pressure. The mode command's
+  /// answer is itself checked for the firmware's stream-mode status shape.
+  private func cypressStart(_ port: PS2Port) throws(DriverError) {
+    _ = try cypressExtendedCommand(port, 0x11)
+  }
+
+  /// Resets the touchpad after its detection conversation, before its
+  /// firmware is queried. The identity byte that follows the power-on test
+  /// is reset noise, not input.
+  private func cypressReset(_ port: PS2Port, preservingInput: Bool = false) throws(DriverError) {
+    let held = preservingInput ? backlog.filter { $0.port == port } : []
+    if preservingInput { backlog.removeAll { $0.port == port } }
+    let test = try send(port, [0xff], expecting: 1, within: PS2Limits.resetMicroseconds)
+    guard test.first == 0xaa else { throw .deviceNotResponding }
+    try send(port, [0xf5])
+    backlog.removeAll { $0.port == port }
+    if preservingInput { backlog.insert(contentsOf: held, at: 0) }
+  }
+
+  /// Detects and starts a Cypress touchpad. Nil is both no such touchpad
+  /// and one whose native mode cannot be started; the device is then served
+  /// as the relative mouse it still emulates.
+  private func cypressTouchpad(_ port: PS2Port) throws(DriverError) -> PS2CypressTouchpadInfo? {
+    guard try cypressDetected(port) else { return nil }
+    do throws(DriverError) {
+      try cypressReset(port)
+      let info = try cypressHardware(port)
+      try cypressStart(port)
+      return info
+    } catch {
+      _ = try? cypressReset(port)
+      return nil
+    }
+  }
+
   /// One three-byte query in the form version-3-and-later Elantech firmware
   /// understands: the custom-command prefix, the query, then GET_INFO.
   private func elantechFastQuery(_ port: PS2Port, _ query: UInt8) throws(DriverError) -> [UInt8] {
@@ -900,6 +1034,9 @@ public final class I8042Controller {
       } else if let touchpad = try elantechTouchpad(port) {
         devices[port] = .elantechTouchpad(touchpad)
         identities[port] = touchpad.productID
+      } else if let touchpad = try cypressTouchpad(port) {
+        devices[port] = .cypressTouchpad(touchpad)
+        identities[port] = touchpad.product
       } else {
         // The wheel and five-button forms are unlocked by sample-rate
         // sequences; the identity then says which form the mouse took.
@@ -1046,6 +1183,16 @@ public final class I8042Controller {
                 if try elantechDetected(port), (try? elantechHardware(port)) == information {
                   kept = true
                   try elantechStart(port, information)
+                  try send(port, [0xf4])
+                }
+              case .cypressTouchpad(let information):
+                // Absolute mode does not survive a touchpad reset. The
+                // identity query and metrics have to agree exactly before
+                // the stream can be trusted as the same packet format.
+                try cypressReset(port, preservingInput: true)
+                if try cypressDetected(port), (try? cypressHardware(port)) == information {
+                  kept = true
+                  try cypressStart(port)
                   try send(port, [0xf4])
                 }
               }

@@ -69,6 +69,16 @@ exact thread space) into fixed caller-owned storage; nothing executes
 because bytes were written. A command buffer itself needs only a live
 context: blit encoding checks the render class and compute dispatch checks
 the compute class, so a compute-only context carries no render authority.
+Barriers record execution and memory-ordering evidence without naming a
+memory object: encoding requires a live context carrying either the render
+or compute class, refuses an empty stage mask on either side or visibility
+outside the contract's bits, and freezes the exact after-stage, before-stage
+and visibility masks in the private command copy. Stage bits not listed by
+the current contract but inside KMetal's exact `all` wildcard are carried
+exactly because that wildcard covers future stages; a bit outside even the
+wildcard is refused. The family backend owns their hardware meaning.
+Committing or finishing a barrier counts no object use, since the work it
+orders already carries that validation and lifetime authority.
 `commit` is the explicit submission: every named buffer and pipeline is
 validated again against the live context and epoch and counts one use per
 command that names it, refused whole with nothing counted when one stopped
@@ -177,9 +187,12 @@ closed texture's memory cannot leave while the device may still name it.
 `KMetalCommandBufferTests` runs the recorded blit commands through a memory
 executor keyed by GPU address and checks the bytes, the refusals and the
 drain, plus flat encode/commit/finish cost over thousands of retired
-batches. `KMetalTextureCopyTests` checks exact private texture evidence,
-usage and geometry refusals, overlap rejection, texture lifetime drain,
-refusal of texture-unaware submission and exact capture evidence.
+batches. `KMetalBarrierCommandTests` checks exact frozen ordering and
+visibility evidence, no-object commit and finish, and the epoch, context,
+operation-class and malformed-mask refusals. `KMetalTextureCopyTests`
+checks exact private texture evidence, usage and geometry refusals, overlap
+rejection, texture lifetime drain, refusal of texture-unaware submission
+and exact capture evidence.
 `KMetalTextureBufferCopyTests` checks both copy directions, exact linear
 extent arithmetic, usage and access refusals, aliasing, protection
 boundaries, object lifetime drain and capture evidence.

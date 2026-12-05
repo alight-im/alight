@@ -26,6 +26,9 @@ public struct LifecyclePolicyProjectionRecord: IntrusiveTreeNode {
 /// the lifecycle registry's process capacity, so a full projection means the
 /// kernel composition was built inconsistently. That failure is reported by
 /// `didOverflow` rather than silently displacing another process's policy.
+/// Because that contract reserves one record of capacity for every process
+/// admission, the record's storage is part of lifecycle's per-process memory
+/// charge even before the first standing publication uses a slot.
 @safe
 public struct LifecyclePolicyProjection: ~Copyable, @unchecked Sendable {
   let records: UnsafeMutableBufferPointer<LifecyclePolicyProjectionRecord>
