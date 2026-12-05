@@ -369,13 +369,14 @@ void th_release_policy(th_scheduling_state *state) {
 }
 
 int th_apply_policy(pthread_t thread, th_scheduling_state *state, int policy,
-    uint64_t period, uint64_t computation) {
+    uint64_t period, uint64_t computation, uint64_t constraint) {
   mach_timebase_info_data_t scale;
   mach_timebase_info(&scale);
   __uint128_t p = (__uint128_t)period * scale.denom / scale.numer;
   __uint128_t c = (__uint128_t)computation * scale.denom / scale.numer;
-  if (policy < 0 || policy > 5 || (policy != 1 && (period || computation))) return EINVAL;
-  if (policy == 1 && (!c || c > p || p > UINT32_MAX)) return EINVAL;
+  __uint128_t deadline = (__uint128_t)constraint * scale.denom / scale.numer;
+  if (policy < 0 || policy > 5 || (policy != 1 && (period || computation || constraint))) return EINVAL;
+  if (policy == 1 && (!c || c > deadline || deadline > p || p > UINT32_MAX)) return EINVAL;
   if (state->realtime && policy != 1) {
     int result = thread_policy_set(pthread_mach_thread_np(thread), THREAD_STANDARD_POLICY, NULL, 0);
     if (result != KERN_SUCCESS) return result;
@@ -389,13 +390,30 @@ int th_apply_policy(pthread_t thread, th_scheduling_state *state, int policy,
   th_release_policy(state);
   state->override = override;
   if (policy != 1) return 0;
-  thread_time_constraint_policy_data_t constraint = {
+  thread_time_constraint_policy_data_t time_constraint = {
       .period = (uint32_t)p, .computation = (uint32_t)c,
-      .constraint = (uint32_t)p, .preemptible = TRUE};
+      .constraint = (uint32_t)deadline, .preemptible = TRUE};
   int result = thread_policy_set(pthread_mach_thread_np(thread), THREAD_TIME_CONSTRAINT_POLICY,
-      (thread_policy_t)&constraint, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+      (thread_policy_t)&time_constraint, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
   if (result == KERN_SUCCESS) state->realtime = 1;
   return result;
+}
+
+int th_read_time_constraint(pthread_t thread, uint64_t *period,
+    uint64_t *computation, uint64_t *constraint) {
+  thread_time_constraint_policy_data_t policy;
+  mach_msg_type_number_t count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+  boolean_t get_default = FALSE;
+  kern_return_t result = thread_policy_get(pthread_mach_thread_np(thread),
+      THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&policy, &count, &get_default);
+  if (result != KERN_SUCCESS) return result;
+  if (count != THREAD_TIME_CONSTRAINT_POLICY_COUNT) return KERN_INVALID_ARGUMENT;
+  mach_timebase_info_data_t scale;
+  mach_timebase_info(&scale);
+  *period = (uint64_t)((__uint128_t)policy.period * scale.numer / scale.denom);
+  *computation = (uint64_t)((__uint128_t)policy.computation * scale.numer / scale.denom);
+  *constraint = (uint64_t)((__uint128_t)policy.constraint * scale.numer / scale.denom);
+  return KERN_SUCCESS;
 }
 
 __attribute__((noinline)) void th_deliberate_fault(void) {

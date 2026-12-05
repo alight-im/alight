@@ -173,8 +173,9 @@ public enum SchedulerEvacuationRejection: Equatable, Sendable {
 /// What one evacuation pass did. `remaining` counts the residents that did
 /// not move, whatever the reason; `firstFailure` names the first of them.
 /// `scanIncomplete` means the caller's storage could not name every
-/// resident: the pass migrated what it scanned, and calling again continues
-/// exactly, because every migrated thread is gone from the queue.
+/// resident in this pass: the pass migrated what it scanned, and calling
+/// again continues at the queue's rotating resident cursor while every
+/// migrated thread is gone from the queue.
 public struct SchedulerEvacuationReport: Equatable, Sendable {
   public var migrated = 0
   public var remaining = 0
@@ -188,7 +189,6 @@ public struct SchedulerEvacuationReport: Equatable, Sendable {
 
   @_semantics("tarwin.context.any")
   mutating func noteFailure(_ thread: UInt64, _ failure: SchedulerEvacuationFailure) {
-    remaining += 1
     if firstFailure == nil {
       firstFailureThread = thread
       firstFailure = failure
@@ -1981,6 +1981,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       report.migrated += 1
       didMigrate(thread, cpu, destination)
     }
+    // `remaining` is exact queue state, not merely the failures this narrow
+    // scan happened to touch: hotplug can power down exactly when it reaches
+    // zero even when caller storage never named every resident in one pass.
+    report.remaining = unsafe cpus[cpu].heart.pointee.occupiedSlotCount
     return .report(report)
   }
 

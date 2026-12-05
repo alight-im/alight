@@ -42,6 +42,17 @@ final class HostedBlockTests: XCTestCase {
     }
   }
 
+  func testCreateFailsClosedWhenImageDirectoryCannotBeSynced() throws {
+    let closed = dir + "/unsyncable"
+    XCTAssertEqual(mkdir(closed, 0o300), 0)
+    defer { chmod(closed, 0o700) }
+    let path = closed + "/d.img"
+    XCTAssertThrowsError(try HostedBlockDevice.create(path: path, blocks: 8)) {
+      XCTAssertEqual($0 as? HostedDiskError, .io(EACCES))
+    }
+    XCTAssertEqual(access(path, F_OK), -1, "a failed create must not leave its image behind")
+  }
+
   func testWriteFlushReopen() throws {
     let path = dir + "/d.img"
     do {

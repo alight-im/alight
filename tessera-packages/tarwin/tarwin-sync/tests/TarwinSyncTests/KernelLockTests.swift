@@ -111,6 +111,37 @@ final class KernelLockTests: XCTestCase {
     }
   }
 
+  func testMutexCancellationPublishesExactOwnerStateInsideTheGate() {
+    withMutex { mutex in
+      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false), .acquired)
+      var low: MutexTicket?
+      var high: MutexTicket?
+      guard case .queued(let lowTicket, _) = mutex.lock(
+        thread: 2, context: 202, precedence: 5, ownerRunning: false),
+        case .queued(let highTicket, _) = mutex.lock(
+          thread: 3, context: 303, precedence: 9, ownerRunning: false)
+      else { return XCTFail("waiters did not queue") }
+      low = lowTicket
+      high = highTicket
+      guard case .handedOff(let handoff) = mutex.unlock(thread: 1)
+      else { return XCTFail("missing handoff") }
+      XCTAssertEqual(handoff.thread, 2)
+
+      var publications: [MutexOwnerState] = []
+      XCTAssertTrue(mutex.cancel(high!, publishInheritance: { publications.append($0) }))
+      XCTAssertEqual(publications, [
+        MutexOwnerState(
+          thread: 2, context: 202, basePrecedence: 5,
+          inheritedContext: 202, inheritedPrecedence: 5)
+      ])
+      publications.removeAll()
+      XCTAssertFalse(mutex.cancel(high!, publishInheritance: { publications.append($0) }))
+      XCTAssertTrue(publications.isEmpty)
+      XCTAssertFalse(mutex.cancel(low!))
+      XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
+    }
+  }
+
   func testMutexAdaptiveSpinIsBoundedByOwnerRunningState() {
     XCTAssertEqual(KernelMutex.adaptiveSpinLimit(ownerRunning: true), 64)
     XCTAssertEqual(KernelMutex.adaptiveSpinLimit(ownerRunning: false), 0)
@@ -233,11 +264,11 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .unlocked)
       XCTAssertTrue(wakes.isEmpty)
       XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 3, context: 303)])
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 8)])
 
       wakes.removeAll()
       XCTAssertEqual(lock.unlockWrite(thread: 3, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 4, context: 404)])
+      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 4, context: 404, inheritedContext: 404, inheritedPrecedence: 3)])
       XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
     }
   }
@@ -252,11 +283,11 @@ final class KernelLockTests: XCTestCase {
 
       var wakes: [RwWake] = []
       XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303)])
+      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4)])
       XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
       XCTAssertEqual(wakes, [
-        RwWake(kind: .read, thread: 3, context: 303),
-        RwWake(kind: .read, thread: 4, context: 404),
+        RwWake(kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4),
+        RwWake(kind: .read, thread: 4, context: 404, inheritedContext: 404, inheritedPrecedence: 4),
       ])
       XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
       XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
@@ -277,9 +308,82 @@ final class KernelLockTests: XCTestCase {
 
       var wakes: [RwWake] = []
       XCTAssertTrue(lock.cancel(writerTicket, wake: { wakes.append($0) }))
-      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303)])
+      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303, inheritedContext: 303, inheritedPrecedence: 4)])
       XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
       XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
+    }
+  }
+
+  func testRwLockCancellationPublishesExistingOwnersBeforeGrantWakes() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      var writer: RwTicket?
+      var highReader: RwTicket?
+      guard case .queued(let writerTicket) = lock.writeLock(thread: 2, context: 202, precedence: 6),
+        case .queued(let cancelledReader) = lock.readLock(thread: 3, context: 303, precedence: 9),
+        case .queued(let readerTicket) = lock.readLock(thread: 4, context: 404, precedence: 7),
+        case .queued = lock.readLock(thread: 5, context: 505, precedence: 8)
+      else { return XCTFail("waiters did not queue") }
+      writer = writerTicket
+      highReader = readerTicket
+
+      var publications: [RwOwnerState] = []
+      var wakes: [RwWake] = []
+      XCTAssertTrue(lock.cancel(
+        cancelledReader,
+        wake: { wakes.append($0) },
+        publishInheritance: { publications.append($0) }))
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 505, inheritedPrecedence: 8)
+      ])
+      XCTAssertTrue(wakes.isEmpty)
+
+      var events: [String] = []
+      publications.removeAll()
+      XCTAssertTrue(lock.cancel(
+        writer!,
+        wake: {
+          wakes.append($0)
+          events.append("wake\($0.thread)")
+        },
+        publishInheritance: {
+          publications.append($0)
+          events.append("publish\($0.thread)")
+        }))
+      // Reader capacity 2 leaves thread 5 queued when thread 4 takes the
+      // final owner slot. Both active owners therefore keep thread 5's exact
+      // donation, and thread 4's wake carries that same serialized state.
+      XCTAssertEqual(events, ["publish1", "publish4", "wake4"])
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 505, inheritedPrecedence: 8),
+        RwOwnerState(
+          thread: 4, context: 404, basePrecedence: 7,
+          inheritedContext: 505, inheritedPrecedence: 8),
+      ])
+      XCTAssertEqual(wakes, [
+        RwWake(
+          kind: .read, thread: 4, context: 404,
+          inheritedContext: 505, inheritedPrecedence: 8)
+      ])
+
+      events.removeAll()
+      publications.removeAll()
+      XCTAssertFalse(lock.cancel(
+        writer!,
+        publishInheritance: {
+          publications.append($0)
+          events.append("publish\($0.thread)")
+        }))
+      XCTAssertTrue(events.isEmpty)
+      XCTAssertTrue(publications.isEmpty)
+      XCTAssertNotNil(highReader)
+      XCTAssertEqual(lock.unlockRead(thread: 1), .handedOff)
+      XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 5), .unlocked)
     }
   }
 
@@ -302,15 +406,15 @@ final class KernelLockTests: XCTestCase {
       var wakes: [RwWake] = []
       XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .unlocked)
       XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 4, context: 403)])
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 4, context: 403, inheritedContext: 403, inheritedPrecedence: 6)])
 
       wakes.removeAll()
       XCTAssertEqual(lock.unlockWrite(thread: 4, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 5, context: 503)])
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 5, context: 503, inheritedContext: 503, inheritedPrecedence: 6)])
 
       wakes.removeAll()
       XCTAssertEqual(lock.unlockWrite(thread: 5, wake: { wakes.append($0) }), .handedOff)
-      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 6, context: 603)])
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 6, context: 603, inheritedContext: 603, inheritedPrecedence: 6)])
       XCTAssertEqual(lock.unlockWrite(thread: 6), .unlocked)
     }
   }

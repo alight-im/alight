@@ -34,7 +34,8 @@ private func makeManifest(train: TarwinTrainVersion, targetRoot: Digest256, delt
 }
 
 private func write(_ root: URL, _ path: String, _ bytes: [UInt8]) throws {
-  let url = root.appendingPathComponent(path)
+  var url = root
+  for component in path.split(separator: "/") { url.appendPathComponent(String(component)) }
   try FileManager.default.createDirectory(
     at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
   try Data(bytes).write(to: url, options: .atomic)
@@ -142,6 +143,20 @@ final class TrainPackageArchiveTests: XCTestCase {
       XCTAssertEqual(entry.dataOffset, offset)
       offset += entry.size
     }
+  }
+
+  func testNestedPublicationObjectUsesCanonicalSlashPath() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    let editionObject = "FROM-" + String(repeating: "0", count: 64) + "/IMAGE-A.TDL"
+    try write(root, editionObject, [31, 32, 33])
+
+    let contents = try packTrainPublication(directory: root.path, output: archive)
+
+    XCTAssertTrue(contents.entries.contains { $0.path == editionObject })
   }
 
   private func corruptedCopy(

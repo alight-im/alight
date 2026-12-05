@@ -81,7 +81,12 @@ A 32-byte SHA-256 trailer over every preceding byte is the artifact's digest;
 release metadata names the artifact by it and reproduction is checked
 against it. Object paths are portable relative names with no dot components
 or host separators, so extraction can never write outside its target
-directory; extraction refuses a directory that already exists.
+directory; extraction refuses a directory that already exists. Publication
+and mirror trees are enumerated component by component rather than through a
+host path spelling: a nested directory always receives the archive's `/`
+separator on every host, while a literal backslash in a POSIX filename remains
+part of that one filename and is rejected or reported foreign instead of
+becoming a false directory boundary.
 
 Packing hashes each object once and copies it once in streaming passes. The
 copy pass independently hashes the bytes reaching the artifact and abandons

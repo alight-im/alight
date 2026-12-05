@@ -65,4 +65,63 @@ final class MutexPerformanceTests: XCTestCase {
     }
     XCTAssertFalse(failed)
   }
+
+  /// Cancellation and its serialized inheritance publication are timeout hot
+  /// paths. Keep a maximum-size mixed-precedence queue occupied while the tail
+  /// waiter is cancelled and re-admitted: the operation must remain bounded
+  /// by the intrusive heap, never by a scan of the queue capacity.
+  func testCancellationInheritancePublicationBenchmarkAtScale() {
+    let capacity = 1024
+    let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: capacity)
+    let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
+    waiters.initialize(repeating: MutexWaiter())
+    state.initialize(to: MutexQueueState())
+    defer {
+      waiters.deinitialize()
+      waiters.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+    }
+    guard var mutex = KernelMutex(waiters: waiters, state: state) else {
+      return XCTFail("mutex setup")
+    }
+
+    XCTAssertEqual(
+      mutex.lock(thread: 1, context: 101, precedence: 4, ownerRunning: false), .acquired)
+    var ticket: MutexTicket?
+    for thread in 2...UInt64(capacity) {
+      guard case .queued(let queued, _) = mutex.lock(
+        thread: thread, context: thread * 100,
+        precedence: UInt32(5 + (thread % 7)), ownerRunning: false)
+      else { return XCTFail("initial thread \(thread) did not queue") }
+      ticket = queued
+    }
+    guard var current = ticket else { return XCTFail("tail ticket missing") }
+
+    var failed = false
+    var publications = 0
+    withUnsafeMutablePointer(to: &mutex) { mutexPointer in
+      measure {
+        for round in 0..<256 {
+          let thread = UInt64(capacity)
+          guard mutexPointer.pointee.cancel(
+            current, publishInheritance: { _ in publications &+= 1 })
+          else {
+            failed = true
+            continue
+          }
+          guard case .queued(let queued, _) = mutexPointer.pointee.lock(
+            thread: thread, context: UInt64(20_000 + round), precedence: 6,
+            ownerRunning: false)
+          else {
+            failed = true
+            continue
+          }
+          current = queued
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(publications, 0)
+  }
 }

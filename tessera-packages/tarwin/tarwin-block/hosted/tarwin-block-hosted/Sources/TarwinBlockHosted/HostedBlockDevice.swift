@@ -179,7 +179,17 @@ public final class HostedBlockDevice: @unchecked Sendable {
         try abandon(error as? HostedDiskError ?? .badGeometry)
       }
     }
-    syncDirectory(of: path)
+    if let error = syncDirectory(of: path) {
+      if journalFd >= 0 {
+        close(journalFd)
+        unlink(HostedAtomicJournal.path(forImage: path))
+      }
+      if zonesFd >= 0 {
+        close(zonesFd)
+        unlink(HostedZoneMetadata.path(forImage: path))
+      }
+      try abandon(error)
+    }
     return HostedBlockDevice(
       fd: fd, path: path, blocks: blocks, readOnly: false, atomicUnit: atomicUnit,
       journalFd: journalFd, zoneBlocks: zoneBlocks, zonesFd: zonesFd, zones: zones)
@@ -762,17 +772,27 @@ public final class HostedBlockDevice: @unchecked Sendable {
     return fsync(fd) == 0
   }
 
-  private static func syncDirectory(of path: String) {
-    guard let slash = path.lastIndex(of: "/") else { return }
-    let dir = slash == path.startIndex ? "/" : String(path[..<slash])
+  /// Synchronize the directory entry creation itself. The image and its
+  /// sidecars can be individually durable while a power loss still drops
+  /// their names from the parent directory; create is not allowed to report
+  /// that state as a new durable disk. A relative image path has the current
+  /// directory as its parent, not no parent at all.
+  private static func syncDirectory(of path: String) -> HostedDiskError? {
+    let dir: String
+    if let slash = path.lastIndex(of: "/") {
+      dir = slash == path.startIndex ? "/" : String(path[..<slash])
+    } else {
+      dir = "."
+    }
     #if os(macOS)
     let d = Darwin.open(dir, O_RDONLY | O_CLOEXEC)
     #else
     let d = Glibc.open(dir, O_RDONLY | O_CLOEXEC)
     #endif
-    if d >= 0 {
-      _ = fullSync(d)
-      close(d)
-    }
+    guard d >= 0 else { return .io(errno) }
+    let synced = fullSync(d)
+    let error = errno
+    close(d)
+    return synced ? nil : .io(error)
   }
 }

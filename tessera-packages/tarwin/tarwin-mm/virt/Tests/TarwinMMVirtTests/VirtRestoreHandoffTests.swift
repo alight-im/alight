@@ -98,72 +98,87 @@ private final class RestoreBackingProviderHarness {
   }
 }
 
-final class VirtRestoreHandoffTests: XCTestCase {
-  private func withRestoreFixture(
-    swapped: Bool,
-    _ body: (borrowing MemoryComposition, MemoryObjectHandle, VirtBackingIdentity) -> Void
-  ) {
-    guard let backing = RestoreBackingProviderHarness() else {
-      XCTFail("backing harness")
-      return
-    }
-    var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
-    var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
-    var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
-    var memoryIndex = MemoryObjectSpaceIndex()
-    var bindings: [MemoryComposition.Binding] = []
-    var internalObjects: [MemoryComposition.InternalObject] = []
-    let memory = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
-    defer { memory.deallocate() }
+/// Heap-owned memory composition fixture. The composition and all memory-owner
+/// storage outlive the initializer, matching the ownership shape of the
+/// production memory composition rather than borrowing stack arrays across a
+/// restoration operation.
+private final class RestoreCompositionHarness {
+  let backing: RestoreBackingProviderHarness
+  let objectRecords = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: 2)
+  let entryRecords = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(capacity: 2)
+  let pageRecords = UnsafeMutableBufferPointer<MemoryPageSlot>.allocate(capacity: 4)
+  let memoryBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+  let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
+  let bindings = UnsafeMutableBufferPointer<MemoryComposition.Binding>.allocate(capacity: 1)
+  let internalObjects = UnsafeMutableBufferPointer<MemoryComposition.InternalObject>.allocate(capacity: 1)
+  let compositionPointer = UnsafeMutablePointer<MemoryComposition>.allocate(capacity: 1)
+  private(set) var object: MemoryObjectHandle?
+  private(set) var expectedIdentity = VirtBackingIdentity.inactive
 
-    objectSlots.withUnsafeMutableBufferPointer { objects in
-      entrySlots.withUnsafeMutableBufferPointer { entries in
-        pageSlots.withUnsafeMutableBufferPointer { pages in
-          let bytes = UnsafeMutableRawBufferPointer(start: memory, count: 4 * 4096)
-          guard let space = MemoryObjectSpace(
-            objects: objects, entries: entries, pages: pages, bytes: bytes,
-            index: &memoryIndex, pageCapacity: 1, pageSize: 4096),
-            let object = space.create(kind: .anonymous, pages: 1)
-          else {
-            XCTFail("memory object space setup")
-            return
-          }
-          var first: UInt8 = 0x33
-          XCTAssertTrue(withUnsafeBytes(of: &first) {
-            space.write(object, offset: 0, from: $0)
-          })
-          XCTAssertTrue(space.compressPage(
-            object, page: 0, tagged: false, scratch: backing.compressedScratch,
-            pool: &backing.poolPointer.pointee, table: &backing.tablePointer.pointee))
-          XCTAssertEqual(space.faultBacking(object, page: 0), .compressed)
-          if swapped {
-            XCTAssertTrue(space.swapOutCompressedPage(
-              object, page: 0, ledger: &backing.ledgerPointer.pointee,
-              key: backing.keyPointer.pointee, pool: &backing.poolPointer.pointee,
-              compressedScratch: backing.compressedScratch,
-              swapOutput: backing.providers.swapOutput,
-              nonceScratch: backing.nonceScratch))
-            XCTAssertEqual(space.faultBacking(object, page: 0), .swapped)
-          }
-          guard let before = space.backingIdentity(of: object, page: 0) else {
-            XCTFail("serialized backing identity")
-            return
-          }
-          let expected = virtBackingIdentity(of: before, object: object, page: 0)
-          bindings.withUnsafeMutableBufferPointer { bindingBuffer in
-            internalObjects.withUnsafeMutableBufferPointer { internalBuffer in
-              let composition = MemoryComposition(
-                objects: space, bindings: bindingBuffer,
-                internalObjects: internalBuffer,
-                backingProviders: backing.providers)
-              body(composition, object, expected)
-            }
-          }
-        }
-      }
-    }
+  var memory: MemoryComposition {
+    _read { yield compositionPointer.pointee }
   }
 
+  init?(swapped: Bool) {
+    guard let backing = RestoreBackingProviderHarness() else { return nil }
+    self.backing = backing
+    objectRecords.initialize(repeating: MemoryObjectRecord())
+    entryRecords.initialize(repeating: MemoryObjectPage())
+    pageRecords.initialize(repeating: MemoryPageSlot())
+    memoryBytes.initializeMemory(as: UInt8.self, repeating: 0)
+    memoryIndex.initialize(to: MemoryObjectSpaceIndex())
+    bindings.initialize(repeating: MemoryComposition.Binding())
+    internalObjects.initialize(repeating: MemoryComposition.InternalObject())
+
+    guard let objectSpace = MemoryObjectSpace(
+      objects: objectRecords, entries: entryRecords, pages: pageRecords,
+      bytes: memoryBytes, index: memoryIndex, pageCapacity: 1, pageSize: 4096),
+      let created = objectSpace.create(kind: .anonymous, pages: 1)
+    else { return nil }
+    object = created
+    var first: UInt8 = 0x33
+    guard withUnsafeBytes(of: &first, { objectSpace.write(created, offset: 0, from: $0) }),
+      objectSpace.compressPage(
+        created, page: 0, tagged: false, scratch: backing.compressedScratch,
+        pool: &backing.poolPointer.pointee, table: &backing.tablePointer.pointee)
+    else { return nil }
+    if swapped {
+      guard objectSpace.swapOutCompressedPage(
+        created, page: 0, ledger: &backing.ledgerPointer.pointee,
+        key: backing.keyPointer.pointee, pool: &backing.poolPointer.pointee,
+        compressedScratch: backing.compressedScratch,
+        swapOutput: backing.providers.swapOutput,
+        nonceScratch: backing.nonceScratch)
+      else { return nil }
+    }
+    guard let before = objectSpace.backingIdentity(of: created, page: 0) else { return nil }
+    expectedIdentity = virtBackingIdentity(of: before, object: created, page: 0)
+    let composition = MemoryComposition(
+      objects: objectSpace, bindings: bindings, internalObjects: internalObjects,
+      backingProviders: backing.providers)
+    compositionPointer.initialize(to: composition)
+  }
+
+  deinit {
+    compositionPointer.deinitialize(count: 1)
+    compositionPointer.deallocate()
+    internalObjects.deinitialize()
+    internalObjects.deallocate()
+    bindings.deinitialize()
+    bindings.deallocate()
+    memoryIndex.deinitialize(count: 1)
+    memoryIndex.deallocate()
+    memoryBytes.deallocate()
+    pageRecords.deinitialize()
+    pageRecords.deallocate()
+    entryRecords.deinitialize()
+    entryRecords.deallocate()
+    objectRecords.deinitialize()
+    objectRecords.deallocate()
+  }
+}
+
+final class VirtRestoreHandoffTests: XCTestCase {
   private func assertRestoredByte(_ composition: borrowing MemoryComposition, object: MemoryObjectHandle) {
     XCTAssertEqual(composition.objects.faultBacking(object, page: 0), .resident)
     var output: UInt8 = 0
@@ -175,53 +190,58 @@ final class VirtRestoreHandoffTests: XCTestCase {
   }
 
   func testCompressedRestorationConsumesExactBackingAndReturnsResidentReplacement() {
-    withRestoreFixture(swapped: false) { composition, object, expected in
-      guard expected.backing.kind == .compressedBlock else {
-        return XCTFail("fixture must begin compressed")
-      }
-      let completion = executeVirtRestoreCompletion(
-        composition: composition, object: object, page: 0,
-        expectedIdentity: expected, operation: .decompress)
-      guard case .resolvedWithoutLease(let replacement, false) = completion else {
-        return XCTFail("compressed restoration must resolve without a pager lease")
-      }
-      guard replacement.backing.kind == .residentFrame else {
-        return XCTFail("replacement backing must be resident")
-      }
-      XCTAssertEqual(replacement.object, expected.object)
-      XCTAssertEqual(replacement.page, expected.page)
-      assertRestoredByte(composition, object: object)
+    guard let fixture = RestoreCompositionHarness(swapped: false) else {
+      return XCTFail("compressed restoration fixture")
     }
+    guard let object = fixture.object else { return XCTFail("fixture object") }
+    let expected = fixture.expectedIdentity
+    guard expected.backing.kind == .compressedBlock else {
+      return XCTFail("fixture must begin compressed")
+    }
+    let completion = executeVirtRestoreCompletion(
+      composition: fixture.memory, object: object, page: 0,
+      expectedIdentity: expected, operation: .decompress)
+    guard case .resolvedWithoutLease(let replacement, false) = completion else {
+      return XCTFail("compressed restoration must resolve without a pager lease")
+    }
+    XCTAssertEqual(replacement.backing.kind, .residentFrame)
+    XCTAssertEqual(replacement.object, expected.object)
+    XCTAssertEqual(replacement.page, expected.page)
+    assertRestoredByte(fixture.memory, object: object)
   }
 
   func testSwapRestorationConsumesExactGenerationAndReturnsResidentReplacement() {
-    withRestoreFixture(swapped: true) { composition, object, expected in
-      guard expected.backing.kind == .swapSlot else {
-        return XCTFail("fixture must begin swapped")
-      }
-      let completion = executeVirtRestoreCompletion(
-        composition: composition, object: object, page: 0,
-        expectedIdentity: expected, operation: .swapIn)
-      guard case .resolvedWithoutLease(let replacement, false) = completion else {
-        return XCTFail("swap restoration must resolve without a pager lease")
-      }
-      guard replacement.backing.kind == .residentFrame else {
-        return XCTFail("replacement backing must be resident")
-      }
-      assertRestoredByte(composition, object: object)
+    guard let fixture = RestoreCompositionHarness(swapped: true) else {
+      return XCTFail("swap restoration fixture")
     }
+    guard let object = fixture.object else { return XCTFail("fixture object") }
+    let expected = fixture.expectedIdentity
+    guard expected.backing.kind == .swapSlot else {
+      return XCTFail("fixture must begin swapped")
+    }
+    let completion = executeVirtRestoreCompletion(
+      composition: fixture.memory, object: object, page: 0,
+      expectedIdentity: expected, operation: .swapIn)
+    guard case .resolvedWithoutLease(let replacement, false) = completion else {
+      return XCTFail("swap restoration must resolve without a pager lease")
+    }
+    XCTAssertEqual(replacement.backing.kind, .residentFrame)
+    assertRestoredByte(fixture.memory, object: object)
   }
 
-  func testStaleBackingIdentityFailsWithoutConsumingStorage() {
-    withRestoreFixture(swapped: false) { composition, object, expected in
-      let stale = VirtBackingIdentity(
-        object: expected.object + 1, page: expected.page, backing: expected.backing)
-      XCTAssertEqual(
-        executeVirtRestoreCompletion(
-          composition: composition, object: object, page: 0,
-          expectedIdentity: stale, operation: .decompress),
-        .failed)
-      XCTAssertEqual(composition.objects.faultBacking(object, page: 0), .compressed)
+  func testStaleBackingEntryEvidenceFailsWithoutConsumingStorage() {
+    guard let fixture = RestoreCompositionHarness(swapped: false) else {
+      return XCTFail("stale restoration fixture")
     }
+    guard let object = fixture.object else { return XCTFail("fixture object") }
+    let expected = fixture.expectedIdentity
+    let stale = VirtBackingIdentity(
+      object: expected.object + 1, page: expected.page, backing: expected.backing)
+    XCTAssertEqual(
+      executeVirtRestoreCompletion(
+        composition: fixture.memory, object: object, page: 0,
+        expectedIdentity: stale, operation: .decompress),
+      .failed)
+    XCTAssertEqual(fixture.memory.objects.faultBacking(object, page: 0), .compressed)
   }
 }

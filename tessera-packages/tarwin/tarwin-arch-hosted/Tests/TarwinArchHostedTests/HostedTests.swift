@@ -135,11 +135,17 @@ final class HostedTests: XCTestCase {
     }
     defer { finish.signal(); worker.waitUntilFinished() }
     XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+    XCTAssertNil(try worker.currentTimeConstraint())
     try worker.apply(.interactive)
     try worker.apply(.default)
-    try worker.apply(.realtime(periodNanos: 10_000_000, computationNanos: 1_000_000))
+    try worker.apply(.realtime(periodNanos: 10_000_000, computationNanos: 1_000_000, constraintNanos: 5_000_000))
+    let realtime = try XCTUnwrap(worker.currentTimeConstraint())
+    XCTAssertGreaterThanOrEqual(realtime.constraintNanos, realtime.computationNanos)
+    XCTAssertGreaterThan(realtime.periodNanos, realtime.constraintNanos)
     try worker.apply(.background)
-    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 1, computationNanos: 2)))
+    XCTAssertNil(try worker.currentTimeConstraint())
+    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 1, computationNanos: 2, constraintNanos: 2)))
+    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 2, computationNanos: 1, constraintNanos: 3)))
   }
 
   func testExceptionDeliveryAndResume() throws {

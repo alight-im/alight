@@ -508,6 +508,40 @@ final class MirrorValidationTests: XCTestCase {
       authority: fixture.authority)
   }
 
+  private func writeMirrorObject(_ root: URL, _ path: String) throws {
+    var url = root
+    for component in path.split(separator: "/") { url.appendPathComponent(String(component)) }
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data([41, 42]).write(to: url)
+  }
+
+  func testMirrorInventoryUsesCanonicalSlashSeparators() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let object = "FROM-" + String(repeating: "0", count: 64) + "/IMAGE-A.TDL"
+    try writeMirrorObject(root, object)
+
+    let inventory = try mirrorTreeInventory(root)
+
+    XCTAssertTrue(inventory.files.contains(object))
+  }
+
+  #if !os(Windows)
+    func testLiteralBackslashIsNotANamespaceSeparator() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let name = "foreign\\object"
+      try Data([43]).write(to: root.appendingPathComponent(name))
+
+      let inventory = try mirrorTreeInventory(root)
+
+      XCTAssertEqual(inventory.files, [name])
+    }
+  #endif
+
   func testExactMirrorValidatesEveryObjectAndByte() throws {
     let fixture = try prepareMirrorPackage()
     defer { removeMirrorFixture(fixture) }
