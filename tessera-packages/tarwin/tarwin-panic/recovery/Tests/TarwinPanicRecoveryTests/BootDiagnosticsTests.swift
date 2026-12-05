@@ -1,4 +1,5 @@
 import TarwinBoot
+import TarwinDebugImage
 import TarwinPanic
 import TarwinPanicRecovery
 import TarwinTrace
@@ -119,6 +120,77 @@ private struct Held: DiagnosticBytes {
   }
 }
 
+/// An in-memory dump partition written by the production polled-writer
+/// layout. The test device is deliberately small; the evidence behavior is
+/// the block format and its validation, not a controller model.
+private struct MemoryDumpDevice: PolledBlockDevice, ~Copyable {
+  let blockBytes: UInt64
+  let blockCount: UInt64
+  let transfer: UnsafeMutableRawBufferPointer
+  var disk: [UInt8]
+
+  mutating func write(block: UInt64, blocks: UInt64) -> Bool {
+    guard blocks != 0, block <= blockCount, blocks <= blockCount - block,
+      blocks * blockBytes <= UInt64(transfer.count), let base = transfer.baseAddress
+    else { return false }
+    let bytes = Int(blocks * blockBytes)
+    let start = Int(block * blockBytes)
+    disk.replaceSubrange(
+      start..<(start + bytes), with: UnsafeRawBufferPointer(start: base, count: bytes))
+    return true
+  }
+
+  mutating func flush() -> Bool { true }
+}
+
+/// A valid committed dump image in a partition with unused trailing blocks.
+private func committedDumpImage() -> [UInt8] {
+  let blockBytes: UInt64 = 512
+  let blockCount: UInt64 = 64
+  let transfer = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 16)
+  defer {
+    transfer.deallocate()
+    memory.deallocate()
+  }
+  for index in 0..<8192 {
+    memory.storeBytes(of: UInt8(truncatingIfNeeded: index * 37 + 11), toByteOffset: index, as: UInt8.self)
+  }
+  var device = MemoryDumpDevice(
+    blockBytes: blockBytes, blockCount: blockCount, transfer: transfer,
+    disk: [UInt8](repeating: 0x5a, count: Int(blockBytes * blockCount)))
+  let extents = [DumpExtent(base: 128, bytes: 1000), DumpExtent(base: 4096, bytes: 2000)]
+  let result = writeKernelDump(
+    debugImage: true, device: &device,
+    context: DumpContext(
+      architecture: .x64, imageBase: 0xffff_8000_0010_0000,
+      directMapBase: 0xffff_9000_0000_0000, translationRoot: 0x3000,
+      monotonic: 123_456),
+    extentCount: UInt64(extents.count),
+    extent: { extents[Int($0)] },
+    map: { extent in
+      guard extent.base <= 8192, extent.bytes <= 8192 - extent.base else { return nil }
+      return UnsafeRawPointer(memory + Int(extent.base))
+    })
+  precondition(result == .written)
+  return device.disk
+}
+
+/// The exact byte length of `committedDumpImage`'s committed dump, without
+/// the trailing blocks its partition holds. The two test extents fit their
+/// table in one block, so the payload starts at block two.
+private func committedDumpExactBytes(_ image: [UInt8]) -> Int {
+  guard
+    let evidence = validateKernelDumpEvidence(capacity: UInt64(image.count), byte: {
+      $0 < UInt64(image.count) ? image[Int($0)] : nil
+    })
+  else {
+    Issue.record("the test writer did not produce a valid dump")
+    return 0
+  }
+  return Int(evidence.bytes)
+}
+
 private let mapAddress: UInt64 = 0x1_0000
 private let usableBase: UInt64 = 0x10_0000
 private let regionBase: UInt64 = 0x4000_0000
@@ -174,6 +246,7 @@ private func content(_ seed: UInt8, _ count: Int) -> [UInt8] {
 }
 
 private typealias Source = BootDiagnosticSource<DirectMap, Held, NoDiagnosticBytes>
+private typealias DumpSource = BootDiagnosticSource<DirectMap, Held, Held>
 
 private func source(_ machine: Machine, _ info: BootInfo, log: [UInt8] = content(4, 900)) -> Source {
   BootDiagnosticSource(
@@ -181,13 +254,23 @@ private func source(_ machine: Machine, _ info: BootInfo, log: [UInt8] = content
     kernelDump: NoDiagnosticBytes())
 }
 
-private func export(_ from: inout Source, scratch: Int = 512) -> (DiagnosticExportReport, ModelSink) {
+private func dumpSource(
+  _ machine: Machine, _ info: BootInfo, dump: [UInt8], log: [UInt8] = content(4, 900)
+) -> DumpSource {
+  BootDiagnosticSource(
+    info: info, memory: DirectMap(machine: machine), recoveryLog: Held(bytes: log),
+    kernelDump: Held(bytes: dump))
+}
+
+private func export<Source: DiagnosticSource>(
+  _ from: inout Source, scratch: Int = 512, image: KernelImageKind = .release
+) -> (DiagnosticExportReport, ModelSink) {
   let world = RecoveryWorld()
   var sink = ModelSink()
   let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: scratch, alignment: 8)
   defer { memory.deallocate() }
   let report = exportDiagnostics(
-    session: recoverySession(), source: &from, sink: &sink, authority: world.world.authority,
+    session: recoverySession(image), source: &from, sink: &sink, authority: world.world.authority,
     bootSets: &world.world.bootSets, slots: &world.world.slots, scratch: memory)
   return (report, sink)
 }
@@ -378,5 +461,46 @@ private func export(_ from: inout Source, scratch: Int = 512) -> (DiagnosticExpo
     #expect(!outcome6)
     let outcome7 = from.read(.kernelDump, at: 0, into: buffer)
     #expect(!outcome7)
+  }
+
+  @Test func aCommittedDumpIsExportedOnlyThroughItsExactImageLength() {
+    let image = committedDumpImage()
+    let exact = committedDumpExactBytes(image)
+    #expect(exact > 0 && exact < image.count)
+    let (machine, info) = device(region: committedRecord())
+    var from = dumpSource(machine, info, dump: image)
+    #expect(from.size(of: .kernelDump) == UInt64(exact))
+
+    let (report, sink) = export(&from, image: .debug)
+    #expect(report.contains(report.exported, .kernelDump))
+    #expect(sink.kept[DiagnosticArtifact.kernelDump.rawValue] == Array(image[..<exact]))
+    #expect(sink.kept[DiagnosticArtifact.kernelDump.rawValue]?.count != image.count)
+
+    // Reads stop at the end of the committed image even though the partition
+    // holds further blocks.
+    let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 32, alignment: 1)
+    defer { buffer.deallocate() }
+    #expect(from.read(.kernelDump, at: UInt64(exact - 32), into: buffer))
+    #expect(!from.read(.kernelDump, at: UInt64(exact - 31), into: buffer))
+  }
+
+  @Test func aCorruptOrTornDumpIsAbsentEvidence() {
+    let valid = committedDumpImage()
+    var corrupt = valid
+    // The two extents fit their table in one block, so the payload starts at
+    // byte 1024. One flipped payload byte invalidates the whole image.
+    corrupt[1024] ^= 0xff
+    let torn = Array(valid[..<(committedDumpExactBytes(valid) - 1)])
+    for image in [corrupt, torn] {
+      let (machine, info) = device(region: committedRecord())
+      var from = dumpSource(machine, info, dump: image)
+      #expect(from.size(of: .kernelDump) == nil)
+      var byte: UInt8 = 0
+      #expect(!withUnsafeMutableBytes(of: &byte) { from.read(.kernelDump, at: 0, into: $0) })
+      let (report, sink) = export(&from, image: .debug)
+      #expect(report.contains(report.absent, .kernelDump))
+      #expect(sink.kept[DiagnosticArtifact.kernelDump.rawValue] == nil)
+      #expect(report.contains(report.exported, .panicRecord))
+    }
   }
 }

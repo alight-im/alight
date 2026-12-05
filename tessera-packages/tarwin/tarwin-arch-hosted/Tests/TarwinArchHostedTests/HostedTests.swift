@@ -180,6 +180,8 @@ final class HostedTests: XCTestCase {
     try interval.withMembership {
       ranBody = true
       let start = clock.absoluteNanos()
+      let futureStart = start + 20_000_000
+      XCTAssertThrowsError(try interval.start(startNanos: futureStart, deadlineNanos: futureStart + 10_000_000))
       try interval.start(startNanos: start, deadlineNanos: start + 10_000_000)
       XCTAssertThrowsError(try interval.start(startNanos: start, deadlineNanos: start + 10_000_000))
       try interval.update(deadlineNanos: start + 20_000_000)
@@ -190,6 +192,7 @@ final class HostedTests: XCTestCase {
     }
     XCTAssertTrue(ranBody)
     XCTAssertThrowsError(try interval.finish())
+    XCTAssertThrowsError(try interval.update(deadlineNanos: 20))
     XCTAssertThrowsError(try interval.start(startNanos: 20, deadlineNanos: 10))
     interval.cancel()
     XCTAssertTrue(interval.isCancelled)

@@ -8,11 +8,26 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 compiler=${SWIFTC:-swiftc}
+queue=${TARWIN_SWIFTQ:-$(command -v swiftq 2>/dev/null || true)}
+if [ -z "$queue" ] && [ "${TARWIN_SCRIPT_QUEUE:-}" != yes ] && [ -z "${SWIFTQ_HELD:-}" ]; then
+    echo "swiftq is required for TarwinObjectRevoke Embedded Swift compilation" >&2
+    exit 2
+fi
+
+# The compile is one machine-wide queue admission unless the enclosing gate
+# already holds a slot; in that case nested use of the queue can deadlock.
+run_swiftc() {
+    if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ] || [ -n "${SWIFTQ_HELD:-}" ]; then
+        nice -n 10 "$compiler" "$@"
+    else
+        "$queue" run nice -n 10 "$compiler" "$@"
+    fi
+}
 
 compile_module() {
     module=$1
     path=$2
-    nice -n 10 "$compiler" \
+    run_swiftc \
         -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \

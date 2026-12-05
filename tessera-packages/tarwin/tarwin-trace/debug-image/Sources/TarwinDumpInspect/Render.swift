@@ -61,49 +61,63 @@ public struct KernelDumpInspection {
   ) {
     guard capacity != 0 else { return nil }
     var shift: UInt64 = 9
-    var opened: KernelDumpInspection?
-    while shift <= 16, opened == nil {
+    while shift <= 16 {
       let blockBytes = UInt64(1) << shift
       shift += 1
       guard capacity % blockBytes == 0 else { continue }
       let blockCount = capacity / blockBytes
       let bufferBlocks = max(UInt64(1), min((UInt64(1) << 20) / blockBytes, blockCount))
-      let storage = UnsafeMutableRawBufferPointer.allocate(
-        byteCount: Int(bufferBlocks * blockBytes), alignment: 8)
-      defer { storage.deallocate() }
-      let read: (UInt64, UInt64) -> Bool = { block, blocks in
-        guard blocks <= bufferBlocks, block <= blockCount, blocks <= blockCount - block,
-          let base = storage.baseAddress
-        else { return false }
-        return bytes(block * blockBytes, UnsafeMutableRawBufferPointer(
-          start: base, count: Int(blocks * blockBytes)))
-      }
-      guard
-        let header = readKernelDumpHeader(
-          blockBytes: blockBytes, blockCount: blockCount, buffer: storage, read: read),
-        verifyKernelDump(header, buffer: storage, read: read)
-      else { continue }
-      var extents: [DumpExtent] = []
-      var offsets: [UInt64] = []
-      var payload: UInt64 = 0
-      var complete = true
-      for index in 0..<header.extentCount {
-        guard let extent = kernelDumpExtent(header, index: index, buffer: storage, read: read)
-        else {
-          complete = false
-          break
+      var opened = false
+      var openedHeader: KernelDumpHeader?
+      var openedExtents: [DumpExtent] = []
+      var openedOffsets: [UInt64] = []
+      do {
+        let storage = UnsafeMutableRawBufferPointer.allocate(
+          byteCount: Int(bufferBlocks * blockBytes), alignment: 8)
+        defer { storage.deallocate() }
+        let read: (UInt64, UInt64) -> Bool = { block, blocks in
+          guard blocks <= bufferBlocks, block <= blockCount, blocks <= blockCount - block,
+            let base = storage.baseAddress
+          else { return false }
+          return bytes(block * blockBytes, UnsafeMutableRawBufferPointer(
+            start: base, count: Int(blocks * blockBytes)))
         }
-        extents.append(extent)
-        offsets.append(payload)
-        payload += extent.bytes
+        guard
+          let header = readKernelDumpHeader(
+            blockBytes: blockBytes, blockCount: blockCount, buffer: storage, read: read),
+          verifyKernelDump(header, buffer: storage, read: read)
+        else { continue }
+        var extents: [DumpExtent] = []
+        var offsets: [UInt64] = []
+        var payload: UInt64 = 0
+        var complete = true
+        for index in 0..<header.extentCount {
+          guard let extent = kernelDumpExtent(header, index: index, buffer: storage, read: read)
+          else {
+            complete = false
+            break
+          }
+          extents.append(extent)
+          offsets.append(payload)
+          payload += extent.bytes
+        }
+        guard complete, payload == header.payloadBytes else { continue }
+        opened = true
+        openedHeader = header
+        openedExtents = extents
+        openedOffsets = offsets
       }
-      guard complete, payload == header.payloadBytes else { continue }
-      opened = KernelDumpInspection(
-        header: header, extents: extents, payloadOffsets: offsets, capacity: capacity,
-        blockBytes: blockBytes, bytes: bytes)
+      if opened, let header = openedHeader {
+        self.header = header
+        self.extents = openedExtents
+        self.payloadOffsets = openedOffsets
+        self.capacity = capacity
+        self.blockBytes = blockBytes
+        self.bytes = bytes
+        return
+      }
     }
-    guard let opened else { return nil }
-    self = opened
+    return nil
   }
 
   /// Render the dump's structure in one canonical line-oriented report: the
@@ -170,7 +184,9 @@ public struct KernelDumpInspection {
     while offset < count {
       let line = min(count - offset, 16)
       output += dumpInspectHex(base + offset) + ": "
-        + dumpInspectHexString(Int(line)) { start[Int(offset) + $0] } + "\n"
+        + dumpInspectHexString(Int(line)) {
+          start.load(fromByteOffset: Int(offset) + $0, as: UInt8.self)
+        } + "\n"
       offset += line
     }
     return output

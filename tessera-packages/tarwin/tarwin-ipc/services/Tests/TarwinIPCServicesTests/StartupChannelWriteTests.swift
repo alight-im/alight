@@ -49,8 +49,10 @@ final class StartupChannelFixture {
     pair.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
     sender.drain { _ in XCTFail() }
     receiver.drain { _ in XCTFail() }
-    for index in 0..<3 { XCTAssertEqual((headers + index).pointee.release(), .destroy) }
-    headers.deinitialize(count: 3)
+    for index in 0..<3 {
+      XCTAssertEqual((headers + index).pointee.release(), .destroy)
+      _ = (headers + index).move()
+    }
     headers.deallocate()
     lengths.deinitialize()
     lengths.deallocate()

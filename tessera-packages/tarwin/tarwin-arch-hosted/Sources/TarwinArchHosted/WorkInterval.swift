@@ -7,7 +7,9 @@ import Darwin
 /// Membership belongs to a thread, not to this owner: use `withMembership` on
 /// every thread participating in the interval. XNU requires a member thread
 /// for `start`, `update` and `finish`, preserves the exact repeatable-start
-/// ordering, and refuses work after cancellation. Times are nanoseconds in
+/// ordering, and refuses work after cancellation. The owner tracks its scoped
+/// memberships per thread so progress calls by a non-member fail before they
+/// enter XNU's invalid-call state. Times are nanoseconds in
 /// `HostClock.absoluteNanos()`'s `mach_absolute_time` epoch and are converted
 /// with the host clock's no-early deadline rounding.
 public final class HostWorkInterval: @unchecked Sendable {
@@ -37,8 +39,8 @@ public final class HostWorkInterval: @unchecked Sendable {
   }
 
   /// Joins the calling thread for exactly the duration of `body`, then leaves
-  /// in reverse membership order before returning or rethrowing. Nested
-  /// intervals therefore leave in the order XNU requires, and a thread cannot
+  /// before returning or rethrowing. Where XNU permits nested workgroups,
+  /// scoped bodies leave in the order it requires, and a thread cannot
   /// exit while still owning this interval's join token.
   public func withMembership<T>(_ body: () throws -> T) throws -> T {
     var token: th_workgroup_join_token_t?
@@ -56,6 +58,9 @@ public final class HostWorkInterval: @unchecked Sendable {
   /// future start in the Mach absolute-time clock. `deadlineNanos` must not
   /// precede `startNanos`; both are converted in the same epoch.
   public func start(startNanos: UInt64, deadlineNanos: UInt64) throws {
+    guard th_workgroup_interval_is_member(group) != 0 else {
+      throw HostError("work interval start", code: EPERM)
+    }
     guard deadlineNanos >= startNanos else {
       throw HostError("work interval start", code: EINVAL)
     }
@@ -67,6 +72,9 @@ public final class HostWorkInterval: @unchecked Sendable {
   /// Moves the current instance's deadline. XNU refuses an update before a
   /// start or after its finish, and refuses malformed timestamps itself.
   public func update(deadlineNanos: UInt64) throws {
+    guard th_workgroup_interval_is_member(group) != 0 else {
+      throw HostError("work interval update", code: EPERM)
+    }
     let result = th_workgroup_interval_update(group, clock.ticks(deadlineNanos))
     guard result == 0 else { throw HostError("work interval update", code: result) }
   }
@@ -74,6 +82,9 @@ public final class HostWorkInterval: @unchecked Sendable {
   /// Completes the current instance. The interval is repeatable: a later
   /// start begins the next instance without creating another workgroup.
   public func finish() throws {
+    guard th_workgroup_interval_is_member(group) != 0 else {
+      throw HostError("work interval finish", code: EPERM)
+    }
     let result = th_workgroup_interval_finish(group)
     guard result == 0 else { throw HostError("work interval finish", code: result) }
   }

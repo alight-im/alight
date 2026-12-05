@@ -1,6 +1,7 @@
 import Foundation
 import TarwinABI
 import TarwinMM
+import TarwinMMVirt
 import TarwinMemoryKernel
 import TarwinSyscall
 import XCTest
@@ -226,6 +227,57 @@ final class MemorySpaceBenchmarkTests: XCTestCase {
     let many = measureFaults(population: 4096)
     XCTAssertLessThan(many.fault, few.fault * 4 + 2000)
     XCTAssertLessThan(many.revoke, few.revoke * 4 + 2000)
+  }
+
+  /// Nanoseconds for one serialized fault lookup in an address space of
+  /// `mappings` separate mappings. The lookup may follow the mapping index;
+  /// it may never scan the mappings that do not cover the faulting address.
+  private func measureFaultLookup(mappings: Int) -> Double {
+    let host = Host(
+      objects: 4, pages: 16, pagesPerObject: mappings, processes: 2,
+      shares: 16, mappingsPerSpace: mappings + 4, publishes: false)
+    var client = Client(host)
+    let object = client.create(pages: UInt64(mappings)).first
+    let base: UInt64 = 0x800_0040_0000
+    for index in 0..<mappings {
+      // A page of guard space between mappings keeps each one its own record;
+      // the measured lookup must still find only the covering record.
+      let at = base + UInt64(index) * 2 * Host.pageSize
+      guard client.map(object, from: UInt64(index), pages: 1, at: at).status == 0 else {
+        XCTFail("the standing mappings could not be built: \(index)")
+        return .infinity
+      }
+    }
+    let target = base + UInt64(mappings - 1) * 2 * Host.pageSize
+    guard let map = client.process.pointee.initialMap,
+      case .mapping? = host.memory.pointee.faultLookup(at: target, in: map)
+    else {
+      XCTFail("the target mapping did not produce a fault snapshot")
+      return .infinity
+    }
+    let batches = 12
+    let rounds = 400
+    var best = UInt64.max
+    for _ in 0..<batches {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard case .mapping? = host.memory.pointee.faultLookup(at: target, in: map) else {
+          XCTFail("the target mapping was lost")
+          return .infinity
+        }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    print("mappings \(mappings): fault lookup \(Double(best) / Double(rounds)) ns")
+    return Double(best) / Double(rounds)
+  }
+
+  func testAFaultLookupCostsTheCoveringMappingNotEveryMapping() {
+    let few = measureFaultLookup(mappings: 64)
+    let many = measureFaultLookup(mappings: 4096)
+    // The index depth may add cache misses as the address space grows, never
+    // a multiple of the mapping count.
+    XCTAssertLessThan(many, few * 4 + 1000)
   }
 
   /// Nanoseconds for one freeze/thaw pair of a process with four resident

@@ -36,16 +36,18 @@ guard !data.isEmpty else {
   fail("the input is empty", 2)
 }
 guard
-  let inspection = KernelDumpInspection(capacity: UInt64(data.count)) { offset, into in
-    guard offset <= UInt64(data.count), UInt64(into.count) <= UInt64(data.count) - offset
-    else { return false }
-    if into.count != 0, let base = into.baseAddress {
-      data.copyBytes(
-        to: base.assumingMemoryBound(to: UInt8.self),
-        from: Int(offset)..<(Int(offset) + into.count))
-    }
-    return true
-  }
+  let inspection = KernelDumpInspection(
+    capacity: UInt64(data.count),
+    bytes: { offset, into in
+      guard offset <= UInt64(data.count), UInt64(into.count) <= UInt64(data.count) - offset
+      else { return false }
+      if into.count != 0, let base = into.baseAddress {
+        data.copyBytes(
+          to: base.assumingMemoryBound(to: UInt8.self),
+          from: Int(offset)..<(Int(offset) + into.count))
+      }
+      return true
+    })
 else {
   fail("not a whole committed kernel memory dump", 1)
 }

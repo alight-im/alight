@@ -14,19 +14,44 @@ root=$(CDPATH= cd -- "$here/.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
+compiler=${SWIFTC:-swiftc}
+queue=${TARWIN_SWIFTQ:-$(command -v swiftq 2>/dev/null || true)}
+if [ -z "$queue" ] && [ "${TARWIN_SCRIPT_QUEUE:-}" != yes ] && [ -z "${SWIFTQ_HELD:-}" ]; then
+  echo "swiftq is required for TarwinObject kernel-profile compilation" >&2
+  exit 2
+fi
+
+# Every compiler/SwiftPM admission goes through the machine-wide queue. When
+# the whole gate itself already holds a queue slot, nested admissions must use
+# the compiler directly rather than deadlocking behind their own client.
+run_swift() {
+  if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ] || [ -n "${SWIFTQ_HELD:-}" ]; then
+    nice -n 10 swift "$@"
+  else
+    "$queue" run nice -n 10 swift "$@"
+  fi
+}
+
+run_swiftc() {
+  if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ] || [ -n "${SWIFTQ_HELD:-}" ]; then
+    nice -n 10 "$compiler" "$@"
+  else
+    "$queue" run nice -n 10 "$compiler" "$@"
+  fi
+}
 
 if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
   tool=$TARWIN_KERNEL_CHECK_TOOL
 else
   scratch=${TARWIN_KERNEL_CHECK_SCRATCH:-$out/build}
-  nice -n 10 swift build -j 2 --package-path "$kcore" --scratch-path "$scratch" \
+  run_swift build -j 2 --package-path "$kcore" --scratch-path "$scratch" \
     --product tarwin-kernel-check >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
-  tool=$(swift build --package-path "$kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
+  tool=$(run_swift build --package-path "$kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
 fi
 
 embedded() { # target, further swiftc arguments...
   target=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target "$target" \
+  run_swiftc -wmo -parse-as-library -target "$target" \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -module-name TarwinObject "$@" "$root"/Sources/TarwinObject/*.swift

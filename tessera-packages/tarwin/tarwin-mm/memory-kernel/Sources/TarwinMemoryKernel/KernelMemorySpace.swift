@@ -4,6 +4,7 @@ import TarwinABI
 import TarwinCallKernel
 import TarwinMM
 import TarwinMMCalls
+import TarwinMMVirt
 import TarwinObject
 import TarwinSync
 import TarwinSyscall
@@ -951,6 +952,26 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       }
     }
     return known && complete
+  }
+
+  /// The exact section 13.5 mapping and backing snapshot of one user address,
+  /// taken in the memory owner's serialization for the virtual-memory fault
+  /// coordinator. The answer joins the live address-space mapping, guard
+  /// classification and mapping epoch with the object space's typed backing
+  /// identity in one instant; nil only when `map` names no live address space
+  /// or the caller is not a thread that may sleep. A fault transaction that
+  /// leaves the lock for backing I/O must plan from this snapshot rather than
+  /// from independent mapping and backing reads taken at different times.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func faultLookup(at address: UInt64, in map: UInt64) -> VirtMappingLookup? {
+    let lookup: VirtMappingLookup?? = serialized {
+      guard let slot = slot(ofAddressSpace: map) else { return nil }
+      return unsafe virtMemoryFaultLookup(
+        at: address, in: spaces[slot], objects: composition.pointee.objects)
+    }
+    return lookup ?? nil
   }
 
   /// Section 13.5: resolve a page fault taken by a thread of the process

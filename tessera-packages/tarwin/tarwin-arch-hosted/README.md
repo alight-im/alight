@@ -161,13 +161,16 @@ owns one `os_workgroup_interval_t` in the Mach absolute-time clock, converts
 Tarwin nanosecond start and deadline values with the same no-early rounding
 as host timers, and does not make its creator a member implicitly. Membership
 is scoped per thread through `withMembership`: joining and leaving are exact
-and nest in reverse order even when the body throws, so a thread cannot exit
-with a live join token. An interval start timestamp is when that instance
+even when the body throws, so a thread cannot exit with a live join token.
+Where XNU permits nested workgroups, scoped bodies naturally leave in reverse
+order. An interval start timestamp is when that instance
 began, normally now or the recent past rather than a future period boundary.
-`start`, `update` and `finish` call XNU directly and
-surface its ordering refusals: a second start before finish, an update or
-finish outside the current instance, a malformed interval and work after
-cancellation all fail rather than being hidden by the wrapper. Intervals are
+`start`, `update` and `finish` are member-only operations: the owner tracks
+its scoped memberships per thread and rejects a non-member before entering
+XNU's invalid-call state, then calls XNU directly and surfaces its ordering
+refusals. A second start before finish, an update or finish outside the
+current instance, a malformed interval and work after cancellation all fail
+rather than being hidden by the wrapper. Intervals are
 repeatable, cancellation is permanent and destruction cancels before the last
 object reference is released. Linux has no kernel work interval object, so
 construction fails closed there rather than pretending a thread attribute is
