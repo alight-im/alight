@@ -4,6 +4,8 @@
 // the mechanism, or an existing executable shell diagnostic such as the QEMU
 // integration checks. `relatedCases` is traceability back to the acceptance
 // catalog; it never turns a hosted unit test into on-target acceptance evidence.
+// Harness-suite entries validate the conformance controller and evidence
+// harness itself, so they deliberately carry no acceptance-case traceability.
 enum HostSuiteRequirement: String, Equatable, Sendable {
   case apple
   case metal
@@ -94,7 +96,7 @@ struct HostSuiteEntry: Equatable, Sendable {
 let hostSuiteNames = [
   "objects-ipc", "system-calls", "scheduling", "memory", "allocator",
   "loader-signing", "security", "devices", "gpu", "storage", "network", "hypervisor",
-  "power", "boot-update", "probes", "platform", "limits", "scale",
+  "power", "boot-update", "probes", "platform", "limits", "scale", "harness",
 ]
 
 private let objectCases = ["objects.types-rights-signals", "objects.handle-lifetime"]
@@ -202,6 +204,24 @@ private let limitCases = [
 ]
 
 let hostSuiteEntries: [HostSuiteEntry] = [
+  HostSuiteEntry(
+    "harness.acceptance", suite: "harness", package: "conformance",
+    filter: "AcceptanceTests", relatedCases: []),
+  HostSuiteEntry(
+    "harness.host-suites", suite: "harness", package: "conformance",
+    filter: "HostSuitesTests", relatedCases: []),
+  HostSuiteEntry(
+    "harness.guest-evidence", suite: "harness", package: "conformance",
+    filter: "GuestEvidenceTests", relatedCases: []),
+  HostSuiteEntry(
+    "harness.process-control", suite: "harness", package: "conformance",
+    filter: "ProcessControlTests", relatedCases: []),
+  HostSuiteEntry(
+    "harness.qemu-matrix", suite: "harness", package: "conformance",
+    filter: "QemuMatrixTests", relatedCases: []),
+  HostSuiteEntry(
+    "harness.qemu-suite-adapter", suite: "harness", package: "conformance",
+    filter: "QemuSuiteAdapterTests", relatedCases: []),
   HostSuiteEntry(
     "conformance.objects", suite: "objects-ipc", package: "conformance",
     filter: "ObjectConformanceTests", relatedCases: objectCases),

@@ -181,10 +181,11 @@ final class VirtSwapHandoffTests: XCTestCase {
 
   /// A thirty-three-consumer fan-out is too large for one revocation quantum:
   /// the first batch drains exactly 32 consumers, blocks truthfully and
-  /// converts nothing while the transfer stays open; the second quantum
-  /// resumes the cursor, revokes the last consumer, converts the block and
-  /// closes the compressed backing epoch.
-  func testSwapBatchDrainsLargeFanoutAcrossBoundedQuantaBeforeConversion() {
+  /// converts nothing, then cancels its incomplete transfer so backing
+  /// admission reopens. A consumer admitted before the second quantum is not
+  /// hidden by the abandoned scan: the fresh transfer revokes it together
+  /// with the survivor, converts the block and closes the backing epoch.
+  func testSwapBatchCancelsLargeFanoutQuantumAndReopensAdmission() {
     withColdCompressedFixture { space, pool, ledger, object, key, scratch, nonceScratch in
       guard let backingBefore = space.backingIdentity(of: object, page: 0)
       else { return XCTFail("backing before") }
@@ -222,11 +223,17 @@ final class VirtSwapHandoffTests: XCTestCase {
         XCTAssertEqual(firstQuantum.base.failed, 0)
         XCTAssertEqual(firstQuantum.blocked, 1)
         XCTAssertEqual(firstQuantum.transferFinishRefusals, 0)
+        XCTAssertEqual(firstQuantum.incompleteTransferCancellations, 1)
+        XCTAssertEqual(firstQuantum.cancellationRefusals, 0)
         XCTAssertEqual(invalidated, 32)
         XCTAssertEqual(space.pageSwapped(object, page: 0), false)
         XCTAssertEqual(director.handoffs.snapshot(of: identity)?.consumers, 1)
-        XCTAssertEqual(
-          director.handoffs.snapshot(of: identity)?.state, .transferRequested)
+        XCTAssertEqual(director.handoffs.snapshot(of: identity)?.state, .open)
+        XCTAssertTrue(
+          admitSwapTranslation(
+            director, identity: identity, consumer: .cpu(addressSpace: 999),
+            virtualAddress: 0x99_000))
+        XCTAssertEqual(director.handoffs.snapshot(of: identity)?.consumers, 2)
 
         let secondQuantum = image.withUnsafeMutableBufferPointer { imageBuffer in
           executeVirtSwapBatch(
@@ -245,7 +252,9 @@ final class VirtSwapHandoffTests: XCTestCase {
         XCTAssertEqual(secondQuantum.base.failed, 0)
         XCTAssertEqual(secondQuantum.blocked, 0)
         XCTAssertEqual(secondQuantum.transferFinishRefusals, 0)
-        XCTAssertEqual(invalidated, 33)
+        XCTAssertEqual(secondQuantum.incompleteTransferCancellations, 0)
+        XCTAssertEqual(secondQuantum.cancellationRefusals, 0)
+        XCTAssertEqual(invalidated, 34)
         XCTAssertEqual(space.pageSwapped(object, page: 0), true)
         XCTAssertNil(director.handoffs.snapshot(of: identity))
         XCTAssertEqual(director.shares.activeCount(), 0)
@@ -348,9 +357,10 @@ final class VirtSwapHandoffTests: XCTestCase {
   }
 
   /// Victim-rung evidence preserves a large-fanout blocked quantum exactly:
-  /// the first rung revokes one bounded batch and produces nothing without
-  /// masquerading as repeated-victim zero progress, while the next serialized
-  /// rung resumes the still-open transfer and completes the conversion.
+  /// the first rung revokes one bounded batch, produces nothing without
+  /// masquerading as repeated-victim zero progress and cancels the incomplete
+  /// transfer before returning; the next serialized rung starts from the
+  /// consumers then honestly published and completes the conversion.
   func testVirtSwapVictimRungPropagatesBlockedFanoutEvidence() {
     withColdCompressedFixture { space, pool, ledger, object, key, scratch, nonceScratch in
       guard let backingBefore = space.backingIdentity(of: object, page: 0)
@@ -402,11 +412,12 @@ final class VirtSwapHandoffTests: XCTestCase {
           XCTAssertEqual(first.swapped, 0)
           XCTAssertEqual(first.blocked, 1)
           XCTAssertEqual(first.transferFinishRefusals, 0)
+          XCTAssertEqual(first.incompleteTransferCancellations, 1)
+          XCTAssertEqual(first.cancellationRefusals, 0)
           XCTAssertFalse(first.victimRepeated)
           XCTAssertEqual(invalidated, 32)
           XCTAssertEqual(space.pageSwapped(object, page: 0), false)
-          XCTAssertEqual(
-            director.handoffs.snapshot(of: identity)?.state, .transferRequested)
+          XCTAssertEqual(director.handoffs.snapshot(of: identity)?.state, .open)
 
           let second = image.withUnsafeMutableBufferPointer { imageBuffer in
             executeVirtSwapVictimRung(

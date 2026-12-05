@@ -572,6 +572,44 @@ final class WalkerTests: XCTestCase {
         mode: 0, packedConfiguration: 0, rootIntermediateAddress: 0x1000))
   }
 
+  func testStageOneDescriptionsRejectUnalignedRootsBeforeWalking() {
+    let arm4K = NestedStageOneDescription.arm(
+      configuration: ArmStageOneConfiguration(granuleShift: 12),
+      rootIntermediateAddress: 0x1000)
+    let arm16K = NestedStageOneDescription.arm(
+      configuration: ArmStageOneConfiguration(granuleShift: 14),
+      rootIntermediateAddress: 0x4000)
+    XCTAssertNotNil(
+      NestedStageOneDescription(
+        mode: arm4K.mode, packedConfiguration: arm4K.packedConfiguration,
+        rootIntermediateAddress: 0x1000))
+    XCTAssertNotNil(
+      NestedStageOneDescription(
+        mode: arm16K.mode, packedConfiguration: arm16K.packedConfiguration,
+        rootIntermediateAddress: 0x4000))
+    XCTAssertNil(
+      NestedStageOneDescription(
+        mode: arm16K.mode, packedConfiguration: arm16K.packedConfiguration,
+        rootIntermediateAddress: 0x1000),
+      "a 16 KiB granule root cannot be merely 4 KiB aligned")
+
+    for description in [
+      NestedStageOneDescription.x64(
+        configuration: X64StageOneConfiguration(), rootIntermediateAddress: 0x1000),
+      NestedStageOneDescription.rv64(
+        configuration: RVStageOneConfiguration(), rootIntermediateAddress: 0x1000),
+    ] {
+      XCTAssertNil(
+        NestedStageOneDescription(
+          mode: description.mode, packedConfiguration: description.packedConfiguration,
+          rootIntermediateAddress: 0x801))
+      XCTAssertNotNil(
+        NestedStageOneDescription(
+          mode: description.mode, packedConfiguration: description.packedConfiguration,
+          rootIntermediateAddress: 0x1000))
+    }
+  }
+
   func testRVPBMTMetadataDoesNotBecomePhysicalAddressOrFaultTranslation() {
     for pbmt in [UInt64(1), 2] {
       let (memory, stage2) = makeIdentityMachine()
