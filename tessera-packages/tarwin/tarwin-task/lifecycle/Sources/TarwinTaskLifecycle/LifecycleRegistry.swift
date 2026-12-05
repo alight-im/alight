@@ -64,7 +64,8 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   var standing: ProcessStanding? = nil
   /// Standing kicks are level state, not events: one queued bit per record
   /// collapses any number of kicks because the worker rereads the current
-  /// standing when it runs. The intrusive chain needs no allocation.
+  /// standing when it runs. The intrusive FIFO needs no allocation, and
+  /// newly arriving work cannot pass kicks already waiting in it.
   var standingQueued = false
   var nextStanding = -1
   /// A job-footprint refusal is also level-state work: one queued bit per
@@ -221,7 +222,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   var memorySlotIndex: IntrusiveTree<LifecycleAddressNode>
   private var freeHead = -1
   var standingHead = -1
+  var standingTail = -1
   var footprintViolationHead = -1
+  var footprintViolationTail = -1
   private var terminationHead = -1
   private var terminationTail = -1
   private var memoryReleaseRetryHead = -1
@@ -489,9 +492,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     // so a freeze or policy change that races admission is the state that
     // is published.
     if !(unsafe records[slot].standingQueued) {
-      unsafe records[slot].standingQueued = true
-      unsafe records[slot].nextStanding = standingHead
-      standingHead = slot
+      queueStandingLocked(slot: slot)
     }
     gate.unlock()
     liveCount.wrappingAdd(1, ordering: .releasing)
@@ -699,6 +700,22 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return unsafe applyCurrentStanding(of: token, process: process, tasks: tasks)
   }
 
+  /// Append one standing synchronization under `gate`. The chain is FIFO so
+  /// a kick rearmed by the work the worker is currently applying cannot pass
+  /// processes that were already waiting when the bounded pass began.
+  // Invariant: `slot` is a live record and `gate` is held.
+  @_semantics("tarwin.context.any")
+  mutating func queueStandingLocked(slot: Int) {
+    unsafe records[slot].standingQueued = true
+    unsafe records[slot].nextStanding = -1
+    if standingTail == -1 {
+      standingHead = slot
+    } else {
+      unsafe records[standingTail].nextStanding = slot
+    }
+    standingTail = slot
+  }
+
   /// Queue one standing synchronization for `process`. Callable from the
   /// task space's any-context kick path: it takes only the registry spin
   /// lock, costs a koid-index lookup, allocates nothing and collapses repeated
@@ -715,9 +732,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard let slot = index.find(koid), unsafe records[slot].state == LifecycleProcessRecord.live
     else { return false }
     if !(unsafe records[slot].standingQueued) {
-      unsafe records[slot].standingQueued = true
-      unsafe records[slot].nextStanding = standingHead
-      standingHead = slot
+      queueStandingLocked(slot: slot)
     }
     return true
   }
@@ -734,6 +749,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     while standingHead != -1 {
       let slot = standingHead
       standingHead = unsafe records[slot].nextStanding
+      if standingHead == -1 { standingTail = -1 }
       let live = unsafe records[slot].state == LifecycleProcessRecord.live
       unsafe records[slot].standingQueued = false
       unsafe records[slot].nextStanding = -1
@@ -767,8 +783,13 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     // precisely one queued current-generation violation.
     if !(unsafe records[slot].footprintViolationQueued) {
       unsafe records[slot].footprintViolationQueued = true
-      unsafe records[slot].nextFootprintViolation = footprintViolationHead
-      footprintViolationHead = slot
+      unsafe records[slot].nextFootprintViolation = -1
+      if footprintViolationTail == -1 {
+        footprintViolationHead = slot
+      } else {
+        unsafe records[footprintViolationTail].nextFootprintViolation = slot
+      }
+      footprintViolationTail = slot
     }
     unsafe records[slot].footprintViolationGeneration = generation
   }
@@ -784,6 +805,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     while footprintViolationHead != -1 {
       let slot = footprintViolationHead
       footprintViolationHead = unsafe records[slot].nextFootprintViolation
+      if footprintViolationHead == -1 { footprintViolationTail = -1 }
       let expected = unsafe records[slot].footprintViolationGeneration
       unsafe records[slot].footprintViolationQueued = false
       unsafe records[slot].footprintViolationGeneration = 0

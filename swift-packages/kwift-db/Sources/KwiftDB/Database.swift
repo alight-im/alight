@@ -156,15 +156,15 @@ public actor Database: DatabaseSession {
   ///
   /// Collections are logical namespaces. Their keys share the document prefix
   /// and remain disjoint from catalog, index, and synchronization records.
-  public func collection(named name: String) -> DocumentCollection {
+  public nonisolated func collection(named name: String) -> DocumentCollection {
     DocumentCollection(session: self, name: name)
   }
 
   /// Creates the catalog and query API for this database.
-  public func tables() -> TableCatalog { TableCatalog(session: self) }
+  public nonisolated func tables() -> TableCatalog { TableCatalog(session: self) }
 
   /// Creates the durable stream API for this database.
-  public func streams() -> DurableStreams { DurableStreams(session: self) }
+  public nonisolated func streams() -> DurableStreams { DurableStreams(session: self) }
 
   /// Runs a database operation against a repeatable, locally buffered view.
   ///

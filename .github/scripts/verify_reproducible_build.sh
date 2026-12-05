@@ -126,8 +126,16 @@ trap 'rm -rf "$work"' EXIT
 # artifact. The macOS linker otherwise adds a fresh random LC_UUID to every
 # link, so even bit-identical code and data would hash differently there.
 linker_args=(-Xlinker -S)
+build_args=()
 if [ "$(uname -s)" = Darwin ]; then
     linker_args+=(-Xlinker -no_uuid)
+elif [ "$(uname -s)" = Linux ]; then
+    # A Linux machine does not carry the Swift release container's private
+    # standard-library installation merely because it can run a downloaded
+    # command-line tool. Link that standard library statically into the
+    # artifact being verified and published rather than making the download
+    # depend on a machine-local toolchain installation.
+    build_args+=(--static-swift-stdlib)
 fi
 
 built_hash=
@@ -184,7 +192,8 @@ build_in_export() {
     )
 
     (cd "$tree/$package" && env -i "${build_environment[@]}" \
-        swift build -c release --product "$product" "${linker_args[@]}")
+        swift build -c release --product "$product" \
+        ${build_args[@]+"${build_args[@]}"} "${linker_args[@]}")
     binpath=$(cd "$tree/$package" && env -i "${build_environment[@]}" \
         swift build -c release --show-bin-path)
     bin="$binpath/$product"

@@ -444,7 +444,7 @@ public actor Replica {
     await beginTurn()
     defer { endTurn() }
     try await ensureLoaded()
-    return await database.tables()
+    return database.tables()
   }
 
   /// Reconciles a subscribed `List(Document)` into a local named table.
@@ -464,7 +464,7 @@ public actor Replica {
     guard let source = lastResults[query], case .list(let sourceRows) = source else {
       throw KwiftDBError.table("subscribed query is not a ready List(Document)")
     }
-    let localCatalog = await database.tables()
+    let localCatalog = database.tables()
     guard let currentTable = try await localCatalog.table(named: tableName) else {
       throw KwiftDBError.table("local mirror table does not exist: \(tableName)")
     }
