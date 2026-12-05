@@ -47,6 +47,7 @@ let package = Package(
       dependencies: [
         "TarwinPackaging",
         .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinImage", package: "tarwin-image"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
         .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
       ]),

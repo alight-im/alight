@@ -503,6 +503,19 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "HostedConformanceTests", relatedCases: syscallCases + deviceCases,
     additionalSuites: ["devices"], requirements: [.apple]),
   HostSuiteEntry(
+    "integration.tarwind-kernel", suite: "system-calls", package: "../tessera/build/tarwin-hosted",
+    filter: "TarwindKernelTests",
+    relatedCases: objectCases + syscallCases + [
+      "ipc.port", "ipc.cancel", "sched.precedence-starvation", "sched.deadline-admission-budget",
+      "sched.inheritance-donation", "memory.cow", "memory.compression-swap", "memory.purge-jetsam",
+      "storage.trfs-format-reference", "net.filters", "loader.page-integrity", "loader.image-integrity",
+      "security.capability-only",
+    ],
+    additionalSuites: [
+      "objects-ipc", "scheduling", "memory", "storage", "network", "loader-signing", "security",
+    ],
+    requirements: [.apple]),
+  HostSuiteEntry(
     "platform.arch-hosted-machine", suite: "platform", package: "tarwin-arch-hosted",
     filter: "TarwinArchHostedMachineTests", relatedCases: platformCases + ["limits.numa-nodes"],
     additionalSuites: ["scheduling", "limits"]),

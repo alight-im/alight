@@ -363,6 +363,42 @@ private func sectionBytes(_ image: [UInt8], named wanted: String) -> [UInt8]? {
     #expect(UInt16(symbols[48 + 6]) | UInt16(symbols[48 + 7]) << 8 == UInt16(rodataHeader.index))
   }
 
+  /// Non-loaded native metadata is signed artifact evidence, never memory:
+  /// the converter carries the exact bytes in TVISA inventory order and the
+  /// output's own consumer proof admits them.
+  @Test func nativeNonLoadedMetadataIsCarriedExactly() throws {
+    var input = StaticLink(architecture: .x64)
+    input.metadataSections = [
+      (".tirdeps", [1, 2, 3]),
+      (".tirbridge", [4, 5]),
+      (".tirrt", [6, 7, 8, 9]),
+    ]
+    var described = metadata(.x64)
+    described.role = .systemFramework
+    let image = try linkKernelImage(input.bytes(), architecture: .x64, metadata: described)
+    for (name, bytes) in input.metadataSections {
+      let header = try #require(sectionHeader(image.bytes, named: name))
+      #expect(header.type == 1 && header.flags == 0 && header.address == 0)
+      #expect(sectionBytes(image.bytes, named: name) == bytes)
+    }
+    let deps = try #require(sectionHeader(image.bytes, named: ".tirdeps"))
+    let bridge = try #require(sectionHeader(image.bytes, named: ".tirbridge"))
+    let runtime = try #require(sectionHeader(image.bytes, named: ".tirrt"))
+    #expect(deps.index < bridge.index && bridge.index < runtime.index)
+  }
+
+  /// The export container is a pair: a string table without its symbol table
+  /// cannot be silently dropped as if no export contract existed.
+  @Test func dynamicStringsWithoutSymbolsRefuseTheLink() {
+    var input = StaticLink(architecture: .x64)
+    input.dynamicStringBytes = [0]
+    var described = metadata(.x64)
+    described.role = .systemFramework
+    #expect(throws: KernelLinkError.metadata("the native dynamic symbol table is malformed")) {
+      try linkKernelImage(input.bytes(), architecture: .x64, metadata: described)
+    }
+  }
+
   /// Empty input dynamic tables carry no export contract at all. They remain
   /// linker apparatus the conversion drops, whether the role exports or not.
   @Test func emptyDynamicTablesAreDropped() throws {

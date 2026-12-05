@@ -300,6 +300,8 @@ final class CypressTests: XCTestCase {
 
   func testAMultiFingerTapInAButtonZoneIsNotAWiredClick() throws {
     var decoder = PS2CypressDecoder(info: info())
+    let tapOnly = report(feed(&decoder, one(x: 1000, y: 800, pressure: 144, tap: true)))
+    XCTAssertEqual(tapOnly[14], 0)
     let tapped = report(feed(&decoder, one(x: 1000, y: 800, pressure: 144, buttons: 3, tap: true)))
     XCTAssertEqual(tapped[13], 1)
     XCTAssertEqual(tapped[14], 2)

@@ -1643,6 +1643,14 @@ if [ "$(uname -s)" = Darwin ] && ! have_swiftq; then
 elif [ "$(uname -s)" = Darwin ]; then
     run_swiftq swift test --package-path "$root/conformance/tarwind-hosted" \
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
+    # The sibling tarwin-hosted package is the production user-mode kernel,
+    # not a conformance composition: its target boots Tarwind and drives the
+    # launch, pager, memory, object, IPC, scheduling, storage, network,
+    # signing and diagnostics paths through the hosted machine and real
+    # providers. Run it beside the composition checks so this root gate
+    # exercises the user-mode kernel itself rather than only its wiring.
+    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-hosted" \
+        --scratch-path "$out/hosted-tarwind-kernel" --filter TarwindKernelTests
     run_script "$root/conformance/hosted-e2e/check.sh"
     # User-mode client integration: LibTessera's native surface runs every
     # domain against the production kernel providers and wire transport rather

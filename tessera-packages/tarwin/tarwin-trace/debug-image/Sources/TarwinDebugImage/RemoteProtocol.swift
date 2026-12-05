@@ -560,7 +560,7 @@ public func handleDebugPacket(
     finishSimpleReply(wrote ? 1 : 2, send)
     return .replied
   }
-  if command == 109 || command == 77 {  // m or M
+  if command == 109 || command == 77 || command == 120 {  // m, M or x
     let address = scanHex(n, get, 1)
     if !address.valid || address.next >= n || get(address.next) != 44 {  // ,
       finishSimpleReply(2, send)
@@ -573,7 +573,7 @@ public func handleDebugPacket(
       finishSimpleReply(2, send)
       return .replied
     }
-    if command == 109 {
+    if command == 109 || command == 120 {
       if length.next != n {
         finishSimpleReply(2, send)
         return .replied
@@ -594,9 +594,19 @@ public func handleDebugPacket(
       var out = Reply()
       send(36)
       offset = 0
-      while offset < length.value {
-        out.hex(chunk[Int(offset)], send)
-        offset += 1
+      if command == 120 {
+        // The binary read carries each memory byte once, with the protocol's
+        // own output escape in place of the hexadecimal doubling of 'm'. The
+        // wire content is otherwise exactly the read the hex form performs.
+        while offset < length.value {
+          replyEscapedByte(&out, chunk[Int(offset)], send)
+          offset += 1
+        }
+      } else {
+        while offset < length.value {
+          out.hex(chunk[Int(offset)], send)
+          offset += 1
+        }
       }
       out.finish(send)
       return .replied

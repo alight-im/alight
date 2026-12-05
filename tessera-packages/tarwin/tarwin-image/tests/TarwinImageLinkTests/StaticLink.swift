@@ -31,6 +31,8 @@ struct StaticLink {
   var extraSection: (name: String, flags: UInt64)? = nil
   var extraSectionType: UInt32 = 1
   var extraSectionContent: [UInt8]? = nil
+  /// Additional non-loaded metadata input sections.
+  var metadataSections: [(name: String, content: [UInt8])] = []
   /// Native dynamic export input sections. The linker input carries them as
   /// allocated sections; the image converter retargets and unloads them.
   var dynamicSymbolBytes: [UInt8]? = nil
@@ -137,6 +139,9 @@ struct StaticLink {
         extraSection.name, type: extraSectionType, flags: extraSection.flags,
         address: extraSectionAddress ?? dynamicAt + 4 * page,
         content: extraSectionContent ?? [1, 2, 3, 4])
+    }
+    for metadata in metadataSections {
+      add(metadata.name, type: 1, flags: 0, address: 0, content: metadata.content, alignment: 1)
     }
     var table: [UInt8] = []
     for relocation in effectiveRelocations {

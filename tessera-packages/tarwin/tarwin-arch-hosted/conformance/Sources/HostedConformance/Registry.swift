@@ -59,7 +59,9 @@ public func hostedSuites() -> [HostedSuite] {
       cases: powerCases()),
     HostedSuite(
       name: HostedSuiteName.bootUpdate,
-      cases: bootUpdateCases() + [makeBootSoftRebootCase(), makeBootLiveUpdateCase()]),
+      cases: bootUpdateCases() + [
+        makeBootRecoveryCase(), makeBootSoftRebootCase(), makeBootLiveUpdateCase(),
+      ]),
     HostedSuite(
       name: HostedSuiteName.devices,
       cases: deviceCases()),

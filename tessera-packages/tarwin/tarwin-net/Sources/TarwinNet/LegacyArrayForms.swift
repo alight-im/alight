@@ -1046,14 +1046,20 @@ final class MultipathTokenRegistry {
   func contains(_ token: UInt32) -> Bool { withCounts { $0.contains(token) } }
 }
 
-/// The accept queue of a worker while it still allocates: it owns and
-/// grows its storage. Every operation is `AcceptList`'s.
+/// The accept queue of a worker while it still allocates: it owns its
+/// storage. Tests may let it grow; the worker sizes it once at connection-table
+/// capacity because every waiting promotion occupies one of those slots. Every
+/// operation is `AcceptList`'s.
 struct AcceptQueue {
   private var words: [UInt64]
+  private let grows: Bool
 
-  init() {
-    words = [UInt64](repeating: 0, count: AcceptList.storageWords(capacity: 16)!)
-    words.withUnsafeMutableBufferPointer { _ = AcceptList(formatting: $0, capacity: 16)! }
+  init(capacity: Int = 16, grows: Bool = true) {
+    guard let needed = AcceptList.storageWords(capacity: capacity)
+    else { preconditionFailure("accept queue capacity out of range") }
+    self.grows = grows
+    words = [UInt64](repeating: 0, count: needed)
+    words.withUnsafeMutableBufferPointer { _ = AcceptList(formatting: $0, capacity: capacity)! }
   }
 
   private mutating func withList<R>(_ body: (AcceptList) -> R) -> R {
@@ -1088,8 +1094,10 @@ struct AcceptQueue {
     }
   }
 
-  mutating func append(connection: UInt64, listener: UInt64) {
-    if withList({ $0.append(connection: connection, listener: listener) }) { return }
+  @discardableResult
+  mutating func append(connection: UInt64, listener: UInt64) -> Bool {
+    if withList({ $0.append(connection: connection, listener: listener) }) { return true }
+    guard grows else { return false }
     let capacity = withList { $0.capacity } * 2
     var larger = [UInt64](repeating: 0, count: AcceptList.storageWords(capacity: capacity)!)
     larger.withUnsafeMutableBufferPointer { storage in
@@ -1099,6 +1107,7 @@ struct AcceptQueue {
       precondition(moved && appended, "a doubled accept list holds every stream plus one")
     }
     words = larger
+    return true
   }
 
   mutating func take(listener: UInt64) -> UInt64? { withList { $0.take(listener: listener) } }

@@ -103,6 +103,10 @@ public final class NetPump {
   /// which is the only correct re-entry: demux, reassembly and listener
   /// scan all apply to looped traffic exactly as to wire traffic.
   private var loopbackQueue: [[UInt8]] = []
+  /// First undrained frame in `loopbackQueue`. The head cursor keeps a drain
+  /// proportional to the frames drained; removing the head of an array would
+  /// shift every frame behind it and make the same pass quadratic.
+  private var loopbackHead = 0
   /// Registered UDP mailboxes by koid. Input demux indexes them by
   /// family+destination port: a packet never scans unrelated endpoints,
   /// while the per-key registration-order array preserves overlapping-bind
@@ -2406,7 +2410,7 @@ public final class NetPump {
 
   /// True when looped frames wait for reinjection — the loop-pass drain
   /// condition.
-  public var loopbackPending: Bool { !loopbackQueue.isEmpty }
+  public var loopbackPending: Bool { loopbackHead < loopbackQueue.count }
 
   /// Queue one frame for loopback reinjection. Composition calls this
   /// instead of ring publication whenever the egress interface is
@@ -2436,11 +2440,12 @@ public final class NetPump {
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> Int {
     var count = 0
-    while !loopbackQueue.isEmpty {
+    while loopbackHead < loopbackQueue.count {
       // One frame per inputWire call; egress produced mid-drain requeues
       // at the tail and is picked up by this same loop when composition
       // routes it here — recursion bounded by the wire's own logic.
-      let frame = loopbackQueue.removeFirst()
+      let frame = loopbackQueue[loopbackHead]
+      loopbackHead += 1
       // Interface packet-filter hooks sit outside transport demux. A false
       // verdict consumes the looped interface unit without feeding the wire
       // chain; redirect side effects belong to the composition closure.
@@ -2453,6 +2458,8 @@ public final class NetPump {
         icmp6ErrorSource: icmp6ErrorSource, endpointFilter: endpointFilter)
       count += 1
     }
+    loopbackQueue.removeAll(keepingCapacity: true)
+    loopbackHead = 0
     return count
   }
 
