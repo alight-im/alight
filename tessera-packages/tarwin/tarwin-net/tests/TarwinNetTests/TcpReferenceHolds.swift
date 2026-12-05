@@ -211,39 +211,6 @@ final class TcpReferenceHoldsTests: XCTestCase {
     }
   }
 
-  /// The growing form the connection uses takes every source and gives
-  /// back the storage of withdrawn ones when it grows.
-  func testTheGrowingQueueTakesEverySource() {
-    var queue = TcpReferenceHoldQueue()
-    XCTAssertTrue(queue.isEmpty)
-    XCTAssertFalse(queue.holds(1))
-    XCTAssertFalse(queue.withdraw(1))
-    XCTAssertFalse(queue.acknowledge(source: 1, bytes: 1))
-    for source in 1...200 as ClosedRange<UInt64> {
-      XCTAssertTrue(queue.append(source: source, bytes: 10))
-    }
-    XCTAssertFalse(queue.append(source: 77, bytes: 10))
-    XCTAssertEqual(queue.count, 200)
-    for source in stride(from: 2, through: 200, by: 2) as StrideThrough<UInt64> {
-      XCTAssertTrue(queue.withdraw(source))
-    }
-    for source in 201...400 as ClosedRange<UInt64> {
-      XCTAssertTrue(queue.append(source: source, bytes: 10))
-    }
-    var seen: [UInt64] = []
-    queue.each { seen.append($0) }
-    XCTAssertEqual(seen, Array(stride(from: 1, through: 199, by: 2)) + Array(201...400))
-    for source in seen {
-      XCTAssertFalse(queue.acknowledge(source: source, bytes: 9))
-      XCTAssertTrue(queue.acknowledge(source: source, bytes: 1))
-    }
-    XCTAssertTrue(queue.isEmpty)
-    XCTAssertTrue(queue.append(source: 5, bytes: 1))
-    queue.removeAll()
-    XCTAssertTrue(queue.isEmpty)
-    XCTAssertFalse(queue.holds(5))
-  }
-
   /// Giving, acknowledging and withdrawing a source cost the same however
   /// many sources are held: a withdrawal finds its source without reading
   /// the others.

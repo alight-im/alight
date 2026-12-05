@@ -494,7 +494,11 @@ its oldest undrained entry only when the owner stops draining, NET-104).
 `TcpConnection`'s receive half is the first connection member on slab
 storage (`TcpReceiveSlab`: `TcpReassembly` over memory fixed at creation,
 reformed in place when the handshake answers scaling and base; the hosted
-array-owning window remains a test bridge, NET-105).
+array-owning window remains a test bridge, NET-105). Its reference holds
+are the second (`TcpReferenceHoldSlab`: `TcpReferenceHolds` over words
+fixed at creation at the layout's own capacity, never grown; a full table
+refuses a further referenced write and the send path copies, exactly the
+backpressure the owner-supplied layout means, NET-106).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

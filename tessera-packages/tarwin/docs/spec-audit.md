@@ -1,4 +1,73 @@
 # Tarwin specification audit
+Round 118, first increment, at 16282: fold the Tarwin-affecting landed
+changes of 16205 to 16282. They are 16205 (image-instance attachment
+ownership in loader memory; sections 7, 13 and 25), 16206 (tvmm fails
+closed for macOS-only unsupported machine controls; section 24), 16208
+(first-user entry probes registered in host conformance, with controlled
+process-group cleanup; sections 10 and 34), 16209 (scheduler timer
+interrupts routed through deep comparator ownership; sections 12 and
+17), 16211 (exact TVISA parity with the hosted hardware model; sections
+23 and 34), 16213 (hosted boot entropy drawn from the machine
+instruction; section 5), 16217 (reproducible train package archives;
+section 29), 16218 (the KernelRwLock wake chain proved under real
+concurrency; sections 15 and 34), 16219 (the rv64 hard-lockup counter
+overflow interrupt probe; sections 28, 30 and 34), 16227 (KMetal command
+buffers with validated recording and explicit submission; section 22),
+16231 (reused hosted Metal output backings; section 22), 16239 (the
+aarch64 PSCI system power-off and reset boundary; sections 5 and 26),
+16240 (NVMe write-zero limits discovered from the command-set-specific
+identity page; section 20), 16241 (the xHCI UAS boot storage transport;
+sections 19 and 20), 16242 (exact lifecycle death cleanup publication,
+TA-004; section 11), 16243 (the full boot validation matrix wired into
+platform tests; section 34), 16244 (the polled debug network transport
+composed, OB-108; section 28), 16252 (the boot splash suppression
+command option implemented under BO-095; section 6), 16253 (exact timer
+migration, introduced behind a colliding TS-174 identifier and recorded
+centrally as TS-175; section 17), 16254 (atomic nested control
+writeback; section 23), 16255 (owned Mach memory entries on the hosted
+machine; section 13), 16256 (restart data paths for stream services;
+section 19), 16258 (large asynchronous IPC requests precaptured; section
+16), 16260 (structural boot-handoff admission and kernel heap
+establishment, recorded centrally as BO-104 and BO-105; sections 6, 13
+and 14), 16262 (exact RwLock ownership intervals proved; sections 15 and
+34), 16265 (PL2303 serial-bridge support; section 19), 16267 (TCP
+receive slab storage; section 21), 16268 (exact macOS power-source state
+reporting; section 26), 16269 (conformance host validation wiring
+repaired; section 34), 16270 (volatile purge batches executed; section
+13), 16271 (host-folder server-originated watch events, ST-078; section
+20), 16272 (the hosted block service ring pump and wire-record boundary;
+section 20), 16273 (rv64 instruction-cache synchronization; section 5),
+16274 (the hosted power frequency actuator, PW-130; sections 12 and 26),
+16278 (USB-audio implicit-feedback pacing; section 19), 16280 (tvmm
+migration-destination ownership and snapshot cancellation; section 24)
+and 16281 (attached image signatures verified; sections 7 and 25). The
+macOS deployment-floor landings at 16214, 16216, 16223, 16245, 16246,
+16247, 16250, 16266 and 16279 change host-build requirements and no
+Tarwin rule. Sequences 16212 and 16221 repeat the hid-sensor
+implementation already folded at 16199, while 16237 and 16257 repeat the
+rv64 and aarch64 floor edits of 16214 and 16223; those merged revisions
+leave the already landed file bytes unchanged. Sequence 16277 is this
+audit's round-117 increment landing and has no implementation change.
+The other sequences of the interval have no Tarwin implementation change
+in their landed paths. Sequences from 16283 remain unaudited. Run here:
+nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the implementation-decision
+repair is recorded below.
+
+Decision-log integrity repaired in this increment: TA-004, OB-108 and
+PW-130 are copied from their package rows. The two unnumbered
+tarwin-boot bullets introduced at 16260 are recorded as BO-104
+(structural handoff admission) and BO-105 (kernel heap establishment).
+The timer-migration decision arrived as TS-174 in
+`tarwin-time/decisions.md`, but that identifier already names the
+machine-code kernel-profile decision centrally and TS-173 already names
+the owning-CPU timer-mutation decision; it is therefore recorded
+centrally as TS-175. The package copy still uses the colliding TS-174
+because that path is outside this request's owned paths. The package's
+TS-173 machine-code row duplicates the substance already recorded
+centrally as TS-174. Distinct colliding identifiers AR-045, RC-014 and
+SY-001 still require implementer renumbering.
+
 Round 117, first increment, at 16204: fold the Tarwin-affecting landed changes
 of 16162 to 16204. They are 16162 (portable kernel-profile gates and execution
 probes wired into platform tests; sections 8 and 34), 16163 (virtio MMIO

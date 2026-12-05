@@ -49,6 +49,59 @@ public enum TcpFastOpenStart: Equatable {
   case disabled, requestCookie, cookie(TcpOptionBytes)
 }
 
+/// The pinned sources one connection holds, over slab storage (decision
+/// NET-106, a step of the kernel-profile conversion program in WORKER.md).
+/// The records are a `TcpReferenceHolds` exactly, in words fixed at
+/// creation and never grown: `TcpConnectionLayout.holdRecords` of them,
+/// the same capacity the owner-supplied layout reserves. A full table
+/// refuses a further referenced write, which the send path already answers
+/// by copying — the memory is the sender's own either way, and holds are
+/// freed as bytes are acknowledged. While the output and flight sides
+/// still allocate their own storage this memory is the connection's own;
+/// once they join it the whole slab is the owner-supplied layout and
+/// nothing here allocates.
+private struct TcpReferenceHoldSlab: ~Copyable {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+
+  init() {
+    guard let needed = TcpReferenceHolds.storageWords(holds: TcpConnectionLayout.holdRecords)
+    else { preconditionFailure("reference hold capacity out of range") }
+    words = .allocate(capacity: needed)
+    words.initialize(repeating: 0)
+    precondition(
+      TcpReferenceHolds(formatting: words, holds: TcpConnectionLayout.holdRecords) != nil,
+      "fresh reference hold storage does not format")
+  }
+
+  deinit {
+    // The words are trivial; deallocation needs no deinitialization.
+    words.deallocate()
+  }
+
+  private func withHolds<R>(_ body: (TcpReferenceHolds) -> R) -> R {
+    // Invariant: the storage was formatted at creation and never leaves.
+    body(TcpReferenceHolds(attaching: words)!)
+  }
+
+  var count: Int { withHolds { $0.count } }
+  var isEmpty: Bool { count == 0 }
+
+  /// False when the source is already held, `bytes` is not positive, or
+  /// every record is taken — the fixed-table backpressure the caller
+  /// answers by copying instead of pinning.
+  func append(source: UInt64, bytes: Int) -> Bool {
+    withHolds { $0.append(source: source, bytes: bytes) }
+  }
+
+  func holds(_ source: UInt64) -> Bool { withHolds { $0.holds(source) } }
+  func acknowledge(source: UInt64, bytes: Int) -> Bool {
+    withHolds { $0.acknowledge(source: source, bytes: bytes) }
+  }
+  func withdraw(_ source: UInt64) -> Bool { withHolds { $0.withdraw(source) } }
+  func each(_ body: (UInt64) -> Void) { withHolds { $0.each(body) } }
+  func removeAll() { withHolds { $0.removeAll() } }
+}
+
 /// Receive half of one connection over slab storage (decision NET-105, the
 /// first step of the kernel-profile conversion program in WORKER.md). The
 /// reassembly is `TcpReassembly` exactly; the ring bytes and run words it
@@ -186,7 +239,7 @@ public struct TcpConnection: ~Copyable {
   /// Sources with bytes not yet acknowledged, oldest first, and the
   /// owner's report of their release (decision NET-077). Acknowledgment is
   /// cumulative, so sources finish in the order they were written.
-  private var referenceHolds = TcpReferenceHoldQueue()
+  private var referenceHolds = TcpReferenceHoldSlab()
   private var referenceRelease: ((UInt64, Bool) -> Void)?
   private var fastOpenStart: TcpFastOpenStart = .disabled
   /// Cookie learned from the SYN/ACK, for the composition-owned cache.
