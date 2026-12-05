@@ -54,40 +54,66 @@ private struct BootSetArchiveBytes: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
-/// The BLAKE3-256 digest of the complete immutable archive, streamed through
-/// exactly the digest composition the detached-signature consumer uses. This
-/// is the artifact identity reproduction compares and the digest the TSG1
-/// transcript carries.
+/// The BLAKE3-256 digest of the complete immutable archive exposed by one
+/// byte source, streamed through exactly the digest composition the
+/// detached-signature consumer uses. This is the artifact identity
+/// reproduction compares and the digest the TSG1 transcript carries.
+func bootSetArchiveBLAKE3Digest<S: ByteSource>(_ archive: S) -> [UInt8] {
+  var scratch = BootBlake3Scratch()
+  // Streaming the complete byte source from offset zero is the exact extent
+  // the digest covers, so this composition cannot refuse it.
+  guard
+    let digest = bootBlake3(
+      archive, offset: 0, length: archive.byteCount(), scratch: &scratch)
+  else { preconditionFailure("the complete archive extent always digests") }
+  var bytes: [UInt8] = []
+  bytes.reserveCapacity(32)
+  for index in 0..<32 { bytes.append(digest[index]) }
+  return bytes
+}
+
+/// The in-memory convenience form of the same archive digest. Large hosted
+/// artifacts use the byte-source form so signing does not require one
+/// archive-sized copy in memory.
 func bootSetArchiveBLAKE3Digest(_ archive: [UInt8]) -> [UInt8] {
   archive.withUnsafeBytes { archiveBytes in
-    var scratch = BootBlake3Scratch()
-    // Streaming the whole in-memory buffer from offset zero is the exact
-    // extent the digest covers, so this composition cannot refuse it.
-    guard
-      let digest = bootBlake3(
-        BootSetArchiveBytes(bytes: archiveBytes), offset: 0,
-        length: UInt64(archiveBytes.count), scratch: &scratch)
-    else { preconditionFailure("the whole-buffer archive extent always digests") }
-    var bytes: [UInt8] = []
-    bytes.reserveCapacity(32)
-    for index in 0..<32 { bytes.append(digest[index]) }
-    return bytes
+    bootSetArchiveBLAKE3Digest(BootSetArchiveBytes(bytes: archiveBytes))
   }
 }
 
-/// Stream the BLAKE3-256 of the complete archive, construct the
-/// domain-separated transcript and prove the chain carries two leaf
-/// certificates a verifier can read. The archive is streamed once through
-/// the same digest composition tarboot's consumer uses, so the transcript
-/// the producer signs and the transcript the consumer reconstructs are the
-/// same bytes by construction.
+/// Stream the BLAKE3-256 of the complete archive exposed by a byte source,
+/// construct the domain-separated transcript and prove the chain carries two
+/// leaf certificates a verifier can read. The archive is streamed once
+/// through the same digest composition tarboot's consumer uses, so the
+/// transcript the producer signs and the transcript the consumer
+/// reconstructs are the same bytes by construction. The source is borrowed
+/// only for the digest pass and is never copied as a whole.
+public func prepareBootSetDetachedSignature<S: ByteSource>(
+  archive: S, chain: [UInt8]
+) throws(BootSetSignatureError) -> PreparedBootSetSignature {
+  guard !chain.isEmpty, chain.count <= 0xFFFF_FFFF else { throw .emptyChain }
+  guard let keys = certificateChainLeafKeys(chain) else { throw .malformedChain }
+  var transcript = Array("Tarwin boot set v1".utf8) + [0]
+  transcript += bootSetArchiveBLAKE3Digest(archive)
+  precondition(transcript.count == bootSetSigningTranscriptBytes)
+  return PreparedBootSetSignature(
+    message: transcript, chain: chain,
+    ed25519LeafKey: keys.ed25519, mldsa65LeafKey: keys.mldsa65)
+}
+
+/// The in-memory convenience form of detached-signature preparation. Hosted
+/// signing tools with archive-sized inputs should use the byte-source form so
+/// preparation stays proportional to the digest work rather than the archive's
+/// resident-memory footprint.
 public func prepareBootSetDetachedSignature(
   archive: [UInt8], chain: [UInt8]
 ) throws(BootSetSignatureError) -> PreparedBootSetSignature {
   guard !chain.isEmpty, chain.count <= 0xFFFF_FFFF else { throw .emptyChain }
   guard let keys = certificateChainLeafKeys(chain) else { throw .malformedChain }
   var transcript = Array("Tarwin boot set v1".utf8) + [0]
-  transcript += bootSetArchiveBLAKE3Digest(archive)
+  transcript += archive.withUnsafeBytes { archiveBytes in
+    bootSetArchiveBLAKE3Digest(BootSetArchiveBytes(bytes: archiveBytes))
+  }
   precondition(transcript.count == bootSetSigningTranscriptBytes)
   return PreparedBootSetSignature(
     message: transcript, chain: chain,

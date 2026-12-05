@@ -1,7 +1,18 @@
 import Foundation
+import KCore
 import Tarboot
 import TarwinImageLink
 import Testing
+
+private struct GeneratedArchiveSource: ByteSource {
+  var count: UInt64
+
+  func byteCount() -> UInt64 { count }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    UInt8((offset * 31 + 7) & 0xff)
+  }
+}
 
 @Suite struct BootSetSignatureTests {
   /// The producer's transcript is exactly the domain-separated digest
@@ -13,6 +24,20 @@ import Testing
       archive: archive, chain: testChain().chain)
     #expect(prepared.message.count == bootSetSigningTranscriptBytes)
     #expect(Array(prepared.message.prefix(19)) == Array("Tarwin boot set v1".utf8) + [0])
+  }
+
+  /// Byte-source preparation is the same artifact proof as the in-memory
+  /// convenience form across BLAKE3 chunk boundaries: the transcript of a
+  /// source streaming bytes one at a time is byte-for-byte the transcript of
+  /// the same archive held in memory.
+  @Test func byteSourcePreparationMatchesInMemoryDigestAcrossChunks() throws {
+    let count: UInt64 = 4099
+    let archive = (0..<Int(count)).map { UInt8(($0 * 31 + 7) & 0xff) }
+    let buffered = try prepareBootSetDetachedSignature(
+      archive: archive, chain: testChain().chain)
+    let streamed = try prepareBootSetDetachedSignature(
+      archive: GeneratedArchiveSource(count: count), chain: testChain().chain)
+    #expect(streamed.message == buffered.message)
   }
 
   /// A signature value whose byte count is not its algorithm's cannot be

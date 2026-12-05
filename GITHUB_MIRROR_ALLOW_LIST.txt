@@ -53,7 +53,7 @@ GITHUB_MIRROR_ALLOW_LIST.txt since 16133
 # Agent guides inside published folders go out with them; private folders'
 # agent instructions and internal maps stay private.
 # CI: the workflows and the script that picks what to build, so the
-# public mirror checks every push.
+# public mirror validates backport pushes in batches.
 .github since 1654
 
 # Tessera OS: the Tarwin kernel, boot loader, architecture ports,

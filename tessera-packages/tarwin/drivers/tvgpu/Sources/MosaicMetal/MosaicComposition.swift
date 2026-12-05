@@ -24,6 +24,10 @@
     private let compositor: UInt64, layers: [MosaicLayer], grants: [MosaicGrant]
     private let target: any MTLTexture, copy: any MTLCommandBuffer
     private var finished = false, latched = false, removed = false
+    /// Terminal copy failure or revoked-source state, read by the output
+    /// manager when it collects: a failed copy leaves backing bytes uncertain
+    /// rather than copy-complete.
+    var copyFailed: Bool { removed }
     private init(
       _ owner: UInt64, _ target: any MTLTexture, _ layers: [MosaicLayer],
       _ grants: [MosaicGrant], _ copy: any MTLCommandBuffer
