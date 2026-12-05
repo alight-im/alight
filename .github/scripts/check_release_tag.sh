@@ -14,6 +14,17 @@ fi
 tag=$1
 expected=$2
 
+emit_state() {
+    # The release plan records whether the tag already existed before the
+    # build matrix. Publication uses that distinction to resume an earlier
+    # automation attempt without mistaking the winner of a same-tag race for
+    # its own partial create. Only the plan step opts into this output; the
+    # post-build check is only a verdict.
+    if [ "${EMIT_TAG_STATE:-}" = 1 ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+        printf 'state=%s\n' "$1" >> "$GITHUB_OUTPUT"
+    fi
+}
+
 # The tag check is read-only, so retrying it cannot change the state being
 # measured. A transient network failure must not fail a release after its
 # whole build matrix merely because the first ls-remote response dropped.
@@ -33,6 +44,7 @@ if [ "$fetched" -ne 1 ]; then
     exit 1
 fi
 if [ -z "$existing" ]; then
+    emit_state absent
     echo "tag $tag does not exist yet"
     exit 0
 fi
@@ -48,4 +60,5 @@ if [ "$target" != "$expected" ]; then
     exit 1
 fi
 
+emit_state matching
 echo "tag $tag already points at this commit; publication is resumable"

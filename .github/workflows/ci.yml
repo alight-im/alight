@@ -65,6 +65,11 @@ name: CI
 #   and save are explicitly non-normative: a failed restore discards any
 #   partial `.build` tree before compiling, and a cache-service outage or
 #   partial failed-compile tree can never red-mark or poison a sound revision.
+#   The weekly and explicit full matrices deliberately do not restore those
+#   object caches: exact incremental reuse can leave unchanged inputs
+#   uncompiled, so the whole-tree environmental backstop would otherwise only
+#   relink and test what a previous environment compiled. Those cold builds
+#   still save their green trees for later incremental ranges.
 # - Environmental failures are isolated from verdicts: the validation base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
@@ -178,6 +183,7 @@ jobs:
     outputs:
       linux: ${{ steps.matrix.outputs.linux }}
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
+      cold-cache: ${{ steps.validation-base.outputs.cold-cache }}
     steps:
       # Checkout is retried once after a backoff: a transient network outage
       # during the action's own fetch is environmental, not a verdict on the
@@ -223,6 +229,7 @@ jobs:
           # ephemeral rather than durable mirror history.
           base=""
           need_base=0
+          cold_cache=0
           case "$EVENT_NAME" in
             pull_request)
               # The exact merge input is the checked-out merge commit's first
@@ -249,10 +256,14 @@ jobs:
             workflow_dispatch)
               if [ "$FULL_INPUT" != true ]; then
                 need_base=1
+              else
+                cold_cache=1
               fi ;;
             schedule)
               if [ "$SCHEDULE" != '17 4 * * 1' ]; then
                 need_base=1
+              else
+                cold_cache=1
               fi ;;
           esac
           if [ "$need_base" -eq 1 ]; then
@@ -601,6 +612,7 @@ jobs:
             esac
           fi
           echo "before=$base" >> "$GITHUB_OUTPUT"
+          echo "cold-cache=$cold_cache" >> "$GITHUB_OUTPUT"
       - name: Fetch the validation base
         env:
           BEFORE: ${{ steps.validation-base.outputs.before }}
@@ -1342,6 +1354,7 @@ jobs:
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - id: cache-restore
+        if: needs.detect.outputs.cold-cache != '1'
         uses: actions/cache/restore@v6
         # Cache is only an optimisation: an outage in the cache service must
         # slow the leg, never decide whether the revision is sound.
@@ -1475,6 +1488,7 @@ jobs:
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - id: cache-restore
+        if: needs.detect.outputs.cold-cache != '1'
         uses: actions/cache/restore@v6
         continue-on-error: true
         with:

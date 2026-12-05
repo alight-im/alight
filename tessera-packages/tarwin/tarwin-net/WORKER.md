@@ -500,22 +500,27 @@ those two rewrites the full set including `TcpConnection` compiles
 allocation-free for all three targets and the shaped-list machinery is
 retired from the check.
 
-Step 2 opens with the listener converted (NET-114). Promotion memory is
-owner business, so `TcpListener.inputPromoting` takes the connection
+Step 2 opens with the listener converted (NET-114). Backlog memory is
+owner business: the primitive listener formats its half-open and
+join-reset tables in caller-supplied words under owner-drawn hash keys,
+while the hosted form allocates exactly the measured storage outside the
+profile and lets the listener release it. Promotion memory is owner
+business too, so `TcpListener.inputPromoting` takes the connection
 factory as a nonescaping composition argument rather than allocating a
-connection itself. The primitive listener therefore stays in the kernel
-profile: its half-opens and join resets were already fixed-table forms,
-while the factory is where a converted connection table will place the
-promoted stream's slab. Fast Open authority is the same kind of owner
-policy: `TcpFastOpenAuthority` is just the issue/valid operations over
-key material composition owns, while the array-keyed cookie authority and
+connection itself. The factory is where a converted connection table
+will place the promoted stream's slab. Fast Open authority is the same
+kind of owner policy: `TcpFastOpenAuthority` is just the issue/valid
+operations over key
+material composition owns, while the array-keyed cookie authority and
 its adapter stay hosted. `TcpListenerHosted.swift` keeps the old hosted
-surface by making one slab per connection through the hosted
-`TcpConnection` initializers. A factory that cannot supply memory answers
-nil before anything commits: an ordinary handshake remains half-open and
+surface by making exact backlog storage and one slab per connection
+through the hosted `TcpConnection` initializers. A factory that cannot
+supply memory answers nil
+before anything commits: an ordinary handshake remains half-open and
 the completing ACK can be retried, while Fast Open promotion memory is
 committed before the SYN/ACK so the peer is never answered into a
-half-established connection. The checker compiles `TcpListener` allocation-free for all three targets.
+half-established connection. The checker compiles `TcpListener`
+allocation-free for all three targets.
 
 ### Step 2: the pump and worker object graph
 

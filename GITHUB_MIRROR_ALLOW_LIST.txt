@@ -3,9 +3,11 @@
 # One repository path per line: a folder (everything under it) or a single
 # file. Anything not listed stays private, and so does the history of
 # sequences that touched only unlisted paths. Blank lines and lines starting
-# with `#` are ignored. Cairn keeps `.env` files, private keys,
-# certificates, credential files and other sensitive content out even inside
-# a listed folder.
+# with `#` are ignored. Independent of this list, Cairn refuses files whose
+# names mark them as environment, key, certificate or credential material
+# and paths carrying its small built-in set of sensitive path components.
+# That screen is name-based, not a content scanner: secret material must
+# never be committed under any other name.
 #
 # A line may end in `since N`: that entry publishes only from sequence N,
 # so the backported history never shows what a file held before it was
