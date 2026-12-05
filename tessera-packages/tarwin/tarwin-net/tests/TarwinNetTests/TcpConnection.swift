@@ -231,6 +231,69 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertEqual(emitted.first?.count, 20 + 20 + 1460)
   }
 
+  func testFlightRecordCapacityIsBackpressureUntilAcknowledgment() {
+    let syn = tcpSegment(
+      wire(.max, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 5, window: 60_000))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 128, control: .cubic)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    c.corkSmallWrites = false
+    var emissions = 0
+    func emit(_ bytes: [UInt8]) -> Bool {
+      XCTAssertNotNil(tcpSegment(bytes))
+      emissions += 1
+      return true
+    }
+    for index in 0..<TcpConnectionLayout.flightRecords {
+      XCTAssertEqual(c.write([UInt8(index)][...], at: UInt64(2 + index), emit: emit), 1)
+    }
+    XCTAssertEqual(emissions, TcpConnectionLayout.flightRecords)
+    XCTAssertEqual(c.writableBytes, 0)
+    XCTAssertEqual(c.write([250][...], at: 1_000, emit: emit), 0)
+    XCTAssertEqual(emissions, TcpConnectionLayout.flightRecords)
+
+    // The first data flight starts after the SYN at sequence 5. Acknowledging
+    // its one byte frees exactly one fixed record, and the deferred write is
+    // then atomic: emitted and recorded together.
+    let acknowledgment = tcpSegment(wire(0, [], flags: 16, ack: 6, window: 60_000))!
+    XCTAssertTrue(c.input(acknowledgment, at: 1_001) { _ in true })
+    XCTAssertGreaterThan(c.writableBytes, 0)
+    XCTAssertEqual(c.write([250][...], at: 1_002, emit: emit), 1)
+    XCTAssertEqual(emissions, TcpConnectionLayout.flightRecords + 1)
+  }
+
+  func testLastFlightRecordStillAdmitsAnMssPrefixOfATsoWrite() {
+    let syn = tcpSegment(
+      wire(.max, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 5, window: 60_000))!
+    var path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    path.tcpSegmentationFrameBytes = 8192
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 4096, control: .cubic)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    c.corkSmallWrites = false
+    var emissions = 0
+    func emit(_ bytes: [UInt8]) -> Bool {
+      XCTAssertNotNil(tcpSegment(bytes))
+      emissions += 1
+      return true
+    }
+    for index in 0..<(TcpConnectionLayout.flightRecords - 1) {
+      XCTAssertEqual(c.write([UInt8(index)][...], at: UInt64(2 + index), emit: emit), 1)
+    }
+    let offered = [UInt8](repeating: 9, count: 4380)
+    XCTAssertEqual(c.writableBytes, 1460)
+    XCTAssertEqual(c.write(offered[...], at: 1_000, emit: emit), 1460)
+    XCTAssertEqual(emissions, TcpConnectionLayout.flightRecords)
+    XCTAssertEqual(c.unacknowledged, UInt32(TcpConnectionLayout.flightRecords - 1 + 1460))
+    XCTAssertEqual(c.write(offered[...], at: 1_001, emit: emit), 0)
+    XCTAssertEqual(emissions, TcpConnectionLayout.flightRecords)
+  }
+
   private func smallSegmentConnection(control: TcpControlLaw = .cubic, synWindow: UInt16 = 60_000)
     -> TcpConnection
   {

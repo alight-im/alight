@@ -1,0 +1,224 @@
+import KCore
+
+/// The exact reason one early-boot composition transition cannot occur.
+/// Ordering refusals come from the heap establishment ordering evidence and
+/// are never renumbered here; every other case is a consistency or admission
+/// refusal of the phase that named it, in the phase's own evidence terms.
+public enum EarlyBootCompositionFailure: Error, Equatable {
+  case ordering(KernelHeapEstablishmentFailure)
+  case handoffAdmission(HandoffAdmissionFailure)
+  /// The map bytes presented for inventory establishment do not begin at the
+  /// address the admitted boot information block published. The block's
+  /// evidence is immutable, so a mismatch is never a second opinion about
+  /// where the inventory lives: it is corruption or caller substitution.
+  case memoryMapAddressMismatch(admitted: UInt64, presented: UInt64)
+  case memoryMapTruncated(requiredBytes: UInt64, providedBytes: UInt64)
+  /// The pinned map bytes no longer carry the exact descriptor stream they
+  /// carried at handoff admission. Admission already proved these bytes
+  /// well-formed, so malformed evidence here means they changed afterwards.
+  case inventoryMapMutated(entryIndex: Int)
+  case inventoryMapIncomplete
+  case zeroUsableMemory
+  case usableMemoryOverflow(entryIndex: Int)
+  case processorPublication(CPUPublicationFailure)
+  /// The capability reduction's population is not the published processor
+  /// population. Machine security cannot activate over a different machine
+  /// than the one whose processors were published.
+  case capabilityPopulationMismatch(publishedProcessors: Int, capabilityPopulation: Int)
+  case capabilityEvidence(ProcessorCapabilityReductionFailure)
+}
+
+/// The kernel's early-boot composition: the one machine-reaching sequence
+/// from structural handoff admission to an established kernel heap.
+///
+/// Each transition both drives the IM-044 ordering evidence and threads the
+/// real artifacts of the boot through it: the admitted boot information
+/// block, the physical memory inventory's usable-memory total computed from
+/// the same pinned map bytes admission validated, the all-or-nothing CPU
+/// publication of the firmware inventory, the completed machine-wide
+/// capability reduction and finally the heap layout whose sizing derives
+/// from the admitted inventory rather than from any caller assertion.
+///
+/// Phase preconditions are gated on the composition's own artifact evidence
+/// before any work, so a refused transition changes no state; the ordering
+/// object is the independent fixed-storage witness that the same sequence
+/// happened exactly once. The composition performs no architecture work
+/// itself: it owns no memory, maps no page and starts no processor.
+public struct EarlyBootComposition {
+  private var ordering = KernelHeapEstablishment()
+
+  /// The admitted boot information block, present from the moment the
+  /// structural handoff is admitted.
+  public private(set) var bootInfo: BootInfo?
+  /// Total bytes of usable (kind 0) memory in the admitted inventory.
+  public private(set) var usableMemoryBytes: UInt64?
+  /// The number of processors publication wrote in immutable firmware order.
+  public private(set) var publishedProcessorCount: Int?
+  /// The established heap layout, present once the heap is established.
+  public private(set) var heapLayout: KernelHeapLayout?
+
+  public init() {}
+
+  /// True once the kernel heap is established and the machine's early boot
+  /// is complete.
+  public var heapEstablished: Bool { ordering.heapEstablished }
+
+  /// Admit the structural handoff as the composition's first transition.
+  /// The admission proof runs exactly as it does standalone; the composition
+  /// adds only the ordering evidence that nothing else happened before it.
+  @unsafe public mutating func admitHandoff(
+    block: UnsafeRawBufferPointer, at address: UInt64,
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard bootInfo == nil else { return .failure(.ordering(.handoffAlreadyAdmitted)) }
+    switch TarwinBoot.admitHandoff(block: block, at: address, map: map, at: mapAddress) {
+    case .failure(let failure):
+      return .failure(.handoffAdmission(failure))
+    case .success(let info):
+      guard case .success = ordering.admitHandoff() else {
+        return .failure(.ordering(.handoffAlreadyAdmitted))
+      }
+      bootInfo = info
+      return .success(())
+    }
+  }
+
+  /// Establish the physical memory inventory from the same pinned map bytes
+  /// admission validated, computing the machine's usable-memory total from
+  /// the kind-0 descriptors. The sum is checked arithmetic: an overflowing
+  /// inventory is corruption evidence, never a wrapped machine size.
+  @unsafe public mutating func establishMemoryInventory(
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<UInt64, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard usableMemoryBytes == nil else {
+      return .failure(.ordering(.memoryInventoryAlreadyEstablished))
+    }
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    let mapBytes = info.mapCount * 32
+    guard mapBytes <= UInt64(map.count) else {
+      return .failure(
+        .memoryMapTruncated(requiredBytes: mapBytes, providedBytes: UInt64(map.count)))
+    }
+
+    var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
+    var usable: UInt64 = 0
+    for i in 0..<Int(info.mapCount) {
+      func word(_ offset: Int) -> UInt64 {
+        UInt64(littleEndian: map.loadUnaligned(fromByteOffset: i * 32 + offset, as: UInt64.self))
+      }
+      let base = word(0)
+      let length = word(8)
+      let flags = word(16)
+      guard acceptRegion(&cursor, base: base, length: length, typeAndAttributes: flags,
+        reserved: word(24))
+      else { return .failure(.inventoryMapMutated(entryIndex: i)) }
+      if UInt32(truncatingIfNeeded: flags) == 0 {
+        let (sum, overflow) = usable.addingReportingOverflow(length)
+        guard !overflow else { return .failure(.usableMemoryOverflow(entryIndex: i)) }
+        usable = sum
+      }
+    }
+    guard completeMemoryMap(cursor) else { return .failure(.inventoryMapIncomplete) }
+    guard usable != 0 else { return .failure(.zeroUsableMemory) }
+    guard case .success = ordering.establishMemoryInventory() else {
+      return .failure(.ordering(.memoryInventoryAlreadyEstablished))
+    }
+    usableMemoryBytes = usable
+    return .success(usable)
+  }
+
+  /// Publish the machine's processor population through the startup
+  /// controller's all-or-nothing publication. The composition does not count
+  /// entries itself: the count it records is the controller's own publication
+  /// evidence, so a partially entered machine cannot reach machine-security
+  /// activation through this composition at all.
+  @unsafe public mutating func publishProcessorPopulation(
+    controller: CPUStartupController,
+    into publication: UnsafeMutableBufferPointer<PublishedCPU>
+  ) -> Result<Int, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard usableMemoryBytes != nil else {
+      return .failure(.ordering(.memoryInventoryNotEstablished))
+    }
+    guard publishedProcessorCount == nil else {
+      return .failure(.ordering(.processorPopulationAlreadyPublished))
+    }
+    switch controller.publishKernelEnteredCPUs(into: publication) {
+    case .failure(let failure):
+      return .failure(.processorPublication(failure))
+    case .success(let count):
+      guard case .success = ordering.publishProcessorPopulation() else {
+        return .failure(.ordering(.processorPopulationAlreadyPublished))
+      }
+      publishedProcessorCount = count
+      return .success(count)
+    }
+  }
+
+  /// Activate machine security over exactly the published population. The
+  /// reduction must answer its machine-wide capability evidence here: an
+  /// incomplete reduction cannot produce one, and a reduction admitted over
+  /// a different population than the published one is exact evidence that
+  /// the machine's security answer does not describe its processors.
+  @unsafe public mutating func activateMachineSecurity<Evidence: MachineCapabilityEvidence>(
+    reduction: ProcessorCapabilityReduction<Evidence>
+  ) -> Result<Evidence, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard usableMemoryBytes != nil else {
+      return .failure(.ordering(.memoryInventoryNotEstablished))
+    }
+    guard let published = publishedProcessorCount else {
+      return .failure(.ordering(.processorPopulationNotPublished))
+    }
+    guard reduction.population == published else {
+      return .failure(
+        .capabilityPopulationMismatch(
+          publishedProcessors: published, capabilityPopulation: reduction.population))
+    }
+    switch reduction.machineEvidence() {
+    case .failure(let failure):
+      return .failure(.capabilityEvidence(failure))
+    case .success(let evidence):
+      guard case .success = ordering.activateMachineSecurity() else {
+        return .failure(.ordering(.machineSecurityAlreadyActivated))
+      }
+      return .success(evidence)
+    }
+  }
+
+  /// Establish the kernel heap as the composition's terminal transition.
+  /// The usable-memory total is the inventory's own computed evidence, the
+  /// same number the heap's sizing policy is defined over; the caller
+  /// supplies only the randomized allocator-range draw and the page size.
+  public mutating func establishHeap(
+    allocatorRangeBase: UInt64,
+    allocatorRangeLength: UInt64,
+    pageSize: UInt64
+  ) -> Result<KernelHeapLayout, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard let usable = usableMemoryBytes else {
+      return .failure(.ordering(.memoryInventoryNotEstablished))
+    }
+    guard publishedProcessorCount != nil else {
+      return .failure(.ordering(.processorPopulationNotPublished))
+    }
+    guard heapLayout == nil else { return .failure(.ordering(.heapAlreadyEstablished)) }
+    switch ordering.establishHeap(
+      usableMemoryBytes: usable,
+      allocatorRangeBase: allocatorRangeBase,
+      allocatorRangeLength: allocatorRangeLength,
+      pageSize: pageSize)
+    {
+    case .success(let layout):
+      heapLayout = layout
+      return .success(layout)
+    case .failure(let failure):
+      return .failure(.ordering(failure))
+    }
+  }
+}
