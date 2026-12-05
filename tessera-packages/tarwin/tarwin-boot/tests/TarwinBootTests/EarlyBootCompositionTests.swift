@@ -88,6 +88,7 @@ private func admitWritableCompositionACPIInventory(
     compositionACPIMemory(), family: .x64, into: scratch.storage,
     map: mapBytes, at: fixture.mapAddress)
   { return failure }
+  admitCompositionTrampoline(&composition)
   return nil
 }
 
@@ -184,10 +185,28 @@ private func admitComposition(
 }
 
 private func twoUsableRegions() -> [PhysicalRegion] {
+  // The low region backs the architectural below-1-MiB x64 secondary-entry
+  // trampoline window. It begins exactly where the fixture's firmware and
+  // handoff placements end, so the sorted descriptor order of those
+  // placements is unchanged, and it ends before the wakeup-mailbox page
+  // fixtures place at 0x60000.
   [
+    PhysicalRegion(base: 0x51000, length: 0xF000, kind: 0, attributes: 0),
     PhysicalRegion(base: 0x100000, length: 0x800000, kind: 0, attributes: 0),
     PhysicalRegion(base: 0x900000, length: 0x800000, kind: 0, attributes: 0),
   ]
+}
+
+/// The test machine's x64 trampoline page: inside the low usable region,
+/// page-aligned and below the architectural 1 MiB startup window end.
+private let compositionTrampolinePage: UInt64 = 0x58000
+
+/// Admit the test machine's trampoline when the composition's memory
+/// inventory exists. x64 controller validation requires the artifact, so
+/// every realistic x64 boot flow in this file carries it; the exact
+/// admission evidence itself is exercised by dedicated tests.
+private func admitCompositionTrampoline(_ composition: inout EarlyBootComposition) {
+  _ = composition.admitX64TrampolinePage(physical: compositionTrampolinePage)
 }
 
 private func putLE(_ bytes: inout [UInt8], at offset: Int, value: UInt64, width: Int) {
@@ -376,6 +395,7 @@ private func admitCompositionACPIInventory(
       memory, family: .x64, into: scratch.storage, map: map, at: fixture.mapAddress)
     { failure = exact }
   }
+  admitCompositionTrampoline(&composition)
   return failure
 }
 
@@ -2592,4 +2612,184 @@ private func rawStatesController(
   #expect(
     failure == .startupStateOverlapsProcessorInventory
       && composition.publishedProcessorCount == nil)
+}
+
+/// Admit the ACPI inventory without the realistic-flow trampoline
+/// admission the shared helper performs, for tests of the trampoline
+/// evidence itself.
+private func admitCompositionACPIInventoryOnly(
+  fixture: CompositionFixture,
+  into composition: inout EarlyBootComposition,
+  scratch: CompositionACPIInventoryScratch
+) -> EarlyBootCompositionFailure? {
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitACPIProcessorInventory(
+      compositionACPIMemory(), family: .x64, into: scratch.storage,
+      map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  return failure
+}
+
+@Test func trampolineAdmissionCarriesTheProvenPage() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  #expect(composition.x64TrampolinePage == nil)
+  var admitted = false
+  if case .success = composition.admitX64TrampolinePage(physical: compositionTrampolinePage) {
+    admitted = true
+  }
+  #expect(admitted && composition.x64TrampolinePage == compositionTrampolinePage)
+}
+
+@Test func trampolineAdmissionBeforeTheHandoffIsNamedExactly() {
+  var composition = EarlyBootComposition()
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitX64TrampolinePage(
+    physical: compositionTrampolinePage)
+  { failure = exact }
+  #expect(failure == .ordering(.handoffNotAdmitted))
+}
+
+@Test func trampolineAdmissionBeforeTheInventoryIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitX64TrampolinePage(
+    physical: compositionTrampolinePage)
+  { failure = exact }
+  #expect(failure == .ordering(.memoryInventoryNotEstablished))
+}
+
+@Test func trampolineAdmissionIsOneShot() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  guard case .success = composition.admitX64TrampolinePage(physical: compositionTrampolinePage)
+  else { Issue.record("trampoline admission refused on the realistic machine"); return }
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitX64TrampolinePage(physical: 0x9000) {
+    failure = exact
+  }
+  #expect(failure == .x64TrampolineAlreadyAdmitted && composition.x64TrampolinePage == compositionTrampolinePage)
+}
+
+@Test func malformedTrampolinePagesAreNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  for page in [UInt64(0), 0x8100, 0x100000, 0xfffff000] {
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+    var failure: EarlyBootCompositionFailure?
+    if case .failure(let exact) = composition.admitX64TrampolinePage(physical: page) {
+      failure = exact
+    }
+    #expect(failure == .malformedX64Trampoline(address: page) && composition.x64TrampolinePage == nil)
+  }
+}
+
+@Test func trampolineOutsideUsableMemoryIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  // 0x40000 is fixture kind-1 memory backing the kernel image, 0x50000
+  // is fixture kind-1 memory backing the firmware tables and 0x61000 is
+  // a hole below 1 MiB no region covers. Each is memory the boot
+  // allocator never owned. A page at or above 1 MiB never reaches this
+  // evidence because the architectural shape proof refuses it first.
+  for page in [UInt64(0x40000), 0x50000, 0x61000] {
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+    var failure: EarlyBootCompositionFailure?
+    if case .failure(let exact) = composition.admitX64TrampolinePage(physical: page) {
+      failure = exact
+    }
+    if failure != .x64TrampolineOutsideUsableMemory(address: page) {
+      Issue.record("page \(String(page, radix: 16)): \(String(describing: failure))")
+    }
+    #expect(
+      failure == .x64TrampolineOutsideUsableMemory(address: page)
+        && composition.x64TrampolinePage == nil)
+  }
+}
+
+@Test func trampolinePartiallyInsideARegionIsNamedExactly() throws {
+  // A page-aligned trampoline can straddle a usable region whose end is
+  // not page-aligned: 0x8000 is inside the region base but its end crosses
+  // the region end at 0x8800, and no single region backs the whole page.
+  let fixture = compositionFixture(usableRegions: [
+    PhysicalRegion(base: 0x7000, length: 0x1800, kind: 0, attributes: 0),
+    PhysicalRegion(base: 0x100000, length: 0x800000, kind: 0, attributes: 0),
+  ])
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitX64TrampolinePage(physical: 0x8000) {
+    failure = exact
+  }
+  #expect(
+    failure == .x64TrampolineOutsideUsableMemory(address: 0x8000)
+      && composition.x64TrampolinePage == nil)
+}
+
+@Test func x64PublicationWithoutTheTrampolineIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventoryOnly(fixture: fixture, into: &composition, scratch: acpiScratch)
+      == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .failure(let exact) = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { failure = exact }
+  }
+  #expect(failure == .x64TrampolineNotAdmitted && composition.publishedProcessorCount == nil)
+}
+
+@Test func x64DriveWithoutTheTrampolineNeverReachesTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventoryOnly(fixture: fixture, into: &composition, scratch: acpiScratch)
+      == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  var doorbells = 0
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = compositionDrive(
+      &composition, controller: &controller, issued: { _ in doorbells += 1 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(.x64TrampolineNotAdmitted)
+      && doorbells == 0 && composition.secondaryStartupReport == nil)
+
+  // The refusal is pre-machine and consumes nothing: admitting the page
+  // afterwards still reaches the one drive attempt.
+  guard case .success = composition.admitX64TrampolinePage(physical: compositionTrampolinePage)
+  else { Issue.record("trampoline admission refused after the pre-machine refusal"); return }
+  var report: SecondaryCPUStartupDriveReport?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .success(let completed) = compositionDrive(&composition, controller: &controller) {
+      report = completed
+    }
+  }
+  #expect(report?.enteredSecondaryCount == 1)
 }

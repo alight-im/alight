@@ -335,6 +335,30 @@ private func fill(
   }
 }
 
+@Test func userPageTableRemovePrunesInteriorEmptySubtrees() {
+  var memory = TableMemory()
+  var table = UserPageTable(format: PlainFormat(), memory: &memory)!
+  let boundary = userBase
+  let gigabyte = UInt64(1) << 30
+  let first = boundary - 4096
+  let interior = boundary
+  let last = boundary + gigabyte
+  #expect(table.publish(virtual: first, leaf: page(0x8000_0000), memory: &memory) == .done)
+  #expect(table.publish(virtual: interior, leaf: page(0x8000_1000), memory: &memory) == .done)
+  #expect(table.publish(virtual: last, leaf: page(0x8000_2000), memory: &memory) == .done)
+  #expect(table.tablePages == 1 + 1 + 3 + 3)
+
+  let size = last + 4096 - first
+  #expect(table.remove(base: first, size: size, memory: &memory) == .done)
+  #expect(table.lookup(first, memory: &memory) == nil)
+  #expect(table.lookup(interior, memory: &memory) == nil)
+  #expect(table.lookup(last, memory: &memory) == nil)
+  #expect(table.tablePages == 1)
+  #expect(memory.tables.count == 1)
+  settled(memory)
+  _ = table.destroy(memory: &memory)
+}
+
 @Test func userPageTableMergesAProvedExtentIntoOneLargePage() {
   var memory = TableMemory()
   var table = UserPageTable(format: PlainFormat(), memory: &memory)!
@@ -689,6 +713,18 @@ private struct Generator {
   let long = table.lastLoads + table.lastStores
   #expect(long < short * 64 * 2)
   #expect(short < 64 * 2 + 512 * 2 + 64)
+
+  // A sparse removal follows the tables that exist, not the length of the
+  // empty hole it crosses. The large request is a million pages long while
+  // the small one is a single page, and both remove the same single mapping.
+  let sparse = userBase + (UInt64(2) << 40) + 4096
+  #expect(table.publish(virtual: sparse, leaf: page(0x9000_0000), memory: &memory) == .done)
+  #expect(table.remove(base: sparse, size: 4096, memory: &memory) == .done)
+  let sparseShort = table.lastLoads + table.lastStores
+  #expect(table.publish(virtual: sparse, leaf: page(0x9000_0000), memory: &memory) == .done)
+  #expect(table.remove(base: sparse, size: (UInt64(1) << 20) * 4096, memory: &memory) == .done)
+  let sparseLong = table.lastLoads + table.lastStores
+  #expect(sparseLong < sparseShort * 8)
   #expect(memory.violations == [])
   _ = table.destroy(memory: &memory)
   #expect(memory.tables.isEmpty)

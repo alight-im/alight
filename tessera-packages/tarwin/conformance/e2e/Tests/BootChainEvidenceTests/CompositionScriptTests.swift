@@ -109,7 +109,7 @@ import Testing
     #expect(rows.allSatisfy { $0.contains(shared.appendingPathComponent("kernel").path) })
     let evaluated = try String(contentsOf: root.appendingPathComponent("evaluator-arguments"), encoding: .utf8)
     #expect(evaluated.contains("composition-check"))
-    #expect(evaluated.contains("--report " + output.appendingPathComponent("composition-validation.tsv").path))
+    #expect(evaluated.contains("--report\n" + output.appendingPathComponent("composition-validation.tsv").path + "\n"))
     #expect(evaluated.contains("aarch64:staged-kernel:kernel-unbuildable"))
     #expect(evaluated.contains("aarch64:shootdown-probe:kernel-unbuildable"))
     #expect(evaluated.contains("aarch64:lockup-probe:kernel-unbuildable"))
