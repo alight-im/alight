@@ -774,6 +774,32 @@ func networkTransportComposesTcpEndpointAndVerifiedDebugBytePump() {
 }
 
 @Test
+func networkTransportOffersNoAcknowledgeModeOverReliableTcp() {
+  let rig = NetworkTransportRig()
+  rig.handshake()
+  rig.emitted.removeAll()
+
+  rig.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("qSupported")))
+  #expect(rig.emitted.count == 1)
+  guard let parsed = parseEndpointFrame(rig.emitted[0]) else {
+    Issue.record("qSupported reply did not parse")
+    return
+  }
+  let payload = endpointPayload(rig.emitted[0], parsed)
+  guard payload.count > 4, payload[0] == 43, payload[1] == 36,
+    payload[payload.count - 3] == 35
+  else {
+    Issue.record("qSupported reply was not an acknowledged RSP packet")
+    return
+  }
+  let reply = String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self)
+  #expect(reply == "PacketSize=1000;vContSupported+;QStartNoAckMode+")
+}
+
+@Test
 func networkTransportDetachRepliesBeforeDrainingIntoTcpClose() {
   let rig = NetworkTransportRig()
   rig.handshake()

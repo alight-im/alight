@@ -309,8 +309,8 @@ final class ObserverSpaceTests: XCTestCase {
   }
 
   /// The observers of one object and the observed objects are both bounded;
-  /// past either bound the call reports the limit and arms nothing, and
-  /// what a finished observer held serves the next.
+  /// past either bound the fixed kernel storage refusal is OutOfMemory and
+  /// nothing is armed, and what a finished observer held serves the next.
   func testThePoolsAreBoundedAndReused() {
     let host = Host(channels: 1, events: 8, portCapacity: 64, observed: 2)
     var kernel = ObserverKernel(host, host.process(handles: 32))
@@ -321,11 +321,11 @@ final class ObserverSpaceTests: XCTestCase {
       armed += 1
       guard armed < 1000 else { return XCTFail("one object took unbounded observers") }
     }
-    XCTAssertEqual(kernel.observe(event, a, .once, port: port, key: 99), status(33))
+    XCTAssertEqual(kernel.observe(event, a, .once, port: port, key: 99), status(30))
     let second = kernel.event()
     let third = kernel.event()
     XCTAssertEqual(kernel.observe(second, a, .once, port: port, key: 100), 0)
-    XCTAssertEqual(kernel.observe(third, a, .once, port: port, key: 101), status(33))
+    XCTAssertEqual(kernel.observe(third, a, .once, port: port, key: 101), status(30))
     kernel.signal(event, set: a)
     XCTAssertEqual(kernel.take(port, max: 16).count, armed)
     for round in 0..<200 {
