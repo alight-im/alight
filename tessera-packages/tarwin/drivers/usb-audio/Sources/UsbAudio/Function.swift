@@ -37,6 +37,9 @@ public struct UsbAudioSetting: Equatable, Sendable {
   public let sync: UsbAudioSync
   /// The endpoint an asynchronous playback device reports its rate on.
   public let feedback: UsbEndpointDescription?
+  /// The input data endpoint whose packet sizes pace an asynchronous
+  /// playback device that uses implicit feedback.
+  public let implicitFeedback: UsbEndpointDescription?
   /// Revision 1: the endpoint has a sampling frequency control.
   public let setsRate: Bool
 
@@ -233,12 +236,18 @@ public struct UsbAudioFunction: Equatable, Sendable {
           let sample = Self.sample(found, two: two)
         else { continue }
         // The data endpoint, and for playback the one that reports the rate.
+        // Usage 0 is stream data, 1 explicit feedback and 2 implicit
+        // feedback (USB 2.0, table 9-13).
         func usage(_ endpoint: UsbEndpointDescription) -> UInt8 {
           (found.attributes[endpoint.address] ?? 0) >> 4 & 3
         }
         let isochronous = interface.endpoints.filter { $0.transferType == .isochronous }
+        let dataEndpoints = isochronous.filter {
+          let use = usage($0)
+          return use != 1 && use != 2 && $0.maxPacketBytes > 4
+        }
         guard
-          let data = isochronous.first(where: { usage($0) != 1 && $0.maxPacketBytes > 4 }),
+          let data = dataEndpoints.first(where: { !$0.isInput }) ?? dataEndpoints.first,
           found.rates.allSatisfy({ $0.minimum > 0 && $0.minimum <= $0.maximum })
         else { continue }
         let way: AudioDirection = data.isInput ? .capture : .playback
@@ -248,16 +257,37 @@ public struct UsbAudioFunction: Equatable, Sendable {
         terminal = link
         direction = way
         let sync = UsbAudioSync(rawValue: (found.attributes[data.address] ?? 0) >> 2 & 3) ?? .none
-        let feedback =
-          way == .playback && sync == .asynchronous
-          ? isochronous.first(where: {
-            $0.isInput && $0.address != data.address && (usage($0) == 1 || $0.maxPacketBytes <= 4)
-          }) : nil
+        var feedback: UsbEndpointDescription?
+        var implicitFeedback: UsbEndpointDescription?
+        if way == .playback, sync == .asynchronous || sync == .none {
+          // Revision 1 says which endpoint paces this one in the data
+          // endpoint's synchronisation address. Revision 2 marks the
+          // pacing endpoint by its usage alone.
+          func paced(_ endpoint: UsbEndpointDescription) -> Bool {
+            guard let address = data.audioSynchAddress, address != 0 else { return true }
+            return endpoint.number == address & 0x7f
+          }
+          feedback = isochronous.first(where: {
+            $0.isInput && $0.address != data.address && usage($0) == 1 && paced($0)
+          })
+          if feedback == nil {
+            feedback = isochronous.first(where: {
+              $0.isInput && $0.address != data.address && usage($0) != 2
+                && $0.maxPacketBytes <= 4 && paced($0)
+            })
+          }
+          if feedback == nil {
+            implicitFeedback = isochronous.first(where: {
+              $0.isInput && $0.address != data.address && usage($0) == 2 && paced($0)
+            })
+          }
+        }
         settings.append(
           UsbAudioSetting(
             alternate: interface.alternateSetting, sample: sample, validBits: found.bits,
             channels: found.channels, layout: AudioChannelLayout(rawValue: found.layout ?? 0),
             rates: found.rates, endpoint: data, sync: sync, feedback: feedback,
+            implicitFeedback: implicitFeedback,
             setsRate: !two && (found.classAttributes[data.address] ?? 0) & 1 != 0))
       }
       guard let terminal, let direction, !settings.isEmpty,
@@ -271,7 +301,7 @@ public struct UsbAudioFunction: Equatable, Sendable {
             channels: $0.channels,
             layout: $0.channels == channels ? AudioChannelLayout(rawValue: layout) : [],
             rates: $0.rates, endpoint: $0.endpoint, sync: $0.sync, feedback: $0.feedback,
-            setsRate: $0.setsRate)
+            implicitFeedback: $0.implicitFeedback, setsRate: $0.setsRate)
         }
       }
       var clock: UInt8?

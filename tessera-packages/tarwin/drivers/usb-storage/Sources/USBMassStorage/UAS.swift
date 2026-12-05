@@ -108,8 +108,10 @@ public struct UASInterface {
 /// status information units are driven through the host controller's
 /// asynchronous transfer completion path rather than by pretending UAS were
 /// Bulk-Only's fixed three phases. On SuperSpeed the status and data pipes use
-/// the command tag as their stream, as UAS requires; the caller serializes use,
-/// so a small rotating tag set is enough and no transfer is ever replayed.
+/// the command tag as their stream and data is posted before the command, as
+/// UAS requires; streamless operation instead waits for READ_READY or
+/// WRITE_READY. The caller serializes use, so a small rotating tag set is
+/// enough and no transfer is ever replayed.
 public final class XHCIUASTransport: SCSICommandTransport {
   private let controller: XHCIController
   private let slot: UInt8
@@ -276,16 +278,21 @@ public final class XHCIUASTransport: SCSICommandTransport {
     else { throw StorageError.invalidStatus }
     switch bytes[0] {
     case 6:  // READ_READY
-      guard case .input = transfer, !state.dataStarted else { throw StorageError.invalidStatus }
-      state.dataStarted = true
+      guard case .input = transfer else { throw StorageError.invalidStatus }
+      // Streams carry the command tag, so a SuperSpeed data transfer is
+      // already posted before the command. A streamless pipe instead cannot
+      // receive data until this readiness IU names the command. Either way
+      // this status transfer has been consumed and the next one must listen
+      // for the final status IU.
       try submitStatus(tag)
+      guard !state.dataStarted else { return }
+      state.dataStarted = true
       try submit(interface.input, .input(length: expectedBytes), tag: tag, kind: Self.dataWire)
     case 7:  // WRITE_READY
-      guard case .output(let output) = transfer, !state.dataStarted else {
-        throw StorageError.invalidStatus
-      }
-      state.dataStarted = true
+      guard case .output(let output) = transfer else { throw StorageError.invalidStatus }
       try submitStatus(tag)
+      guard !state.dataStarted else { return }
+      state.dataStarted = true
       try submit(interface.output, .output(output), tag: tag, kind: Self.dataWire)
     case 3:  // STATUS
       guard bytes.count >= 16, !state.statusDone else { throw StorageError.invalidStatus }
@@ -384,10 +391,26 @@ public final class XHCIUASTransport: SCSICommandTransport {
     let tag = takeTag()
     automaticSense = nil
     do {
-      try submitStatus(tag)
-      try submit(interface.command, .output(commandBytes(cdb, tag: tag)), tag: tag, kind: Self.commandWire)
       let state = CommandState()
       state.commandLength = 32
+      try submitStatus(tag)
+      if usesStreams {
+        // A SuperSpeed device selects the tagged stream when it is ready;
+        // unlike a streamless USB 2 pipe there is no ambiguity in posting
+        // the data transfer before the command. This is the order UAS
+        // expects for streams: status, data, then command.
+        switch transfer {
+        case .input:
+          state.dataStarted = true
+          try submit(interface.input, .input(length: expectedBytes), tag: tag, kind: Self.dataWire)
+        case .output(let output):
+          state.dataStarted = true
+          try submit(interface.output, .output(output), tag: tag, kind: Self.dataWire)
+        case .none:
+          break
+        }
+      }
+      try submit(interface.command, .output(commandBytes(cdb, tag: tag)), tag: tag, kind: Self.commandWire)
       var waited: UInt64 = 0
       while true {
         switch controller.service() {

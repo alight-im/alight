@@ -22,17 +22,33 @@ public struct PreparedImageSignature: Sendable {
   public let message: [UInt8]
   /// Where the Ed25519 value, then the ML-DSA-65 value, go in `bytes`.
   public let signatures: Range<Int>
+  /// The public key of the chain's Ed25519 leaf certificate, then of its
+  /// ML-DSA-65 leaf certificate, exactly as a verifier parses them. What
+  /// signs `message` must be the matching private keys: a value made by
+  /// anything else can never be admitted by a consumer, so
+  /// `completeImageSignature` refuses it rather than writing a dead artifact.
+  public let ed25519LeafKey: [UInt8]
+  public let mldsa65LeafKey: [UInt8]
+  /// Where note 2's whole TSG1 envelope sits in `bytes`; its tail is
+  /// `signatures`.
+  public let envelope: Range<Int>
 }
 
 public enum ImageSignatureError: Error, Equatable, Sendable {
   /// Not an unsigned image of `linkKernelImage` for the architecture.
   case notAnUnsignedImage
   case emptyChain
-  /// The chain is not the canonical two-certificate-chain JSON object note 2 carries.
+  /// The chain is not the canonical two-certificate-chain JSON object note 2
+  /// carries, or one of its leaf certificates is not a strict X.509
+  /// certificate whose public key matches the chain's algorithm. A chain
+  /// without them can never verify, wherever it is enrolled.
   case malformedChain
   /// The image with its note did not pass the loader's inspection.
   case rejectedByLoader
   case wrongSignatureLength
+  /// A signature value does not verify over the prepared message against the
+  /// chain leaf's public key. No consumer could ever admit the result.
+  case unverifiableSignature
 }
 
 private func word<T: FixedWidthInteger>(_ bytes: [UInt8], _ at: Int, _ type: T.Type) -> T? {
@@ -54,9 +70,43 @@ public func prepareImageSignature(
   // Certificates inside the chain remain opaque to the producer, but the
   // envelope wire form is not: it is exactly the canonical chain object the
   // verifier parses. Reject malformed JSON before writing an artifact whose
-  // signatures could never be authenticated.
-  let canonicalChain = chain.withUnsafeBytes { CertificateChainJSON($0) != nil }
-  guard canonicalChain else { throw .malformedChain }
+  // signatures could never be authenticated. The leaf certificates are not
+  // opaque in the same way: the hybrid proof is made with their public keys
+  // and nothing else, so a leaf that is not a strict certificate of its
+  // chain's algorithm makes every artifact carrying the chain dead on
+  // arrival. Extract both keys now, exactly as the consumer's chain parsing
+  // reads them.
+  let keys: (ed25519: [UInt8], mldsa65: [UInt8])? = chain.withUnsafeBytes { chainBytes in
+    guard let parsed = CertificateChainJSON(chainBytes) else { return nil }
+    func leafKey(_ range: Range<Int>, algorithm: CertificateChainAlgorithm) -> [UInt8]? {
+      guard range.lowerBound >= 0, range.upperBound <= chainBytes.count else { return nil }
+      let decodedCount = range.count / 4 * 3 + 3
+      var decoded = [UInt8](repeating: 0, count: decodedCount)
+      let count = decoded.withUnsafeMutableBytes { output in
+        decodeCanonicalBase64(chainBytes, range: range, into: output)
+      }
+      guard let count, count <= decodedCount else { return nil }
+      decoded = Array(decoded.prefix(count))
+      return decoded.withUnsafeBytes { der in
+        guard let certificate = X509Certificate(der),
+          let key = chainPublicKey(der, certificate: certificate)
+        else { return nil }
+        // `chainPublicKey` admits a leaf key only in the exact byte length of
+        // its algorithm and proves the range is inside the certificate.
+        switch (algorithm, key) {
+        case (.ed25519, .ed25519(let keyRange)), (.mldsa65, .mldsa65(let keyRange)):
+          guard keyRange.lowerBound >= 0, keyRange.upperBound <= der.count else { return nil }
+          return Array(der[keyRange])
+        default: return nil
+        }
+      }
+    }
+    guard let ed = leafKey(parsed.ed25519Leaf, algorithm: .ed25519),
+      let ml = leafKey(parsed.mldsa65Leaf, algorithm: .mldsa65)
+    else { return nil }
+    return (ed, ml)
+  }
+  guard let keys else { throw .malformedChain }
   // The linker's notes are one file-only stream named by one PT_NOTE and one
   // SHT_NOTE. The stream is rewritten at the end of the file with note 2
   // appended; nothing that is loaded moves.
@@ -134,6 +184,7 @@ public func prepareImageSignature(
   var message = [UInt8](repeating: 0, count: 4096)
   var messageCount: Int?
   var signatures: Range<Int>?
+  var envelopeRange: Range<Int>?
   out.withUnsafeBytes { raw in
     guard
       let inspected = TarwinLoader.inspectELF(
@@ -145,22 +196,56 @@ public func prepareImageSignature(
       parsed.ed25519.upperBound == parsed.mldsa65.lowerBound
     else { return }
     signatures = parsed.ed25519.lowerBound..<parsed.mldsa65.upperBound
+    envelopeRange = note
     messageCount = message.withUnsafeMutableBytes {
       nativeSigningMessage(raw, notes: inspected.notes, into: $0)
     }
   }
-  guard let messageCount, let signatures else { throw .rejectedByLoader }
+  guard let messageCount, let signatures, let envelopeRange else { throw .rejectedByLoader }
   return PreparedImageSignature(
-    bytes: out, message: Array(message[..<messageCount]), signatures: signatures)
+    bytes: out, message: Array(message[..<messageCount]), signatures: signatures,
+    ed25519LeafKey: keys.ed25519, mldsa65LeafKey: keys.mldsa65, envelope: envelopeRange)
 }
 
-/// Put the two signature values over `prepared.message` in place.
+/// Put the two signature values over `prepared.message` in place. A value
+/// that does not verify against the chain leaf's own public key is refused:
+/// the artifact it would write is one no consumer can ever authenticate, and
+/// the signer is the last point the mistake can be caught before the image
+/// ships. Verification is the consumer's own hybrid proof over the exact
+/// message and envelope, not a re-derivation. The values are the only bytes
+/// the build identifier does not cover, so completing cannot invalidate the
+/// inspection `prepareImageSignature` proved.
 public func completeImageSignature(
   _ prepared: PreparedImageSignature, ed25519: [UInt8], mldsa65: [UInt8]
 ) throws(ImageSignatureError) -> [UInt8] {
   guard ed25519.count == ed25519SignatureBytes, mldsa65.count == mldsa65SignatureBytes else {
     throw .wrongSignatureLength
   }
+  // Verify the exact wire envelope the finished image carries: the chain
+  // and framing as written, with the two values in place of their zeros.
+  guard prepared.envelope.upperBound <= prepared.bytes.count,
+    prepared.signatures.upperBound == prepared.envelope.upperBound,
+    prepared.signatures.count == ed25519SignatureBytes + mldsa65SignatureBytes
+  else { throw .rejectedByLoader }
+  var envelope = Array(prepared.bytes[prepared.envelope])
+  envelope.replaceSubrange(
+    (envelope.count - ed25519SignatureBytes - mldsa65SignatureBytes)..<envelope.count,
+    with: ed25519 + mldsa65)
+  let verified: Bool = envelope.withUnsafeBytes { envelopeBytes in
+    prepared.message.withUnsafeBytes { message in
+      prepared.ed25519LeafKey.withUnsafeBytes { edKey in
+        prepared.mldsa65LeafKey.withUnsafeBytes { mlKey in
+          var work = [Int32](repeating: 0, count: 2048)
+          return work.withUnsafeMutableBufferPointer { workBuffer in
+            verifyHybridSignature(
+              message: message, envelope: envelopeBytes,
+              ed25519Key: edKey, mldsa65Key: mlKey, work: workBuffer)
+          }
+        }
+      }
+    }
+  }
+  guard verified else { throw .unverifiableSignature }
   var out = prepared.bytes
   out.replaceSubrange(prepared.signatures, with: ed25519 + mldsa65)
   return out

@@ -281,6 +281,20 @@ if [ "$(uname -s)" = Darwin ]; then
     swift test --package-path "$root/conformance/tarwind-hosted" \
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
     run_script "$root/conformance/hosted-e2e/check.sh"
+    # Hosted user-mode conformance execution: the kernel conformance suites of
+    # section 34.1 run natively, every case booting its own
+    # TarwinArchHostedMachine and driving the kernel packages' production code
+    # on the machine's virtual CPUs through the port conformances of
+    # kernel-ports. The evidence envelope names the tarwin-hosted system, so
+    # it is development evidence beside the QEMU boots above, never native
+    # acceptance. kernel-ports carries the machine's own port conformances
+    # (boot, devices, scheduling, security, syscall, time and trace); the
+    # conformance package's runner boots one machine per case and its suite
+    # execution tests score the kernel behavior those boots observe.
+    swift test --package-path "$root/tarwin-arch-hosted/kernel-ports" \
+        --scratch-path "$out/host-kernel-ports"
+    swift test --package-path "$root/tarwin-arch-hosted/conformance" \
+        --scratch-path "$out/hosted-conformance"
 else
     echo "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)" >&2
 fi

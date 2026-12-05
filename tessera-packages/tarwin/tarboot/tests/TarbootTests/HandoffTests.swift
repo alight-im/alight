@@ -152,6 +152,125 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   #expect(short == nil && bytes == validBytes)
 }
 
+@Test func firmwareMapRetypesPinnedExtentsAcrossAdjacentLoaderDescriptors() {
+  let p: UInt64 = 4096
+  let executeNever = UInt64(0x4000)
+  let efi = [
+    record(1 * p, 3 * p, type: 2),
+    record(4 * p, 2 * p, type: 2, attrs: 8 | executeNever),
+    record(6 * p, 2 * p, type: 7),
+    record(8 * p, 2 * p, type: 2),
+    record(10 * p, 3 * p, type: 2, attrs: 8 | executeNever),
+    record(13 * p, 3 * p, type: 2),
+  ]
+  let archive = LoaderExtent(base: 3 * p, length: 3 * p, kind: 7)
+  let handoff = LoaderExtent(base: 10 * p, length: 4 * p, kind: 8)
+  let kernel = LoaderExtent(base: 15 * p, length: p, kind: 1)
+  var bytes = [UInt8](repeating: 0xaa, count: 9 * 32 + 2)
+  let written = efi.withUnsafeBufferPointer { regions in
+    bytes.withUnsafeMutableBytes {
+      writeHandoffMap(
+        regions, archive: archive, handoff: handoff, kernel: kernel,
+        into: .init(rebasing: $0[1..<(1 + 9 * 32)]))
+    }
+  }
+  #expect(written == 9)
+  #expect(bytes[0] == 0xaa && bytes[9 * 32 + 1] == 0xaa)
+  let expected: [(UInt64, UInt64, UInt8, UInt32)] = [
+    (1, 2, 1, 8), (3, 1, 7, 8), (4, 2, 7, 8 | 0x4000),
+    (6, 2, 0, 8), (8, 2, 1, 8), (10, 3, 8, 8 | 0x4000),
+    (13, 1, 8, 8), (14, 1, 1, 8), (15, 1, 1, 8),
+  ]
+  bytes.withUnsafeBytes { data in
+    for (index, entry) in expected.enumerated() {
+      let at = 1 + index * 32
+      #expect(data.loadUnaligned(fromByteOffset: at, as: UInt64.self) == entry.0 * p)
+      #expect(data.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self) == entry.1 * p)
+      #expect(data[at + 16] == entry.2)
+      #expect(data.loadUnaligned(fromByteOffset: at + 20, as: UInt32.self) == entry.3)
+    }
+  }
+
+  // Piecewise ownership is not licence to cross a hole or memory firmware no
+  // longer owes this loader. Either shape is refused before a byte is written.
+  let validBytes = bytes
+  var withHole = efi
+  withHole[1] = record(5 * p, p, type: 2, attrs: 8 | executeNever)
+  var notLoader = efi
+  notLoader[1] = record(4 * p, 2 * p, type: 7, attrs: 8 | executeNever)
+  for regions in [withHole, notLoader] {
+    let result = regions.withUnsafeBufferPointer { input in
+      bytes.withUnsafeMutableBytes {
+        writeHandoffMap(input, archive: archive, handoff: handoff, kernel: kernel, into: $0)
+      }
+    }
+    #expect(result == nil && bytes == validBytes)
+  }
+}
+
+@Test func completeHandoffAdmitsPiecewiseEventLogCoverage() {
+  let handoffMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 4096)
+  let archiveMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  let kernelMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  let logMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 4096)
+  defer {
+    handoffMemory.deallocate()
+    archiveMemory.deallocate()
+    kernelMemory.deallocate()
+    logMemory.deallocate()
+  }
+  handoffMemory.initializeMemory(as: UInt8.self, repeating: 0xa5)
+  let handoffBase = UInt64(UInt(bitPattern: handoffMemory.baseAddress!))
+  let archiveBase = UInt64(UInt(bitPattern: archiveMemory.baseAddress!))
+  let kernelBase = UInt64(UInt(bitPattern: kernelMemory.baseAddress!))
+  let logBase = UInt64(UInt(bitPattern: logMemory.baseAddress!))
+  let p = UInt64(4096)
+  var info = emptyBootInfo()
+  info.year = 26
+  info.month = 11
+  info.week = 1
+  info.rsdp = p
+  info.kernelVirtual = 0xffff_8000_0000_0000
+  info.kernelPhysical = kernelBase
+  info.logAddress = logBase
+  info.logSize = 2 * p
+
+  func regions(logSecondType: UInt32, logSecondBase: UInt64) -> [FirmwareRegion] {
+    [
+      record(handoffBase, 2 * p, type: 2),
+      record(archiveBase, p, type: 2),
+      record(kernelBase, p, type: 2),
+      record(logBase, p, type: 4),
+      record(logSecondBase, p, type: logSecondType),
+    ].sorted { $0.base < $1.base }
+  }
+  func write(_ regions: [FirmwareRegion]) -> WrittenHandoff? {
+    regions.withUnsafeBufferPointer { input in
+      writeCompleteHandoff(
+        info,
+        regions: input,
+        handoffMemory: handoffMemory,
+        handoffPhysicalBase: handoffBase,
+        archive: LoaderExtent(base: archiveBase, length: p, kind: 7),
+        archiveBytes: 1,
+        kernel: LoaderExtent(base: kernelBase, length: p, kind: 1))
+    }
+  }
+
+  let split = write(regions(logSecondType: 4, logSecondBase: logBase + p))
+  #expect(split != nil)
+  #expect(split?.info.logAddress == logBase && split?.info.logSize == 2 * p)
+
+  let before = Array(UnsafeRawBufferPointer(handoffMemory))
+  for variant in [
+    regions(logSecondType: 4, logSecondBase: logBase + 2 * p),
+    regions(logSecondType: 7, logSecondBase: logBase + p),
+  ] {
+    #expect(write(variant) == nil)
+    #expect(Array(UnsafeRawBufferPointer(handoffMemory)) == before)
+  }
+}
+
 @Test func handoffReaderChecksEveryDescriptorAndExternalOwner() {
   let p: UInt64 = 4096
   var info = emptyBootInfo()

@@ -33,12 +33,14 @@ Attached SCSI (mass-storage subclass 6, protocol 0x62). `UASInterface` reads
 pipe-usage descriptors from the raw configuration and requires separate bulk
 command, status, data-in and data-out pipes with the directions the UAS
 specification assigns. The transport queues a status transfer before the
-command IU, honors READ_READY and WRITE_READY rather than assuming Bulk-Only's
-fixed phase order, validates tags and status information units, preserves the
-sense bytes a status IU carries for media-change and unit-attention decisions,
-and never replays an ambiguous write. At SuperSpeed it enables matching xHCI stream sets
-on the status and data pipes and uses the command tag as the stream; at USB 2
-speeds the same serialized contract uses stream zero. Transport recovery cancels
+command IU, validates tags and status information units, preserves the sense
+bytes a status IU carries for media-change and unit-attention decisions, and
+never replays an ambiguous write. At SuperSpeed it enables matching xHCI stream
+sets on the status and data pipes, uses the command tag as the stream and posts
+the tagged data transfer before the command; at USB 2 speeds the same
+serialized contract uses stream zero and honors READ_READY and WRITE_READY
+before moving data rather than assuming Bulk-Only's fixed phase order.
+Transport recovery cancels
 the active pipes, performs a UAS logical-unit reset and clears endpoint halts;
 failure of that recovery detaches the transport. Concurrent multi-LUN or
 multi-command queueing remains outside this boot transport.

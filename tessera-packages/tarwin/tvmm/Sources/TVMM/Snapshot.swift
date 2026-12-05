@@ -50,6 +50,9 @@ public enum TvmmSnapshotError: Error, Equatable, Sendable {
   case volume
   /// A committed snapshot's bytes are not what was committed.
   case corrupt
+  /// Cancellation was observed before the snapshot committed. Nothing of it
+  /// was published, and the machine's checkpoint remains in its stopped phase.
+  case cancelled
 }
 
 /// What a snapshot is a snapshot of.
@@ -265,9 +268,18 @@ public struct TvmmSnapshotStore {
   /// since that snapshot was captured (one bit per page of RAM) and only
   /// those pages are written; without one, `dirty` is nil and all of RAM
   /// is written. A failure leaves no snapshot and no files.
+  ///
+  /// `cancellation` is consulted before the first file mutation and then at
+  /// bounded memory, state and file boundaries. When it answers true before
+  /// the manifest's atomic rename the capture fails as `.cancelled`, every
+  /// staged file is removed and the checkpoint remains stopped; after the
+  /// rename the snapshot has committed and cancellation is too late. The
+  /// closure is called synchronously, so a cancel request from another
+  /// thread needs the caller's own thread-safe token.
   public func capture(
     identifier: UInt64, shape: TvmmSnapshotShape, parent: UInt64 = 0, dirty: [UInt64]? = nil,
-    checkpoint: inout Checkpoint, source: TvmmSnapshotSource
+    checkpoint: inout Checkpoint, source: TvmmSnapshotSource,
+    cancellation: () -> Bool = { false }
   ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
     guard identifier != 0, identifier != parent, (parent == 0) == (dirty == nil) else {
       return .failure(.invalid)
@@ -294,13 +306,16 @@ public struct TvmmSnapshotStore {
       runs = iterator
     }
 
+    // Validation is synchronous, but cancellation precedes the first file
+    // mutation: an already-cancelled capture neither publishes nor removes.
+    guard !cancellation() else { return .failure(.cancelled) }
     // Whatever an earlier attempt at this identifier left is not a snapshot,
     // whichever disks that attempt was of.
     abandon(identifier, disks: .max)
     var staged = checkpoint
     let result = write(
       identifier: identifier, shape: shape, parent: parent, runs: &runs, checkpoint: &staged,
-      source: source)
+      source: source, cancellation: cancellation)
     switch result {
     case .success: checkpoint = staged
     case .failure: abandon(identifier, disks: shape.disks)
@@ -311,16 +326,18 @@ public struct TvmmSnapshotStore {
   private func write(
     identifier: UInt64, shape: TvmmSnapshotShape, parent: UInt64,
     runs: inout MigrationDirtyRunIterator?, checkpoint: inout Checkpoint,
-    source: TvmmSnapshotSource
+    source: TvmmSnapshotSource, cancellation: () -> Bool
   ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
     let memory = Self.memoryName(identifier)
     let page = UInt64(shape.pageShift)
     if runs != nil {
       guard volume.clone(Self.memoryName(parent), as: memory) else { return .failure(.volume) }
       while let run = runs?.nextRun() {
+        guard !cancellation() else { return .failure(.cancelled) }
         guard let bytes = source.readMemory(run.firstPage, Int(run.pageCount)),
           bytes.count == Int(run.pageCount) << Int(page)
         else { return .failure(.machine) }
+        guard !cancellation() else { return .failure(.cancelled) }
         guard volume.write(memory, offset: run.firstPage << page, bytes) else {
           return .failure(.volume)
         }
@@ -333,6 +350,7 @@ public struct TvmmSnapshotStore {
       let chunkPages = max(1, Int(MigrationWireLimit.bytes) >> Int(page))
       var first: UInt64 = 0
       while first < shape.pageCount {
+        guard !cancellation() else { return .failure(.cancelled) }
         let count = Int(min(UInt64(chunkPages), shape.pageCount - first))
         guard let bytes = source.readMemory(first, count), bytes.count == count << Int(page)
         else { return .failure(.machine) }
@@ -341,6 +359,7 @@ public struct TvmmSnapshotStore {
           var end = index
           while end < count, !Self.zero(bytes, page: end, shift: Int(page)) { end += 1 }
           if end > index {
+            guard !cancellation() else { return .failure(.cancelled) }
             guard
               volume.write(
                 memory, offset: (first + UInt64(index)) << page,
@@ -352,19 +371,26 @@ public struct TvmmSnapshotStore {
         first += UInt64(count)
       }
     }
+    guard !cancellation() else { return .failure(.cancelled) }
     guard volume.synchronize(memory) else { return .failure(.volume) }
 
+    guard !cancellation() else { return .failure(.cancelled) }
     let state = Self.stateName(identifier)
     guard volume.create(state) else { return .failure(.volume) }
     var digest = TPM2SHA256()
     var offset: UInt64 = 0
     var volumeFailed = false
+    var cancelHit = false
     var staged = checkpoint
     let emitted = emitMigrationStateFrames(
       epoch: identifier, firstSequence: 0, cpuCount: shape.cpuCount,
       requiredDevices: shape.requiredDevices, cpuState: source.cpuState,
       deviceState: source.deviceState
     ) { frame, bytes in
+      guard !cancellation() else {
+        cancelHit = true
+        return false
+      }
       switch frame.content {
       case .cpu(let index, _): guard staged.cpuSaved(UInt64(index)) else { return false }
       case .device(let index, _):
@@ -379,15 +405,26 @@ public struct TvmmSnapshotStore {
       offset += UInt64(bytes.count)
       return true
     }
-    guard emitted else { return .failure(volumeFailed ? .volume : .machine) }
+    guard emitted else {
+      return .failure(cancelHit ? .cancelled : (volumeFailed ? .volume : .machine))
+    }
+    guard !cancellation() else { return .failure(.cancelled) }
     guard volume.synchronize(state) else { return .failure(.volume) }
 
     // The disks, as they are at the instant the memory and state are of.
     var diskFailure: TvmmSnapshotError?
     let disksTaken = Self.each(shape.disks) { index in
+      guard !cancellation() else {
+        diskFailure = .cancelled
+        return false
+      }
       let name = Self.diskName(identifier, index)
       guard source.captureDisk(index, name) else {
         diskFailure = .machine
+        return false
+      }
+      guard !cancellation() else {
+        diskFailure = .cancelled
         return false
       }
       guard volume.size(name) != nil, volume.synchronize(name) else {
@@ -401,11 +438,14 @@ public struct TvmmSnapshotStore {
     // Persistent memory is memory, not a disk, but it is outside the RAM
     // image and has the same stopped-instant capture boundary (VM-069).
     if shape.requiredDevices & Self.persistentMemoryBit != 0 {
+      guard !cancellation() else { return .failure(.cancelled) }
       let name = Self.persistentMemoryName(identifier)
       guard source.capturePersistentMemory(name) else { return .failure(.machine) }
+      guard !cancellation() else { return .failure(.cancelled) }
       guard volume.size(name) != nil, volume.synchronize(name) else { return .failure(.volume) }
     }
 
+    guard !cancellation() else { return .failure(.cancelled) }
     let manifest = TvmmSnapshotManifest(
       identifier: identifier, parent: parent, shape: shape, stateBytes: offset,
       stateDigest: digest.finish())
@@ -413,6 +453,9 @@ public struct TvmmSnapshotStore {
     guard volume.create(pending), volume.write(pending, offset: 0, manifest.encoded()),
       volume.synchronize(pending)
     else { return .failure(.volume) }
+    // This is the last cancellation point: the rename is the commit. A cancel
+    // request that arrives after it has a committed snapshot as its answer.
+    guard !cancellation() else { return .failure(.cancelled) }
     // The memory image holds the final dirty pages, the state stream every
     // CPU, controller and timer, and both are durable: sealing may only
     // refuse a machine that did not give all of its state.
