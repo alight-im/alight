@@ -3,9 +3,16 @@ import TarwinHVNested
 
 /// The architecture-specific atomic forms needed over one direct-mapped
 /// physical-memory word. The nested walkers use these for table-entry access
-/// and dirty bits, so the operations must be real read-modify-write atomics:
-/// a concurrent hardware or software write to the word is never lost.
+/// and dirty bits, so every operation is a real atomic access: a concurrent
+/// hardware or software write to the word is neither torn nor lost.
 public protocol NestedDirectMapAtomicOperations {
+  /// Atomically load the aligned word at `directMapAddress`. A concurrent
+  /// hardware access/dirty-bit update is either entirely before or entirely
+  /// after the value returned here; the word is never read as a torn pair of
+  /// smaller accesses or as a data race on ordinary memory.
+  @unsafe func atomicLoad64(directMapAddress: UInt) -> UInt64
+  /// Atomically store `value` to the aligned word at `directMapAddress`.
+  @unsafe func atomicStore64(directMapAddress: UInt, value: UInt64)
   /// Atomically OR `bits` into the aligned word at `directMapAddress`.
   @unsafe func atomicOr64(directMapAddress: UInt, bits: UInt64)
   /// Atomically replace the aligned word at `directMapAddress` with
@@ -25,6 +32,20 @@ public struct NestedKernelAtomicOperations: NestedDirectMapAtomicOperations {
 
   // Invariant: by `NestedDirectMapMemory`'s contract the address is the
   // aligned direct-map address of one live, writable eight-byte word.
+  @unsafe public func atomicLoad64(directMapAddress: UInt) -> UInt64 {
+    guard let word = unsafe UnsafeMutablePointer<KernelAtomicUInt64>(bitPattern: directMapAddress)
+    else { return 0 }
+    return unsafe word.pointee.loadSeqCst()
+  }
+
+  // Invariant: same validated live aligned-word invariant as `atomicLoad64`.
+  @unsafe public func atomicStore64(directMapAddress: UInt, value: UInt64) {
+    guard let word = unsafe UnsafeMutablePointer<KernelAtomicUInt64>(bitPattern: directMapAddress)
+    else { return }
+    unsafe word.pointee.storeSeqCst(value)
+  }
+
+  // Invariant: same validated live aligned-word invariant as `atomicLoad64`.
   @unsafe public func atomicOr64(directMapAddress: UInt, bits: UInt64) {
     guard let word = unsafe UnsafeMutablePointer<KernelAtomicUInt64>(bitPattern: directMapAddress)
     else { return }
@@ -34,7 +55,7 @@ public struct NestedKernelAtomicOperations: NestedDirectMapAtomicOperations {
   /// Compare-and-exchange loop implementing the composite set/clear update
   /// as one atomic publication. A lost race retries from the word the winner
   /// published, so no concurrent bit update is discarded.
-  // Invariant: same validated live aligned-word invariant as `atomicOr64`.
+  // Invariant: same validated live aligned-word invariant as `atomicLoad64`.
   @unsafe public func atomicUpdate64(directMapAddress: UInt, setBits: UInt64, clearBits: UInt64) {
     guard let word = unsafe UnsafeMutablePointer<KernelAtomicUInt64>(bitPattern: directMapAddress)
     else { return }
@@ -99,30 +120,28 @@ public struct NestedDirectMapMemory<Atomics: NestedDirectMapAtomicOperations>:
     return directMapBase + UInt(hostAddress - physicalBase)
   }
 
-  private func alignedWord(_ hostAddress: UInt64) -> UnsafeMutablePointer<UInt64>? {
-    guard hostAddress & 7 == 0, let address = directMapAddress(hostAddress, width: 8),
-      let pointer = unsafe UnsafeMutablePointer<UInt64>(bitPattern: address)
-    else { return nil }
-    return unsafe pointer
-  }
-
-  /// One naturally aligned word load. Every Tarwin target performs this as a
-  /// single little-endian memory access, which is the atomicity the page-table
-  /// walker contract requires for a published entry.
-  // Invariant: `alignedWord` answers only inside the direct map the creator
-  // keeps mapped, at an address whose alignment follows the page-aligned
-  // mapping bases and the checked naturally aligned physical address.
+  /// One naturally aligned atomic word load. Page-table entries can be
+  /// updated by hardware while a software walker reads them, so this is never
+  /// an ordinary racing load even though every Tarwin target also gives one
+  /// aligned word access single-copy atomicity in hardware.
+  // Invariant: the checked address is inside the direct map the creator keeps
+  // mapped, at an address whose alignment follows the page-aligned mapping
+  // bases and the checked naturally aligned physical address.
   public func load64(_ hostAddress: UInt64) -> UInt64? {
-    guard let word = unsafe alignedWord(hostAddress) else { return nil }
-    return unsafe word.pointee
+    guard hostAddress & 7 == 0, let address = directMapAddress(hostAddress, width: 8)
+    else { return nil }
+    return unsafe atomics.atomicLoad64(directMapAddress: address)
   }
 
-  /// One naturally aligned word store. A false answer means the address is
-  /// outside the mapping contract or misaligned; nothing was written.
+  /// One naturally aligned atomic word store. A false answer means the
+  /// address is outside the mapping contract or misaligned; nothing was
+  /// written. Atomic publication keeps a control-page write ordered with the
+  /// accesses and updates of the walker that consumes it.
   // Invariant: same direct-map lifetime and alignment invariant as `load64`.
   public func store64(_ hostAddress: UInt64, _ value: UInt64) -> Bool {
-    guard let word = unsafe alignedWord(hostAddress) else { return false }
-    unsafe word.pointee = value
+    guard hostAddress & 7 == 0, let address = directMapAddress(hostAddress, width: 8)
+    else { return false }
+    unsafe atomics.atomicStore64(directMapAddress: address, value: value)
     return true
   }
 

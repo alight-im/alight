@@ -82,7 +82,10 @@ Files at the top:
   compiled into a public binary.
   Its checkouts, artifact transfers and idempotent publication step retry
   once across transient network loss without weakening the exact-tag and
-  asset-set contract.
+  asset-set contract. Publication resumes only into non-draft release state
+  at the same target commit with the prerelease flag implied by the tag;
+  semver-suffixed tags publish as GitHub prereleases, and no workflow
+  concurrency group can replace a pending release dispatch.
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
 - `RELEASES.md`: the release policy: CI publication gates, Tarwin train

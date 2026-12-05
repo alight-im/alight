@@ -329,15 +329,16 @@ public struct SchedulerTargetMachine<Machine: SchedulerMachine & ~Copyable, Cloc
 {
   public var machine: Machine
   public var clock: Clock
-  private let meter: SchedulerTargetMeter
+  private let meter: SchedulerTargetMeter?
   private var switchStart: UInt64 = 0
   private var switchFrom: UInt64 = 0
   private var switchTo: UInt64 = 0
 
-  // Invariant: The caller passes a composed meter that stays valid, and is
-  // written by no one else, for as long as this machine schedules its CPU.
+  // Invariant: A composed meter stays valid, and is written by no one else,
+  // for as long as this machine schedules its CPU. Nil stays nil: the wrapped
+  // machine runs exactly and no measurement is written.
   @_semantics("tarwin.context.any")
-  public init(machine: consuming Machine, clock: Clock, meter: SchedulerTargetMeter) {
+  public init(machine: consuming Machine, clock: Clock, meter: SchedulerTargetMeter?) {
     self.machine = machine
     self.clock = clock
     self.meter = meter
@@ -397,7 +398,7 @@ public struct SchedulerTargetMachine<Machine: SchedulerMachine & ~Copyable, Cloc
   @_semantics("tarwin.context.any")
   public mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {
     machine.beginCPUAccounting(executing: executing, charging: charging)
-    guard switchTo != 0, switchTo == executing else { return }
+    guard let meter, switchTo != 0, switchTo == executing else { return }
     let now = clock.monotonicNow()
     let within = clock.sharesProcess(switchFrom, switchTo)
     meter.recordSwitch(
@@ -407,7 +408,7 @@ public struct SchedulerTargetMachine<Machine: SchedulerMachine & ~Copyable, Cloc
 
   @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {
-    if case .contextSwitch(_, let from, _, let to, _, _) = event {
+    if meter != nil, case .contextSwitch(_, let from, _, let to, _, _) = event {
       if from != 0, to != 0 {
         switchFrom = from
         switchTo = to
@@ -425,7 +426,7 @@ public struct SchedulerTargetMachine<Machine: SchedulerMachine & ~Copyable, Cloc
     switch measure {
     case .wakeToRunning(_, _, let qos, let wokenAt, let selectedAt):
       // The clock is read only for a class that has a target.
-      if qos == SchedClass.interactive || qos == SchedClass.deadline {
+      if let meter, qos == SchedClass.interactive || qos == SchedClass.deadline {
         let running = max(clock.monotonicNow(), selectedAt)
         meter.recordWake(
           qos: qos, nanoseconds: running >= wokenAt ? running - wokenAt : 0)

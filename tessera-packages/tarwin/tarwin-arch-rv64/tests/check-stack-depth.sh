@@ -6,6 +6,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
@@ -21,7 +22,7 @@ fi
 
 fixture() { # name, clang defines...
   name=$1; shift
-  clang --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions "$@" -c "$here/StackDepthFixture/Fixture.S" -o "$out/$name.o"
+  "$clang" --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions "$@" -c "$here/StackDepthFixture/Fixture.S" -o "$out/$name.o"
   ld.lld -e _start -Ttext=0x80200000 "$out/$name.o" -o "$out/$name.elf"
 }
 refused() { # elf, expected text, tool arguments...
@@ -70,7 +71,7 @@ refused "$out/exact.o.missing" 'cannot read'
 # no call edge: the depth is _start 16 + dispatch 48.
 table() { # name, clang defines...
   name=$1; shift
-  clang --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions "$@" -c "$here/StackDepthFixture/JumpTable.S" -o "$out/$name.o"
+  "$clang" --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions "$@" -c "$here/StackDepthFixture/JumpTable.S" -o "$out/$name.o"
   ld.lld -e _start -Ttext=0x80200000 "$out/$name.o" -o "$out/$name.elf"
 }
 table table
@@ -91,8 +92,8 @@ printf 'jumps dispatch\n' >"$out/table.annotations"
 # The package's entry assembly, linked the way the exception-vector probe links
 # it. Entry.S's own facts come from its annotation file; the probe supplies
 # its composition's: where its boot code loads sp and what its entry points reach.
-clang --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions -c "$here/ExceptionVectorProbe/Boot.S" -o "$out/Boot.o"
-clang --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions -c "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions -c "$here/ExceptionVectorProbe/Boot.S" -o "$out/Boot.o"
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -menable-experimental-extensions -c "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
 ld.lld -e _start -Ttext=0x80200000 "$out/Boot.o" "$out/Entry.o" -o "$out/probe.elf"
 refused "$out/probe.elf" 'tarwin_rv64_trap_entry changes the stack pointer'
 cat "$root/Sources/TarwinArchRv64Asm/stack-depth.annotations" >"$out/probe.annotations"
