@@ -13,10 +13,11 @@ is the rule for both.
 | `KwiftDB` | The store (`Store`, `Database`), documents and tables (`TableCatalog`), durable streams (`DurableStreams`), registered functions, the sync server (`SyncServer`) and replicas (`Replica`), and replication across servers (`ReplicationNode`, `ReplicationCoordinator`). No networking, so it also builds for WebAssembly. |
 | `KwiftDBQUIC` | Sync and replication over QUIC bidirectional streams, on SwiftNIO QUIC. Its types need the 27 releases on Apple platforms. |
 
-KwiftDB runs on macOS 13, iOS 16 and Linux; `KwiftDBQUIC` needs macOS and
-iOS 27 on Apple platforms. The storage engine is compiled with optimization
-in debug builds too, because apps under development read their replica on
-every screen.
+KwiftDB runs on macOS 26, iOS 16 and Linux; `KwiftDBQUIC` needs macOS and
+iOS 27 on Apple platforms. Debug builds use SwiftPM's ordinary settings so
+the package remains consumable as a dependency; storage hot paths use memory
+comparisons and unsafe-buffer walks rather than whole-target optimization
+overrides.
 
 ## Migrations and checkpoints
 
@@ -34,7 +35,7 @@ is run again.
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/tessera-os/kwift-db.git", from: "26.10.4"),
+  .package(url: "https://github.com/tessera-os/kwift-db.git", from: "26.12.1"),
 ],
 targets: [
   .target(name: "MyApp", dependencies: [

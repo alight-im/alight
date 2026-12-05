@@ -2681,6 +2681,222 @@ private func rawStatesController(
       && composition.publishedProcessorCount == nil)
 }
 
+@Test func memoryInventoryScratchCannotOverwriteTheEventLog() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var failure: EarlyBootCompositionFailure?
+  fixture.log.withUnsafeBytes { log in
+    guard let logBase = log.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<PhysicalRegion>(
+      start: UnsafeMutableRawPointer(mutating: logBase).assumingMemoryBound(to: PhysicalRegion.self),
+      count: fixture.inventoryScratch.regions.count)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.establishMemoryInventory(
+        map: map, at: fixture.mapAddress, scratch: overlapping)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .memoryInventoryScratchOverlapsEventLog
+      && composition.usableMemoryBytes == nil && composition.measuredBootEvidence != nil)
+}
+
+@Test func memoryInventoryScratchCannotOverwriteTheBootSet() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var failure: EarlyBootCompositionFailure?
+  fixture.bootSet.withUnsafeBytes { bootSet in
+    guard let bootSetBase = bootSet.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<PhysicalRegion>(
+      start: UnsafeMutableRawPointer(mutating: bootSetBase).assumingMemoryBound(to: PhysicalRegion.self),
+      count: fixture.inventoryScratch.regions.count)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.establishMemoryInventory(
+        map: map, at: fixture.mapAddress, scratch: overlapping)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .memoryInventoryScratchOverlapsBootSet
+      && composition.usableMemoryBytes == nil && composition.measuredBootEvidence != nil)
+}
+
+@Test func acpiInventoryScratchCannotOverwriteTheEventLog() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var failure: EarlyBootCompositionFailure?
+  fixture.log.withUnsafeBytes { log in
+    guard let logBase = log.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+      start: UnsafeMutableRawPointer(mutating: logBase).assumingMemoryBound(to: FirmwareProcessor.self),
+      count: 4)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.admitACPIProcessorInventory(
+        compositionACPIMemory(), family: .x64, into: overlapping,
+        map: map, at: fixture.mapAddress)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorInventoryScratchOverlapsEventLog
+      && composition.admittedACPIProcessorCount == nil
+      && composition.measuredBootEvidence != nil)
+}
+
+@Test func deviceTreeInventoryScratchCannotOverwriteTheBootSet() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var failure: EarlyBootCompositionFailure?
+  fixture.bootSet.withUnsafeBytes { bootSet in
+    guard let bootSetBase = bootSet.baseAddress else { return }
+    let overlapping = UnsafeMutableBufferPointer<FirmwareProcessor>(
+      start: UnsafeMutableRawPointer(mutating: bootSetBase).assumingMemoryBound(to: FirmwareProcessor.self),
+      count: 4)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+        compositionDeviceTreeMemory(), family: .arm64, into: overlapping,
+        map: map, at: fixture.mapAddress)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorInventoryScratchOverlapsBootSet
+      && composition.admittedDeviceTreeProcessorCount == nil
+      && composition.measuredBootEvidence != nil)
+}
+
+@Test func publicationScratchCannotOverwriteTheEventLog() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  fixture.log.withUnsafeBytes { log in
+    guard let logBase = log.baseAddress else { return }
+    let overlappingPublication = UnsafeMutableBufferPointer<PublishedCPU>(
+      start: UnsafeMutableRawPointer(mutating: logBase).assumingMemoryBound(to: PublishedCPU.self),
+      count: 2)
+    enteredControllerUsingRawPublication(
+      compositionInventory(), states: &states, publication: overlappingPublication)
+    { controller in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: overlappingPublication)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorPublicationScratchOverlapsEventLog
+      && composition.publishedProcessorCount == nil
+      && composition.measuredBootEvidence != nil)
+}
+
+@Test func publicationScratchCannotOverwriteTheBootSet() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  fixture.bootSet.withUnsafeBytes { bootSet in
+    guard let bootSetBase = bootSet.baseAddress else { return }
+    let overlappingPublication = UnsafeMutableBufferPointer<PublishedCPU>(
+      start: UnsafeMutableRawPointer(mutating: bootSetBase).assumingMemoryBound(to: PublishedCPU.self),
+      count: 2)
+    enteredControllerUsingRawPublication(
+      compositionInventory(), states: &states, publication: overlappingPublication)
+    { controller in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: overlappingPublication)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .processorPublicationScratchOverlapsBootSet
+      && composition.publishedProcessorCount == nil
+      && composition.measuredBootEvidence != nil)
+}
+
+@Test func startupStateCannotOverwriteTheEventLog() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  fixture.log.withUnsafeBytes { log in
+    guard let logBase = log.baseAddress else { return }
+    let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+      start: UnsafeMutableRawPointer(mutating: logBase).assumingMemoryBound(to: UInt8.self),
+      count: compositionInventory().count)
+    publication.withUnsafeMutableBufferPointer { output in
+      rawStatesController(compositionInventory(), states: overlappingStates) { controller in
+        if case .failure(let exact) = composition.publishProcessorPopulation(
+          controller: controller, into: output)
+        { failure = exact }
+      }
+    }
+  }
+  #expect(
+    failure == .startupStateOverlapsEventLog
+      && composition.publishedProcessorCount == nil
+      && composition.measuredBootEvidence != nil)
+}
+
+@Test func startupStateCannotOverwriteTheBootSet() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  fixture.bootSet.withUnsafeBytes { bootSet in
+    guard let bootSetBase = bootSet.baseAddress else { return }
+    let overlappingStates = UnsafeMutableBufferPointer<UInt8>(
+      start: UnsafeMutableRawPointer(mutating: bootSetBase).assumingMemoryBound(to: UInt8.self),
+      count: compositionInventory().count)
+    publication.withUnsafeMutableBufferPointer { output in
+      rawStatesController(compositionInventory(), states: overlappingStates) { controller in
+        if case .failure(let exact) = composition.publishProcessorPopulation(
+          controller: controller, into: output)
+        { failure = exact }
+      }
+    }
+  }
+  #expect(
+    failure == .startupStateOverlapsBootSet
+      && composition.publishedProcessorCount == nil
+      && composition.measuredBootEvidence != nil)
+}
+
 /// Admit the ACPI inventory without the realistic-flow trampoline
 /// admission the shared helper performs, for tests of the trampoline
 /// evidence itself.

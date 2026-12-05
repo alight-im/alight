@@ -69,7 +69,10 @@ name: CI
 #   job, an implicit matrix fail-fast policy, a job-level continue-on-error
 #   (which rewrites a failed leg's result to success before the aggregate
 #   reads it), a trigger filter that skips validation verdicts, a missing
-#   validation trigger, a conditional normative build or validation step or
+#   validation trigger, a conditional normative build or validation step,
+#   a step-level continue-on-error on a normative detection or validation
+#   step (which rewrites that step's failure to success inside the leg, so
+#   a red compile or test reads green exactly as the job-level key does) or
 #   an aggregate job that no longer runs unconditionally over every
 #   detection and matrix result fails before validation can become a
 #   checkpoint, so the uncancelled queue contract cannot silently regress
@@ -462,14 +465,27 @@ jobs:
           # are environmental or fixed-fanout machinery, but the normative
           # validation steps themselves are part of this workflow's contract.
           # The test step has exactly one legitimate condition: detection's
-          # package metadata says whether that package carries tests. Parse
-          # the two matrix jobs structurally rather than grepping names: step
-          # entries sit at six spaces, their `if` properties at eight, and
-          # shell-script contents sit deeper, so indentation is the
-          # discriminator here as it is for the job-level keys above.
+          # package metadata says whether that package carries tests.
+          # Step-level continue-on-error is the same surface one key deeper:
+          # the workflow uses it deliberately on the retried first attempt of
+          # an environmental checkout, cache or upload, but on a normative
+          # detection or validation step it rewrites that step's failure to
+          # success inside the leg — nothing downstream reads a compile or
+          # test step's outcome, so the red verdict would read green exactly
+          # as with the job-level key rejected above. Every required
+          # normative step is therefore also required to carry no
+          # continue-on-error. Parse the detection and matrix jobs
+          # structurally rather than grepping names: step entries sit at six
+          # spaces, their `if` and `continue-on-error` properties at eight,
+          # and shell-script contents sit deeper, so indentation is the
+          # discriminator here as it is for the job-level keys above. Steps
+          # are keyed by their name when they carry one and by their id
+          # otherwise, because detection's normative pipeline steps are
+          # id-only.
           awk '
             function finish_step(key) {
               if (!in_step) { return }
+              if (current_name == "") { current_name = current_id }
               if (current_name != "") {
                 key = job SUBSEP current_name
                 seen[key]++
@@ -477,33 +493,42 @@ jobs:
                   conditioned[key] = 1
                   conditions[key] = current_condition
                 }
+                if (current_lenient) {
+                  lenient[key] = 1
+                }
               }
               in_step = 0
               current_name = ""
+              current_id = ""
               current_conditioned = 0
               current_condition = ""
+              current_lenient = 0
             }
             function require_step(job, step, expected, key) {
               key = job SUBSEP step
               if (!(key in seen)) {
-                print "matrix job " job " has no validation step named " step > "/dev/stderr"
+                print "job " job " has no validation step named " step > "/dev/stderr"
                 missing = 1
                 return
               }
               if (seen[key] != 1) {
-                print "matrix job " job " has duplicate validation steps named " step > "/dev/stderr"
+                print "job " job " has duplicate validation steps named " step > "/dev/stderr"
                 missing = 1
                 return
               }
+              if (key in lenient) {
+                print "validation step " step " in job " job " carries continue-on-error and rewrites a failed verdict to success" > "/dev/stderr"
+                missing = 1
+              }
               if (expected == "") {
                 if (key in conditioned) {
-                  print "validation step " step " in matrix job " job " is conditional and can skip the verdict" > "/dev/stderr"
+                  print "validation step " step " in job " job " is conditional and can skip the verdict" > "/dev/stderr"
                   missing = 1
                 }
                 return
               }
               if (!(key in conditioned) || conditions[key] != expected) {
-                print "validation step " step " in matrix job " job " does not carry exactly the deliberate condition " expected > "/dev/stderr"
+                print "validation step " step " in job " job " does not carry exactly the deliberate condition " expected > "/dev/stderr"
                 missing = 1
               }
             }
@@ -511,7 +536,7 @@ jobs:
               finish_step()
               job = $1
               sub(/:$/, "", job)
-              in_matrix = (job == "linux" || job == "binaries-linux")
+              in_matrix = (job == "linux" || job == "binaries-linux" || job == "detect")
               next
             }
             !in_matrix { next }
@@ -521,10 +546,15 @@ jobs:
               if ($0 ~ /^      - name:[[:space:]]+/) {
                 current_name = $0
                 sub(/^      - name:[[:space:]]+/, "", current_name)
+              } else if ($0 ~ /^      - id:[[:space:]]+/) {
+                current_id = $0
+                sub(/^      - id:[[:space:]]+/, "", current_id)
               } else if ($0 ~ /^      - if:[[:space:]]+/) {
                 current_conditioned = 1
                 current_condition = $0
                 sub(/^      - if:[[:space:]]+/, "", current_condition)
+              } else if ($0 ~ /^      - continue-on-error:[[:space:]]*true[[:space:]]*$/) {
+                current_lenient = 1
               }
               next
             }
@@ -533,10 +563,19 @@ jobs:
               sub(/^        name:[[:space:]]+/, "", current_name)
               next
             }
+            in_step && /^        id:[[:space:]]+/ {
+              current_id = $0
+              sub(/^        id:[[:space:]]+/, "", current_id)
+              next
+            }
             in_step && /^        if:[[:space:]]+/ {
               current_conditioned = 1
               current_condition = $0
               sub(/^        if:[[:space:]]+/, "", current_condition)
+              next
+            }
+            in_step && /^        continue-on-error:[[:space:]]*true[[:space:]]*$/ {
+              current_lenient = 1
               next
             }
             END {
@@ -547,6 +586,11 @@ jobs:
               require_step("binaries-linux", "Build release products", "")
               require_step("binaries-linux", "Stage the binaries", "")
               require_step("binaries-linux", "Validate the binaries", "")
+              require_step("detect", "Enforce the uncancelled workflow contract", "")
+              require_step("detect", "Choose the validation base", "")
+              require_step("detect", "Fetch the validation base", "")
+              require_step("detect", "dirty", "")
+              require_step("detect", "Keep only packages this mirror can build", "")
               exit missing
             }
           ' "$workflow"
