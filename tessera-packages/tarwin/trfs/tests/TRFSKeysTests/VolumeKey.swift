@@ -90,15 +90,14 @@ final class VolumeKeyTests: XCTestCase {
     throws -> (TrfsDigest, UInt64)
   {
     guard let key = boot.volumeKey(id) else { throw NoKey() }
-    let binding = try XCTUnwrap(TrfsVolumeKey.binding(of: key, mounting: id))
     let cipher = UnsafeMutablePointer<TrfsAes256XtsCipher>.allocate(capacity: 1)
     defer { cipher.deallocate() }
-    XCTAssertTrue(TrfsVolumeKey.keyPortable(cipher, with: key, mounting: id, keyring: boot.keyring))
-    defer { cipher.pointee.eraseKeyframes() }
     let cache = SectorPin(physical: 0x1000, bytes: pages.all[0])!
     let media = try XCTUnwrap(
-      TrfsEncryptedMedia(
-        io: disk, cipher: cipher, privatePage: cache, ciphertext: disk.stage, binding: binding))
+      TrfsVolumeKey.portableMedia(
+        io: disk, cipher: cipher, with: key, mounting: id, keyring: boot.keyring,
+        privatePage: cache, ciphertext: disk.stage))
+    defer { cipher.pointee.eraseKeyframes() }
     pages.all[3].initializeMemory(as: UInt8.self, repeating: 0)
     XCTAssertTrue(media.write(0, from: .init(pages.all[3])))
     XCTAssertTrue(media.write(1, from: .init(pages.all[3])))
@@ -128,14 +127,13 @@ final class VolumeKeyTests: XCTestCase {
     // Another boot holds the same root and nothing else of the first.
     let boot = Boot(rootBytes: rootBytes)
     guard let key = boot.volumeKey(id) else { throw NoKey() }
-    let binding = try XCTUnwrap(TrfsVolumeKey.binding(of: key, mounting: id))
     let cipher = UnsafeMutablePointer<TrfsAes256XtsCipher>.allocate(capacity: 1)
     defer { cipher.deallocate() }
-    XCTAssertTrue(TrfsVolumeKey.keyPortable(cipher, with: key, mounting: id, keyring: boot.keyring))
     let cache = SectorPin(physical: 0x1000, bytes: pages.all[0])!
     let media = try XCTUnwrap(
-      TrfsEncryptedMedia(
-        io: disk, cipher: cipher, privatePage: cache, ciphertext: stage, binding: binding))
+      TrfsVolumeKey.portableMedia(
+        io: disk, cipher: cipher, with: key, mounting: id, keyring: boot.keyring,
+        privatePage: cache, ciphertext: stage))
     var volume = TrfsVolume(media: media, scratch: pages.all[2])!
     XCTAssertTrue(volume.mount(expected: root))
     let head = try XCTUnwrap(volume.snapshot)
@@ -158,17 +156,14 @@ final class VolumeKeyTests: XCTestCase {
 
       let boot = Boot(rootBytes: rootBytes)
       guard let key = boot.volumeKey(id) else { throw NoKey() }
-      let binding = try XCTUnwrap(TrfsVolumeKey.binding(of: key, mounting: id))
       let cipher = UnsafeMutablePointer<TrfsCpuAesXtsCipher<TrfsOwnedVectorState>>.allocate(
         capacity: 1)
       defer { cipher.deallocate() }
-      XCTAssertTrue(
-        TrfsVolumeKey.keyCpu(
-          cipher, with: key, mounting: id, keyring: boot.keyring, bracket: TrfsOwnedVectorState()))
       let cache = SectorPin(physical: 0x1000, bytes: pages.all[0])!
       let media = try XCTUnwrap(
-        TrfsEncryptedMedia(
-          io: disk, cipher: cipher, privatePage: cache, ciphertext: stage, binding: binding))
+        TrfsVolumeKey.cpuMedia(
+          io: disk, cipher: cipher, with: key, mounting: id, keyring: boot.keyring,
+          bracket: TrfsOwnedVectorState(), privatePage: cache, ciphertext: stage))
       var volume = TrfsVolume(media: media, scratch: pages.all[2])!
       XCTAssertTrue(volume.mount(expected: root))
       let head = try XCTUnwrap(volume.snapshot)
