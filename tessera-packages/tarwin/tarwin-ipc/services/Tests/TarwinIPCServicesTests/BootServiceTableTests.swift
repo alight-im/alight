@@ -139,6 +139,35 @@ final class BootServiceTableTests: XCTestCase {
     XCTAssertNil(table.lookupEndpoint(50))
   }
 
+  func testObjectIdentitiesCannotRegisterTwice() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let first = nameBytes("devicekit.manager")
+    let second = nameBytes("tessera.bootdrv")
+    guard case .registered(let firstRegistration) = table.register(
+      name: first, process: 5, endpoint: 50)
+    else { return XCTFail() }
+
+    // Kernel object identifiers are unique. Reusing either one would make
+    // death attribution a coin flip between two live services, however valid
+    // the second service's distinct name is.
+    XCTAssertEqual(
+      table.register(name: second, process: 5, endpoint: 51), .conflictingObject)
+    XCTAssertEqual(
+      table.register(name: second, process: 6, endpoint: 50), .conflictingObject)
+
+    // Consumption moves the end into a startup message; it does not destroy
+    // the endpoint object. The same identity still cannot become another
+    // service's end even though reverse discovery has retired it.
+    XCTAssertTrue(table.consumeEndpoint(token: firstRegistration.token))
+    XCTAssertNil(table.lookupEndpoint(50))
+    XCTAssertEqual(
+      table.register(name: second, process: 6, endpoint: 50), .conflictingObject)
+    XCTAssertEqual(table.count, 1)
+    XCTAssertNil(table.lookup(name: second))
+  }
+
   func testManyCollidingNamesStayExact() {
     let storage = TableStorage(count: 32)
     defer { storage.destroy() }

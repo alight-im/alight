@@ -53,6 +53,12 @@ public enum BootServiceRegisterOutcome: Equatable {
   case registered(BootServiceRegistration)
   case invalidName
   case duplicate
+  /// The process or endpoint object identifier already belongs to a live
+  /// registration. Kernel object identifiers are unique, so accepting one
+  /// twice would make death attribution ambiguous; the refusal is exact
+  /// rather than treating the composition's broken identity input as a
+  /// duplicate name.
+  case conflictingObject
   case noSpace
 }
 
@@ -179,6 +185,15 @@ public struct BootServiceTable {
       }
       cursor = slot.nameNext
     }
+    // Object identifiers name exactly one kernel object for the whole boot.
+    // A live registration holding either one — even an endpoint already
+    // consumed into a startup message, whose object still exists in its
+    // consumer — would make death attribution ambiguous, so refuse the
+    // composition's broken input before taking a slot. Each check is the
+    // same one-chain walk discovery performs.
+    guard !endpointObjectIsHeld(endpoint), lookupProcess(process) == nil else {
+      return .conflictingObject
+    }
     guard freeHead >= 0 else { return .noSpace }
     let index = freeHead
     freeHead = slots[index].nextFree
@@ -242,7 +257,27 @@ public struct BootServiceTable {
     return nil
   }
 
-  /// The registration whose bootstrap peer end is `endpoint`, or nil.
+  /// Whether any live registration owns `endpoint`, whether or not that
+  /// end is still discoverable. Consumption retires discovery, never the
+  /// object: the consumer's startup message now carries it, so the same
+  /// object identifier remains held until the owning registration dies.
+  @inline(__always)
+  private func endpointObjectIsHeld(_ endpoint: UInt64) -> Bool {
+    guard endpoint != 0 else { return false }
+    var cursor = unsafe Int(endpointBuckets[bucket(ofKoid: endpoint)])
+    while cursor >= 0 {
+      let slot = slots[cursor]
+      if slot.active, slot.endpoint == endpoint || slot.consumedEndpoint == endpoint {
+        return true
+      }
+      cursor = slot.endpointNext
+    }
+    return false
+  }
+
+  /// The registration whose unconsumed bootstrap peer end is `endpoint`,
+  /// or nil. Consumed ends remain on this chain as ownership evidence but
+  /// never answer discovery: exactly one startup message may carry one end.
   @_semantics("tarwin.context.any")
   public func lookupEndpoint(_ endpoint: UInt64) -> BootServiceRegistration? {
     guard endpoint != 0 else { return nil }
@@ -314,17 +349,11 @@ public struct BootServiceTable {
     let slot = slots[index]
     guard slot.active, slot.generation == generation, slot.endpoint != 0 else { return false }
 
-    if slot.endpointPrevious >= 0 {
-      slots[slot.endpointPrevious].endpointNext = slot.endpointNext
-    } else {
-      unsafe endpointBuckets[slot.endpointBucket] = Int32(slot.endpointNext)
-    }
-    if slot.endpointNext >= 0 {
-      slots[slot.endpointNext].endpointPrevious = slot.endpointPrevious
-    }
-    slots[index].endpointBucket = -1
-    slots[index].endpointPrevious = -1
-    slots[index].endpointNext = -1
+    // Keep the slot on the endpoint chain. Discovery compares only
+    // `endpoint`, which becomes zero here, while ownership conflict compares
+    // `consumedEndpoint` as well: the object has moved to its consumer, not
+    // ceased to exist. Withdrawal still unchains in constant time through
+    // the same embedded pair.
     slots[index].consumedEndpoint = slot.endpoint
     slots[index].endpoint = 0
     return true
@@ -350,15 +379,11 @@ public struct BootServiceTable {
       slot.consumedEndpoint == endpoint, lookupEndpoint(endpoint) == nil
     else { return false }
 
-    let chain = bucket(ofKoid: endpoint)
-    let head = unsafe Int(endpointBuckets[chain])
+    // The chain links never left: consumption changed discoverability, not
+    // ownership. Restoring the unpublished write is therefore exactly the
+    // inverse state transition, with no second insertion.
     slots[index].endpoint = endpoint
-    slots[index].endpointBucket = chain
-    slots[index].endpointPrevious = -1
-    slots[index].endpointNext = head
     slots[index].consumedEndpoint = 0
-    if head >= 0 { slots[head].endpointPrevious = index }
-    unsafe endpointBuckets[chain] = Int32(index)
     return true
   }
 
@@ -387,8 +412,8 @@ public struct BootServiceTable {
     if slot.nameNext >= 0 {
       slots[slot.nameNext].namePrevious = slot.namePrevious
     }
-    // The endpoint chain may already have been dropped by consumeEndpoint;
-    // its bucket is -1 then and there is nothing to unchain.
+    // The endpoint chain still holds consumed ends as ownership evidence;
+    // withdrawal is where every version of the object identity leaves it.
     if slot.endpointBucket >= 0 {
       if slot.endpointPrevious >= 0 {
         slots[slot.endpointPrevious].endpointNext = slot.endpointNext
