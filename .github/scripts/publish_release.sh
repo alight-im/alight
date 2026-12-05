@@ -11,6 +11,13 @@
 # release and completes the upload rather than either missing that partial
 # success or masking a persistent failure as green.
 #
+# An existing release is resumable only when it is the release this automation
+# would have created: not a draft, aimed at the same target commit and with
+# the prerelease flag implied by the tag. Anything else is foreign release
+# state, not a partial automation attempt; uploading into it could publish the
+# binaries under the wrong release metadata or leave them inside an invisible
+# draft, so it is refused rather than retried.
+#
 # Usage: publish_release.sh <tag> <dist-dir> <target-sha> [notes-file]
 # Requires gh on PATH authenticated through GH_TOKEN. The retry backoff in
 # seconds is RELEASE_RETRY_BACKOFF (default 20).
@@ -41,19 +48,52 @@ if [ "${#assets[@]}" -eq 0 ]; then
     exit 1
 fi
 
+# The tag grammar admits a semver-style suffix after the numeric version.
+# Such a tag is a prerelease on GitHub as well as in the version contract;
+# creating it as a final release would mislead both users and update tooling.
+expected_prerelease=false
+if [[ $tag =~ -[0-9]+\.[0-9]+(\.[0-9]+)?-[A-Za-z0-9.]+$ ]]; then
+    expected_prerelease=true
+fi
+
+release_state() {
+    gh release view "$tag" \
+        --json isDraft,isPrerelease,targetCommitish \
+        --jq '"\(.isDraft) \(.isPrerelease) \(.targetCommitish)"'
+}
+
 publish_release() {
-    if gh release view "$tag" >/dev/null 2>&1; then
+    if state=$(release_state 2>/dev/null); then
+        read -r is_draft is_prerelease target_commitish <<<"$state"
+        if [ "$is_draft" != false ]; then
+            echo "release $tag is a draft; refusing to treat foreign unpublished state as a resumable release" >&2
+            exit 1
+        fi
+        if [ "$target_commitish" != "$target" ]; then
+            echo "release $tag targets $target_commitish, not $target; refusing to upload into foreign release state" >&2
+            exit 1
+        fi
+        if [ "$is_prerelease" != "$expected_prerelease" ]; then
+            echo "release $tag has prerelease=$is_prerelease, expected $expected_prerelease; refusing to upload into foreign release state" >&2
+            exit 1
+        fi
         # A previous attempt can create the release and then fail while
         # uploading. Resuming at the same commit replaces every generated
         # asset instead of being permanently blocked by the tag.
         echo "release $tag exists; replacing its generated assets"
         gh release upload "$tag" "$dist"/* --clobber || return
-    elif [ -n "$notes_file" ]; then
-        gh release create "$tag" --target "$target" --title "$tag" \
-            --notes-file "$notes_file" "$dist"/* || return
     else
-        gh release create "$tag" --target "$target" --title "$tag" \
-            --generate-notes "$dist"/* || return
+        create_args=(release create "$tag" --target "$target" --title "$tag")
+        if [ "$expected_prerelease" = true ]; then
+            create_args+=(--prerelease)
+        fi
+        if [ -n "$notes_file" ]; then
+            create_args+=(--notes-file "$notes_file")
+        else
+            create_args+=(--generate-notes)
+        fi
+        create_args+=("$dist"/*)
+        gh "${create_args[@]}" || return
     fi
 }
 

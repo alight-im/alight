@@ -1197,6 +1197,18 @@ elif [ "$(uname -s)" = Darwin ]; then
         run_swiftq swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-package-$scratch"
     done
+    # Boot image and handoff integration: the tarwin-image suites link, sign,
+    # compose, stage and verify complete kernel images and boot sets through
+    # the production tarboot admission paths, and the bootopts suites draw
+    # staged placements and validate whole boot-information handoffs against
+    # the train's completeness rules. These are the host integration points
+    # of the boot chain the section 6 matrix boots; both packages build only
+    # for macOS hosts, so they stand inside the Darwin gate beside the
+    # user-mode composition rather than in the cross-platform host loop.
+    run_swiftq swift test --package-path "$root/tarwin-image" \
+        --scratch-path "$out/host-boot-image"
+    run_swiftq swift test --package-path "$root/tarwin-image/bootopts" \
+        --scratch-path "$out/host-bootopts"
     # macOS platform integration: the host device wire, capture and driver
     # packages and the Metal-backed display and GPU paths run against this
     # Mac's real IOKit, HID, audio, power and Metal services. Their evidence

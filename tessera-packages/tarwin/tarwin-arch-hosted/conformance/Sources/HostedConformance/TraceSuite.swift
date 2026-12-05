@@ -1245,3 +1245,492 @@ func makeUserRingCase() -> HostedCase {
     return .failed(failures.joined(separator: ","), rows: rows)
   }
 }
+
+// MARK: - trace.log-filter-ring
+
+private let hostedLogPage = 4096
+private let hostedLogGuardByte: UInt8 = 0xA5
+private let hostedLogMessageBytes: UInt64 = 12
+
+/// Byte `index` of the message processor `actor` logs as its `sequence`th.
+private func hostedLogByte(_ actor: UInt64, _ sequence: UInt64, _ index: UInt64) -> UInt8 {
+  switch index {
+  case 0: return UInt8(truncatingIfNeeded: actor)
+  case 1, 2, 3, 4: return UInt8(truncatingIfNeeded: sequence >> ((index &- 1) &* 8))
+  default: return UInt8(truncatingIfNeeded: index) &+ 0x40
+  }
+}
+
+/// The production kernel log in page-aligned storage with sentinel guard
+/// pages either side of it. The class box is deliberate: worker closures
+/// running on hosted CPUs need a sendable owner for the noncopyable log and
+/// the storage whose lifetime outlives every write.
+private final class HostedLogBox: @unchecked Sendable {
+  let block: UnsafeMutableRawBufferPointer
+  let body: UnsafeMutableRawBufferPointer
+  let log: KernelLog
+
+  init?(capacity: UInt64, filter: KernelLogFilter) {
+    guard let bytes = KernelLog.storageBytes(capacity: capacity), bytes <= UInt64(Int.max)
+    else { return nil }
+    let count = (Int(bytes) &+ hostedLogPage &- 1) & ~(hostedLogPage &- 1)
+    block = .allocate(byteCount: count &+ 2 &* hostedLogPage, alignment: hostedLogPage)
+    body = UnsafeMutableRawBufferPointer(rebasing: block[hostedLogPage..<(hostedLogPage &+ count)])
+    for index in 0..<hostedLogPage {
+      block[index] = hostedLogGuardByte
+      block[hostedLogPage &+ count &+ index] = hostedLogGuardByte
+    }
+    guard let log = KernelLog(storage: body, capacity: capacity, filter: filter) else {
+      block.deallocate()
+      return nil
+    }
+    self.log = log
+  }
+
+  deinit { block.deallocate() }
+
+  var guardsIntact: Bool {
+    let count = body.count
+    for index in 0..<hostedLogPage {
+      if block[index] != hostedLogGuardByte
+        || block[hostedLogPage &+ count &+ index] != hostedLogGuardByte
+      {
+        return false
+      }
+    }
+    return true
+  }
+}
+
+private struct HostedLogTally {
+  var stored: UInt64 = 0
+  var lost: UInt64 = 0
+  var read: UInt64 = 0
+  var faults: UInt64 = 0
+}
+
+/// A drain cursor shared with the one hosted CPU acting as the logger. Only
+/// that CPU touches it; the object only states that discipline to Swift's
+/// sendability checking.
+private struct HostedLogDrainMemory: @unchecked Sendable {
+  let pointer: UnsafeMutablePointer<KernelLogDrain>
+}
+
+/// `trace.log-filter-ring` (Tarwin.md section 34.1; section 28.1): the one
+/// kernel log every kernel path logs through. Filter decisions cost a
+/// disabled entry nothing — no clock read, no message evaluation, no slot;
+/// the boot threshold, an ordered exact list, sampling and replacement each
+/// decide what reaches the logger; long messages are cut and marked; the
+/// logger's cursor keeps an entry it cannot deliver and stops at a head or
+/// record the kernel could not have published; a full ring loses and counts;
+/// and every hosted processor logging at once while one drains delivers each
+/// processor's entries whole and in order with exactly the refused writes
+/// counted lost. Kernel-side writes and list installations run on the
+/// machine's virtual CPUs; the drain is the logger service's end of the
+/// shared ring.
+func makeLogFilterRingCase() -> HostedCase {
+  HostedCase(
+    key: "trace.log-filter-ring", suite: "trace",
+    title: "kernel log filtering, ring publication and drain discipline",
+    cpuCount: 2
+  ) { context in
+    let machine = context.machine
+    let actors = 2
+    var rows: [String] = []
+    var failures: [String] = []
+
+    var capacityProbe = UInt64(1)
+    var smallest: UInt64? = nil
+    while capacityProbe <= 1 << 20 {
+      if KernelLogRingLayout.validCapacity(capacityProbe) {
+        smallest = capacityProbe
+        break
+      }
+      capacityProbe <<= 1
+    }
+    guard let capacity = smallest,
+      let box = HostedLogBox(capacity: capacity, filter: KernelLogFilter(defaultLevel: .notice)),
+      let view = KernelLogRingView(mapping: box.log.ringRegion),
+      var drain = KernelLogDrain(capacity: capacity)
+    else {
+      return .notVerified(
+        "the kernel builds its log ring in storage reserved at boot and the logger maps it")
+    }
+    rows.append("trace-log-filter-ring\tring-capacity\t\(capacity)")
+
+    var now: UInt64 = 5_000
+
+    // The boot log list: a level threshold for every category. An entry it
+    // disables reads no clock, evaluates no message and takes no slot.
+    var evaluated = false
+    let quiet = machine.run(cpu: 0, {
+      box.log.log(
+        .sched, .info, cpu: 0,
+        at: {
+          evaluated = true
+          return now
+        }, length: hostedLogMessageBytes,
+        byte: {
+          evaluated = true
+          return hostedLogByte(0, 0, $0)
+        })
+    })
+    let disabledHolds =
+      quiet == .filtered && !evaluated && view.head() == 0 && view.lost == 0
+      && !box.log.records(.sched, .info)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "disabled-entry-evaluates-nothing", passed: disabledHolds)
+
+    // An entry at the list's level reaches the logger through the ring with
+    // its category, level, instant and message.
+    let loud = machine.run(cpu: 0, {
+      box.log.log(
+        .sched, .notice, cpu: 0,
+        at: {
+          now &+= 1
+          return now
+        }, length: hostedLogMessageBytes, byte: { hostedLogByte(0, 1, $0) })
+    })
+    var delivered = false
+    let taken = drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) },
+      sink: { (entry: borrowing KernelLogEntry) -> Bool in
+        var same = true
+        if entry.category != .sched { same = false }
+        if entry.level != .notice { same = false }
+        if entry.truncated { same = false }
+        if UInt64(entry.length) != hostedLogMessageBytes { same = false }
+        if entry.monotonicNanos != now { same = false }
+        var index: UInt64 = 0
+        while index < hostedLogMessageBytes {
+          if entry.bytes[Int(index)] != hostedLogByte(0, 1, index) { same = false }
+          index &+= 1
+        }
+        delivered = same
+        return true
+      }, releaseTail: { view.releaseTail($0) })
+    let nothing = drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: { _ in false },
+      releaseTail: { view.releaseTail($0) })
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "admitted-entry-reaches-logger",
+      passed: loud == .stored && taken == .progress && delivered && nothing == .empty)
+
+    // An ordered exact log list: the first entry naming a category and level
+    // decides it; a list for another subsystem, or one with an unreadable
+    // entry, is refused whole.
+    func rule(_ index: UInt64) -> KernelLogListEntry? {
+      switch index {
+      case 0: return KernelLogListEntry(category: .vm, level: .info, action: .enable)
+      case 1: return KernelLogListEntry(category: .vm, level: .info, action: .disable)
+      case 2: return KernelLogListEntry(category: .vm, level: .fault, action: .disable)
+      case 3: return KernelLogListEntry(category: .vm, level: .fault, action: .enable)
+      case 4: return KernelLogListEntry(category: .net, level: .debug, action: .sample)
+      case 5: return KernelLogListEntry(category: .ipc, level: .error, action: .enable)
+      default: return nil
+      }
+    }
+    let misnamed = KernelLogFilter(
+      subsystemByteCount: KernelLogSubsystem.byteCount,
+      subsystemByte: { $0 == 0 ? 0x54 : KernelLogSubsystem.byte($0) }, entryCount: 6, entry: rule)
+    let unreadable = KernelLogFilter(
+      subsystemByteCount: KernelLogSubsystem.byteCount, subsystemByte: KernelLogSubsystem.byte,
+      entryCount: 7, entry: rule)
+    guard
+      let list = KernelLogFilter(
+        subsystemByteCount: KernelLogSubsystem.byteCount, subsystemByte: KernelLogSubsystem.byte,
+        entryCount: 6, entry: rule)
+    else {
+      return .notVerified("the kernel refuses a log list written for its own subsystem")
+    }
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "foreign-or-unreadable-list-refused",
+      passed: misnamed == nil && unreadable == nil)
+    let installed = machine.run(cpu: 0, { box.log.install(list, cpu: 0) }) == true
+
+    func plain(
+      _ category: KernelCategory, _ level: KernelLogLevel
+    ) -> KernelLogWriteResult? {
+      machine.run(cpu: 0, {
+        box.log.log(
+          category, level, cpu: 0,
+          at: {
+            now &+= 1
+            return now
+          }, length: hostedLogMessageBytes, byte: { hostedLogByte(0, 2, $0) })
+      })
+    }
+    /// Takes every published entry; true when there were `count`, all of
+    /// `category`.
+    func take(_ drain: inout KernelLogDrain, _ count: UInt64, _ category: KernelCategory) -> Bool {
+      var seen: UInt64 = 0
+      var matching = true
+      while drain.step(
+        head: view.head(), copyByte: { view.copyByte($0, $1) },
+        sink: { (entry: borrowing KernelLogEntry) -> Bool in
+          if entry.category != category { matching = false }
+          seen &+= 1
+          return true
+        }, releaseTail: { view.releaseTail($0) }) == .progress
+      {}
+      return matching && seen == count
+    }
+    let firstWins =
+      plain(.vm, .info) == .stored && plain(.vm, .fault) == .filtered && take(&drain, 1, .vm)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "ordered-list-first-match-decides",
+      passed: installed && firstWins)
+    let unlisted =
+      plain(.sched, .notice) == .filtered && plain(.vm, .notice) == .filtered
+      && plain(.ipc, .fault) == .filtered && plain(.ipc, .error) == .stored
+      && take(&drain, 1, .ipc)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "unlisted-category-level-not-recorded", passed: unlisted)
+
+    // A sampled entry is recorded once per sampling interval, starting with
+    // its first occurrence.
+    var sampled: UInt64 = 0
+    var firstSampled = false
+    var occurrence: UInt64 = 0
+    let occurrences = KernelLogSampling.interval &* 3
+    while occurrence < occurrences {
+      let result = plain(.net, .debug)
+      if result == .stored {
+        sampled &+= 1
+        if occurrence == 0 { firstSampled = true }
+      }
+      occurrence &+= 1
+    }
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "sampled-entry-interval",
+      passed: firstSampled && sampled == occurrences / KernelLogSampling.interval
+        && take(&drain, sampled, .net))
+
+    // A replaced list decides every later entry, category by category.
+    var thresholds = KernelLogFilter(defaultLevel: .notice)
+    thresholds.set(.vm, minimum: nil)
+    thresholds.set(.gpu, minimum: .trace)
+    let replaced = machine.run(cpu: 0, { box.log.install(thresholds, cpu: 0) }) == true
+    let silenced =
+      plain(.vm, .fault) == .filtered && plain(.gpu, .trace) == .stored && take(&drain, 1, .gpu)
+      && plain(.sched, .info) == .filtered && plain(.sched, .fault) == .stored
+      && take(&drain, 1, .sched)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "replaced-list-decides-later-entries",
+      passed: replaced && silenced)
+
+    // A message longer than a record is cut to the record and marked as cut.
+    let long = machine.run(cpu: 0, {
+      box.log.log(
+        .panic, .fault, cpu: 0, at: { now }, length: KernelLogWireLayout.payloadBytes &+ 40,
+        byte: { UInt8(truncatingIfNeeded: $0 % 200) &+ 1 })
+    })
+    var cut = false
+    let longTaken = drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) },
+      sink: { (entry: borrowing KernelLogEntry) -> Bool in
+        var same = entry.truncated
+        if UInt64(entry.length) != KernelLogWireLayout.payloadBytes { same = false }
+        var index: UInt64 = 0
+        while index < KernelLogWireLayout.payloadBytes {
+          if entry.bytes[Int(index)] != UInt8(truncatingIfNeeded: index % 200) &+ 1 { same = false }
+          index &+= 1
+        }
+        cut = same
+        return true
+      }, releaseTail: { view.releaseTail($0) })
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "long-message-cut-and-marked",
+      passed: long == .stored && longTaken == .progress && cut)
+
+    // An entry the logger could not deliver stays in the ring; the cursor
+    // stops at a head or record the kernel could not have published and
+    // skips nothing.
+    let held = plain(.sched, .error)
+    let before = drain.consumed
+    let pressed = drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: { _ in false },
+      releaseTail: { view.releaseTail($0) })
+    let afterPressure = drain.consumed
+    let impossible = drain.step(
+      head: view.head() &+ capacity &+ 1, copyByte: { view.copyByte($0, $1) }, sink: { _ in true },
+      releaseTail: { view.releaseTail($0) })
+    let backwards = drain.step(
+      head: before &- 1, copyByte: { view.copyByte($0, $1) }, sink: { _ in true },
+      releaseTail: { view.releaseTail($0) })
+    let slot = Int(
+      KernelLogRingLayout.recordsOffset &+ (before & (capacity &- 1))
+        &* KernelLogWireLayout.recordBytes)
+    let region = box.log.ringRegion
+    region[slot] ^= 0xff
+    let corrupt = drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: { _ in true },
+      releaseTail: { view.releaseTail($0) })
+    region[slot] ^= 0xff
+    let retried = drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: { _ in true },
+      releaseTail: { view.releaseTail($0) })
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "undelivered-entry-kept",
+      passed: held == .stored && pressed == .backpressure && afterPressure == before)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "impossible-head-or-record-not-skipped",
+      passed: impossible == .invalid && backwards == .invalid && corrupt == .invalid
+        && retried == .progress && drain.consumed == before &+ 1)
+    region[0] ^= 0xff
+    let unmapped = KernelLogRingView(mapping: region) == nil
+    region[0] ^= 0xff
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "foreign-header-refused",
+      passed: unmapped && KernelLogRingView(mapping: region) != nil)
+
+    // A ring the logger stopped reading: a full ring, or a tail beyond what
+    // was published, loses the new entry and counts it; every entry of the
+    // full ring is still there for the logger.
+    let lostBeforeFill = view.lost
+    let position = view.head()
+    var filled = true
+    var written: UInt64 = 0
+    while written < capacity {
+      if plain(.sched, .error) != .stored { filled = false }
+      written &+= 1
+    }
+    let dropped = plain(.sched, .error)
+    view.releaseTail(position &+ capacity &+ 1)
+    let ahead = plain(.sched, .error)
+    view.releaseTail(position)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "full-ring-loses-and-counts",
+      passed: filled && dropped == .full && ahead == .full && view.head() == position &+ capacity
+        && view.lost == lostBeforeFill &+ 2)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "full-ring-entries-complete",
+      passed: take(&drain, capacity, .sched))
+
+    // Every hosted processor logs at once while the logger drains: each
+    // processor's entries arrive whole and in order, and the lost count
+    // equals the writes that were refused.
+    let tallies = UnsafeMutablePointer<HostedLogTally>.allocate(capacity: actors)
+    tallies.initialize(repeating: HostedLogTally(), count: actors)
+    defer {
+      tallies.deinitialize(count: actors)
+      tallies.deallocate()
+    }
+    let tallyMemory = HostedTallyMemory<HostedLogTally>(pointer: tallies)
+    let each = capacity &* 2
+    let lostBefore = view.lost
+    let headBefore = view.head()
+    let reader = UnsafeMutablePointer<KernelLogDrain>.allocate(capacity: 1)
+    reader.initialize(to: drain)
+    let readerMemory = HostedLogDrainMemory(pointer: reader)
+    let synchronization = HostedTraceSynchronization()
+    var threads: [HostedCPUThread] = []
+    for actor in 0..<actors {
+      guard
+        let thread = machine.start(cpu: actor, {
+          guard synchronization.arriveAndWait(actors: actors) else { return }
+          let me = UInt64(actor)
+          var stored: UInt64 = 0
+          var lostHere: UInt64 = 0
+          var read: UInt64 = 0
+          var faults: UInt64 = 0
+          let goal = each &* UInt64(actors)
+          while (stored < each || (actor == 0 && read < goal)) && faults == 0
+            && !synchronization.failed
+          {
+            var moved = false
+            if stored < each {
+              let sequence = stored
+              let result = box.log.log(
+                .sched, .error, cpu: me, at: { sequence &+ 1 }, length: hostedLogMessageBytes,
+                byte: { hostedLogByte(me, sequence, $0) })
+              switch result {
+              case .stored:
+                stored &+= 1
+                moved = true
+              case .full, .busy: lostHere &+= 1
+              case .filtered: faults &+= 1
+              }
+            }
+            if actor == 0 {
+              // The logger: the one reader of the ring.
+              var more = true
+              while more {
+                let step = readerMemory.pointer.pointee.step(
+                  head: view.head(), copyByte: { view.copyByte($0, $1) },
+                  sink: { (entry: borrowing KernelLogEntry) -> Bool in
+                    let from = Int(entry.bytes[0])
+                    guard from < actors, UInt64(entry.length) == hostedLogMessageBytes else {
+                      faults &+= 1
+                      return true
+                    }
+                    let expected = tallyMemory.pointer[from].read
+                    var index: UInt64 = 0
+                    while index < hostedLogMessageBytes {
+                      if entry.bytes[Int(index)] != hostedLogByte(UInt64(from), expected, index) {
+                        faults &+= 1
+                        break
+                      }
+                      index &+= 1
+                    }
+                    tallyMemory.pointer[from].read = expected &+ 1
+                    return true
+                  }, releaseTail: { view.releaseTail($0) })
+                switch step {
+                case .progress:
+                  read &+= 1
+                  moved = true
+                case .empty: more = false
+                case .backpressure, .invalid:
+                  faults &+= 1
+                  more = false
+                }
+              }
+            }
+            if !moved { hostedTraceYield() }
+          }
+          if faults != 0 || stored != each { synchronization.fail() }
+          tallyMemory.pointer[actor].stored = stored
+          tallyMemory.pointer[actor].lost = lostHere
+          tallyMemory.pointer[actor].faults = faults
+        })
+      else {
+        synchronization.fail()
+        break
+      }
+      threads.append(thread)
+    }
+    for thread in threads { thread.join() }
+    drain = reader.move()
+    reader.deallocate()
+
+    var complete = threads.count == actors && !synchronization.failed
+    var losses: UInt64 = 0
+    var readTotal: UInt64 = 0
+    for index in 0..<actors {
+      let tally = tallies[index]
+      if tally.faults != 0 || tally.stored != each || tally.read != each { complete = false }
+      losses &+= tally.lost
+      readTotal &+= tally.read
+    }
+    rows.append("trace-log-filter-ring\tconcurrent-entries-per-processor\t\(each)")
+    rows.append("trace-log-filter-ring\tconcurrent-losses\t\(losses)")
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "concurrent-processors-complete-in-order",
+      passed: complete && readTotal == each &* UInt64(actors)
+        && view.head() == headBefore &+ each &* UInt64(actors) && drain.consumed == view.head())
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "lost-count-exactly-the-refused-writes",
+      passed: view.lost == lostBefore &+ losses)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "nothing-written-outside-log-storage",
+      passed: box.guardsIntact)
+
+    if failures.isEmpty {
+      return .passed(
+        "the kernel log filters before all work, keeps undelivered evidence and counts losses",
+        rows: rows)
+    }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}

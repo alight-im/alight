@@ -463,6 +463,24 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testTraceLogFilterRingHolds() {
+    let result = run("trace.log-filter-ring")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "trace log filter and ring wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tdisabled-entry-evaluates-nothing\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tconcurrent-processors-complete-in-order\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tlost-count-exactly-the-refused-writes\tcompleted-passed"
+      })
+  }
+
   func testTracePerCPUEventsHold() {
     let result = run("trace.per-cpu-events")
     XCTAssertEqual(

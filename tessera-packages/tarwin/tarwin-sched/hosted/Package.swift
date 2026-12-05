@@ -13,6 +13,8 @@ let package = Package(
   products: [.library(name: "TarwinSchedHosted", targets: ["TarwinSchedHosted"])],
   dependencies: [
     .package(path: ".."),
+    .package(path: "../sched-kernel"),
+    .package(path: "../../tarwin-time"),
     .package(path: "../../tarwin-arch-hosted"),
     .package(path: "../../tarwin-power"),
   ],
@@ -21,6 +23,8 @@ let package = Package(
       name: "TarwinSchedHosted",
       dependencies: [
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinSchedKernel", package: "sched-kernel"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinPower", package: "tarwin-power"),
       ]),

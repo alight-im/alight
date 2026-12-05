@@ -222,12 +222,14 @@ final class PhysicalPageRoleTests: XCTestCase {
         let codeFrame = space.translationFrame(code, page: 0),
         case .frame(let codePage) = codeFrame.location
       else { return (false, false, false) }
-      let anonOwnership = space.residentFrameOwnership(anon)
-      let codeOwnership = space.residentFrameOwnership(codePage)
+      var anonKinds: [MemoryObjectKind] = []
+      var codeKinds: [MemoryObjectKind] = []
+      let anonValid = space.forEachResidentFrameOwner(anon) { kind, _ in anonKinds.append(kind) }
+      let codeValid = space.forEachResidentFrameOwner(codePage) { kind, _ in codeKinds.append(kind) }
       return (
-        anonOwnership?.kind == .anonymous,
-        codeOwnership?.kind == .code,
-        space.residentFrameOwnership(7) == nil)
+        anonValid && anonKinds == [.anonymous],
+        codeValid && codeKinds == [.code],
+        !space.forEachResidentFrameOwner(7) { _, _ in })
     }
     XCTAssertEqual(outcome?.0, true)
     XCTAssertEqual(outcome?.1, true)
@@ -266,6 +268,33 @@ final class PhysicalPageRoleTests: XCTestCase {
     XCTAssertEqual(outcome?.1, true)
     XCTAssertEqual(outcome?.2, true)
     XCTAssertEqual(outcome?.3, true)
+  }
+
+  func testSharedCodeFrameKeepsCodeRoleThroughCopyOnWriteClone() {
+    let storage = SpaceStorage()
+    let outcome = storage.withSpace { space -> Bool in
+      guard let code = space.create(kind: .code, pages: 1) else { return false }
+      var byte: UInt8 = 7
+      guard withUnsafeBytes(of: &byte, { space.write(code, offset: 0, from: $0) }),
+        space.clone(code) != nil,
+        let translation = space.translationFrame(code, page: 0),
+        case .frame(let frame) = translation.location
+      else { return false }
+      var owners: [MemoryObjectKind] = []
+      guard space.forEachResidentFrameOwner(frame, { kind, _ in owners.append(kind) }),
+        owners.count == 2, owners.contains(.code), owners.contains(.clone)
+      else { return false }
+      return withUnsafePointer(to: space) { pointer in
+        guard let roles = MemoryObjectPageRoles(
+          objects: pointer, frameBase: 0x1000_0000,
+          tableRegionBase: 0x2000_0000, tableRegionBytes: 0x1000)
+        else { return false }
+        return roles.pageRole(
+          physicalAddress: 0x1000_0000 + UInt64(frame) * 4096, byteCount: 4096)
+          == .signedImageCode
+      }
+    }
+    XCTAssertEqual(outcome, true)
   }
 
   func testOracleRejectsOverlappingGeometryAndUnknownExtents() {

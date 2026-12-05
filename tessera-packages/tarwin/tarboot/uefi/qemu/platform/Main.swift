@@ -45,8 +45,11 @@ func guid(
 /// it into its own loader-owned backing (decision BO-098).
 ///
 /// On aarch64 the tree describes the machine: memory, processors, the GIC
-/// the MADT states, the SMMU the IORT states, the PCI host bridge, timer,
-/// PSCI, console UART and firmware configuration device (`DeviceTree.swift`),
+/// the MADT states with its maintenance interrupt, the SMMU the IORT states,
+/// the PCI host bridge, timer, performance monitor, real-time clock, GPIO
+/// power key, platform bus and virtio-mmio transports, flash banks, the
+/// fixed peripheral clock, PSCI, console UART and firmware configuration
+/// device (`DeviceTree.swift`),
 /// so a kernel reading its interrupt controller, processors and translation
 /// evidence from the device tree finds the machine it runs on.
 /// What the machine cannot tell — no MADT or no GIC and translation service
