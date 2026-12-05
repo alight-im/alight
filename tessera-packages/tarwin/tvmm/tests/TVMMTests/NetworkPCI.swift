@@ -179,6 +179,64 @@ private func netHeader(
       acceptedFeatures: (1 << 0) | (1 << 11)) == .invalid)
 }
 
+@Test func virtioNetQueueRetriesTheRetainedTransmitPacketExactly() throws {
+  let host = NetPort()
+  let device = try #require(
+    VirtioNet(queueSize: 4, vectors: 8, profile: netProfile(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0x11829))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+
+  // Transmit queue 1: descriptor table, available ring and used ring.
+  try #require(put(22, 2, 1))
+  try #require(put(32, 8, 256) && put(40, 8, 320) && put(48, 8, 384))
+  try #require(put(28, 2, 1))
+  try #require(put(20, 1, 15))
+  #expect(host.pinQueues == [1])
+
+  var command = netHeader()
+  command.append(contentsOf: Array(repeating: 0x99, count: 60))
+  writeNetBytes(host, 1024, command)
+  host.put(256, 1024, 8)
+  host.put(264, UInt64(command.count), 4)
+  host.put(268, 0, 2)
+  host.put(270, 0, 2)
+  host.put(322, 1, 2)
+  host.put(324, 0, 2)
+
+  host.transmitAnswer = .wait
+  #expect(put(4096, 2, 1))
+  #expect(host.waiting.count == 1 && host.waiting[0].0 == 1 && host.waiting[0].1)
+  #expect(host.transmitCalls == 1 && host.packets.isEmpty)
+  #expect(host.load16Acquire(386) == 0)
+
+  // The descriptor head is still uncompleted, so the driver may overwrite
+  // both the frame bytes and the descriptor table. Definite pre-transfer
+  // backpressure means the link already refused the first validated packet;
+  // the retry must be that packet, not a reinterpretation of mutated memory.
+  var mutated = netHeader()
+  mutated.append(contentsOf: Array(repeating: 0x55, count: 60))
+  writeNetBytes(host, 1024, mutated)
+  writeNetBytes(host, 2048, mutated)
+  host.put(256, 2048, 8)
+  host.transmitAnswer = .completed
+  #expect(device.resume(queue: 1))
+  try #require(host.packets.count == 1)
+  #expect(host.packets[0].frame.count == 60)
+  #expect(host.packets[0].frame.allSatisfy { $0 == 0x99 })
+  #expect(host.load16Acquire(386) == 1 && vword(host.bytes, 388, 4) == 0)
+  #expect(vword(host.bytes, 392, 4) == 0)
+}
+
 @Test func virtioNetPublishesMacStatusMtuAndMultiqueueConfiguration() throws {
   let host = NetPort()
   let device = try #require(

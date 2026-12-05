@@ -1,4 +1,173 @@
 # Tarwin specification audit
+Round 152, first increment, at 17644: fold the Tarwin-affecting landed
+changes of 17593 to 17644. They are 17593 (the fd-backed virtio-net QTest
+fixture drops the unreachable tap multiqueue scaffolding of the one-pair
+variant — macOS QEMU's BSD tap enable/disable operations always fail and the
+virtio-net model asserts while detaching inactive pairs, so the multi-queue
+device-model fixture requires a non-tap multiqueue backend — passes the
+backend descriptors with explicit close-on-exec discipline through the
+scoped posix_spawn launch, and corrects the receive-header compatibility
+comment; validated through queued release `--net-tap` runs on
+qemu-system-x86_64 and qemu-system-aarch64; sections 21 and 34), 17596
+(release automation gains local mirror staging: the document tree a mirror
+uploads is produced as an authenticated layout rather than plain archive
+extraction, composed and validated through the packaging library and the
+pack command; sections 33 and 36), 17598 (tarwin-net keeps one owner state
+word per connection slab so the slab memory stays lent until the connection
+over it ends: moving a connection out of its object slot never lets a later
+occupant mutate memory a live loan still describes, and a slab smaller than
+the slot layout is refused before table state changes; section 21), 17599
+(virtio-fs request ownership is exact on the virtio-console pattern: a
+validated request's chain head and an immutable wire-message snapshot are
+retained inside the device across backpressure, retried before younger work,
+and ownership transfers exactly once at completion with reset as the
+cancellation point; section 24), 17600 (the platform gate wires the hosted
+Metal composition checks and the kernel net-wake checks into
+`platform-tests.sh`; sections 22, 26 and 34), 17602 (every unsafe construct
+in the memory reclamation and virtual-memory handoff packages is marked
+exactly once under strict memory safety — scratch base binding hoisted to
+the batch guard in both compression executors, the pool directory
+initialized through its own safe record wrapper, the volatile-purge backing
+scratch and the swap victim rung's escapable closure handoff marked — with
+dead defensive nil-scratch paths removed and no behavior change; sections 8
+and 13), 17603 (TRFS mounts partitioned removable media: `VolumeMediaWindow`
+is the canonical confined byte-range view of a partition inside a larger
+medium, and the hosted removable probe scans a whole medium, an MBR disk or
+an authenticated primary GPT in disk order and mounts the first valid FAT or
+exFAT range; section 20), 17604 (the rv64 system-reset probe proves the
+production SRST presence primitive and terminal system-reset ECALL sequence
+at the firmware boundary under QEMU/OpenSBI, and the kernel-entry probe's
+boot assembly is part of the same evidence; sections 5, 26 and 34), 17605
+(closure-batch rollback clears `ProcessImageInstalled` output evidence
+before placement and again when rollback starts, and the closure fixture
+uses exact page-sized RELRO coverage so the rollback regression exercises
+real memory installation; section 7), 17606 (lifecycle footprint mutation
+exists only as term-wise publication edges — tarwin-mm memory reports,
+external owner sums and the immutable backing term fixed at admission — with
+the raw total-footprint setter removed because it overwrote the composed
+total, dropped the registration and backing terms from pressure victim
+selection and published to pressure alone with no job accounting or
+violation edge; recorded as TA-015; sections 11 and 13), 17609 (mirror
+layout byte comparison is hardened in the packaging validation; section 36),
+17612 (the hosted Metal presentation validation is wired into the platform
+gate; sections 22 and 34), 17614 (a physical-mode UEFI runtime-service
+invocation boundary validates arguments, returns raw firmware status
+evidence, forbids the virtual-mode-only services and serializes reentry
+exactly, without blocking, across processors; section 6), 17615
+(virtio-console transmit ownership is exact: true is answered only when the
+whole chain was accepted, false means none of it was, and the device retains
+the queue chain with an immutable snapshot of its bytes across backpressure,
+retrying it before younger work; section 24), 17617 (MosaicMetal executes
+commands through the ring transport: the device lane issues real clear and
+blit commands and composes ready surfaces into the private BGRA8 output over
+the ring rather than direct submission; section 22), 17619 (the kernel image
+linker carries native dynamic exports in linked images: `linkKernelImage`
+converts the kernel's static position-independent link into the unsigned
+Tessera-profile kernel image, refusing non-relative relocations and removing
+the dynamic-loader apparatus while preserving the export evidence the image
+carries; sections 7 and 8), 17620 (the compressed pool evacuates victim
+shards during aging: the evacuation continuation keeps the victim index
+valid only while work is pending, so the next bounded pass finishes the same
+evacuation rather than selecting a newer low-utilization shard and never
+emptying either one, with attempted, moved, failed, bytes-moved and
+exhaustion evidence reported exactly; section 13), 17621 (the x64
+MONITOR/MWAIT power idle port itself runs on QEMU: the probe enters
+architectural and table-described states through `X64IdlePort` rather than
+only the architecture primitive, covers admission and rejection, early
+wake-word stores, real timer wakes in taken and held-pending interrupt
+delivery, register preservation, withdrawal and residency accounting —
+QEMU's emulated CPU enumerates the interrupt-break extension but faults when
+MWAIT uses it, so the emulated run describes the same processor with
+taken-interrupt delivery and the held-pending form runs only under hardware
+virtualization; recorded as PW-147; sections 5, 12, 26 and 34), 17623 (USB
+mass storage serves optical units: peripheral type 5 is reported as optical,
+`diskLUNs` names every unit USBDisk serves so a USB CD/DVD drive or a boot
+stick's CD-ROM emulation unit is no longer skipped at scan, optical units
+are accepted at their medium's 2048-byte geometry and forced read-only
+because recordable optical media are written in the MMC write model, and
+flushing a read-only unit is a no-op rather than a SYNCHRONIZE CACHE such
+media can refuse — tested through the real xHCI core on the simulated
+controller; section 19), 17626 (composition runtime-service admission is
+bound to the one noncopyable serialized UEFI caller: the system-table
+address is never caller-supplied but the root the immutable boot information
+block carried, validation is total and one-shot, and the public composition
+path cannot create independent firmware reentry serialization domains;
+section 6), 17627 (the remote debug stub reports exact stop causes: the
+initial synchronous debugger halt is a trap and every later halt is the
+exact cause the composition reported, carried through the serial and network
+transports into the stop reply; section 28), 17628 (published clock-refresh
+generations are explicitly abandonable: abandonment first preserves
+completion when every captured target has already acknowledged, otherwise
+retires the active ticket, withdraws exactly that ticket from every captured
+mailbox while the generation reservation is still held, reports the
+pre-withdrawal unacknowledged count and only then admits a repair
+generation; cancelled requests use the following even value, never a
+servable ticket, and acknowledgment rechecks the request after publication
+so a cancellation or retry racing the target service is never reported as
+accepted completion evidence for the wrong generation; sections 17 and 26),
+17629 (the platform gate wires the x64 MWAIT idle probe and the Linux IPC
+round-trip comparator into `platform-tests.sh`; sections 16, 26 and 34),
+17630 (hosted memory range validation is hardened: positive page-aligned
+sizes, overflow-checked end arithmetic and fixed-placement alignment are
+validated before any host memory operation, so a wrapping address or a
+non-page-multiple size is refused rather than truncated; sections 5 and 13),
+17631 (the SMP scheduling probe runs frequency passes: the probe's one
+cluster is given synthetic operating points — half a gigahertz at a quarter
+of the cluster's capacity, one at half and two at all of it — reserved and
+initialized before the scheduler exists, so the frequency domain governs the
+passes of the later scenarios; sections 12, 26 and 34), 17632 (the deep
+clock-refresh rendezvous carries the abandonable-generation composition with
+its decision record, retry-safe acknowledgments, behavior tests and embedded
+instantiation coverage; recorded as TS-185 with 17628; sections 17 and 26),
+17633 (LibTessera's DeviceKit validates DeviceRoot records strictly:
+configuration, power/reset call and change-event words are range-checked
+against their exact widths and enumerations before use, with out-of-range
+evidence refused as bad state rather than truncated; sections 19 and 31),
+17635 (timer objects are accounted per creating process against the section
+32 live timer-object quota: creation refuses with QuotaExceeded, the charge
+is generation-safe per process member, destruction releases it, and an
+emptied pool can take back timers already destroyed before refusing;
+sections 17 and 32), 17636 (x64 VT-d translation retires device mappings:
+`remove(iova:)` clears exactly one leaf cell — a permissionless VT-d entry
+is architecturally not present — answers the retired leaf so the pin owner
+binds the frame it releases to the page-selective IOTLB invalidation it
+issues, and refuses a malformed walk without changing any cell, while
+intermediate tables stay allocated for the domain's lifetime; section 19),
+17641 (PS/2 supports Cypress precision touchpads: detection by the signature
+of the four-nibble extension-command identity query, firmware-versioned
+trust of the metrics answer, geometry and pressure limits from that answer
+or the common surface's defaults, absolute mode with pressure selected and
+checked against the firmware status, and variable-length one- or
+two-position packets becoming a two-contact precision touchpad whose contact
+identities track nearest positions — a zero header is the one-byte release
+packet, a multi-finger tap in a button zone is not a wired click, a header
+with the forbidden absolute-mode bit resynchronizes the decoder, and the
+mode is restored after reset and resume; section 19), and 17644
+(`TarwinBlockKernel` is the production IoPorts adapter over the kernel's
+real completion-port objects: it retains exact port objects for outstanding
+block work, refuses new work after close, revisits retained ports under the
+native port lock, forwards readiness and ring events through the production
+call-machine path, wakes Port.wait/Object.wait sleepers correctly and uses
+fixed caller-pinned retention storage, with embedded compile coverage;
+sections 16 and 20).
+
+Sequences 17594, 17595, 17597, 17601, 17607, 17608, 17610, 17611, 17613,
+17616, 17618, 17622, 17624, 17625, 17634, 17637, 17638, 17639, 17640,
+17642 and 17643 are KiOS, swift-package, mirror or
+release/continuous-integration automation work with no Tarwin implementation
+change in their landed paths. Sequences after 17644 remain unaudited. Run
+here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the coverage evidence update and the
+implementation-decision copies are recorded in their own files.
+
+Decision-log integrity repaired in this increment: TS-185 is rendered from
+`tarwin-time/decisions.md`, PW-147 from `tarwin-power/decisions.md` and
+TA-015 from `tarwin-task/decisions.md`. TS-186, PW-148, TA-016 and TA-017
+are rows of the same package records whose changes landed after 17644; they
+remain for the increments that fold those sequences. The central ledger's
+remaining duplicate identifiers AR-045, RC-014 and SY-001 still require
+implementer renumbering.
+
 Round 151, first increment, at 17592: fold the Tarwin-affecting landed
 changes of 17543 to 17592. They are 17544 (virtio-pmem flush ownership is exact: a validated flush begins
     asynchronously, its descriptor chain is retained inside the device ahead

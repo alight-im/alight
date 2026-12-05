@@ -566,12 +566,22 @@ private func putRegister64(_ value: UInt64, at offset: Int, into registers: inou
   var output: [UInt8] = []
   replyStop(
     thread: 0, targetArchitecture: .x64,
-    registerBytes: 8,
+    registerBytes: DebugTargetArchitecture.x64.registerBytes,
     getRegisterByte: { _ in 0xaa },
     registerSpan: { number in
       number == 6 ? (offset: 0, bytes: 8) : nil
     }) { output.append($0) }
   #expect(unpack(output) == "T056:aaaaaaaaaaaaaaaa;")
+
+  output.removeAll()
+  replyStop(
+    thread: 0, targetArchitecture: .x64,
+    registerBytes: 8,
+    getRegisterByte: { _ in 0xaa },
+    registerSpan: { number in
+      number == 6 ? (offset: 0, bytes: 8) : nil
+    }) { output.append($0) }
+  #expect(unpack(output) == "S05")
 }
 
 @Test func stopReplyEncodesEveryExactCauseField() {

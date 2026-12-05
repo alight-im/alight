@@ -10,10 +10,10 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `deviceTreePlatformNodes` | Reads a flattened device tree: every enabled node with a `compatible`, its register blocks translated through each ancestor's `ranges` to CPU addresses, its interrupt specifiers split by the controller's `#interrupt-cells` and translated through `interrupt-map` nexus nodes, and the power-plane services and lines firmware points at |
 | `AMLNamespace` | Loads DSDT and SSDT definition blocks and evaluates objects: an AML interpreter with operation-region, index and buffer fields |
 | `acpiPlatformNodes` | Walks the namespace as ACPI initialization does (`_INI`, `_STA`) and describes each present device from `_HID`, `_CID`, `_UID`, `_ADR`, `_CRS` and `_PRW` |
-| `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C, SPI and UART serial-bus connections (`I2cSerialBus`, `SpiSerialBus`, `UartSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
+| `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C, SPI and UART serial-bus connections (`I2cSerialBus`, `SpiSerialBus`, `UartSerialBus`), interrupts that are a GPIO controller's pin (`GpioInt`) and general-purpose pins a device owns (`GpioIo`) |
 | `acpiDeviceProperties` | Decodes the Device Properties pairs of `_DSD` into ordered typed values, keeping key bytes and namespace references exact while leaving other well-formed device-data UUIDs to their owners |
 | `designWareGPIODescription(acpi:controller:)` | Reads a DesignWare GPIO controller's port indexes and widths from the `_DSD` device properties of its child devices, including children too data-like to become platform nodes themselves |
-| `PlatformGPIORegistry` | Joins a consumer node's GPIO interrupt resource to the controller's registry node and validates the scoped line a manager hands back; device-tree interrupts resolved to a GPIO controller are carried in the same `gpioInterrupt` form as ACPI `GpioInt` |
+| `PlatformGPIORegistry` | Joins a consumer node's GPIO interrupt and owned-line resources to the controller's registry node and validates the scoped line a manager hands back; device-tree interrupts resolved to a GPIO controller are carried in the same `gpioInterrupt` form as ACPI `GpioInt`, and an owned ACPI `GpioIo` line keeps its direction restriction on the endpoint |
 | `PlatformI2CRegistry` | Joins a consumer node's I2C bus connection to the controller's registry node and scopes the controller implementation to exactly the address and speed firmware assigned, refusing absent, ambiguous or unbound controller evidence |
 | `PlatformPowerRegistry` | Joins a consumer node's power-plane dependencies — clocks, resets, power domains, interconnect paths and supplies — to the registry nodes of the controllers firmware names, so the manager learns exactly which dependencies the implementation it connects answers for; GPIO lines and pin-control states are dependencies of their own families, not of this index |
 | `PlatformPinControlRegistry` | Joins every state a consumer's `pinctrl-N` properties list to the registry node of the pin controller below which the state is described, preserving the property position, name, firmware handle and state path so the manager can select exactly the states one controller implementation answers for |
@@ -55,6 +55,21 @@ way: the controller's firmware path and everything the driver needs to speak
 to it — chip select, wire mode, signaling and clock for SPI (ACPI
 `SpiSerialBus`; in a device tree, `reg` under a node named `spi` with the
 `spi-*` properties), line settings for UART (decision PD-134).
+
+A pin of an ACPI `GpioIo` descriptor becomes one `.gpioLine` resource for
+each pin, in pin-table order. The controller path, pin number and exact
+input/output restriction are firmware evidence. `PlatformGPIORegistry`
+joins every line to its controller once: `lines(of:)` answers all of a
+consumer's assignments in resource order, `lines(of:on:)` selects the ones
+one controller implementation answers for without dropping an unknown
+controller elsewhere, and `line(of:on:)` is the fail-closed singular form
+for the common undiscriminated family connection. `scopedLine` checks the
+pin against the implementation and returns an endpoint that refuses input
+or output use firmware did not permit, so a device cannot silently turn an
+input-only sense pin into a driven output or sample an output-only pin.
+Multiple pins remain ordered by resource position; choosing among them is
+the consumer driver's own firmware-order contract, never an arbitrary
+registry choice.
 
 A device-tree node also carries `dependencies`: clocks, resets, power
 domains, interconnect paths, regulator supplies, GPIO lines and pin-control
@@ -169,7 +184,8 @@ that own the hardware (decision PD-093). `BusRegionHost` wraps the machine's
 controller's namespace path, an I2C controller's driver its `I2CController`,
 and each detaches when it stops. A pin field then reads and drives the lines
 its `GpioIo` descriptor lists (a line firmware drives becomes an output at
-that level; pins declared input-only are never driven), and a
+that level; pins declared input-only are never driven, and pins declared
+output-only are never sampled), and a
 GenericSerialBus field over an `I2cSerialBus` connection runs the SMBus
 protocol its `AccessAs` names as one I2C transfer: send and receive byte,
 byte, word, block, byte count, process call, block process call and raw
