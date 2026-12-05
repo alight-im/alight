@@ -24,8 +24,13 @@ For an executable with dependencies, call `loadGroup` with the admitted
 images in dependency-resolver order. The resolver gets the source image
 index and every image base before any mappings are installed, so it can
 bind against dependencies placed by that same transaction. The caller
-supplies dependency selection, RIDL matching and per-process pointer
-signing. The group is returned in input order only after the batch maps.
+supplies dependency selection, RIDL matching, dispatch-member selection and
+per-process pointer signing. DISPATCH64 data fields are part of that input:
+the resolver receives `.dispatchFields` immediately after the dispatch table
+and must select the same virtual address for every field as for the dispatch
+slot the field references. On AArch64 each destination is signed separately;
+the signed slot word is never copied into a field. The group is returned in
+input order only after the batch maps.
 
 The task command transport is `HostedTaskCommandMappings`. Its exchange
 closure sends the frozen H2 command and the optional capability, waiting

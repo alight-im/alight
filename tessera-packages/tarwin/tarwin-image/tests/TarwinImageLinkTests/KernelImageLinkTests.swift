@@ -30,6 +30,28 @@ private func programHeaders(_ image: [UInt8]) -> [(type: UInt32, flags: UInt32)]
   }
 }
 
+private struct ProgramHeaderFields: Equatable {
+  var type: UInt32
+  var flags: UInt32
+  var offset: UInt64
+  var address: UInt64
+  var fileBytes: UInt64
+  var memoryBytes: UInt64
+  var alignment: UInt64
+}
+
+private func detailedProgramHeaders(_ image: [UInt8]) -> [ProgramHeaderFields] {
+  func u32(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 | UInt32(image[at + $1]) << ($1 * 8) } }
+  func u64(_ at: Int) -> UInt64 { (0..<8).reduce(0) { $0 | UInt64(image[at + $1]) << ($1 * 8) } }
+  let count = Int(image[56]) | Int(image[57]) << 8
+  return (0..<count).map { index in
+    let at = 64 + index * 56
+    return ProgramHeaderFields(
+      type: u32(at), flags: u32(at + 4), offset: u64(at + 8), address: u64(at + 16),
+      fileBytes: u64(at + 32), memoryBytes: u64(at + 40), alignment: u64(at + 48))
+  }
+}
+
 /// Install the image the way tarboot does and return the placed memory.
 private func bootInstall(
   _ image: LinkedKernelImage, bytes: [UInt8]? = nil, architecture: KernelImageArchitecture,
@@ -221,6 +243,84 @@ private func sectionBytes(_ image: [UInt8], named wanted: String) -> [UInt8]? {
         }
         #expect(!enterable)
       }
+    }
+  }
+
+  /// Non-kernel boot-set images may carry static TLS (Tarwin section 7.1):
+  /// `.tdata` and `.tbss` become one contiguous PT_TLS template inside one
+  /// writable, nonexecutable load, with the initializer bytes at the same
+  /// file and image displacement. Independent verification accepts that exact
+  /// template shape.
+  @Test(arguments: architectures)
+  func nonKernelImageCarriesASingularTLSTemplate(_ architecture: KernelImageArchitecture) throws {
+    var described = metadata(architecture)
+    described.role = .driver
+    var input = StaticLink(architecture: architecture)
+    input.tlsDataBytes = 19
+    input.tlsZeroFillBytes = 73
+    input.tlsAlignment = 16
+    let tlsStart = (input.zeroFillAt + input.zeroFillBytes + input.page - 1) / input.page * input.page
+    var relocations = input.effectiveRelocations
+    relocations.append(
+      .init(offset: tlsStart, type: input.relativeType, addend: input.readOnlyAt + 8))
+    input.relocations = relocations
+    let image = try linkKernelImage(
+      input.bytes(), architecture: architecture, metadata: described)
+    let programs = detailedProgramHeaders(image.bytes)
+    let tlsHeaders = programs.filter { $0.type == 7 }
+    #expect(tlsHeaders.count == 1)
+    let tls = try #require(tlsHeaders.first)
+    let zeroStart = (tlsStart + UInt64(input.tlsDataBytes) + input.tlsAlignment - 1)
+      / input.tlsAlignment * input.tlsAlignment
+    let memoryBytes = zeroStart + input.tlsZeroFillBytes - tlsStart
+    #expect(tls.flags == 4)
+    #expect(tls.offset == tlsStart && tls.address == tlsStart)
+    #expect(tls.fileBytes == UInt64(input.tlsDataBytes))
+    #expect(tls.memoryBytes == memoryBytes)
+    #expect(tls.alignment == input.tlsAlignment)
+    let containing = programs.filter { program in
+      guard program.type == 1, tls.offset >= program.offset, tls.address >= program.address
+      else { return false }
+      let fileDisplacement = tls.offset - program.offset
+      let memoryDisplacement = tls.address - program.address
+      return fileDisplacement == memoryDisplacement
+        && fileDisplacement + tls.fileBytes <= program.fileBytes
+        && memoryDisplacement + tls.memoryBytes <= program.memoryBytes
+    }
+    #expect(containing.count == 1)
+    #expect(containing.first?.flags == 6)
+    let initializer = (8..<input.tlsDataBytes).map { UInt8(truncatingIfNeeded: $0 &* 5 &+ 9) }
+    #expect(word(image.bytes, tlsStart) == input.readOnlyAt + 8)
+    #expect(
+      Array(image.bytes[Int(tlsStart) + 8..<Int(tlsStart) + input.tlsDataBytes]) == initializer)
+    let verification = try verifyImageArtifact(
+      image.bytes, architecture: architecture, role: .driver)
+    #expect(verification.profile == 2 && verification.kind == 3)
+  }
+
+  /// Section 7.5 still forbids loader-applied TLS state in the kernel image:
+  /// TLS sections are foreign there even though the other boot-set roles may
+  /// carry them.
+  @Test(arguments: architectures)
+  func kernelImageRefusesTLS(_ architecture: KernelImageArchitecture) {
+    var input = StaticLink(architecture: architecture)
+    input.tlsDataBytes = 16
+    #expect(throws: KernelLinkError.foreignSection(".tdata")) {
+      try link(input)
+    }
+  }
+
+  /// A malformed TLS section alignment cannot become a valid PT_TLS program
+  /// header, so the producer refuses it rather than letting a later consumer
+  /// find ambiguous template geometry.
+  @Test func tlsAlignmentMustBeAPowerOfTwo() {
+    var input = StaticLink(architecture: .aarch64)
+    input.tlsDataBytes = 16
+    input.tlsAlignment = 3
+    var described = metadata(.aarch64)
+    described.role = .driver
+    #expect(throws: KernelLinkError.layout("TLS section .tdata alignment is not a power of two")) {
+      try linkKernelImage(input.bytes(), architecture: .aarch64, metadata: described)
     }
   }
 

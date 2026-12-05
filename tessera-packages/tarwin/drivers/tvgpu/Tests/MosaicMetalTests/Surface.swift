@@ -171,7 +171,7 @@ final class SurfaceTests: XCTestCase {
     ) { bytes in
       driver.submit(bytes: bytes, by: 5, executionClock: {
         clockCalls += 1
-        return clockCalls == 1 ? 9 : 10
+        return clockCalls <= 2 ? 9 : 10
       }) { _ in nil }
     }
     XCTAssertNil(presented)

@@ -304,6 +304,210 @@ final class DeepClockTransitionTests: XCTestCase {
     }
   }
 
+  private func withUTCQueue<Result>(
+    _ body: (inout DeepUTCTimerQueue) throws -> Result
+  ) throws -> Result {
+    var slots = Array(repeating: TimerSlot(), count: 4)
+    return try slots.withUnsafeMutableBufferPointer { storage in
+      guard var queue = DeepUTCTimerQueue(storage: storage, identity: 55, wakesSystem: true)
+      else {
+        XCTFail("UTC queue refused valid fixed storage")
+        throw XCTSkip("queue construction failed")
+      }
+      return try body(&queue)
+    }
+  }
+
+  /// A UTC step changes the Boot projection of every wall-clock deadline
+  /// without touching the lane-owned queues. The transition composition must
+  /// republish the external projection inside the same clock snapshot and
+  /// before the one comparator replan; a program made from the
+  /// pre-transition projection is exactly the stale-deadline shape the
+  /// refresh exists to repair.
+  func testUTCProjectionRepublishedInsideStepBeforeComparatorProgram() throws {
+    try withClockAndLane { clock, lane, hardware in
+      try withUTCQueue { queue in
+        let recorder = TransitionInterruptRecorder()
+        hardware.recorder = recorder
+        XCTAssertEqual(
+          deepStepUTCAndRefreshLane(
+            to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7),
+          .applied(DeepLaneClockRefresh(
+            publicationsCurrent: true, comparator: .idle(cancelled: false, uncertain: false))))
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 9))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
+        XCTAssertEqual(
+          lane.replanComparator(clock: clocks, hardware: &hardware),
+          .armed(counter: 100, changed: true, uncertain: false))
+        recorder.events.removeAll()
+
+        let result = deepStepUTCAndRefreshLane(
+          to: 10_050, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7,
+          republishExternal: { refreshingLane, snapshotClocks, snapshotCounter in
+            recorder.events.append("republish")
+            return queue.publish(
+              into: &refreshingLane, key: source, clock: snapshotClocks, counter: snapshotCounter)
+          })
+        XCTAssertEqual(
+          result,
+          .applied(DeepLaneClockRefresh(
+            publicationsCurrent: true,
+            comparator: .armed(counter: 50, changed: true, uncertain: false))))
+        XCTAssertEqual(hardware.programmed, 50)
+        let significant = recorder.events.filter { $0 == "republish" || $0.hasPrefix("program") }
+        XCTAssertEqual(significant, ["republish", "program(50)"])
+      }
+    }
+  }
+
+  /// Without the external republication hook the same step leaves the
+  /// comparator programmed for the pre-transition projection, which is the
+  /// composition hole the hook closes; the default closure is correct only
+  /// for lanes carrying no external wall-clock sources.
+  func testUTCProjectionWithoutRepublishHookKeepsStaleComparatorEvidence() throws {
+    try withClockAndLane { clock, lane, hardware in
+      try withUTCQueue { queue in
+        XCTAssertEqual(
+          deepStepUTCAndRefreshLane(
+            to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7),
+          .applied(DeepLaneClockRefresh(
+            publicationsCurrent: true, comparator: .idle(cancelled: false, uncertain: false))))
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 9))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
+        XCTAssertEqual(
+          lane.replanComparator(clock: clocks, hardware: &hardware),
+          .armed(counter: 100, changed: true, uncertain: false))
+
+        let result = deepStepUTCAndRefreshLane(
+          to: 10_050, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7)
+        XCTAssertEqual(
+          result,
+          .applied(DeepLaneClockRefresh(
+            publicationsCurrent: true,
+            comparator: .armed(counter: 100, changed: false, uncertain: false))))
+      }
+    }
+  }
+
+  /// A failed external republication is uncertainty in the refresh evidence,
+  /// never a silent success: `publicationsCurrent` is the conjunction of the
+  /// lane-owned and external halves.
+  func testFailedExternalRepublicationMarksPublicationsUncurrent() throws {
+    try withClockAndLane { clock, lane, hardware in
+      let result = deepStepUTCAndRefreshLane(
+        to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7,
+        republishExternal: { _, _, _ in false })
+      guard case .applied(let refresh) = result else {
+        XCTFail("step was not applied: \(result)")
+        return
+      }
+      XCTAssertFalse(refresh.publicationsCurrent)
+    }
+  }
+
+  /// External republication is inside the same-CPU mask exactly as the lane
+  /// publication repair and the comparator program are: a comparator
+  /// interrupt must not be able to split the projection repair from the
+  /// program that depends on it.
+  func testInterruptFormKeepsExternalRepublicationInsideTheMask() throws {
+    try withClockAndLane { clock, lane, hardware in
+      try withUTCQueue { queue in
+        let recorder = TransitionInterruptRecorder()
+        hardware.recorder = recorder
+        _ = deepStepUTCAndRefreshLane(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7)
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 9))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
+        recorder.events.removeAll()
+
+        _ = deepStepUTCAndRefreshLaneInterrupts(
+          to: 10_050, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7,
+          republishExternal: { refreshingLane, snapshotClocks, snapshotCounter in
+            recorder.events.append("republish")
+            return queue.publish(
+              into: &refreshingLane, key: source, clock: snapshotClocks, counter: snapshotCounter)
+          },
+          mask: recorder.mask, restore: recorder.restore)
+        let events = recorder.events
+        guard let maskIndex = events.firstIndex(of: "mask"),
+          let republishIndex = events.firstIndex(of: "republish"),
+          let programIndex = events.firstIndex(of: "program(50)"),
+          let restoreIndex = events.firstIndex(of: "restore(91)")
+        else {
+          XCTFail("missing ordering evidence in \(events)")
+          return
+        }
+        XCTAssertTrue(maskIndex < republishIndex)
+        XCTAssertTrue(republishIndex < programIndex)
+        XCTAssertTrue(programIndex < restoreIndex)
+        XCTAssertEqual(events.filter { $0 == "mask" }.count, 1)
+        XCTAssertEqual(events.filter { $0.hasPrefix("restore") }.count, 1)
+      }
+    }
+  }
+
+  /// Sleep resume moves Boot by the slept interval, so wall-clock
+  /// projections change exactly as they do at a UTC step: the resume
+  /// composition republishes them inside its own snapshot before the
+  /// comparator program.
+  func testResumeRepublishesExternalProjectionsInTheNewEpoch() throws {
+    try withClockAndLane { clock, lane, hardware in
+      try withUTCQueue { queue in
+        _ = deepStepUTCAndRefreshLane(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7)
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 11_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 9))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
+        XCTAssertEqual(
+          deepSuspendClockAndLane(
+            clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9),
+          .suspended(comparatorDisarmed: false))
+
+        hardware.counter = 200
+        var republished = false
+        let result = deepResumeClockAndLane(
+          sleptNS: 500, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9,
+          republishExternal: { refreshingLane, snapshotClocks, snapshotCounter in
+            republished = true
+            return queue.publish(
+              into: &refreshingLane, key: source, clock: snapshotClocks, counter: snapshotCounter)
+          })
+        guard case .resumed(let refresh) = result else {
+          XCTFail("resume was not applied: \(result)")
+          return
+        }
+        XCTAssertTrue(republished)
+        XCTAssertTrue(refresh.publicationsCurrent)
+        // UTC is Boot plus the fixed offset the step established, so the
+        // wall-clock projection is invariant across the sleep itself: the
+        // deadline still closes at boot 1_000. Boot is 500 at the resumed
+        // counter sample of 200, so the compare lands 500 ticks later.
+        XCTAssertEqual(
+          refresh.comparator, .armed(counter: 700, changed: true, uncertain: false))
+        XCTAssertEqual(hardware.programmed, 700)
+      }
+    }
+  }
+
   /// Clock-transition propagation is a bounded publication of the lane's two
   /// queue roots plus one comparator comparison. It never scans timers, even
   /// when the lane's queues are full.

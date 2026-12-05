@@ -21,6 +21,12 @@ struct StaticLink {
   var relocatedSlots = 600
   var dataSlots = 16
   var zeroFillBytes: UInt64 = 20000
+  /// File-backed and zero-filled thread-local template bytes for non-kernel
+  /// roles. Zero leaves the input without TLS sections.
+  var tlsDataBytes = 0
+  var tlsZeroFillBytes: UInt64 = 0
+  var tlsDataAt: UInt64? = nil
+  var tlsAlignment: UInt64 = 8
   var relocations: [Relocation]? = nil
   var extraSection: (name: String, flags: UInt64)? = nil
   var extraSectionType: UInt32 = 1
@@ -73,7 +79,7 @@ struct StaticLink {
     var headers: [[UInt8]] = [[UInt8](repeating: 0, count: 64)]
     func add(
       _ name: String, type: UInt32, flags: UInt64, address: UInt64, content: [UInt8],
-      size: UInt64? = nil, entrySize: UInt64 = 0
+      size: UInt64? = nil, entrySize: UInt64 = 0, alignment: UInt64 = 8
     ) {
       let nameAt = UInt32(names.count)
       names += Array(name.utf8) + [0]
@@ -82,7 +88,7 @@ struct StaticLink {
       file += content
       headers.append(
         le(nameAt) + le(type) + le(flags) + le(address) + le(offset)
-          + le(size ?? UInt64(content.count)) + le(UInt32(0)) + le(UInt32(0)) + le(UInt64(8))
+          + le(size ?? UInt64(content.count)) + le(UInt32(0)) + le(UInt32(0)) + le(alignment)
           + le(entrySize))
     }
     add(
@@ -99,6 +105,27 @@ struct StaticLink {
       ".data", type: 1, flags: 3, address: dataAt,
       content: [UInt8](repeating: 0x11, count: dataSlots * 8))
     add(".bss", type: 8, flags: 3, address: zeroFillAt, content: [], size: zeroFillBytes)
+    if tlsDataBytes != 0 || tlsZeroFillBytes != 0 {
+      let start = tlsDataAt ?? (zeroFillAt + zeroFillBytes + page - 1) / page * page
+      if tlsDataBytes != 0 {
+        add(
+          ".tdata", type: 1, flags: 0x403, address: start,
+          content: (0..<tlsDataBytes).map { UInt8(truncatingIfNeeded: $0 &* 5 &+ 9) },
+          alignment: tlsAlignment)
+      }
+      if tlsZeroFillBytes != 0 {
+        let zeroStart: UInt64
+        if tlsDataBytes == 0 {
+          zeroStart = start
+        } else {
+          let unaligned = start + UInt64(tlsDataBytes)
+          zeroStart = (unaligned + tlsAlignment - 1) / tlsAlignment * tlsAlignment
+        }
+        add(
+          ".tbss", type: 8, flags: 0x403, address: zeroStart, content: [],
+          size: tlsZeroFillBytes, alignment: tlsAlignment)
+      }
+    }
     if let extraSection {
       add(
         extraSection.name, type: extraSectionType, flags: extraSection.flags,

@@ -2,6 +2,7 @@
 import Darwin
 #endif
 import Foundation
+import TarwinLoader
 import TarwinLoaderHosted
 import TarwinMMHosted
 import Testing
@@ -9,7 +10,8 @@ import Testing
 private enum Failure: Error { case untrusted, unexpectedRecord, map }
 
 private func elf(
-  train: UInt8, trapSites: [UInt32]? = nil, importsDependency: Bool = false, hasEntry: Bool = true
+  train: UInt8, trapSites: [UInt32]? = nil, importsDependency: Bool = false,
+  dispatchField: Bool = false, hasEntry: Bool = true
 ) -> Data {
   let page = Int(hostedPageSize)
   // The notes follow the last loaded file page (Tessera profile).
@@ -90,14 +92,18 @@ private func elf(
     put(UInt32(0xd400_0001), page + 8)
     put(UInt32(0xd65f_03c0), page + 12)
   }
-  if importsDependency {
+  if importsDependency || dispatchField {
     let sections = file.count
     let names = sections + 3 * 64
     let sectionNames = Data("\0.shstrtab\0.tirload\0".utf8)
     let records = names + sectionNames.count
-    let item = records + 144
-    let itemSize = 36
-    let total = 144 + itemSize + 4
+    let headerBytes = dispatchField ? 160 : 144
+    let item = records + headerBytes
+    let itemSize = dispatchField ? 0 : 36
+    let dispatchBytes = dispatchField ? 24 : 0
+    let gpuBytes = dispatchField ? 4 : (importsDependency ? 4 : 0)
+    let fieldBytes = dispatchField ? 16 : 0
+    let total = headerBytes + itemSize + dispatchBytes + gpuBytes + fieldBytes
     file.append(Data(count: 3 * 64))
     file.append(sectionNames)
     file.append(Data(count: total))
@@ -114,23 +120,50 @@ private func elf(
     put(UInt64(records), sections + 152)
     put(UInt64(total), sections + 160)
     put(UInt32(0x3144_4c54), records)
-    put(UInt16(1), records + 4)
-    put(UInt16(8), records + 6)
+    put(UInt16(dispatchField ? 2 : 1), records + 4)
+    put(UInt16(dispatchField ? 9 : 8), records + 6)
     put(UInt32(total), records + 8)
-    for table in 0..<8 {
-      put(UInt32(table <= 2 ? 144 : table <= 6 ? 144 + itemSize : total), records + 16 + 16 * table)
+    if dispatchField {
+      let dispatch = records + headerBytes
+      let gpu = dispatch + dispatchBytes
+      let field = gpu + gpuBytes
+      var starts = [Int](repeating: dispatch, count: 9)
+      starts[4] = dispatch
+      starts[5] = gpu
+      starts[6] = gpu
+      starts[7] = field
+      starts[8] = field
+      for table in 0..<9 { put(UInt32(starts[table] - records), records + 16 + 16 * table) }
+      put(UInt32(dispatchBytes), records + 16 + 4 * 16 + 4)
+      put(UInt32(1), records + 16 + 4 * 16 + 8)
+      put(UInt32(gpuBytes), records + 16 + 6 * 16 + 4)
+      put(UInt32(1), records + 16 + 6 * 16 + 8)
+      put(UInt32(fieldBytes), records + 16 + 8 * 16 + 4)
+      put(UInt32(1), records + 16 + 8 * 16 + 8)
+      put(UInt64(2 * page + 8), dispatch)
+      put(UInt32(0x1234_5678), dispatch + 8)
+      put(UInt16(1), dispatch + 12)
+      put(UInt64(UInt64(page)), dispatch + 14)
+      put(UInt16(0), dispatch + 22)
+      put(UInt64(2 * page + 16), field)
+      put(UInt64(2 * page + 8), field + 8)
+      put(UInt64(UInt64(page)), 2 * page + 16)
+    } else {
+      for table in 0..<8 {
+        put(UInt32(table <= 2 ? 144 : table <= 6 ? 144 + itemSize : total), records + 16 + 16 * table)
+      }
+      put(UInt32(itemSize), records + 52)
+      put(UInt32(1), records + 56)
+      put(UInt32(4), records + 116)
+      put(UInt32(1), records + 120)
+      put(UInt64(2 * page + 8), item)
+      file[item + 10] = 1
+      put(UInt32(0x1234_5678), item + 26)
+      put(UInt16(1), item + 30)
+      file[item + 32] = 65
+      put(UInt16(1), item + 33)
+      file[item + 35] = 66
     }
-    put(UInt32(itemSize), records + 52)
-    put(UInt32(1), records + 56)
-    put(UInt32(4), records + 116)
-    put(UInt32(1), records + 120)
-    put(UInt64(2 * page + 8), item)
-    file[item + 10] = 1
-    put(UInt32(0x1234_5678), item + 26)
-    put(UInt16(1), item + 30)
-    file[item + 32] = 65
-    put(UInt16(1), item + 33)
-    file[item + 35] = 66
   }
   return file
 }
@@ -284,3 +317,39 @@ private let window: Range<UInt64> = (1 << 36)..<(1 << 37)
   #expect(firstCode.protection == [.read, .execute])
   #expect(firstCode.entry === secondCode.entry)
 }
+@Test func dispatch64FieldReachesResolverAndIsSealedReadOnly() throws {
+  let page = hostedPageSize
+  let image = try HostedVerifiedImage.admit(
+    elf(train: 1, dispatchField: true), requiresEntry: true
+  ) { _, _ in }
+  let task = Task()
+  let space = try HostedAddressSpace(window: window, task: task)
+  let loader = HostedImageLoader(space: space, cache: HostedImageCache())
+  var kinds: [LoaderTableKind] = []
+  let loaded = try loader.load(image, resolve: { kind, table, count, base in
+    kinds.append(kind)
+    #expect(count == 1)
+    let selected = base + page
+    switch kind {
+    case .dispatch:
+      #expect(table.count == 24)
+      return [HostedRelocation(rva: 2 * page + 8,
+        bytes: withUnsafeBytes(of: selected.littleEndian) { Data($0) })]
+    case .dispatchFields:
+      #expect(table.count == 16)
+      return [HostedRelocation(rva: 2 * page + 16,
+        bytes: withUnsafeBytes(of: selected.littleEndian) { Data($0) })]
+    default: throw Failure.unexpectedRecord
+    }
+  }, rewrite: { code, _, _, _ in (code, Data(), [:]) })
+  #expect(kinds == [.dispatch, .dispatchFields])
+  let relroAddress = loaded.range.lowerBound + 2 * page
+  let relro = try #require(task.mapped.first { $0.address == relroAddress })
+  #expect(relro.protection == .read)
+  let mapping = try relro.entry.mapLocally(protection: .read)
+  let pointer = try #require(UnsafeRawPointer(bitPattern: UInt(mapping.address)))
+  let selected = loaded.range.lowerBound + page
+  #expect(pointer.load(fromByteOffset: 8, as: UInt64.self) == selected)
+  #expect(pointer.load(fromByteOffset: 16, as: UInt64.self) == selected)
+}
+

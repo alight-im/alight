@@ -2,12 +2,16 @@
 # Tarwin section 8.1: hold the system-call layer's kernel modules (TarwinABI,
 # TarwinSyscall, the three provider modules and the kernel-side call context
 # TarwinCallKernel, TarwinUserCopy, the join to each architecture's
-# unprivileged copy routines, and TarwinWaitDonation, the join between the
-# wait tables and the scheduler's propagation graph, and TarwinTimeKernel,
-# the kernel's clocks under the time calls), compiled as the kernel
-# compiles them (Embedded Swift for each of the three ISAs), to the kernel
-# profile: TARWIN-K0001 context discipline, TARWIN-K0003 unsafe invariants,
-# the floating-point rule and the recursion bound (decision EX-131).
+# unprivileged copy routines, TarwinChannelCalls, the channel write/read
+# providers, TarwinWaitDonation, the join between the wait tables and the
+# scheduler's propagation graph, and TarwinTimeKernel, the kernel's clocks
+# under the time calls), compiled as the kernel compiles them (Embedded
+# Swift for each of the three ISAs), to the kernel profile: TARWIN-K0001
+# context discipline, TARWIN-K0003 unsafe invariants, the floating-point
+# rule and the recursion bound (decisions EX-131 and EX-214). The
+# aarch64-only first-entry frame constructor TarwinArmBootstrap is held on
+# its architecture. TarwinIPC and TarwinIPCChannels are compiled only as
+# module interfaces; tarwin-ipc's own script holds them to the profile.
 # `kcore/tests/check-kernel-profile.sh` proves the tool's refusals. Each
 # aarch64 object is also disassembled: no instruction may name a
 # floating-point or vector register, and no target's object may carry unwind
@@ -118,5 +122,15 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   held "$target" TarwinWaitDonation "$root/wait-donation/Sources/TarwinWaitDonation"
   # The kernel's clocks joined to the call context (sections 10.4, 17.1).
   held "$target" TarwinTimeKernel "$root/providers/Sources/TarwinTimeKernel"
+  # Channel write/read and peek join the portable IPC channel machinery to
+  # the system-call providers (section 16.1). The IPC modules are interfaces
+  # here; tarwin-ipc's script holds their own implementations.
+  imported "$target" TarwinIPC "$tarwin/tarwin-ipc/Sources/TarwinIPC"
+  imported "$target" TarwinIPCChannels "$tarwin/tarwin-ipc/Sources/TarwinIPCChannels"
+  held "$target" TarwinChannelCalls "$root/channel-calls/Sources/TarwinChannelCalls"
+  # The first user entry frame is aarch64-only kernel composition code.
+  if [ "$target" = aarch64-none-none-elf ]; then
+    held "$target" TarwinArmBootstrap "$root/first-entry/Sources/TarwinArmBootstrap"
+  fi
 done
 echo "tarwin-syscall kernel profile holds"

@@ -66,9 +66,9 @@
     }
 
     /// `executionClock` is the trusted execution clock in the frame deadline's
-    /// domain. It is sampled before command-buffer or encoder creation and
-    /// again immediately before commit: at or after the deadline no Metal
-    /// execution is admitted and no lane state changes. `resolveRead` is the
+    /// domain. It is sampled before command-buffer creation, before encoder
+    /// creation and again immediately before commit: at or after the deadline
+    /// no Metal execution is admitted and no lane state changes. `resolveRead` is the
     /// registry's retained-source lookup for this exact
     /// authenticated context. The proof must bind the same wire-local image,
     /// client, context and live epoch; the texture itself is then checked for
@@ -95,12 +95,15 @@
         color.loadAction = .clear
         color.storeAction = .store
         color.clearColor = MTLClearColorMake(channel(16), channel(8), channel(0), channel(24))
-        guard let e = b.makeRenderCommandEncoder(descriptor: pass) else { return .notSubmitted }
+        guard executionClock() < c.deadline,
+          let e = b.makeRenderCommandEncoder(descriptor: pass)
+        else { return .notSubmitted }
         e.endEncoding()
       case .blit(let id):
         guard let source = resolveRead(id), source.binds(image: id, grant: grant),
           Self.compatibleSource(source.texture, grant, queue.device),
           source.texture !== target,
+          executionClock() < c.deadline,
           let e = b.makeBlitCommandEncoder()
         else { return .notSubmitted }
         e.copy(
