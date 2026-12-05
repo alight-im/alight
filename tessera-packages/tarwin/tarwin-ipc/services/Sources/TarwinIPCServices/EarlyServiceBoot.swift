@@ -10,13 +10,22 @@ public enum EarlyBootOutcome: Equatable {
   case noSpace
   /// The child end could not be installed as the process's initial handle.
   case installFailed
-  /// The wiring did not validate, or this service's startup entries could
-  /// not be resolved: an object the composition does not have, a service
-  /// that was never registered or whose peer end was already consumed.
-  /// Nothing was written; consumed nothing.
+  /// The service index or process identity passed to the boot sequence is
+  /// not one it can start. Nothing was written; nothing was consumed.
   case unwired
-  /// The startup message itself was refused by the write plan.
-  case writeFailed
+  /// This service's startup entries could not be resolved: an object the
+  /// composition does not have, a service that was never registered, a
+  /// peer end already consumed, or output storage too small. The failure
+  /// and entry index are exact for the boot-fatal panic record. Nothing
+  /// was written; consumption was rolled back before this answer.
+  case resolutionFailed(BootEntryFailure, Int)
+  /// The startup message itself was refused by the write plan. The exact
+  /// plan outcome is carried; `.written` is impossible here by construction.
+  case writeFailed(StartupWriteOutcome)
+  /// The write published but the service could not be registered. A valid
+  /// wiring over a correctly sized registry never reaches this; reaching it
+  /// is the composition's exact boot-fatal defect.
+  case registrationFailed(BootServiceRegisterOutcome)
 }
 
 /// The channel machinery one early process's startup needs, beyond what
@@ -105,9 +114,9 @@ public enum EarlyServiceBoot {
       tags: tags, handles: handles)
     let count: Int
     switch resolution {
-    case .failed:
+    case .failed(let failure, let entry):
       machine.closeKernelEnd(pair.peer)
-      return .unwired
+      return .resolutionFailed(failure, entry)
     case .resolved(let resolved):
       count = resolved
     }
@@ -135,23 +144,23 @@ public enum EarlyServiceBoot {
         handles: UnsafeBufferPointer(start: handles.baseAddress, count: count),
         entries: count)
       machine.closeKernelEnd(pair.peer)
-      return .writeFailed
+      return .writeFailed(outcome)
     }
 
-    switch unsafe table.register(
+    let registration = unsafe table.register(
       name: unsafe services[service].name, process: process, endpoint: machine.koid(of: pair.peer))
-    {
+    switch registration {
     case .registered:
       return .ready
-    case .invalidName, .duplicate, .noSpace:
+    case .invalidName, .duplicate, .conflictingObject, .noSpace:
       // The wiring was validated and the order respected, so a registration
-      // failure here means the composition's table is smaller than its
-      // wiring; exact, boot-fatal, and impossible to hide. The peer end is
-      // still the kernel's — the write published into it, but no consumer
-      // was ever wired for it — so it closes like every other end the boot
-      // never handed out.
+      // failure here means the composition's table or object identities are
+      // not the ones the wiring required; exact, boot-fatal, and impossible
+      // to hide. The peer end is still the kernel's — the write published
+      // into it, but no consumer was ever wired for it — so it closes like
+      // every other end the boot never handed out.
       machine.closeKernelEnd(pair.peer)
-      return .unwired
+      return .registrationFailed(registration)
     }
   }
 }

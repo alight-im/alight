@@ -145,7 +145,7 @@ final class EarlyBootTests: XCTestCase {
       service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
       machine: &machine, process: 100, identity: machine.makeIdentity(),
       objects: { _ in nil }, scratch: scratch, tags: tags, handles: handles)
-    XCTAssertEqual(outcome, .unwired)
+    XCTAssertEqual(outcome, .resolutionFailed(.missingObject, 0))
     XCTAssertNil(fixture.table.lookup(name: fixture.names[0]))
     XCTAssertTrue(machine.published.isEmpty)
     XCTAssertEqual(machine.closed.count, 1)
@@ -184,7 +184,7 @@ final class EarlyBootTests: XCTestCase {
       machine: &machine, process: 200, identity: identity,
       objects: { ordinal in ordinal == 0 ? 500 : nil },
       scratch: scratch, tags: tags, handles: handles)
-    XCTAssertEqual(initial, .writeFailed)
+    XCTAssertEqual(initial, .writeFailed(.noSpace))
     XCTAssertEqual(
       fixture.table.lookupEndpoint(managerRegistration.endpoint)?.process,
       managerRegistration.process)

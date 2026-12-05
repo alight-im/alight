@@ -18,6 +18,12 @@ public enum BootChainFailure: Equatable {
   /// started. Reaching this is a wiring bug the validation must grow to
   /// refuse, which is why it is exact rather than folded into the verdict.
   case unordered
+  /// The registry cannot hold the whole validated wiring. Nothing was
+  /// started: discovering this only when a later service registered would
+  /// leave earlier startup messages published for a boot that cannot
+  /// complete, so the chain proves the fixed capacity before the first
+  /// channel pair exists.
+  case insufficientRegistry(required: Int, available: Int)
   /// The service at this index of the wiring failed its boot sequence
   /// with this outcome. Everything started before it is still registered
   /// and wired; the boot is failed exactly here, and the composition's
@@ -62,6 +68,10 @@ public enum BootChain {
   ) -> BootChainOutcome {
     let verdict = unsafe BootWiring.validate(services)
     guard verdict == .valid else { return .failed(.invalidWiring(verdict)) }
+    let available = table.capacity - table.count
+    guard services.count <= available else {
+      return .failed(.insufficientRegistry(required: services.count, available: available))
+    }
     guard unsafe BootWiring.startOrderOfValidated(services, into: order) else {
       return .failed(.unordered)
     }

@@ -32,6 +32,7 @@ final class BootTableParityTests: XCTestCase {
       var table = storage.makeTable()
       var model = Model()
       var tokens: [String: UInt64] = [:]
+      var heldEndpoints: [String: UInt64] = [:]
       let pool = (0..<12).map { "parity.svc.\(generation).\($0)" }
       var steps = 0
 
@@ -52,12 +53,18 @@ final class BootTableParityTests: XCTestCase {
             XCTAssertNil(model.byName[pick], "\(pick) registered twice at step \(steps)")
             model.byName[pick] = (registration.token, process, endpoint)
             tokens[pick] = registration.token
+            heldEndpoints[pick] = endpoint
           case .duplicate:
             XCTAssertNotNil(
               model.byName[pick],
               "duplicate of a non-live name at step \(steps)")
           case .invalidName:
             XCTFail("generated names are always valid")
+          case .conflictingObject:
+            XCTAssertTrue(
+              model.byName.values.contains { $0.process == process }
+                || heldEndpoints.values.contains(endpoint),
+              "object conflict without a live holder at step \(steps)")
           case .noSpace:
             XCTAssertEqual(table.count, capacity)
             // The model must agree the table is full.
@@ -65,9 +72,10 @@ final class BootTableParityTests: XCTestCase {
           }
         case 2:
           // Withdraw a live token when one exists.
-          guard let live = model.byName[pick], let token = tokens[pick] else { continue }
+          guard model.byName[pick] != nil, let token = tokens[pick] else { continue }
           XCTAssertTrue(table.withdraw(token: token))
           model.byName.removeValue(forKey: pick)
+          heldEndpoints.removeValue(forKey: pick)
           // Withdrawn once: a second withdrawal of the same token fails.
           XCTAssertFalse(table.withdraw(token: token))
         case 3:
