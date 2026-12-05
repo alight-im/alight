@@ -134,9 +134,23 @@ func barrier(_ cmd: BlockCommand) -> Bool {
   return cmd.op == .flush
 }
 
-func conflicts(_ first: BlockCommand, _ second: BlockCommand) -> Bool {
+/// Whether the operation mutates media through zoned sequential-write state.
+/// Zone management already occupies its whole zone in the range ordering;
+/// data operations need the explicit rule because their disjoint block
+/// ranges still share the zone's one write pointer.
+func usesZoneWriteOrdering(_ op: BlockOp) -> Bool {
+  return switch op {
+  case .write, .fua, .zero, .atomic: true
+  default: false
+  }
+}
+
+func conflicts(_ first: BlockCommand, _ second: BlockCommand, zoneBlocks: UInt64 = 0) -> Bool {
   if barrier(first) || barrier(second) { return true }
   if first.op == .read && second.op == .read { return false }
+  if zoneBlocks != 0, usesZoneWriteOrdering(first.op), usesZoneWriteOrdering(second.op),
+    first.lba / zoneBlocks == second.lba / zoneBlocks
+  { return true }
   if first.lba <= second.lba { return second.lba - first.lba < first.blocks }
   return first.lba - second.lba < second.blocks
 }

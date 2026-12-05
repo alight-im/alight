@@ -1,4 +1,138 @@
 # Tarwin specification audit
+Round 159, first increment, at 17942: fold the Tarwin-affecting landed
+changes of 17900 to 17942. They are 17904 (W1 firmware-measurement
+verification is now exact: `verifyFirmwareMeasurements` walks the protected
+log once, requires the ordered PCR 8 archive and PCR 9 configuration extend
+events to carry exactly the reserialized digests, applies the developer-mode
+statement rule and compares complete PCR 8/9 replays with live register
+reads before returning the pre-init PCR 10 replay, while `initSHA256`
+covers the entire signed init ELF rather than its archive directory entry,
+BLAKE3 build ID or rounded code range; sections 5 and 6),
+17907 (tvmm retains the exact guest input bytes of each inflate and deflate
+queue's waiting head command rather than regathering them on retry:
+memory-service backpressure is pre-ownership backpressure, so a retry must
+not reinterpret bytes the still-uncompleted driver could have overwritten,
+and reset is the cancellation point, dropping the retained snapshots with
+the queue pumps rather than replaying them into a new device; sections 14
+and 23),
+17908 (compressed-pool evacuation victims are indexed exactly: optional
+caller-pinned victim-heap metadata gives every occupied shard an
+evacuation-heap position keyed on exact free bytes — maximum free bytes is
+exactly minimum occupancy because every shard has the same byte capacity —
+the kernel memory-pressure composition answers victim selection from the
+heap root when the index exists, keeping only a geometry-bounded
+compatibility scan for pools built before the metadata existed, and all
+storage stays caller-pinned and fixed for the pool's lifetime; section 13),
+17909 (PCIe shared virtual addressing admission decodes real ATS, PRI and
+PASID capability evidence: all three capabilities and trusted platform
+support are mandatory only when the family needs SVA, ACS translation
+blocking and malformed PASID or PRI evidence refuse the feature, the widest
+common PASID width and exact nonzero PRI allocation are selected, and
+enablement ends with ATS while teardown begins by disabling it, implementing
+the remaining PCIe feature row of DV-062; section 20),
+17913 (tarboot's SoC memory inventory is sized exactly instead of to a
+fixed small machine shape: the immutable device tree is counted first,
+arena storage reserves exactly its bank and reservation counts with the one
+extra reservation slot the event log joins, and discovery validates the
+tree again into that exact storage, because real firmware does not shape
+its memory inventory to an arbitrary small node limit; sections 5 and 6),
+17915 (mirror-discovery request encoding is exact: the HTTP/1.1 GET request
+is materialized as one immutable byte array and sent through that array's
+own buffer and count rather than a borrowed `withUTF8` view whose encoding
+could be mutated underneath the in-flight request, with a short write
+remaining exact failure evidence; section 36),
+17919 (the tarwin-power nested packages normalize their test layout to
+lowercase `tests` directories; a layout normalization with no
+implementation change; section 34),
+17920 (the x64 user control-flow probe executes user control-flow state
+across the real syscall-entry and IRET user-return objects in QEMU:
+`Entry.S` activates supervisor CET, publishes IA32_U_CET and IA32_PL3_SSP
+for a user thread and saves and restores that state across ring-3 system
+calls, running on `max,+cet-ss,+cet-ibt` or the KVM host CPU, and an
+emulator unable to describe the required CPU is distinguished from a probe
+failure as explicit non-evidence; sections 8, 25 and 34),
+17922 (hosted exception-service release now drains exactly: installations
+capture heterogeneous prior exception ports and restore them exactly once,
+releasing the service with an installation still active first restores the
+captured handlers so new faults rejoin the prior handler chain, then wakes
+its receive worker through an independent control port and waits while the
+worker drains requests already accepted by the service — a short empty-read
+timeout lets exception sends in flight during the cutover arrive without
+turning shutdown into a fixed polling delay — and if a sink itself drops
+the last reference the same drain continues as the callback unwinds;
+sections 9 and 12),
+17924 (nested stage-one translation is proven end to end over real radix
+tables: x64 four-level and Sv48 stage-one walks resolve through the
+machine's real EPT and sv48x4 stage-two radix tables with non-identity
+translations at both levels — inner loads, stores, fetch and the reflected
+hypercall round trip — hardware access-state updates are pinned in machine
+memory at the translated table locations, x64 accessed on every level with
+dirty only on the written leaf and rv64 leaf-only A/D with non-leaf
+pointers bit-exact as the guest hypervisor wrote them, and a reflected
+stage-one permission fault names the faulting virtual address in the exit
+record, writes nothing and publishes accessed but never dirty state on the
+denied leaf; section 23),
+17928 (x64 supervisor shadow-stack activation has a canonical proof
+composition, recorded centrally as SE-091: `bootActivationOperands` proves
+the calling CPU, already masked interrupts, no live SSP, CR4.CET and
+IA32_S_CET exactly the preactivation forward-edge state, and there is
+deliberately no returning install wrapper because activation rewrites only
+its direct caller's return edge; sections 8 and 25),
+17933 (the platform gate now boots the x64 processor-admission probe beside
+the other embedded probes through `run_embedded_probe` on
+qemu-system-x86_64 for the x86_64-unknown-none-elf target, wiring the live
+CPUID/MSR capture and machine-wide accumulation evidence into the platform
+run; sections 5 and 34),
+17935 (KMetal implements sparse resource binding: `KMetalSparseResidency`
+is the driver contract's sparse-binding validation and lifetime state of
+one sparse resource of one context's epoch under section 22.7 rules 4 and
+5, the family states the trusted geometry — fixed region granularity, exact
+region count and negotiated unbacked-read behavior — never the client's
+writable memory, writes to an unbacked region always fault, an unbacked
+read answers the family's zero value only when zero-fill was negotiated,
+and `bind` validates the live context and epoch, an unbound region and
+exact backing of whole regions inside one open buffer of the same context
+with the access the binding carries; section 22),
+17936 (the hosted task gate and TLS veneers save and restore x17 in their
+register frames, recorded centrally as TA-018: only x0 through x3 are reply
+outputs, x16 is the call-number input, and every other general-purpose
+register is user state preserved across the native gate bridge; section 9),
+17939 (recompression joins the backing-transfer epoch composition: the
+compressed pool's LZ4-to-zstd maintenance replaces the compressed identity
+an object owner names, the reverse index and backing epoch prove the old
+storage drained before tarwin-mm retargets the owner, completing the
+transfer closes the old ledger epoch for every later admission and lets a
+still-live clone-shared source reopen honestly on its next fault rather
+than pretending ownership tracking can distinguish what the storage key
+deliberately does not, and `readyForMutation` remains the only state the
+memory mechanism may mutate in; sections 13 and 14), and
+17940 (the remote debug stub serves exact memory-region evidence, recorded
+centrally as OB-125: `qXfer:memory-map:read` answers with a canonical XML
+document derived from typed composition region facts rather than XML a
+composition encoded itself, an overlapping, wrapping or unordered region
+list is no memory map at all, and the fixed-form document is regenerated
+deterministically into fixed scratch for every chunk; section 28).
+
+Sequences 17900, 17901, 17903, 17905, 17910, 17911, 17912, 17914, 17916,
+17918, 17921, 17925, 17927, 17929, 17930, 17931, 17932, 17934 and 17937 are
+KiOS implementation work with no Tarwin implementation change in their
+landed paths. Sequence 17902 is swift-packages database work with no Tarwin
+implementation change. Sequences 17926 and 17938 are release or
+continuous-integration automation with no Tarwin implementation change.
+Sequences 17906, 17917, 17923 and 17942 are public-mirror audit
+documentation. Sequence 17941 is the previous Tarwin documentation audit
+fold itself. Sequences after 17942 remain unaudited. Run here: nothing;
+every fold is read-only source evidence. No status word changed. No
+specification text changed; the coverage evidence update and the
+implementation-decision copies are recorded in their own files.
+
+Decision-log integrity in this increment: SE-091 is copied verbatim from
+`tarwin-security/decisions.md`, TA-018 verbatim from
+`tarwin-task/decisions.md` and OB-125 verbatim from
+`tarwin-trace/decisions.md`. The central ledger's remaining duplicate
+identifiers AR-045, RC-014 and SY-001 still require implementer
+renumbering.
+
 Round 158, first increment, at 17899: fold the Tarwin-affecting landed
 changes of 17880 to 17899. They are 17880 (served-mirror validation now
 closes the discovery-document half of release distribution: the package is

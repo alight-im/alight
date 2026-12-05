@@ -38,7 +38,9 @@ grep -F 'Hosted, no booted guest' "$log" >/dev/null
 # pass: stale completions, an out-of-order release, indeterminate or never-
 # submitted commands, an expired deadline, execution-deadline enforcement
 # at the pre-commit resample, a GPU failure event, a drain timeout,
-# malformed wire input and resource-authority refusal.
+# malformed wire input and resource-authority refusal. Completion evidence
+# validates the exact TMC1 epoch, serial, surface and phase, not merely a
+# matching phase byte.
 grep -F 'Stale-completion recovery passed' "$log" >/dev/null
 grep -F 'Out-of-order release recovery passed' "$log" >/dev/null
 grep -F 'Indeterminate submission recovery passed' "$log" >/dev/null

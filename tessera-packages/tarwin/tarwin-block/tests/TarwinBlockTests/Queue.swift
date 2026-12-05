@@ -453,6 +453,40 @@ final class QueueTests: XCTestCase {
     XCTAssertEqual(q.dispatch(0), overlappingWrite)
   }
 
+  func testZonedSequentialWritesRemainInAcceptanceOrderAcrossQoS() {
+    let limits = BlockLimits(
+      capacity: 16, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false, zoneBlocks: 4)!
+    let slab = BlockTestSlotSlab(count: 4)
+    var q = BlockQueue(limits: limits, queueCount: 1, pendingLimit: 4, depth: 2, slots: slab.slots)!
+    // The two writes touch disjoint blocks, but a zoned medium joins them
+    // through the zone write pointer. QoS may choose between independent
+    // operations; it may not turn the second sequential write into the first
+    // one the device sees.
+    let first = q.enqueue(
+      BlockCommand(op: .write, lba: 0, blocks: 1, qos: .standard, queue: 0))
+    let second = q.enqueue(
+      BlockCommand(op: .write, lba: 1, blocks: 1, qos: .deadline, queue: 0))
+    XCTAssertEqual(q.dispatch(0), first)
+    XCTAssertEqual(q.dispatch(0), 0)
+    XCTAssertTrue(q.complete(0, 1, first))
+    XCTAssertEqual(q.dispatch(0), second)
+  }
+
+  func testZonedSequentialWritesInDifferentZonesStayIndependent() {
+    let limits = BlockLimits(
+      capacity: 16, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false, zoneBlocks: 4)!
+    let slab = BlockTestSlotSlab(count: 4)
+    var q = BlockQueue(limits: limits, queueCount: 1, pendingLimit: 4, depth: 2, slots: slab.slots)!
+    let firstZone = q.enqueue(
+      BlockCommand(op: .write, lba: 0, blocks: 1, qos: .standard, queue: 0))
+    let secondZone = q.enqueue(
+      BlockCommand(op: .write, lba: 4, blocks: 1, qos: .deadline, queue: 0))
+    XCTAssertEqual(q.dispatch(0), secondZone)
+    XCTAssertEqual(q.dispatch(0), firstZone)
+  }
+
   func testOverlappingZoneOperationsRemainOrdered() {
     let limits = BlockLimits(
       capacity: 16, blockBytes: 512, maxVectors: 4, flush: true, fua: false,

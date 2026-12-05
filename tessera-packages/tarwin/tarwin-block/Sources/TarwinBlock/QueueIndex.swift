@@ -183,6 +183,20 @@ extension BlockQueue {
     return overflow ? UInt64.max : sum
   }
 
+  /// The range used when ordering against other writers. Zoned sequential
+  /// writes share one write pointer across the whole zone even when their
+  /// block ranges are disjoint, so their dependency range is the containing
+  /// zone. Reads keep their exact range: reading disjoint bytes is not part
+  /// of the write-pointer machine and may bypass independent writes.
+  private func writeOrderingRange(at index: Int, from: UInt64, to: UInt64) -> (from: UInt64, to: UInt64) {
+    let zoneBlocks = limits.zoneBlocks
+    guard zoneBlocks != 0, usesZoneWriteOrdering(slots[index].op) else { return (from, to) }
+    let zone = from / zoneBlocks
+    let start = zone * zoneBlocks
+    let length = min(zoneBlocks, limits.capacity - start)
+    return (start, start + length)
+  }
+
   /// Enter a freshly identified pending operation into scheduling.
   mutating func schedule(at index: Int) {
     vacantHead = slots[index].chain
@@ -219,7 +233,8 @@ extension BlockQueue {
       var earlier: UInt32 = 0
       let from = slots[index].lba
       let to = end(index)
-      overlapping(writeRoot, from, to) {
+      let writerRange = writeOrderingRange(at: index, from: from, to: to)
+      overlapping(writeRoot, writerRange.from, writerRange.to) {
         earlier += 1
         awaitedBy($0, 1)
       }
@@ -345,7 +360,8 @@ extension BlockQueue {
     let id = slots[index].id
     let from = slots[index].lba
     let to = end(index)
-    overlapping(writeRoot, from, to) { part($0, from: id) }
+    let writerRange = writeOrderingRange(at: index, from: from, to: to)
+    overlapping(writeRoot, writerRange.from, writerRange.to) { part($0, from: id) }
     if !reading { overlapping(readRoot, from, to) { part($0, from: id) } }
   }
 
