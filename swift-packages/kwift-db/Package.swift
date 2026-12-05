@@ -35,6 +35,12 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-nio-quic.git", .upToNextMinor(from: "0.6.0")),
     .package(url: "https://github.com/apple/swift-nio-quic-helpers.git", .upToNextMinor(from: "0.1.1")),
     .package(url: "https://github.com/apple/swift-log.git", from: "1.12.1"),
+    // Test-only certificate generation uses the same X.509 stack SwiftNIO
+    // QUIC already resolves, declared directly so SwiftPM lets the test
+    // target import it.
+    .package(url: "https://github.com/apple/swift-asn1.git", from: "1.7.4"),
+    .package(url: "https://github.com/apple/swift-certificates.git", from: "1.21.1"),
+    .package(url: "https://github.com/apple/swift-crypto.git", from: "5.1.1"),
   ],
   targets: [
     .target(name: "CKwiftDBFileLock"),
@@ -66,8 +72,13 @@ let package = Package(
     .testTarget(name: "KwiftDBTests", dependencies: ["KwiftDB"], swiftSettings: languageSettings),
     .testTarget(
       name: "KwiftDBQUICTests",
-      dependencies: ["KwiftDB", "KwiftDBQUIC"],
-      resources: [.copy("Fixtures")],
+      dependencies: [
+        "KwiftDB",
+        "KwiftDBQUIC",
+        .product(name: "Crypto", package: "swift-crypto"),
+        .product(name: "SwiftASN1", package: "swift-asn1"),
+        .product(name: "X509", package: "swift-certificates"),
+      ],
       swiftSettings: quicSettings
     ),
   ],

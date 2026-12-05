@@ -439,7 +439,8 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
     images: closureImages, slots: closureSlots, order: closureOrder,
     addresses: LinkClosureImportAddresses(
       words: closureWords, starts: closureStarts),
-    handles: closureHandles, orderMarks: closureMarks, modules: &modules,
+    handles: closureHandles, orderMarks: closureMarks, moduleRecords: moduleRecords,
+    modules: &modules,
     installed: closureInstalled)
   {
     completed += 1

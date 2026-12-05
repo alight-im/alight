@@ -92,20 +92,22 @@ extension ProcessImageMemoryInstaller {
   /// scratch: the base of every newly loaded image is overwritten with the
   /// placement this call draws. `order` is the planned dependency order
   /// over the same indexing. `addresses`, `handles` and `orderMarks` are
-  /// the pinned flat resolution storage `resolveLinkClosure` specifies, and
-  /// `modules` the process's module table. `installed`, parallel to
-  /// `images`, receives each image's install evidence on success. Each
+  /// the pinned flat resolution storage `resolveLinkClosure` specifies,
+  /// `moduleRecords` the exact pinned backing storage with which `modules`
+  /// was initialized, and `modules` the process's module table. `installed`,
+  /// parallel to `images`, receives each image's install evidence on success.
+  /// Each
   /// image's slice of the flat import storage must have exactly the
   /// import-record count its validated directory describes. The batch
   /// replaces the export index of every newly opened image with the index
   /// pinned in that slot's authoritative instance resources before
   /// resolution; caller-assembled closure records cannot substitute another
   /// image's exports. All caller-pinned storage the batch writes — the image
-  /// records, flat import
-  /// words, handles, order marks and install evidence — must be disjoint
-  /// from one another and from the slot, order, start, file, record and
-  /// module-name input extents. They must also be disjoint from the
-  /// installer's pinned slots, static-TLS layout and page frame: the batch
+  /// records, flat import words, handles, order marks, module-table record
+  /// backing and install evidence — must be disjoint from one another and
+  /// from the slot, order, start, file, record and module-name input extents.
+  /// They must also be disjoint from the installer's pinned slots, static-TLS
+  /// layout and page frame: the batch
   /// writes that state while reading these inputs and writes it again while
   /// rolling back. Ownership is proved before the first placement, so
   /// malformed storage cannot turn a refused batch into a partial one.
@@ -130,6 +132,7 @@ extension ProcessImageMemoryInstaller {
     addresses: LinkClosureImportAddresses,
     handles: UnsafeMutableBufferPointer<ImageModuleHandle?>,
     orderMarks: UnsafeMutableBufferPointer<UInt32>,
+    moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
     modules: inout ImageModuleTable,
     installed: UnsafeMutableBufferPointer<ProcessImageInstalled?>
   ) -> ProcessImageClosureInstall {
@@ -159,6 +162,7 @@ extension ProcessImageMemoryInstaller {
       let wordsExtent = closureInstallMutableTypedExtent(addresses.words),
       let handlesExtent = closureInstallMutableTypedExtent(handles),
       let marksExtent = closureInstallMutableTypedExtent(orderMarks),
+      let recordsExtent = closureInstallMutableTypedExtent(moduleRecords),
       let installedExtent = closureInstallMutableTypedExtent(installed)
     else { return .invalid }
 
@@ -169,8 +173,22 @@ extension ProcessImageMemoryInstaller {
         && closureInstallSeparate(input, marksExtent)
         && closureInstallSeparate(input, installedExtent)
     }
+    // The process module table's backing records are mutable state shared
+    // across the whole batch: placements can be rolled back after bindings,
+    // and binding rollback writes records while it is still directed by the
+    // same slots, order and closure inputs. They must therefore be disjoint
+    // from every caller-pinned input and output extent before the first
+    // placement is drawn. The exact backing buffer is caller-supplied because
+    // `ImageModuleTable` keeps it private.
+    func recordsSeparate(from input: Range<UInt>?) -> Bool {
+      closureInstallSeparate(input, recordsExtent)
+    }
     guard outputSeparate(from: slotsExtent), outputSeparate(from: orderExtent),
       outputSeparate(from: startsExtent),
+      recordsSeparate(from: imagesExtent), recordsSeparate(from: slotsExtent),
+      recordsSeparate(from: orderExtent), recordsSeparate(from: startsExtent),
+      recordsSeparate(from: wordsExtent), recordsSeparate(from: handlesExtent),
+      recordsSeparate(from: marksExtent), recordsSeparate(from: installedExtent),
       closureInstallSeparate(imagesExtent, wordsExtent),
       closureInstallSeparate(imagesExtent, handlesExtent),
       closureInstallSeparate(imagesExtent, marksExtent),
@@ -192,13 +210,17 @@ extension ProcessImageMemoryInstaller {
     guard separateFromPinnedMemory(imagesExtent), separateFromPinnedMemory(slotsExtent),
       separateFromPinnedMemory(orderExtent), separateFromPinnedMemory(startsExtent),
       separateFromPinnedMemory(wordsExtent), separateFromPinnedMemory(handlesExtent),
-      separateFromPinnedMemory(marksExtent), separateFromPinnedMemory(installedExtent)
+      separateFromPinnedMemory(marksExtent), separateFromPinnedMemory(recordsExtent),
+      separateFromPinnedMemory(installedExtent)
     else { return .invalid }
 
     for image in images {
       guard outputSeparate(from: closureInstallRawExtent(image.validated.file)),
         outputSeparate(from: closureInstallRawExtent(image.validated.section)),
         outputSeparate(from: closureInstallRawExtent(image.name)),
+        recordsSeparate(from: closureInstallRawExtent(image.validated.file)),
+        recordsSeparate(from: closureInstallRawExtent(image.validated.section)),
+        recordsSeparate(from: closureInstallRawExtent(image.name)),
         separateFromPinnedMemory(closureInstallRawExtent(image.validated.file)),
         separateFromPinnedMemory(closureInstallRawExtent(image.validated.section)),
         separateFromPinnedMemory(closureInstallRawExtent(image.name))
@@ -294,7 +316,8 @@ extension ProcessImageMemoryInstaller {
         let slot = slots[Int(order[at].image)]
         if slot >= 0 { remove(slot) }
       }
-      withdrawLinkClosureBindings(handles: handles, order: order, modules: &modules)
+      withdrawLinkClosureBindings(
+        handles: handles, order: order, moduleRecords: moduleRecords, modules: &modules)
       for step in order {
         let slot = slots[Int(step.image)]
         if slot >= 0 { close(slot) }
@@ -320,7 +343,8 @@ extension ProcessImageMemoryInstaller {
     // placements and closes the images.
     let resolution = resolveLinkClosure(
       images: UnsafeBufferPointer(images), order: order, addresses: addresses,
-      handles: handles, orderMarks: orderMarks, modules: &modules)
+      handles: handles, orderMarks: orderMarks, moduleRecords: moduleRecords,
+      modules: &modules)
     guard resolution == .resolved else {
       withdrawBatch()
       return .resolution(resolution)

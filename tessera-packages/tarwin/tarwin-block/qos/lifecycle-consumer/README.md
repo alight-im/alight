@@ -44,4 +44,7 @@ for submission, so enforcement never joins values from unrelated moments.
 
 Run filtered package tests on the host. The tests exercise the consumer protocol,
 terminating gate, exact removal, overflow visibility and fanout behavior with real
-fixed projection storage; they do not boot a Tarwin kernel.
+fixed projection storage; they do not boot a Tarwin kernel. The block kernel-port
+embedded check at `../../kernel-ports/check-embedded.sh` compiles this module with
+the QoS and kernel completion-port integration as allocation-free freestanding
+objects for the kernel targets.

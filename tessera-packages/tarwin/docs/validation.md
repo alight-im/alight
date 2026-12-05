@@ -168,7 +168,21 @@ conformance gates route their real Swift, assembler and linker invocations
 through the machine-wide compile queue and resolve standard tools away from
 harness queue shims so admission does not nest; their compile verdicts are
 real x64 gate evidence, while the queue redirection itself is harness
-wiring rather than a new machine contract.
+wiring rather than a new machine contract. The memory-kernel embedded gate
+now compiles `TarwinMMVirt` in dependency order before the profile-held
+`TarwinMemoryKernel`, and the IPC kernel gate both compiles
+`TarwinIPCKernel` and its joined kernel modules allocation-free for the
+three targets and holds `TarwinIPCKernel` itself to the section 8.1 kernel
+profile. Those rows remain compile/profile evidence only: neither links nor
+boots a kernel.
+
+On macOS the gate also executes `conformance/check-hosted-kernel-conformance.sh`
+after the hosted conformance package suites. That driver builds the real
+`tarwin-hosted-conformance` product through the compile queue, boots one
+fresh production `TarwinArchHostedMachine` for each cross-suite smoke case
+and validates the driver-owned evidence envelope of every boot. It is
+stronger hosted wiring evidence than the package tests alone, but it remains
+`tarwin-hosted` development evidence rather than reference-ISA acceptance.
 
 The gate wires several architecture boundaries individually rather than
 through a package-local aggregate. Its user-mode probe inventory includes the
@@ -180,6 +194,17 @@ that marker is missing evidence, not a pass. The UEFI transfer probe inventory
 covers aarch64, x64 and rv64. x64 uses a host processor through KVM where the
 host offers it, and rv64 needs Secure-Boot-enforcing firmware rather than the
 stock firmware QEMU ships.
+
+Embedded execution probes that derive their compiler bin from
+`EMBEDDED_SWIFTC` are provisioned by the gate itself when it can resolve an
+Embedded-capable toolchain: in compile-queue mode the bin contains queue
+shims for the compiler, Clang, linker and LLVM object tools; otherwise it
+contains ordinary shims to the resolved tools. The aarch64/x64/rv64
+deadline, clock and virtualization-header probes therefore stand under
+their own equipment verdicts rather than inside the W1 composition row.
+This does not relax W1 itself: the composition builds through SwiftPM's
+`--toolchain` layout and still genuinely requires an operator-named
+swift.org toolchain in `EMBEDDED_SWIFTC`.
 
 The section 28.3 counter probes are wired into both the root gate and the
 host-suite registry. The x64 probe at
@@ -236,7 +261,7 @@ Important harness variables are:
 
 | Variable | Meaning |
 | --- | --- |
-| `EMBEDDED_SWIFTC` | Compiler used for Embedded Swift freestanding targets when the default `swiftc` is not the intended one |
+| `EMBEDDED_SWIFTC` | Compiler used for Embedded Swift freestanding targets when the default `swiftc` is not the intended one; required explicitly for the W1 SwiftPM `--toolchain` composition, while ordinary embedded execution probes receive a harness-provisioned value when the resolved default toolchain is sufficient |
 | `TARWIN_SWIFTQ` | Queue command when it is not `swiftq` on `PATH` |
 | `TARWIN_GATE_SELECT` | Optional comma-separated case-insensitive substrings selecting root integration gates by recorded name; deselected gates are reported separately, and a selection reaching no gate fails as vacuous |
 | `QEMU_FIRMWARE` | QEMU firmware data directory; the harness derives per-ISA EDK II image paths from its layout |
@@ -339,8 +364,9 @@ The hosted implementation is real, but its scope is exact:
   through the compile queue, boots nine fresh hosted kernel compositions
   across objects/IPC, syscall dispatch, scheduling, memory, loader
   integrity, security admission, boot fallback and exact limits, and
-  publishes a strict index plus one capture per key. Those captures remain
-  hosted development evidence.
+  publishes a strict index plus one capture per key. The root integration
+  gate invokes this driver as well as the conformance package tests. Those
+  captures remain hosted development evidence.
 - The hosted I/O preflight builds the real sandboxed `tarwin-task`, boots
   Tarwind over a fresh disposable data disk and a generated read-only TRFS
   fixture, checks ordered boot/measurement witnesses, receives the task
@@ -419,8 +445,9 @@ anchor refusals, its same-image lock refusal and independent-image success
 pair, or its damaged-data-volume no-reformat proof, is not a valid way to
 make it pass. Use the root
 `platform-tests.sh` Darwin gate for the complete hosted integration sweep,
-including the hosted package loop, kernel-ports/conformance suites, fuzz and
-scale host evidence, macOS driver packages and Metal validation.
+including the hosted package loop, kernel-ports/conformance suites, the
+hosted kernel conformance driver, fuzz and scale host evidence, macOS driver
+packages and Metal validation.
 
 Hosted evidence is development evidence. It may expose races and integration
 failures early because it runs the same production packages, but it never

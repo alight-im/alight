@@ -66,6 +66,19 @@ tolerate host idle sleep; `MacSystemPowerController` then uses
 will-sleep is always acknowledged after the transition has been published to
 the power wire, never silently left for the 30-second timeout.
 
+`MacPowerHost.assertions` is the central owner of the process's proactive
+IOKit power assertions. While the hosted machine policy requires continuity,
+`setActive(true, kind: .userIdleSystemSleep)` prevents automatic user-idle
+system sleep without preventing lid close, explicit user sleep, low-battery
+sleep or thermal sleep. `.userIdleDisplaySleep` additionally keeps the display
+from dimming for user idleness while scanout is active. These are alternatives
+to repeatedly vetoing the idle-sleep question, not a way to override the user
+or hardware safety policy. State changes are idempotent; creation failure
+leaves no assertion, release failure keeps the exact assertion identifier
+tracked for a later retry, and `stop()` releases every owned assertion. Keep
+policy arbitration above this host object rather than taking competing
+assertions in independent components.
+
 ## Family 3 wire format
 
 Uses HostedDeviceWire from `../mac-hid`: 32-byte TWHD header, version 1, family 3,
@@ -121,10 +134,12 @@ Tests cover thermal mappings, power-draw measurement math and fixtures, source
 codec round trips and reserved-field rejection, real/no-battery IOPS samples,
 page publication,
 notifications→frames→page, root power registration and acknowledgement policy,
+power assertion acquisition, idempotence, failure ownership and release,
 sleep/wake service events, malformed/stale frames,
 ping/pong, and registry open/bad-slot plus Mach endpoint delivery. They do not
 physically sleep the machine or claim battery/thermal hardware endurance.
 `PowerScaleBenchmarkTests` repeats full 32-source snapshot publication,
-environment publication, duplicate-rejection walks, record codec round trips
-and root power-message handling over tens of thousands of frames or messages
-and rejects cost growth with frame history.
+environment publication, duplicate-rejection walks, record codec round trips,
+power assertion transitions and root power-message handling over tens of
+thousands of frames, transitions or messages and rejects cost growth with
+history.

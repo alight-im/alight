@@ -166,6 +166,13 @@ import Testing
     == KERN_INVALID_ARGUMENT)
   #expect(try send(.unmap(address: TaskGatePage.address, length: length)) == KERN_INVALID_ARGUMENT)
 
+  #expect(try send(.createThread(id: 1, entry: 0, argument: 0, stack: stack, tls: data))
+    == KERN_INVALID_ARGUMENT)
+  #expect(try send(.createThread(
+    id: 1, entry: code, argument: 0, stack: TaskGatePage.address, tls: data))
+    == KERN_INVALID_ARGUMENT)
+  #expect(try send(.createThread(id: 1, entry: code, argument: 0, stack: stack, tls: 0))
+    == KERN_INVALID_ARGUMENT)
   let start = TaskCommand.createThread(id: 1, entry: code, argument: 0, stack: stack, tls: data)
   try #require(try send(start) == KERN_SUCCESS)
   #expect(try send(start) == KERN_INVALID_ARGUMENT)
@@ -174,6 +181,10 @@ import Testing
   #expect(try send(.setThreadPolicy(id: 1, policy: 2, periodNanos: 0,
     computationNanos: 0, constraintNanos: 0)) == KERN_SUCCESS)
   let registers = InlineArray<31, UInt64>(repeating: 0)
+  #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
+    registers: registers, stack: stack, pc: TaskGatePage.address, cpsr: 0))) == KERN_INVALID_ARGUMENT)
+  #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
+    registers: registers, stack: 0, pc: code, cpsr: 0))) == KERN_INVALID_ARGUMENT)
   #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
     registers: registers, stack: stack, pc: code, cpsr: 0))) == KERN_SUCCESS)
   let identity = try child.threadIdentity(id: 1).get()
