@@ -38,6 +38,7 @@ root as its only trust anchor.
 | `loader-target` | later train, missing CPU feature, other architectures, altered and expired together |
 | `loader-page` | page verified at page-in; outside the segment; altered after load (code and padding); image stays invalid afterwards |
 | `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS and feature records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
+| `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; after the initial layout closes its 64 KiB surplus, a late block gets a distinct signed TP-relative offset and initializes both existing thread blocks, while overlapping thread blocks are refused before any write |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -55,10 +56,13 @@ count of admission, a refusal, one page-in and each relocation pass
   is the probe's trusted constant, not a framework loaded through a dependency
   closure; GPU records remain absent. Dispatch and feature-byte state are
   exercised against a trusted CPU snapshot both with and without the optional
-  feature, plus a refusal when feature observations are unavailable. The
-  initial TLS block is reserved through the loader's real layout code, but
-  thread memory initialization and later-image TLS remain outside this probe.
-  The independent aarch64 image has no
+  feature, plus a refusal when feature observations are unavailable. Initial
+  and later-image TLS memory initialization run through the loader's real
+  layout and template code on x64/rv64; the later-image case reuses the same
+  authenticated template shape rather than loading a second framework through
+  a dependency closure, and its two destinations are quiescent by construction
+  rather than running threads stopped and resumed by process management. The
+  independent aarch64 image has no
   relocation write before its import, so its
   rollback case proves a refusal leaves that slot in its signed state;
   rollback of earlier relocation writes is the x64/rv64 case above.

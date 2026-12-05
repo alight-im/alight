@@ -71,7 +71,8 @@ public struct NVMeController: ~Copyable {
       io.setRegister(reg, UInt32(truncatingIfNeeded: addr))
       io.setRegister(reg + 4, UInt32(addr >> 32))
     }
-    io.setRegister(20, 0x0046_0001)
+    // 64-byte submission entries, 16-byte completion entries, enabled.
+    io.setRegister(20, 6 << 16 | 4 << 20 | 1)
     let then = io.nowNs()
     while true {
       let status = io.register(28)

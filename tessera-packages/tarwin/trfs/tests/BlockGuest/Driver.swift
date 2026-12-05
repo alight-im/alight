@@ -50,6 +50,9 @@ struct VirtioBlock {
   private var published: UInt16 = 0
   let capacity: UInt64
   let flush: Bool
+  let discard: Bool
+  private let discardSectors: UInt32
+  private let discardAlignment: UInt32
 
   private static var slots: (first: UInt, stride: UInt, count: UInt) {
     #if arch(arm64)
@@ -84,11 +87,12 @@ struct VirtioBlock {
     let low = load32(base + 0x10)
     store32(base + 0x14, 1)
     let high = load32(base + 0x10)
-    // VERSION_1 is required; FLUSH is taken when offered.
+    // VERSION_1 is required; FLUSH and DISCARD are taken when offered.
     guard high & 1 != 0 else { return nil }
     flush = low & (1 << 9) != 0
+    let features = low & ((1 << 9) | (1 << 13))
     store32(base + 0x24, 0)
-    store32(base + 0x20, low & (1 << 9))
+    store32(base + 0x20, features)
     store32(base + 0x24, 1)
     store32(base + 0x20, 1)
     store32(base + 0x70, 11)
@@ -102,6 +106,18 @@ struct VirtioBlock {
     store32(base + 0x44, 1)
     store32(base + 0x70, 15)
     capacity = UInt64(load32(base + 0x100)) | UInt64(load32(base + 0x104)) << 32
+    // The range fields exist once DISCARD was negotiated. One request uses
+    // one range segment; a device whose limits cannot express that has no
+    // usable discard command here.
+    if features & (1 << 13) != 0 {
+      discardSectors = load32(base + 0x124)
+      discardAlignment = load32(base + 0x12c)
+      discard = discardSectors != 0 && load32(base + 0x128) != 0
+    } else {
+      discardSectors = 0
+      discardAlignment = 0
+      discard = false
+    }
   }
 
   private func descriptor(_ index: UInt, _ address: UInt64, _ bytes: UInt32, _ flags: UInt16,
@@ -114,8 +130,25 @@ struct VirtioBlock {
     store16(at + 14, next)
   }
 
+  /// One discard of device logical sectors. The 16-byte range record is in
+  /// the driver's own header page, never in a client grant. Status 2 is the
+  /// device protocol's unsupported answer and is also used locally when the
+  /// request exceeds the negotiated limits.
+  mutating func discardRange(sector: UInt64, sectors: UInt32) -> UInt8? {
+    guard discard, sectors != 0, sectors <= discardSectors, sector < capacity,
+      UInt64(sectors) <= capacity - sector,
+      discardAlignment <= 1 || sector % UInt64(discardAlignment) == 0
+    else { return 2 }
+    let range = memory + 3 * 4096 + 128
+    store64(range, sector)
+    store32(range + 8, sectors)
+    store32(range + 12, 0)
+    return request(type: 11, sector: 0, data: UInt64(range), bytes: 16)
+  }
+
   /// One request to its status. `data` is a device address the caller has
-  /// checked against the grants. Nil when the device did not answer.
+  /// checked against the grants or, for discard, the driver's private range
+  /// record. Nil when the device did not answer.
   mutating func request(type: UInt32, sector: UInt64, data: UInt64, bytes: UInt32) -> UInt8? {
     let header = memory + 3 * 4096, status = header + 64
     store32(header, type)
@@ -155,9 +188,9 @@ struct GuestLink: TrfsBlockLink, ~Copyable {
   let limits: BlockLimits
   private var data: UInt64 = 0, dataBytes: UInt64 = 0, dataWritable = false, list: UInt64 = 0
   private var granted = false, dead = false
-  /// Requests served, requests refused, and written spans that began with
-  /// the TRFS magic in the clear.
-  var served = 0, refused = 0, plaintext = 0
+  /// Requests served, requests refused, completed discards, and written
+  /// spans that began with the TRFS magic in the clear.
+  var served = 0, refused = 0, discards = 0, plaintext = 0
   /// The lowest and the highest device block transferred.
   var lowest = UInt64.max, highest = UInt64(0)
 
@@ -197,6 +230,17 @@ struct GuestLink: TrfsBlockLink, ~Copyable {
       guard let status = device.request(type: 4, sector: 0, data: 0, bytes: 0) else {
         return .removed
       }
+      return status == 0 ? .ok : status == 2 ? .unsupported : .media
+    }
+    if request.op == .discard {
+      guard limits.supports(request), let sectors = UInt32(exactly: request.blocks)
+      else { return .unsupported }
+      lowest = min(lowest, request.lba)
+      highest = max(highest, request.lba + request.blocks - 1)
+      guard let status = device.discardRange(sector: request.lba, sectors: sectors) else {
+        return .removed
+      }
+      if status == 0 { discards += 1 }
       return status == 0 ? .ok : status == 2 ? .unsupported : .media
     }
     guard request.op == .read || request.op == .write, request.payload.vectors == 1,
