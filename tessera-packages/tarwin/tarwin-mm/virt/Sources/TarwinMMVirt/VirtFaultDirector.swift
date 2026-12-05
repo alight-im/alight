@@ -132,6 +132,21 @@ public struct VirtBackingAdvance: Equatable, Sendable {
   }
 }
 
+/// Exact accounting of one in-place scoped protection revocation. `relations`
+/// is the number of still-indexed translations whose authority bits changed;
+/// the two authority counts are relations, not extra consumers. A nonzero
+/// `handoffRefusals` means the reverse index and backing ledger were already
+/// inconsistent and is coordination-invariant evidence, never a count of
+/// translations that may be ignored.
+public struct VirtProtectionRevocationReport: Equatable, Sendable {
+  public var relations = 0
+  public var writeRevoked = 0
+  public var executeRevoked = 0
+  public var handoffRefusals = 0
+
+  public init() {}
+}
+
 /// The fixed-capacity fault coordinator. It composes three pieces of exact
 /// state: the fault transaction, the reverse share index, and the backing
 /// handoff ledger. It deliberately does not look inside memory objects or
@@ -904,6 +919,37 @@ public struct VirtFaultDirector: ~Copyable {
   /// of collisions already proved foreign to the consumer being dropped.
   public borrowing func consumerTeardownProbeCount() -> Int {
     shares.consumerRemovalProbeCount()
+  }
+
+  /// Withdraw write or execute authority from the indexed translations of one
+  /// consumer inside one virtual page-base interval, after the translation
+  /// owner has already edited exactly that span's table entries in place.
+  /// Unlike `dropRange`, the relations remain indexed because the consumer
+  /// still holds read authority and therefore still occupies backing storage;
+  /// only the scoped authority counts move. Each share-index bit change and
+  /// its handoff-ledger count change happen in the same serialized scan, so a
+  /// waiting protection transfer can become ready exactly when its final
+  /// consumer of that authority is withdrawn. `handoffRefusals` is evidence
+  /// that the two coordination indexes were already inconsistent (normally
+  /// because a relation was inserted without a backing-consumer admission);
+  /// correct serialized composition cannot produce it.
+  public borrowing func revokeRangePermissions(
+    consumer: VirtConsumer, virtualBase: UInt64, virtualSize: UInt64,
+    scope: VirtRevocationScope
+  ) -> VirtProtectionRevocationReport {
+    var report = VirtProtectionRevocationReport()
+    let relations = shares.revokePermissionsAll(
+      consumer: consumer, virtualBase: virtualBase, virtualSize: virtualSize, scope: scope
+    ) { entry, writeRevoked, executeRevoked in
+      if writeRevoked { report.writeRevoked += 1 }
+      if executeRevoked { report.executeRevoked += 1 }
+      let counted = handoffs.revokePublishedAuthorityOne(
+        entry.identity, write: writeRevoked, execute: executeRevoked)
+      if !counted { report.handoffRefusals += 1 }
+      return counted
+    }
+    report.relations = relations
+    return report
   }
 
   /// Drop the indexed translations of one consumer inside one virtual

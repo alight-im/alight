@@ -977,6 +977,105 @@ final class VirtFaultDirectorTests: XCTestCase {
     }
   }
 
+  func testInPlaceWriteProtectionRevocationKeepsConsumerButDrainsWriteAuthority() {
+    withDirector { director in
+      _ = admit(director, kind: .resident, virtualAddress: 0x1000, write: true)
+      _ = admit(director, kind: .resident, virtualAddress: 0x2000, write: false)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 2)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 1)
+
+      // A protect-to-read transfer is allowed to edit tables in place rather
+      // than invalidate the whole relation: read authority still occupies the
+      // backing frame, but its write authority must stop counting against the
+      // protection transfer in the same serialized operation.
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .resident, lease: nil, mutation: .protectToRead),
+        .revokeRequired(1))
+      let report = director.revokeRangePermissions(
+        consumer: consumer, virtualBase: 0x1000, virtualSize: 0x1000,
+        scope: .writableConsumers)
+      XCTAssertEqual(report.relations, 1)
+      XCTAssertEqual(report.writeRevoked, 1)
+      XCTAssertEqual(report.executeRevoked, 0)
+      XCTAssertEqual(report.handoffRefusals, 0)
+
+      guard let downgraded = director.shares.lookup(
+        backingID, consumer: consumer, virtualAddress: 0x1000)
+      else { return XCTFail("in-place downgrade must keep the read relation indexed") }
+      XCTAssertFalse(downgraded.writePublished)
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.consumers, 2)
+      XCTAssertEqual(snapshot?.writeConsumers, 0)
+      XCTAssertEqual(snapshot?.state, .readyForMutation)
+
+      XCTAssertNotNil(director.completeBackingTransfer(backingID, mutation: .protectToRead))
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.state, .open)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 2)
+    }
+  }
+
+  func testInPlaceExecuteProtectionRevocationIsExactByRangeAndConsumer() {
+    withDirector { director in
+      let otherConsumer = VirtConsumer.cpu(addressSpace: 10)
+      _ = admitExecute(director, virtualAddress: 0x1000)
+      _ = admitExecute(director, virtualAddress: 0x2000)
+      _ = admitExecute(director, consumer: otherConsumer, virtualAddress: 0x1000)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 3)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.executeConsumers, 3)
+
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .code, lease: nil, mutation: .protectToReadWrite),
+        .revokeRequired(3))
+      // Revoking only one page of only the target consumer is not enough:
+      // execute consumers outside the range or in another consumer still
+      // count exactly. In-place withdrawal keeps every relation indexed.
+      let partial = director.revokeRangePermissions(
+        consumer: consumer, virtualBase: 0x1000, virtualSize: 0x1000,
+        scope: .executeConsumers)
+      XCTAssertEqual(partial.relations, 1)
+      XCTAssertEqual(partial.executeRevoked, 1)
+      XCTAssertEqual(partial.handoffRefusals, 0)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 3)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.executeConsumers, 2)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.state, .transferRequested)
+
+      let remaining = director.revokeRangePermissions(
+        consumer: consumer, virtualBase: 0x2000, virtualSize: 0x1000,
+        scope: .executeConsumers)
+      XCTAssertEqual(remaining.relations, 1)
+      XCTAssertEqual(remaining.executeRevoked, 1)
+      XCTAssertEqual(remaining.handoffRefusals, 0)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 3)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.executeConsumers, 1)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.state, .transferRequested)
+      XCTAssertNotNil(
+        director.shares.lookup(backingID, consumer: otherConsumer, virtualAddress: 0x1000))
+    }
+  }
+
+  func testProtectionRevocationReportsUncoordinatedIndexLedgerState() {
+    withDirector { director in
+      // The share index alone can represent a relation only for diagnostic or
+      // pre-coordination use. The director's protection composition must not
+      // silently pretend its backing count moved when no ledger admission
+      // ever existed; the refusal is explicit invariant evidence.
+      guard let share = director.shares.insert(
+        backingID, consumer: consumer, virtualAddress: 0x1000,
+        write: true, execute: false)
+      else { return XCTFail("insert") }
+      let report = director.revokeRangePermissions(
+        consumer: consumer, virtualBase: 0x1000, virtualSize: 0x1000,
+        scope: .writableConsumers)
+      XCTAssertEqual(report.relations, 1)
+      XCTAssertEqual(report.writeRevoked, 1)
+      XCTAssertEqual(report.handoffRefusals, 1)
+      XCTAssertEqual(director.shares.entry(for: share)?.writePublished, false)
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
+    }
+  }
+
   func testPublicationProofWithMoreAuthorityThanTheStepIsNeverIndexed() {
     withDirector { director in
       let share = admit(director, kind: .copyOnWrite, virtualAddress: 0x3000, write: false)

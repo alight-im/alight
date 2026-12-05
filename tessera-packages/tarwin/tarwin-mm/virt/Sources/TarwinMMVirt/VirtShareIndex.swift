@@ -581,9 +581,17 @@ public struct VirtShareIndex: ~Copyable {
   /// indexed with no write or execute authority for a full write-or-execute
   /// withdrawal) rather than becoming invisible to backing-handoff counting.
   /// The scan follows the consumer chain once and never removes capacity.
+  ///
+  /// `update` runs immediately after each relation's bits change, still inside
+  /// this serialized index operation, with the updated entry and exactly the
+  /// authorities this relation lost. The fault director uses that callback to
+  /// move the handoff ledger's scoped counts in the same operation; it must
+  /// not mutate this index. A false answer stops the scan at that first
+  /// coordination refusal rather than widening a split between the indexes.
   public borrowing func revokePermissionsAll(
     consumer: VirtConsumer, virtualBase: UInt64, virtualSize: UInt64,
-    scope: VirtRevocationScope
+    scope: VirtRevocationScope,
+    update: (VirtShareEntry, Bool, Bool) -> Bool
   ) -> Int {
     state.pointee.lastConsumerRemovalProbeCount = 0
     guard scope == .writableConsumers || scope == .executeConsumers
@@ -599,33 +607,48 @@ public struct VirtShareIndex: ~Copyable {
       seen += 1
       if records[slot].active && records[slot].live && records[slot].consumer == consumer {
         let address = records[slot].virtualAddress
-        let selected =
-          switch scope {
-          case .none, .allConsumers: false
-          case .writableConsumers: records[slot].writePublished
-          case .executeConsumers: records[slot].executePublished
-          case .writableOrExecuteConsumers:
-            records[slot].writePublished || records[slot].executePublished
-          }
-        if address >= virtualBase && address < end && selected {
-          switch scope {
-          case .writableConsumers:
-            records[slot].writePublished = false
-          case .executeConsumers:
-            records[slot].executePublished = false
-          case .writableOrExecuteConsumers:
-            records[slot].writePublished = false
-            records[slot].executePublished = false
-          case .none, .allConsumers:
-            break
-          }
+        let writeRevoked: Bool
+        let executeRevoked: Bool
+        switch scope {
+        case .none, .allConsumers:
+          writeRevoked = false
+          executeRevoked = false
+        case .writableConsumers:
+          writeRevoked = records[slot].writePublished
+          executeRevoked = false
+        case .executeConsumers:
+          writeRevoked = false
+          executeRevoked = records[slot].executePublished
+        case .writableOrExecuteConsumers:
+          writeRevoked = records[slot].writePublished
+          executeRevoked = records[slot].executePublished
+        }
+        if address >= virtualBase && address < end && (writeRevoked || executeRevoked) {
+          if writeRevoked { records[slot].writePublished = false }
+          if executeRevoked { records[slot].executePublished = false }
           count += 1
+          if !update(entry(slot), writeRevoked, executeRevoked) {
+            state.pointee.lastConsumerRemovalProbeCount = seen
+            return count
+          }
         }
       }
       slot = records[slot].consumerNext
     }
     state.pointee.lastConsumerRemovalProbeCount = seen
     return count
+  }
+
+  /// The index-only form of scoped permission withdrawal. Coordinated memory
+  /// composition uses the fault director's range operation instead, so the
+  /// handoff ledger's write/execute consumer counts move with these bits.
+  public borrowing func revokePermissionsAll(
+    consumer: VirtConsumer, virtualBase: UInt64, virtualSize: UInt64,
+    scope: VirtRevocationScope
+  ) -> Int {
+    revokePermissionsAll(
+      consumer: consumer, virtualBase: virtualBase, virtualSize: virtualSize, scope: scope
+    ) { _, _, _ in true }
   }
 
   /// Consumer-chain nodes inspected by the most recent scoped removal. A

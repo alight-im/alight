@@ -7,7 +7,11 @@
 /// the point at which no secondary may run again; this type carries the
 /// admission result, not a timeout or a license to start CPUs later.
 public struct AArch64SecondaryCPUHold: Equatable, Sendable {
+  /// Number of processors in the complete firmware inventory the proof
+  /// covers, including the boot processor.
   public let processorCount: Int
+  /// Hardware identity of the boot processor, which is the one processor
+  /// the invariant requires to be running.
   public let bootHardwareID: UInt64
 
   fileprivate init(processorCount: Int, bootHardwareID: UInt64) {
@@ -21,7 +25,11 @@ public struct AArch64SecondaryCPUHold: Equatable, Sendable {
 /// architecture boot path's authoritative fresh INIT-SIPI-SIPI or ACPI
 /// multiprocessor-wakeup evidence, never cached mutable memory.
 public struct X64ApplicationProcessorHold: Equatable, Sendable {
+  /// Number of processors in the complete firmware inventory the proof
+  /// covers, including the boot processor.
   public let processorCount: Int
+  /// x2APIC hardware identity of the boot processor, which is the one
+  /// processor the invariant requires to be running.
   public let bootHardwareID: UInt64
 
   fileprivate init(processorCount: Int, bootHardwareID: UInt64) {
@@ -33,7 +41,11 @@ public struct X64ApplicationProcessorHold: Equatable, Sendable {
 /// Proof that every non-boot rv64 hart in one complete firmware inventory is
 /// stopped through SBI HSM evidence freshly supplied by architecture code.
 public struct RV64SecondaryHartHold: Equatable, Sendable {
+  /// Number of harts in the complete firmware inventory the proof covers,
+  /// including the boot hart.
   public let processorCount: Int
+  /// Hardware identity of the boot hart, which is the one hart the
+  /// invariant requires to be started.
   public let bootHardwareID: UInt64
 
   fileprivate init(processorCount: Int, bootHardwareID: UInt64) {

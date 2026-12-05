@@ -5,15 +5,28 @@ import KCore
 /// entry evidence. `codeSegmentIs64Bit` proves the active code segment selects
 /// 64-bit mode, which control-register values alone cannot prove.
 public struct X64KernelEntryEvidence {
+  /// Raw `CR0`; bit 0 (protected mode) and bit 31 (paging) must be set.
   public let cr0: UInt64
+  /// Raw `CR3` root page-table physical address the entry page walker starts
+  /// from; only the low 52-bit physical mask participates.
   public let cr3: UInt64
+  /// Raw `CR4`; bit 12 (SMAP) must be clear at handoff.
   public let cr4: UInt64
+  /// Raw `IA32_EFER`; bits 8 (LME) and 10 (LMA) must both be set.
   public let efer: UInt64
+  /// Raw `RFLAGS`; bit 9 (interrupt enable) must be clear at entry.
   public let rflags: UInt64
+  /// Register `rdi` at the entry instruction; must equal `tbibPhysical`.
   public let rdi: UInt64
+  /// Physical base address of the Tarwin boot information block the boot
+  /// path claims to have handed over; must be page-aligned.
   public let tbibPhysical: UInt64
+  /// Independent evidence that the active code segment selects 64-bit mode;
+  /// control-register values alone cannot prove the segment's L bit.
   public let codeSegmentIs64Bit: Bool
 
+  /// Capture one atomic entry-state sample. The caller supplies raw register
+  /// values; validation of every invariant is `x64KernelEntryStateValid`.
   public init(
     cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64, rflags: UInt64, rdi: UInt64,
     tbibPhysical: UInt64, codeSegmentIs64Bit: Bool

@@ -34,14 +34,20 @@ public enum CPUStartupSecurityFeature: UInt8 {
 /// A small, non-allocating set of security features reported by one CPU's
 /// architecture entry code. This is software evidence, not a wire encoding.
 public struct CPUStartupSecurityFeatureSet: Equatable, Sendable {
+  /// Bitmask over `CPUStartupSecurityFeature` raw values. Read-only to
+  /// callers; mutation happens only through `insert`.
   public private(set) var rawValue: UInt32 = 0
 
+  /// An empty report: no security feature evidence yet.
   public init() {}
 
+  /// Add one feature to the report. Insertion is idempotent; evidence does
+  /// not count how many times a feature was reported.
   public mutating func insert(_ feature: CPUStartupSecurityFeature) {
     rawValue |= feature.bit
   }
 
+  /// Whether the report carries evidence of one feature.
   public func contains(_ feature: CPUStartupSecurityFeature) -> Bool {
     rawValue & feature.bit != 0
   }
@@ -87,10 +93,19 @@ public struct CPUStartupSecurityFeatureSet: Equatable, Sendable {
 /// A validated startup command for one non-boot CPU. Architecture code uses
 /// the identities to encode its privileged PSCI, IPI/mailbox or SBI operation.
 public struct CPUStartupRequest {
+  /// Index into the immutable firmware processor inventory; also the
+  /// processor's position in startup order.
   public let inventoryIndex: Int
+  /// The architecture hardware identity inventory validated: MPIDR on
+  /// arm64, x2APIC identifier on x64, hart ID on rv64.
   public let hardwareID: UInt64
+  /// The ACPI processor UID when firmware supplied one; absent on pure
+  /// device-tree machines.
   public let acpiUID: UInt32?
 
+  /// Construct one startup token. Only `CPUStartupController.nextStartup`
+  /// issues tokens the controller will later accept back; a caller-built
+  /// copy names the same processor but the identity check is what binds it.
   public init(inventoryIndex: Int, hardwareID: UInt64, acpiUID: UInt32?) {
     self.inventoryIndex = inventoryIndex
     self.hardwareID = hardwareID
@@ -150,11 +165,18 @@ public enum CPUPublicationRole: UInt8, Sendable {
 /// entered through the security-first startup path. The inventory index is
 /// publication order as well as firmware order.
 public struct PublishedCPU: Equatable, Sendable {
+  /// Index into the immutable firmware inventory; publication order as
+  /// well as firmware order.
   public let inventoryIndex: Int
+  /// The architecture hardware identity inventory validated.
   public let hardwareID: UInt64
+  /// The ACPI processor UID when firmware supplied one.
   public let acpiUID: UInt32?
+  /// Whether this entry is the boot processor or a started secondary.
   public let role: CPUPublicationRole
 
+  /// Record one published processor identity. Kernel publication writes
+  /// these; direct construction carries no startup evidence of its own.
   public init(
     inventoryIndex: Int, hardwareID: UInt64, acpiUID: UInt32?, role: CPUPublicationRole
   ) {
@@ -201,10 +223,19 @@ struct CPUStartupCompositionDriveIdentity: Equatable {
 public struct CPUStartupController {
   private let processors: UnsafeBufferPointer<FirmwareProcessor>
   private let states: UnsafeMutableBufferPointer<UInt8>
+  /// The processor architecture this controller drives.
   public let family: ProcessorFamily
+  /// The standardized startup transport architecture code selected; the
+  /// controller validates that it supports `family` but never issues it.
   public let transport: CPUStartupTransport
+  /// The exact feature evidence every secondary must publish before kernel
+  /// entry, derived from `family` at admission.
   public let requiredSecurityFeatures: CPUStartupSecurityFeatureSet
+  /// Inventory index of the boot processor, which is never issued for
+  /// startup and publishes as `.boot`.
   public let bootIndex: Int
+  /// Count of startup tokens issued so far; equals the number of
+  /// secondaries the architecture has been asked to start.
   public private(set) var issued = 0
   private var scan = 0
   /// Proof written by the one composition drive that consumed this controller.
@@ -324,6 +355,13 @@ public struct CPUStartupController {
     bootIndex = boot
   }
 
+  /// Validate an immutable firmware inventory and caller-owned state
+  /// scratch into a startup controller, or fail without evidence. Every
+  /// entry must carry a well-formed unique hardware identity and ACPI UID,
+  /// the boot processor must be present, and the two buffers must be
+  /// representable, aligned and disjoint. `states` is zeroed on success and
+  /// borrowed for the controller's lifetime; use `admit` when the exact
+  /// refusal must be preserved.
   public init?(
     family: ProcessorFamily, transport: CPUStartupTransport,
     processors: UnsafeBufferPointer<FirmwareProcessor>,

@@ -17,17 +17,24 @@ public protocol MachineCapabilityEvidence {
 /// caller-owned storage. Bit numbering is architecture evidence, not a wire
 /// encoding; this type carries no opinion about what any position means.
 public struct MachineFeatureWords: Equatable, Sendable {
+  /// The four 64-bit feature words, least-significant bit of `words.0`
+  /// being bit position zero. Mutated only through `insert`.
   public private(set) var words: (UInt64, UInt64, UInt64, UInt64)
 
+  /// Bitwise equality over all 256 positions.
   public static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.words.0 == rhs.words.0 && lhs.words.1 == rhs.words.1
       && lhs.words.2 == rhs.words.2 && lhs.words.3 == rhs.words.3
   }
 
+  /// Feature words with every position clear unless the caller supplies
+  /// pre-decoded words; architecture evidence normally starts empty and
+  /// inserts each bit it decodes.
   public init(words: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)) {
     self.words = words
   }
 
+  /// Total representable bit positions: four words of 64 bits.
   public static let bitCount = 256
 
   /// Insert one architecture-defined bit position. Positions at or above
@@ -46,6 +53,8 @@ public struct MachineFeatureWords: Equatable, Sendable {
     return true
   }
 
+  /// Whether one architecture-defined bit position is set. Positions at
+  /// or above `bitCount` are not representable evidence and answer false.
   public func contains(bit: Int) -> Bool {
     guard bit >= 0, bit < Self.bitCount else { return false }
     let mask = UInt64(1) << UInt64(bit % 64)
@@ -71,10 +80,17 @@ public struct MachineFeatureWords: Equatable, Sendable {
 /// width to the narrowest report, because a wider machine-wide width would
 /// name addresses at least one processor cannot represent.
 public struct BitsetCapabilityEvidence: MachineCapabilityEvidence, Equatable, Sendable {
+  /// Optional architecture features this processor decoded, as bit
+  /// positions in architecture-defined numbering.
   public var features: MachineFeatureWords
+  /// Physical address width in bits this processor implements.
   public let physicalAddressBits: UInt8
+  /// Virtual address width in bits this processor implements.
   public let virtualAddressBits: UInt8
 
+  /// One processor's decoded report. Meaningful only as evidence about
+  /// the processor that decoded it; the machine-wide answer is the
+  /// reduction's intersection, never one report alone.
   public init(
     features: MachineFeatureWords, physicalAddressBits: UInt8, virtualAddressBits: UInt8
   ) {
@@ -83,6 +99,8 @@ public struct BitsetCapabilityEvidence: MachineCapabilityEvidence, Equatable, Se
     self.virtualAddressBits = virtualAddressBits
   }
 
+  /// The narrower of two reports: bitwise feature intersection and the
+  /// minimum of each address width, per IM-044.
   public func intersected(with other: Self) -> Self {
     Self(
       features: features.intersected(with: other.features),
@@ -125,10 +143,15 @@ public enum ProcessorCapabilityReductionFailure: Error, Equatable {
 /// inventory entry, pinned for the reduction's lifetime.
 public struct ProcessorCapabilityReduction<Evidence: MachineCapabilityEvidence> {
   private let states: UnsafeMutableBufferPointer<UInt8>
+  /// Number of firmware-inventory entries the reduction covers; exactly
+  /// one report is accepted per entry.
   public let population: Int
+  /// Number of entries whose evidence has been published so far.
   public private(set) var reportedCount = 0
   private var accumulated: Evidence?
 
+  /// Whether every inventory entry has reported. Only then may
+  /// `machineEvidence` answer.
   public var complete: Bool { reportedCount == population }
 
   private init(population: Int, states: UnsafeMutableBufferPointer<UInt8>) {

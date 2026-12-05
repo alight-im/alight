@@ -75,15 +75,43 @@ alive through Dispatch cancellation. Clock timestamps use
 
 ## Tessera.app integration
 
-H7 owns XPC service registration, listener acceptance, authentication, and the
-AppKit event monitor. Construct `XPCDeviceChannel(serviceName:)`,
-`XPCDeviceChannel(endpoint:)`, or `XPCDeviceChannel(connection:)` with an accepted
-connection. The default service is `dev.tessera.tarwind.devices`; it is injectable.
-The channel takes over the connection's event handler and resumes it. Call
-`close()` when finished. Callbacks run on a user-interactive serial receive queue;
-configure them before traffic starts, and serialize sends from each producer.
-All buffers passed to callbacks are borrowed only for the duration of the call.
-Do not retain a `FrameView` or its payload beyond that call.
+H7 owns XPC service registration, listener acceptance, peer policy selection,
+and the AppKit event monitor. Construct `XPCDeviceChannel(serviceName:)`,
+`XPCDeviceChannel(endpoint:)`, or `XPCDeviceChannel(connection:)` only for a
+connection whose trust is established by the surrounding composition. A real
+cross-process listener must instead create the accepted connection first and
+wrap it with `XPCDeviceChannel(connection:requiring:)`; clients use
+`XPCDeviceChannel(serviceName:requiring:)` or
+`XPCDeviceChannel(endpoint:requiring:)`. Those failable wrappers install a
+`HostedXPCPeerRequirement` before activation and produce no channel when XPC
+refuses the requirement. Do not treat the connection as authenticated after
+that failure. The default service is `dev.tessera.tarwind.devices`; it is
+injectable. The channel takes over the connection's event handler and resumes it.
+Call `close()` when finished. Callbacks run on a user-interactive serial receive
+queue; configure them before traffic starts, and serialize sends from each
+producer. All buffers passed to callbacks are borrowed only for the duration of
+the call. Do not retain a `FrameView` or its payload beyond that call.
+
+`HostedXPCPeerRequirement` is the package's typed macOS peer-authentication
+boundary. `init(sameTeamSigningIdentifier:)` uses XPC's native same-team check;
+`init(platformSigningIdentifier:)` is for operating-system mediators only;
+`init(teamIdentifier:signingIdentifier:validationCategories:entitlements:)`
+builds an explicit lightweight code requirement. Its default validation
+categories match Apple's macOS team-identity peer requirement (development,
+TestFlight, App Store and Developer ID) and can be narrowed by the deployment.
+`init(lightweight:)` exposes typed signing identifier, team identifier,
+validation category, CD-hash, entitlement-query, system-volume, SIP-protection
+and init-process facts with `and`/`or`/`optional` composition. Repeated facts
+and operators use the LWCR array forms rather than being silently lost through
+XPC dictionary keys. Empty identifiers, empty collections, negative array
+indexes, empty hashes and NUL-containing strings are refused before reaching
+the kernel; no default entitlement is invented. H7 chooses the exact signing
+identifier, team and entitlement facts as trusted deployment policy. XPC checks
+the requirement on received messages and replies with
+`XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT` when a reply is expected; the channel
+classifies that and the other exported connection errors through
+`onConnectionEvent` so the host can tear down and reauthenticate rather than
+mistaking authentication loss for a malformed frame.
 
 XPC messages are dictionaries: `tw.frame` is XPC data containing exactly one
 frame. `tw.shmem` is an XPC shared-memory object, sent via `sendSharedMemory` and

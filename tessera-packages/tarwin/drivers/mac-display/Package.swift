@@ -19,6 +19,7 @@ let package = Package(
     .target(
       name: "MacDisplay",
       dependencies: [
+        .product(name: "HostedDeviceWire", package: "mac-hid"),
         .product(name: "HostedMetalGPU", package: "metal-gpu"),
         .product(name: "MacHIDCapture", package: "mac-hid"),
         .product(name: "MacPowerHost", package: "mac-power"),

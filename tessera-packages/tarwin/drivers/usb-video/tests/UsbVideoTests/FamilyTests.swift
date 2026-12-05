@@ -54,6 +54,17 @@ final class FamilyTests: XCTestCase {
     XCTAssertNil(CameraEvent(record: reply))
   }
 
+  func testPixelFormatsMeasureTheirWholeFrames() {
+    XCTAssertEqual(CameraPixelFormat.yuy2.frameBytes(width: 640, height: 480), 640 * 480 * 2)
+    XCTAssertEqual(CameraPixelFormat.uyvy.frameBytes(width: 640, height: 481), 640 * 481 * 2)
+    XCTAssertEqual(CameraPixelFormat.nv12.frameBytes(width: 640, height: 480), 640 * 480 * 3 / 2)
+    XCTAssertEqual(CameraPixelFormat.i420.frameBytes(width: 800, height: 600), 800 * 600 * 3 / 2)
+    XCTAssertEqual(CameraPixelFormat.yv12.frameBytes(width: 640, height: 480), 640 * 480 * 3 / 2)
+    XCTAssertEqual(CameraPixelFormat.monochrome8.frameBytes(width: 639, height: 479), 639 * 479)
+    XCTAssertNil(CameraPixelFormat.mjpeg.frameBytes(width: 640, height: 480))
+    XCTAssertNil(CameraPixelFormat.h264.frameBytes(width: 640, height: 480))
+  }
+
   func testIntervalsHoldWhatTheyList() {
     let discrete = CameraFrameIntervals.discrete([333_333, 666_666])
     XCTAssertTrue(discrete.contains(666_666))

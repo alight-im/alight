@@ -369,6 +369,44 @@ public struct VirtHandoffLedger: ~Copyable {
     return true
   }
 
+  /// Withdraw write or execute authority from one consumer whose translation
+  /// remains published with read authority. This is the ledger half of an
+  /// in-place protection downgrade: the total consumer count is unchanged
+  /// because the backing frame is still translated, while the scoped authority
+  /// count that gates a later protection or backing transfer moves exactly
+  /// with the reverse-index bits. A transfer already waiting for that scoped
+  /// authority becomes ready in this same serialized operation when its last
+  /// consumer of the scope is withdrawn.
+  public borrowing func revokePublishedAuthority(
+    _ handle: VirtHandoffHandle, write: Bool, execute: Bool = false
+  ) -> Bool {
+    guard valid(handle), write || execute else { return false }
+    let slot = handle.slot
+    guard records[slot].consumers > 0 else { return false }
+    if write {
+      guard records[slot].writeConsumers > 0 else { return false }
+    }
+    if execute {
+      guard records[slot].executeConsumers > 0 else { return false }
+    }
+    if write { records[slot].writeConsumers -= 1 }
+    if execute { records[slot].executeConsumers -= 1 }
+    becomeReadyIfDrained(slot)
+    return true
+  }
+
+  /// Withdraw write or execute authority from one consumer of `identity`
+  /// whose translation remains published. The share index supplies which
+  /// authorities were genuinely present before its own bits changed; calling
+  /// this only for those bits keeps the two ownership indexes exact.
+  public borrowing func revokePublishedAuthorityOne(
+    _ identity: VirtBackingIdentity, write: Bool, execute: Bool = false
+  ) -> Bool {
+    var probes = 0
+    guard let found = slot(for: identity, probes: &probes) else { return false }
+    return revokePublishedAuthority(handle(found), write: write, execute: execute)
+  }
+
   /// Remove one consumer after its translation invalidation is complete. The
   /// count is exact rather than consumer-shaped because the share index is
   /// the exact consumer list; both are updated in one serialized operation.

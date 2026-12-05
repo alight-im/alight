@@ -145,29 +145,63 @@ final class FunctionTests: XCTestCase {
     var formats: [UInt8] = []
     formats += uncompressed(1, "NV12", bits: 12)
     formats += frame(1, 640, 480, stepped: (166_666, 2_000_000, 166_666))
-    // An odd height halves no colour; a frame without intervals is none.
+    // A planar 4:2:0 frame whose height halves no whole chroma row, and a
+    // frame without intervals, are none.
     formats += frame(2, 640, 481, discrete: [333_333])
     formats += frame(3, 320, 240, discrete: [0])
-    // A format this driver does not know, with its frame.
-    formats += uncompressed(2, "I420", bits: 12)
+    // UYVY subsamples horizontally only: an odd height is a frame, an odd
+    // width is not.
+    formats += uncompressed(2, "UYVY", bits: 16)
+    formats += frame(1, 640, 481, discrete: [333_333])
+    formats += frame(2, 641, 480, discrete: [333_333])
+    // The planar 4:2:0 layouts in both chroma orders.
+    formats += uncompressed(3, "I420", bits: 12)
     formats += frame(1, 800, 600, discrete: [333_333])
-    formats += uncompressed(3, "YUY2", bits: 16)
+    formats += uncompressed(4, "YV12", bits: 12)
+    formats += frame(1, 640, 480, discrete: [666_666])
+    // Monochrome carries no chroma, so odd dimensions are whole frames.
+    formats += uncompressed(5, "Y8  ", bits: 8)
+    formats += frame(1, 639, 479, discrete: [333_333])
+    formats += uncompressed(6, "YUY2", bits: 16)
     formats += frame(1, 1280, 720, discrete: [1_000_000, 333_333, 666_666])
+    // A format this driver does not know, with its frame.
+    formats += uncompressed(7, "RGB3", bits: 24)
+    formats += frame(1, 640, 480, discrete: [333_333])
+    // Both monochrome GUID spellings, and the byte Apple iSight cameras
+    // zeroed in the YUY2 GUID's tail, are the same layouts.
+    formats += uncompressed(8, "Y800", bits: 8)
+    formats += frame(1, 640, 480, discrete: [333_333])
+    var isight = uncompressed(9, "YUY2", bits: 16)
+    isight[16] = 0
+    formats += isight
+    formats += frame(1, 640, 480, discrete: [333_333])
     let found = try functions(
-      [control(members: [1])] + streaming(1, extra: input(formats, count: 3)))
+      [control(members: [1])] + streaming(1, extra: input(formats, count: 9)))
     let stream = try XCTUnwrap(found.first?.streams.first)
     // The unknown format and the frames that are none are not there.
-    XCTAssertEqual(stream.formats.map(\.index), [1, 3])
-    XCTAssertEqual(stream.formats.map(\.pixel), [.nv12, .yuy2])
+    XCTAssertEqual(stream.formats.map(\.index), [1, 2, 3, 4, 5, 6, 8, 9])
+    XCTAssertEqual(
+      stream.formats.map(\.pixel),
+      [.nv12, .uyvy, .i420, .yv12, .monochrome8, .yuy2, .monochrome8, .yuy2])
     XCTAssertEqual(stream.formats[0].frames.map(\.index), [1])
     XCTAssertEqual(stream.formats[0].frames[0].width, 640)
     XCTAssertEqual(stream.formats[0].frames[0].height, 480)
     XCTAssertEqual(
       stream.formats[0].frames[0].intervals,
       .stepped(minimum: 166_666, maximum: 2_000_000, step: 166_666))
-    XCTAssertEqual(stream.formats[1].frames.map(\.width), [1280])
+    XCTAssertEqual(stream.formats[1].frames.count, 1)
+    XCTAssertEqual(stream.formats[1].frames[0].width, 640)
+    XCTAssertEqual(stream.formats[1].frames[0].height, 481)
+    XCTAssertEqual(stream.formats[2].frames.map(\.width), [800])
+    XCTAssertEqual(stream.formats[3].frames.map(\.height), [480])
+    XCTAssertEqual(stream.formats[4].frames.count, 1)
+    XCTAssertEqual(stream.formats[4].frames[0].width, 639)
+    XCTAssertEqual(stream.formats[4].frames[0].height, 479)
+    XCTAssertEqual(stream.formats[5].frames.map(\.width), [1280])
     XCTAssertEqual(
-      stream.formats[1].frames[0].intervals, .discrete([333_333, 666_666, 1_000_000]))
+      stream.formats[5].frames[0].intervals, .discrete([333_333, 666_666, 1_000_000]))
+    XCTAssertEqual(stream.formats[6].frames.count, 1)
+    XCTAssertEqual(stream.formats[7].frames.count, 1)
   }
 
   func testFrameBasedFormatsAreReadAndWhatCannotBeDeliveredIsLeftOut() throws {
@@ -224,7 +258,7 @@ final class FunctionTests: XCTestCase {
 
   func testEachFunctionHasItsOwnStreamsAndUnusableStreamsAreNone() throws {
     let yuy2 = uncompressed(1, "YUY2", bits: 16) + frame(1, 640, 480, discrete: [333_333])
-    let unknown = uncompressed(1, "I420", bits: 12) + frame(1, 640, 480, discrete: [333_333])
+    let unknown = uncompressed(1, "RGB3", bits: 24) + frame(1, 640, 480, discrete: [333_333])
     var interfaces: [SimulatedInterface] = []
     // Two streams, the second with nothing this driver delivers.
     interfaces.append(control(members: [1, 2]))

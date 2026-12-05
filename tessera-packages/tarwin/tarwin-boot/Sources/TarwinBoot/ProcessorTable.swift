@@ -1,21 +1,39 @@
 import KCore
 
+/// The processor architectures Tarwin boots on. The family selects which
+/// hardware-identity encoding, startup transport and mandatory security
+/// features apply to every processor in one inventory.
 public enum ProcessorFamily: Equatable, Sendable { case arm64, x64, rv64 }
 
+/// One enabled physical processor in the immutable firmware inventory.
+/// Instances are staged by the architecture discovery parsers into
+/// caller-owned scratch and never re-read from firmware bytes afterwards.
 public struct FirmwareProcessor {
+  /// The architecture hardware identity: MPIDR affinity bits on arm64,
+  /// x2APIC identifier on x64, hart ID on rv64.
   public let hardwareID: UInt64
+  /// The ACPI processor UID when firmware supplied one; absent on pure
+  /// device-tree machines.
   public let acpiUID: UInt32?
   /// Frequency only when firmware describes both time and Sstc on this hart.
   /// M-mode must still have delegated timer access and the STIP interrupt.
   public internal(set) var sstcFrequency: UInt32? = nil
+  /// Whether discovery proved this processor starts through PSCI CPU_ON.
   public internal(set) var usesPSCI = false
+  /// Whether the platform description proves supervisor-level AIA (Ssaia
+  /// with IMSIC interrupt file and APLIC wired domain) for this hart.
   public internal(set) var supervisorAIA = false
   /// The normative Tarwin physical-processor limit (section 32). Firmware
   /// inventories larger than this are malformed for Tarwin even when the
   /// caller supplied enough scratch to hold them.
   public static let maximumCount = 4096
+  /// A zeroed placeholder used to pre-fill scratch before parsing; never
+  /// valid inventory evidence because hardware ID zero can be a real CPU.
   public static var empty: Self { .init(hardwareID: 0, acpiUID: nil) }
 
+  /// One inventory entry carrying only its firmware identities. Discovery
+  /// annotations (`sstcFrequency`, `usesPSCI`, `supervisorAIA`) are added
+  /// by the parser that proves them.
   public init(hardwareID: UInt64, acpiUID: UInt32?) {
     self.hardwareID = hardwareID
     self.acpiUID = acpiUID
@@ -311,7 +329,10 @@ private func stageDeviceTreeProcessor(
 /// ownership evidence: re-reading the header after mutation would be a
 /// second opinion, not the extent the parser just consumed.
 public struct DeviceTreeProcessorInventory: Equatable, Sendable {
+  /// Number of enabled processors the parser admitted into scratch.
   public let processorCount: Int
+  /// Exact byte length of the flattened tree consumed by the parse, as
+  /// proven in the same pass; physical ownership evidence for the tree.
   public let treeBytes: UInt64
 
   init(processorCount: Int, treeBytes: UInt64) {

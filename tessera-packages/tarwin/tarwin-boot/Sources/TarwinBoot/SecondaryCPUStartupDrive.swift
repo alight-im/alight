@@ -46,6 +46,7 @@ public struct SecondaryCPUStartupDriveReport: Equatable, Sendable {
   /// Total evidence probes made after firmware accepted startup operations.
   public let probeCount: UInt64
 
+  /// Record one completed drive's evidence counts.
   public init(enteredSecondaryCount: Int, probeCount: UInt64) {
     self.enteredSecondaryCount = enteredSecondaryCount
     self.probeCount = probeCount
