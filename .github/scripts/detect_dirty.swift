@@ -42,7 +42,7 @@ let excludedSegments: Set<String> = [".build", "checkouts", "ThirdParty",
 let fixtureSegments: Set<String> = ["Tests", "Apps", "Fixtures"]
 
 let linuxInfra: Set<String> = [
-    "infrastructure/cairn-swift",
+    "infrastructure/cairn-external",
     "infrastructure/meshscale",
 ]
 
@@ -55,8 +55,7 @@ let linuxInfra: Set<String> = [
 // release metadata out of this table.
 let releaseProducts: [String: [String: [String]]] = [
     "apps/kcode/CLI": ["macos": ["kcode"]],
-    "infrastructure/cairn-swift": [
-        "macos": ["cairnd", "cairn", "cairn-bench", "CairnFileSystem"],
+    "infrastructure/cairn-external": [
         "linux": ["cairn", "cairnd", "cairn-bench"],
     ],
     "infrastructure/meshscale": [
@@ -91,9 +90,7 @@ let releaseProducts: [String: [String: [String]]] = [
 // a package cannot silently omit it from the release contract; the omission
 // must be an explicit classification instead. Benchmarks and other internal
 // development executables belong here rather than in publication matrices.
-let releaseProductExclusions: [String: [String]] = [
-    "infrastructure/cairn-swift": ["cairn-server-bench"],
-]
+let releaseProductExclusions: [String: [String]] = [:]
 
 // Build-tool plugins run package code while the artifact is built, so their
 // input files are part of the tagged source a release must export. A plugin
@@ -120,7 +117,7 @@ let vettedBuildPluginInputs: [String: [String: [String]]] = [
 // tag merely because both names satisfy the version-tag grammar.
 let releaseTagPrefixes: [String: String] = [
     "apps/kcode/CLI": "kcode",
-    "infrastructure/cairn-swift": "cairn",
+    "infrastructure/cairn-external": "cairn",
     "infrastructure/meshscale": "meshscale",
     "tessera-packages/tarwin/tarwin-image": "tarwin-image",
     "tessera-packages/tarwin/tarboot": "tarboot",
@@ -1249,7 +1246,11 @@ if let releaseInfo = releaseInfoPath {
         "path": releaseInfo,
         "slug": slug(releaseInfo),
     ]
-    let macosEntries = (products["macos"] ?? []).map { product -> [String: Any] in
+    let linuxOnly = arguments.contains("--linux-only")
+    if linuxOnly && (products["linux"] ?? []).isEmpty {
+        releaseError("\(releaseInfo) has no Linux products for a GitHub release")
+    }
+    let macosEntries = (linuxOnly ? [] : (products["macos"] ?? [])).map { product -> [String: Any] in
         var entry = base
         entry["product"] = product
         return entry

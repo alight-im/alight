@@ -685,4 +685,35 @@ final class ReleaseWorld {
     var directory = TrainDirectory(path: root.path) { _ in false }
     #expect(!directory.withdrawTrain())
   }
+
+  @Test func aFileAtAnEditionNameIsForeignDamageNotAWithdrawal() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let foreign = root.appendingPathComponent("FROM-" + String(repeating: "0", count: 64))
+    try Data([5, 4, 3]).write(to: foreign)
+
+    var directory = TrainDirectory(path: root.path)
+    #expect(!directory.withdrawTrain())
+    #expect(FileManager.default.fileExists(atPath: foreign.path))
+  }
+
+  @Test func aSymbolicLinkAtAnEditionNameIsForeignDamageNeverAPathOutOfThePublication() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    let inside = root.appendingPathComponent("innocent")
+    try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let kept = inside.appendingPathComponent("not-a-train-object")
+    try Data([2, 3, 4]).write(to: kept)
+    let link = root.appendingPathComponent("FROM-" + String(repeating: "0", count: 64))
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: inside)
+
+    var directory = TrainDirectory(path: root.path)
+    #expect(!directory.withdrawTrain())
+    #expect(FileManager.default.fileExists(atPath: kept.path))
+    var isDirectory = ObjCBool(false)
+    #expect(FileManager.default.fileExists(atPath: link.path, isDirectory: &isDirectory))
+  }
 }

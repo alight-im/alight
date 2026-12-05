@@ -1,0 +1,94 @@
+@testable import CairnCompression
+import Foundation
+import Testing
+
+/// Deterministic bytes: compressible structure with some noise, so a stream
+/// spans several output chunks.
+private func sample(count: Int, seed: UInt64 = 0x9E37_79B9_7F4A_7C15) -> Data {
+  var state = seed
+  var bytes = [UInt8]()
+  bytes.reserveCapacity(count)
+  for index in 0..<count {
+    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    bytes.append(index % 7 == 0 ? UInt8(truncatingIfNeeded: state >> 56) : UInt8(index % 251))
+  }
+  return Data(bytes)
+}
+
+@Suite struct LzfseTests {
+  @Test func testPortableCodecInteroperatesAndHonorsTheOutputLimit() throws {
+    let data = Data(repeating: 0x41, count: 160 * 1024)
+    let native = try Lzfse.compress(data)
+    #expect(try PortableLzfse.decompress(native, upTo: data.count) == data)
+
+    let portable = try PortableLzfse.compress(data)
+    #expect(try Lzfse.decompress(portable, upTo: data.count) == data)
+    #expect(throws: PackCompressionError.overLimit(data.count - 1)) {
+      try PortableLzfse.decompress(native, upTo: data.count - 1)
+    }
+    #expect(try PortableLzfse.decompress(PortableLzfse.compress(Data()), upTo: 0).isEmpty)
+  }
+  @Test func testRoundTripsEmptySmallAndMultiChunkData() throws {
+    for original in [Data(), Data("cairn".utf8), sample(count: 5 << 20)] {
+      let packed = try Lzfse.compress(original)
+      #expect(PackEncoding.of(packed) == .lzfse)
+      #expect(try Lzfse.decompress(packed, upTo: Int.max) == original)
+    }
+  }
+
+  @Test func testCompressesRepetitiveData() throws {
+    let original = Data(repeating: 0x61, count: 1 << 20)
+    #expect(try Lzfse.compress(original).count < original.count / 100)
+  }
+
+  @Test func testMagicTellsZstdFromLzfse() throws {
+    #expect(PackEncoding.of(Data([0x28, 0xB5, 0x2F, 0xFD, 0x00])) == .zstd)
+    #expect(PackEncoding.of(try Lzfse.compress(Data("x".utf8))) == .lzfse)
+    #expect(PackEncoding.of(Data("not packed".utf8)) == nil)
+    #expect(PackEncoding.of(Data([0x62, 0x76])) == nil)
+  }
+
+  @Test func testZstdIsRefusedAsOlderCairn() {
+    #expect(throws: PackCompressionError.notLzfse(found: .zstd)) {
+      try Lzfse.decompress(Data([0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00]), upTo: Int.max)
+    }
+    #expect(PackCompressionError.notLzfse(found: .zstd).description.contains("older Cairn"))
+  }
+
+  @Test func testGarbageIsNotLzfse() {
+    #expect(throws: PackCompressionError.notLzfse(found: nil)) {
+      try Lzfse.decompress(Data("garbage bytes".utf8), upTo: Int.max)
+    }
+  }
+
+  @Test func testUnpackingStopsAtTheLimit() throws {
+    let packed = try Lzfse.compress(Data(repeating: 0, count: 4 << 20))
+    #expect(throws: PackCompressionError.overLimit(1 << 20)) {
+      try Lzfse.decompress(packed, upTo: 1 << 20)
+    }
+    #expect(try Lzfse.decompress(packed, upTo: 4 << 20).count == 4 << 20)
+  }
+
+  @Test func testCutShortStreamFails() throws {
+    let packed = try Lzfse.compress(sample(count: 200_000))
+    #expect(throws: PackCompressionError.self) {
+      try Lzfse.decompress(packed.prefix(packed.count / 2), upTo: Int.max)
+    }
+  }
+
+  @Test func testTrailingBytesFail() throws {
+    var packed = try Lzfse.compress(Data("payload".utf8))
+    packed.append(contentsOf: [1, 2, 3, 4])
+    #expect(throws: PackCompressionError.trailingData) {
+      try Lzfse.decompress(packed, upTo: Int.max)
+    }
+  }
+
+  @Test func testAcceptHeaderParsing() {
+    #expect(PackEncoding.asksForLzfse("lzfse"))
+    #expect(PackEncoding.asksForLzfse("zstd, LZFSE"))
+    #expect(!PackEncoding.asksForLzfse("zstd"))
+    #expect(!PackEncoding.asksForLzfse(nil))
+    #expect(!PackEncoding.asksForLzfse("lzfse2"))
+  }
+}

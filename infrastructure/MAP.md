@@ -2,14 +2,12 @@
 
 The infrastructure the public mirror publishes.
 
-## cairn-swift/
+## cairn-external/
 
-Cairn: the version control and code review server this repository lives
-on, its command line and workspace daemon, in Swift 6.
-
-| Folder | What it is |
-| --- | --- |
-| `cairn-swift/` | Cairn in Swift (SwiftPM, Swift 6): `CairnMerge` (three-way and moved-content merges, shared by server and client), `CairnVCS` (store, trees, landing, Relic approvals), `CairnServer` + `cairn-server` (Hummingbird routes, mirrors to git, clustering), `CairnClient` + `cairn` + `cairnd` (the CLI and the workspace daemon: sync, push, background sync, links, the machine cache and `cairn cache`), `CairnFileSystem` (the macOS 27 FSKit module that shows workspaces; `bundle-fskit-extension.sh` installs it into Cairn.app). See `cairn-swift/docs/MACHINE-CACHE-AND-FSKIT.md` for the blob store, its eviction policy, the Cairn file system and the migration to it |
+[Cairn client](cairn-external/README.md) includes `cairn`, the CLI,
+`cairnd`, the workspace daemon, and client libraries for the HTTP API,
+workspace operations, and three-way merge. Linux uses FUSE and Windows
+uses Cloud Files. The `Apple/` package builds the FSKit extension locally.
 
 ## meshscale/
 

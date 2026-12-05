@@ -14,7 +14,7 @@ lists.
 
 | | |
 | --- | --- |
-| **[Cairn](infrastructure/cairn-swift)** | Version control and review, rebuilt from the ground up in Swift. One history on a server, no staging area, per-path review, and workspaces that are a real file system (FSKit on macOS, FUSE on Linux, Cloud Files on Windows) and download a file only when something opens it. It mirrors any folder to git; this repository is that mirror. |
+| **[Cairn](infrastructure/cairn-external)** | Version control and review, rebuilt from the ground up in Swift. One history on a server, no staging area, per-path review, and workspaces that are a real file system (FSKit on macOS, FUSE on Linux, Cloud Files on Windows) and download a file only when something opens it. It mirrors any folder to git; this repository is that mirror. |
 | **[Tessera OS](tessera-packages/tessera)** | An operating system on the Linux kernel with a userland of its own, written in Kira: no inherited init, shell or package manager. Services, drivers, a display server, apps, an installer. |
 | **[Kira](languages/klf-kira)** | The language Tessera is written in, hosted on the **[Kira Language Framework](languages/kira-language-framework)** (KLF), which also hosts **[KArc](languages/karc)**. |
 | **[Kira libraries](kira-packages)** | GPU UI, layout, rendering, animation, IPC, a database and an AI SDK for Kira programs. |

@@ -9,7 +9,7 @@ it is not part of this mirror.
 | Folder | Holds |
 | --- | --- |
 | [`apps/`](apps/MAP.md) | KCode (the KiOS Xcode) and Kira Live |
-| [`infrastructure/`](infrastructure/MAP.md) | Cairn (`cairn-swift`; source-published, currently outside the mirror's buildable dependency closure), the version control and review server this repository lives in, and MeshScale, the WireGuard mesh |
+| [`infrastructure/`](infrastructure/MAP.md) | The Cairn client (`cairn-external`), including the CLI, workspace daemon, and file-system mounts, and MeshScale, the WireGuard mesh |
 | [`kios/`](kios/MAP.md) | `KCompression`, Apple's Compression framework for Linux and Windows |
 | [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: UI, layout, rendering, the database, IPC, the AI SDK, the system packages, argument parsing, KiraCode and the skill bench |
 | [`languages/`](languages/MAP.md) | The Kira Language Framework (KLF) and the languages hosted on it: Kira, KArc |

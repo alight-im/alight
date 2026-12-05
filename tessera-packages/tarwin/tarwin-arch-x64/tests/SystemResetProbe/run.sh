@@ -3,25 +3,92 @@
 # is the production validated register model and x64ACPIResetSystemIO terminal
 # port write. Because an accepted reset never returns, the pass marker printed
 # immediately before the call plus QEMU's clean `-no-reboot` exit is the
-# positive evidence. X64_QEMU names another qemu-system-x86_64.
+# positive evidence. X64_QEMU names another qemu-system-x86_64,
+# EMBEDDED_SWIFTC (or SWIFTC) the swift.org compiler whose freestanding
+# Embedded library Xcode does not carry, and LLVM_OBJDUMP another
+# llvm-objdump for the scalar-image scan.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${X64_QEMU:-qemu-system-x86_64}
+objdump=${LLVM_OBJDUMP:-}
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
   echo "x64 system reset: NOT RUN, no $qemu"
   exit 0
 fi
+# Embedded Swift's freestanding standard library is in the swift.org
+# toolchains, not in Xcode's compiler. Resolve the compiler and its sibling
+# LLVM tools explicitly; every compiler and linker invocation then enters the
+# machine-wide queue even when this probe is run directly.
+queue=${TARWIN_SWIFTQ:-}
+if [ -z "$queue" ]; then queue=$(command -v swiftq 2>/dev/null || true); fi
+if [ -z "$queue" ]; then
+  echo "swiftq is required for x64 system-reset compiler invocations" >&2
+  exit 2
+fi
+queued() { "$queue" run "$@"; }
+
+compiler=${EMBEDDED_SWIFTC:-${SWIFTC:-swiftc}}
+case $compiler in
+  */*) ;;
+  *) compiler=$(command -v "$compiler" 2>/dev/null || true) ;;
+esac
+if [ -z "$compiler" ] || [ ! -x "$compiler" ]; then
+  echo "no Embedded Swift compiler; set EMBEDDED_SWIFTC" >&2
+  exit 2
+fi
+compiler_bin=$(CDPATH= cd -- "$(dirname -- "$compiler")" && pwd)
+if [ -n "${EMBEDDED_CLANG:-}" ]; then
+  clang=$EMBEDDED_CLANG
+elif [ -x "$compiler_bin/clang" ]; then
+  clang=$compiler_bin/clang
+else
+  clang=clang
+fi
+if [ -n "${EMBEDDED_LLD:-}" ]; then
+  lld=$EMBEDDED_LLD
+elif [ -x "$compiler_bin/ld.lld" ]; then
+  lld=$compiler_bin/ld.lld
+else
+  lld=ld.lld
+fi
+if [ -z "$objdump" ]; then
+  if [ -x "$compiler_bin/llvm-objdump" ]; then
+    objdump=$compiler_bin/llvm-objdump
+  elif command -v llvm-objdump >/dev/null 2>&1; then
+    objdump=llvm-objdump
+  elif command -v xcrun >/dev/null 2>&1 && xcrun -f llvm-objdump >/dev/null 2>&1; then
+    objdump=$(xcrun -f llvm-objdump)
+  else
+    echo "x64 system reset: NOT RUN, no llvm-objdump"
+    exit 0
+  fi
+fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+cat >"$out/embedded-check.swift" <<'SWIFT'
+@_cdecl("embedded_check")
+func embeddedCheck() -> Int { 1 }
+SWIFT
+if ! queued "$compiler" -target x86_64-unknown-none-elf -parse-as-library \
+  -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+  -wmo -Osize -no-allocations -c "$out/embedded-check.swift" \
+  -o "$out/embedded-check.o" 2>"$out/embedded-check.log"; then
+  cat "$out/embedded-check.log" >&2
+  echo "$compiler cannot compile Embedded Swift for x86_64-unknown-none-elf;" >&2
+  echo "set EMBEDDED_SWIFTC to a swift.org toolchain compiler" >&2
+  exit 2
+fi
+rm -f "$out/embedded-check.swift" "$out/embedded-check.o" "$out/embedded-check.log"
+
+queued "$clang" --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
+queued "$clang" --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+queued "$clang" --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
 
 object() { # module, extra swiftc arguments..., sources
@@ -33,7 +100,7 @@ object() { # module, extra swiftc arguments..., sources
   # and may not retain any vector or x87 register use. The boot harness
   # enables SSE, as the other x64 probes do, for compiler-emitted
   # copies in probe code.
-  if ! nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  if ! queued "$compiler" -wmo -parse-as-library -target x86_64-unknown-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone \
@@ -42,7 +109,7 @@ object() { # module, extra swiftc arguments..., sources
     -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
     -module-name "$module" "$@" -c -o "$out/$module.o" \
     >"$out/$module.exact.log" 2>&1; then
-    nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+    queued "$compiler" -wmo -parse-as-library -target x86_64-unknown-none-elf \
       -enable-experimental-feature Embedded -enable-experimental-feature Extern \
       -enable-experimental-feature RawLayout -enable-builtin-module \
       -Osize -no-allocations -Xcc -mno-red-zone \
@@ -70,7 +137,7 @@ object TarwinArchX64 -emit-module \
   "$root"/Sources/TarwinArchX64/PortIO.swift
 object SystemResetProbe -I "$out" "$here/Probe.swift"
 
-ld.lld --gc-sections -T "$here/probe.ld" \
+queued "$lld" --gc-sections -T "$here/probe.ld" \
   "$out/Boot.o" "$out/SystemResetProbe.o" "$out/TarwinArchX64.o" \
   "$out/Entry.o" "$out/Memory.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
@@ -84,7 +151,7 @@ ld.lld --gc-sections -T "$here/probe.ld" \
 # the exact executable makes the SSE compile fallback incapable of weakening
 # the evidence: any retained vector or x87 register use anywhere in the booted
 # image fails the probe before the machine runs.
-llvm-objdump -d --no-show-raw-insn "$out/system-reset-probe.elf" \
+"$objdump" -d --no-show-raw-insn "$out/system-reset-probe.elf" \
   >"$out/system-reset-probe.disassembly"
 if awk -F'\t' 'NF >= 2 { print $2 " " $3 }' "$out/system-reset-probe.disassembly" \
   | grep -E '%[xyz]mm|%mm[0-7]|%st' >&2; then
