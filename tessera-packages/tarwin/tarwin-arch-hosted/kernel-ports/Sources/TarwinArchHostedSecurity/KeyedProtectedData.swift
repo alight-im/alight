@@ -63,14 +63,22 @@ public struct HostedKeyedProtectedPort: ProtectedMemoryPort, @unchecked Sendable
   }
 
   public func openAlias(forWord word: Int) -> Bool {
-    guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == 0 else { return false }
-    guard hardware.openWrites() else {
-      // The register may hold either value: counted open unless it closes.
-      if !hardware.closeWrites() { open[cpu] = word / pageWordCount + 1 }
-      return false
-    }
+    guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == 0,
+      hardware.openWrites()
+    else { return false }
     open[cpu] = word / pageWordCount + 1
     return true
+  }
+
+  public func settleOpenFailure(forWord word: Int) -> Bool {
+    guard word >= 0, word < wordCount, let cpu = cpu() else { return true }
+    // A positive page belongs to an outer write whose open succeeded; the
+    // failed nested open never changed it. A negative marker is already the
+    // uncertain state, so this failure did nothing to settle it.
+    guard open[cpu] == 0 else { return open[cpu] > 0 }
+    if hardware.closeWrites() { return true }
+    open[cpu] = -1
+    return false
   }
 
   public func store(_ word: Int, _ value: UInt64) -> Bool {
@@ -110,19 +118,21 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
   private let open: UnsafeMutableBufferPointer<Int>
 
   /// Protected data for `imageCapacity` loaded image instances,
-  /// `processCapacity` processes and the resource directory `resources`,
-  /// in pages under `key`. Nil when the machine does not have that key, a
-  /// capacity is zero, the directory does not fit in one host page, or
-  /// the host cannot provide the pages.
+  /// `processCapacity` processes, the resource directory `resources` and
+  /// `pageTablePageCount` whole pages of protected translation tables, in
+  /// pages under `key`. Nil when the machine does not have that key, a
+  /// capacity is zero, the directory does not fit in one host page, the
+  /// translation-table region is negative or the host cannot provide the
+  /// pages.
   public init?(
     machine: HostedMachine, key: Int, imageCapacity: Int, processCapacity: Int,
-    resources layout: ResourceRightsDirectoryLayout
+    resources layout: ResourceRightsDirectoryLayout, pageTablePageCount: Int = 0
   ) {
     let word = MemoryLayout<UInt64>.size
     guard let probe = HostedKeyedMemory(machine: machine, pageCount: 1, key: key),
       let tables = ProtectedDataLayout(
         imageCapacity: imageCapacity, processCapacity: processCapacity,
-        pageWordCount: probe.pageBytes / word),
+        pageWordCount: probe.pageBytes / word, pageTablePageCount: pageTablePageCount),
       let memory = HostedKeyedMemory(
         machine: machine, pageCount: tables.wordCount / tables.pageWordCount, key: key)
     else { return nil }
@@ -134,7 +144,7 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
     guard let port = HostedKeyedProtectedPort(memory: memory, open: open),
       let kernel = KernelProtectedData(
         port: port, resources: layout, state: state, imageLinks: imageLinks,
-        processLinks: processLinks, writers: writers)
+        processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePageCount)
     else {
       state.deallocate()
       imageLinks.deallocate()

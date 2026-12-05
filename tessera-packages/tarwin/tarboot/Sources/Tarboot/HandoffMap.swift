@@ -72,6 +72,66 @@ private func eventLogCoverage(
   }
 }
 
+/// A byte-granular physical object named by TBIB. Unlike the loader pins,
+/// these objects need not be page-aligned; their ownership is still exact.
+private struct PublishedObjectExtent {
+  let base: UInt64
+  let length: UInt64
+}
+
+private func publishedObject(_ extent: LoaderExtent) -> PublishedObjectExtent {
+  PublishedObjectExtent(base: extent.base, length: extent.length)
+}
+
+private func disjointPublishedObjects(_ a: PublishedObjectExtent, _ b: PublishedObjectExtent) -> Bool {
+  a.base + a.length <= b.base || b.base + b.length <= a.base
+}
+
+private func disjointFromPinnedObjects(
+  _ object: PublishedObjectExtent, archive: LoaderExtent, handoff: LoaderExtent,
+  kernel: LoaderExtent, panicRecord: LoaderExtent?
+) -> Bool {
+  guard disjointPublishedObjects(object, publishedObject(archive)),
+    disjointPublishedObjects(object, publishedObject(handoff)),
+    disjointPublishedObjects(object, publishedObject(kernel))
+  else { return false }
+  if let panicRecord, !disjointPublishedObjects(object, publishedObject(panicRecord)) {
+    return false
+  }
+  return true
+}
+
+private func firmwareTableObject(
+  base: UInt64, alignment: UInt64, length: UInt64,
+  in regions: UnsafeBufferPointer<FirmwareRegion>
+) -> PublishedObjectExtent? {
+  guard base != 0, alignedTo(base, alignment: alignment),
+    piecewiseHandoffCoverage(base: base, length: length, in: regions, admitted: { $0.firmwareTableBacking })
+  else { return nil }
+  return PublishedObjectExtent(base: base, length: length)
+}
+
+private func publishedFramebufferObject(_ info: BootInfo) -> PublishedObjectExtent? {
+  guard let framebuffer = describedFramebuffer(info) else { return nil }
+  return PublishedObjectExtent(base: framebuffer.base, length: UInt64(framebuffer.mode.byteCount))
+}
+
+private func overlapsUsableMemory(
+  _ object: PublishedObjectExtent, in regions: UnsafeBufferPointer<FirmwareRegion>
+) -> Bool {
+  let objectEnd = object.base + object.length
+  for region in regions {
+    guard validExtent(region.base, length: region.length) else { return true }
+    let regionEnd = region.base + region.length
+    if object.base < regionEnd && region.base < objectEnd,
+      region.bootMapKind(afterExit: false) == 0
+    {
+      return true
+    }
+  }
+  return false
+}
+
 private func handoffMapPass(
   _ regions: UnsafeBufferPointer<FirmwareRegion>, archive: LoaderExtent,
   handoff: LoaderExtent, kernel: LoaderExtent, panicRecord: LoaderExtent?,
@@ -219,15 +279,57 @@ func writeCompleteHandoff(
   info.mapCount = UInt64(count)
   guard validBootInfo(info), debugFixedGeneration == nil || info.security == 2 else { return nil }
 
+  // The block, map, archive, kernel, panic region, framebuffer aperture,
+  // event log and every firmware-table structural prefix are independent
+  // physical objects. Byte overlap between any two is impossible ownership
+  // evidence even when one broad reserved descriptor backs both (BO-101).
+  var additionalObjects = InlineArray<5, PublishedObjectExtent>(
+    repeating: PublishedObjectExtent(base: 1, length: 1))
+  var additionalCount = 0
+  func addAdditionalObject(_ object: PublishedObjectExtent) -> Bool {
+    guard validExtent(object.base, length: object.length),
+      disjointFromPinnedObjects(
+        object, archive: archive, handoff: handoff, kernel: kernel, panicRecord: panicRecord)
+    else { return false }
+    for index in 0..<additionalCount
+    where !disjointPublishedObjects(object, additionalObjects[index]) {
+      return false
+    }
+    guard additionalCount < 5 else { return false }
+    additionalObjects[additionalCount] = object
+    additionalCount += 1
+    return true
+  }
+
   if info.logSize != 0 {
-    let end = info.logAddress + info.logSize
-    guard (end <= handoff.base || handoff.base + handoff.length <= info.logAddress),
-      (end <= archive.base || archive.base + archive.length <= info.logAddress),
-      (end <= kernel.base || kernel.base + kernel.length <= info.logAddress),
-      panicRecord == nil || end <= panicRecord!.base
-        || panicRecord!.base + panicRecord!.length <= info.logAddress
+    let log = PublishedObjectExtent(base: info.logAddress, length: info.logSize)
+    guard addAdditionalObject(log),
+      eventLogCoverage(base: info.logAddress, length: info.logSize, in: regions)
     else { return nil }
-    guard eventLogCoverage(base: info.logAddress, length: info.logSize, in: regions)
+  }
+
+  if info.framebuffer == 0 {
+    guard info.width == 0, info.height == 0, info.stride == 0, info.format == 0
+    else { return nil }
+  } else {
+    guard let framebuffer = publishedFramebufferObject(info),
+      !overlapsUsableMemory(framebuffer, in: regions), addAdditionalObject(framebuffer)
+    else { return nil }
+  }
+
+  if info.rsdp != 0 {
+    guard let table = firmwareTableObject(base: info.rsdp, alignment: 16, length: 36, in: regions),
+      addAdditionalObject(table)
+    else { return nil }
+  }
+  if info.deviceTree != 0 {
+    guard let table = firmwareTableObject(base: info.deviceTree, alignment: 8, length: 40, in: regions),
+      addAdditionalObject(table)
+    else { return nil }
+  }
+  if info.uefiTable != 0 {
+    guard let table = firmwareTableObject(base: info.uefiTable, alignment: 8, length: 120, in: regions),
+      addAdditionalObject(table)
     else { return nil }
   }
 

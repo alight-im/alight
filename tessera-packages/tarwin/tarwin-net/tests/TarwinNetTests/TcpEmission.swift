@@ -120,6 +120,10 @@ final class TcpEmissionTests: XCTestCase {
   /// caller copies instead — until a hold leaves, here by withdrawal.
   func testAFullReferenceHoldTableRefusesUntilAHoldLeaves() {
     var c = opened(window: 60_000)
+    // Drain every referenced write into flights so the fixed output record
+    // ring (NET-107) is not the limit being tested: the holds
+    // themselves are the table under test here.
+    c.corkSmallWrites = false
     let sink = TcpReferenceSink()
     let holds = TcpConnectionLayout.holdRecords
     for source in 1...UInt64(holds) {
@@ -222,10 +226,14 @@ final class TcpEmissionTests: XCTestCase {
   func testWithdrawingASourceCostsTheBytesItHeldAndNotMoreAsTheyGrow() {
     _ = withdraw(bytes: 100_000)
     let few = (0..<5).map { _ in withdraw(bytes: 200_000) }.min()!
-    let many = (0..<5).map { _ in withdraw(bytes: 4_000_000) }.min()!
+    // The fixed output byte ring is one MiB (NET-107). Keep the large
+    // withdrawal inside it: a source whose unflown remainder owes more
+    // memory than the ring has is refused rather than truncated, which
+    // TcpOutputSlabTests covers exactly.
+    let many = (0..<5).map { _ in withdraw(bytes: 800_000) }.min()!
     let small = Double(few) / 200_000
-    let large = Double(many) / 4_000_000
-    print("tcp withdraw: \(small) ns/byte over 200 KB, \(large) ns/byte over 4 MB")
+    let large = Double(many) / 800_000
+    print("tcp withdraw: \(small) ns/byte over 200 KB, \(large) ns/byte over 800 KB")
     XCTAssertLessThan(large, small * 3, "withdrawal cost per byte grew: \(small) to \(large)")
   }
 }

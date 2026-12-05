@@ -190,6 +190,163 @@ public func locateACPIMADT<S: ByteSource>(
   return .success(location)
 }
 
+/// The validated x64 ACPI multiprocessor-wakeup mechanism. The mailbox page
+/// is physical memory the caller has pinned and validated; the reset vector
+/// is carried as ACPI evidence for returning a processor to mailbox polling,
+/// but Tarwin's one-shot boot startup does not use it.
+public struct ACPIMultiprocessorWakeupMailbox: Equatable, Sendable {
+  public static let mailboxBytes: UInt64 = 4096
+
+  public let mailboxAddress: UInt64
+  public let resetVector: UInt64
+  public let madtRecordOffset: UInt64
+
+  init(mailboxAddress: UInt64, resetVector: UInt64, madtRecordOffset: UInt64) {
+    self.mailboxAddress = mailboxAddress
+    self.resetVector = resetVector
+    self.madtRecordOffset = madtRecordOffset
+  }
+}
+
+/// The exact reason the MADT cannot publish x64's ACPI multiprocessor-wakeup
+/// mechanism. A missing type-0x10 record is not a failure: it means firmware
+/// offers no mailbox mechanism. Malformed type-0x10 evidence is a failure of
+/// the mechanism as a whole, never a license to inspect a later record as if
+/// the malformed one were absent.
+public enum MADTX64WakeupMailboxFailure: Error, Equatable {
+  case tableWindowTooSmall(requiredBytes: UInt64, providedBytes: UInt64)
+  case invalidSignature(UInt32)
+  case headerTooSmall(length: UInt64)
+  case tableTruncated(length: UInt64, availableBytes: UInt64)
+  case checksumMismatch
+  case recordTruncated(offset: UInt64, remainingBytes: UInt64)
+  case invalidRecordLength(offset: UInt64, length: UInt8)
+  case invalidWakeupRecordLength(offset: UInt64, length: UInt8)
+  case unsupportedWakeupMailboxVersion(offset: UInt64, version: UInt16)
+  case nonzeroWakeupMailboxReserved(offset: UInt64)
+  case duplicateWakeupMailbox(offset: UInt64)
+  case nullWakeupMailboxAddress(offset: UInt64)
+  case misalignedWakeupMailboxAddress(offset: UInt64, address: UInt64)
+  case wakeupMailboxOutsideWindow(
+    offset: UInt64, address: UInt64, requiredBytes: UInt64, windowBytes: UInt64)
+}
+
+private func scanMADTX64WakeupMailbox<S: ByteSource>(
+  _ table: S, pinnedWindowBytes: UInt64
+) -> Result<ACPIMultiprocessorWakeupMailbox?, MADTX64WakeupMailboxFailure> {
+  guard table.byteCount() >= ACPIFirmwareTableLayout.madtMinimumBytes else {
+    return .failure(.tableWindowTooSmall(
+      requiredBytes: ACPIFirmwareTableLayout.madtMinimumBytes,
+      providedBytes: table.byteCount()))
+  }
+  let signature = UInt32(truncatingIfNeeded: little(table, at: 0, bytes: 4))
+  guard signature == ACPIFirmwareTableLayout.madtSignature else {
+    return .failure(.invalidSignature(signature))
+  }
+  let end = little(table, at: 4, bytes: 4)
+  guard end >= ACPIFirmwareTableLayout.madtMinimumBytes else {
+    return .failure(.headerTooSmall(length: end))
+  }
+  guard end <= table.byteCount() else {
+    return .failure(.tableTruncated(length: end, availableBytes: table.byteCount()))
+  }
+  guard acpiChecksumValid(table, bytes: end) else { return .failure(.checksumMismatch) }
+
+  var found: ACPIMultiprocessorWakeupMailbox?
+  var position = ACPIFirmwareTableLayout.madtMinimumBytes
+  while position < end {
+    guard end - position >= 2 else {
+      return .failure(.recordTruncated(offset: position, remainingBytes: end - position))
+    }
+    let length = table.byteAt(position + 1)
+    guard length >= 2 else {
+      return .failure(.invalidRecordLength(offset: position, length: length))
+    }
+    let recordBytes = UInt64(length)
+    guard recordBytes <= end - position else {
+      return .failure(.recordTruncated(offset: position, remainingBytes: end - position))
+    }
+
+    if table.byteAt(position) == 0x10 {
+      guard length == 24 else {
+        return .failure(.invalidWakeupRecordLength(offset: position, length: length))
+      }
+      let version = UInt16(little(table, at: position + 2, bytes: 2))
+      guard version == 1 else {
+        return .failure(.unsupportedWakeupMailboxVersion(offset: position, version: version))
+      }
+      guard little(table, at: position + 4, bytes: 4) == 0 else {
+        return .failure(.nonzeroWakeupMailboxReserved(offset: position))
+      }
+      guard found == nil else { return .failure(.duplicateWakeupMailbox(offset: position)) }
+      let mailbox = little(table, at: position + 8, bytes: 8)
+      let resetVector = little(table, at: position + 16, bytes: 8)
+      guard mailbox != 0 else { return .failure(.nullWakeupMailboxAddress(offset: position)) }
+      guard alignedTo(mailbox, alignment: ACPIMultiprocessorWakeupMailbox.mailboxBytes) else {
+        return .failure(.misalignedWakeupMailboxAddress(offset: position, address: mailbox))
+      }
+      guard validExtent(mailbox, length: ACPIMultiprocessorWakeupMailbox.mailboxBytes),
+        mailbox <= pinnedWindowBytes,
+        pinnedWindowBytes - mailbox >= ACPIMultiprocessorWakeupMailbox.mailboxBytes
+      else {
+        return .failure(.wakeupMailboxOutsideWindow(
+          offset: position, address: mailbox,
+          requiredBytes: ACPIMultiprocessorWakeupMailbox.mailboxBytes,
+          windowBytes: pinnedWindowBytes))
+      }
+      found = ACPIMultiprocessorWakeupMailbox(
+        mailboxAddress: mailbox, resetVector: resetVector, madtRecordOffset: position)
+    }
+    position += recordBytes
+  }
+  return .success(found)
+}
+
+/// Admit the x64 ACPI multiprocessor-wakeup mechanism from an already located
+/// MADT inside the caller's physical-address-indexed pinned window. The MADT
+/// envelope is validated again at the point of use: a location is evidence of
+/// where the table was found, not permission to trust unvalidated bytes.
+@_semantics("tarwin.context.any")
+public func admitMADTX64WakeupMailbox<S: ByteSource>(
+  _ source: S, madt location: ACPIMADTLocation
+) -> Result<ACPIMultiprocessorWakeupMailbox?, MADTX64WakeupMailboxFailure> {
+  let available = source.byteCount() > location.physicalAddress
+    ? source.byteCount() - location.physicalAddress : 0
+  guard acpiAvailable(source, at: location.physicalAddress, bytes: location.byteCount) else {
+    return .failure(.tableTruncated(length: location.byteCount, availableBytes: available))
+  }
+  return scanMADTX64WakeupMailbox(
+    WindowedSource(source: source, base: location.physicalAddress),
+    pinnedWindowBytes: source.byteCount())
+}
+
+/// The exact reason the ACPI root chain cannot publish x64's
+/// multiprocessor-wakeup mechanism.
+public enum ACPIX64WakeupMailboxDiscoveryFailure: Error, Equatable {
+  case firmware(ACPIFirmwareDiscoveryFailure)
+  case table(MADTX64WakeupMailboxFailure)
+}
+
+/// Locate and admit x64's ACPI multiprocessor-wakeup mechanism through the
+/// same checksum-valid root chain used for processor inventory. A successful
+/// nil means the machine has no mailbox mechanism; the universal
+/// INIT-SIPI-SIPI transport remains the architecture's other spec-permitted
+/// startup path.
+@_semantics("tarwin.context.any")
+public func admitACPIX64WakeupMailbox<S: ByteSource>(
+  _ source: S, rsdp: UInt64
+) -> Result<ACPIMultiprocessorWakeupMailbox?, ACPIX64WakeupMailboxDiscoveryFailure> {
+  let location: ACPIMADTLocation
+  switch locateACPIMADT(source, rsdp: rsdp) {
+  case .success(let found): location = found
+  case .failure(let failure): return .failure(.firmware(failure))
+  }
+  switch admitMADTX64WakeupMailbox(source, madt: location) {
+  case .success(let mailbox): return .success(mailbox)
+  case .failure(let failure): return .failure(.table(failure))
+  }
+}
+
 /// The exact reason ACPI processor discovery cannot produce an inventory:
 /// either the root chain cannot locate a trustworthy MADT, or the located
 /// MADT's own records are malformed.

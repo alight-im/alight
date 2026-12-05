@@ -398,12 +398,14 @@ kernel-profile list plus its forms:
    send budget and `TcpConnectionLayout.referenceRecords` ranges. The
    budget still moves inside the memory through `setSendBufferLimit` but
    never past it — occupancy admission cannot honestly exceed memory that
-   does not grow — and a referenced write that finds every range record
-   taken is refused before anything commits, which the send path answers
-   by copying. A withdrawal owing more memory than the byte ring has is
-   refused rather than silently truncated, the same answer unreadable
-   memory already produced; the caller resets the connection either way.
-   The growing `TcpOutputQueue` is retired.
+   does not grow — and the endpoint option refuses a larger budget when
+   it is set rather than storing a value connect cannot honour. A
+   referenced write that finds every range record taken is refused before
+   anything commits, which the send path answers by copying. A withdrawal
+   owing more memory than the byte ring has is refused rather than
+   silently truncated, the same answer unreadable memory already produced;
+   the caller resets the connection either way. The growing
+   `TcpOutputQueue` is retired.
 3. `flights`: TcpFlightQueue → TcpFlightRing over slab.
 4. `referenceHolds`: → TcpReferenceHolds over slab words — LANDED
    (NET-106): `TcpReferenceHoldSlab` holds the table over words fixed at

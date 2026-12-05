@@ -1,11 +1,11 @@
 #!/bin/bash
-# Prove a release product builds reproducibly: build it release-mode, hash
-# the binary, delete the package's build directory, build it again from
-# scratch in the same checkout and compare hashes. A tagged release is a
-# promise that anyone can rebuild the artifact from its commit, and that
-# promise is empty when the build embeds timestamps, object ordering or
-# other nondeterminism nobody checked — so a release whose two clean builds
-# differ is refused here rather than after publication.
+# Prove a release product builds reproducibly: remove any pre-existing build
+# directory, build it release-mode, hash the binary, delete the build
+# directory again, rebuild it from scratch in the same checkout and compare
+# hashes. A tagged release is a promise that anyone can rebuild the artifact
+# from its commit, and that promise is empty when the build embeds timestamps,
+# object ordering or other nondeterminism nobody checked — so a release whose
+# two clean builds differ is refused here rather than after publication.
 #
 # Usage: verify_reproducible_build.sh <package-path> <product>
 set -euo pipefail
@@ -28,18 +28,25 @@ else
     hash_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 fi
 
-echo "building $product (first pass)"
+# The workflow never overrides the scratch path, so the build directory is
+# the package's own .build. Remove anything a persistent runner or earlier
+# job left behind: comparing an incremental first build against a clean
+# second one would not prove either scratch build was reproducible.
+scratch="$package/.build"
+if [ -d "$scratch" ]; then
+    echo "removing pre-existing $scratch so the first pass is a scratch build"
+    rm -rf "$scratch"
+fi
+
+echo "building $product (first pass, from scratch)"
 (cd "$package" && swift build -c release --product "$product")
 binpath=$(cd "$package" && swift build -c release --show-bin-path)
 bin="$binpath/$product"
 [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
 first=$(hash_of "$bin")
 
-# The workflow never overrides the scratch path, so the build directory is
-# the package's own .build. Refuse to continue rather than fall back to an
-# incremental rebuild, which would compare a binary against itself and pass
-# any amount of nondeterminism.
-scratch="$package/.build"
+# Refuse to continue rather than fall back to an incremental rebuild, which
+# would compare a binary against itself and pass any amount of nondeterminism.
 if [ ! -d "$scratch" ]; then
     echo "$scratch is missing; cannot prove a clean rebuild" >&2
     exit 1

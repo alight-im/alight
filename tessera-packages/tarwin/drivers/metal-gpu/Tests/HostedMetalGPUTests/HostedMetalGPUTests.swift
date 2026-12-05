@@ -201,6 +201,75 @@ final class HostedMetalGPUTests: XCTestCase {
   }
 
   @MainActor
+  func testReadSourceBlocksRewriteOnlyUntilRenderCompletion() async throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = Accounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let sourceSink = KernelFence()
+    let destinationSink = KernelFence()
+    defer {
+      sourceSink.close()
+      destinationSink.close()
+    }
+    let (sourceGrant, _) = try XCTUnwrap(gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 9, surface: 5, width: 1, height: 1,
+      fence: sourceSink))
+    let (destinationGrant, _) = try XCTUnwrap(gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 9, surface: 6, width: 1, height: 1,
+      fence: destinationSink))
+    let mode = try XCTUnwrap(
+      HostedOutputMode(output: 1, generation: 1, width: 2, height: 2, scale: 1, refreshHz: 60))
+    XCTAssertTrue(gpu.configure(mode, compositor: 7))
+
+    var sourceLane = MetalPresentationLane(sourceGrant)
+    let clear = try XCTUnwrap(sourceLane.present(
+      by: 3, epoch: 9, now: 1, deadline: 5, operation: .clear(0xff20_6080),
+      canRead: { _ in false },
+      submit: { gpu.submit($0, client: 3, context: 4, surface: 5, now: 1, deadline: 5) }))
+    let clearRender = try await poll { gpu.pollRenders().first }
+    XCTAssertEqual(clearRender.phase, .rendered)
+    XCTAssertTrue(sourceLane.complete(clearRender.bytes))
+    XCTAssertTrue(gpu.compose(
+      output: 1, generation: 1, compositor: 7,
+      placements: [HostedPlacement(client: 3, command: clear, x: 0, y: 0)]))
+    let copy = try await poll { gpu.collect(output: 1) }
+    XCTAssertEqual(copy.receipts.map(\.phase), [.released])
+    XCTAssertTrue(sourceLane.complete(try XCTUnwrap(copy.receipts.first).bytes))
+    XCTAssertTrue(gpu.finishPresentation(.discarded(try XCTUnwrap(copy.frame).id)))
+
+    var destinationLane = MetalPresentationLane(destinationGrant)
+    let blit = try XCTUnwrap(destinationLane.present(
+      by: 3, epoch: 9, now: 10, deadline: 15, operation: .blit(5),
+      canRead: { $0 == 5 },
+      submit: {
+        gpu.submit(
+          $0, client: 3, context: 4, surface: 6, now: 10, deadline: 15, readable: [5])
+      }))
+    XCTAssertNotNil(blit)
+    XCTAssertNil(sourceLane.present(
+      by: 3, epoch: 9, now: 10, deadline: 15, operation: .clear(0xff00_0000),
+      canRead: { _ in false },
+      submit: { gpu.submit($0, client: 3, context: 4, surface: 5, now: 10, deadline: 15) }))
+
+    let blitRender = try await poll { gpu.pollRenders().first }
+    XCTAssertEqual(blitRender.surface, 6)
+    XCTAssertEqual(blitRender.phase, .rendered)
+    XCTAssertTrue(destinationLane.complete(blitRender.bytes))
+    let rewrite = try XCTUnwrap(sourceLane.present(
+      by: 3, epoch: 9, now: 20, deadline: 25, operation: .clear(0xff00_0000),
+      canRead: { _ in false },
+      submit: { gpu.submit($0, client: 3, context: 4, surface: 5, now: 20, deadline: 25) }))
+    XCTAssertEqual(rewrite.surface, 5)
+    let rewriteRender = try await poll { gpu.pollRenders().first }
+    XCTAssertEqual(rewriteRender.surface, 5)
+    XCTAssertEqual(rewriteRender.phase, .rendered)
+    XCTAssertTrue(sourceLane.complete(rewriteRender.bytes))
+    XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: 5, epoch: 9))
+    XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: 6, epoch: 9))
+    XCTAssertEqual(accounting.charged, 0)
+  }
+
+  @MainActor
   func testOutputBackingRecyclesOnlyAfterReplacementLatch() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()
