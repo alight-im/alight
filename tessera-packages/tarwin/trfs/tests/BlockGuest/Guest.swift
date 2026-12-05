@@ -1,9 +1,12 @@
 import TRFS
 import TRFSBlock
+import TRFSCpuAes
+import TRFSKeys
 import TarwinBlock
 import TarwinBlockWire
 import TarwinIPC
 import TarwinMM
+import TarwinSecurity
 
 // Runs on the bare processor, without a heap: the kernel's volume, sector
 // encryption, block channel, scheduler and A.4 rings over a virtio-blk disk
@@ -55,7 +58,66 @@ private struct Memory {
   var source: UnsafeMutableRawBufferPointer { page(6, count: 4) }
 }
 
+#if arch(arm64)
+  private typealias GuestCipher = TrfsCpuAesXtsCipher<TrfsOwnedVectorState>
+#else
+  private typealias GuestCipher = TrfsAes256XtsCipher
+#endif
+
+/// Key one encrypted volume exactly as kernel composition does: the boot's
+/// hardware root enters the kernel keyring, the security service derivation
+/// binds the trusted partition geometry and epoch, and only the keyring's
+/// lent halves expand a cipher in pinned storage. The raw root material is
+/// erased by installation; no XTS half exists as a freestanding copy.
+private func keyedMedia(
+  _ memory: Memory, io: TrfsBlockIO<GuestLink>, partition: TrfsPartitionIdentity,
+  cache: SectorPin, staging: SectorPin
+) -> TrfsEncryptedMedia<TrfsBlockIO<GuestLink>, GuestCipher>? {
+  let keySlots = 4
+  guard MemoryLayout<KeyringSlot>.stride * keySlots <= 4096,
+    MemoryLayout<GuestCipher>.stride <= 4096,
+    64 + filesystemVolumeKeyContextByteCount() <= 4096
+  else { return nil }
+  let slotMemory = memory.page(32).baseAddress!.bindMemory(to: KeyringSlot.self, capacity: keySlots)
+  guard var keyring = KernelKeyring(storage: .init(start: slotMemory, count: keySlots))
+  else { return nil }
+
+  // The guest stands in for the boot platform by installing a deterministic
+  // hardware root. Production receives that backend reference already held;
+  // even here the clear bytes are erased by `install` before derivation.
+  let secret = memory.page(34)
+  let rootMaterial = UnsafeMutableRawBufferPointer(rebasing: secret[0..<32])
+  for index in 0..<32 { rootMaterial[index] = UInt8(truncatingIfNeeded: index &* 73 &+ 11) }
+  guard let rootReference = keyring.install(material: rootMaterial, as: .derivation),
+    let parent = KernelKey(id: 1, kind: .hardwareRoot, reference: rootReference),
+    let identity = FilesystemVolumeIdentity(
+      partitionLow: partition.low, partitionHigh: partition.high,
+      firstSector: firstVolumeSector, sectorCount: io.blocks, keyEpoch: 1)
+  else { return nil }
+  let contextCount = filesystemVolumeKeyContextByteCount()
+  let context = UnsafeMutableRawBufferPointer(rebasing: secret[64..<(64 + contextCount)])
+  guard
+    let volumeKey = deriveFilesystemVolumeKey(
+      parent: parent, identity: identity, objectID: 0x40, contextStorage: context,
+      keyring: &keyring)
+  else { return nil }
+
+  let cipher = memory.page(33).baseAddress!.bindMemory(to: GuestCipher.self, capacity: 1)
+  #if arch(arm64)
+    return TrfsVolumeKey.cpuMedia(
+      io: io, cipher: cipher, with: volumeKey, mounting: identity, keyring: keyring,
+      bracket: TrfsOwnedVectorState(), privatePage: cache, ciphertext: staging)
+  #else
+    return TrfsVolumeKey.portableMedia(
+      io: io, cipher: cipher, with: volumeKey, mounting: identity, keyring: keyring,
+      privatePage: cache, ciphertext: staging)
+  #endif
+}
+
 private let firstLBA: UInt64 = 64
+// The key identity's geometry is in the volume's 4,096-byte sectors, not in
+// the device's 512-byte logical blocks: device block 64 is volume sector 8.
+private let firstVolumeSector: UInt64 = 8
 private let fileStart = 96
 private let fileBytes = 3 * 4096 + 80
 private let swapSectors: UInt64 = 16
@@ -260,9 +322,6 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
   channel.pointee.link.lowest = .max
   channel.pointee.link.highest = 0
 
-  for i in 0..<64 { memory.keys[i] = UInt8(truncatingIfNeeded: i &* 73 &+ 11) }
-  let tweakKey = UnsafeRawBufferPointer(rebasing: memory.keys[0..<32])
-  let dataKey = UnsafeRawBufferPointer(rebasing: memory.keys[32..<64])
   guard let partition = TrfsPartitionIdentity(low: 7, high: 9),
     let io = TrfsBlockIO(
       channel: channel, partition: partition, firstLBA: firstLBA,
@@ -277,28 +336,13 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
     // The control has to see what the other stages must not.
     if step == 0, channel.pointee.link.plaintext == 0 { step = 50 }
   } else {
-    #if arch(arm64)
-      var made = TrfsCpuAesXtsCipher(
-        keyObject: 3, tweakKey: tweakKey, dataKey: dataKey, bracket: TrfsOwnedVectorState(),
-        riscvScalarCrypto: false)
-    #else
-      var made = TrfsAes256XtsCipher(keyObject: 3, tweakKey: tweakKey, dataKey: dataKey)
-    #endif
-    guard made != nil,
-      let binding = TrfsVolumeCryptoBinding(
-        partition: partition, keyEpoch: 1, keyObject: 3, blocks: io.blocks)
+    guard let media = keyedMedia(memory, io: io, partition: partition, cache: cache, staging: staging)
     else { return (stage, 8) }
-    step = withUnsafeMutablePointer(to: &made!) { cipher in
-      guard
-        let media = TrfsEncryptedMedia(
-          io: io, cipher: cipher, privatePage: cache, ciphertext: staging, binding: binding)
-      else { return 9 }
-      switch stage {
-      case 1: return first(media, memory, swaps: true)
-      case 2: return second(media, memory)
-      case 3: return third(media, memory)
-      default: return 10
-      }
+    switch stage {
+    case 1: step = first(media, memory, swaps: true)
+    case 2: step = second(media, memory)
+    case 3: step = third(media, memory)
+    default: step = 10
     }
     if step == 0, channel.pointee.link.plaintext != 0 { step = 51 }
   }

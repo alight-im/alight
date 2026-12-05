@@ -1,11 +1,12 @@
 #!/bin/sh
 # A writable encrypted TRFS volume on a block device, in a guest: the kernel
-# volume, sector encryption, block channel, scheduler and A.4 rings, and
-# behind the rings a virtio-blk driver that is handed ring records and DMA
-# grants and nothing else. Compiled for every kernel target without a heap;
-# booted on x64, aarch64 and rv64 in QEMU over a disk file. Three boots share one
-# disk (format and fill, mount and write more, mount and check), and the disk
-# is searched for plaintext after each. A fourth boot, on a volume stored in
+# keyring and volume-key derivation, sector encryption, block channel,
+# scheduler and A.4 rings, and behind the rings a virtio-blk driver that is
+# handed ring records and DMA grants and nothing else. It is compiled for
+# every kernel target without a heap, then booted on x64, aarch64 and rv64 in
+# QEMU over a disk file. Three boots share one disk (format and fill, mount
+# and write more, mount and check), and the disk is searched for plaintext
+# after each. A fourth boot, on a volume stored in
 # the clear, is the control: there the search has to find it. A missing QEMU
 # fails the check. QEMU_SYSTEM_X86_64, QEMU_SYSTEM_AARCH64 and
 # QEMU_SYSTEM_RISCV64 name other emulator commands.
@@ -23,8 +24,11 @@ nm=${LLVM_NM:-$bin/llvm-nm}
 modules="tarwin-syscall/Sources/TarwinABI tarwin-syscall/Sources/TarwinSyscall
   kcore/Sources/KCore tarwin-object/Sources/TarwinObject tarwin-mm/Sources/TarwinMM
   tarwin-ipc/Sources/TarwinIPC tarwin-device/Sources/TarwinIoCompletion
+  tarwin-security/Sources/TarwinSecurity
   tarwin-block/Sources/TarwinBlockWire tarwin-block/Sources/TarwinBlock
-  trfs/Sources/TarwinFsWire trfs/Sources/TRFS trfs/Sources/TRFSBlock"
+  tarwin-block/qos/Sources/TarwinBlockQos
+  trfs/Sources/TarwinFsWire trfs/Sources/TRFS trfs/Sources/TRFSCpuAes
+  trfs/Sources/TRFSKeys trfs/Sources/TRFSBlock"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 build() {
@@ -44,7 +48,7 @@ build() {
   done
   # shellcheck disable=SC2086
   "$c" $flags -module-name BlockGuest -emit-object -o "$o/guest.o" \
-    "$t/Sources/TRFSCpuAes/CpuAesXtsCipher.swift" "$d/Driver.swift" "$d/Guest.swift"
+    "$d/Driver.swift" "$d/Guest.swift"
   for s in X64 Aarch64 Rv64; do
     "$cc" --target="$triple" "$@" -c "$t/Sources/TRFSAesAsm/$s.S" -o "$o/$s.o"
   done

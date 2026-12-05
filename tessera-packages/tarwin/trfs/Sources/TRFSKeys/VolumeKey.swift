@@ -51,7 +51,57 @@ public enum TrfsVolumeKey {
     } ?? false
   }
 
+  /// Key the portable cipher and construct its encrypted-media binding as
+  /// one operation. Composition must not be able to pair a cipher keyed for
+  /// one identity with a media binding made for another; doing both here
+  /// keeps that invariant at the boundary. On false `storage` remains
+  /// uninitialized and no media value exists.
+  public static func portableMedia<IO: TrfsRetiredBlockIO>(
+    io: IO, cipher storage: UnsafeMutablePointer<TrfsAes256XtsCipher>,
+    with key: borrowing FilesystemVolumeKey, mounting identity: FilesystemVolumeIdentity,
+    keyring: borrowing KernelKeyring, privatePage: SectorPin, ciphertext: SectorPin
+  ) -> TrfsEncryptedMedia<IO, TrfsAes256XtsCipher>? {
+    guard let binding = Self.binding(of: key, mounting: identity),
+      keyPortable(storage, with: key, mounting: identity, keyring: keyring)
+    else { return nil }
+    guard
+      let media = TrfsEncryptedMedia(
+        io: io, cipher: storage, privatePage: privatePage, ciphertext: ciphertext,
+        binding: binding)
+    else {
+      storage.pointee.eraseKeyframes()
+      storage.deinitialize(count: 1)
+      return nil
+    }
+    return media
+  }
+
   #if arch(x86_64) || arch(arm64) || arch(riscv64)
+    /// The CPU-cipher form of `portableMedia`: keying and media binding are
+    /// still one operation, with the same identity and failure invariant.
+    public static func cpuMedia<IO: TrfsRetiredBlockIO, Bracket: TrfsVectorBracket>(
+      io: IO, cipher storage: UnsafeMutablePointer<TrfsCpuAesXtsCipher<Bracket>>,
+      with key: borrowing FilesystemVolumeKey, mounting identity: FilesystemVolumeIdentity,
+      keyring: borrowing KernelKeyring, bracket: Bracket, riscvScalarCrypto: Bool = false,
+      privatePage: SectorPin, ciphertext: SectorPin
+    ) -> TrfsEncryptedMedia<IO, TrfsCpuAesXtsCipher<Bracket>>? {
+      guard let binding = Self.binding(of: key, mounting: identity),
+        keyCpu(
+          storage, with: key, mounting: identity, keyring: keyring, bracket: bracket,
+          riscvScalarCrypto: riscvScalarCrypto)
+      else { return nil }
+      guard
+        let media = TrfsEncryptedMedia(
+          io: io, cipher: storage, privatePage: privatePage, ciphertext: ciphertext,
+          binding: binding)
+      else {
+        storage.pointee.eraseKeyframes()
+        storage.deinitialize(count: 1)
+        return nil
+      }
+      return media
+    }
+
     /// Key the cipher that uses the CPU's AES instructions in `storage`
     /// (section 20.3 item 2). False as for `keyPortable`, and when the
     /// processor has no AES instructions or the vector bracket refuses; the
