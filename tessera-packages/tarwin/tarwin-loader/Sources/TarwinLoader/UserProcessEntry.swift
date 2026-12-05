@@ -20,8 +20,10 @@ public enum UserProcessEntryRefusal: Equatable, Sendable {
   /// The executable entry is not the startup ABI's valid aligned, tagged
   /// local landing pad in the authenticated image bytes.
   case invalidEntry
-  /// The entry does not land in a present readable executable page of the
-  /// final protection plan, or the final virtual address cannot be represented.
+  /// The final protection evidence is not the executable's exact independent
+  /// one-byte-per-reservation-page plan, the entry does not land in a present
+  /// readable executable page of it, or the final virtual address cannot be
+  /// represented.
   case entryNotExecutable
 }
 
@@ -48,6 +50,23 @@ public struct UserProcessEntry: Equatable, Sendable {
 public enum UserProcessEntryAdmission: Equatable {
   case admitted(UserProcessEntry)
   case refused(UserProcessEntryRefusal)
+}
+
+/// The exact page count of the image reservation described by the same ELF
+/// program headers. This is derived from authenticated image structure rather
+/// than trusting the length of caller-supplied protection storage.
+private func userProcessReservationPages(
+  image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16
+) -> Int? {
+  let page = imagePage(machine)
+  guard page != 0, file.count >= 64 else { return nil }
+  guard ELFReader(bytes: file).u16(18) == machine,
+    let requirement = imageReservationRequirement(image, file: file, machine: machine),
+    requirement.bytes % page == 0
+  else { return nil }
+  let pages = requirement.bytes / page
+  guard pages <= UInt64(Int.max) else { return nil }
+  return Int(pages)
 }
 
 /// Whether `image.entry` is the exact `_tarwin_process_start` entry of the
@@ -79,11 +98,13 @@ extension ProcessImageSet {
   /// landing pad in the same authenticated immutable ELF, and the final
   /// protection plan makes that page present, readable and executable.
   ///
-  /// `finalProtections` is the one-byte-per-image-page plan installed for
-  /// this executable, indexed by image RVA page, not a plan of another image
-  /// or a speculative pre-seal plan. The function does not run initializers,
-  /// create a thread, install the bootstrap handle in a register, or transfer
-  /// control; it only refuses or emits the exact entry facts those steps use.
+  /// `finalProtections` is the one-byte-per-image-reservation-page plan
+  /// installed for this executable, indexed by image RVA page. It is kernel
+  /// protection evidence independent of the signed image bytes, not a plan of
+  /// another image, a prefix or superset of this plan, or a speculative
+  /// pre-seal plan. The function does not run initializers, create a thread,
+  /// install the bootstrap handle in a register, or transfer control; it only
+  /// refuses or emits the exact entry facts those steps use.
   public func admitInitialProcessEntry(
     executable index: Int,
     image: InspectedImage,
@@ -103,10 +124,17 @@ extension ProcessImageSet {
     }
     let page = imagePage(machine)
     guard page != 0,
-      relocationExtent(UnsafeRawPointer(finalProtections.baseAddress), finalProtections.count)
-        != nil,
       validUserProcessEntry(image: image, file: file, machine: machine)
     else { return .refused(.invalidEntry) }
+
+    guard let fileExtent = relocationExtent(file.baseAddress, file.count),
+      let protectionExtent = relocationExtent(
+        UnsafeRawPointer(finalProtections.baseAddress), finalProtections.count),
+      !fileExtent.overlaps(protectionExtent),
+      let reservationPages = userProcessReservationPages(
+        image: image, file: file, machine: machine),
+      finalProtections.count == reservationPages
+    else { return .refused(.entryNotExecutable) }
 
     let pageIndex = image.entry / page
     guard pageIndex < UInt64(finalProtections.count) else {

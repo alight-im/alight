@@ -27,8 +27,9 @@ root as its only trust anchor.
   executable of the machine and the signed `ProbeLib` framework its one
   package import resolves. On aarch64 this is a second executable beside the
   independently signed image; on x64 and rv64 it is the image under test. The
-  executable carries one executable page with a
-  landing pad and a return; a writable data fragment with RELR, authenticated,
+  executable carries one executable page with the fixed-tag
+  `_tarwin_process_start` landing pad, typed local function entries and
+  returns; a writable data fragment with RELR, authenticated,
   function-import, runtime-entry, dispatch and TLS slots, one CPU feature byte
   and one DISPATCH64 data field; file and zero-filled TLS storage described by
   a small PT_TLS template; the loader-record directory for those slots;
@@ -50,7 +51,7 @@ root as its only trust anchor.
 | `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS, feature and DISPATCH64 field records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the slot and referring data field receive the same selected virtual address, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back including the field; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
 | `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; on every machine the closure's signed ProbeLib framework supplies its own distinct PT_TLS template for the late-image case: after the executable's initial layout closes its 64 KiB surplus, the framework's block gets a distinct signed TP-relative offset and initializes both existing thread blocks from the framework's relocated bytes, while overlapping thread blocks are refused before any write |
 | `loader-initializers` | on x64/rv64 the signed `.tirinit` plan emits nothing before its one-way seal, then emits exactly the signed canonical `(priority, function index)` order rather than text order |
-| `loader-process` | on every machine a missing `ProbeLib` is refused as `TIR-RT-0200` with nothing installed; the signed `ProbeLib` framework is then admitted, opened and installed before the executable, the executable import resolves through the framework's real dynamic export index, the process main thread receives the framework initializer before the executable's two canonical initializers, and process unload removes and closes images newest first |
+| `loader-process` | on every machine a missing `ProbeLib` is refused as `TIR-RT-0200` with nothing installed; the signed `ProbeLib` framework is then admitted, opened and installed before the executable, the executable import resolves through the framework's real dynamic export index, the process main thread receives the framework initializer before the executable's two canonical initializers, the first-user-entry gate refuses entry until they are emitted and again when the entry page is not executable, then produces the exact startup PC, bootstrap argument, fixed type tag and system-call interval, and process unload removes and closes images newest first |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -87,8 +88,9 @@ count of admission, a refusal, one page-in and each relocation pass
   implementation is `TarwinProcessKeys.ArmProcessKeySigner` over the security
   ports' process-IA leaf; this probe still uses its own boot-key signer so the
   loader records are exercised without the process-creation composition.
-- The probe proves the loader's closure ordering and sealed initializer
-  invocation plan directly, including the order a process main thread is given
-  those records. Process creation itself, memory installation by the kernel's
-  real process-memory installer and the user-thread entry handoff in the
-  booted kernel are outside this core-loader probe.
+- The probe proves the loader's closure ordering, sealed initializer
+  invocation plan and first-user-thread admission gate directly, including
+  the order a process main thread is given those records and the exact entry
+  facts after them. Process creation itself, memory installation by the
+  kernel's real process-memory installer and the thread machine's actual
+  return to user mode are outside this core-loader probe.
