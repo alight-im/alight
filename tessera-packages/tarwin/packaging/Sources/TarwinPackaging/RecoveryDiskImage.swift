@@ -209,6 +209,119 @@ final class RecoveryDiskPartitionMedia: MutableVolumeMedia {
   }
 }
 
+/// One formatted recovery volume written simultaneously to the bare volume
+/// artifact and the EFI partition of its whole-disk artifact. Release layout
+/// staging uses this tee because the two artifacts must carry exactly the same
+/// volume bytes. Their output writes physically duplicate the volume, but
+/// formatting it or reading the train twice would add avoidable cost beyond
+/// those required writes.
+final class RecoveryVolumeDiskPairMedia: MutableVolumeMedia {
+  let byteCount: UInt64
+  private let volume: RecoveryVolumeImageFile
+  private let partition: RecoveryDiskPartitionMedia
+
+  init(volume: RecoveryVolumeImageFile, partition: RecoveryDiskPartitionMedia) {
+    self.volume = volume
+    self.partition = partition
+    byteCount = volume.byteCount
+  }
+
+  func read(at: UInt64, count: Int) -> [UInt8]? {
+    volume.read(at: at, count: count)
+  }
+
+  func write(at: UInt64, bytes: [UInt8]) -> Bool {
+    volume.write(at: at, bytes: bytes) && partition.write(at: at, bytes: bytes)
+  }
+
+  func flush() -> Bool {
+    let volumeFlushed = volume.flush()
+    let partitionFlushed = partition.flush()
+    return volumeFlushed && partitionFlushed
+  }
+}
+
+/// Stage the bare and GPT-partitioned recovery images of one release from one
+/// format-and-populate pass. The outputs are the final paths inside the
+/// caller's private release staging tree; failure removes both partial files,
+/// while the tree's own atomic rename is what publishes them together.
+func stageRecoveryVolumeAndDiskImages(
+  from publication: URL, volumeOutput: String, diskOutput: String,
+  recoveryBootSet: (archive: [UInt8], signature: [UInt8]),
+  systemRoot: Digest256
+) throws {
+  let sizes = try recoveryVolumeObjectSizes(
+    publication: publication, recoveryBootSet: recoveryBootSet)
+  guard let geometry = recoveryVolumeImageGeometry(fileSizes: sizes.fileSizes),
+    let layout = RecoveryDiskImageLayout(volumeGeometry: geometry)
+  else {
+    throw TrainRecoveryMediaError.invalidDiskImage("no GPT geometry carries the authenticated objects")
+  }
+  let volumeImage = URL(fileURLWithPath: volumeOutput, isDirectory: false)
+  let diskImage = URL(fileURLWithPath: diskOutput, isDirectory: false)
+  guard volumeImage.path != diskImage.path else {
+    throw TrainRecoveryMediaError.outputConflict(diskOutput)
+  }
+  guard !FileManager.default.fileExists(atPath: volumeImage.path) else {
+    throw TrainRecoveryMediaError.outputConflict(volumeOutput)
+  }
+  guard !FileManager.default.fileExists(atPath: diskImage.path) else {
+    throw TrainRecoveryMediaError.outputConflict(diskOutput)
+  }
+  for output in [volumeImage, diskImage] {
+    do {
+      try FileManager.default.createDirectory(
+        at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+    } catch { throw TrainRecoveryMediaError.unwritable(output.path) }
+  }
+
+  guard let volumeMedium = RecoveryVolumeImageFile(
+    creatingAt: volumeImage.path, byteCount: geometry.totalBytes)
+  else { throw TrainRecoveryMediaError.unwritable(volumeOutput) }
+  guard let diskMedium = RecoveryVolumeImageFile(
+    creatingAt: diskImage.path, byteCount: layout.totalBytes)
+  else {
+    try? volumeMedium.close()
+    try? FileManager.default.removeItem(at: volumeImage)
+    throw TrainRecoveryMediaError.unwritable(diskOutput)
+  }
+  var complete = false
+  defer {
+    try? volumeMedium.close()
+    try? diskMedium.close()
+    if !complete {
+      try? FileManager.default.removeItem(at: volumeImage)
+      try? FileManager.default.removeItem(at: diskImage)
+    }
+  }
+
+  let partition = RecoveryDiskPartitionMedia(
+    medium: diskMedium, base: layout.partitionByteOffset, byteCount: layout.partitionBytes)
+  var pair = RecoveryVolumeDiskPairMedia(volume: volumeMedium, partition: partition)
+  guard formatRecoveryVolumeImage(&pair, geometry: geometry) else {
+    throw TrainRecoveryMediaError.unwritable(diskOutput)
+  }
+  let volume: FatFileSystem<RecoveryVolumeDiskPairMedia>
+  do { volume = try FatFileSystem(pair) }
+  catch {
+    throw TrainRecoveryMediaError.invalidDiskImage(
+      "freshly formatted recovery pair does not mount: \(error)")
+  }
+  try populateRecoveryVolume(
+    from: publication, trainSizes: sizes.trainSizes,
+    recoveryBootSet: recoveryBootSet, volume: volume)
+  do { try volume.sync() } catch { throw TrainRecoveryMediaError.unwritable(diskOutput) }
+
+  guard writeRecoveryDiskGPT(to: diskMedium, layout: layout, systemRoot: systemRoot),
+    volumeMedium.flush(), diskMedium.flush()
+  else { throw TrainRecoveryMediaError.unwritable(diskOutput) }
+  do {
+    try volumeMedium.close()
+    try diskMedium.close()
+  } catch { throw TrainRecoveryMediaError.unwritable(diskOutput) }
+  complete = true
+}
+
 /// Stage the authenticated recovery layout as a GPT-partitioned whole-disk
 /// image. The inner volume is synchronized before either GPT is written, so
 /// a truncated staging image never exposes a partition whose contents are

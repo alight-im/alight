@@ -17,7 +17,7 @@ private final class XPCGPUProbe: HostedGPUAccounting, HostedFenceSink {
 }
 
 private final class AnonymousXPCPair {
-  private final class AcceptedBox {
+  private final class AcceptedBox: @unchecked Sendable {
     let lock = NSLock()
     var connection: xpc_connection_t?
   }
@@ -47,6 +47,13 @@ private final class AnonymousXPCPair {
     acceptedBox.lock.lock()
     defer { acceptedBox.lock.unlock() }
     return acceptedBox.connection
+  }
+
+  /// XPC only materializes an anonymous listener peer after the client has
+  /// both resumed and put bytes in flight. This malformed dictionary is dropped
+  /// by the receiving display wire; it is connection establishment evidence only.
+  func primeClient() {
+    xpc_connection_send_message(client, xpc_dictionary_create(nil, nil, 0))
   }
 
   func close() {
@@ -140,11 +147,13 @@ final class XPCTransportTests: XCTestCase {
       MacDisplayTiming(output: 3, generation: 4, deadline: 10, targetPresentation: 9)))
   }
 
+  @MainActor
   func testXPCCarriesAnIOSurfaceFrame() async throws {
     let pair = AnonymousXPCPair()
     defer { pair.close() }
     let client = MacDisplayXPCPeer(connection: pair.client)
     client.start()
+    pair.primeClient()
     let serverConnection = try await poll("anonymous XPC peer was not accepted") {
       pair.acceptedConnection()
     }
@@ -185,6 +194,7 @@ final class XPCTransportTests: XCTestCase {
     let probe = XPCGPUProbe()
     let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: probe))
     let driver = try XCTUnwrap(MacDisplayXPCGPUTransport(gpu: gpu, compositor: 7, peer: client))
+    pair.primeClient()
     let serverConnection = try await poll("anonymous XPC peer was not accepted") {
       pair.acceptedConnection()
     }
@@ -224,6 +234,7 @@ final class XPCTransportTests: XCTestCase {
     let probe = XPCGPUProbe()
     let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: probe))
     let driver = try XCTUnwrap(MacDisplayXPCGPUTransport(gpu: gpu, compositor: 7, peer: driverPeer))
+    pair.primeClient()
     let serverConnection = try await poll("anonymous XPC peer was not accepted") {
       pair.acceptedConnection()
     }

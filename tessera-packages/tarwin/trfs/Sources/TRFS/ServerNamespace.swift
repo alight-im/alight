@@ -179,6 +179,7 @@ extension ServerVolume {
   /// claim success while entries remain. Depth is bounded because a broken
   /// server could otherwise invent a directory cycle.
   // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  @_semantics("tarwin.recursion.bound.64")
   private mutating func removeTree(_ directory: UInt64, depth: Int) -> TrfsNamespaceError? {
     guard depth < 64 else { return .damaged }
     while true {

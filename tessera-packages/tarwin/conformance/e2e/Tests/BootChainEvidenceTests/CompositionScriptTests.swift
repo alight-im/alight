@@ -30,8 +30,21 @@ import Testing
       try FileManager.default.copyItem(
         at: packageRoot.appendingPathComponent(name), to: harness.appendingPathComponent(name))
     }
+    // toolchain.sh sources the compile-queue helper beside the harness's
+    // parent; the fixture's queue executes the job directly because the
+    // harness swift products are shell scripts, not compile jobs.
+    try FileManager.default.copyItem(
+      at: packageRoot.deletingLastPathComponent().appendingPathComponent("swiftq.sh"),
+      to: root.appendingPathComponent("swiftq.sh"))
     let fakebin = root.appendingPathComponent("fakebin")
     let products = root.appendingPathComponent("products")
+    try write(
+      """
+      #!/bin/bash
+      shift
+      exec "$@"
+      """,
+      executable: true, at: fakebin.appendingPathComponent("swiftq"))
     try write(
       """
       #!/bin/bash
