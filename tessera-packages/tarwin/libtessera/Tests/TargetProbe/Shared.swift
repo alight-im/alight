@@ -27,6 +27,14 @@ enum Published {
   /// A.2 places it in the shared region.
   static let systemInfoPageOffset: UInt64 = 0x10_2000
   static let systemInfoPageBytes = 4096
+  /// The memory-object backing store: sixteen pages of the process image's
+  /// memory after the shared pages, so the frames behind a memory object
+  /// are memory the process reaches directly. A ring-backed port's rings
+  /// live in those frames (Tarwin.md section 10.5): the kernel pins them
+  /// and the process reads its completions without a kernel entry. The
+  /// image and its stack leave these pages untouched.
+  static let backingOffset: UInt64 = 0x10_4000
+  static let backingPages = 16
   /// The one-CPU probe machine the kernel half describes. `arch` is the
   /// wire value of the instruction set this half is compiled for.
   static var machineArch: UInt32 {

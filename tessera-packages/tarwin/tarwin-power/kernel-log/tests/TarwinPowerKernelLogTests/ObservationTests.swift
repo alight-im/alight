@@ -1,4 +1,5 @@
 import TarwinPower
+import TarwinPowerDevices
 import TarwinPowerKernelLog
 import TarwinPowerLog
 import TarwinTrace
@@ -52,6 +53,41 @@ private struct Taken {
   let level: KernelLogLevel
   let time: UInt64
   let text: String
+}
+
+private final class DeviceLink: DeviceManagerLink, DeviceSleepLogClock {
+  var now: UInt64 = 100
+  var monotonic: UInt64 = 500
+  var bootReads = 0
+  var monotonicReads = 0
+  var posted: [DeviceSleepRequest] = []
+  var replies: [DeviceSleepReply] = []
+  var unansweredRequests: [DeviceSleepRequest] = []
+
+  func bootNow() -> UInt64 {
+    bootReads += 1
+    now += 10
+    return now
+  }
+
+  func monotonicNow() -> UInt64 {
+    monotonicReads += 1
+    monotonic += 10
+    return monotonic
+  }
+
+  func post(_ request: DeviceSleepRequest) -> Bool {
+    posted.append(request)
+    return true
+  }
+
+  func nextReply(until deadline: UInt64) -> DeviceSleepReply? {
+    replies.isEmpty ? nil : replies.removeFirst()
+  }
+
+  func unanswered(_ request: DeviceSleepRequest) {
+    unansweredRequests.append(request)
+  }
 }
 
 private func evaluation(
@@ -188,5 +224,67 @@ final class TarwinPowerKernelLogTests: XCTestCase {
     XCTAssertEqual(entries.count, 2)
     XCTAssertTrue(entries.allSatisfy { $0.category == .thermal })
     XCTAssertNotEqual(entries[0].level, entries[1].level)
+  }
+
+  func testDeviceUnansweredRequestsAreLoggedThenForwardedWithTheirDirection() throws {
+    let box = Log()
+    let base = DeviceLink()
+    let suspend = DeviceSleepRequest(
+      id: 7, device: 70, kind: .suspend, reason: .suspendToIdle, deadline: 200)
+    let resume = DeviceSleepRequest(
+      id: 8, device: 71, kind: .resume, reason: .restart, deadline: 210)
+
+    try withUnsafePointer(to: box.log) { pointer in
+      var link = unsafe DeviceSleepLogLink(link: base, log: pointer, cpu: 4)
+      link.unanswered(suspend)
+      link.unanswered(resume)
+      XCTAssertEqual(link.lastUnansweredLogResult, .stored)
+    }
+
+    XCTAssertEqual(base.unansweredRequests, [suspend, resume])
+    let entries = box.take()
+    XCTAssertEqual(entries.count, 2)
+    XCTAssertTrue(entries.allSatisfy { $0.category == .power && !$0.text.isEmpty })
+    XCTAssertNotEqual(entries[0].text, entries[1].text)
+  }
+
+  func testFilteredDeviceUnansweredEntryDoesNotReadTheClockButStillForwards() throws {
+    let storage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Int(try XCTUnwrap(KernelLog.storageBytes(capacity: 16))), alignment: 4096)
+    defer { storage.deallocate() }
+    let log = try XCTUnwrap(
+      KernelLog(storage: storage, capacity: 16, filter: KernelLogFilter(defaultLevel: nil)))
+    let base = DeviceLink()
+    let request = DeviceSleepRequest(
+      id: 9, device: 90, kind: .suspend, reason: .powerOff, deadline: 300)
+
+    try withUnsafePointer(to: log) { pointer in
+      var link = unsafe DeviceSleepLogLink(link: base, log: pointer, cpu: 0)
+      link.unanswered(request)
+      XCTAssertEqual(link.lastUnansweredLogResult, .filtered)
+    }
+
+    XCTAssertEqual(base.bootReads, 0)
+    XCTAssertEqual(base.monotonicReads, 0)
+    XCTAssertEqual(base.unansweredRequests, [request])
+  }
+
+  func testDeviceLogLinkForwardsOrdinaryManagerTrafficUnchanged() throws {
+    let box = Log()
+    let base = DeviceLink()
+    let request = DeviceSleepRequest(
+      id: 10, device: 91, kind: .resume, reason: .restart, deadline: 400)
+    base.replies = [DeviceSleepReply(id: 10, status: .done)]
+
+    try withUnsafePointer(to: box.log) { pointer in
+      var link = unsafe DeviceSleepLogLink(link: base, log: pointer, cpu: 0)
+      XCTAssertTrue(link.post(request))
+      XCTAssertEqual(link.nextReply(until: 400), DeviceSleepReply(id: 10, status: .done))
+      XCTAssertGreaterThan(link.bootNow(), 0)
+    }
+
+    XCTAssertEqual(base.posted, [request])
+    XCTAssertTrue(base.unansweredRequests.isEmpty)
+    XCTAssertTrue(box.take().isEmpty)
   }
 }

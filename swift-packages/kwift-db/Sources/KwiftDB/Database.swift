@@ -136,6 +136,13 @@ public actor Database: DatabaseSession {
     return page
   }
 
+  /// Captures the committed store state for an internal consumer that scans
+  /// it in pieces outside both actors. Replication pins the result while it
+  /// streams one consistent snapshot.
+  func storageSnapshot() async throws -> StoreReadSnapshot {
+    try await store.readSnapshot()
+  }
+
   /// Commits the supplied operations as one durable sequence.
   public func writeBatch(_ batch: WriteBatch) async throws {
     try await store.write(batch)

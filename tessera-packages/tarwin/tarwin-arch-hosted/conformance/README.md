@@ -111,6 +111,10 @@ Implemented suites so far:
 | `trace.counter-callchains` | Production stopped-thread frame-chain walking and counter-session sample publication: shadow-stack agreement, malformed-frame termination, owner/scope/session activity enforcement, sampled-instruction-led statistical records and exact canonical chain records at the bound |
 | `trace.panic-warm-reset` | Production panic orchestration on hosted virtual CPUs (maskable and forced non-maskable stops, exact per-CPU stop sources), the section 28.4 record written to the reserved region and mirrored into the firmware error store across a real warm reset, and next-boot collection byte-identical from both sources exactly once, validated through the production evidence reader |
 
+| `limits.ring-range-and-power-of-two` | Production ring attach admission of the inclusive power-of-two 64 to 65,536 entry range: exact boundary acceptance with a working full ring, exact below/above/non-power refusal leaving shared bytes untouched, and simultaneous boundary attaches on separate hosted processors without overcommit |
+| `limits.channel-bytes` | The 65,536-byte message maximum through the production channel pair: exact boundary queueing and whole drain, one-beyond refusal before anything moves, refusal consuming nothing, and simultaneous boundary writers on separate hosted processors |
+| `limits.channel-handles` | The 64-handle message maximum through the same production admission: sixty-four distinct handles moving exactly once into the receiver, sixty-five refused as one batch with every name still in the sender, and simultaneous boundary writers on separate hosted processors |
+
 Supplemental hosted development evidence (deliberately not acceptance-catalog
 keys: the syscall coverage cases require the full valid and invalid call
 populations; the first security cases prove the hosted machine mechanism
