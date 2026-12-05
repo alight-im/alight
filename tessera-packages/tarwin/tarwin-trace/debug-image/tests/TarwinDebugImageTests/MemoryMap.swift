@@ -177,3 +177,212 @@ func memoryMapReadsAreExactAboutForm() {
   // A composition without regions answers with the unsupported empty reply.
   #expect(runMapPacket("qXfer:memory-map:read::0,40", regions: []) == "")
 }
+
+/// A mutation-dispatch harness: kernel memory the packet's write accessors
+/// back, the composition's memory-map evidence, and optionally a software
+/// breakpoint table of one architecture.
+private final class PatchRig {
+  var memory: [UInt8]
+  let base: UInt64
+  let regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)]
+  var session = RemoteStop()
+  let tableRegion: UnsafeMutableRawPointer?
+  var table: DebugBreakpointTable?
+
+  init(
+    bytes: Int, base: UInt64,
+    regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)],
+    architecture: DebugTargetArchitecture? = nil
+  ) {
+    memory = [UInt8](repeating: 0, count: bytes)
+    self.base = base
+    self.regions = regions
+    if let architecture {
+      let needed = DebugBreakpointTable.regionBytes(breakpoints: 8)!
+      let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(needed), alignment: 8)
+      tableRegion = storage
+      table = DebugBreakpointTable(
+        region: storage, bytes: needed, breakpoints: 8, architecture: architecture)
+    } else {
+      tableRegion = nil
+    }
+    _ = session.connect(true, true, { true })
+  }
+  deinit { tableRegion?.deallocate() }
+
+  // The accessors are plain memory: these tests evidence the patch gate,
+  // not the breakpoint byte illusion, and a table mutation in flight must
+  // not overlap an access of the same property.
+  func readMemory(_ address: UInt64) -> UInt8? {
+    guard address >= base, address - base < UInt64(memory.count) else { return nil }
+    return memory[Int(address - base)]
+  }
+  func writeMemory(_ address: UInt64, _ byte: UInt8) -> Bool {
+    guard address >= base, address - base < UInt64(memory.count) else { return false }
+    memory[Int(address - base)] = byte
+    return true
+  }
+
+  /// Run one packet through the production dispatch and decode the reply
+  /// payload, unescaping the protocol's binary output.
+  func packet(_ text: String) -> String? {
+    let bytes = Array(text.utf8)
+    var output: [UInt8] = []
+    let architecture: DebugTargetArchitecture? = table != nil ? .aarch64 : nil
+    _ = handleDebugPacket(
+      &session, UInt64(bytes.count), { bytes[Int($0)] },
+      registerBytes: 0,
+      getRegisterByte: { _ in 0 },
+      setRegisterByte: { _, _ in false },
+      readMemory: readMemory,
+      writeMemory: writeMemory,
+      continueAll: { true },
+      stepAll: { true },
+      setBreakpoint: { type, address, kind in
+        guard type == .software, self.table != nil else { return false }
+        return self.table!.set(address: address, kind: kind, read: self.readMemory, write: self.writeMemory)
+      },
+      clearBreakpoint: { type, address, kind in
+        guard type == .software, self.table != nil else { return false }
+        return self.table!.clear(address: address, kind: kind, write: self.writeMemory)
+      },
+      targetArchitecture: architecture,
+      memoryMapRegionCount: UInt64(regions.count),
+      memoryMapRegion: { index in
+        guard index < UInt64(regions.count) else { return nil }
+        return regions[Int(index)]
+      },
+      send: { output.append($0) })
+    guard output.count >= 4, output[0] == 36, output[output.count - 3] == 35 else { return nil }
+    var payload: [UInt8] = []
+    var index = 1
+    while index < output.count - 3 {
+      var byte = output[index]
+      if byte == 125 {
+        index += 1
+        guard index < output.count - 3 else { return nil }
+        byte = output[index] ^ 0x20
+      }
+      payload.append(byte)
+      index += 1
+    }
+    return String(decoding: payload, as: UTF8.self)
+  }
+
+  func hex(_ value: UInt64) -> String { String(value, radix: 16) }
+}
+
+@Test
+func aMemoryWriteInsideRamChangesMemoryAndOneOutsideItChangesNothing() {
+  // 4 KiB of ram at the base, then a hole, then rom.
+  let base: UInt64 = 0x4000_0000
+  let regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (base, 0x1000, .ram),
+    (base + 0x2000, 0x1000, .rom),
+  ]
+  let rig = PatchRig(bytes: 0x1000, base: base, regions: regions)
+  // A write wholly inside ram succeeds and the bytes land.
+  let inside = rig.packet("M\(rig.hex(base + 0x100)),2:abcd")
+  #expect(inside == "OK")
+  #expect(rig.memory[0x100] == 0xab)
+  #expect(rig.memory[0x101] == 0xcd)
+  // The same write through the binary X command lands too.
+  let binary = rig.packet("X\(rig.hex(base + 0x102)),2:\u{1}\u{2}")
+  #expect(binary == "OK")
+  #expect(rig.memory[0x102] == 1)
+  #expect(rig.memory[0x103] == 2)
+  // A write into the hole is refused without touching memory.
+  let before = rig.memory
+  #expect(rig.packet("M\(rig.hex(base + 0x1000)),2:abcd") == "E01")
+  // A write into rom is refused: bytes there cannot be patched.
+  #expect(rig.packet("M\(rig.hex(base + 0x2000)),2:abcd") == "E01")
+  // A write that begins inside ram but crosses its end into the hole is
+  // refused whole: no prefix of it mutates the machine.
+  #expect(rig.packet("M\(rig.hex(base + 0xffe)),4:aabbccdd") == "E01")
+  #expect(rig.packet("X\(rig.hex(base + 0xffe)),4:abcd") == "E01")
+  #expect(rig.memory == before)
+}
+
+@Test
+func aMemoryWriteWithoutMapEvidenceKeepsTheAccessorsAnswer() {
+  let base: UInt64 = 0x4000_0000
+  let rig = PatchRig(bytes: 0x1000, base: base, regions: [])
+  #expect(rig.packet("M\(rig.hex(base + 0x10)),2:abcd") == "OK")
+  #expect(rig.memory[0x10] == 0xab)
+  // Outside the backing memory the accessor itself refuses; that behavior
+  // is unchanged where no memory map exists.
+  #expect(rig.packet("M\(rig.hex(base + 0x2000)),2:abcd") == "E01")
+}
+
+@Test
+func aSoftwareBreakpointNeedsPatchableMemory() {
+  let base: UInt64 = 0x4000_0000
+  let regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (base, 0x1000, .ram),
+    (base + 0x2000, 0x1000, .rom),
+  ]
+  let rig = PatchRig(bytes: 0x1000, base: base, regions: regions, architecture: .aarch64)
+  // Inside ram the insertion succeeds and the break instruction is planted.
+  #expect(rig.packet("Z0,\(rig.hex(base + 0x40)),4") == "OK")
+  #expect(rig.memory[0x40] == 0x00)
+  #expect(rig.memory[0x41] == 0x00)
+  #expect(rig.memory[0x42] == 0x20)
+  #expect(rig.memory[0x43] == 0xd4)
+  let planted = rig.memory
+  // In the hole and in rom the insertion is refused and memory is as it was.
+  #expect(rig.packet("Z0,\(rig.hex(base + 0x1000)),4") == "E01")
+  #expect(rig.packet("Z0,\(rig.hex(base + 0x2000)),4") == "E01")
+  #expect(rig.memory == planted)
+  // An aligned insertion straddling the end of ram is refused whole: with a
+  // ram region 0x102 bytes long, the four-byte instruction at its last
+  // aligned address reaches two bytes past the evidence.
+  let short: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (base, 0x102, .ram)
+  ]
+  let straddle = PatchRig(bytes: 0x1000, base: base, regions: short, architecture: .aarch64)
+  #expect(straddle.packet("Z0,\(straddle.hex(base + 0x100)),4") == "E01")
+  #expect(straddle.table?.count == 0)
+  // Clearing the planted breakpoint is never gated by the map: the original
+  // bytes go back.
+  #expect(rig.packet("z0,\(rig.hex(base + 0x40)),4") == "OK")
+  #expect(rig.table?.count == 0)
+  #expect(rig.memory[0x42] == 0)
+}
+
+@Test
+func thePatchGateFollowsTheRegionEvidenceExactly() {
+  // Unit-level behavior of the coverage walk itself.
+  let regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (0x1000, 0x1000, .ram),
+    (0x2000, 0x1000, .flash),
+    (0x3000, 0x1000, .ram),
+  ]
+  let accessor: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = { index in
+    guard index < UInt64(regions.count) else { return nil }
+    return regions[Int(index)]
+  }
+  func forbids(_ address: UInt64, _ length: UInt64) -> Bool {
+    debugMemoryMapForbidsPatch(
+      regionCount: UInt64(regions.count), region: accessor, address: address, length: length)
+  }
+  // Wholly inside either ram region: allowed. Contiguous coverage spanning
+  // nothing is not possible here because the regions are disjoint.
+  #expect(!forbids(0x1000, 0x1000))
+  #expect(!forbids(0x3000, 0x800))
+  // Flash, holes, straddles and a wrapped range are forbidden.
+  #expect(forbids(0x2000, 1))
+  #expect(forbids(0x1fff, 2))
+  #expect(forbids(0x4000, 1))
+  #expect(forbids(0xffff_ffff_ffff_ffff, 2))
+  // Zero length is never forbidden; an empty or invalid map holds no opinion.
+  #expect(!forbids(0x2000, 0))
+  #expect(
+    !debugMemoryMapForbidsPatch(
+      regionCount: 0, region: { _ in nil }, address: 0x2000, length: 8))
+  let invalid: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = { _ in
+    (0x1000, 0, .ram)
+  }
+  #expect(
+    !debugMemoryMapForbidsPatch(
+      regionCount: 1, region: invalid, address: 0x1000, length: 8))
+}
