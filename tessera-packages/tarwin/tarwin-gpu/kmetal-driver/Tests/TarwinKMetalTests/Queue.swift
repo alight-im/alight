@@ -7,6 +7,7 @@ struct ScriptedBackend: KMetalPresentationBackend {
   var width: UInt32 = 4
   var height: UInt32 = 4
   var sourceRequirement: KMetalTextureRequirement?
+  var outputProtection: KMetalOutputProtection = .unprotected
   var submissions: [KMetalBackendSubmission] = []
   var events: [KMetalBackendEvent] = []
   var submitted: [KMetalBackendSource] = []
@@ -463,6 +464,132 @@ final class KMetalPresentationQueueTests: XCTestCase {
         XCTAssertEqual(queue.event.outcome(of: last), .completed)
         XCTAssertEqual(queue.poll(now: 2, textures: &textures), .released(frame))
       }
+    }
+  }
+
+  func testProtectedPresentationNeedsTheProtectedContextAndNegotiatedLink() {
+    var backend = ScriptedBackend()
+    backend.outputProtection = .protected(level: 2)
+    scripted(
+      backend, textureCapacity: 8,
+      operations: KMetalOperation.render | KMetalOperation.protected
+    ) { queue, context, textures in
+      guard
+        let protected = textures.create(
+          context: context, binding: 9, width: 4, height: 4, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.presentSource | KMetalTextureUsage.protected)
+      else { return XCTFail("a protected texture was not admitted") }
+
+      queue.withBackend { $0.outputProtection = .unprotected }
+      XCTAssertEqual(
+        queue.present(
+          .texture(protected), deadline: 9, now: 1, context: context, textures: &textures),
+        .refused(.outputProtection))
+      XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0)
+      XCTAssertFalse(textures.inUse(protected), "a refused frame retained its source")
+      XCTAssertEqual(queue.event.reserved, 0, "a refused frame reserved a timeline point")
+
+      for state in [KMetalOutputProtection.disconnected, .authenticating, .protected(level: 1)] {
+        queue.withBackend { $0.outputProtection = state }
+        XCTAssertEqual(
+          queue.present(
+            .texture(protected), deadline: 9, now: 1, context: context, textures: &textures,
+            minimumProtectionLevel: 2),
+          .refused(.outputProtection))
+      }
+      queue.withBackend { $0.outputProtection = .protected(level: 0) }
+      XCTAssertEqual(
+        queue.present(
+          .texture(protected), deadline: 9, now: 1, context: context, textures: &textures),
+        .refused(.outputProtection))
+
+      queue.withBackend { $0.outputProtection = .protected(level: 2) }
+      guard
+        let unprotectedAuthority = KMetalContext(
+          process: context.process, adapter: context.adapter, id: context.id,
+          epoch: context.epoch, operations: KMetalOperation.render)
+      else { return XCTFail() }
+      XCTAssertEqual(
+        queue.present(
+          .texture(protected), deadline: 9, now: 1, context: unprotectedAuthority,
+          textures: &textures),
+        .refused(.missingOperationClass))
+
+      guard
+        case .submitted = queue.present(
+          .texture(protected), deadline: 9, now: 1, context: context, textures: &textures,
+          minimumProtectionLevel: 2)
+      else { return XCTFail("the end-to-end protected path was refused") }
+      XCTAssertEqual(queue.withBackend { $0.submitted }, [.binding(9)])
+    }
+  }
+
+  func testAQueuedProtectedFrameFailsExplicitlyWhenProtectionDropsBeforePublication() {
+    var backend = ScriptedBackend()
+    backend.outputProtection = .protected(level: 2)
+    scripted(
+      backend, textureCapacity: 4,
+      operations: KMetalOperation.render | KMetalOperation.protected
+    ) { queue, context, textures in
+      guard
+        let protected = textures.create(
+          context: context, binding: 9, width: 4, height: 4, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.presentSource | KMetalTextureUsage.protected)
+      else { return XCTFail("a protected texture was not admitted") }
+      XCTAssertNil(queue.wait(on: KMetalTimelinePoint(timeline: 4, value: 9), context: context))
+      guard
+        case .submitted(let frame) = queue.present(
+          .texture(protected), deadline: 9, now: 1, context: context, textures: &textures,
+          minimumProtectionLevel: 2)
+      else { return XCTFail() }
+      XCTAssertTrue(textures.inUse(protected))
+
+      queue.withBackend { $0.outputProtection = .unprotected }
+      XCTAssertEqual(
+        queue.service(textures: &textures, reached: { _ in true }, signal: { _ in }),
+        .protectionFailed(frame))
+      XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0, "the device saw protected content")
+      XCTAssertEqual(queue.event.outcome(of: frame.signalValue), .failed)
+      XCTAssertFalse(textures.inUse(protected), "memory never submitted stayed pinned")
+      XCTAssertFalse(queue.isLost, "a content protection failure poisoned the transport")
+      XCTAssertTrue(queue.drawableAvailable)
+
+      guard
+        case .submitted(let clear) = queue.present(
+          .clear(0), deadline: 9, now: 2, context: context, textures: &textures)
+      else { return XCTFail("the queue did not accept later unprotected work") }
+      XCTAssertNotEqual(clear.signalValue, frame.signalValue)
+    }
+  }
+
+  func testAQueuedProtectedFrameIsRecheckedAndPublishedWhileProtectionHolds() {
+    var backend = ScriptedBackend()
+    backend.outputProtection = .protected(level: 3)
+    scripted(
+      backend, textureCapacity: 4,
+      operations: KMetalOperation.render | KMetalOperation.protected
+    ) { queue, context, textures in
+      guard
+        let protected = textures.create(
+          context: context, binding: 9, width: 4, height: 4, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.presentSource | KMetalTextureUsage.protected)
+      else { return XCTFail("a protected texture was not admitted") }
+      XCTAssertNil(queue.wait(on: KMetalTimelinePoint(timeline: 4, value: 9), context: context))
+      guard
+        case .submitted(let frame) = queue.present(
+          .texture(protected), deadline: 9, now: 1, context: context, textures: &textures,
+          minimumProtectionLevel: 2)
+      else { return XCTFail() }
+      queue.withBackend { $0.outputProtection = .protected(level: 3) }
+      guard
+        case .deferredPublication(let published) = queue.service(
+          textures: &textures, reached: { _ in true }, signal: { _ in })
+      else { return XCTFail("a still-protected frame was not published") }
+      XCTAssertEqual(published.signalValue, frame.signalValue)
+      XCTAssertEqual(queue.withBackend { $0.submitted }, [.binding(9)])
     }
   }
 }

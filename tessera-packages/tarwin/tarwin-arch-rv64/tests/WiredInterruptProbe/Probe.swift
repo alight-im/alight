@@ -10,8 +10,11 @@
 // and is claimed with the production stopei primitive. Source 2 deliberately
 // owns identity 65 and source 1 identity 66: injecting source 1 first proves
 // that priority follows the architectural identity order rather than the
-// injection order. The probe then holds identity 66 behind the file's
-// priority threshold and finally takes the clock's delegated level interrupt.
+// injection order. Before enabling external interrupts the probe uses genmsi
+// exactly as the architecture's ordering evidence: Busy clears after the
+// extempore MSI leaves the APLIC, and its dedicated identity then becomes pending in this
+// file. The probe then holds identity 66 behind the file's priority threshold
+// and finally takes the clock's delegated level interrupt.
 //
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number printed by Boot.S as two letters ('a' is 0): the high and
@@ -43,6 +46,7 @@ let rtcSource: UInt32 = 11
 let lowEdgeIdentity: UInt32 = 65
 let highEdgeIdentity: UInt32 = 66
 let rtcIdentity: UInt32 = 67
+let synchronizationIdentity: UInt32 = 68
 
 nonisolated(unsafe) var externalTraps: UInt64 = 0
 nonisolated(unsafe) var claimCount: UInt64 = 0
@@ -148,6 +152,14 @@ func fileThreshold() -> UInt64 {
   guard let value = rvIMSICReadIndirect(select: RvIMSIC.thresholdSelect)
   else { fail(0x1a) }
   return value
+}
+
+func clearFilePending(_ identity: UInt32) -> Bool {
+  guard let select = RvIMSIC.pendingSelect(for: identity),
+    let bit = RvIMSIC.bit(for: identity),
+    let current = rvIMSICReadIndirect(select: select)
+  else { return false }
+  return rvIMSICWriteIndirect(select: select, value: current & ~bit)
 }
 
 /// Clear the dedicated file, then let the production kernel-IPI installation
@@ -375,10 +387,37 @@ func checkPriorityThreshold() -> UInt64 {
   return 0
 }
 
+/// genmsi is the APLIC's ordering evidence: the command leaves the domain,
+/// Busy clears when the extempore MSI has been emitted, and exactly that
+/// message's identity then becomes pending in the supervisor interrupt file.
+/// Supervisor external interrupts stay masked here, so the pending bit itself
+/// is the architectural arrival evidence. This one-hart probe is the domain's
+/// only genmsi user, so the production mutual-exclusion lock has nothing to
+/// exclude here.
+func checkGenerateMSISynchronization() -> UInt64 {
+  resetEvidence()
+  guard clearFilePending(synchronizationIdentity), !filePending(synchronizationIdentity),
+    let command = RvAPLICGenerateMSI.value(hartIndex: 0, identity: synchronizationIdentity)
+  else { return 0x30 }
+  aplicWrite(RvAPLICRegister.generateMSI, command)
+  guard spinUntil(patience, {
+    !RvAPLICGenerateMSI.isBusy(aplicRead(RvAPLICRegister.generateMSI))
+  }) else { return 0x31 }
+  let completion = aplicRead(RvAPLICRegister.generateMSI)
+  guard spinUntil(patience, { filePending(synchronizationIdentity) }) else { return 0x32 }
+  guard externalTraps == 0, claimCount == 0,
+    RvAPLICGenerateMSI.hartIndex(of: completion) == 0,
+    RvAPLICGenerateMSI.identity(of: completion) == synchronizationIdentity,
+    clearFilePending(synchronizationIdentity), !filePending(synchronizationIdentity)
+  else { return 0x33 }
+  return 0
+}
+
 /// The clock is wired to the machine domain and reaches this child domain
 /// only because firmware delegated source 11 and programmed its MSI address.
-/// Its high level must become identity 67 in the same supervisor file, and
-/// servicing the device must lower the line again.
+/// Its high level is asserted before the source is unmasked, so only the
+/// architecture's setipnum resampling can preserve that assertion; servicing
+/// the device must then lower the line again.
 func checkRTCLevelRoute() -> UInt64 {
   resetEvidence()
   let route = rtcRoute()
@@ -386,8 +425,10 @@ func checkRTCLevelRoute() -> UInt64 {
   serviceRTC()
   clearSourcePending(rtcSource)
   setFileIdentity(rtcIdentity, enabled: true)
-  route.unmask(write: aplicWrite)
   armDueRTCAlarm()
+  guard spinUntil(patience, { route.rectifiedInput(read: aplicRead) }) else { return 0x74 }
+  clearSourcePending(rtcSource)
+  route.unmask(write: aplicWrite)
 
   guard spinUntil(patience, { rtcClaims != 0 }) else { return 0x70 }
   guard claimOrder & 0xff == UInt64(rtcIdentity) else { return 0x71 }
@@ -414,10 +455,13 @@ func main() -> UInt64 {
   guard prepareInterruptFile() else { return 0x03 }
   guard configureRoutes() else { return 0x04 }
 
+  var result = checkGenerateMSISynchronization()
+  guard result == 0 else { return result }
+
   rv64EnableInterruptSources(Rv64InterruptEnable.external)
   rv64UnmaskInterrupts()
 
-  var result = checkFileEnableBit()
+  result = checkFileEnableBit()
   guard result == 0 else { return result }
   result = checkPriorityOrder()
   guard result == 0 else { return result }

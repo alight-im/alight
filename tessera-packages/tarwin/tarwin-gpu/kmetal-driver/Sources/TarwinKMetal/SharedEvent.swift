@@ -95,6 +95,8 @@ public struct KMetalExportedPresentation<
 
   public var width: UInt32 { base.width }
   public var height: UInt32 { base.height }
+  public var sourceRequirement: KMetalTextureRequirement? { base.sourceRequirement }
+  public var outputProtection: KMetalOutputProtection { base.outputProtection }
   public mutating func submit(
     process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
   ) -> KMetalBackendSubmission {

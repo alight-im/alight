@@ -42,6 +42,14 @@ public struct UsbCcidFunction: Equatable, Sendable {
   /// dwMaxCCIDMessageLength: header and data of the longest message.
   public let maxMessageBytes: Int
   public let level: UsbCcidExchangeLevel
+  /// bPINSupport: the reader's keypad carries PIN verification.
+  public let pinVerification: Bool
+  /// bPINSupport: the reader's keypad carries PIN modification.
+  public let pinModification: Bool
+  /// wLcdLayout: lines and characters of the reader's message display,
+  /// zero when it has none.
+  public let lcdLines: Int
+  public let lcdColumns: Int
 
   public static let interfaceClass: UInt8 = 0x0b
   static let classDescriptor: UInt8 = 0x21
@@ -100,6 +108,11 @@ public struct UsbCcidFunction: Equatable, Sendable {
     maxIFSD = Int(min(word(28), 254))
     features = word(40)
     maxMessageBytes = Int(min(word(44), 1 << 20))
+    pinVerification = bytes[52] & 1 != 0
+    pinModification = bytes[52] & 2 != 0
+    // wLcdLayout is a little-endian word of (lines << 8) | columns.
+    lcdLines = Int(bytes[51])
+    lcdColumns = Int(bytes[50])
     switch features & 0x0007_0000 {
     case 0: level = .character
     case 0x0001_0000: level = .tpdu
@@ -160,7 +173,7 @@ public struct UsbCcidMessage: Equatable, Sendable {
   public enum Kind: UInt8, Sendable {
     // Host to reader.
     case setParameters = 0x61, powerOn = 0x62, powerOff = 0x63, getSlotStatus = 0x65
-    case getParameters = 0x6c, transferBlock = 0x6f, abort = 0x72
+    case getParameters = 0x6c, transferBlock = 0x6f, abort = 0x72, secure = 0x69
     // Reader to host.
     case dataBlock = 0x80, slotStatus = 0x81, parameters = 0x82
   }

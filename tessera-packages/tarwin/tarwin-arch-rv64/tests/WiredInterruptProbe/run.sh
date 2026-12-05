@@ -5,8 +5,8 @@
 # through the machine domain and delegated by firmware, are delivered as
 # messages to the hart's real supervisor interrupt file, arrive through the
 # package's production trap entry and are claimed through the production
-# stopei primitive, with exact priority-order, threshold and enable-bit
-# behavior. See Firmware.S, Boot.S and Probe.swift.
+# stopei primitive, with exact genmsi synchronization, priority-order,
+# threshold and enable-bit behavior. See Firmware.S, Boot.S and Probe.swift.
 #
 # The hart must implement the AIA state-enables, which QEMU has when the
 # CPU is asked for them; the machine's interrupt controller and interrupt
@@ -62,4 +62,4 @@ if grep -Fq 'FAIL ' "$out/qemu.log"; then
   exit 1
 fi
 
-echo "rv64 wired interrupt: edge injection, priority order, threshold, enable masking and the real-time-clock wire passed"
+echo "rv64 wired interrupt: genmsi synchronization, edge injection, priority order, threshold, enable masking and the real-time-clock wire passed"
