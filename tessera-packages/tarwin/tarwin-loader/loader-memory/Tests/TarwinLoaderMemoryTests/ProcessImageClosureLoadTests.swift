@@ -772,6 +772,50 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertTrue(harness.provider.events.isEmpty)
   }
 
+  func testADuplicatedOrderStepIsInvalidBeforeAnyPlacement() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let order = [
+      LoaderImageLoadStep(image: 0, reuseExisting: false),
+      LoaderImageLoadStep(image: 0, reuseExisting: false),
+    ]
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    let (result, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: order,
+      starts: opened.starts, modules: &modules)
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertEqual(installer.openCount, 2)
+    installer.close(opened.slots[0])
+    installer.close(opened.slots[1])
+  }
+
+  func testMalformedResolutionStartsAreInvalidBeforeAnyPlacement() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    let (result, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: [0, 0], modules: &modules)
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertEqual(installer.openCount, 2)
+    installer.close(opened.slots[0])
+    installer.close(opened.slots[1])
+  }
+
   func testAReusedStepWithASlotIsInvalid() throws {
     guard let harness = Harness() else { throw XCTSkip("harness does not build") }
     var installer = harness.installer()

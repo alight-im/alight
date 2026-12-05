@@ -22,14 +22,45 @@ import TarwinLoaderLinking
 // closed exactly once. Images the plan marked as already loaded are the
 // process's own modules: they are neither placed, installed nor closed.
 
+private func closureInstallExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<UInt>? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0..<0 }
+  guard let base else { return nil }
+  let start = UInt(bitPattern: base)
+  guard UInt(bytes) <= UInt.max - start else { return nil }
+  return start..<(start + UInt(bytes))
+}
+
+private func closureInstallTypedExtent<T>(_ buffer: UnsafeBufferPointer<T>) -> Range<UInt>? {
+  guard buffer.count <= Int.max / MemoryLayout<T>.stride else { return nil }
+  return closureInstallExtent(
+    UnsafeRawPointer(buffer.baseAddress), buffer.count * MemoryLayout<T>.stride)
+}
+
+private func closureInstallMutableTypedExtent<T>(
+  _ buffer: UnsafeMutableBufferPointer<T>
+) -> Range<UInt>? {
+  closureInstallTypedExtent(UnsafeBufferPointer(buffer))
+}
+
+private func closureInstallRawExtent(_ buffer: UnsafeRawBufferPointer) -> Range<UInt>? {
+  closureInstallExtent(buffer.baseAddress, buffer.count)
+}
+
+private func closureInstallSeparate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> Bool {
+  guard let left, let right else { return false }
+  return !left.overlaps(right)
+}
+
 /// What installing one closure batch came to.
 public enum ProcessImageClosureInstall: Equatable {
   /// Every image of the closure is installed; `installed` holds each
   /// image's evidence at its closure index (nil for a reused module).
   case installed
-  /// Inputs disagree: counts, a reused step with a slot, a new step without
-  /// an open uninstalled image, or evidence that is not the slot image's.
-  /// Nothing was touched.
+  /// Inputs disagree: counts or ordering, resolution storage that is
+  /// malformed or overlaps what the batch reads and writes, a reused step
+  /// with a slot, a new step without an open uninstalled image, or evidence
+  /// that is not the slot image's. Nothing was touched.
   case invalid
   /// The process's address space had no room for the image. Nothing of the
   /// closure remains in the process.
@@ -57,7 +88,13 @@ extension ProcessImageMemoryInstaller {
   /// over the same indexing. `addresses`, `handles` and `orderMarks` are
   /// the pinned flat resolution storage `resolveLinkClosure` specifies, and
   /// `modules` the process's module table. `installed`, parallel to
-  /// `images`, receives each image's install evidence on success.
+  /// `images`, receives each image's install evidence on success. All
+  /// caller-pinned storage the batch writes — the image records, flat import
+  /// words, handles, order marks and install evidence — must be disjoint
+  /// from one another and from the slot, order, start, file, record and
+  /// module-name input extents. Ownership is proved before the first
+  /// placement, so malformed storage cannot turn a refused batch into a
+  /// partial one.
   ///
   /// On `.invalid` nothing was touched. On every other refusal the batch
   /// is rolled back completely: installed images removed newest first, the
@@ -77,9 +114,71 @@ extension ProcessImageMemoryInstaller {
     installed: UnsafeMutableBufferPointer<ProcessImageInstalled?>
   ) -> ProcessImageClosureInstall {
     let count = images.count
-    guard count > 0, slots.count == count, order.count == count,
-      installed.count == count, handles.count == count, orderMarks.count == count
+    guard count > 0, count <= Int(UInt32.max), slots.count == count, order.count == count,
+      installed.count == count, handles.count == count, orderMarks.count == count,
+      addresses.starts.count == count + 1, addresses.starts[0] == 0,
+      addresses.starts[count] == UInt64(addresses.words.count)
     else { return .invalid }
+    for at in 0..<count {
+      guard addresses.starts[at] <= addresses.starts[at + 1] else { return .invalid }
+    }
+
+    // Resolution reproves its own storage contract when it runs, but the
+    // batch writes bases and draws placements before then. Prove the whole
+    // ownership contract first: no output may rewrite the order, slots or
+    // starts being read, the image records whose bases are written, the
+    // immutable image evidence, or another output. `installed` is part of
+    // that proof even though resolution never sees it: clearing it must not
+    // be able to overwrite an import address before the installs read it.
+    guard
+      let imagesExtent = closureInstallMutableTypedExtent(images),
+      let slotsExtent = closureInstallTypedExtent(slots),
+      let orderExtent = closureInstallTypedExtent(order),
+      let startsExtent = closureInstallTypedExtent(addresses.starts),
+      let wordsExtent = closureInstallMutableTypedExtent(addresses.words),
+      let handlesExtent = closureInstallMutableTypedExtent(handles),
+      let marksExtent = closureInstallMutableTypedExtent(orderMarks),
+      let installedExtent = closureInstallMutableTypedExtent(installed)
+    else { return .invalid }
+
+    func outputSeparate(from input: Range<UInt>?) -> Bool {
+      closureInstallSeparate(input, imagesExtent)
+        && closureInstallSeparate(input, wordsExtent)
+        && closureInstallSeparate(input, handlesExtent)
+        && closureInstallSeparate(input, marksExtent)
+        && closureInstallSeparate(input, installedExtent)
+    }
+    guard outputSeparate(from: slotsExtent), outputSeparate(from: orderExtent),
+      outputSeparate(from: startsExtent),
+      closureInstallSeparate(imagesExtent, wordsExtent),
+      closureInstallSeparate(imagesExtent, handlesExtent),
+      closureInstallSeparate(imagesExtent, marksExtent),
+      closureInstallSeparate(imagesExtent, installedExtent),
+      closureInstallSeparate(wordsExtent, handlesExtent),
+      closureInstallSeparate(wordsExtent, marksExtent),
+      closureInstallSeparate(wordsExtent, installedExtent),
+      closureInstallSeparate(handlesExtent, marksExtent),
+      closureInstallSeparate(handlesExtent, installedExtent),
+      closureInstallSeparate(marksExtent, installedExtent)
+    else { return .invalid }
+
+    for image in images {
+      guard outputSeparate(from: closureInstallRawExtent(image.validated.file)),
+        outputSeparate(from: closureInstallRawExtent(image.validated.section)),
+        outputSeparate(from: closureInstallRawExtent(image.name))
+      else { return .invalid }
+    }
+
+    // Placements are drawn before resolution, so the order must be proved
+    // to be a permutation here rather than by resolution after a malformed
+    // duplicate has already consumed a placement. `orderMarks` is scratch;
+    // resolution reinitializes it for its own proof.
+    for at in 0..<count { orderMarks[at] = 0 }
+    for step in order {
+      let index = Int(step.image)
+      guard index < count, orderMarks[index] == 0 else { return .invalid }
+      orderMarks[index] = 1
+    }
 
     // Every step must name one closure image exactly as the batch expects:
     // a reused module has no slot, and every other image is open,

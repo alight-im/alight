@@ -54,6 +54,10 @@ final class PS2Core: Sendable {
     var phase = Phase.running
     var first: Device?
     var second: Device?
+    var mux0: Device?
+    var mux1: Device?
+    var mux2: Device?
+    var mux3: Device?
     var epochs: UInt64 = 0
     var wake = Set(PS2Port.allCases)
     /// Interrupts taken while suspended; completed once resumed.
@@ -64,12 +68,20 @@ final class PS2Core: Sendable {
       switch port {
       case .first: first.take()
       case .second: second.take()
+      case .mux0: mux0.take()
+      case .mux1: mux1.take()
+      case .mux2: mux2.take()
+      case .mux3: mux3.take()
       }
     }
     mutating func put(_ port: PS2Port, _ device: consuming Device) {
       switch port {
       case .first: first = consume device
       case .second: second = consume device
+      case .mux0: mux0 = consume device
+      case .mux1: mux1 = consume device
+      case .mux2: mux2 = consume device
+      case .mux3: mux3 = consume device
       }
     }
   }
@@ -196,7 +208,17 @@ final class PS2Core: Sendable {
       guard state.phase == .running else {
         return .failure(.invalidRequest("driver is not running"))
       }
-      let result = state.controller.suspend(wake: state.wake.intersection(listening))
+      // `listening` is physical interrupts. Every multiplexed auxiliary port
+      // shares the second port's interrupt. Arming that physical port arms
+      // the logical devices behind it; an arm may also name one logical port.
+      var armed = state.wake.intersection(listening)
+      if listening.contains(.second) {
+        armed.formUnion(state.wake.filter { $0.muxIndex != nil })
+        if state.wake.contains(.second) {
+          armed.formUnion([.mux0, .mux1, .mux2, .mux3])
+        }
+      }
+      let result = state.controller.suspend(wake: armed)
       if case .success = result { state.phase = .suspended }
       return result
     }
@@ -397,7 +419,7 @@ public final class PS2ControllerDriver: Driver {
     case .success(let granted): block = granted
     }
     var interrupts: [PS2Port: InterruptSource] = [:]
-    for port in PS2Port.allCases {
+    for port in PS2Port.physical {
       switch environment.interrupt(slot, port: port) {
       case .failure(let error): return .failure(error)
       case .success(let source): interrupts[port] = source
@@ -408,13 +430,15 @@ public final class PS2ControllerDriver: Driver {
     }
     // Bringing the controller up tests it, finds the devices and leaves
     // them reporting; whatever an earlier instance left is overwritten.
+    let environment = self.environment
     let core: PS2Core
     do throws(DriverError) {
       core = PS2Core(
         environment: environment, context: context,
         controller: try I8042Controller(
           ports: block.ports, delay: environment.delay(), dataPort: block.dataPort,
-          commandPort: block.commandPort))
+          commandPort: block.commandPort,
+          timestampNanoseconds: { environment.timestampNanoseconds() }))
     } catch { return .failure(error) }
     running.withLock { $0 = Running(core: core, interrupts: interrupts) }
     for (port, interrupt) in interrupts {

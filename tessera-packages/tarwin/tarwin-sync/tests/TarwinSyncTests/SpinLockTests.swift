@@ -10,6 +10,19 @@ private final class Guarded: @unchecked Sendable {
   var counter = 0
 }
 
+private final class FairnessProbe: @unchecked Sendable {
+  let lock = KernelSpinLock()
+  // Written only under `lock`; the test reads it after both workers finish.
+  var order: [Int] = []
+}
+
+private func ticketNextReaches(_ lock: borrowing KernelSpinLock, _ ticket: UInt64) -> Bool {
+  for _ in 0..<1_000_000 {
+    if lock.ticketSnapshot.next == ticket { return true }
+  }
+  return false
+}
+
 final class SpinLockTests: XCTestCase {
   func testContendingThreadsNeverLoseAnUpdate() {
     let shared = Guarded()
@@ -37,6 +50,32 @@ final class SpinLockTests: XCTestCase {
     lock.unlock()
     XCTAssertTrue(lock.tryLock())
     lock.unlock()
+  }
+
+  func testWaitingAcquisitionIsFIFO() {
+    let probe = FairnessProbe()
+    let group = DispatchGroup()
+    probe.lock.lock()
+    var held = true
+    defer { if held { probe.lock.unlock() } }
+
+    DispatchQueue.global().async(group: group) {
+      probe.lock.lock()
+      probe.order.append(0)
+      probe.lock.unlock()
+    }
+    XCTAssertTrue(ticketNextReaches(probe.lock, 2))
+    DispatchQueue.global().async(group: group) {
+      probe.lock.lock()
+      probe.order.append(1)
+      probe.lock.unlock()
+    }
+    XCTAssertTrue(ticketNextReaches(probe.lock, 3))
+
+    probe.lock.unlock()
+    held = false
+    group.wait()
+    XCTAssertEqual(probe.order, [0, 1])
   }
 
   func testInterruptMaskingBracketsTheCriticalSection() {

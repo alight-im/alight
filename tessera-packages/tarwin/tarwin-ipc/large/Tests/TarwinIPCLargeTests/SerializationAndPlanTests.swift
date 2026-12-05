@@ -85,6 +85,8 @@ private struct ProbeBlockingCaller: BlockingChannelCallCaller {
   var parks = 0
   var ends = 0
   var parkSawUnserialized = false
+  var seenParameters: ChannelCallParameters?
+  var seenDeadline: UInt64?
 
   mutating func authorizeChannel(_ name: UInt64) -> UInt32 { 0 }
 
@@ -92,6 +94,8 @@ private struct ProbeBlockingCaller: BlockingChannelCallCaller {
     channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
   ) -> BlockingCallStart {
     starts += 1
+    seenParameters = parameters
+    seenDeadline = deadline
     return start
   }
 
@@ -202,6 +206,31 @@ private struct ProbeUserInput: ChannelUserInput {
     names: Range<UInt64>, bytes: Range<UInt64>?,
     _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
   ) -> CallResult? { nil }
+}
+
+private struct CopyingUserInput: ChannelUserInput {
+  var words: [UInt64: UInt64]
+  var captures = 0
+  var range: Range<UInt64> = 4096..<8192
+  var userRange: Range<UInt64> { range }
+
+  mutating func withCaptured(
+    names: Range<UInt64>, bytes: Range<UInt64>?,
+    _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
+  ) -> CallResult? {
+    captures += 1
+    guard names.lowerBound >= userRange.lowerBound,
+      names.upperBound <= userRange.upperBound, names.count % 8 == 0
+    else { return nil }
+    var copy: [UInt64] = []
+    var address = names.lowerBound
+    while address < names.upperBound {
+      guard let word = words[address] else { return nil }
+      copy.append(word)
+      address += 8
+    }
+    return copy.withUnsafeBufferPointer { body($0, nil) }
+  }
 }
 
 private struct ProbeUserOutput: ChannelUserOutput {
@@ -494,6 +523,69 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(
       largeMessageWritePlan(address: 8193, byteCount: 16 * 1024, pageSize: 4096),
       .channelCopy(byteCount: 16 * 1024))
+  }
+
+  func testDispatchCopiesChannelCallArgumentTailIntoLargeProvider() {
+    let witness = SerializationWitness()
+    let tail: UInt64 = 6144
+    let input = CopyingUserInput(words: [
+      tail: 0,
+      tail + 8: 0,
+      tail + 16: UInt64.max,
+      tail + 24: 0,
+      tail + 32: 0,
+    ])
+    let transfers = ProbeTransfers()
+    let write = ChannelWriteCalls(
+      space: ProbeChannelNamespace(), memory: input,
+      lifecycle: ProbeLifecycle(), transfers: transfers)
+    let receive = LargeChannelReceiveCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserOutput(), transfers: transfers)
+    let bytes = LargeChannelCalls(write: write, receive: receive, serialization: witness)
+    var provider = LargeIPCCalls(
+      bytes: bytes, asynchronous: ProbeAsyncCaller(), blocking: ProbeBlockingCaller(),
+      serialization: witness)
+    let registers = CallRegisters(1, 4096, 24, 0, 0, 4224, 128, tail)
+    var scratch = [UInt64](repeating: 0, count: 12)
+
+    let outcome = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .aarch64, savedPC: 0x1004, libraryCode: 0x1000..<0x1010,
+        userRange: 4096..<8192, number: TarwinCall.channelCall,
+        registers: registers, scratch: storage, provider: &provider)
+    }
+
+    guard case .returned(let result) = outcome else { return XCTFail("the call returns") }
+    XCTAssertEqual(result.status, syscallStatus(23, 1))
+    XCTAssertEqual(provider.blocking.starts, 1)
+    XCTAssertEqual(provider.blocking.seenDeadline, UInt64.max)
+    XCTAssertEqual(provider.blocking.seenParameters?.responseHandlesAddress, 0)
+    XCTAssertEqual(provider.blocking.seenParameters?.responseHandleCapacity, 0)
+    XCTAssertEqual(provider.bytes.write.memory.captures, 1)
+  }
+
+  func testChannelCallArgumentTailMayStartAtZeroWhenUserRangeDoes() {
+    let input = CopyingUserInput(
+      words: [0: 11, 8: 22, 16: 33, 24: 44, 32: 55], range: 0..<8192)
+    let transfers = ProbeTransfers()
+    let write = ChannelWriteCalls(
+      space: ProbeChannelNamespace(), memory: input,
+      lifecycle: ProbeLifecycle(), transfers: transfers)
+    let receive = LargeChannelReceiveCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserOutput(), transfers: transfers)
+    let witness = SerializationWitness()
+    let bytes = LargeChannelCalls(write: write, receive: receive, serialization: witness)
+    var provider = LargeIPCCalls(
+      bytes: bytes, asynchronous: ProbeAsyncCaller(), blocking: ProbeBlockingCaller(),
+      serialization: witness)
+    var copiedWords = [UInt64](repeating: 0, count: 5)
+
+    let copied = copiedWords.withUnsafeMutableBufferPointer { storage in
+      provider.copyUserWords(from: 0, into: storage)
+    }
+
+    XCTAssertTrue(copied)
+    XCTAssertEqual(copiedWords, [11, 22, 33, 44, 55])
   }
 
   func testCombinedProviderSerializesBlockingStartAndPreservesContextMutation() {

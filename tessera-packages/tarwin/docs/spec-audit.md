@@ -1,4 +1,171 @@
 # Tarwin specification audit
+Round 132, first increment, at 16882: fold the Tarwin-affecting landed
+changes of 16851 to 16882. They are 16853 (DesignWare GPIO controllers
+gain ACPI port enumeration: device children directly below a known ACPI
+controller are read through their `_STA` state and `_DSD` device
+properties, `reg` selects the port, `ngpios` or `snps,nr-gpios` selects
+its width, an absent width is the full 32-line port, disabled children
+are absent from the line map, and a missing or malformed index, a
+duplicated index, a width outside 1...32 or a child that evaluates or
+decodes badly refuses the whole description rather than inventing lines;
+section 19), 16854 (the memory owner gained exact fault snapshots for
+the virtual fault director, recorded centrally as MM-245: one serialized
+lookup joins mapping extent and protection, guard classification, the
+live backing identity with shared aliases resolved, pager-lease facts,
+cache and tag evidence, large-page promotion evidence proved by the
+address space itself, and a mapping epoch advanced by every map, split,
+protection change or removal. Backing keys are exact per storage
+namespace — resident frame, compressed segment/serial/slot, swap slot
+plus generation nonce or pager lease token/address — while holes carry
+only deterministic per-object/page placeholder keys because they have no
+storage to hand off; numerically coincident identifiers of different
+storage systems never alias, reissued swap generations are distinct and
+copy-on-write aliases share one key; section 13), 16856 (the stage-two
+guest-entry matrix is wired into `platform-tests.sh`: the monitor boots
+in probe and kernel profiles on all three ISAs and in interrupt profiles
+on aarch64 and rv64, then the Intel VMX/EPT diagnostic runs under Bochs,
+with missing emulators, ROM images or Embedded Swift toolchain pieces
+reported as host-harness absence rather than hypervisor failure;
+sections 23 and 34), 16858 (`tarwin-image-bootsign` produces detached
+boot-set signatures without holding a private key: preparation streams
+the BLAKE3-256 of the complete TIRA archive and emits exactly the
+domain-separated 51-byte transcript both algorithms sign, attachment
+verifies the Ed25519 and ML-DSA-65 values as the consumer's hybrid proof
+over the exact canonical TSG1 envelope against the chain leaf keys,
+refuses malformed chains, wrong lengths and foreign signatures, and the
+result authenticates against independently enrolled roots and canonical
+revocations while tampering with one archive byte or duplicating a root
+is refused; sections 6 and 29), 16859 (hosted speculation and allocator
+conformance were repaired: installing a processor model takes effect at
+once on an online CPU not yet admitted, so pre-admission user branch
+training steers the kernel exactly until admission installs the train's
+model-specific clearing control, and `allocator.type-isolation` accounts
+for the per-CPU cache by allocating through the drain/refill bound until
+the quarantined same-type slot reappears instead of mistaking cached
+slots for a type-isolation failure; sections 14, 25 and 34), 16861
+(train publication validation became an exact namespace check before
+authentication: every entry must be a named train object or a
+well-formed `FROM-<base root>` edition directory, objects must be
+regular files rather than links or special files, foreign entries are
+rejected, and an edition directory admits only its six manifest,
+signature and image objects. Train-package verification also rejects
+overflowing indexed object sizes and proves the whole-package and
+per-object digests in one sequential pass over header, index and object
+bytes, with a trailer mismatch remaining package-digest evidence even
+when an attacker rewrote the trailer; sections 29 and 36), 16862 (the
+rv64 live-translation probe gained an Sv57 image beside Sv48: five-level
+kernel, transition and user roots are built by the same package code,
+the low-half user address has a nonzero index at every walk level and is
+outside what Sv48 can name, the boot hart enters the high image through the
+transition root, direct-map reachability, W^X, identity retirement,
+live user-table edits and ASID switching are checked on QEMU's walker,
+and a host QEMU without the sv57 CPU property reports the second run as
+absent harness rather than a translation failure; sections 5, 13 and
+34), 16863 (the port-backed block lifecycle is modelled on random
+workloads: submissions, publications, valid and forged replies,
+cancellations, in-order and out-of-order releases, restarts, removal and
+one-deep devices are interleaved against an independent model requiring
+terminal operations to drain in the order they became terminal, every
+submitted operation to produce exactly one completion packet with the
+cancelled/success/media/unsupported/removed result the lifecycle
+established, stale epochs never to complete, port credits never to leak
+and no live or already released operation to release again; section 20),
+16864 (the hosted kernel gate handles a stopped caller as its exact
+terminal edge: when the kernel accepts a process exit in the middle of
+a gated call, the dispatcher cancels the reply right instead of sending
+a resume the stopped thread can never run, reports `.stopped`, leaves
+the process gone and keeps unauthorized or mismatched trap evidence
+rejected; sections 8 and 11), 16865 (host-suite Swift tests are
+submitted through the machine-wide compile queue: `TARWIN_SWIFTQ` or a
+`swiftq` found on `PATH` is required, the runner invokes `swiftq run
+swift test --filter` rather than compiling directly, and a host without
+the queue records missing harness evidence instead of receiving
+permission to bypass it; section 34), 16867 (loader memory installs a
+validated dependency closure as one batch: every placement is drawn
+first, one atomic closure resolution binds imports at those fixed bases,
+installs run in dependency order, already loaded modules are never
+placed, installed or closed, and every refusal rolls the batch back —
+installations newest first, then resolution bindings, placements and
+exactly one close per image the batch opened — so a link, placement or
+install failure leaves nothing of the closure in the process; sections 7
+and 13), 16868 (mac-display defers scanout until blit completion: the
+drawable presentation is registered as a command-buffer completion
+handler before that buffer commits, never as an immediate or
+schedule-time Metal convenience presentation, a drawable reaches the
+window server only after its copy completed, and a failed copy never
+replaces the last intact frame; section 22), 16870 (x64 INIT-SIPI-SIPI
+processor startup is issued by real boot code, recorded centrally as
+BO-117: the transaction validates the encodable non-broadcast x2APIC
+identity and nonzero page-aligned below-1-MiB copied trampoline before
+any machine-visible write, publishes transition fields across a release
+fence, then issues exactly INIT, ten milliseconds, SIPI, two hundred
+microseconds and a second SIPI through architecture-supplied atomic
+x2APIC command and monotonic-delay primitives; the sequence returns
+after the second SIPI because processor-online evidence belongs to the
+one-shot startup controller, and validation failure changes no machine
+state or speculative retry; sections 5 and 6), 16871 (ACPI DesignWare
+GPIO decoding is isolated in the `PlatformGPIO` target over
+`PlatformDevices` and the GPIO package, keeping the core platform
+inventory target free of that controller-family dependency while the
+`_DSD` decoding behavior and tests remain the same; section 19), 16872
+(AArch64 nested stage-two translation is bridged into the hypervisor:
+`ArmNestedStageTwoView` is a live non-owning view over the serialized
+table arena, every lookup rewalks published memory rather than caching
+translations, byte offsets and read/write/execute permissions translate
+exactly, missing and permission outcomes stay distinct, corrupt leaf or
+table shapes fail closed as missing, read-write-execute and block-like
+or hardware-dirty forms outside the admitted stage-two format are not
+invented, and detach or reinstall is visible after the composition's
+invalidation; section 23), 16879 (`TarwinSync`'s sleeping locks gained
+interrupt-safe forms, recorded centrally as SY-042: mutex,
+reader-writer and sequence-lock operations that take their state gate
+mask interrupts immediately beforehand and restore the exact caller
+token only after release, donation, wake, ownership and odd/even
+publications remain inside the masked mutation edge, mutex adaptive
+spinning and lock-free readers stay unmasked because they take no gate,
+and timeout, cancellation, wake or ownership publication driven by a
+same-CPU interrupt can no longer spin on a gate held by the interrupted
+thread; section 15), 16881 (`platform-tests.sh` wires the orphaned
+freestanding compile gates: the tree-wide whole-kernel-module graph
+compiles in dependency order as no-allocation Embedded Swift for every
+target, the tvgpu presentation encoder/shared-memory transport, block
+scheduler/completion-port binding and native LibTessera surface compile
+against their real upstream modules, and missing swiftq, nice, clang,
+LLD or LLVM inspection tools are reported as host-harness absence;
+sections 8 and 34), and 16882 (device-tree PCI host enumeration composes
+IOMMU coverage into machine inventory, recorded centrally as DV-150: a
+`pci-host-ecam-generic` node is admitted only in the binding's exact
+device/cell shape with exact bus/domain fields and validated
+non-overlapping memory rows of `ranges`; a host without `iommu-map`
+affirmatively has no translation unit, a malformed or unresolvable map
+uncovers every function behind it, requesters translated to one stream
+identifier are aliases in one inseparable group, stream numbers are
+scoped to their translation unit, an uncovered requester has no group,
+and one uncovered member uncovers its whole hardware group so coverage
+failure can never become identity DMA or a slot for half an inseparable
+device; section 19).
+
+Sequences 16851, 16852, 16855, 16860, 16869, 16875, 16877 and 16880 are
+KiOS work with no Tarwin implementation change in their landed paths.
+Sequences 16857, 16866, 16876 and 16878 are release, package-map or
+release-automation documentation and scripting outside Tarwin
+implementation; 16874 is continuous-integration matrix validation.
+Sequence 16873 is this audit's own previous landing and has no
+implementation change. Sequences from 16883 remain unaudited. Run here:
+nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the implementation-decision
+repair is recorded below.
+
+Decision-log integrity repaired in this increment: BO-117 and SY-042 are
+copied from their package rows. MM-245 and DV-150 are recorded centrally
+from the implementation and package documentation because no separate
+package decision row exists. DV-149 is also recorded centrally now: its
+implementation landed at 16813 and was folded in round 130, but the
+decision itself was not copied into the train ledger then. The
+tarwin-time TS numbering collision recorded in round 122 and distinct
+colliding identifiers AR-045, RC-014, SY-001 and SY-028 still require
+implementer renumbering.
+
 Round 131, first increment, at 16850: fold the Tarwin-affecting landed
 changes of 16821 to 16850. They are 16821 (deep timer lanes and UTC timer
 queues gained interrupt-safe mutation-and-replan forms: each form masks

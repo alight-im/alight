@@ -24,6 +24,38 @@ public protocol PS2Delay: AnyObject {
 public enum PS2Port: UInt8, Sendable, CaseIterable {
   case first = 0
   case second = 1
+  /// The four auxiliary ports of a controller in active multiplexing mode.
+  /// They share the second port's interrupt; `second` is the unmultiplexed
+  /// auxiliary device.
+  case mux0 = 2
+  case mux1 = 3
+  case mux2 = 4
+  case mux3 = 5
+
+  /// The physical device ports, which are the ones with an interrupt of
+  /// their own. Multiplexed auxiliary ports share `second`.
+  public static let physical: [PS2Port] = [.first, .second]
+
+  /// Which multiplexed auxiliary port this is; nil outside multiplexing.
+  public var muxIndex: Int? {
+    switch self {
+    case .mux0: return 0
+    case .mux1: return 1
+    case .mux2: return 2
+    case .mux3: return 3
+    case .first, .second: return nil
+    }
+  }
+
+  /// The multiplexed auxiliary port of this number.
+  public static func mux(_ index: Int) -> PS2Port {
+    switch index {
+    case 0: return .mux0
+    case 1: return .mux1
+    case 2: return .mux2
+    default: return .mux3
+    }
+  }
 }
 
 /// What answered on a port.
@@ -48,10 +80,22 @@ public final class I8042Controller {
   private let delay: any PS2Delay
   private let dataPort: UInt16
   private let commandPort: UInt16
+  private let timestampNanoseconds: (@Sendable () -> UInt64)?
+  /// The most recent multiplexed input port and when its byte arrived. Some
+  /// controllers report a multiplexer error but leave the data byte intact;
+  /// within a short interval it belongs to that same port.
+  private var lastMuxInput: (index: Int, nanoseconds: UInt64)?
+  /// Loopback probe bytes are not device input and must not become the
+  /// error-byte quirk's previous input port.
+  private var probingLoopback = false
   /// Bytes that arrived while a command's answer was awaited.
   private var backlog: [(port: PS2Port, byte: UInt8)] = []
   private var configuration: UInt8 = 0
   private var hasSecondPort = false
+  /// Whether the auxiliary side is in active multiplexing mode, and the
+  /// version the multiplexer answered with.
+  public private(set) var multiplexed = false
+  public private(set) var muxVersion: UInt8?
   private var asleep = false
   /// The configuration byte written for sleep; a different one on resume
   /// means the controller was reset meanwhile.
@@ -63,14 +107,17 @@ public final class I8042Controller {
   var lights: UInt8 = 0
 
   /// `dataPort` and `commandPort` come from the device's firmware resources.
+  /// `timestampNanoseconds` is the monotonic time used for the multiplexed
+  /// error-byte quirk; without it such bytes are conservatively errors.
   public init(
     ports: any PS2PortBackend, delay: any PS2Delay, dataPort: UInt16 = 0x60,
-    commandPort: UInt16 = 0x64
+    commandPort: UInt16 = 0x64, timestampNanoseconds: (@Sendable () -> UInt64)? = nil
   ) throws(DriverError) {
     self.ports = ports
     self.delay = delay
     self.dataPort = dataPort
     self.commandPort = commandPort
+    self.timestampNanoseconds = timestampNanoseconds
     try start()
   }
 
@@ -106,8 +153,43 @@ public final class I8042Controller {
       let status = try status
       if status & 0x01 != 0 {
         let byte = try ports.load8(port: dataPort).get()
-        let port: PS2Port = status & 0x20 != 0 ? .second : .first
-        return (port, status & 0xc0 != 0 ? nil : byte)
+        let port: PS2Port
+        let damaged: Bool
+        if status & 0x20 == 0 {
+          port = .first
+          damaged = status & 0xc0 != 0
+        } else if multiplexed {
+          // In multiplexing mode the top two status bits are the auxiliary
+          // port number, not the legacy parity and timeout bits. A
+          // multiplexer error is bit 2. Bytes 0xfc through 0xff are the error
+          // itself; some controllers instead leave valid data in the byte,
+          // in which case it belongs to the port the multiplexer had just
+          // been delivering.
+          var index = Int(status >> 6) & 3
+          var muxDamaged = false
+          if status & 0x04 != 0 {
+            switch byte {
+            case 0xfc...0xff:
+              muxDamaged = true
+            default:
+              if let now = timestampNanoseconds?(), let lastMuxInput,
+                now >= lastMuxInput.nanoseconds,
+                now - lastMuxInput.nanoseconds < 100_000_000
+              {
+                index = lastMuxInput.index
+              } else {
+                muxDamaged = true
+              }
+            }
+          }
+          if !probingLoopback, let now = timestampNanoseconds?() { lastMuxInput = (index, now) }
+          port = .mux(index)
+          damaged = muxDamaged
+        } else {
+          port = .second
+          damaged = status & 0xc0 != 0
+        }
+        return (port, damaged ? nil : byte)
       }
       guard waited < microseconds else { return nil }
       delay.wait(microseconds: 1000)
@@ -131,8 +213,48 @@ public final class I8042Controller {
     throw .hardware(0, "keyboard controller never runs out of data")
   }
 
+  /// Sends one byte through the controller's auxiliary loopback command and
+  /// returns what came back. Bytes of a device that interrupted the probe are
+  /// kept for the normal input path.
+  private func loopbackAuxiliary(_ value: UInt8) throws(DriverError) -> UInt8? {
+    probingLoopback = true
+    defer { probingLoopback = false }
+    try command(0xd3, argument: value)
+    guard let (port, byte) = try take(within: PS2Limits.acknowledgeMicroseconds) else { return nil }
+    guard port != .first, let byte else {
+      keep(port, byte)
+      return nil
+    }
+    return byte
+  }
+
+  /// Runs the active-multiplexing mode probe. The controller loopback first
+  /// echoes two fixed bytes, then answers the third with the multiplexer
+  /// version instead of an echo; 0xac is a legacy-emulation artifact, not a
+  /// version. Nil means no multiplexer. `enable` selects the mode the probe
+  /// leaves behind when one answers.
+  private func probeMultiplexer(enable: Bool) throws(DriverError) -> UInt8? {
+    try flush()
+    guard try loopbackAuxiliary(0xf0) == 0xf0 else { return nil }
+    let mode: UInt8 = enable ? 0x56 : 0xf6
+    guard try loopbackAuxiliary(mode) == mode else { return nil }
+    let sentinel: UInt8 = enable ? 0xa4 : 0xa5
+    guard let version = try loopbackAuxiliary(sentinel), version != sentinel, version != 0xac
+    else { return nil }
+    return version
+  }
+
+  /// Sends one controller command to one multiplexed auxiliary port.
+  private func muxCommand(_ index: Int, _ commandByte: UInt8) throws(DriverError) {
+    try command(UInt8(0x90 + index))
+    try command(commandByte)
+  }
+
   private func start() throws(DriverError) {
-    // A bus with no controller on it reads as all ones.
+    // A bus with no controller on it reads as all ones. Bytes already taken
+    // out of it (what a device sent to wake the system, say) stay backlogged:
+    // this is also the controller-reset path of `resume`.
+    let heldBacklog = backlog
     guard try status != 0xff else { throw .deviceNotResponding }
     try command(0xad)
     try command(0xa7)
@@ -151,20 +273,42 @@ public final class I8042Controller {
     try command(0x20)
     hasSecondPort = try answer() & 0x20 == 0
     try command(0xa7)
+    multiplexed = false
+    muxVersion = nil
     var working: [PS2Port] = []
     try command(0xab)
     if try answer() == 0 { working.append(.first) }
     if hasSecondPort {
       try command(0xa9)
-      if try answer() == 0 { working.append(.second) }
+      if try answer() == 0 {
+        // A multiplexer hides the unmultiplexed auxiliary device behind
+        // four independently controlled ports. The probe leaves the
+        // controller in multiplexed mode; the global auxiliary enable below
+        // then gates the multiplexer as a whole.
+        if let version = try probeMultiplexer(enable: true) {
+          multiplexed = true
+          muxVersion = version
+          for index in 0..<4 {
+            try muxCommand(index, 0xa8)
+            working.append(.mux(index))
+          }
+          try command(0xa8)
+        } else {
+          working.append(.second)
+        }
+      }
     }
-    backlog = []
+    backlog = heldBacklog
     devices = [:]
     identities = [:]
     for port in working {
-      try command(port == .first ? 0xae : 0xa8)
+      switch port {
+      case .first: try command(0xae)
+      case .second: try command(0xa8)
+      case .mux0, .mux1, .mux2, .mux3: break
+      }
       do throws(DriverError) {
-        try bringUp(port)
+        try bringUp(port, preservingInput: true)
       } catch {
         // Nothing usable is plugged in; the port stays off until
         // something announces itself.
@@ -180,14 +324,28 @@ public final class I8042Controller {
   }
 
   /// Interrupts and clocks for the ports in `listening`; the rest are off.
+  /// In multiplexing mode the auxiliary bit gates the multiplexer as a
+  /// whole and each logical port has its own clock command.
   private func applyConfiguration(listening: Set<PS2Port>) throws(DriverError) {
+    let auxiliary = listening.contains(.second) || listening.contains { $0.muxIndex != nil }
     var value = configuration & ~0x33
     if listening.contains(.first) { value |= 0x01 } else { value |= 0x10 }
-    if listening.contains(.second) { value |= 0x02 } else { value |= 0x20 }
+    if auxiliary { value |= 0x02 } else { value |= 0x20 }
     try command(0x60, argument: value)
     sleeping = value
     try command(listening.contains(.first) ? 0xae : 0xad)
-    if hasSecondPort { try command(listening.contains(.second) ? 0xa8 : 0xa7) }
+    guard hasSecondPort else { return }
+    if multiplexed {
+      // The global disable reaches every muxed port. Enable exactly the
+      // logical ports that are to listen, then open the multiplexer itself.
+      try command(0xa7)
+      for index in 0..<4 {
+        try muxCommand(index, listening.contains(.mux(index)) ? 0xa8 : 0xa7)
+      }
+      if auxiliary { try command(0xa8) }
+    } else {
+      try command(auxiliary ? 0xa8 : 0xa7)
+    }
   }
 
   // MARK: Devices
@@ -206,7 +364,11 @@ public final class I8042Controller {
       while !acknowledged {
         guard attempts < 3 else { throw .deviceNotResponding }
         attempts += 1
-        if port == .second { try command(0xd4) }
+        if port == .second {
+          try command(0xd4)
+        } else if let index = port.muxIndex {
+          try command(UInt8(0x90 + index))
+        }
         try awaitInputEmpty()
         try ports.store8(port: dataPort, value: byte).get()
         var resend = false
@@ -251,9 +413,20 @@ public final class I8042Controller {
   }
 
   /// Resets and identifies whatever is on `port` and sets it reporting.
-  func bringUp(_ port: PS2Port) throws(DriverError) {
+  /// Input already taken from the controller is normally an old device's
+  /// and is dropped with it. `preservingInput` is for a wake or resume
+  /// reset: those bytes are still input and survive the reset noise cleanup.
+  func bringUp(_ port: PS2Port, preservingInput: Bool = false) throws(DriverError) {
     devices[port] = nil
     identities[port] = nil
+    var held: [(port: PS2Port, byte: UInt8)] = []
+    if preservingInput {
+      held = backlog.filter { $0.port == port }
+      backlog.removeAll { $0.port == port }
+    }
+    defer {
+      if preservingInput { backlog.insert(contentsOf: held, at: 0) }
+    }
     let test = try send(port, [0xff], expecting: 1, within: PS2Limits.resetMicroseconds)
     guard test.first == 0xaa else { throw .deviceNotResponding }
     // A mouse follows its test result with its identity; drop it and ask.
@@ -365,30 +538,49 @@ public final class I8042Controller {
         // The controller forgot what it was told: it was reset.
         try start()
       } else {
-        var listening: Set<PS2Port> = [.first]
-        if hasSecondPort { listening.insert(.second) }
-        try applyConfiguration(listening: listening)
-        for (port, kind) in before {
-          var kept = false
-          do throws(DriverError) {
-            switch kind {
-            case .keyboard:
-              kept = try send(port, [0xf0, 0x00], expecting: 1).first == 0x02
-              // Lights are not something a keyboard is asked about.
-              if kept { try send(port, [0xed, lights]) }
-            case .mouse:
-              // Asking for the identity stops a mouse reporting.
-              kept = try send(port, [0xf2], expecting: 1).first.map(UInt16.init) == identities[port]
-              if kept { try send(port, [0xf4]) }
-            }
-          } catch {
-            guard error == .deviceNotResponding else { throw error }
+        // The configuration cannot say whether the auxiliary side is still
+        // multiplexed. Re-run the mode probe while the ports are held off; a
+        // multiplexer that forgot its mode takes the whole controller through
+        // bring-up again rather than leave bytes routed to the wrong places.
+        var redetected = false
+        if multiplexed {
+          if let version = try probeMultiplexer(enable: true) {
+            muxVersion = version
+          } else {
+            try start()
+            redetected = true
           }
-          if !kept {
+        }
+        if !redetected {
+          var listening: Set<PS2Port> = [.first]
+          if multiplexed {
+            for index in 0..<4 { listening.insert(.mux(index)) }
+          } else if hasSecondPort {
+            listening.insert(.second)
+          }
+          try applyConfiguration(listening: listening)
+          for (port, kind) in before {
+            var kept = false
             do throws(DriverError) {
-              try bringUp(port)
+              switch kind {
+              case .keyboard:
+                kept = try send(port, [0xf0, 0x00], expecting: 1).first == 0x02
+                // Lights are not something a keyboard is asked about.
+                if kept { try send(port, [0xed, lights]) }
+              case .mouse:
+                // Asking for the identity stops a mouse reporting.
+                kept = try send(port, [0xf2], expecting: 1).first.map(UInt16.init) == identities[port]
+                if kept { try send(port, [0xf4]) }
+              }
             } catch {
-              guard error == .deviceNotResponding || isUnsupported(error) else { throw error }
+              guard error == .deviceNotResponding else { throw error }
+            }
+            if !kept {
+              do throws(DriverError) {
+                try bringUp(port, preservingInput: true)
+              } catch {
+                guard error == .deviceNotResponding || isUnsupported(error) else { throw error }
+              }
             }
           }
         }
