@@ -9,6 +9,15 @@ a partially consumed block is kept until its remaining bytes are delivered;
 output never depends on how callers split their fills. Do not copy generator
 storage, log seeds or expose its state.
 
+When the seed comes from tarwin-boot's exact-once ownership transfer, construct
+the generator with
+`KernelRandom.establish(policy:consumingBootSeed:hardware:source:generation:)`.
+That operation transcribes the seed words in their transferred byte order, erases
+the supplied owner before construction and erases its temporary byte copy on
+every path. A refused construction consumes the seed too: the boot has failed
+rather than earned a retry with the same machine secret. The zero owner left
+behind is refused, so consumption cannot seed a weak replacement generator.
+
 The platform serializes all access, calls `reseed` with new checked samples
 throughout operation (before the per-sample budget of 32,768 output blocks
 is exhausted), and supplies an independently trusted generation

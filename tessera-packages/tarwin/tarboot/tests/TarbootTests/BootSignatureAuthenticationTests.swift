@@ -11,9 +11,10 @@ final class BootSignatureAuthenticationTests: XCTestCase {
     func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
   }
 
-  /// Trusted instant inside the recorded fixture chain's validity window,
-  /// the same instant the W0 archive authorization test uses.
-  private let fixtureTime: Int64 = 1_795_237_613
+  /// Trusted instant inside the recorded fixture chain's validity window;
+  /// tests/regen-signed-boot-set.sh prints the window when it regenerates
+  /// the fixture.
+  private let fixtureTime: Int64 = 1_796_510_602
 
   private func fixtureData() throws -> (archive: Data, signature: Data) {
     let root = try XCTUnwrap(Bundle.module.resourceURL)

@@ -87,28 +87,87 @@ final class ConnectionTableTests: XCTestCase {
 
   func testObjectTableUsesOnlyCallerStorageAcrossAttach() {
     let capacity = 2
+    let layout = TcpConnectionLayout(
+      sendBudget: TcpConnection.outputByteCapacity, receiveBytes: 64,
+      scratchBytes: TcpConnection.maximumSegmentScratchBytes)!
     let wordCount = TcpConnectionObjectTable.storageWords(capacity: capacity)!
     let byteCount = TcpConnectionObjectTable.objectBytes(capacity: capacity)!
+    let slabWordCount = TcpConnectionObjectTable.slabWords(capacity: capacity, layout: layout)!
+    let slabByteCount = TcpConnectionObjectTable.slabBytes(capacity: capacity, layout: layout)!
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
     let objects = UnsafeMutableRawBufferPointer.allocate(
       byteCount: byteCount, alignment: MemoryLayout<TcpConnection>.alignment)
+    let slabWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: slabWordCount)
+    let slabBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: slabByteCount, alignment: 8)
     guard
       let formatted = TcpConnectionObjectTable(
-        formatting: objects, flowWords: words, capacity: capacity, key: (7, 9))
+        formatting: objects, slabWords: slabWords, slabBytes: slabBytes,
+        flowWords: words, capacity: capacity, layout: layout, key: (7, 9))
     else {
+      slabBytes.deallocate()
+      slabWords.deallocate()
       objects.deallocate()
       words.deallocate()
       return XCTFail("owner storage did not format")
     }
-    let first = formatted.insert(connection(port: 5000))!
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80, remotePort: 5000,
+      mtu: 1500)!
+    guard
+      let made = formatted.makeConnection(
+        path: path, initialSequence: 1000, receiveBytes: 64, retries: 1, control: .cubic)
+    else {
+      slabBytes.deallocate()
+      slabWords.deallocate()
+      objects.deallocate()
+      words.deallocate()
+      return XCTFail("uniform slot refused a fitting connection")
+    }
+    XCTAssertTrue(formatted.usesTableSlab(made))
+    let first = formatted.insert(consume made)!
     XCTAssertEqual(
-      TcpConnectionObjectTable(attaching: objects, flowWords: words)?.withConnection(first) {
+      TcpConnectionObjectTable(
+        attaching: objects, slabWords: slabWords, slabBytes: slabBytes,
+        flowWords: words, layout: layout)?.withConnection(first) {
         $0.state
       }, .idle)
     formatted.removeAll()
     XCTAssertEqual(formatted.count, 0)
+    slabBytes.deallocate()
+    slabWords.deallocate()
     objects.deallocate()
     words.deallocate()
+  }
+
+  func testUniformSlotRefusesOversizeCreationWithoutConsumingSlot() {
+    let table = ConnectionTable(capacity: 1, receiveBytes: 64)
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80, remotePort: 5000,
+      mtu: 1500)!
+    switch table.makeConnection(path: path, initialSequence: 1000, receiveBytes: 65, retries: 1) {
+    case .none:
+      break
+    case .some(let oversized):
+      _ = consume oversized
+      XCTFail("uniform slot accepted an oversize connection")
+    }
+    let tightScratch = ConnectionTable(capacity: 1, receiveBytes: 64, scratchBytes: 1)
+    switch tightScratch.makeConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 1) {
+    case .none:
+      break
+    case .some(let oversized):
+      _ = consume oversized
+      XCTFail("uniform slot accepted oversize emission scratch")
+    }
+    XCTAssertEqual(tightScratch.count, 0)
+    guard
+      let fitting = table.makeConnection(
+        path: path, initialSequence: 1000, receiveBytes: 64, retries: 1)
+    else { return XCTFail("uniform slot refused a fitting connection") }
+    XCTAssertTrue(table.usesTableSlab(fitting))
+    let fittingId = table.insert(consume fitting)
+    XCTAssertNotNil(fittingId)
+    XCTAssertEqual(table.count, 1)
   }
 
   func testMtuDifferenceDoesNotRekey() {

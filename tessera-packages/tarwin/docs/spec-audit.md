@@ -1,4 +1,183 @@
 # Tarwin specification audit
+Round 150, first increment, at 17542: fold the Tarwin-affecting landed
+changes of 17489 to 17542. They are 17489 (the residual lowercase
+aarch64 power-idle probe copies left by the earlier case normalization
+are removed, finishing the power-ports test-target normalization already
+represented in the canonical `Tests` tree; section 34), 17491 (PS/2
+resume redetection resets an Elantech touchpad before the magic knock,
+so rediscovery starts from the device's known reset state, and the
+version-4 pressure calculation combines its two nibbles under the
+intended precedence; section 19), 17492 (TRFS media
+gains byte-range volume windows and a synchronous fixed-sector adapter:
+sector media must expose a nonzero power-of-two sector size of at least
+512 bytes, whole sectors are written directly, partial edge sectors are
+read, merged and written back without changing the rest of the sector,
+and a failure ends the write with the medium treated as broken; section
+20), 17493 (USB4 power-down sleep is a live-hardware quiesce followed by
+a fresh-fabric resume: every tunnel in force is torn down at both ends
+while the routers are still reachable, control rings stop, driver-side
+ring, request and event facts are forgotten because they describe the
+old interface, interrupts while powerless complete without touching the
+absent hardware, and resume resets, reprograms and reenumerates the host
+interface while reapplying the live service policy; context-retaining
+idle and standby states keep the powered wake-source path; sections 19
+and 26), 17495 (LibTessera canonically produces the System event wire
+messages its decoder accepts: lifecycle, memory-pressure and
+terminate-soon events, handle-carrying grant-delivered and
+entitlement-changed events, grant revocation and expiry, validated fixed
+PowerInfo and RealtimeDetails records, network summaries with their
+canonical alignment, volume and locale changes with strict UTF-8 fields,
+and the remaining defined event forms, all with exact wire-format event
+flags and producer-side refusal of malformed inputs; sections 9 and 16),
+17497 (the aarch64 syscall-entry probe now executes an EL0 user program
+through the production vector entry on QEMU, captures and restores the
+complete scalar, vector, floating-point-control, stack, return-link and
+thread-register frame across a kernel floating-point bracket, preserves
+argument registers, and proves the four full-width result words written
+to frame x0 through x3 return to user mode in order, while a nonzero
+`svc` immediate reaches the syndrome unchanged; sections 5, 8 and 34),
+17498 (kernel heap establishment requires the exact-once boot-seed
+ownership transfer rather than mere entropy admission: while the
+composition still owns the seed there is no chain by which kernel
+randomness consumed it, so `establishHeap` refuses with
+`bootSeedNotTaken` before the ordering transition and a successful
+handout erases the composition copy and cannot repeat; sections 6, 7
+and 14), 17501 (System event decoding rejects a byte string whose final
+padding cannot be the padding of one whole aligned wire-format-v1
+message, even when the opaque payload itself is unknown; sections 9 and
+16), 17502 (work-interval boosts stay processor-local: validation is
+atomic over every member, each affected resident heart changes its own
+queue state, the caller settles only its own processor and the resident
+processor is notified to select again, so one CPU never switches another
+CPU's machine context from the caller's context; section 12), 17503
+(memory reclamation coldness is split by mechanism: compression-cold
+resident pages compress, while only coldest LZ4 blocks recompress and
+only coldest compressed blocks swap, with the production
+`ColdnessThresholds` composition mapping cold to compression and coldest
+to both later mechanisms rather than treating compression-cold memory as
+already eligible for every costlier rung; section 13), 17504
+(`SVMGuestCpu` is the AMD guest composition corresponding to the VMX
+run path: a full VMRUN loop over the real VMCB page carries the register
+bank, EVENTINJ injection, interrupted-event redelivery from EXITINTINFO,
+interrupt-window evaluation at every exit, in-kernel CPUID, APIC-page
+and kernel-MSR answers, CR4/CR8 policy, nested-fault MMIO decode through
+the VMCB decode assists, port I/O, hypercalls and paravirtual kicks,
+halt semantics, entry-failure quarantine and extended-register
+snapshot/restore; section 23), 17505 (the remote debug stub advertises
+`vContSupported+` and implements the bounded all-stop subset of `vCont`:
+`c` resumes the machine, `s` names at most one processor to step, thread
+zero is the composition choice, and action lists, all-thread stepping
+and per-thread continue actions are unsupported rather than approximated;
+section 28), 17507 (KMetal presentation queues order timeline waits and
+signals around serial frames: operations resolve only driver-authenticated
+timeline identities, recording moves nothing, a frame submitted before
+its ordered operations pass is retained without device visibility or a
+matching serial, waits are answered from driver-owned coherent evidence,
+signals deliver exactly once in submission order, deferred publication
+acquires the serial completion evidence can match, operations after the
+frame in flight wait for GPU completion or failure, full-ring publication
+is definite non-submission retried at service, fixed operation storage is
+sixteen slots, and queue loss fails waiting points rather than leaving
+them indeterminate; section 22), 17510 (the complete kernel loader core
+compiles allocation-free as Embedded Swift for aarch64, x64 and rv64,
+with the source glob making every core file part of the gate and concrete
+embedded probes specializing its generic process-loading, trust-judgement,
+binding-installation and protected page-in forms; the freestanding loader
+execution probe was made allocation-free in the same conversion by passing
+signer, feature-provider and TLS inputs explicitly rather than capturing
+mutable state in heap-boxed nested functions, and its compiler selection
+now prefers `EMBEDDED_SWIFTC`; sections 7, 8 and 34), 17512 (x64 VT-d
+interrupt remapping encodes legacy queued-invalidation rings, exact
+single-entry IEC descriptors and fenced wait-completion descriptors with
+MMIO access to IQA, IQT and IQH; the bare-metal q35 probe enables queued invalidation
+cold, retargets IRTE 7 to a replacement vector, completes selective
+invalidation and proves the next COM1 edge arrives only at that vector,
+with host tests for queue encoding, descriptor validation and
+serialization; sections 18, 19 and 34), 17514 (the virtio-entropy device
+keeps exact ownership under host backpressure: entropy answers move bytes
+from source to device only once, `.wait` retains the descriptor-chain
+head inside the device without writing bytes or publishing a used element
+and blocks younger work, reset is the cancellation point, empty or
+overlong source answers are contract violations, completion failure cannot
+retake bytes as a different request, and every request descriptor must be
+device-writable; section 24), 17516 (volatile-purge discard joins the
+virt backing-transfer machine page by page: resident, compressed, swap
+and file-lease backing needs `.purge` transfer while holes do not, an
+existing ledger record supplies the only correct backing kind, bounded
+revocation quanta rather than one unbounded object sweep prove every
+consumer gone before mutation, a false per-page discard cancels the
+mutation and closes coordination state only when no consumer or in-flight
+admission keeps the surviving backing epoch, while a true discard
+completes and closes the backing epoch with exact release evidence, and
+the object remains the selection unit while pages remain the ladder's
+work unit; section 13), 17517 (`KernelSecurityBoot` composes all-or-nothing
+kernel security admission exactly once in fixed order — boot security
+byte, address-randomization surfaces, hardening proof, train-bound
+speculation admission and only then keyring construction over caller-pinned
+storage — requires hardening and speculation evidence to describe one
+processor population and writes nothing on refusal; section 25), 17518
+(the platform gate's power-probe paths use the canonical uppercase `Tests`
+spelling on case-sensitive systems, and the same repair removes the
+block-QoS embedded-compile invocation whose `check-embedded.sh` path no
+longer exists in either case spelling rather than continuing to carry a
+dangling gate entry; section 34), 17524 (hosted TRFS mounts removable FAT
+and exFAT servers directly on hosted block images through a sector adapter
+over the image's 4096-byte blocks, with the block layer preserving
+read-only refusal and full-sync flush semantics and construction mounting
+the volume before either ring endpoint enters a server so malformed media
+is never partially served; sections 20 and 34), 17525 (machine inventory
+now publishes the exact translation-unit programming identity of covered
+PCI requesters — device-tree stream, IORT stream, VT-d requester or IVRS
+device-table index — and publishes one sorted duplicate-free kernel-owned
+range list that includes validated translation-unit register windows, so
+memory reservation evidence cannot omit the units enumeration is about to
+program; section 19), 17529 (lifecycle standing kicks and
+footprint-violation work drain through intrusive FIFO chains rather than
+newest-first stacks, so continually rearmed newest work cannot pass work
+already queued while generationed chain state still lets satisfied edges
+be discarded without removal scans; section 11), 17530 (late-loaded TLS
+scratch ownership is exact: thread-pointer, ordering and copy-scratch
+extents must be pairwise disjoint, and immutable process-data and
+protection-plan inputs must not overlap memory the copy writes, with
+overlap refused before any write; section 7), 17535 (aarch64 processor
+evidence decodes FEAT_S1POE as the stage-1 permission-overlay feature only
+from the architected encoding of the MMFR3 field, making POR_EL2 and leaf
+permission-overlay indices available without treating reserved encodings
+as evidence; section 5), 17539 (kernel heap establishment now also
+requires admitted measured-boot evidence: after boot-entropy admission and
+the exact-once seed handout, `establishHeap` refuses with
+`measuredBootNotAdmitted` before the ordering transition if the handed
+crypto-agile log has not been validated structurally and replayed to the
+live PCR 8 and PCR 9 values, while the measurement admission itself
+remains a non-phase machine-reading operation; section 6), and 17542 (the
+rv64 processor-admission probe boots QEMU's virt AIA machine under
+OpenSBI, walks the firmware device tree into the production
+discovery-snapshot encoding, reads the SBI specification version and
+`vlenb` through production entry-assembly primitives, proves the maximum
+hart's mandatory section 5.1 closure after filling the one version-name
+position QEMU cannot emit, validates the IMSIC/APLIC message-signalled
+topology, refuses copies missing mandatory facts and admits the uniform
+cross-hart machine while refusing heterogeneous vector lengths; sections
+5 and 34).
+
+Sequences 17490, 17494, 17496, 17499, 17500, 17506, 17508, 17509,
+17511, 17513, 17515, 17519, 17520, 17521, 17522, 17523, 17526, 17527,
+17528, 17531, 17533, 17534, 17536, 17537, 17538, 17540 and 17541 are
+KiOS, swift-package, mirror or release-automation work with no Tarwin
+implementation change in their landed paths. Sequence 17532 is this
+audit system's own previous landing. Sequences after 17542 remain
+unaudited. Run here: nothing; every fold is read-only source evidence.
+No status word changed. No specification text changed; the coverage
+evidence update and the implementation-decision copy are recorded in
+their own files.
+
+Decision-log integrity repaired in this increment: BO-128 and BO-129 are
+rendered from `tarwin-boot/decisions.md`, and OB-119, SE-086 and TA-014
+are copied exactly from their package ledgers. No other new package
+decision row landed in this interval. The central ledger's remaining
+duplicate identifiers AR-045, RC-014 and SY-001 still require implementer
+renumbering.
+
 Round 149, first increment, at 17488: fold the Tarwin-affecting landed
 changes of 17472 to 17488. They are 17472 (`XPCDeviceChannel` gained a
 typed whole-dictionary object wrapper: `tw.object` preserves scalar

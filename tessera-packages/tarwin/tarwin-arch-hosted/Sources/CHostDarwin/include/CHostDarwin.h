@@ -2,6 +2,7 @@
 #define C_HOST_DARWIN_H
 #include <stdint.h>
 #include <mach/mach.h>
+#include <mach/notify.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/event.h>

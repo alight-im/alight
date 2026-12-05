@@ -1,11 +1,12 @@
 #!/bin/sh
 # Execute Tarwin's x64 interrupt-remapped wired routing on QEMU. The measured
 # path is the package's live VT-d IQA/IQT/IRTA/GCMD/GSTS programming, the IRTE
-# and remappable IOAPIC route it publishes, queued interrupt-entry invalidation
-# and Entry.S's real interrupt entry: COM1's IRQ4 wire reaches the IRTE's
-# vector and x2APIC destination, delivery is masked in the handler, a request
-# raised while masked does not deliver, and after a validated IRTE retarget
-# and queued invalidation a later edge arrives only at the replacement vector.
+# and remappable IOAPIC route it publishes, global and selective queued
+# interrupt-entry invalidation and Entry.S's real interrupt entry: COM1's
+# IRQ4 wire reaches the IRTE's vector and x2APIC destination, delivery is
+# masked in the handler, a request raised while masked does not deliver, and
+# after a validated IRTE retarget and queued invalidation a later edge arrives
+# only at the replacement vector.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -52,4 +53,4 @@ if grep -Fq 'FAIL ' "$out/uart"; then
   exit 1
 fi
 
-echo "x64 remapped interrupt: VT-d cold start, queued IRTE invalidation, replacement-vector delivery, frame evidence and mask/unmask passed ($accel)"
+echo "x64 remapped interrupt: VT-d cold start, global and selective queued IRTE invalidation, replacement-vector delivery, frame evidence and mask/unmask passed ($accel)"

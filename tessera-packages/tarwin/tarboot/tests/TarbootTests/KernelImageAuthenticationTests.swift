@@ -20,7 +20,7 @@ final class KernelImageAuthenticationTests: XCTestCase {
     func byteAt(_ offset: UInt64) -> UInt8 { text[Int(offset)] }
   }
 
-  private let fixtureTime: Int64 = 1_795_237_613
+  private let fixtureTime: Int64 = 1_796_510_602
 
   private func kernelImage() throws -> [UInt8] {
     let root = try XCTUnwrap(Bundle.module.resourceURL)

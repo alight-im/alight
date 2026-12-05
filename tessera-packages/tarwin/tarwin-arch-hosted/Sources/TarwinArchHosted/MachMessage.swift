@@ -111,6 +111,39 @@ public enum HostMachDescriptor: Sendable {
   case outOfLine(HostMachOutOfLineDescriptor)
 }
 
+/// A kernel notification about a Mach port right.
+///
+/// `sendOnce` is the notification Mach itself sends to the reply port when a
+/// send-once right dies unused. The other forms are the armed notifications
+/// whose fields Mach carries: the make-send count for no-senders, the port
+/// name for send-possible, dead-name and port-deleted, and the transferred
+/// receive right for port-destroyed.
+public enum HostMachPortNotification: Equatable, Sendable {
+  case noSenders(makeSendCount: UInt32)
+  case sendPossible(port: UInt32)
+  case deadName(port: UInt32)
+  case portDeleted(port: UInt32)
+  case portDestroyed
+  case sendOnce
+}
+
+/// A Mach port notification request.
+///
+/// No-senders applies to a receive right and carries the make-send count used
+/// by Mach's immediate-notification test. Dead-name and send-possible apply
+/// to a send or send-once right and must be armed while the right is live.
+/// For send-possible, `armWhenPossible` is Mach's sync bit: when set and the
+/// destination can already accept a message the notification is sent immediately, otherwise
+/// the request is armed for the next queue-space transition. Mach keeps one
+/// request slot per send or send-once right, so these two forms replace one
+/// another.
+public enum HostMachPortNotificationRequest: Sendable {
+  case noSenders(makeSendCount: UInt32)
+  case sendPossible(armWhenPossible: Bool)
+  case deadName
+  case portDestroyed
+}
+
 #if os(macOS)
 /// Exclusive ownership of one out-of-line memory range received in a Mach
 /// message.
@@ -322,6 +355,8 @@ public struct HostMachMessage: Sendable {
   public let outOfLineMemory: [HostMachReceivedMemory]
   /// Every owned descriptor the complex message carried, in message order.
   public let descriptors: [HostMachReceivedDescriptor]
+  /// The decoded kernel port notification, when this message is one.
+  public let notification: HostMachPortNotification?
 }
 
 /// Exclusive ownership of a send-once right received in a Mach message.
@@ -618,6 +653,91 @@ public enum HostMachTransport {
         packet, audit: false, maximumPayloadBytes: maximumReplyPayloadBytes,
         maximumPortDescriptors: maximumReplyPortDescriptors,
         maximumOutOfLineDescriptors: maximumReplyOutOfLineDescriptors)
+    }
+  }
+
+  /// Arms or replaces a port notification request.
+  ///
+  /// The notification port is a borrowed receive right. Each successful
+  /// request moves a freshly made send-once right into the kernel request.
+  /// For no-senders, dead-name and send-possible, any replaced request's
+  /// send-once right is deallocated here, exactly once. A queued notification
+  /// already sent from the replaced right remains a valid message, as it does
+  /// in Mach. Mach does not replace an armed port-destroyed request: a second
+  /// request for the same receive right fails until the first is delivered.
+  public static func requestNotification(
+    _ request: HostMachPortNotificationRequest, for port: borrowing HostPort,
+    notifyOn notificationPort: borrowing HostPort
+  ) throws {
+    guard notificationPort.kind == .receive else {
+      throw HostError("mach notification port", code: KERN_INVALID_RIGHT)
+    }
+    let id: Int32
+    let sync: mach_port_mscount_t
+    switch request {
+    case .noSenders(let makeSendCount):
+      guard port.kind == .receive else {
+        throw HostError("mach no-senders notification", code: KERN_INVALID_RIGHT)
+      }
+      id = Int32(MACH_NOTIFY_NO_SENDERS)
+      sync = makeSendCount
+    case .sendPossible(let armWhenPossible):
+      guard port.kind == .send || port.kind == .sendOnce else {
+        throw HostError("mach send-possible notification", code: KERN_INVALID_RIGHT)
+      }
+      id = Int32(MACH_NOTIFY_SEND_POSSIBLE)
+      sync = armWhenPossible ? 1 : 0
+    case .deadName:
+      guard port.kind == .send || port.kind == .sendOnce else {
+        throw HostError("mach dead-name notification", code: KERN_INVALID_RIGHT)
+      }
+      id = Int32(MACH_NOTIFY_DEAD_NAME)
+      sync = 0
+    case .portDestroyed:
+      guard port.kind == .receive else {
+        throw HostError("mach port-destroyed notification", code: KERN_INVALID_RIGHT)
+      }
+      id = Int32(MACH_NOTIFY_PORT_DESTROYED)
+      sync = 0
+    }
+    try requestNotificationRaw(
+      id: id, sync: sync, name: port.rawName,
+      notify: notificationPort.rawName, notifyType: MACH_MSG_TYPE_MAKE_SEND_ONCE)
+  }
+
+  /// Cancels a receive right's no-senders request. Cancellation is exact even
+  /// when no request is armed; a replaced send-once right is released here.
+  public static func cancelNoSendersNotification(for port: borrowing HostPort) throws {
+    guard port.kind == .receive else {
+      throw HostError("mach no-senders notification", code: KERN_INVALID_RIGHT)
+    }
+    try requestNotificationRaw(
+      id: Int32(MACH_NOTIFY_NO_SENDERS), sync: 0, name: port.rawName,
+      notify: machNullPort, notifyType: MACH_MSG_TYPE_PORT_SEND_ONCE)
+  }
+
+  /// Cancels the dead-name or send-possible request held by a send or
+  /// send-once right. Mach stores those requests in one slot per right.
+  public static func cancelSendRightNotification(for port: borrowing HostPort) throws {
+    guard port.kind == .send || port.kind == .sendOnce else {
+      throw HostError("mach send-right notification", code: KERN_INVALID_RIGHT)
+    }
+    try requestNotificationRaw(
+      id: Int32(MACH_NOTIFY_DEAD_NAME), sync: 0, name: port.rawName,
+      notify: machNullPort, notifyType: MACH_MSG_TYPE_PORT_SEND_ONCE)
+  }
+
+  private static func requestNotificationRaw(
+    id: Int32, sync: mach_port_mscount_t, name: mach_port_t,
+    notify: mach_port_t, notifyType: Int32
+  ) throws {
+    var previous: mach_port_t = machNullPort
+    let result = mach_port_request_notification(
+      mach_task_self_, name, id, sync, notify,
+      mach_msg_type_name_t(notifyType), &previous)
+    guard result == KERN_SUCCESS else { throw HostError("mach notification request", code: result) }
+    if previous != machNullPort {
+      _ = mach_port_deallocate(mach_task_self_, previous)
     }
   }
 
@@ -953,6 +1073,30 @@ public enum HostMachTransport {
       sequenceNumber = trailer.msgh_seqno
     }
 
+    let notification: HostMachPortNotification?
+    func notificationField() throws -> UInt32 {
+      guard payload.count == 12 else { throw invalid() }
+      return payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
+    }
+    switch message.msgh_id {
+    case Int32(MACH_NOTIFY_NO_SENDERS):
+      notification = .noSenders(makeSendCount: try notificationField())
+    case Int32(MACH_NOTIFY_SEND_POSSIBLE):
+      notification = .sendPossible(port: try notificationField())
+    case Int32(MACH_NOTIFY_DEAD_NAME):
+      notification = .deadName(port: try notificationField())
+    case Int32(MACH_NOTIFY_PORT_DELETED):
+      notification = .portDeleted(port: try notificationField())
+    case Int32(MACH_NOTIFY_PORT_DESTROYED):
+      guard payload.isEmpty else { throw invalid() }
+      notification = .portDestroyed
+    case Int32(MACH_NOTIFY_SEND_ONCE):
+      guard payload.isEmpty else { throw invalid() }
+      notification = .sendOnce
+    default:
+      notification = nil
+    }
+
     var reply: HostSendOnceRight?
     if hasReply {
       do { reply = try HostSendOnceRight(adopting: message.msgh_remote_port) }
@@ -979,7 +1123,7 @@ public enum HostMachTransport {
     return HostMachMessage(
       id: message.msgh_id, payload: payload, destination: message.msgh_local_port,
       reply: reply, senderPID: senderPID, sequenceNumber: sequenceNumber, ports: ports,
-      outOfLineMemory: memory, descriptors: descriptors)
+      outOfLineMemory: memory, descriptors: descriptors, notification: notification)
   }
 }
 #elseif os(Linux)
@@ -996,6 +1140,7 @@ public struct HostMachMessage: Sendable {
   public let ports: [HostMachReceivedPort]
   public let outOfLineMemory: [HostMachReceivedMemory]
   public let descriptors: [HostMachReceivedDescriptor]
+  public let notification: HostMachPortNotification?
 }
 
 /// Mach send-once rights do not exist on Linux; adoption fails closed.
@@ -1115,6 +1260,19 @@ public enum HostMachTransport {
     timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message receive unsupported", code: ENOSYS)
+  }
+  /// Mach port notification requests do not exist on Linux.
+  public static func requestNotification(
+    _ request: HostMachPortNotificationRequest, for port: borrowing HostPort,
+    notifyOn notificationPort: borrowing HostPort
+  ) throws {
+    throw HostError("mach notification request unsupported", code: ENOSYS)
+  }
+  public static func cancelNoSendersNotification(for port: borrowing HostPort) throws {
+    throw HostError("mach notification request unsupported", code: ENOSYS)
+  }
+  public static func cancelSendRightNotification(for port: borrowing HostPort) throws {
+    throw HostError("mach notification request unsupported", code: ENOSYS)
   }
 }
 #endif

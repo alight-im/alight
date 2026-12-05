@@ -363,8 +363,11 @@ final class NetPumpListenerTests: XCTestCase {
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
       accept: { first, _ in acceptedId = first }, publish: { e in sink.publish(e) })
     XCTAssertNotNil(acceptedId)
-    // The promoted connection lives in the table, established.
+    // The promoted connection lives in the table, established, over the
+    // uniform slab of its table slot rather than per-connection hosted memory.
     XCTAssertEqual(pump.state(of: acceptedId!), .established)
+    XCTAssertEqual(
+      pump.table.withConnection(acceptedId!) { pump.table.usesTableSlab($0) }, true)
     // And input demux by tuple now reaches it as an ordinary connection.
     let data = syn(501, ack: 78, flags: 16)
     XCTAssertTrue(pump.input(data, at: 201))

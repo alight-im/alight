@@ -15,6 +15,14 @@ public enum X64VtdRegister {
   public static let interruptRemappingTable: UInt64 = 0xb8
 }
 
+/// Capability bits consumed by interrupt-remapping table replacement.
+public enum X64VtdCapability {
+  /// When set, the unit invalidates interrupt-entry-cache state as part of
+  /// the set-table-pointer operation; when clear, software must issue the
+  /// global queued invalidation itself after the pointer transition.
+  public static let enhancedSetInterruptRemappingTablePointer: UInt64 = 1 << 62
+}
+
 /// Extended-capability bits consumed by interrupt-remapping admission.
 public enum X64VtdExtendedCapability {
   public static let queuedInvalidation: UInt64 = 1 << 1
@@ -48,6 +56,18 @@ public enum X64VtdInterruptRemappingRequest: UInt32, Sendable {
   case enableQueuedInvalidation = 0x0400_0000
 }
 
+/// Whether a set-interrupt-remapping-table-pointer transition leaves
+/// interrupt-entry-cache invalidation to software. Enhanced hardware performs
+/// the global invalidation as part of the pointer transition; other units
+/// require the explicit global queued invalidation before relying on the new
+/// table.
+@_semantics("tarwin.context.any")
+public func x64VtdInterruptEntryInvalidationRequiredAfterTablePointer(
+  capability: UInt64
+) -> Bool {
+  capability & X64VtdCapability.enhancedSetInterruptRemappingTablePointer == 0
+}
+
 /// Whether firmware evidence admits Tarwin's interrupt-remapping use. x2APIC
 /// destinations require the unit's extended interrupt mode; Tarwin never
 /// treats legacy eight-bit compatibility destinations as a substitute.
@@ -58,7 +78,6 @@ public func x64VtdInterruptRemappingSupported(
   extendedCapabilities & X64VtdExtendedCapability.interruptRemapping != 0
     && (!x2APIC || extendedCapabilities & X64VtdExtendedCapability.extendedInterruptMode != 0)
 }
-
 
 /// Whether the unit implements queued invalidation. Dynamic replacement of
 /// an interrupt-remapping entry requires this mechanism: compatibility or
@@ -115,8 +134,10 @@ public func x64VtdInvalidationQueueIndex(
   return UInt32(index)
 }
 
-/// Encode the byte-offset value written to IQT after the entries up to
-/// `index` (in ring order) have been published.
+/// Encode the byte-offset value written to IQT when `index` is the next
+/// unwritten ring position. Hardware consumes entries until head reaches this
+/// position, so writing the position after the last published entry commits
+/// every descriptor before it.
 @_semantics("tarwin.context.any")
 public func x64VtdInvalidationQueueTail(
   index: UInt32, capacity: UInt32, wideDescriptors: Bool
@@ -156,8 +177,8 @@ public struct X64VtdQueuedInvalidationDescriptor: Equatable, Sendable {
 
   /// Completion marker ordered after the invalidation descriptors before it
   /// in the ring. The hardware writes the 32-bit token at `statusAddress`;
-  /// bit five is status-write and bit six is the fence needed for the write
-  /// to mean every earlier invalidation completed.
+  /// bit five is status-write. Bit six is the fence, which also keeps any
+  /// later descriptor from being processed before this wait completes.
   @_semantics("tarwin.context.any")
   public static func wait(
     token: UInt32, statusAddress: UInt64, hostAddressBits: UInt8
@@ -278,6 +299,11 @@ public func x64VtdGlobalCommand(
     @_semantics("tarwin.context.any")
     private func write64(at offset: UInt64, _ value: UInt64) -> Bool {
       x64MMIOWrite64(address: base + offset, value: value, la57: la57)
+    }
+
+    @_semantics("tarwin.context.any")
+    public func capability() -> UInt64? {
+      read64(at: X64VtdRegister.capability)
     }
 
     @_semantics("tarwin.context.any")

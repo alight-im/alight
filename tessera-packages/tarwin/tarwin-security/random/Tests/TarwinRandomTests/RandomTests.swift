@@ -1,4 +1,5 @@
 import Foundation
+import TarwinBoot
 import TarwinKernelRandom
 import TarwinLoader
 import XCTest
@@ -6,6 +7,18 @@ import XCTest
 @testable import TarwinRandomCore
 
 private func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
+
+private func bootEntropySeed(bytes: [UInt8]) -> BootEntropySeed {
+  func word(at offset: Int) -> UInt64 {
+    var value: UInt64 = 0
+    for byte in 0..<8 { value |= UInt64(bytes[offset + byte]) << UInt64(byte * 8) }
+    return value
+  }
+  return BootEntropySeed(
+    entropy0: word(at: 0), entropy1: word(at: 8), entropy2: word(at: 16),
+    entropy3: word(at: 24), entropy4: word(at: 32), entropy5: word(at: 40),
+    entropy6: word(at: 48), entropy7: word(at: 56))
+}
 
 final class RandomTests: XCTestCase {
   func testReseedLimitAndRejectedPlatformChange() {
@@ -179,6 +192,45 @@ final class RandomTests: XCTestCase {
       }
     }
   }
+
+  func testBootSeedConsumptionErasesTheTransferredOwnerAndSeedsTheSameStream() {
+    let seedBytes = [UInt8](0..<64)
+    var seed = bootEntropySeed(bytes: seedBytes)
+    seedBytes.withUnsafeBytes { boot in
+      [UInt8](64..<96).withUnsafeBytes { hardware in
+        guard
+          var direct = KernelRandom(
+            policy: .certified, bootSeed: boot, hardware: hardware,
+            source: .physicalHardware, generation: .physical),
+          var consumed = KernelRandom.establish(
+            policy: .certified, consumingBootSeed: &seed, hardware: hardware,
+            source: .physicalHardware, generation: .physical)
+        else { return XCTFail("valid boot entropy refused") }
+        XCTAssertTrue(seed.isZero)
+        XCTAssertEqual(direct.word(generation: .physical), consumed.word(generation: .physical))
+        if case .some = KernelRandom.establish(
+          policy: .certified, consumingBootSeed: &seed, hardware: hardware,
+          source: .physicalHardware, generation: .physical)
+        {
+          XCTFail("an erased boot seed seeded a second generator")
+        }
+      }
+    }
+  }
+
+  func testRefusedBootSeedConsumptionStillErasesTheTransferredOwner() {
+    var seed = bootEntropySeed(bytes: [UInt8](0..<64))
+    [UInt8](64..<96).withUnsafeBytes { hardware in
+      if case .some = KernelRandom.establish(
+        policy: .certified, consumingBootSeed: &seed, hardware: hardware,
+        source: .emulatedTPM, generation: .physical)
+      {
+        XCTFail("emulated boot entropy accepted by the certified policy")
+      }
+    }
+    XCTAssertTrue(seed.isZero)
+  }
+
   func testThreadDiscardsStreamUntilFreshKernelSeed() {
     let a = RandomEpoch.virtualMachine(low: 7, high: 1)
     let b = RandomEpoch.virtualMachine(low: 7, high: 2)

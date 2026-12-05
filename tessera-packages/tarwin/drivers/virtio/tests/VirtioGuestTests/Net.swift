@@ -16,6 +16,10 @@ final class NetTests: XCTestCase {
     XCTAssertTrue(submitFrame(&q, 2, p, true, 1518, write, desc, { i, h in }, { idx in }))
     XCTAssertTrue(writtenHeader == [UInt8](repeating: 0, count: 12) && flags == 0x32)
     XCTAssertTrue(frameResult(true, 1518, 26, 0, 0) == FrameResult.received(14, offloads: 0, segmentSize: 0))
+    XCTAssertTrue(
+      frameResult(true, 1518, 26, 0, 0, bufferCount: 0)
+        == FrameResult.received(14, offloads: 0, segmentSize: 0))
+    XCTAssertTrue(frameResult(true, 1518, 26, 0, 0, bufferCount: 2) == FrameResult.invalid)
     XCTAssertTrue(frameResult(true, 1518, 1531, 0, 0) == FrameResult.invalid)
     XCTAssertTrue(frameResult(true, 1518, 26, 1, 0) == FrameResult.invalid)
     XCTAssertTrue(
