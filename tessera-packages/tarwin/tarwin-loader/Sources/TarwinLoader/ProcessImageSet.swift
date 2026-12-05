@@ -237,6 +237,30 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
     return entries[index]?.image
   }
 
+  /// Whether `index` names a loaded image that is itself no module. Only
+  /// such an image may be a process executable; a framework carries its
+  /// module binding even when it is also the root of a later explicit load.
+  func isExecutableImage(at index: Int) -> Bool {
+    guard index >= 0, index < count, let entry = entries[index] else { return false }
+    return entry.module == nil
+  }
+
+  /// Whether every initializer assigned to `context` in the process's loaded
+  /// images has been emitted. This is load-order evidence, not a guess the
+  /// caller supplies: the executable entry may not be handed to the main
+  /// thread while any process-main-thread initializer remains outstanding
+  /// (Tarwin.md section 7.2 step 5). Initializers of another context do not
+  /// belong to process
+  /// creation and do not block that edge.
+  public func initializersComplete(on context: ImageInitializerContext) -> Bool {
+    guard initializing <= count else { return false }
+    for index in 0..<count {
+      guard let entry = entries[index] else { return false }
+      if entry.initializers.context == context && !entry.initializers.complete { return false }
+    }
+    return true
+  }
+
   private static func same(_ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer) -> Bool {
     guard a.count == b.count else { return false }
     for at in 0..<a.count where a[at] != b[at] { return false }

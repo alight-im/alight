@@ -46,22 +46,32 @@ read is listed in `inaccessible` rather than guessed. `readConfig` and
 `writeConfig` are the waited-for form of the channel's operations, pumping
 `service` through a delay source.
 
-`Usb4Tunneling` (`Tunnels.swift`) establishes USB3 and PCIe tunnels: the
-lane chain to a device router is traced through the topology, and both
-directions are programmed as enabled, flow-controlled hop entries in every
-adapter the path crosses. The protocol adapters at the ends use HopID 8;
-a lane in between keeps the tunnel's intermediate HopIDs distinct from
-every other tunnel crossing it, because an input HopID is a resource of
-the adapter it enters. USB3 paths carry the machine's own USB controller
-traffic and need no approval. For PCIe both ends' paths are enabled, the
-device end's link training is asked for, and the tunnel is in force only
-when the LTSSM reaches L0 inside its time limit. A failure anywhere
-leaves nothing programmed in force. `Usb4TunnelManager` establishes USB3
-wherever a device router offers it and applies the PCIe approval of
-DeviceKit.md 10.2 item 3 through the `Usb4TunnelPolicy` protocol: the
-system service alone decides, a locked system is never even asked, and a
-router the policy does not approve waits in `pendingApproval` with no
-PCIe tunnel programmed.
+`Usb4Tunneling` (`Tunnels.swift`) establishes USB3, PCIe and DisplayPort
+tunnels: the lane chain to a device router is traced through the topology,
+and every one-directional path is programmed as enabled hop entries in the
+adapters it crosses. USB3 and PCIe use HopID 8 at their protocol adapters;
+DisplayPort uses HopID 9 for its downstream video path and HopID 8 for the
+downstream and upstream AUX paths. A lane in between keeps each tunnel's
+intermediate HopIDs distinct from every other tunnel crossing it, because
+an input HopID is a resource of the adapter it enters. USB3 paths carry
+the machine's own USB controller traffic and need no approval. For PCIe
+both ends' paths are enabled, the device end's link training is asked for,
+and the tunnel is in force only when the LTSSM reaches L0 inside its time
+limit. DisplayPort video is programmed without flow control at priority 1,
+AUX with flow control at priority 2; establishment performs the OUT
+adapter's bounded connection-manager handshake, exchanges the two ends'
+local capabilities into their remote-capability registers, and then enables
+video and AUX at both ends. `establishDisplayPortTunnel` can choose the DP
+IN/OUT adapter pair explicitly, so several display sources are not confused;
+without a choice it uses the first pair not already carrying a tunnel.
+Removal clears hot-plug at the IN end, disables both ends, drops the three
+paths and returns their HopIDs. A failure anywhere leaves nothing
+programmed in force. `Usb4TunnelManager` establishes USB3 wherever a
+device router offers it and applies the PCIe approval of DeviceKit.md
+10.2 item 3 through the `Usb4TunnelPolicy` protocol: the system service
+alone decides, a locked system is never even asked, and a router the
+policy does not approve waits in `pendingApproval` with no PCIe tunnel
+programmed.
 
 `Usb4ConnectionManager` (`Hotplug.swift`) is the fabric's hot-plug answer.
 `begin()` enumerates once and connects what is there; from then on the
@@ -120,10 +130,10 @@ forgets the interface's state and rebuilds both at resume, as above.
 
 ## What is not here yet
 
-DisplayPort tunnels, USB3 isochronous bandwidth allocation and reclaim,
-interdomain service, retimer access, the DROM's richer device identity
-for the approval decision, and protocol-ring tunnel data paths beyond the
-control channel.
+DisplayPort bandwidth allocation mode, display-policy driven pairing and
+activation, USB3 isochronous bandwidth allocation and reclaim, interdomain
+service, retimer access, the DROM's richer device identity for the approval
+decision, and protocol-ring tunnel data paths beyond the control channel.
 
 ## Simulation
 

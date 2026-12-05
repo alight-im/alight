@@ -17,9 +17,10 @@
 # no-allocation proof. It is not a linked-kernel proof.
 # A generic type is only checked where it is specialized, so `embedded-probes`
 # holds one concrete use of each generic piece of the core: process-image
-# loading, image-trust judgement memory, complete plain/AArch64 binding
-# installation, and both protected code-signing page-in forms. The probes are
-# compiled with the module here and are part of no product.
+# loading and first-user-thread entry admission, image-trust judgement
+# memory, complete plain/AArch64 binding installation, and both protected
+# code-signing page-in forms. The probes are compiled with the module here
+# and are part of no product.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)

@@ -97,6 +97,8 @@ Version 1 encoding, all integers little-endian:
 
 One record is `u64` entry image RVA, `u32` nonzero TVISA type tag, `u16` priority, `u16` zero, `u32` original TVISA global function index below 2^28. Records appear in canonical strictly ascending `(priority, function index)` order. The loader rejects unordered input rather than sorting it, and rejects every entry that is not a valid aligned local function entry with the architecture landing pad and matching tag. Initializers of a process image run on the process main thread at process start; initializers of an image loaded later run on the loading thread. In both cases the loader emits none until loader-record writes, RELRO sealing and trap/unwind registration have completed.
 
+The handoff to the executable entry has one loader gate after that work: every process-main-thread initializer has been emitted, LibTessera's singular in-image system-call interval is registered, the executable entry is the fixed-tag `_tarwin_process_start` local landing pad of the authenticated image, and the entry page is present, readable and executable in the final protection plan. Only then does the loader produce the exact entry PC, bootstrap-channel argument and system-call interval for the thread machine; it never enters user mode itself.
+
 ## Producer/consumer check
 
 From the loader package run `swift run inspect-unsigned aarch64 path/to/output.elf` (also `x64`, `rv64`; add `--finalized` if note 6 is present and `--no-entry` for a library). This checks an actual producer artifact without a signing key: notes, TLD1 record structure, and BLAKE3 over the whole file with the ID field zeroed. It never executes the file and is not an alternate launch path.

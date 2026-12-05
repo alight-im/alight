@@ -36,6 +36,16 @@ func processImageSetProbe(_ rawSet: UnsafeMutableRawPointer, _ rawInstaller: Uns
   if case .run(let initializer) = set.pointee.nextInitializer(on: .processMainThread) {
     total += initializer.image
   }
+  // The first-user-thread gate is part of the same concrete specialization:
+  // it consumes the set's initializer completion, system-call registration
+  // and load bias without allocation or a host runtime service.
+  let entryImage = InspectedImage(
+    entry: 0, notes: ImageNotes(), programHeaders: 0..<0, loaderRecords: nil)
+  if case .admitted(let entry) = set.pointee.admitInitialProcessEntry(
+    executable: 0, image: entryImage,
+    file: UnsafeRawBufferPointer(start: nil, count: 0), machine: 0,
+    finalProtections: UnsafeBufferPointer<UInt8>(start: nil, count: 0), bootstrapChannel: 0)
+  { total += Int(truncatingIfNeeded: entry.pc) }
   set.pointee.unloadAll(installer: &installer.pointee)
   return total
 }

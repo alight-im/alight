@@ -163,7 +163,12 @@ The rv64 compile-queue gate uses fake toolchain commands to prove the shared
 probe shims queue direct compile-pipeline admissions, reuse the selected
 tool in build children, avoid nested admission inside an already queued gate
 and fail closed when `swiftq` is absent. It runs no real compiler and is
-therefore queue-boundary evidence only.
+therefore queue-boundary evidence only. Separately, the x64 package
+conformance gates route their real Swift, assembler and linker invocations
+through the machine-wide compile queue and resolve standard tools away from
+harness queue shims so admission does not nest; their compile verdicts are
+real x64 gate evidence, while the queue redirection itself is harness
+wiring rather than a new machine contract.
 
 The gate wires several architecture boundaries individually rather than
 through a package-local aggregate. Its user-mode probe inventory includes the
@@ -176,18 +181,17 @@ covers aarch64, x64 and rv64. x64 uses a host processor through KVM where the
 host offers it, and rv64 needs Secure-Boot-enforcing firmware rather than the
 stock firmware QEMU ships.
 
-The section 28.3 counter probes have different wiring states. The aarch64 and
-rv64 probes are wired into the root gate, and all three probes are wired into
-the host-suite registry. The x64 probe at
-`tarwin-trace/counters/tests/X64CounterProbe/run.sh` can be run directly or
-through `tarwin-host-suites` as `probe.trace.x64-counters` on a host whose
-QEMU exposes a CPU model with architectural performance monitoring; its
-`NOT RUN` output means that equipment is absent, never that the contract
-passed. It is not currently wired into `platform-tests.sh`, so a root-gate
-run produces no x64 counter verdict and the integration coverage audit
-reports the script as an unwired entry point. Neither condition is x64
-counter evidence. When the probe is wired into the root gate, the gate
-change and this guide must move in the same request.
+The section 28.3 counter probes are wired into both the root gate and the
+host-suite registry. The x64 probe at
+`tarwin-trace/counters/tests/X64CounterProbe/run.sh` runs in
+`platform-tests.sh` on QEMU's q35 machine beside the aarch64 and rv64
+probes, and can also run directly or through `tarwin-host-suites` as
+`probe.trace.x64-counters`. A QEMU CPU model without architectural
+performance monitoring makes the probe print `x64 counters: NOT RUN` and
+exit zero; the root gate's common probe accounting records that whole-probe
+marker as missing harness evidence, never as a passed counter verdict.
+Partial optional-feature `NOT RUN` lines after positive evidence do not
+erase the evidence the probe did produce.
 
 The x64 ACPI system-reset probe at
 `tarwin-arch-x64/tests/SystemResetProbe/run.sh` is wired into
@@ -205,12 +209,12 @@ machine evidence. If either wiring fact changes, the harness and this guide
 must move in the same request.
 
 The aarch64 instruction-meter probe at
-`tarwin-arch-aarch64/tests/InstructionMeterProbe/run.sh` is likewise
-package-level evidence rather than a root-gate verdict. It requires QEMU's
-precise icount mode because adaptive icount does not implement the
-architected instruction-retirement event; a CPU model without a spare
-architected counter is explicit missing evidence. Its pass means discovery,
-exact kernel-only programming, kernel counting, user-mode exclusion and the
+`tarwin-arch-aarch64/tests/InstructionMeterProbe/run.sh` is wired into the
+root gate beside the aarch64 user-counter grant. It requires QEMU's precise
+icount mode because adaptive icount does not implement the architected
+instruction-retirement event; a CPU model without a spare architected
+counter is explicit missing evidence. Its pass means discovery, exact
+kernel-only programming, kernel counting, user-mode exclusion and the
 stopped-counter guarantee executed on QEMU, not physical-processor
 acceptance.
 
@@ -296,7 +300,10 @@ The hosted implementation is real, but its scope is exact:
   without making the other Tarwin layers import Darwin. It implements XNU
   work intervals over the host's workloop primitives, with host benchmarks
   beside the hosted tests; this is user-mode scheduler-hint evidence, not
-  native scheduler acceptance.
+  native scheduler acceptance. Its hosted event queue also implements manual
+  user completion edges: macOS uses `EVFILT_USER`, Linux uses an eventfd,
+  signals coalesce without carrying a message, delivery resets the edge and
+  cancellation or a non-user token is refused.
 - `tessera/build/tarwin-hosted` composes Tarwind, the hosted kernel, as a
   regular Swift macOS process. It boots time, objects, syscalls, storage,
   networking, scheduler integration and diagnostics; it opens or creates a
@@ -327,7 +334,13 @@ The hosted implementation is real, but its scope is exact:
   `loader.page-integrity`, `loader.expiry-revocation`,
   `loader.train-target` and `loader.trust-state`, driven over production
   TarwinLoader admission, page-in verification, relocation and trust-state
-  machinery.
+  machinery. The host-suite registry also has an end-to-end
+  `integration.hosted-kernel-conformance` row: it builds the real runner
+  through the compile queue, boots nine fresh hosted kernel compositions
+  across objects/IPC, syscall dispatch, scheduling, memory, loader
+  integrity, security admission, boot fallback and exact limits, and
+  publishes a strict index plus one capture per key. Those captures remain
+  hosted development evidence.
 - The hosted I/O preflight builds the real sandboxed `tarwin-task`, boots
   Tarwind over a fresh disposable data disk and a generated read-only TRFS
   fixture, checks ordered boot/measurement witnesses, receives the task
@@ -385,6 +398,7 @@ swiftq run swift test --package-path tarwin-arch-hosted/conformance \
   --filter SuiteExecutionTests
 swiftq run swift run --package-path tarwin-arch-hosted/conformance \
   tarwin-hosted-conformance --list
+sh conformance/check-hosted-kernel-conformance.sh
 sh conformance/hosted-e2e/check.sh
 swiftq run swift test --package-path tarwin-arch-hosted \
   --filter <changed-suite>
@@ -494,6 +508,11 @@ tarwin-package-pack releasebundle --package <archive> --output <bundle> \
 tarwin-package-pack releasebundlecheck --release-bundle <bundle> \
   --release-root <root-certificate.der> \
   --boot-driver <archive-member>
+
+tarwin-package-pack mirrorfetch \
+  --host <host> --release-prefix <release-prefix> --output <archive> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
 ```
 
 Repeat `--boot-driver` in installation-policy load order and supply platform
@@ -501,6 +520,17 @@ roots, revocations, trust policy, time and security floor exactly as release
 policy requires. The packaging README defines those options and the remaining
 `media`, `bootmedia`, `bootdisk`, `release`, `macosarchive`, mirror,
 metadata and catalog forms.
+
+`mirrorfetch` closes the served-mirror reproduction loop. It fetches the
+release metadata and every object of both slots and every edition through
+the device's HTTP range transport, authenticates the assembled publication
+under installation trust before writing output, reproduces the canonical
+TPK1 archive and requires exact equality with the metadata's bound size and
+SHA-256. A mirror whose objects authenticate as one train but whose metadata
+or reconstruction binds another produces no output. Metadata is discovery
+evidence, not trust: a mirror that consistently omits an edition reproduces
+the smaller publication it describes, so release automation must compare the
+reproduced digest with the artifact digest it intended to publish.
 
 The macOS ZIP64 transport archive and the read-only uncompressed UDIF release
 disk image are macOS-native transport forms of an already authenticated release
@@ -565,6 +595,14 @@ it invokes release-validation filters with `swift test -c release` so
 debug-only conditional compilation, assertions or optimizer-visible behavior
 cannot stand in for the optimized artifacts being published. A debug filtered
 run remains useful development evidence, not release-validation evidence.
+Push and pull-request validation also run a lighter release-plan smoke when
+package manifests, mirror-boundary files, validation sources or vetted plugin
+inputs change. The smoke uses the same planner as manual release dispatch to
+plan every currently source-containable registered Linux release against the
+real checkout. MeshScale is explicitly deferred while its closure still has a
+remote Swift package dependency; that deferral is printed evidence of the
+boundary, not a silent pass. The smoke proves registry and closure wiring,
+not that any artifact was built or booted.
 
 ## 7. Minimum coherent validation for a change
 

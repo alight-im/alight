@@ -1028,7 +1028,10 @@ public struct VMXGuestCpu {
       return .exit(record, length: UInt8(decoded.instructionLength))
     }
     // The in-kernel APIC answers its own page (HV-024). Its registers are
-    // 32 bits wide whatever the access width.
+    // 32 bits wide whatever the access width. A vector-memory move has no
+    // scalar data word to answer it with, so it keeps the architectural
+    // escape path rather than writing an invented zero.
+    if decoded.vector { return .exit(fault, length: 0) }
     let offset = address & 0xfff
     if record.write {
       let result = bus.access(cpu: cpu) {
