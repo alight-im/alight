@@ -109,6 +109,21 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
   var sbi0 = snapshot
   sbi0[4] = 0
   #expect(read(sbi0)?.mandatoryComplete(interrupts: completeInterrupts) == false)
+
+  // Reserved bits of the SBI version word are malformed evidence even when
+  // the major field itself reads as 2. Bit 31 and the zero-extension bits
+  // above the 32-bit return are both architectural reserved zero space.
+  for reservedBit in [31, 32, 63] {
+    var malformed = snapshot
+    malformed[4] |= UInt64(1) << reservedBit
+    #expect(read(malformed)?.mandatoryComplete(interrupts: completeInterrupts) == false)
+  }
+
+  // A future minor version inside the architected low 24 bits remains valid
+  // version evidence; admission is keyed on the major number alone.
+  var laterMinor = snapshot
+  laterMinor[4] |= 0x00ff_ffff
+  #expect(read(laterMinor)?.mandatoryComplete(interrupts: completeInterrupts) == true)
 }
 
 @Test func snapshotFormatIsExact() {
