@@ -12,9 +12,9 @@ public enum DeepDeadlineDomain: UInt8, Equatable, Sendable {
 /// Kernel-private registration key. It is never a handle and never crosses
 /// a process boundary; it only protects a subsystem against canceling or
 /// republishing a slot that was reused after unregistration.
-public struct DeepDeadlineKey {
-  fileprivate let owner, generation: UInt64
-  fileprivate let index: Int
+public struct DeepDeadlineKey: Equatable, Sendable {
+  let owner, generation: UInt64
+  let index: Int
 }
 
 /// What one source currently owes the per-CPU comparator. `unavailable` is
@@ -54,13 +54,21 @@ public struct DeepDeadlineSlot {
 /// instant. `windowEnd` stays in the source domain so the owner can audit
 /// exactly what it published; `boot` is what tickless programming compares.
 public struct DeepNextDeadline: Equatable, Sendable {
+  /// The live registration whose publication formed this root. Interrupt
+  /// dispatch uses it only inside the lane serialization that sampled the
+  /// center; it is kernel-private evidence, not a user handle.
+  public let source: DeepDeadlineKey
   public let domain: DeepDeadlineDomain
   public let windowEnd: UInt64
   public let boot: UInt64
   public let due: Bool
 
   @_semantics("tarwin.context.any")
-  public init(domain: DeepDeadlineDomain, windowEnd: UInt64, boot: UInt64, due: Bool) {
+  public init(
+    source: DeepDeadlineKey, domain: DeepDeadlineDomain, windowEnd: UInt64,
+    boot: UInt64, due: Bool
+  ) {
+    self.source = source
     self.domain = domain
     self.windowEnd = windowEnd
     self.boot = boot
@@ -327,14 +335,21 @@ public struct DeepDeadlineCenter: ~Copyable {
     return true
   }
 
-  /// Earliest closing window among sources of one clock base.
   // Invariant: a nonzero heap count means heap position zero holds a live
   // slot index, by the indexed insertion/removal invariants above.
   @_semantics("tarwin.context.any")
-  public func nextWindowEnd(_ domain: DeepDeadlineDomain) -> UInt64? {
+  private func rootIndex(_ domain: DeepDeadlineDomain) -> Int? {
     let boot = isBoot(domain)
     guard count(boot: boot) != 0 else { return nil }
-    return unsafe slots[at(0, boot: boot)].windowEnd
+    return at(0, boot: boot)
+  }
+
+  /// Earliest closing window among sources of one clock base.
+  // Invariant: as `rootIndex`.
+  @_semantics("tarwin.context.any")
+  public func nextWindowEnd(_ domain: DeepDeadlineDomain) -> UInt64? {
+    guard let index = rootIndex(domain) else { return nil }
+    return unsafe slots[index].windowEnd
   }
 
   @_semantics("tarwin.context.any")
@@ -351,9 +366,13 @@ public struct DeepDeadlineCenter: ~Copyable {
 
   @_semantics("tarwin.context.any")
   private func candidate(_ domain: DeepDeadlineDomain, at now: SystemTime) -> DeepNextDeadline? {
-    guard let end = nextWindowEnd(domain), let boot = bootInstant(domain, windowEnd: end, at: now)
-    else { return nil }
-    return DeepNextDeadline(domain: domain, windowEnd: end, boot: boot, due: boot <= now.boot)
+    guard let index = rootIndex(domain) else { return nil }
+    let end = unsafe slots[index].windowEnd
+    guard let boot = bootInstant(domain, windowEnd: end, at: now) else { return nil }
+    let source = DeepDeadlineKey(
+      owner: owner, generation: unsafe slots[index].generation, index: index)
+    return DeepNextDeadline(
+      source: source, domain: domain, windowEnd: end, boot: boot, due: boot <= now.boot)
   }
 
   /// The earlier of the two clock bases carried to Boot time. A monotonic

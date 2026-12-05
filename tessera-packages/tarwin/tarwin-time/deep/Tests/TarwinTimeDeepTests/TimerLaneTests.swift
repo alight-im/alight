@@ -70,7 +70,9 @@ final class DeepTimerLaneTests: XCTestCase {
       let now = try XCTUnwrap(clock.read(counter: 0))
       XCTAssertEqual(
         lane.nextDeadline(at: now),
-        DeepNextDeadline(domain: .boot, windowEnd: 80, boot: 80, due: false))
+        DeepNextDeadline(
+          source: lane.laneQueueSource(.boot), domain: .boot, windowEnd: 80,
+          boot: 80, due: false))
 
       var hardware = LaneFakeHardware()
       XCTAssertEqual(
@@ -162,6 +164,8 @@ final class DeepTimerLaneTests: XCTestCase {
         lane.serviceComparatorInterrupt(clock: clock, hardware: &hardware, into: buffer)
       }
       XCTAssertEqual(result.drained, 1)
+      XCTAssertEqual(result.deadline?.source, lane.laneQueueSource(.monotonic))
+      XCTAssertEqual(result.deadline?.windowEnd, 100)
       XCTAssertEqual(result.update, .armed(counter: 200, changed: true, uncertain: false))
       XCTAssertEqual(output[0].expiration.cookie, 10)
       XCTAssertEqual(hardware.programmed, 200)
@@ -193,7 +197,9 @@ final class DeepTimerLaneTests: XCTestCase {
       let now = try XCTUnwrap(clock.read(counter: 65))
       XCTAssertEqual(
         lane.nextDeadline(at: now),
-        DeepNextDeadline(domain: .monotonic, windowEnd: 70, boot: 70, due: false))
+        DeepNextDeadline(
+          source: lane.laneQueueSource(.monotonic), domain: .monotonic,
+          windowEnd: 70, boot: 70, due: false))
     }
   }
 
@@ -251,7 +257,9 @@ final class DeepTimerLaneTests: XCTestCase {
       // 100 is therefore due at Boot 140, not at the pre-sleep Boot 100.
       XCTAssertEqual(
         lane.nextDeadline(at: now),
-        DeepNextDeadline(domain: .monotonic, windowEnd: 100, boot: 140, due: false))
+        DeepNextDeadline(
+          source: lane.laneQueueSource(.monotonic), domain: .monotonic,
+          windowEnd: 100, boot: 140, due: false))
     }
   }
 
