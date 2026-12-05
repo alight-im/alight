@@ -533,6 +533,11 @@ if have nice; then
     run_embedded_script "$root/tarwin-trace/counters/session-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-update/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-block/qos/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    # The block layer's kernel completion-port provider joins the block
+    # scheduler's port boundary to the native kernel's real port objects:
+    # the same object-only compile evidence as the QoS gate beside it, over
+    # every kernel module the provider itself compiles against.
+    run_embedded_script "$root/tarwin-block/kernel-ports/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-power/log/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-power/kernel-log/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-power/thermal/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
@@ -1086,6 +1091,7 @@ if have_swiftq; then
         tarwin-arch-rv64 \
         tarwin-arch-x64 \
         tarwin-block \
+        tarwin-block/kernel-ports \
         tarwin-block/qos \
         tarwin-boot \
         tarwin-device \

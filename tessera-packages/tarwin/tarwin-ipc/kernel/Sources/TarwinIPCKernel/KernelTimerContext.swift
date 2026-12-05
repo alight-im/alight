@@ -135,8 +135,8 @@ extension KernelTimerContext: TimerCaller {
   /// table lock and the lock of the timer's shard are held across `body`,
   /// which registers the object and installs the handle; the creator's
   /// reference ends after it, so the handle then keeps the timer alive and a
-  /// timer `body` did not install is destroyed. An empty pool is the limit
-  /// error and a full per-process count is QuotaExceeded.
+  /// timer `body` did not install is destroyed. An empty fixed object pool is
+  /// OutOfMemory and a full per-process count is QuotaExceeded.
   // Invariant: `timers` is the pinned space the initializer was promised; a
   // fresh slot is the caller's alone until its handle is installed.
   public mutating func withNewTimer(
@@ -146,7 +146,7 @@ extension KernelTimerContext: TimerCaller {
     let slot: Int
     switch take() {
     case .created(let created): slot = created
-    case .exhausted: return CallResult(status: syscallStatus(33, 1))
+    case .exhausted: return CallResult(status: syscallStatus(30, 1))
     case .quotaExceeded: return CallResult(status: syscallStatus(32, 1))
     }
     let timers = unsafe self.timers

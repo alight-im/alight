@@ -2,26 +2,32 @@
 /// ELR points past SVC; only x0...x3 may change during synchronous dispatch.
 public enum ArmTrapLayout {
   public static let sp = 248, elr = 256, spsr = 264, esr = 272, tpidr = 280
-  public static let fpcr = 288, fpsr = 296, userGCSPointer = 304, vectors = 320
+  public static let fpcr = 288, fpsr = 296, userGCSPointer = 304
   /// The interrupted GCSPR_EL2, zero unless the CPU's kernel runs on a
   /// guarded control stack.
   public static let kernelGCSPointer = 312
+  /// The interrupted user thread's POR_EL0 when FEAT_S1POE is active, zero
+  /// when the machine-wide feature gate is absent. The following word is
+  /// alignment padding kept zero so vectors stay sixteen-byte aligned.
+  public static let userPermissionOverlay = 320
+  public static let vectors = 336
   public static let size = vectors + 32 * 16
 
-  /// Entry-owned metadata inside the assembly's 848-byte frame allocation.
-  /// The vector slot is at 832; FAR_EL2 is preserved at 840 because it is
+  /// Entry-owned metadata inside the assembly's 864-byte frame allocation.
+  /// The vector slot is at 848; FAR_EL2 is preserved at 856 because it is
   /// synchronous-fault evidence, not architectural state restored by eret.
-  public static let vectorSlotKind = 832
-  public static let faultAddress = 840
-  public static let allocationSize = 848
+  public static let vectorSlotKind = 848
+  public static let faultAddress = 856
+  public static let allocationSize = 864
 }
 
 /// Per-CPU control words consumed directly by the exception-entry assembly at
 /// TPIDR_EL1. The block itself is pinned private kernel memory. Offsets zero,
 /// eight and twenty-four must be initialized before vector installation.
-/// Offset sixteen is zero until the SMP composition has proved FEAT_GCS
-/// machine-wide and enabled user GCS execution; only then may it publish
-/// `userGCSActive`. Offset twenty-four remains zero until machine-wide MTE
+/// Offset sixteen is zero until the SMP composition publishes optional user
+/// state controls: `userGCSActive` only after machine-wide FEAT_GCS evidence,
+/// and `userPermissionOverlayActive` only after machine-wide FEAT_S1POE
+/// evidence. Offset twenty-four remains zero until machine-wide MTE
 /// admission and exact checking-mode programming permit its controlled bits.
 /// Offset thirty-two is this CPU's `ArmEntrySpeculationControl` word, resolved
 /// from the CPU-model mitigation table before vector installation (§25.8).
@@ -30,10 +36,12 @@ public enum ArmTrapLayout {
 /// or fault that may sleep). Offset forty-eight is the kernel stack top of the
 /// thread this CPU runs, which the scheduler republishes at every switch; the
 /// exit path continues a lower-EL frame there when thread work is requested.
-/// Offset sixteen is a word of two bits: `userGCSActive` as above, and
-/// `kernelGCSActive`, set by `tarwin_aarch64_gcs_enter` when this CPU's
-/// kernel runs on a guarded control stack. Offset fifty-six is the pointer
-/// of this CPU's exception shadow stack; the entry reads it only under
+/// Offset sixteen is a word of feature-publication bits: `userGCSActive` as
+/// above, `kernelGCSActive`, set by `tarwin_aarch64_gcs_enter` when this CPU's
+/// kernel runs on a guarded control stack, and `userPermissionOverlayActive`,
+/// published only after machine-wide FEAT_S1POE evidence when the composition
+/// permits user access to POR_EL0. Offset fifty-six is the pointer of this
+/// CPU's exception shadow stack; the entry reads it only under
 /// `kernelGCSActive`, so a block written before the word existed is valid.
 public enum ArmPerCPUExceptionLayout {
   public static let exceptionStackTop = 0
@@ -47,6 +55,7 @@ public enum ArmPerCPUExceptionLayout {
   public static let minimumSize = 64
   public static let userGCSActive: UInt64 = 1
   public static let kernelGCSActive: UInt64 = 2
+  public static let userPermissionOverlayActive: UInt64 = 4
 }
 
 @_semantics("tarwin.context.any")

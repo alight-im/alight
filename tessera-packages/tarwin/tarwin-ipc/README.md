@@ -375,10 +375,11 @@ The space keeps one fixed account for each process member slot in
 caller-pinned storage. The account is keyed by the member's generation-bearing
 `ProcessKey`, so a reused member slot starts empty and a timer that outlived
 its creator can never consume the next process's count. A creation at the
-limit is refused with QuotaExceeded before it consumes an object slot;
-pool exhaustion remains the object-storage failure. Charging and release are
-one indexed update under the space's gate, independent of the number of
-timers or processes.
+limit is refused with QuotaExceeded before it consumes an object slot.
+Exhaustion of the fixed object pool is OutOfMemory, as it is for the object
+space's other boot-storage pools; it is never TooManyHandles, which names
+handle-namespace capacity. Charging and release are one indexed update under
+the space's gate, independent of the number of timers or processes.
 
 Each CPU programs its architectural timer for `nextDeadline(shard:)` of its
 own shard, which is one atomic load, and calls `fire(shard:)` when it is

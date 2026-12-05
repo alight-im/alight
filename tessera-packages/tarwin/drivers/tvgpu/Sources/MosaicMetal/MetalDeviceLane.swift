@@ -21,14 +21,14 @@
   /// sample. A command consumed at or after its deadline is definitely failed
   /// by the same admission-refusal path rather than partially encoded.
   ///
-  /// Surface rebinding is composition-level: a replacement registration is a
-  /// fresh `MetalSurfaceDevice` bound by the driver after this lane's frame,
-  /// copy and retained-completion state has drained, exactly as
-  /// `TvGpuDeviceLaneBinding` sequences it for the software reference lane.
+  /// Surface rebinding follows `TvGpuSoftwareDeviceLane`: a replacement
+  /// registration is admitted only after this lane's frame, copy and
+  /// retained-completion state has drained, while the rings, endpoint and
+  /// lane-wide serial ordering survive.
   public struct MosaicMetalDeviceLane: ~Copyable {
     private let device: MetalSurfaceDevice
     private var endpoint: TvGpuDeviceEndpoint
-    private let grant: MosaicGrant
+    private var grant: MosaicGrant
     private let commandScratch: UnsafeMutableRawBufferPointer
     private let completionScratch: UnsafeMutableRawBufferPointer
     private let executionClock: () -> UInt64
@@ -87,6 +87,21 @@
       (pending == nil ? 0 : 1) + (followingPending == nil ? 0 : 1)
     }
     public var isQuarantined: Bool { transportFailed }
+
+    /// Bind execution to a fresh surface registration of this same lane.
+    /// The rings, endpoint, interrupt ordering and lane-wide monotonic serial
+    /// state survive. Rebind is refused while any old-registration frame,
+    /// compositor copy or retained completion remains, because the wire
+    /// receipt has no registration generation.
+    @discardableResult
+    public mutating func rebindSurface(grant: MosaicGrant, target: any MTLTexture) -> Bool {
+      guard !transportFailed, pending == nil, followingPending == nil, !resetFailureIssued,
+        inFlight == nil
+      else { return false }
+      guard device.rebind(grant: grant, target: target) else { return false }
+      self.grant = grant
+      return true
+    }
 
     /// Context-isolated counter state is visible to a client only when the
     /// caller has already evaluated Tarwin's live `tessera.kmetal.performance`

@@ -68,11 +68,14 @@
  * the vector table.  Offset 8 is the nesting count, owned exclusively by the
  * entry/exit paths below and updated with exclusive access instructions because
  * a dispatcher may unmask interrupts while still running on the per-CPU stack.
- * Offset 16 is nonzero only after FEAT_GCS has been proven machine-wide: bit 0
- * says user GCS execution has been enabled and gates every optional GCSPR_EL0
- * access; bit 1 says this CPU's kernel runs on a guarded control stack and
+ * Offset 16 is the optional-state publication word: bit 0 says user GCS
+ * execution has been enabled after machine-wide FEAT_GCS evidence and gates
+ * every optional GCSPR_EL0 access; bit 1 says this CPU's kernel runs on a
+ * guarded control stack and
  * gates every GCSPR_EL2 access of the entry and exit paths, and only then is
- * offset 56, the pointer of this CPU's exception shadow stack, read.
+ * offset 56, the pointer of this CPU's exception shadow stack, read. Bit 2
+ * says FEAT_S1POE exists machine-wide and user POR_EL0 state is live; it
+ * gates every access to that architected register.
  * Offset 24 is the exact MTE gate described by ArmPerCPUExceptionLayout.
  */
 
@@ -1507,7 +1510,16 @@ tarwin_vector_common:
     tbz x10, #TARWIN_PERCPU_GCS_USER, 1f
     mrs x11, s3_3_c2_c5_1          /* GCSPR_EL0 */
     str x11, [sp, #TARWIN_FRAME_USER_GCSPR]
-1:  stp q0, q1, [sp, #(TARWIN_FRAME_Q0 + 0)]
+1:  stp xzr, xzr, [sp, #TARWIN_FRAME_USER_POR]
+    /* POR_EL0 is user-writable architectural state on a machine with
+     * FEAT_S1POE even when the translation-overlay control itself is off.
+     * It is not banked by exception entry, so it belongs to the interrupted
+     * thread's frame exactly like TPIDR_EL0 and GCSPR_EL0.
+     */
+    tbz x10, #TARWIN_PERCPU_POE_USER, 2f
+    mrs x11, s3_3_c10_c2_4         /* POR_EL0 */
+    str x11, [sp, #TARWIN_FRAME_USER_POR]
+2:  stp q0, q1, [sp, #(TARWIN_FRAME_Q0 + 0)]
     stp q2, q3, [sp, #(TARWIN_FRAME_Q0 + 32)]
     stp q4, q5, [sp, #(TARWIN_FRAME_Q0 + 64)]
     stp q6, q7, [sp, #(TARWIN_FRAME_Q0 + 96)]
@@ -1650,7 +1662,10 @@ tarwin_vector_common:
     b 3f
 2:  cbz x12, tarwin_vector_no_percpu
 3:  msr s3_3_c2_c5_1, x12          /* GCSPR_EL0 */
-1:
+1:  tbz x11, #TARWIN_PERCPU_POE_USER, 12f
+    ldr x12, [x9, #TARWIN_FRAME_USER_POR]
+    msr s3_3_c10_c2_4, x12         /* POR_EL0 */
+12:
     /* Do not reload q0...q31 here.  The frame copy above is evidence for the
      * dispatcher, not a write-back cache: the kernel's general-register
      * profile and the floating-point bracket keep the live lane exact while
@@ -1742,7 +1757,10 @@ tarwin_aarch64_eret_frame:
     ldr x12, [x18, #TARWIN_FRAME_USER_GCSPR]
     cbz x12, tarwin_aarch64_bad_frame
     msr s3_3_c2_c5_1, x12          /* GCSPR_EL0 */
-1:  ldp q0, q1, [x18, #(TARWIN_FRAME_Q0 + 0)]
+1:  tbz x11, #TARWIN_PERCPU_POE_USER, 2f
+    ldr x12, [x18, #TARWIN_FRAME_USER_POR]
+    msr s3_3_c10_c2_4, x12         /* POR_EL0 */
+2:  ldp q0, q1, [x18, #(TARWIN_FRAME_Q0 + 0)]
     ldp q2, q3, [x18, #(TARWIN_FRAME_Q0 + 32)]
     ldp q4, q5, [x18, #(TARWIN_FRAME_Q0 + 64)]
     ldp q6, q7, [x18, #(TARWIN_FRAME_Q0 + 96)]
@@ -3887,6 +3905,7 @@ tarwin_aarch64_cpu_suspend:
     TARWIN_SUSPEND_SAVE s3_4_c10_c2_2, TARWIN_SUSPEND_PIRE0     /* PIRE0_EL2 */
 1:  tbz x15, #TARWIN_SUSPEND_HAS_POE, 1f
     TARWIN_SUSPEND_SAVE s3_4_c10_c2_4, TARWIN_SUSPEND_POR       /* POR_EL2 */
+    TARWIN_SUSPEND_SAVE s3_3_c10_c2_4, TARWIN_SUSPEND_POR_EL0   /* POR_EL0 */
 1:  tbz x15, #TARWIN_SUSPEND_HAS_GCS, 1f
     TARWIN_SUSPEND_SAVE s3_4_c2_c5_0, TARWIN_SUSPEND_GCSCR      /* GCSCR_EL2 */
     TARWIN_SUSPEND_SAVE s3_4_c2_c5_1, TARWIN_SUSPEND_GCSPR      /* GCSPR_EL2 */
@@ -3999,6 +4018,7 @@ tarwin_aarch64_suspend_resume_entry:
     TARWIN_SUSPEND_LOAD s3_4_c10_c2_2, TARWIN_SUSPEND_PIRE0
 1:  tbz x15, #TARWIN_SUSPEND_HAS_POE, 2f
     TARWIN_SUSPEND_LOAD s3_4_c10_c2_4, TARWIN_SUSPEND_POR
+    TARWIN_SUSPEND_LOAD s3_3_c10_c2_4, TARWIN_SUSPEND_POR_EL0
 2:  isb
     ldr x0, [x19, #TARWIN_SUSPEND_TRANSITION]
     ldr x1, [x19, #TARWIN_SUSPEND_TTBR1]

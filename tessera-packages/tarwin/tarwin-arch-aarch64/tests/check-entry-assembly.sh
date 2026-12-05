@@ -162,7 +162,14 @@ test "$(printf '%s\n' "$configured" | grep -cEi 'msr[[:space:]]+(ttbr0_el2|TTBR0
 # The trap dispatcher cannot re-read FAR_EL2 reliably after nested exceptions.
 # The entry itself must capture it into the frame allocation's metadata word.
 llvm-objdump -d "$out/Entry.o" | grep -Eiq 'mrs[[:space:]]+x9,[[:space:]]*far_el2'
-llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x9,[[:space:]]*\[sp,[[:space:]]*#0x348\]'
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x9,[[:space:]]*\[sp,[[:space:]]*#0x358\]'
+# POR_EL0 is user-writable architectural state on FEAT_S1POE machines. Its
+# save and both return-path restores sit behind bit 2 of the same per-CPU
+# optional-state gate, and the frame word is at 0x140.
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*(por_el0|s3_3_c10_c2_4)')" -ge 5
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x11,[[:space:]]*\[sp,[[:space:]]*#0x140\]'
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'ldr[[:space:]]+x12,[[:space:]]*\[(x9|x18),[[:space:]]*#0x140\]')" -eq 2
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'tbz[[:space:]]+[wx]1[0-9],[[:space:]]*#0x2,')" -ge 3
 # GCSPR_EL0 is user control-flow state: exception save and both return paths
 # must access it only behind the machine-wide per-CPU GCS publication gate.
 test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcspr_el0')" -ge 3
@@ -207,6 +214,8 @@ test "$(llvm-objdump -d "$out/Entry.o" \
   | grep -cEi '(mrs|msr).*(por_el2|s3_4_c10_c2_4)')" -eq 4
 test "$(printf '%s\n' "$suspend" \
   | grep -cEi '(mrs|msr).*(por_el2|s3_4_c10_c2_4)')" -eq 2
+test "$(printf '%s\n' "$suspend" \
+  | grep -cEi '(mrs|msr).*(por_el0|s3_3_c10_c2_4)')" -eq 2
 llvm-objdump -d "$out/Entry.o" | grep -cEi '[[:space:]]gcsb[[:space:]]+dsync' | grep -qx 2
 llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x13,[[:space:]]*\[x0,[[:space:]]*#0x78\]'
 llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x13,[[:space:]]*\[x1,[[:space:]]*#0x78\]'

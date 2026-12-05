@@ -98,15 +98,22 @@ framework positions for every init bias. A result gives the exact library
 RX bounds, slot VA, target VA, per-ISA slot format, and pages
 to seal. None is evidence that a mapping exists or a pointer is signed.
 
-Before entry, the kernel must still verify and install pages from those
-bytes, establish private mapping provenance, authenticate the function
-pointer for the process and seal RELRO, extend PCR 10 with `initSHA256` and
-publish the protected event log. Verification does none of those things.
-On x64 and RV64, `prepareCFIImportPage` reconstructs the private slot page from
-the verified file and writes the raw export address. The checked thunk uses
-the full tag plus IBT or labelled LPAD; this helper does not enable either.
-Seal RELRO read-only/non-executable with no writable aliases before entry.
-Only the AArch64 slot is signed with the process IA key and storage modifier.
+Before entry, the kernel must still establish private mapping provenance and
+page-table protection, authenticate executable pages as required by the
+machine, enable CFI, seal RELRO, extend PCR 10 with `initSHA256` and publish
+the protected event log. Verification does none of those things.
+`set.installUserImages(plan:processMemory:libraryMemory:signer:)` stages the
+two verified ELF members into exact, disjoint private reservations indexed by
+image RVA. It validates the plan, reservation sizes, overlap, RELRO slot and
+tagged target before the first write; a refusal leaves both reservations
+unchanged. It writes the eager import exactly once: raw on x64 and RV64, or
+signed through the caller's process-IA `StoragePointerSigner` with the plan's
+storage modifier on AArch64. The import is still private and RELRO remains
+unsealed. On x64 and RV64, `prepareCFIImportPage` remains the narrower helper
+for reconstructing one slot page when the platform composes pages itself. The
+checked thunk uses the full tag plus IBT or labelled LPAD; neither helper
+enables either. Seal RELRO read-only/non-executable with no writable aliases
+before entry.
 
 `InteropW1` is **host test data, not a boot set for execution**. Its two
 fresh public pins, UUID, ABI hash, entry tag, export and stub bodies are
