@@ -58,8 +58,15 @@ public func runControlledProcess(
   stopWhen: (() -> Bool)? = nil
 ) -> ControlledProcessRun {
   let started = Date()
-  var actions = posix_spawn_file_actions_t()
-  var attributes = posix_spawnattr_t()
+  #if os(Linux)
+    var actions = posix_spawn_file_actions_t()
+    var attributes = posix_spawnattr_t()
+  #else
+    // Darwin imports both as opaque pointer types whose uninitialized value
+    // is nil; Glibc imports them as value types initialized empty.
+    var actions: posix_spawn_file_actions_t?
+    var attributes: posix_spawnattr_t?
+  #endif
   posix_spawn_file_actions_init(&actions)
   posix_spawnattr_init(&attributes)
   defer {

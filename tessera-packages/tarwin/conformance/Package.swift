@@ -1,8 +1,9 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
   name: "TarwinConformance",
+  platforms: [.macOS(.v26)],
   dependencies: [
     .package(path: "../tarwin-arch-aarch64"),
     .package(path: "../tarwin-arch-x64"),
