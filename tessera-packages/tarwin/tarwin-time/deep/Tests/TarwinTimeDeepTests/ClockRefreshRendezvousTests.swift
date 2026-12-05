@@ -8,6 +8,7 @@ private struct RendezvousTransitionHardware: DeepDeadlineTimerHardware {
   var counterReads = 0
   var readHook: (() -> Void)?
   var programHook: ((UInt64) -> Void)?
+  var cancelHook: (() -> Void)?
 
   mutating func readCounter() -> UInt64 {
     counterReads += 1
@@ -22,6 +23,7 @@ private struct RendezvousTransitionHardware: DeepDeadlineTimerHardware {
   }
 
   mutating func cancelDeadline() {
+    cancelHook?()
     programmed = nil
   }
 }
@@ -909,6 +911,288 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
         }
         XCTAssertLessThan(maskIndex, programIndex)
         XCTAssertLessThan(programIndex, restoreIndex)
+      }
+    }
+  }
+
+  func testMachineSuspendDisarmsEveryCapturedComparatorBeforeCompletion() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          lane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 81))
+        _ = try XCTUnwrap(
+          remoteLane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 82))
+        XCTAssertEqual(
+          lane.replanComparator(clock: clocks, hardware: &hardware),
+          .armed(counter: 2_000, changed: true, uncertain: false))
+        XCTAssertEqual(
+          remoteLane.replanComparator(clock: clocks, hardware: &remoteHardware),
+          .armed(counter: 2_000, changed: true, uncertain: false))
+
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepSuspendClockAndDisarmMachine(
+            clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 9, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in true })
+        }
+        guard case .pending(let ticket, let localDisarmed) = started else {
+          XCTFail("machine suspend did not leave exact remote evidence pending: \(started)")
+          return
+        }
+        XCTAssertTrue(localDisarmed)
+        XCTAssertNil(hardware.programmed)
+        XCTAssertNil(clock.read(counter: { 0 }))
+        XCTAssertEqual(rendezvous.requestedRefresh(on: 2), ticket)
+
+        let outcome = deepServeClockSuspend(
+          on: 2, lane: &remoteLane, hardware: &remoteHardware,
+          rendezvous: rendezvous)
+        XCTAssertEqual(
+          outcome, .acknowledged(ticket: ticket, comparatorDisarmed: true))
+        XCTAssertNil(remoteHardware.programmed)
+        XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+      }
+    }
+  }
+
+  func testMachineSuspendDeliveryRefusalKeepsTheIrreversibleTicketRetriable() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          remoteLane.arm(on: .boot, deadline: 500, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 83))
+        XCTAssertEqual(
+          remoteLane.replanComparator(clock: clocks, hardware: &remoteHardware),
+          .armed(counter: 500, changed: true, uncertain: false))
+
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepSuspendClockAndDisarmMachine(
+            clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 9, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in false })
+        }
+        XCTAssertEqual(
+          started, .deliveryRefused(ticket: 1, cpu: 2, localDisarmed: false))
+        XCTAssertEqual(rendezvous.completion(), .pending(1))
+        XCTAssertEqual(rendezvous.requestedRefresh(on: 2), 1)
+
+        var kicks: [String] = []
+        let delivery = rendezvous.retryDelivery { cpu, ticket in
+          kicks.append("\(cpu):\(ticket)")
+          return true
+        }
+        XCTAssertEqual(delivery, .pending(1))
+        XCTAssertEqual(kicks, ["2:1"])
+        XCTAssertEqual(
+          deepServeClockSuspend(
+            on: 2, lane: &remoteLane, hardware: &remoteHardware,
+            rendezvous: rendezvous),
+          .acknowledged(ticket: 1, comparatorDisarmed: true))
+        XCTAssertEqual(rendezvous.completion(), .complete(1))
+      }
+    }
+  }
+
+  func testMachineSuspendRejectsWrongPowerResourceBeforeAnyDisarmOrRequest() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let targets = [0, 2]
+      var kicked = false
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepSuspendClockAndDisarmMachine(
+          clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 7, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { _, _ in
+            kicked = true
+            return true
+          })
+      }
+      XCTAssertEqual(result, .rejected)
+      XCTAssertFalse(kicked)
+      XCTAssertNotNil(clock.read(counter: { 0 }))
+      XCTAssertNil(rendezvous.requestedRefresh(on: 2))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testMachineSuspendRequiresTheInitiatorInTheTargetSetBeforePublishing() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let targets = [2]
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepSuspendClockAndDisarmMachine(
+          clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 9, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { _, _ in true })
+      }
+      XCTAssertEqual(result, .invalid)
+      XCTAssertNotNil(clock.read(counter: { 0 }))
+      XCTAssertNil(rendezvous.requestedRefresh(on: 2))
+    }
+  }
+
+  func testMachineSuspendInterruptFormKeepsPublicationDisarmAndKicksInsideTheMask() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 84))
+      XCTAssertEqual(
+        lane.replanComparator(clock: clocks, hardware: &hardware),
+        .armed(counter: 2_000, changed: true, uncertain: false))
+      var events: [String] = []
+      hardware.readHook = { events.append("read") }
+      hardware.cancelHook = { events.append("cancel") }
+      let targets = [0, 2]
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepSuspendClockAndDisarmMachineInterrupts(
+          clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 9, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { cpu, ticket in
+            events.append("kick(\(cpu),\(ticket))")
+            return true
+          },
+          mask: {
+            events.append("mask")
+            return 91
+          },
+          restore: { ticket in
+            events.append("restore(\(ticket))")
+          })
+      }
+      guard case .pending = result else {
+        XCTFail("machine suspend did not start pending: \(result)")
+        return
+      }
+      XCTAssertEqual(
+        events, ["mask", "read", "cancel", "kick(2,1)", "restore(91)"])
+    }
+  }
+
+  func testSuspendTargetServiceInterruptsDisarmsAndAcknowledgesBeforeRestoring() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          remoteLane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 85))
+        XCTAssertEqual(
+          remoteLane.replanComparator(clock: clocks, hardware: &remoteHardware),
+          .armed(counter: 2_000, changed: true, uncertain: false))
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepSuspendClockAndDisarmMachine(
+            clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 9, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in true })
+        }
+        guard case .pending(let ticket, _) = started else {
+          XCTFail("machine suspend did not leave the remote target pending: \(started)")
+          return
+        }
+        var events: [String] = []
+        remoteHardware.cancelHook = { events.append("cancel") }
+        let outcome = deepServeClockSuspendInterrupts(
+          on: 2, lane: &remoteLane, hardware: &remoteHardware,
+          rendezvous: rendezvous,
+          mask: {
+            events.append("mask")
+            return 91
+          },
+          restore: { interruptTicket in
+            events.append("restore(\(interruptTicket))")
+            XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+          })
+        XCTAssertEqual(
+          outcome, .acknowledged(ticket: ticket, comparatorDisarmed: true))
+        XCTAssertEqual(events, ["mask", "cancel", "restore(91)"])
+      }
+    }
+  }
+
+  func testSuspendTargetServiceReportsSupersessionWithoutRearming() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          remoteLane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 86))
+        XCTAssertEqual(
+          remoteLane.replanComparator(clock: clocks, hardware: &remoteHardware),
+          .armed(counter: 2_000, changed: true, uncertain: false))
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepSuspendClockAndDisarmMachine(
+            clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 9, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in true })
+        }
+        guard case .pending(let ticket, _) = started else {
+          XCTFail("machine suspend did not leave the remote target pending: \(started)")
+          return
+        }
+        withUnsafePointer(to: rendezvous) { rendezvousPointer in
+          remoteHardware.cancelHook = {
+            _ = rendezvousPointer.pointee.abandon()
+          }
+          let outcome = deepServeClockSuspend(
+            on: 2, lane: &remoteLane, hardware: &remoteHardware,
+            rendezvous: rendezvous)
+          XCTAssertEqual(
+            outcome, .superseded(ticket: ticket, comparatorDisarmed: true))
+        }
+        XCTAssertNil(remoteHardware.programmed)
+        XCTAssertNil(rendezvous.requestedRefresh(on: 2))
+        XCTAssertEqual(rendezvous.completion(), .idle)
+      }
+    }
+  }
+
+  /// Delivery retry evidence is a captured-target scan. Even with a
+  /// machine-sized CPU table, retrying a sparse 128-CPU suspend generation
+  /// does not scan the other 1,920 CPUs.
+  func testClockRefreshDeliveryRetryBenchmarkScansOnlyCapturedTargets() throws {
+    try withRendezvous(cpuCount: 2_048) { rendezvous in
+      var targets: [Int] = []
+      for position in 0..<128 { targets.append(position * 16) }
+      XCTAssertEqual(targets.first, 0)
+      let started = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginIrreversibleAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in }, kick: { _, _ in true })
+      }
+      guard case .pending(let ticket) = started else {
+        XCTFail("sparse irreversible rendezvous did not start pending: \(started)")
+        return
+      }
+      withUnsafePointer(to: rendezvous) { rendezvousPointer in
+        measure {
+          for _ in 0..<128 {
+            XCTAssertEqual(
+              rendezvousPointer.pointee.retryDelivery { _, _ in true },
+              .pending(ticket))
+          }
+        }
       }
     }
   }

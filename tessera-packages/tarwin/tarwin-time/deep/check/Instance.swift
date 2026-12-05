@@ -277,5 +277,41 @@ public func checkDeepClockRefreshRendezvousInstance(
   case .idle: seen &+= 64
   case .pending(let ticket), .complete(let ticket): seen &+= ticket & 1
   }
+  let irreversible = unsafe rendezvous.beginIrreversibleAfterPublication(
+    initiatingCpu: 0,
+    targets: UnsafeBufferPointer(start: targets.baseAddress, count: targets.count),
+    publish: { true },
+    refreshLocal: { ticket in
+      seen &+= ticket & 1
+    },
+    kick: { _, ticket in
+      kicks &+= ticket & 1
+      return true
+    })
+  switch irreversible {
+  case .complete(let ticket), .pending(let ticket):
+    seen &+= ticket & 1
+  case .deliveryRefused(ticket: let ticket, cpu: let cpu):
+    seen &+= (ticket & 1) &+ UInt64(cpu & 1)
+  case .busy:
+    seen &+= 4
+  case .invalid:
+    seen &+= 8
+  case .rejected:
+    seen &+= 16
+  case .exhausted:
+    seen &+= 32
+  }
+  switch rendezvous.retryDelivery(kick: { _, ticket in
+    kicks &+= ticket & 1
+    return true
+  }) {
+  case .idle:
+    seen &+= 64
+  case .pending(let ticket), .complete(let ticket):
+    seen &+= ticket & 1
+  case .deliveryRefused(ticket: let ticket, cpu: let cpu):
+    seen &+= (ticket & 1) &+ UInt64(cpu & 1)
+  }
   return seen &+ kicks
 }

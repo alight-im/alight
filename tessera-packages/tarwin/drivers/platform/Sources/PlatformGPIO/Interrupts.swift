@@ -64,7 +64,7 @@ public struct PlatformGPIOAssignedLine: Equatable, Sendable {
 /// directions that firmware permits. The restriction is enforced at the
 /// endpoint rather than trusted to every consumer driver.
 public struct PlatformGPIOAssignedEndpoint: GPIOLineEndpoint {
-  private enum Configured: Equatable {
+  private enum Configured: Equatable, Sendable {
     case input, output
   }
 
@@ -94,16 +94,19 @@ public struct PlatformGPIOAssignedEndpoint: GPIOLineEndpoint {
     case .output(_):
       guard output else { return .failure(.invalidRequest("firmware does not permit GPIO output")) }
     }
-    let result = endpoint.configure(direction)
-    if case .success = result {
-      configuration.configured.withLock {
+    // Commit the grant's direction in the same critical section as the
+    // controller operation, so a concurrent read never observes configured
+    // hardware while the endpoint still believes the line is unconfigured.
+    return configuration.configured.withLock { configured in
+      let result = endpoint.configure(direction)
+      if case .success = result {
         switch direction {
-        case .input: $0 = .input
-        case .output(_): $0 = .output
+        case .input: configured = .input
+        case .output(_): configured = .output
         }
       }
+      return result
     }
-    return result
   }
 
   public func read() -> Result<Bool, DriverError> {

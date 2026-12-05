@@ -191,3 +191,33 @@ private struct Accounting: Equatable {
     ArmPerCPUControl.userGCSPublicationWord(
       current: 0, machineWideFeatures: [.gcs], exceptionNesting: 1) == nil)
 }
+
+@Test func userPermissionOverlayPublicationPreservesEveryOtherOptionalStateBit() throws {
+  let current = ArmPerCPUExceptionLayout.userGCSActive
+    | ArmPerCPUExceptionLayout.kernelGCSActive
+  let published = try #require(
+    ArmPerCPUControl.userPermissionOverlayPublicationWord(
+      current: current, machineWideFeatures: [.stage1PermissionOverlay], exceptionNesting: 0))
+  #expect(published == current | ArmPerCPUExceptionLayout.userPermissionOverlayActive)
+}
+
+@Test func userPermissionOverlayPublicationIsIdempotentBeforeTheFirstException() throws {
+  let current = ArmPerCPUExceptionLayout.userGCSActive
+    | ArmPerCPUExceptionLayout.userPermissionOverlayActive
+  let published = try #require(
+    ArmPerCPUControl.userPermissionOverlayPublicationWord(
+      current: current, machineWideFeatures: [.stage1PermissionOverlay], exceptionNesting: 0))
+  #expect(published == current)
+}
+
+@Test func userPermissionOverlayPublicationRefusesMissingMachineWideEvidence() {
+  #expect(
+    ArmPerCPUControl.userPermissionOverlayPublicationWord(
+      current: 0, machineWideFeatures: [], exceptionNesting: 0) == nil)
+}
+
+@Test func userPermissionOverlayPublicationRefusesAFrameCapturedBeforeTheGate() {
+  #expect(
+    ArmPerCPUControl.userPermissionOverlayPublicationWord(
+      current: 0, machineWideFeatures: [.stage1PermissionOverlay], exceptionNesting: 1) == nil)
+}

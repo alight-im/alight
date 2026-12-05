@@ -84,6 +84,13 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   case processorInventoryAlreadyAdmitted
   /// The unchanged failure evidence of ACPI root-chain and MADT validation.
   case processorInventoryAdmission(ACPIProcessorDiscoveryFailure)
+  /// The complete checksum-covered ACPI root chain whose inventory was
+  /// admitted is not owned the way the immutable handoff memory map
+  /// requires. The structural handoff proof covers only the RSDP prefix;
+  /// allocator overlap or missing non-allocator backing anywhere in the
+  /// root, XSDT or MADT extents is exact refusal evidence before the
+  /// inventory artifact exists.
+  case acpiInventoryOwnership(ACPIInventoryOwnershipFailure)
   /// The unchanged failure evidence of flattened-device-tree `/cpus`
   /// validation for a device-tree processor inventory.
   case deviceTreeInventoryAdmission(DeviceTreeProcessorInventoryFailure)
@@ -450,26 +457,44 @@ public struct EarlyBootComposition {
   /// handoff RSDP root. `source` is stable caller-pinned memory indexed by
   /// physical address; `storage` is caller-pinned inventory scratch whose
   /// first returned entries become the composition's immutable publication
-  /// evidence. Discovery changes no machine state and is therefore not an
-  /// IM-044 phase, but x64 publication cannot occur without this artifact.
+  /// evidence. `map` must be the same pinned memory-map byte extent handoff
+  /// admission validated: after the one-pass root-chain discovery the
+  /// complete checksum-covered RSDP, XSDT and MADT extents are bound against
+  /// that ownership evidence before the artifact exists, so allocator memory
+  /// can never become processor-inventory authority. Discovery changes no
+  /// machine state and is therefore not an IM-044 phase, but publication
+  /// cannot occur without this artifact.
   @_semantics("tarwin.context.any")
   @unsafe public mutating func admitACPIProcessorInventory<S: ByteSource>(
     _ source: S, family: ProcessorFamily,
-    into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+    into storage: UnsafeMutableBufferPointer<FirmwareProcessor>,
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
   ) -> Result<Int, EarlyBootCompositionFailure> {
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard info.rsdp != 0 else { return .failure(.processorInventoryAbsentInHandoff) }
     guard acpiProcessorInventory == nil else {
       return .failure(.processorInventoryAlreadyAdmitted)
     }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
     switch TarwinBoot.admitACPIProcessors(source, rsdp: info.rsdp, family: family, into: storage) {
     case .failure(let failure):
       return .failure(.processorInventoryAdmission(failure))
-    case .success(let count):
-      acpiProcessorInventory = UnsafeBufferPointer(rebasing: storage[..<count])
-      acpiProcessorInventoryFamily = family
-      admittedACPIProcessorCount = count
-      return .success(count)
+    case .success(let inventory):
+      switch bindACPIInventoryOwnership(
+        location: inventory.madt, map: map, mapCount: info.mapCount)
+      {
+      case .failure(let failure):
+        return .failure(.acpiInventoryOwnership(failure))
+      case .success:
+        let count = inventory.processorCount
+        acpiProcessorInventory = UnsafeBufferPointer(rebasing: storage[..<count])
+        acpiProcessorInventoryFamily = family
+        admittedACPIProcessorCount = count
+        return .success(count)
+      }
     }
   }
 
