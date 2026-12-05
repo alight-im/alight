@@ -79,9 +79,31 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(result, .exit(.hypercall(9)))
     XCTAssertEqual(state.pc, 32, "the outer hypercall is behind its instruction; enterGuest was skipped")
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitQualification * 8), 3)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4010)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 1)
     XCTAssertEqual(state.executed, 2, "enterGuest and the outer hypercall both completed")
+  }
+
+  func testReflectedExceptionPublishesItsExactKind() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    // The zero word pair at the inner program counter is no TVISA instruction.
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.guestException,
+      pc: 0x4000)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), NestedExitCause.guestException)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitQualification * 8), 1)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4000)
   }
 
   func testReflectedEnterGuestConsumesOuterBudget() {

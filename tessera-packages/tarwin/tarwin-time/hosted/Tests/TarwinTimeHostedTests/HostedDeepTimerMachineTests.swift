@@ -14,8 +14,9 @@ private let second: UInt64 = 1_000_000_000
 /// the test that allocates it. Kernel lanes and queues are pinned objects;
 /// the heap stands for that pinning here so the host threads of different
 /// CPUs can each serialize their own lane exactly as a kernel lane owner
-/// would. Access is serialized by the test: one lane is only ever touched
-/// from its owning CPU's thread.
+/// would. Access is serialized by the test: owner-local cases touch a lane only
+/// from its owning CPU's thread, while remote-mutation cases hold an explicit
+/// lane lock around owner and foreign accesses.
 private final class LaneStorage: @unchecked Sendable {
   var monotonicSlots: UnsafeMutableBufferPointer<TimerSlot>
   var bootSlots: UnsafeMutableBufferPointer<TimerSlot>
@@ -79,6 +80,49 @@ private final class InterruptLog: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return entries.filter { $0.0 == cpu && $0.1 == .timer }.count
+  }
+}
+
+/// The timer expirations and comparator updates CPU 1 services. The hosting
+/// thread and the test thread synchronize through this lock rather than
+/// inferring lane state while the owner is mutating it.
+private final class TimerDeliveryLog: @unchecked Sendable {
+  private let lock = NSLock()
+  private var expirations: [DeepTimerExpiration] = []
+  private var updates: [DeepTicklessUpdate] = []
+
+  func add(expirations drained: [DeepTimerExpiration], update: DeepTicklessUpdate) {
+    lock.lock()
+    expirations.append(contentsOf: drained)
+    updates.append(update)
+    lock.unlock()
+  }
+
+  var count: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return expirations.count
+  }
+
+  func cookie(at index: Int) -> UInt64? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard expirations.indices.contains(index) else { return nil }
+    return expirations[index].expiration.cookie
+  }
+
+  func firedAt(at index: Int) -> UInt64? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard expirations.indices.contains(index) else { return nil }
+    return expirations[index].expiration.firedAt
+  }
+
+  func update(at index: Int) -> DeepTicklessUpdate? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard updates.indices.contains(index) else { return nil }
+    return updates[index]
   }
 }
 
@@ -678,4 +722,148 @@ final class HostedDeepTimerMachineTests: XCTestCase {
         "an idle machine never ticks after the batch is drained")
     }
   }
+
+  // MARK: Two CPUs, one remote timer mutation
+
+  /// A foreign CPU that arms an earlier timer receives kick evidence in the
+  /// same serialized mutation, uses the machine's inter-processor interrupt,
+  /// and the owning CPU repairs its own comparator before the new window can
+  /// pass. The late timer already behind the old program remains owned by
+  /// the lane and fires at its own exact closing window afterward.
+  func testCrossCPUArmKickRepairsOwnerComparatorAndFiresExactly() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2, counter: .manual(start: 0)))
+    let interrupts = InterruptLog()
+    let deliveries = TimerDeliveryLog()
+    machine.setInterruptHandler { interrupt in
+      interrupts.add(cpu: interrupt.cpu, source: interrupt.source)
+    }
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { page.deallocate() }
+    let clock = try XCTUnwrap(makeClock(page: page))
+    let storage = try XCTUnwrap(LaneStorage(laneIdentitiesBase: 1_011, utcIdentity: 202))
+    let laneLock = NSLock()
+    let ready = Atomic<Bool>(false)
+    let done = Atomic<Bool>(false)
+    let programmed = Atomic<UInt64>(0)
+
+    let owner = try XCTUnwrap(machine.start(cpu: 1) {
+      machine.restoreInterrupts(0)
+      var hardware = HostedDeadlineTimerHardware(machine: machine)
+      laneLock.lock()
+      let startCounter = hardware.readCounter()
+      if let clocks = clock.pointee.withKernelClocks(counter: startCounter, { clocks, _ in clocks }) {
+        _ = storage.lane.pointee.arm(
+          on: .boot, deadline: 10 * second, clock: clocks, counter: startCounter,
+          tolerance: .strict, cookie: 10)
+        if case .armed(let compare, _, _) = storage.lane.pointee.replanComparator(
+          clock: clocks, hardware: &hardware)
+        {
+          programmed.store(compare, ordering: .releasing)
+        }
+      }
+      laneLock.unlock()
+      ready.store(true, ordering: .releasing)
+
+      var seenTimerInterrupts = 0
+      while !done.load(ordering: .acquiring) {
+        machine.waitForInterrupt()
+        let timerInterrupts = interrupts.timerCount(for: 1)
+        laneLock.lock()
+        let counter = hardware.readCounter()
+        guard let clocks = clock.pointee.withKernelClocks(counter: counter, { clocks, _ in clocks })
+        else {
+          laneLock.unlock()
+          continue
+        }
+        if timerInterrupts != seenTimerInterrupts {
+          seenTimerInterrupts = timerInterrupts
+          var expirations = Array(
+            repeating: DeepTimerExpiration(domain: .boot, expiration: TimerExpiration(
+              cookie: 0, expirations: 0, firedAt: 0, more: false)),
+            count: 4)
+          let service = expirations.withUnsafeMutableBufferPointer { output in
+            unsafe storage.lane.pointee.serviceComparatorInterrupt(
+              clock: clocks, hardware: &hardware, into: output)
+          }
+          deliveries.add(
+            expirations: Array(expirations.prefix(service.drained)), update: service.update)
+          if case .armed(let compare, _, _) = service.update {
+            programmed.store(compare, ordering: .releasing)
+          }
+        } else {
+          let update = storage.lane.pointee.replanComparator(clock: clocks, hardware: &hardware)
+          if case .armed(let compare, _, _) = update {
+            programmed.store(compare, ordering: .releasing)
+          }
+        }
+        laneLock.unlock()
+      }
+    })
+
+    let readyDeadline = Date(timeIntervalSinceNow: 10)
+    while !ready.load(ordering: .acquiring), Date() < readyDeadline { usleep(200) }
+    XCTAssertTrue(ready.load(ordering: .acquiring), "CPU 1 programmed its initial lane deadline")
+    XCTAssertEqual(programmed.load(ordering: .acquiring), 10 * second)
+
+    machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      let counter = machine.counter()
+      let clocks = clock.pointee.withKernelClocks(counter: counter) { clocks, _ in clocks }
+      XCTAssertNotNil(clocks)
+      guard let clocks else { return }
+      laneLock.lock()
+      let result = storage.lane.pointee.armAndRemoteNeed(
+        on: .boot, deadline: 2 * second, clock: clocks, counter: counter,
+        tolerance: .strict, cookie: 20)
+      laneLock.unlock()
+
+      XCTAssertNotNil(result.mutation)
+      XCTAssertEqual(
+        result.need,
+        DeepRemoteComparatorNeed(
+          action: .reprogramEarlier(counter: 2 * second, programmed: 10 * second),
+          uncertain: false))
+      XCTAssertEqual(result.need?.requiresKick, true)
+      XCTAssertTrue(machine.sendReschedule(to: 1))
+    }
+
+    let repairDeadline = Date(timeIntervalSinceNow: 10)
+    while programmed.load(ordering: .acquiring) != 2 * second, Date() < repairDeadline {
+      usleep(200)
+    }
+    XCTAssertEqual(programmed.load(ordering: .acquiring), 2 * second,
+      "the owner reprogrammed its own comparator after the kick")
+
+    machine.advanceCounter(by: 2 * second - 1)
+    machine.pollInterrupts()
+    usleep(20_000)
+    XCTAssertEqual(interrupts.timerCount(for: 1), 0,
+      "the repaired comparator cannot fire before the earlier window closes")
+
+    machine.advanceCounter(by: 1)
+    machine.pollInterrupts()
+    let firstDeadline = Date(timeIntervalSinceNow: 10)
+    while deliveries.count < 1, Date() < firstDeadline { usleep(200) }
+    XCTAssertEqual(deliveries.count, 1)
+    XCTAssertEqual(deliveries.cookie(at: 0), 20)
+    XCTAssertEqual(deliveries.firedAt(at: 0), 2 * second)
+    XCTAssertEqual(
+      deliveries.update(at: 0), .armed(counter: 10 * second, changed: true, uncertain: false),
+      "draining the remote arming preserves and reprograms the later timer")
+
+    machine.advanceCounter(by: 8 * second)
+    machine.pollInterrupts()
+    let secondDeadline = Date(timeIntervalSinceNow: 10)
+    while deliveries.count < 2, Date() < secondDeadline { usleep(200) }
+    XCTAssertEqual(deliveries.count, 2)
+    XCTAssertEqual(deliveries.cookie(at: 1), 10)
+    XCTAssertEqual(deliveries.firedAt(at: 1), 10 * second)
+    XCTAssertEqual(interrupts.timerCount(for: 1), 2,
+      "each closing window causes exactly one architectural timer interrupt")
+
+    done.store(true, ordering: .releasing)
+    _ = machine.sendReschedule(to: 1)
+    owner.join()
+  }
+
 }

@@ -2,7 +2,7 @@ import AppKit
 import Dispatch
 import XCTest
 import HostedDeviceWire
-import MacHIDCapture
+@testable import MacHIDCapture
 import MacHIDDriver
 import TarwinArchHosted
 
@@ -289,6 +289,67 @@ final class HIDTests: XCTestCase {
     translator.translate(try mediaEvent(16, down: false), windowSize: .zero)
     XCTAssertNil(ring.pop())
     withExtendedLifetime(driver) {}
+  }
+
+  @MainActor func testTabletSwitchesExposeButtonsAndEraserEnd() throws {
+    let (host, endpoint) = LoopbackChannel.pair()
+    let ring = InputRing(capacity: 8)!
+    let driver = MacHIDDriver(channel: endpoint, ring: ring)
+    let translator = HIDEventTranslator(channel: host)
+    translator.setFocused(true)
+
+    translator.tabletReport(
+      isPoint: false, x: 0, y: 0, pressure: 0, tiltX: 0, tiltY: 0, rotation: 0,
+      buttonMask: [], proximityType: .eraser, enteringProximity: true, time: 10)
+    var report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.deviceId, 3)
+    XCTAssertEqual(report.bytes[0] & 0x32, 0x32, "the eraser end enters inverted")
+    XCTAssertEqual(report.timestampNs, 10)
+
+    translator.tabletReport(
+      isPoint: true, x: 32768, y: 16384, pressure: 0, tiltX: 0, tiltY: 0, rotation: 0,
+      buttonMask: [.penTip, .penLowerSide, .penUpperSide], proximityType: .unknown,
+      enteringProximity: true, time: 11)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[0] & 0x3f, 0x3f, "points keep eraser inversion and both barrel buttons")
+    XCTAssertEqual(UInt16(report.bytes[1]) | UInt16(report.bytes[2]) << 8, 32768)
+    XCTAssertEqual(UInt16(report.bytes[3]) | UInt16(report.bytes[4]) << 8, 16384)
+
+    translator.tabletReport(
+      isPoint: false, x: 0, y: 0, pressure: 0, tiltX: 0, tiltY: 0, rotation: 0,
+      buttonMask: [], proximityType: .pen, enteringProximity: true, time: 12)
+    XCTAssertEqual(ring.pop()?.bytes[0], 2)
+    translator.tabletReport(
+      isPoint: true, x: 0, y: 0, pressure: 1, tiltX: 0, tiltY: 0, rotation: 0,
+      buttonMask: [], proximityType: .unknown, enteringProximity: true, time: 13)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[0] & 0x33, 3, "pressure is the tip fallback and inversion is cleared")
+    withExtendedLifetime(driver) {}
+  }
+
+  func testTabletDescriptorNamesEverySwitchBit() {
+    var page = 0, usages: [Int] = [], firstInput: [Int] = []
+    var index = 0
+    while index < HIDDescriptors.tablet.count {
+      let prefix = HIDDescriptors.tablet[index]; index += 1
+      let length = Int(prefix & 3) == 3 ? 4 : Int(prefix & 3)
+      var value = 0
+      for byte in 0..<length { value |= Int(HIDDescriptors.tablet[index + byte]) << (byte * 8) }
+      switch prefix & 0xfc {
+      case 0x04: page = value
+      case 0x08: usages.append((page << 16) | value)
+      case 0x80:
+        firstInput = Array(usages.prefix(6))
+        index = HIDDescriptors.tablet.count
+      default: break
+      }
+      index += length
+    }
+    XCTAssertEqual(firstInput, [
+      (0x0d << 16) | 0x42, (0x0d << 16) | 0x32,
+      (0x09 << 16) | 1, (0x09 << 16) | 2,
+      (0x0d << 16) | 0x3c, (0x0d << 16) | 0x45,
+    ])
   }
 
   func testDescriptorSizes() {

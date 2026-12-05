@@ -151,7 +151,7 @@ public func deepPublishThreadCPUAccountingAndReplanInterrupts<Hardware: DeepDead
 /// with the same masking contract as the ThreadCpu form. The consumer-count
 /// snapshot, center publication and one-shot program are one same-CPU
 /// critical section; remote-CPU accounting mutations still use the lane's
-/// remote-kick evidence because this mask cannot exclude another CPU.
+/// serialized `AndRemoteNeed` evidence because this mask cannot exclude another CPU.
 @_semantics("tarwin.context.any")
 public func deepPublishProcessCPUAccountingAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
   lane: inout DeepTimerLane, source: DeepDeadlineKey,

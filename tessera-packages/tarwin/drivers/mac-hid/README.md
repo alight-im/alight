@@ -173,8 +173,13 @@ pressed host button and emits one zero-delta pointer frame at the cancellation
 position. A cancellation with no pressed buttons has no guest-visible transition
 and emits nothing.
 
-Tablet flags bit 0 is tip, bit 1 in-range; pressure is 0…65535, tilt in signed
-degrees, twist 0…360 degrees. Forward tabletProximity as well as tabletPoint.
+Tablet flags bit 0 is tip, bit 1 in-range, bit 2 the lower barrel switch
+(Button 1), bit 3 the upper barrel switch (Button 2), bit 4 inverted and
+bit 5 eraser; bits 6–7 are zero. macOS identifies the eraser end only in
+proximity events, so the translator preserves that inversion for subsequent
+points from the same proximity stream and reports inverted and eraser together.
+Pressure is 0…65535, tilt in signed degrees, twist 0…360 degrees. Forward
+tabletProximity as well as tabletPoint.
 Gesture types: 1 magnify, 2 rotate, 3 swipe, 4 smartMagnify, 5 force pressure.
 Deltas are signed
 16.16 (magnification factor delta, rotation degrees, or swipe X/Y respectively).
