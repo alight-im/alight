@@ -35,8 +35,8 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   with the profile's exact uncompressed linear BGRA8 source texture admitted
   before publication.
 
-Compute dispatch and capture are not implemented here, and no KMetal
-family in `kios/KMetal` uses these modules yet: KMetal has no
+Indirect compute dispatch and capture are not implemented here, and no
+KMetal family in `kios/KMetal` uses these modules yet: KMetal has no
 `tessera.tvgpu` family, so nothing here has run beneath KMetal's
 `MTL4Driver`.
 
@@ -61,22 +61,37 @@ sh check-embedded.sh
 `KMetalCommandBuffer` is the command buffer of Tarwin.md sections 22.5, 22.6
 and 22.8 over the buffers of one driver-managed address space. Encoding
 validates API-visible state before anything is recorded — the live context
-and its render class, every range against the buffer table with the device
-access the command needs, and a copy's disjointness under one binding — and
-records the validated private copy (binding, GPU address, exact bytes) into
-fixed caller-owned storage; nothing executes because bytes were written.
-`commit` is the explicit submission: every named buffer is validated again
-against the live context and epoch and counts one use per command that names
-it, refused whole with nothing counted when one stopped resolving. The
-family executor publishes the frozen records to its device and answers
-`finish` when exactly that work completed or was discarded, ending each use,
-so a buffer closed in flight releases its memory and addresses only when the
+and the operation class of each command, every range against the buffer
+table with the device access the command needs, a copy's disjointness under
+one binding, and a dispatch's compute pipeline — and records the validated
+private copy (binding, GPU address, exact bytes, frozen pipeline facts and
+exact thread space) into fixed caller-owned storage; nothing executes
+because bytes were written. A command buffer itself needs only a live
+context: blit encoding checks the render class and compute dispatch checks
+the compute class, so a compute-only context carries no render authority.
+`commit` is the explicit submission: every named buffer and pipeline is
+validated again against the live context and epoch and counts one use per
+command that names it, refused whole with nothing counted when one stopped
+resolving. The pipeline-aware commit and finish forms are mandatory for a
+batch containing a dispatch; the buffer-only forms refuse such a batch
+rather than dropping pipeline lifetime accounting. The family executor
+publishes the frozen records to its device and answers `finish` when exactly
+that work completed or was discarded, ending each use, so a buffer or
+pipeline closed in flight releases its memory and addresses only when the
 device no longer names them. An uncommitted buffer counts nothing and
-`discard` frees its storage. `KMetalCommandBufferTests` runs the recorded
-commands through a memory executor keyed by GPU address and checks the
-bytes, the refusals and the drain, plus flat encode/commit/finish cost over
-thousands of retired batches. Run `nice -n 10 swift test -j 2 --filter
-KMetalCommandBuffer`.
+`discard` frees its storage. Direct dispatches record both forms of thread
+space exactly: a `dispatchThreads` command keeps its exact non-uniform grid
+and its rounded-up threadgroup count, while `dispatchThreadgroups` keeps the
+whole groups and their multiplied grid; overflow or a zero threadgroup-axis
+refuses encoding. Resource binding, family opcode and hardware-limit
+validation remain the family backend's command validation, since the
+generic pipeline admission deliberately does not interpret family-private
+state. `KMetalCommandBufferTests` runs the recorded blit commands through a
+memory executor keyed by GPU address and checks the bytes, the refusals and
+the drain, plus flat encode/commit/finish cost over thousands of retired
+batches. `KMetalComputeDispatchTests` checks exact dispatch geometry, frozen
+pipeline evidence, pipeline-aware lifetime drain and flat dispatch cost. Run
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch"`.
 
 ## Verified programs
 

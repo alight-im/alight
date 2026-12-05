@@ -30,10 +30,14 @@ private final class StopMachine: @unchecked Sendable {
   let region: UnsafeMutableRawPointer
   let cpus: UInt32
   let signals: UnsafeMutablePointer<Atomic<UInt32>>
+  let forcedSignals: UnsafeMutablePointer<Atomic<UInt32>>
   let counters: UnsafeMutablePointer<Atomic<UInt64>>
   let tokens: UnsafeMutablePointer<UInt64>
   let quit = Atomic<Bool>(false)
   let ignoring = Atomic<UInt32>(UInt32.max)
+  /// The processor that answers neither signal, as one halted beyond even
+  /// the non-maskable one's reach.
+  let ignoringForce = Atomic<UInt32>(UInt32.max)
   private var threads: [Thread] = []
   private let finished = Atomic<UInt32>(0)
   static let registerBytes: UInt32 = 16
@@ -45,13 +49,31 @@ private final class StopMachine: @unchecked Sendable {
     board = DebugStopBoard(
       region: region, bytes: bytes, cpus: cpus, registerBytes: Self.registerBytes)!
     signals = .allocate(capacity: Int(cpus))
+    forcedSignals = .allocate(capacity: Int(cpus))
     counters = .allocate(capacity: Int(cpus))
     tokens = .allocate(capacity: Int(cpus))
     for cpu in 0..<Int(cpus) {
       (signals + cpu).initialize(to: Atomic(0))
+      (forcedSignals + cpu).initialize(to: Atomic(0))
       (counters + cpu).initialize(to: Atomic(0))
       (tokens + cpu).initialize(to: 1)
     }
+  }
+
+  private func parked(cpu: UInt32, index: Int) {
+    _ = board.park(
+      cpu: cpu,
+      registers: { offset in
+        if offset == 0 { return UInt8(truncatingIfNeeded: cpu) }
+        if offset >= 8 { return UInt8(truncatingIfNeeded: tokens[index] >> ((UInt64(offset) - 8) * 8)) }
+        return 0
+      },
+      restore: { offset, byte in
+        guard offset >= 8 else { return }
+        let shift = (UInt64(offset) - 8) * 8
+        tokens[index] = tokens[index] & ~(0xff << shift) | UInt64(byte) << shift
+      },
+      relax: { sched_yield() })
   }
 
   func start() {
@@ -60,22 +82,17 @@ private final class StopMachine: @unchecked Sendable {
         let index = Int(cpu)
         while !quit.load(ordering: .relaxed) {
           counters[index].add(tokens[index], ordering: .relaxed)
+          // The non-maskable signal is answered whether or not the
+          // processor is ignoring its interrupt, exactly as one running
+          // with interrupts masked answers only it.
           if signals[index].exchange(0, ordering: .acquiringAndReleasing) != 0,
             ignoring.load(ordering: .relaxed) != cpu
           {
-            _ = board.park(
-              cpu: cpu,
-              registers: { offset in
-                if offset == 0 { return UInt8(truncatingIfNeeded: cpu) }
-                if offset >= 8 { return UInt8(truncatingIfNeeded: tokens[index] >> ((UInt64(offset) - 8) * 8)) }
-                return 0
-              },
-              restore: { offset, byte in
-                guard offset >= 8 else { return }
-                let shift = (UInt64(offset) - 8) * 8
-                tokens[index] = tokens[index] & ~(0xff << shift) | UInt64(byte) << shift
-              },
-              relax: { sched_yield() })
+            parked(cpu: cpu, index: index)
+          } else if forcedSignals[index].exchange(0, ordering: .acquiringAndReleasing) != 0,
+            ignoringForce.load(ordering: .relaxed) != cpu
+          {
+            parked(cpu: cpu, index: index)
           }
         }
         finished.add(1, ordering: .sequentiallyConsistent)
@@ -93,6 +110,39 @@ private final class StopMachine: @unchecked Sendable {
       wait: {
         sched_yield()
         return stopNanoseconds() < deadline
+      })
+  }
+
+  /// A stop with the composition's non-maskable signal and its second
+  /// budget. The first budget is deliberately short where a test wants the
+  /// escalation to fire — a processor that answers its interrupt does so
+  /// within a turn of its loop — and long where the test proves a
+  /// responsive machine is never forced. `forced` reports the processors
+  /// `force` was asked for, in the order the board asked.
+  func stopForcing(
+    firstMilliseconds: UInt64 = 10, deadlineMilliseconds: UInt64 = 20_000,
+    forced: UnsafeMutablePointer<UInt32>?
+  ) -> Bool {
+    var forcedCount = 0
+    let firstDeadline = stopNanoseconds() + firstMilliseconds * 1_000_000
+    let secondDeadline = stopNanoseconds() + deadlineMilliseconds * 1_000_000
+    return board.stopAll(
+      from: 0, registers: { _ in 0xee },
+      signal: { signals[Int($0)].store(1, ordering: .releasing) },
+      force: {
+        if let forced {
+          (forced + forcedCount).pointee = $0
+        }
+        forcedCount += 1
+        forcedSignals[Int($0)].store(1, ordering: .releasing)
+      },
+      wait: {
+        sched_yield()
+        return stopNanoseconds() < firstDeadline
+      },
+      forceWait: {
+        sched_yield()
+        return stopNanoseconds() < secondDeadline
       })
   }
 
@@ -133,6 +183,7 @@ private final class StopMachine: @unchecked Sendable {
     while finished.load(ordering: .acquiring) != cpus - 1 { sched_yield() }
     region.deallocate()
     signals.deallocate()
+    forcedSignals.deallocate()
     counters.deallocate()
     tokens.deallocate()
   }
@@ -205,6 +256,72 @@ private final class StopMachine: @unchecked Sendable {
   #expect(machine.advanced(from: machine.counts()))
   // Once it answers, the machine stops whole.
   machine.ignoring.store(UInt32.max, ordering: .releasing)
+  #expect(machine.stop())
+  #expect(machine.parked == 3)
+  #expect(machine.resume())
+  machine.shutDown()
+}
+
+/// A processor that never answers the maskable interrupt — one running
+/// with its interrupts masked — is interrupted non-maskably once the first
+/// budget ends, and the machine stops whole on the second budget.
+@Test func aProcessorWithInterruptsMaskedIsHeldAfterTheNonMaskableSignal() {
+  let machine = StopMachine(cpus: 4)
+  machine.start()
+  #expect(machine.advanced(from: machine.counts()))
+  machine.ignoring.store(2, ordering: .releasing)
+  let forced = UnsafeMutablePointer<UInt32>.allocate(capacity: 4)
+  defer { forced.deallocate() }
+  for index in 0..<4 { (forced + index).pointee = UInt32.max }
+  // A long first budget: a processor that has not answered after half a
+  // second is not a slow answerer but a masked one, so whatever the load
+  // of the host machine only processor 2 can be escalated.
+  #expect(machine.stopForcing(firstMilliseconds: 500, forced: forced))
+  #expect(machine.stopped)
+  #expect(machine.parked == 3)
+  // Only the processor that never answered was forced, exactly once.
+  #expect(forced.pointee == 2)
+  #expect((forced + 1).pointee == UInt32.max)
+  // Its registers are the ones it was interrupted with, like any other's.
+  #expect(machine.registerByte(cpu: 2, offset: 0) == 2)
+  #expect(machine.resume())
+  #expect(machine.advanced(from: machine.counts()))
+  machine.shutDown()
+}
+
+/// A stop every processor answers inside the first budget never touches
+/// the non-maskable signal at all.
+@Test func aStopInsideTheFirstBudgetForcesNoProcessor() {
+  let machine = StopMachine(cpus: 3)
+  machine.start()
+  #expect(machine.advanced(from: machine.counts()))
+  let forced = UnsafeMutablePointer<UInt32>.allocate(capacity: 3)
+  defer { forced.deallocate() }
+  for index in 0..<3 { (forced + index).pointee = UInt32.max }
+  #expect(machine.stopForcing(forced: forced))
+  #expect(machine.parked == 2)
+  #expect(forced.pointee == UInt32.max)
+  #expect(machine.resume())
+  machine.shutDown()
+}
+
+/// A processor beyond even the non-maskable signal's reach still fails the
+/// whole stop: nothing is published, and the processors that had stopped —
+/// the forced one included — resume.
+@Test func aStopStillHoldsNoneWhenAProcessorAnswersNeitherSignal() {
+  let machine = StopMachine(cpus: 4)
+  machine.start()
+  #expect(machine.advanced(from: machine.counts()))
+  machine.ignoring.store(2, ordering: .releasing)
+  machine.ignoringForce.store(2, ordering: .releasing)
+  #expect(!machine.stopForcing(deadlineMilliseconds: 300, forced: nil))
+  #expect(!machine.stopped)
+  #expect(machine.parked == 0)
+  #expect(machine.registerByte(cpu: 1, offset: 0) == nil)
+  #expect(machine.advanced(from: machine.counts()))
+  // Once it answers again the machine stops whole.
+  machine.ignoring.store(UInt32.max, ordering: .releasing)
+  machine.ignoringForce.store(UInt32.max, ordering: .releasing)
   #expect(machine.stop())
   #expect(machine.parked == 3)
   #expect(machine.resume())

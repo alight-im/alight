@@ -58,7 +58,15 @@ stamped at submission even with the process projection removed before
 recovery (replay never re-authenticates), each payload grant is resolved
 again under the new epoch, the old driver's late epoch-1 completion is
 refused and both operations retire through the completion port against the
-real image.
+real image. `HostedMultiQueueLoopbackTests` wires the same composition the
+way section 20.1 shapes a multi-queue device: one ring pair and one worker
+per hardware queue over a shared image. It proves a queue saturated to its
+depth never holds back another queue's issue or completion, that the wire
+records of each ring carry their own queue field, that a completion offered
+to the wrong queue's `finish` is refused with the operation kept in flight,
+and that a driver restart replays each in-flight operation on the queue its
+command names under the new epoch — never migrated across ring pairs — with
+stale-epoch completions of either queue refused.
 
 The package lives one level down (`hosted/tarwin-block-hosted/`) so its
 SwiftPM identity does not clash with the other `hosted/` packages.

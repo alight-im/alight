@@ -68,6 +68,8 @@ private struct MemoryExecutor {
         for (offset, value) in bytes.enumerated() {
           memory[command.destination.address + UInt64(offset)] = value
         }
+      case .dispatch:
+        return false
       }
     }
     return batch.finish(buffers: &buffers)
@@ -176,7 +178,7 @@ final class KMetalCommandBufferTests: XCTestCase {
       XCTAssertEqual(
         batch.copy(
           from: readwrite, sourceOffset: 0x108, to: readwrite, destinationOffset: 0x100,
-          bytes: 8, context: context, buffers: buffers),
+          bytes: 9, context: context, buffers: buffers),
         .overlapping)
       // Exact disjoint neighbours record.
       XCTAssertNil(batch.copy(
@@ -184,7 +186,7 @@ final class KMetalCommandBufferTests: XCTestCase {
         context: context, buffers: buffers))
       // A foreign context names nothing here.
       guard
-        var foreign = KMetalContext(
+        let foreign = KMetalContext(
           process: 5, adapter: 31, id: 45, epoch: 7, operations: KMetalOperation.render)
       else { return XCTFail() }
       XCTAssertEqual(
@@ -199,15 +201,22 @@ final class KMetalCommandBufferTests: XCTestCase {
     }
   }
 
-  func testCreationRequiresLiveContextAndRenderClass() {
+  func testCreationNeedsALiveContextAndClassIsCheckedPerCommand() {
     // A noncopyable failable creation cannot type-erase to `Any?` for
     // XCTAssertNil; consuming it in a switch answers the same question.
     func refused(_ batch: consuming KMetalCommandBuffer?) -> Bool {
       if case .some = batch { return false }
       return true
     }
-    withCommandBuffers(operations: KMetalOperation.compute) { _, _, context, commands in
-      XCTAssertTrue(refused(KMetalCommandBuffer(context: context, slots: commands)))
+    withCommandBuffers(operations: KMetalOperation.compute) { buffers, space, context, commands in
+      guard
+        let writer = buffers.create(
+          context: context, space: &space, binding: 22, bytes: 0x1000, access: write),
+        var batch = KMetalCommandBuffer(context: context, slots: commands)
+      else { return XCTFail("a compute-only context had no command buffer") }
+      XCTAssertEqual(
+        batch.fill(writer, offset: 0, bytes: 1, value: 0, context: context, buffers: buffers),
+        .missingOperationClass)
     }
     withCommandBuffers { _, _, context, commands in
       context.indicate(.reset)

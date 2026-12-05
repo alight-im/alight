@@ -68,5 +68,6 @@ bulk transfers.
   not exist yet.
 - Frame-based and stream-based formats (H.264, H.265 and the others that
   come as payload formats of their own), still image capture, extension
-  units, and pan, tilt and the other controls `CameraControl` does not
-  name.
+  units, and the controls `CameraControl` does not name: pan and tilt,
+  which the class carries as one pair a control, the relative and
+  momentary controls, the digital window and the region of interest.

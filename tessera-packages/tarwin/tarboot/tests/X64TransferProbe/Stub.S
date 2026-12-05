@@ -24,6 +24,15 @@ probe_control:
         mov     %cr4, %rax
 1:      ret
 
+// void probe_enable_global_pages(void): CR4.PGE on. The probe engages the
+// state firmware may have so tarboot's switch has to evict it.
+        .globl  probe_enable_global_pages
+probe_enable_global_pages:
+        mov     %cr4, %rax
+        bts     $7, %rax
+        mov     %rax, %cr4
+        ret
+
 // The stand-in kernel's entry, reached as section 6.6 has a kernel entered:
 // rdi = the boot information block. It hands rdi to `probe_kernel`.
         .globl  probe_kernel_entry

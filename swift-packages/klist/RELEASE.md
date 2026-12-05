@@ -15,9 +15,14 @@
 - The reader enforces the klist document grammar: one top-level value, unique
   dictionary keys, strict number, date and data spellings, no bare text and no
   unknown attributes.
+- `Klist.data(from:)`, atomic `Klist.write(_:to:)` and `KlistEncoder` write
+  canonical klist documents for property-list-shaped values and `Codable`
+  manifests, expanding floating-point exponent spellings into the format's
+  positional-decimal grammar instead of emitting unreadable documents.
 
 ## Validation
 
-- `swift test --filter decodesEveryValueType` passed on macOS arm64 through
-  the shared build queue.
-- The new CI had not run yet when these notes were written.
+- `swiftq run swift test --filter KlistWriterTests` passed on macOS arm64
+  through the shared build queue.
+- `swiftq run swift test --filter KlistEncoderTests` passed on macOS arm64
+  through the shared build queue.

@@ -83,6 +83,48 @@ final class BlockTests: XCTestCase {
     XCTAssertNil(NetworkBlockParameters(parameters(out: 512)))
   }
 
+  func testFrameCheckedBlocksRoundTripAndBadChecksAreDropped() throws {
+    for format in [NetworkBlockFormat.sixteen, .thirtyTwo] {
+      let parsed = try XCTUnwrap(NetworkBlockParameters(parameters(formats: 3)))
+      var writer = NetworkBlockWriter(
+        parameters: parsed, limit: 16384, packetBytes: 512, format: format, frameChecks: true)
+      let short = frame(20, seed: 40)
+      let whole = frame(300, seed: 41)
+      XCTAssertTrue(writer.append(short))
+      XCTAssertTrue(writer.append(whole))
+      let block = writer.finish(sequence: 20)
+      let table =
+        format == .sixteen
+        ? Int(block[10]) | Int(block[11]) << 8
+        : Int(block[12]) | Int(block[13]) << 8 | Int(block[14]) << 16 | Int(block[15]) << 24
+      XCTAssertEqual(block[table + 3], 0x31)
+      let ranges = try XCTUnwrap(
+        networkBlockFrames(block, maximumFrameBytes: 1514, expectedFormat: format))
+      XCTAssertEqual(ranges.count, 2)
+      // Padding before the check is part of the datagram; only the check
+      // itself is taken off.
+      XCTAssertEqual(ranges[0].count, 60)
+      XCTAssertEqual(Array(block[ranges[0]].prefix(short.count)), short)
+      XCTAssertTrue(Array(block[ranges[0]].dropFirst(short.count)).allSatisfy { $0 == 0 })
+      XCTAssertEqual(Array(block[ranges[1]]), whole)
+      // Independent vectors: the standard CRC-32 of the padded first frame
+      // is cb54dbef and of the second e50366c8, least significant byte first.
+      XCTAssertEqual(Array(block[ranges[0].upperBound..<ranges[0].upperBound + 4]), [239, 219, 84, 203])
+      XCTAssertEqual(Array(block[ranges[1].upperBound..<ranges[1].upperBound + 4]), [200, 102, 3, 229])
+
+      var corrupt = block
+      let first =
+        format == .sixteen
+        ? Int(block[table + 8]) | Int(block[table + 9]) << 8
+        : Int(block[table + 16]) | Int(block[table + 17]) << 8 | Int(block[table + 18]) << 16
+          | Int(block[table + 19]) << 24
+      corrupt[first + 60] ^= 1
+      let surviving = try XCTUnwrap(
+        networkBlockFrames(corrupt, maximumFrameBytes: 1514, expectedFormat: format))
+      XCTAssertEqual(surviving.map { Array(corrupt[$0]) }, [whole])
+    }
+  }
+
   func testThirtyTwoBitBlocksRoundTrip() throws {
     let parsed = try XCTUnwrap(NetworkBlockParameters(parameters(formats: 3)))
     var writer = NetworkBlockWriter(

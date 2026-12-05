@@ -16,8 +16,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   multiprocessor services run the read on each application processor.
 - `x64/Machine.swift`, `x64/Entry.S`: those reads; the section 6.6 entry
   state (tarboot's own four-level identity map of all memory, entered
-  through a 32-bit segment so it also leaves five-level paging; every other
-  processor reset to wait-for-SIPI by an INIT); kernel entry with `rdi`
+  through a 32-bit segment so it also leaves five-level paging, with
+  firmware's global translations evicted; every other processor reset to
+  wait-for-SIPI by an INIT); kernel entry with `rdi`
   holding the boot information block; the trust material (decision BO-069).
 - `rv64/Main.swift`: the same sequence for rv64. Every hart is admitted
   from its RHCT entry (ISA string and MMU type), the SBI version and the

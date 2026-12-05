@@ -1,6 +1,29 @@
 import TarwinDeviceKit
 import UsbSimulation
 
+// The adapter's own 802.3 frame check arithmetic, deliberately not shared
+// with the driver whose blocks it judges.
+private func ethernetFrameCheck(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+  var check: UInt32 = 0xffff_ffff
+  for byte in bytes {
+    check ^= UInt32(byte)
+    for _ in 0..<8 {
+      check = check & 1 == 0 ? check >> 1 : (check >> 1) ^ 0xedb8_8320
+    }
+  }
+  return check ^ 0xffff_ffff
+}
+
+private func checkedEthernetFrame(_ frame: [UInt8]) -> [UInt8] {
+  var wire = frame
+  if wire.count < 60 { wire.append(contentsOf: repeatElement(0, count: 60 - wire.count)) }
+  let check = ethernetFrameCheck(wire[...])
+  for shift in stride(from: 0, to: 32, by: 8) {
+    wire.append(UInt8((check >> shift) & 0xff))
+  }
+  return wire
+}
+
 /// A USB Ethernet adapter for tests: a CDC ECM or NCM function as its
 /// class specification describes one, written from that text and sharing
 /// nothing with the driver. It checks what the host does against the class
@@ -51,6 +74,8 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
   public private(set) var datagramBytes: UInt16
   /// Whether the host selected the 32-bit transfer-block format.
   public private(set) var blockFormat32 = false
+  /// Whether inbound blocks carry frame checks (NCM's CRC mode).
+  public private(set) var frameChecks = false
   /// Every SET_NTB_FORMAT value the host sent since the function was last reset.
   public private(set) var formatSelections: [UInt16] = []
   /// Frames an NCM adapter puts in one block at most.
@@ -154,6 +179,7 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
     inputBytes = options.inMaxBytes
     datagramBytes = options.maxSegmentBytes
     blockFormat32 = false
+    frameChecks = false
     formatSelections = []
     partial = []
     terminatorOwed = false
@@ -243,6 +269,18 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
       guard size >= 1514, size <= options.maxSegmentBytes else { return .stall }
       datagramBytes = size
       return .ack
+    case 0x89 where input && ncm:
+      guard options.capabilities & 0b1_0000 != 0 else { return .stall }
+      return .data([frameChecks ? 1 : 0, 0])
+    case 0x8a where !input && ncm:
+      guard options.capabilities & 0b1_0000 != 0 else { return .stall }
+      guard parameterChange() else { return .stall }
+      guard setup.length == 0, setup.value <= 1 else {
+        noteProtocolError("a frame-check mode that is not zero or one")
+        return .stall
+      }
+      frameChecks = setup.value == 1
+      return .ack
     default:
       return nil
     }
@@ -318,8 +356,11 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
       guard table % Int(options.alignment) == 0 else { return bad("table at \(table) misaligned") }
       let minimum = wide ? 32 : 16
       guard table >= header, table + minimum <= length else { return bad("table outside at \(table)") }
-      let signature = wide ? Array("ncm0".utf8) : Array("NCM0".utf8)
-      guard Array(block[table..<table + 4]) == signature else { return bad("no table at \(table)") }
+      let prefix = wide ? Array("ncm".utf8) : Array("NCM".utf8)
+      guard Array(block[table..<table + 3]) == prefix,
+        block[table + 3] == 0x30 || block[table + 3] == 0x31
+      else { return bad("no table at \(table)") }
+      let checked = block[table + 3] == 0x31
       let size = two(table + 4)
       guard size >= minimum, size % 4 == 0, table + size <= length else { return bad("table size \(size)") }
       var entry = table + (wide ? 16 : 8)
@@ -335,12 +376,23 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
           break
         }
         guard offset >= header, offset + bytes <= length else { return bad("frame outside the block") }
-        guard bytes >= 14, bytes <= Int(datagramBytes) else { return bad("frame of \(bytes) bytes") }
-        guard (offset + 14) % Int(options.divisor) == Int(options.remainder) else {
+        var frameBytes = bytes
+        if checked {
+          guard bytes >= 64, bytes - 4 <= Int(datagramBytes) else { return bad("checked frame of \(bytes) bytes") }
+          frameBytes -= 4
+          let stored = four(offset + frameBytes)
+          guard stored == Int(ethernetFrameCheck(block[offset..<offset + frameBytes])) else {
+            bad("bad frame check")
+            continue
+          }
+        } else {
+          guard bytes <= Int(datagramBytes) else { return bad("frame of \(bytes) bytes") }
+        }
+        guard bytes >= 14, (offset + 14) % Int(options.divisor) == Int(options.remainder) else {
           return bad("frame payload at \(offset + 14) misaligned")
         }
         count += 1
-        sent.append(Array(block[offset..<offset + bytes]))
+        sent.append(Array(block[offset..<offset + frameBytes]))
       }
       guard terminated else { return bad("table without terminator") }
       table = wide ? four(table + 8) : two(table + 6)
@@ -422,9 +474,11 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
       return (offsets, at)
     }
     while incomingHead < incoming.count, chosen.count < framesPerBlock {
-      let next = layout(chosen + [incoming[incomingHead]])
+      let frame = incoming[incomingHead]
+      let wire = frameChecks ? checkedEthernetFrame(frame) : frame
+      let next = layout(chosen + [wire])
       guard next.total <= Int(inputBytes) || chosen.isEmpty else { break }
-      chosen.append(incoming[incomingHead])
+      chosen.append(wire)
       incomingHead += 1
       size = next.total
     }
@@ -450,7 +504,9 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
       put16(8, block.count)
       put16(10, header)
     }
-    block.replaceSubrange(header..<header + 4, with: Array((wide ? "ncm0" : "NCM0").utf8))
+    block.replaceSubrange(
+      header..<header + 4,
+      with: Array((wide ? (frameChecks ? "ncm1" : "ncm0") : (frameChecks ? "NCM1" : "NCM0")).utf8))
     put16(header + 4, tableHeader + entryBytes * (chosen.count + 1))
     for (index, frame) in chosen.enumerated() {
       let entry = header + tableHeader + entryBytes * index

@@ -18,6 +18,17 @@
 # a verdict, and 0 otherwise.
 set -euo pipefail
 
+# Every compile, emulator and scenario is a child of this script, so lowering
+# the script's own priority lowers all of them on a shared build machine.
+if [ "${TARWIN_SECTION6_NICED:-}" != 1 ]; then
+    if ! command -v nice >/dev/null 2>&1; then
+        echo "validate-section6.sh: nice is required" >&2
+        exit 2
+    fi
+    export TARWIN_SECTION6_NICED=1
+    exec nice -n 10 bash "$0" "$@"
+fi
+
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 usage="usage: validate-section6.sh <work directory> [--print-plan] [--only=<area>[,<area>...]] [aarch64|x64|rv64]..."
 if (($# == 0)); then

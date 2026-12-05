@@ -1008,8 +1008,7 @@ func runProbe() -> UInt64 {
   let described = reserve(KernelSchedulerCPU.self, cpuCount)
   unsafe described.initialize(
     repeating: KernelSchedulerCPU(
-      cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
-      isolatedSiblings: false),
+      cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false),
     count: cpuCount)
   guard
     let bytes = KernelScheduler<ProbePlatform>.storageBytes(

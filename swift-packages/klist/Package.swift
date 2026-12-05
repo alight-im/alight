@@ -5,9 +5,9 @@ import PackageDescription
 /// release week (RELEASES.md).
 let version: String = "26.10.4"
 
-/// Klist: reads `.klist` files, our typed settings format
+/// Klist: reads and writes `.klist` files, our typed settings format
 /// (languages/klf-kira/languages/kira/docs/klist.md), as property-list-shaped
-/// values or as `Decodable` types. Foundation only: FoundationXML on Linux.
+/// values or as `Codable` types. Foundation only: FoundationXML on Linux.
 let package = Package(
   name: "Klist",
   platforms: [.iOS(.v16), .macOS(.v26)],

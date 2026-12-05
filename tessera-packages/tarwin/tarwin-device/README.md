@@ -484,7 +484,32 @@ Substreams carry §19.4(5): `installContext` binds a process's own pinned stage 
 
 `nextEvent` consumes the event queue without allocating: translation, permission, address-size, access, ATS and substream violations (including a substream nothing is bound to) are `outsideDomain` with the stream, substream, address and direction (composition raises TARWIN-D0003 and restarts the group); a transaction from a stream without an entry is `unassigned`; anything about the unit's own structures is `integrity` and is never attributed to a driver. Overflow is reported, never hidden.
 
-The suite drives these against an independent model of the architectural stream → context → table walk, so "a device reaches only what its domain maps" is checked by walking what was written rather than by reading it back. On the aarch64 QEMU machine the same backend runs against QEMU's SMMUv3 and two bus-mastering `edu` devices (`conformance/check-devices-guest.sh`, case `device.dma-isolation`): the unit is fenced with `Smmuv3Unit.abortUntranslated` — the boot fence for a unit firmware left idle and bypassing, which sets the global abort and writes nothing to a unit in use — started, and each mapping is made by `dma_buffer_create` through the dispatcher. Nested stage 2 for guests, PRI queue service, MSI routing of the unit's own interrupts, IORT stream-ID discovery and execution against a physical unit remain composition and integration evidence.
+The suite drives these against an independent model of the architectural stream → context → table walk, so "a device reaches only what its domain maps" is checked by walking what was written rather than by reading it back. On the aarch64 QEMU machine the same backend runs against QEMU's SMMUv3 and two bus-mastering `edu` devices (`conformance/check-devices-guest.sh`, case `device.dma-isolation`): the unit is fenced with `Smmuv3Unit.abortUntranslated` — the boot fence for a unit firmware left idle and bypassing, which sets the global abort and writes nothing to a unit in use — started, and each mapping is made by `dma_buffer_create` through the dispatcher. Nested stage 2 for guests, PRI queue service, MSI routing of the unit's own interrupts, composition of the IORT discovery below into the machine inventory and execution against a physical unit remain composition and integration evidence.
+
+`firmwareIortSmmuv3` is the ACPI discovery half of that backend on machines
+that describe their topology through the I/O Remapping Table rather than the
+device tree. It reads a checksum-valid complete IORT and answers, for
+one PCI requester of one segment: the generic SMMUv3 unit whose translation
+the requester arrives under, the exact stream identifier the root complex's
+input-to-output mapping assigns it, the unit's register window (the
+architectural 128 KiB page pair, which the trusted memory map must reserve),
+its four wired interrupt numbers and the root complex's cache-coherence
+attribute. The walk is allocation-free and fail-closed in the shape of the
+DMAR and IVRS readers: malformed or overlapping mappings, mappings whose
+output is absent or cannot translate (a named component, another root
+complex, a performance-monitor group), duplicate coverage of the requester,
+SMMUv1/v2 units, vendor-specific SMMUv3 models, unknown node types, unknown
+flag bits and nonzero reserved fields each refuse the whole table rather than
+drive a device without the firmware's complete constraints. Mappings that
+terminate at an ITS group are validated and ignored because the kernel
+remaps every interrupt itself, so the ordinary pair of MSI and DMA mappings
+real firmware gives one input range neither shadows the translation answer
+nor refuses the table. A machine whose root complexes chain translation or
+whose table mixes unit generations is simply not one this kernel grants
+slots on; there is no identity fallback. ITS-group multi-MSI routing,
+named-component (platform-device) stream discovery, PMCG counter use and the
+node's proximity and PASID-capability fields remain composition obligations
+of the inventory, exactly as the PCI ECAM walk's hot-plug evidence does.
 
 ## RISC-V IOMMU: first-stage translation
 

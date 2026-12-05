@@ -1,4 +1,252 @@
 # Tarwin specification audit
+Round 127, second increment, at 16749: fold the Tarwin-affecting landed
+changes of 16680 to 16749. They are 16680 (revocation-edge corruption
+evidence: the exact coordinator now has focused proof that a missing routed
+object is fail-closed evidence and that divergence between close withdrawal
+and object cancellation accounting is reported rather than silently treated
+as a clean close; sections 9 and 34), 16683 (heterogeneous multi-cluster
+scheduling evidence: Background load remains on the efficiency cluster even
+when that cluster is saturated and the performance cluster is idle, only the
+loaded cluster's frequency rises, and the composition evidence covers the
+ordering of independent cluster governance; sections 12 and 34), 16685
+(nested counter virtualization composed through the outer virtual counter:
+an inner guest hypervisor's scale and offset are applied to the counter value
+the outer vCPU observes, never to the raw machine counter, while the base
+hardware port is copied in and written back so cancellation, interrupt and
+buffer mutations survive the inner run; sections 23 and 34), 16688 (firmware
+textual match evidence carried beside fixed-size hardware records into
+DeviceKit: strict UTF-8 ACPI `_HID`, `_CID`, `_UID` and `_ADR` or device-tree
+path and complete compatible list become registered `acpi.*` and `dt.*`
+match properties, ACPI companion evidence is keyed to the PCI function it
+describes, malformed transport evidence drops as a whole, and inventory
+reconciliation carries the addition sidecar in the same parent-first
+transaction; section 19), 16690 (a live aarch64 processor-admission probe
+running the production identity primitive on QEMU at EL2/VHE: all seventeen
+architectural identity words are independently witnessed in reverse storage
+order and QEMU's max processor is checked for the mandatory W0 instruction,
+EL2, VHE, PAN2, 16-KiB-granule, GICv3-system-register and timer evidence;
+sections 5 and 34), 16691 (macOS host-folder hole punching made exact:
+`F_PUNCHHOLE` is used only for complete host-filesystem-block intersections,
+surrounding bytes and file size survive, zero-length EOF intersections are
+no-ops, and unaligned or unsupported punches are unsupported rather than
+widened over bytes outside the request; sections 20 and 34), 16693 (hosted
+`trace.monotonic` conformance over production per-CPU kernel trace rings:
+concurrent writers publish on their own hosted CPUs while a neighbouring CPU
+drains through the canonical service view, publication order is bounded by
+machine-clock readings, stale site readings clamp to the ring's newest
+instant, strictly ordered cross-CPU emissions stay ordered, a full ring
+counts loss and is retried, and a bare producer refuses an older record;
+sections 28 and 34), 16694 (the loader execution probe carrying initial TLS:
+the signed x64/rv64 image has a PT_TLS template and TLS record, the signed
+TP-relative symbol offset is derived through the loader's real initial
+layout, successful binding reaches the sealed slot, and a missing import or
+runtime resolution or unavailable feature observation rolls the TLS and all
+earlier writes back; sections 7 and 34), 16695 (interrupt-safe address
+waiting, recorded centrally as SY-040: address, sleep and object admission,
+timeout or cancellation completion, physical and object wake publication and
+requeue each mask before bucket-gate ownership and restore the exact token
+only after every gate is released; admission keeps word or object samples,
+the clock sample, insertion and scheduler block publication inside the same
+masked atomic edge, and requeue uses one mask across the ordered pair;
+section 15), 16696 (the power service's PowerInfo baseline publication,
+recorded centrally as PW-135: bank `0x10980` `Power.publishInfo` carries the
+service-owned percentage, state, supply, low-power, time, draw and GPU
+fields in six call words, the kernel's one serialized page writer revises
+the record without erasing thermal fields, the kernel stamps Boot time and
+the thermal state in force itself, invalid fields publish nothing, and the
+bounded composition publication hook runs under the page leaf lock; sections
+16 and 26), 16698 (pool-wide multi-segment compression execution: cold
+resident pages are placed by the directory's best-fit segment with one
+fullest-free overflow attempt when no segment can prove worst-case room,
+absolute per-segment accounting is republished after every store so best fit
+inside one batch follows the pool being filled, pool-capacity exhaustion is
+distinguished from candidate failure without consuming the candidate or
+revoking translations, and missing-segment composition evidence remains
+separate; section 13), 16699 (KMetal pipeline admission over verified
+programs: compute binds exactly one admitted compute program and render up
+to four admitted render programs of the same live context and engine,
+operation classes are exact, admission holds program memory for the
+pipeline's life, captured binary extent/digest/debug facts survive client
+reference changes, refusal releases everything already held, every use
+re-resolves the generation ticket and close drains slot, execution and
+device-translation evidence before memory reuse; sections 22 and 34),
+16703 (tarboot admitting piecewise device-tree copy backing: the UEFI copy
+of the merged flattened tree may cross adjacent firmware descriptors only
+when every byte is covered by ordinary writable LoaderData exactly as the
+handoff pins are, with holes, conventional memory, read-protected memory,
+empty ranges and overflowing extents refused before TBIB may name the copy;
+sections 5 and 6), 16704 (ACPI embedded controllers without an event line
+polled rather than left silent: one twenty-millisecond one-shot ask is
+outstanding while running, events are drained with the same paced semantics
+as interrupt delivery, suspension and shutdown cancel the ask, a stale timer
+is inert, resume samples what was raised, and controllers with lines are
+never polled; sections 19 and 26), 16707 (loader TLS probe evidence tidied
+so the outcome names file-backed and zero-filled template coverage precisely
+and the reservation uses the loader layout directly; sections 7 and 34),
+16708 (hosted atomic journal transactions serialized through the one
+sidecar: disjoint atomic units written by concurrent hosted workers cannot
+interleave data and commit headers, the raw image remains byte-for-byte the
+guest medium, and a foreign or unreadable sidecar fails a read-write open
+rather than silently downgrading the image to one without atomic writes;
+sections 20 and 34), 16711 (continuous ChaCha random streams, recorded
+centrally as SE-077: output is the concatenation of second halves of
+key-ratcheting blocks independent of fill splitting, a partially consumed
+32-byte tail is erased as delivered, empty fills do not advance, fresh-block
+count is exact, and `KernelRandom` spends budget before mutation so budget
+refusal writes and consumes nothing; section 31), 16712 (the live recovery
+probe wired into `platform-tests.sh` with the LLVM object-tool shims it
+needs: the production recovery program boots bare on aarch64 and rv64 and as
+x64 firmware, the real serial recovery wire is driven with `tarwin-recover`,
+and emulator memory validates device state, while missing ISA, QEMU or
+toolchain pieces are explicit NOT RUN evidence; sections 30 and 34), 16713
+(complete train release layouts: `tarwin-package-pack release` emits
+`train.tpk`, canonical `train.trm`, deterministic `recovery.img`, the exact
+`recovery.tir`/`recovery.sig` pair and canonical `release.trl`; artifacts
+are repacked or copied from authenticated bytes, staged under a temporary
+sibling and renamed only when complete, the TRL1 inventory binds train and
+security versions plus size and whole-object SHA-256 in fixed order with a
+trailing self-digest, `releasecheck` authenticates and reproduces every
+deterministic artifact byte for byte, and foreign objects reject the fixed
+namespace apart from ignored macOS metadata names; sections 29 and 30),
+16714 (usb-video bulk frames paced by capture schedule: stream start fixes
+the first frame's bus time, later frames follow one frame interval, the
+first bytes cannot precede capture behind the sensor pipeline, and the
+simulation proves capture timestamps under that schedule; sections 19 and
+34), 16715 (complete boot-set artifact verification: `tarwin-image-verify
+--boot-set` validates tarboot's TIRA structure, fixed inventory, exact
+member digests and canonical configuration, then verifies kernel, init,
+DeviceKit manager, LibTessera and each policy-named driver in its required
+role, reporting configuration facts, system-root hash and image proofs while
+leaving archive-signature enrollment and signer policy outside the
+unsigned-archive proof; sections 6, 7 and 29), 16719 (the hosted kernel
+gate's completion pump collecting ready continuations before mutating the
+waiting table so a reply that becomes ready during one pump is not skipped,
+with exact send-once evidence for two waiters; sections 10, 16 and 34),
+16723 (the x64 multiprocessor-wakeup mailbox bound to immutable handoff
+memory, recorded centrally as BO-114: exactly one acpiNVS entry must cover
+the whole page, non-NVS coverage is terminal even when it ends inside the
+page, fragmented NVS coverage is exact evidence, the command word must read
+Noop through caller-pinned memory before first use, mutated map bytes are
+rewalked checked, and the admission itself writes nothing; sections 5 and
+6), 16724 (probe backward-edge hardening proved in machine code, recorded
+centrally as PR-062: aarch64 compiles with branch protection and the linker
+requires every calling function to sign at entry and authenticate before
+every return, leaf functions need no signing, unsigned callers and
+unauthenticated returns end the link in `.returnSigning`, while x64 and rv64
+correctly have no in-image instruction pattern when CET or Zicfiss makes the
+processor perform the comparison; section 27), 16726 (flat closure import
+address ownership: one caller-pinned output extent is carved by zero-based,
+monotone starts ending exactly at its word count, every output is proved
+disjoint from inputs, immutable images and module names before resolution
+writes, malformed orders and empty closures are invalid, and rollback still
+withdraws what a failing resolution installed; section 7), 16727 (the hosted
+I/O boot preflight registered as `integration.hosted-io-preflight`: the
+script runs niced and queued, builds the proof runner separately from the
+SwiftPM unit suite, proves kernel boot, task lifecycle and damaged-image
+refusal on macOS, and is registered as development evidence without claiming
+the unavailable guest application run; section 34), 16728 (hosted TRFS
+advisory discards, including the once-a-boot swap-extent discard, forwarded
+through the media adapter to the file-backed block device's exact hole
+punching or zeroing so discarded blocks read back as zero; sections 20 and
+34), 16730 (mac-display physical-screen reconciliation: outputs are keyed
+only by nonzero window-server display numbers, never positional indexes,
+missing or duplicate identities are rejected and counted, unchanged
+identities keep output objects, removals retire generations, reattachments
+create fresh outputs and generations, geometry/scale/refresh changes refresh
+mode generation, windows are never reused across hardware identities and a
+closed or ordered-out window is restored without replacing live output
+generation; sections 22 and 34), 16731 (TRFS guest checks wired into
+`platform-tests.sh`: the measured-mount, key, AES-XTS and block-channel
+profiles compile for all three kernel targets, GuestIO runs as host protocol
+regression, the encrypted writable-block guest boots on all three ISAs with
+plaintext searches after three mounts, and the CPU-cipher guest compares the
+instruction cipher with the portable one when QEMU rv64 supplies Zkne/Zknd;
+sections 20 and 34), 16732 (the x64 tarboot firmware probe re-packing its
+older fixed 36-word CPU snapshot into admission's 44-word wire contract:
+the added leaf rows remain zero evidence rather than manufactured optional
+features, VMX capability words move to their architectural positions, and
+mandatory admission evidence is checked by the real consumer; sections 5 and
+34), 16733 (a live aarch64 user-copy fault-recovery probe executing the
+production primitives first untranslated and then under real stage-one
+translation: PAN makes privileged access to the user page fault, LDTR/STTR
+copyin/copyout complete through user permissions, every exported access
+label including byte-granular relative-alignment forms faults once at the
+expected user address, and the real vector entry redirects to the published
+fixup instead of panicking or re-entering the access; sections 13 and 34),
+16736 (x64 FRED admission evidence corrected and executed: control fields
+are decoded with current stack level, same-stack shadow-stack decrement,
+redzone frames and default event stack level in their architectural bits,
+reserved bits refused, the aligned user entry and kernel entry exactly 256
+bytes later are admitted, and the QEMU probe enters through the real frame
+return, FRED event entry and common return while validating native-call
+registers and vector state; sections 5, 10 and 34), 16738 (pool-wide
+compressed-memory aging: resident pages age first, then every active, sealed
+or compacting memory-resident compressed segment ages once in fixed
+directory order with absolute accounting and coldest-age republication,
+swapped-out records remain write-out state, a missing segment stops the
+epoch as composition-invariant evidence without rolling back completed
+segments, and cost does not grow with free shard capacity; section 13),
+16740 (kernel object memory charged to owning jobs, recorded centrally as
+JT-006: charges aggregate over the ancestry exactly like footprint, consume
+the same memory ceiling atomically in overflow-free form, are refused in
+killed subtrees and at zero size, uncharge exactly at destruction regardless
+of job state, removal is refused while charges stand and JobInfo resident
+bytes include footprint plus charged kernel memory; sections 9 and 13),
+16744 (tvmm virtio RTC cross-timestamps exact on KVM: the capability is
+offered only when the host clocksource is the invariant x86 counter,
+`KVM_GET_CLOCK` supplies simultaneous physical-time, realtime and TSC
+evidence rather than two approximated user-space reads, monotonic readings
+remain on that same machine clock, and hosts without exact flags advertise
+no cross-timestamp; sections 24 and 34), 16745 (`platform-tests.sh` wiring
+loader-core, power and security Embedded Swift compile gates for all three
+kernel targets, including crypto, keys, revocation wire, security core, ACPI
+through policy power profiles, speculation-index object inspection and
+stack-protector linking, with absent LLVM companions reported as host-tool
+absence rather than kernel failure; section 34), 16746 (hosted
+`device.interrupts` conformance: production PCI enumeration, MSI and MSI-X
+programming and activation execute over the hosted hierarchy, exact remapped
+vectors arrive on the target CPU, masked vectors pend, substituted messages
+remain masked and unpublished, MSI-X batch programming publishes in
+activation order, and the wired level pin masks in service and redelivers
+after completion; sections 19 and 34), 16747 (thermal evaluations propagated
+to the PowerInfo page, recorded centrally as PW-136: after frequency
+programming and scheduler enforcement the composition chooses machine-wide
+CPU throttle from a call-scoped borrow of the propagation table, the thermal
+space revises the existing page before pressure fan-out, answers above the
+ABI clamp to fail-closed 100, a missing or stale service baseline publishes
+no revision without weakening enforcement, and service-owned battery,
+supply, time, draw and GPU fields survive; section 26) and 16749 (exact x64
+large-leaf translation in the nested walker: bit 12 of a large leaf is PAT
+metadata rather than physical address, only architecturally reserved low
+base bits are required zero, cache-policy metadata does not alter the
+translation, and software metadata bits stay out of the output address;
+section 23).
+
+Sequences 16686 and 16721 are merged repetitions of the user
+translation-table write gating work already folded at 16673; their rebased
+revisions list no remaining file change. Sequence 16729 is the same for the
+x64 wakeup-mailbox binding and 16735 for hosted TRFS discard forwarding.
+Sequence 16739 is this audit's own previous landing and has no
+implementation change.
+
+Sequences 16682, 16684, 16687, 16692, 16697, 16700, 16701, 16702, 16705,
+16706, 16710, 16717, 16720, 16722, 16725, 16734, 16737, 16742, 16743 and
+16748 are KiOS work with no Tarwin implementation change in their landed
+paths. Sequences 16681, 16689, 16716 and 16718 are release or CI automation.
+Sequences 16709 and 16741 are repository inventory or release documentation
+with no implementation change. Sequences from 16750 remain unaudited. Run here: nothing; every fold is
+read-only source evidence. No status word changed. No specification text
+changed; the implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: BO-114 is recast as a
+table row from the tarwin-boot bullet with its reason stated from the
+handoff-memory and startup-evidence contract. JT-006, PR-062, SE-077 and
+SY-040 are copied from their package rows. PW-135 and PW-136 are copied with
+their package rows' rejected-alternative material folded into this log's
+three-column reason field. The tarwin-time TS numbering collision recorded
+in round 122 and distinct colliding identifiers AR-045, RC-014, SY-001 and
+SY-028 still require implementer renumbering.
+
 Round 127, first increment, at 16679: fold the Tarwin-affecting landed
 changes of 16615 to 16679. They are 16615 (the native channel-call provider
 enforcing the same operand contract as the other `Channel.call` forms: exact

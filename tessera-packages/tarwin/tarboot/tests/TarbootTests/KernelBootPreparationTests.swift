@@ -534,9 +534,9 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
           }
 
           let physical = transferIdentityMemory()
-          func evidence(rdi: UInt64) -> X64KernelEntryEvidence {
+          func evidence(rdi: UInt64, globalPaging: Bool = false) -> X64KernelEntryEvidence {
             X64KernelEntryEvidence(
-              cr0: 1 | (1 << 31), cr3: 0x1000, cr4: 0,
+              cr0: 1 | (1 << 31), cr3: 0x1000, cr4: globalPaging ? (UInt64(1) << 7) : 0,
               efer: (1 << 8) | (1 << 10), rflags: 2,
               rdi: rdi, tbibPhysical: 2 * page, codeSegmentIs64Bit: true)
           }
@@ -555,6 +555,10 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
             handoff: published, processorHold: singleX64ProcessorHold(), evidence: evidence(rdi: 3 * page), physicalMemory: physical
           ) { _, _ in true } == .refused)
           #expect(transferred == nil)
+          #expect(transferX64MeasuredKernel(
+            handoff: published, processorHold: singleX64ProcessorHold(),
+            evidence: evidence(rdi: 2 * page, globalPaging: true), physicalMemory: physical
+          ) { _, _ in true } == .refused)
           #expect(transferX64MeasuredKernel(
             handoff: published, processorHold: singleX64ProcessorHold(), evidence: evidence(rdi: 2 * page), physicalMemory: physical
           ) { _, _ in false } == .transferFailed)

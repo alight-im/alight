@@ -247,3 +247,107 @@ struct KlistDecoderTests {
     }
   }
 }
+
+/// Writing property-list-shaped dictionaries as canonical klist documents.
+@Suite("Klist writing")
+struct KlistWriterTests {
+  @Test func escapesTextAndKeysThroughARoundTrip() throws {
+    let key = "Key & \"quotes\" 'apostrophe' <tag>"
+    let value = "Value & \"quotes\" 'apostrophe' <tag>"
+    let written = try Klist.data(from: [key: value])
+    let decoded = try Klist.dictionary(data: written)
+    #expect(decoded[key] as? String == value)
+  }
+
+  @Test func expandsExponentNotationIntoTheNumberGrammar() throws {
+    let written = try Klist.data(from: ["Small": NSNumber(value: 0.0000001)])
+    let text = String(decoding: written, as: UTF8.self)
+    #expect(text.contains("<number key=\"Small\">0.0000001</number>"))
+  }
+
+  @Test func preservesFoundationBooleanObjects() throws {
+    let written = try Klist.data(from: ["Flag": NSNumber(value: true)])
+    let decoded = try Klist.dictionary(data: written)
+    #expect(decoded["Flag"] as? Bool == true)
+  }
+
+  @Test func refusesAFractionalSecond() {
+    #expect(throws: KlistError.self) {
+      try Klist.data(from: ["Date": Date(timeIntervalSince1970: 1.5)])
+    }
+  }
+
+  @Test func refusesAKeyThatXMLAttributeNormalizationWouldRewrite() {
+    #expect(throws: KlistError.self) {
+      try Klist.data(from: ["Line\nBreak": "value"])
+    }
+  }
+
+  @Test func refusesAStringThatXMLLineEndNormalizationWouldRewrite() {
+    #expect(throws: KlistError.self) {
+      try Klist.data(from: ["Text": "line\r\nbreak"])
+    }
+  }
+}
+
+/// Typed encoding through Swift's Codable machinery.
+@Suite("Klist typed encoding")
+struct KlistEncoderTests {
+  struct Nested: Codable, Equatable {
+    var flags: [Bool]
+    var byte: Int8
+  }
+
+  struct Manifest: Codable, Equatable {
+    var name: String
+    var build: UInt64
+    var scale: Double
+    var exact: Decimal
+    var date: Date
+    var digest: Data
+    var nested: Nested
+
+    enum CodingKeys: String, CodingKey {
+      case name = "BundleIdentifier"
+      case build = "BuildNumber"
+      case scale = "Scale"
+      case exact = "Exact"
+      case date = "BuildDate"
+      case digest = "IconHash"
+      case nested = "Nested"
+    }
+  }
+
+  @Test func typedEncodingRoundTripsEveryNativeValueType() throws {
+    let exact = try #require(Decimal(string: "12345678901234567890.0625"))
+    let manifest = Manifest(
+      name: "com.kira-lang.harmony",
+      build: 412,
+      scale: 0.75,
+      exact: exact,
+      date: Date(timeIntervalSince1970: 1_782_653_400),
+      digest: Data([0xDE, 0xAD, 0xBE, 0xEF]),
+      nested: Nested(flags: [true, false], byte: -12)
+    )
+    let written = try KlistEncoder().encode(manifest)
+    #expect(try KlistDecoder().decode(Manifest.self, from: written) == manifest)
+  }
+
+  @Test func stringKeyedDictionariesEncodeAsDictionaries() throws {
+    let written = try KlistEncoder().encode(["Name": "value"])
+    let decoded = try Klist.dictionary(data: written)
+    #expect(decoded["Name"] as? String == "value")
+  }
+
+  @Test func typedEncodingRefusesANonfiniteNumber() {
+    #expect(throws: EncodingError.self) {
+      try KlistEncoder().encode(["Scale": Double.infinity])
+    }
+  }
+
+  @Test func typedEncodingRefusesAFractionalSecondDate() {
+    #expect(throws: EncodingError.self) {
+      try KlistEncoder().encode(["BuildDate": Date(timeIntervalSince1970: 1.5)])
+    }
+  }
+}

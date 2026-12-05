@@ -55,6 +55,8 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   /// The clusters, in the order of their first processors, and how many.
   let clusters: UnsafeMutablePointer<KernelSchedulerCluster>
   public let clusterCount: Int
+  /// The composed physical-core scheduling topology (section 25.8).
+  let coreTopology: UnsafeMutablePointer<SchedulerCoreTopology<Machine>>
   /// Each processor's last utilization sample, for the frequency passes.
   let utilizationSamples: UnsafeMutablePointer<SchedulerCPUUtilizationSample?>
   /// Who waits on whose work (section 12.2 rule 3).
@@ -122,6 +124,15 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     add(MemoryLayout<SchedulerPlacementCell>.stride, MemoryLayout<SchedulerPlacementCell>.alignment, cells)
     add(MemoryLayout<TimerSlot>.stride, MemoryLayout<TimerSlot>.alignment, cpus * timerSlots)
     add(MemoryLayout<SchedulerQueueSlot>.stride, MemoryLayout<SchedulerQueueSlot>.alignment, cpus * extra)
+    add(MemoryLayout<SchedulerCoreSlot>.stride, MemoryLayout<SchedulerCoreSlot>.alignment, cpus)
+    add(MemoryLayout<SchedulerCPULane>.stride, MemoryLayout<SchedulerCPULane>.alignment, cpus)
+    add(MemoryLayout<SchedulerCPUCoreDescription>.stride, MemoryLayout<SchedulerCPUCoreDescription>.alignment, cpus)
+    add(
+      unsafe MemoryLayout<UnsafeMutablePointer<Heart>>.stride,
+      unsafe MemoryLayout<UnsafeMutablePointer<Heart>>.alignment, 2 * cpus)
+    add(
+      MemoryLayout<SchedulerCoreTopology<Machine>>.stride,
+      MemoryLayout<SchedulerCoreTopology<Machine>>.alignment, 1)
     add(MemoryLayout<Coordinator>.stride, MemoryLayout<Coordinator>.alignment, 1)
     add(MemoryLayout<DeadlineClusterSlot>.stride, MemoryLayout<DeadlineClusterSlot>.alignment, cpus)
     add(MemoryLayout<DeadlineClusterLedger>.stride, MemoryLayout<DeadlineClusterLedger>.alignment, 1)
@@ -208,12 +219,42 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       unsafe (queues + cpu).initialize(to: queue)
       unsafe (environments + cpu).initialize(
         to: SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 0))
+    }
+    let coreSlots = unsafe reserve(SchedulerCoreSlot.self, count)
+    let coreLanes = unsafe reserve(SchedulerCPULane.self, count)
+    let coreDescriptions = unsafe reserve(SchedulerCPUCoreDescription.self, count)
+    let coreHeartPointers = unsafe reserve(UnsafeMutablePointer<Heart>.self, 2 * count)
+    let topologyStorage = unsafe reserve(SchedulerCoreTopology<Machine>.self, 1)
+    let heartInputs = unsafe UnsafeMutableBufferPointer(start: coreHeartPointers, count: count)
+    let coreSiblings = unsafe UnsafeMutableBufferPointer(start: coreHeartPointers + count, count: count)
+    for cpu in 0..<count {
+      unsafe heartInputs[cpu] = hearts + cpu
+      unsafe coreSiblings[cpu] = hearts + cpu
+      unsafe coreDescriptions[cpu] = SchedulerCPUCoreDescription(
+        core: cpus[cpu].core, vulnerableToSiblingLeak: cpus[cpu].vulnerableToSiblingLeak)
+    }
+    let coreBuild = unsafe SchedulerCoreTopology<Machine>.build(
+      hearts: UnsafeBufferPointer(heartInputs),
+      descriptions: UnsafeBufferPointer(
+        start: UnsafePointer(coreDescriptions), count: count),
+      coreSchedulingRequired: policy.coreSchedulingRequired,
+      cores: UnsafeMutableBufferPointer(start: coreSlots, count: count),
+      lanes: UnsafeMutableBufferPointer(start: coreLanes, count: count),
+      siblings: coreSiblings)
+    switch consume coreBuild {
+    case .built(let topology):
+      unsafe topologyStorage.initialize(to: topology)
+    case .refused:
+      return nil
+    }
+    for cpu in 0..<count {
       let described = unsafe cpus[cpu]
       unsafe (references + cpu).initialize(
         to: SchedulerCPUReference(
           heart: hearts + cpu, cluster: described.cluster, features: described.features,
           capacity: described.capacity, energy: described.energy,
-          efficiency: described.efficiency, isolatedSiblings: described.isolatedSiblings))
+          efficiency: described.efficiency,
+          isolatedSiblings: topologyStorage.pointee.isolatesSiblings(cpu: cpu)))
     }
     let coordinator = unsafe reserve(Coordinator.self, 1)
     // In place: the coordinator is larger than a kernel stack.
@@ -269,7 +310,8 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       cpuCount: count, clocks: clocks, lockStorage: lock, processors: processors, hearts: hearts,
       timerQueues: queues, environments: environments, coordinator: coordinator, ledger: ledger,
       counterStorage: counters, clusters: clusters, clusterCount: clusterCount,
-      utilizationSamples: samples, propagation: propagation, policy: policy)
+      coreTopology: topologyStorage, utilizationSamples: samples, propagation: propagation,
+      policy: policy)
   }
 
   // MARK: What the scheduler holds
@@ -443,6 +485,37 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
 
   // MARK: Completing a scheduler operation
 
+  /// Settle the physical core of a processor whose run queue changed,
+  /// publish the resulting sibling-job environment and tell every sibling
+  /// whose chosen thread changed. Everything is bounded by the hardware
+  /// threads of one core (at most eight), never by the machine's size.
+  // Invariant: as the accessors above; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  func settleCore(_ cpu: Int, now: UInt64, from here: Int) {
+    guard unsafe coreTopology.pointee.isolatesSiblings(cpu: cpu) else { return }
+    var before = InlineArray<8, UInt64>(repeating: 0)
+    let lanes = unsafe coreTopology.pointee.hardwareThreads(ofCoreContaining: cpu)
+    for lane in 0..<lanes {
+      guard let sibling = unsafe coreTopology.pointee.siblingCPU(of: cpu, lane: lane),
+        sibling >= 0, sibling < cpuCount
+      else { continue }
+      before[lane] = unsafe heart(sibling).pointee.running
+    }
+    _ = unsafe coreTopology.pointee.settle(cpu: cpu, now: now)
+    for lane in 0..<lanes {
+      guard let sibling = unsafe coreTopology.pointee.siblingCPU(of: cpu, lane: lane),
+        sibling >= 0, sibling < cpuCount
+      else { continue }
+      let old = unsafe environments[sibling]
+      unsafe environments[sibling] = SchedulerCPUEnvironment(
+        online: old.online, thermalHeadroom: old.thermalHeadroom,
+        runningSiblingJob: coreTopology.pointee.runningSiblingJob(cpu: sibling))
+      if sibling != here, unsafe heart(sibling).pointee.running != before[lane] {
+        notify(sibling, from: here)
+      }
+    }
+  }
+
   /// Complete a scheduler operation on this processor: program its timer
   /// for the earlier of its run queue's next event and its timers' next
   /// wake, or leave it off when neither needs it, and put the thread its
@@ -456,6 +529,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   public func settle(_ cpu: Int, startedAt: UInt64? = nil) -> Bool {
     let counter = Platform.counterTicks()
     let now = time(at: counter)
+    settleCore(cpu, now: now.monotonic, from: cpu)
     let from = unsafe processor(cpu).pointee.onProcessor
     let to = unsafe heart(cpu).pointee.running
     // The run queue's next event, and the cluster's pass when this is the

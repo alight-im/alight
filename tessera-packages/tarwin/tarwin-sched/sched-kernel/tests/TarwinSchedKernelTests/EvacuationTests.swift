@@ -30,8 +30,7 @@ final class EvacuationTests: XCTestCase {
     self.clocks = clocks
     let described = [KernelSchedulerCPU](
       repeating: KernelSchedulerCPU(
-        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
-        isolatedSiblings: false), count: cpus)
+        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false), count: cpus)
     let scheduler = described.withUnsafeBufferPointer { described in
       Scheduler.compose(
         in: memory, cpus: described, clocks: UnsafePointer(clocks), threadsPerCPU: residents,

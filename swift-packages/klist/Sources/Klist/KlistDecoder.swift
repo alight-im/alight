@@ -93,6 +93,11 @@ struct KlistValueDecoder: Decoder, SingleValueDecodingContainer {
       guard let leaf = value as? Value else { throw mismatch("\(Value.self)") }
       return leaf
     }
+    if type == Decimal.self {
+      guard let number = numberValue else { throw mismatch("a number") }
+      guard let decimal = number.decimalValue as? Value else { throw mismatch("a decimal number") }
+      return decimal
+    }
     return try Value(from: self)
   }
 }

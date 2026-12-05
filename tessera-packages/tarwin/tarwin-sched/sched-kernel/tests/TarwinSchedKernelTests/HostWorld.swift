@@ -76,6 +76,7 @@ final class HostWorld: @unchecked Sendable {
 
   let cpus: Int
   let threadLimit: Int
+  let jobs: [UInt64: UInt64]
   let origin = DispatchTime.now().uptimeNanoseconds
   let processors: [HostProcessor]
   let records: UnsafeMutablePointer<KernelSchedulerThread>
@@ -199,10 +200,13 @@ final class HostWorld: @unchecked Sendable {
     policy: KernelSchedulerPolicy = KernelSchedulerPolicy(), idleStates: [IdleState] = [],
     idleLatency: IdleLatencyPolicy = IdleLatencyPolicy(
       background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0),
-    frequencyPoints: [FrequencyPoint] = [], efficiencies: [Bool]? = nil
+    frequencyPoints: [FrequencyPoint] = [], efficiencies: [Bool]? = nil,
+    cores: [UInt32]? = nil, vulnerableToSiblingLeak: [Bool]? = nil,
+    jobs: [UInt64: UInt64] = [:]
   ) {
     self.cpus = cpus
     self.threadLimit = threadLimit
+    self.jobs = jobs
     self.idleStates = .allocate(capacity: idleStates.count)
     _ = unsafe self.idleStates.initialize(from: idleStates)
     self.idleLatency = idleLatency
@@ -228,7 +232,8 @@ final class HostWorld: @unchecked Sendable {
     let described = (0..<cpus).map { cpu in
       KernelSchedulerCPU(
         cluster: clusters?[cpu] ?? 0, features: .max, capacity: 1_000, energy: 1,
-        efficiency: efficiencies?[cpu] ?? false, isolatedSiblings: false)
+        efficiency: efficiencies?[cpu] ?? false,
+        core: cores?[cpu] ?? UInt32(cpu), vulnerableToSiblingLeak: vulnerableToSiblingLeak?[cpu] ?? false)
     }
     scheduler = described.withUnsafeBufferPointer { described in
       unsafe Scheduler.compose(
@@ -515,7 +520,7 @@ enum HostPlatform: KernelSchedulerPlatform {
 
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
     SchedulerThreadPlacement(
-      job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
+      job: HostContext.current.world.jobs[thread] ?? 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
       jobLimitPpb: UInt64(HostContext.current.world.cpus) * 1_000_000_000, entitled: true)
   }
 

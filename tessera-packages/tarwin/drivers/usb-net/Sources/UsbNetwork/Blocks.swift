@@ -2,7 +2,27 @@
 // (NTH), one or more datagram pointer tables (NDP) and the Ethernet frames
 // the tables point at. The driver speaks both the 16-bit format every NCM
 // function has to support and the 32-bit format functions use for larger
-// blocks, without frame check sequences.
+// blocks, with or without the frame check sequences an NDP's signature
+// announces.
+
+// The frame check sequence of IEEE 802.3: CRC-32 with its reflected
+// polynomial, initial and final complement, transmitted least significant
+// byte first. Padding before it is part of the frame it covers.
+private let networkFrameCheckTable: [UInt32] = (0...255).map { byte in
+  var value = UInt32(byte)
+  for _ in 0..<8 {
+    value = value & 1 == 0 ? value >> 1 : (value >> 1) ^ 0xedb8_8320
+  }
+  return value
+}
+
+private func networkFrameCheck(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+  var check: UInt32 = 0xffff_ffff
+  for byte in bytes {
+    check = networkFrameCheckTable[Int((check ^ UInt32(byte)) & 0xff)] ^ (check >> 8)
+  }
+  return check ^ 0xffff_ffff
+}
 
 private func word(_ bytes: [UInt8], _ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
 private func long(_ bytes: [UInt8], _ at: Int) -> UInt32 {
@@ -79,18 +99,22 @@ public struct NetworkBlockWriter {
   private let format: NetworkBlockFormat
   private let capacity: Int
   private let packetBytes: Int
+  private let frameChecks: Bool
   private var body: [UInt8]
   private var entries: [(offset: Int, length: Int)] = []
 
   /// `limit` is the most bytes the caller can send in one transfer and
-  /// `packetBytes` the bulk endpoint's packet size.
+  /// `packetBytes` the bulk endpoint's packet size. With `frameChecks`,
+  /// every datagram is padded to the 802.3 minimum before its CRC-32 and
+  /// the NDP says so.
   public init(
     parameters: NetworkBlockParameters, limit: Int, packetBytes: Int,
-    format: NetworkBlockFormat = .sixteen
+    format: NetworkBlockFormat = .sixteen, frameChecks: Bool = false
   ) {
     self.parameters = parameters
     self.format = format
     self.packetBytes = max(1, packetBytes)
+    self.frameChecks = frameChecks
     let wireLimit = min(UInt64(parameters.outMaxBytes), format.maximumBlockBytes)
     let most = min(UInt64(max(0, limit)), wireLimit)
     // A block shorter than the function's largest ends with a short
@@ -109,13 +133,17 @@ public struct NetworkBlockWriter {
     format.tableHeaderBytes + format.entryBytes * (entryCount + 1)
   }
 
+  private func wireLength(_ length: Int) -> Int {
+    frameChecks ? max(length, 60) + 4 : length
+  }
+
   private func placement(_ length: Int) -> (offset: Int, total: Int)? {
     if parameters.outMaxDatagrams != 0, entries.count >= parameters.outMaxDatagrams { return nil }
     // The payload begins 14 bytes into the frame.
     let divisor = parameters.outDivisor
     let wanted = ((parameters.outRemainder - 14) % divisor + divisor) % divisor
     let offset = body.count + ((wanted - body.count % divisor) % divisor + divisor) % divisor
-    let end = offset + length
+    let end = offset + wireLength(length)
     let table = (end + parameters.outAlignment - 1) & ~(parameters.outAlignment - 1)
     let total = table + tableBytes(entryCount: entries.count + 1)
     return total <= capacity ? (offset, total) : nil
@@ -127,9 +155,17 @@ public struct NetworkBlockWriter {
   /// Adds a frame; false, and nothing added, when it does not fit.
   public mutating func append(_ frame: [UInt8]) -> Bool {
     guard frame.count >= 14, let place = placement(frame.count) else { return false }
+    var wire = frame
+    if frameChecks {
+      if wire.count < 60 { wire.append(contentsOf: repeatElement(0, count: 60 - wire.count)) }
+      let check = networkFrameCheck(wire[...])
+      for shift in stride(from: 0, to: 32, by: 8) {
+        wire.append(UInt8((check >> shift) & 0xff))
+      }
+    }
     body.append(contentsOf: repeatElement(0, count: place.offset - body.count))
-    body.append(contentsOf: frame)
-    entries.append((place.offset, frame.count))
+    body.append(contentsOf: wire)
+    entries.append((place.offset, wire.count))
     return true
   }
 
@@ -147,9 +183,10 @@ public struct NetworkBlockWriter {
         block.append(UInt8((value >> shift) & 0xff))
       }
     }
+    let checkMark: UInt8 = frameChecks ? 0x31 : 0x30
     switch format {
     case .sixteen:
-      block.append(contentsOf: [0x4e, 0x43, 0x4d, 0x30])  // "NCM0"
+      block.append(contentsOf: [0x4e, 0x43, 0x4d, checkMark])  // "NCM0" or "NCM1"
       put16(tableBytes(entryCount: entries.count))
       put16(0)
       for entry in entries {
@@ -159,7 +196,7 @@ public struct NetworkBlockWriter {
       put16(0)
       put16(0)
     case .thirtyTwo:
-      block.append(contentsOf: [0x6e, 0x63, 0x6d, 0x30])  // "ncm0"
+      block.append(contentsOf: [0x6e, 0x63, 0x6d, checkMark])  // "ncm0" or "ncm1"
       put16(tableBytes(entryCount: entries.count))
       put16(0)  // wReserved6
       put32(0)  // dwNextNdpIndex
@@ -205,13 +242,14 @@ public struct NetworkBlockWriter {
   }
 }
 
-/// Where the frames of a received block are. The function is not trusted:
-/// nil for a block whose header, tables or pointers are not what the
-/// format allows, and nothing of such a block is delivered. Both NTB-16
-/// and NTB-32 are recognised from their signatures.
-public func networkBlockFrames(
+/// Where the frames of a received block are, and how many were dropped
+/// for a bad frame check. The function is not trusted: nil for a block
+/// whose header, tables or pointers are not what the format allows, and
+/// nothing of such a block is delivered. Both NTB-16 and NTB-32 are
+/// recognised from their signatures, in either datagram format.
+func networkBlockFrameParts(
   _ block: [UInt8], maximumFrameBytes: Int, expectedFormat: NetworkBlockFormat? = nil
-) -> [Range<Int>]? {
+) -> (frames: [Range<Int>], frameCheckErrors: Int)? {
   guard block.count >= 12 else { return nil }
   let format: NetworkBlockFormat
   if block[0] == 0x4e, block[1] == 0x43, block[2] == 0x4d, block[3] == 0x48 {
@@ -229,6 +267,7 @@ public func networkBlockFrames(
   let length = declared == 0 ? block.count : declared
   guard length >= format.headerBytes, length <= block.count else { return nil }
   var frames: [Range<Int>] = []
+  var frameCheckErrors = 0
   var table = format == .sixteen ? word(block, 10) : longAt(block, 12)
   // Each table holds at least one entry and its terminator, so a block has
   // room for only so many: a chain that loops runs out of them.
@@ -239,8 +278,13 @@ public func networkBlockFrames(
       table + minimumTable <= length
     else { return nil }
     tablesLeft -= 1
-    let tableSignature: [UInt8] = format == .sixteen ? [0x4e, 0x43, 0x4d, 0x30] : [0x6e, 0x63, 0x6d, 0x30]
-    guard Array(block[table..<table + 4]) == tableSignature else { return nil }
+    let upper = format == .sixteen
+    let c: UInt8 = upper ? 0x43 : 0x63
+    let m: UInt8 = upper ? 0x4d : 0x6d
+    guard block[table] == (upper ? 0x4e : 0x6e), block[table + 1] == c, block[table + 2] == m,
+      block[table + 3] == 0x30 || block[table + 3] == 0x31
+    else { return nil }
+    let frameChecks = block[table + 3] == 0x31
     let size = word(block, table + 4)
     guard size >= minimumTable, size % 4 == 0, table + size <= length else { return nil }
     var entry = table + format.tableHeaderBytes
@@ -254,13 +298,35 @@ public func networkBlockFrames(
         terminated = true
         break
       }
-      guard offset >= format.headerBytes, bytes >= 14, bytes <= maximumFrameBytes,
-        offset <= length, bytes <= length - offset
+      guard offset >= format.headerBytes, bytes >= 14, offset <= length,
+        bytes <= length - offset
       else { return nil }
-      frames.append(offset..<offset + bytes)
+      var frameBytes = bytes
+      if frameChecks {
+        // A checked datagram is padded to 64 on the wire and its length
+        // includes the four check bytes, never counted in the segment size.
+        guard bytes >= 64, bytes - 4 <= maximumFrameBytes else { return nil }
+        frameBytes -= 4
+        let check = long(block, offset + frameBytes)
+        guard check == networkFrameCheck(block[offset..<offset + frameBytes]) else {
+          frameCheckErrors += 1
+          continue
+        }
+      } else {
+        guard bytes <= maximumFrameBytes else { return nil }
+      }
+      frames.append(offset..<offset + frameBytes)
     }
     guard terminated else { return nil }
     table = format == .sixteen ? word(block, table + 6) : longAt(block, table + 8)
   }
-  return frames
+  return (frames, frameCheckErrors)
+}
+
+/// Where the frames of a received block are, with frames whose frame check
+/// failed left out.
+public func networkBlockFrames(
+  _ block: [UInt8], maximumFrameBytes: Int, expectedFormat: NetworkBlockFormat? = nil
+) -> [Range<Int>]? {
+  networkBlockFrameParts(block, maximumFrameBytes: maximumFrameBytes, expectedFormat: expectedFormat)?.frames
 }

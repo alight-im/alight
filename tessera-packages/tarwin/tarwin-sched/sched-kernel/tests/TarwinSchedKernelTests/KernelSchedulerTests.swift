@@ -31,6 +31,38 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(spread.load(ordering: .relaxed))
   }
 
+
+  /// Section 25.8 composed into section 17.2: on a vulnerable physical core,
+  /// a second job is not placed on the idle sibling while the first runs,
+  /// does not displace it on its own hardware thread, and runs once the
+  /// first leaves the core.
+  func testVulnerableCoreRunsOneJobAcrossSiblings() {
+    let world = HostWorld(
+      cpus: 2, cores: [0, 0], vulnerableToSiblingLeak: [true, true],
+      jobs: [1: 7, 2: 9])
+    let held = Mutex<(resident: Int?, running: UInt64, siblingEnforces: Bool)?>(nil)
+    let started = Atomic<Bool>(false)
+    world.boot { world in
+      let scheduler = world.scheduler!
+      XCTAssertTrue(world.spawn(2, qos: SchedClass.normal) { world in
+        started.store(true, ordering: .relaxed)
+        world.done.signal()
+      })
+      scheduler.withRunQueue(0) { queue in
+        held.withLock {
+          $0 = (scheduler.resident(of: 2), queue.running, queue.enforcesCoreIsolation)
+        }
+      }
+      scheduler.park()
+    }
+    XCTAssertTrue(world.finish(seconds: 5))
+    XCTAssertTrue(started.load(ordering: .relaxed))
+    let seen = held.withLock { $0 }
+    XCTAssertEqual(seen?.resident, 0)
+    XCTAssertEqual(seen?.running, 1, "the conflicting job must not displace the running job")
+    XCTAssertEqual(seen?.siblingEnforces, true)
+  }
+
   /// Section 17.2: a sleep ends at its deadline, never before it, with a
   /// stated tolerance and with the class's.
   func testSleepEndsAtItsDeadlineAndNotBefore() {
@@ -471,8 +503,7 @@ final class KernelSchedulerTests: XCTestCase {
     var clocks = SystemClocks(frequency: 1_000_000_000, counter: 0)!
     let cpus = [KernelSchedulerCPU](
       repeating: KernelSchedulerCPU(
-        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
-        isolatedSiblings: false), count: 2)
+        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false), count: 2)
     let meterWords = UnsafeMutableBufferPointer<UInt64>.allocate(
       capacity: 2 * SchedulerTargetMeter.storageWords)
     defer { meterWords.deallocate() }
@@ -501,8 +532,7 @@ final class KernelSchedulerTests: XCTestCase {
     let widestMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: widest, alignment: 64)
     defer { widestMemory.deallocate() }
     let one = [KernelSchedulerCPU(
-      cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
-      isolatedSiblings: false)]
+      cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false)]
     let widestComposition = one.withUnsafeBufferPointer { one in
       Scheduler.compose(
         in: widestMemory, cpus: one, clocks: &clocks, threadsPerCPU: 64,
