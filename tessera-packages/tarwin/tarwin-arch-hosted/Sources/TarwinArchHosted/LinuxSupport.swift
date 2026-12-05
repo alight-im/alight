@@ -18,13 +18,28 @@ public struct HostError: Error, Sendable {
 /// contract and use the host default scheduler for non-realtime classes.
 public enum HostSchedulingPolicy: Sendable {
   case interactive, userInitiated, `default`, utility, background,
-    realtime(periodNanos: UInt64, computationNanos: UInt64)
+    realtime(periodNanos: UInt64, computationNanos: UInt64, constraintNanos: UInt64)
 
   func validate() throws {
-    if case .realtime(let period, let computation) = self {
-      guard computation > 0, computation <= period else { throw HostError("realtime budget", code: EINVAL) }
+    if case .realtime(let period, let computation, let constraint) = self {
+      guard computation > 0, constraint >= computation, period >= constraint else {
+        throw HostError("realtime budget", code: EINVAL)
+      }
       throw HostError("realtime scheduling unsupported", code: ENOSYS)
     }
+  }
+}
+
+/// The realtime policy shape used on hosts with XNU time constraints.
+public struct HostTimeConstraint: Equatable, Sendable {
+  public let periodNanos: UInt64
+  public let computationNanos: UInt64
+  public let constraintNanos: UInt64
+
+  public init(periodNanos: UInt64, computationNanos: UInt64, constraintNanos: UInt64) {
+    self.periodNanos = periodNanos
+    self.computationNanos = computationNanos
+    self.constraintNanos = constraintNanos
   }
 }
 
@@ -92,6 +107,11 @@ public final class HostThread: @unchecked Sendable {
     defer { state.condition.unlock() }
     guard !state.finished else { throw HostError("worker exited", code: ESRCH) }
     try policy.validate()
+  }
+
+  /// XNU time-constraint policies do not exist on Linux; lookup fails closed.
+  public func currentTimeConstraint() throws -> HostTimeConstraint? {
+    throw HostError("thread time constraint unsupported", code: ENOSYS)
   }
 
   /// Waits for body completion without retaining a joinable pthread resource.

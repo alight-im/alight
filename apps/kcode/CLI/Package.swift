@@ -12,7 +12,7 @@ let languageSettings: [SwiftSetting] = [
 
 let package = Package(
   name: "KCodeCLI",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [
     .executable(name: "kcode", targets: ["kcode"])
   ],

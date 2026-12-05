@@ -132,14 +132,24 @@ final class LockInterruptTests: XCTestCase {
       XCTAssertEqual(mutex.currentInheritedPrecedence(), 9)
 
       var events: [String] = []
+      var publications: [MutexOwnerState] = []
       XCTAssertTrue(mutex.cancelInterrupts(
         try XCTUnwrap(high),
+        publishInheritance: {
+          publications.append($0)
+          events.append("publish:\($0.thread)")
+        },
         mask: {
           events.append("mask")
           return 21
         },
         restore: { token in events.append("restore:\(token)") }))
-      XCTAssertEqual(events, ["mask", "restore:21"])
+      XCTAssertEqual(events, ["mask", "publish:1", "restore:21"])
+      XCTAssertEqual(publications, [
+        MutexOwnerState(
+          thread: 1, context: 101, basePrecedence: 3,
+          inheritedContext: 202, inheritedPrecedence: 4)
+      ])
       XCTAssertEqual(mutex.currentInheritedPrecedence(), 4)
       XCTAssertEqual(mutex.currentInheritedContext(), 202)
 
@@ -221,11 +231,16 @@ final class LockInterruptTests: XCTestCase {
 
       var events: [String] = []
       var woken: [UInt64] = []
+      var publications: [RwOwnerState] = []
       XCTAssertTrue(lock.cancelInterrupts(
         try XCTUnwrap(writer),
         wake: { wake in
           events.append("wake:\(wake.thread)")
           woken.append(wake.thread)
+        },
+        publishInheritance: {
+          publications.append($0)
+          events.append("publish:\($0.thread)")
         },
         mask: {
           events.append("mask")
@@ -233,7 +248,15 @@ final class LockInterruptTests: XCTestCase {
         },
         restore: { token in events.append("restore:\(token)") }))
       XCTAssertEqual(woken, [3])
-      XCTAssertEqual(events, ["mask", "wake:3", "restore:41"])
+      XCTAssertEqual(events, ["mask", "publish:1", "publish:3", "wake:3", "restore:41"])
+      XCTAssertEqual(publications, [
+        RwOwnerState(
+          thread: 1, context: 101, basePrecedence: 4,
+          inheritedContext: 101, inheritedPrecedence: 4),
+        RwOwnerState(
+          thread: 3, context: 303, basePrecedence: 5,
+          inheritedContext: 303, inheritedPrecedence: 5),
+      ])
 
       events.removeAll()
       var owners: [UInt64] = []

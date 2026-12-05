@@ -30,7 +30,7 @@ public struct ArmUserCounterAccess: OptionSet, Equatable, Sendable {
   /// The ordinary process grant: the virtual counter and its frequency, with
   /// no timer-programming capability. Granting either counter also makes
   /// CNTFRQ_EL0 visible, as the architecture requires for clock conversion.
-  public static let processMonotonicCounter: Self = [.virtualCounter]
+  public static let processMonotonicCounter: Self = .virtualCounter
 
   @_semantics("tarwin.context.any")
   public var isArchitecturallyExact: Bool { rawValue & ~Self.validBits == 0 }

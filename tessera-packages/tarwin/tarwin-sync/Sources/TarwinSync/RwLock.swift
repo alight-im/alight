@@ -93,6 +93,24 @@ public struct RwWake: Equatable, Sendable {
   public let kind: RwWaitKind
   public let thread: UInt64
   public let context: UInt64
+  /// Scheduling context and precedence the newly activated owner inherited
+  /// in the same serialized handoff. The scheduler applies these before
+  /// publishing the wake's ready edge; they equal the owner's base state
+  /// when no waiter donates higher precedence.
+  public let inheritedContext: UInt64
+  public let inheritedPrecedence: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(
+    kind: RwWaitKind, thread: UInt64, context: UInt64,
+    inheritedContext: UInt64, inheritedPrecedence: UInt32
+  ) {
+    self.kind = kind
+    self.thread = thread
+    self.context = context
+    self.inheritedContext = inheritedContext
+    self.inheritedPrecedence = inheritedPrecedence
+  }
 }
 
 public enum RwUnlockResult: Equatable {
@@ -704,7 +722,11 @@ public struct KernelRwLock: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  private func grantReaders(wake: (RwWake) -> Void) -> Bool {
+  private func grantReaders(
+    wake: (RwWake) -> Void,
+    publishInheritance: (RwOwnerState) -> Void
+  ) -> Bool {
+    let activationBoundary = state.pointee.activeReaderTail
     var granted = false
     while state.pointee.readHead != -1 {
       guard let slot = takeFreeReaderSlot() else { break }
@@ -715,14 +737,29 @@ public struct KernelRwLock: ~Copyable {
         retireReaderSlot(slot)
         break
       }
-      let inheritedState = inherited(baseContext: reader.context, basePrecedence: reader.precedence)
+      // Activation is provisional until the batch boundary is known: readers
+      // left queued by owner-slot capacity still donate, while readers in this
+      // same batch do not. Refresh below installs the exact final state before
+      // any wake edge is published.
       activateReader(
         slot, thread: reader.thread, context: reader.context, precedence: reader.precedence,
-        inheritedContext: inheritedState.context, inheritedPrecedence: inheritedState.precedence)
-      wake(RwWake(kind: .read, thread: reader.thread, context: reader.context))
+        inheritedContext: reader.context, inheritedPrecedence: reader.precedence)
       granted = true
     }
-    return granted
+    guard granted else { return false }
+    refreshInheritanceLocked(publishInheritance: publishInheritance)
+    var current = activationBoundary == -1
+      ? state.pointee.activeReaderHead
+      : readers[activationBoundary].activeNext
+    while current != -1 {
+      let next = readers[current].activeNext
+      wake(RwWake(
+        kind: .read, thread: readers[current].thread, context: readers[current].context,
+        inheritedContext: readers[current].inheritedContext,
+        inheritedPrecedence: readers[current].inheritedPrecedence))
+      current = next
+    }
+    return true
   }
 
   @_semantics("tarwin.context.any")
@@ -734,10 +771,12 @@ public struct KernelRwLock: ~Copyable {
       state.pointee.writerPrecedence = writer.precedence
       state.pointee.writerInheritedContext = inherited.context
       state.pointee.writerInheritedPrecedence = inherited.precedence
-      wake(RwWake(kind: .write, thread: writer.thread, context: writer.context))
+      wake(RwWake(
+        kind: .write, thread: writer.thread, context: writer.context,
+        inheritedContext: inherited.context, inheritedPrecedence: inherited.precedence))
       return .handedOff
     }
-    return grantReaders(wake: wake) ? .handedOff : .unlocked
+    return grantReaders(wake: wake, publishInheritance: { _ in }) ? .handedOff : .unlocked
   }
 
   // Caller holds the gate.
@@ -789,7 +828,9 @@ public struct KernelRwLock: ~Copyable {
     // Owner-slot capacity is not a semantic reader limit. Once a slot frees,
     // admit queued readers immediately while no writer is waiting instead of
     // holding them behind unrelated active readers.
-    if !writerQueued(), grantReaders(wake: wake) { return .handedOff }
+    if !writerQueued(), grantReaders(wake: wake, publishInheritance: { _ in }) {
+      return .handedOff
+    }
     return .unlocked
   }
 
@@ -815,7 +856,7 @@ public struct KernelRwLock: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  private func refreshInheritanceLocked() {
+  private func refreshInheritanceLocked(publishInheritance: (RwOwnerState) -> Void) {
     let high = highestWaiter()
     if state.pointee.writerThread != 0 {
       if let high, high.precedence > state.pointee.writerPrecedence {
@@ -825,6 +866,11 @@ public struct KernelRwLock: ~Copyable {
         state.pointee.writerInheritedContext = state.pointee.writerContext
         state.pointee.writerInheritedPrecedence = state.pointee.writerPrecedence
       }
+      publishInheritance(RwOwnerState(
+        thread: state.pointee.writerThread, context: state.pointee.writerContext,
+        basePrecedence: state.pointee.writerPrecedence,
+        inheritedContext: state.pointee.writerInheritedContext,
+        inheritedPrecedence: state.pointee.writerInheritedPrecedence))
     }
     var current = state.pointee.activeReaderHead
     while current != -1 {
@@ -836,13 +882,22 @@ public struct KernelRwLock: ~Copyable {
         readers[current].inheritedContext = readers[current].context
         readers[current].inheritedPrecedence = readers[current].precedence
       }
+      publishInheritance(RwOwnerState(
+        thread: readers[current].thread, context: readers[current].context,
+        basePrecedence: readers[current].precedence,
+        inheritedContext: readers[current].inheritedContext,
+        inheritedPrecedence: readers[current].inheritedPrecedence))
       current = next
     }
   }
 
   // Caller holds the gate.
   @_semantics("tarwin.context.any")
-  private borrowing func cancelLocked(_ ticket: RwTicket, wake: (RwWake) -> Void) -> Bool {
+  private borrowing func cancelLocked(
+    _ ticket: RwTicket,
+    wake: (RwWake) -> Void,
+    publishInheritance: (RwOwnerState) -> Void
+  ) -> Bool {
     guard waiters[ticket.slot].queued, waiters[ticket.slot].serial == ticket.serial else {
       return false
     }
@@ -856,39 +911,57 @@ public struct KernelRwLock: ~Copyable {
       // acquisition before cancellation can make the sleeping thread run.
       LockOrderDebug.release(lockClass, context: orderContext)
     #endif
-    refreshInheritanceLocked()
     // Readers behind a cancelled writer were waiting only because writer
-    // preference made them queue. With no writer left they are ordinary shared
-    // readers again and must not remain asleep behind unrelated active readers.
+    // preference made them queue. A successful grant refreshes and publishes
+    // final inheritance before its wake edges. When owner-slot capacity or
+    // the absence of queued readers prevents any grant, cancellation itself
+    // still changed the waiter maximum and must refresh the owners here.
+    var published = false
     if kind == .write, state.pointee.writerThread == 0, !writerQueued() {
-      _ = grantReaders(wake: wake)
+      published = grantReaders(wake: wake, publishInheritance: publishInheritance)
+    }
+    if !published {
+      refreshInheritanceLocked(publishInheritance: publishInheritance)
     }
     return true
   }
 
-  /// Cancelling a waiter can lower or replace every owner's inheritance.
-  /// After a successful cancellation the scheduler should snapshot the owners
-  /// it manages with `ownerState` or `forEachOwner` and apply the result.
+  /// Cancelling a waiter can lower or replace every owner's inheritance. A
+  /// successful cancellation first activates any readers admitted by a
+  /// cancelled writer, publishes every active owner's exact final state,
+  /// and only then emits those readers' wake evidence.
+  /// All of this happens before the gate is released. Granted owners also
+  /// carry their final inheritance in their RwWake evidence. No publication is made for a
+  /// stale or already handed-off ticket. The publisher must not re-enter
+  /// this lock, sleep, fault or allocate in the kernel path.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: RwTicket, wake: (RwWake) -> Void = { _ in }) -> Bool {
+  public borrowing func cancel(
+    _ ticket: RwTicket,
+    wake: (RwWake) -> Void = { _ in },
+    publishInheritance: (RwOwnerState) -> Void = { _ in }
+  ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
-    let cancelled = cancelLocked(ticket, wake: wake)
+    let cancelled = cancelLocked(
+      ticket, wake: wake, publishInheritance: publishInheritance)
     gate.unlock()
     return cancelled
   }
 
   /// Interrupt-safe cancellation. Generation validation, waiter removal,
-  /// inheritance recomputation and any reader grants caused by a cancelled
-  /// writer keep `cancel`'s exact ordering inside the masked gate section.
+  /// inheritance recomputation/publication and any reader grants caused by a
+  /// cancelled writer keep `cancel`'s exact ordering inside the masked gate
+  /// section.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
     _ ticket: RwTicket, wake: (RwWake) -> Void = { _ in },
+    publishInheritance: (RwOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
     let interruptTicket = gate.lockInterrupts(mask: mask)
-    let cancelled = cancelLocked(ticket, wake: wake)
+    let cancelled = cancelLocked(
+      ticket, wake: wake, publishInheritance: publishInheritance)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return cancelled
   }

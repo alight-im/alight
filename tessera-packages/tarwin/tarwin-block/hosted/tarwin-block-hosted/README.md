@@ -7,7 +7,10 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   `~/Library/Application Support/Tessera/Disks/`, 4096-byte blocks.
   `create` never reuses a file (O_EXCL), `open` refuses symlinks and sizes
   that are not whole blocks, and an exclusive `flock` keeps a second tarwind
-  out. `flush` is `F_FULLFSYNC`; `discard`/`zero` punch holes so the image
+  out. Creation synchronizes the image's parent directory as well as the
+  image and sidecar contents. When that entry durability cannot be
+  committed, creation fails closed and removes the new files.
+  `flush` is `F_FULLFSYNC`; `discard`/`zero` punch holes so the image
   stays sparse. An image created with an atomic unit also carries a
   write-ahead journal in a `<image>.journal` sidecar: one unit-sized
   aligned write is crash-atomic (journaled, committed, copied, then

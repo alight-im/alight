@@ -418,6 +418,7 @@ private final class ClosureProvider: ProcessImageProvider {
   var lateTLSCalls = 0
   var lateTLSFailuresLeft = 0
   var space: UnsafePointer<UserAddressSpace>?
+  var firstCodeState: UnsafeMutablePointer<ImageCodeState>?
 
   private func scratch(_ bytes: Int) -> UnsafeMutableRawBufferPointer {
     let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(bytes, 1), alignment: 16)
@@ -455,6 +456,7 @@ private final class ClosureProvider: ProcessImageProvider {
     record.initialize(to: ImageInstanceRecord())
     let state = ImageInstanceStorage(
       code: code, data: data, attachments: attachments, record: record)
+    if firstCodeState == nil { firstCodeState = code }
     return .held(
       ImageInstanceHold(slot: 0, train: 1, storage: state, instance: UInt64(serial), serial: UInt64(serial)))
   }
@@ -1196,6 +1198,16 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       installer.faultCode(
         of: slot, address: base + code.rva + extent - 1, frame: harness.frame,
         witnessScratch: witnessInImage, pageBudget: 1),
+      .unavailable)
+    // Witness output inside the instance bookkeeping is the same ownership
+    // violation: the fault is refused before witness generation can rewrite
+    // the populated-page count the population would advance.
+    let witnessOverState = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(try XCTUnwrap(harness.provider.firstCodeState)), count: 16)
+    XCTAssertEqual(
+      installer.faultCode(
+        of: slot, address: base + code.rva + extent - 1, frame: harness.frame,
+        witnessScratch: witnessOverState, pageBudget: 1),
       .unavailable)
     XCTAssertEqual(
       installer.faultCode(

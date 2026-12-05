@@ -192,6 +192,11 @@ public struct BootstrapCPU: ~Copyable {
   /// independent of run state.
   private var inlinePermutation = InlineArray<64, UInt32>(repeating: 0)
   private var residentCount = 0
+  /// Rotation of the resident prefix for bounded hotplug scans. This is a
+  /// cursor into the permutation, not scheduling state: it lets repeated
+  /// evacuation passes reach residents behind ones that cannot move without
+  /// changing allocation, identity lookup or runnable ordering.
+  private var evacuationScanOffset = 0
   // Exact-match thread identity index over the occupied slots. The kernel
   // owns thread IDs, so avalanche mixing makes sequential IDs occupy
   // independent buckets while every lookup remains exact. Chains live in the
@@ -453,23 +458,41 @@ public struct BootstrapCPU: ~Copyable {
     }
   }
 
-  /// Copy occupied thread ids in resident order, bounded exactly by the
-  /// caller's storage. `incomplete` means residents remain uncopied. Unlike
-  /// `forEachOccupiedSlot`, which is an audit of the whole queue, this scan
-  /// stops at the output bound: a hotplug or migration pass over fixed
-  /// storage never pays for residents it has not yet reached.
+  /// Number of resident thread slots. This is O(1) exact queue state for
+  /// bounded evacuation reports, not a scan of the permutation.
+  @_semantics("tarwin.context.any")
+  public var occupiedSlotCount: Int { residentCount }
+
+  /// Copy occupied thread ids for one bounded hotplug evacuation pass,
+  /// starting at the resident-scan cursor and rotating it past exactly the
+  /// copied window. `incomplete` means residents remain outside this pass's
+  /// window. Unlike `forEachOccupiedSlot`, which is an audit of the whole
+  /// queue, this scan stops at the output bound: fixed hotplug storage never
+  /// pays for residents it has not yet reached, and repeated passes reach
+  /// residents behind ones that cannot move instead of scanning the same
+  /// prefix forever. Removal may compact the permutation underneath the
+  /// cursor, but the finite offline set is still retested cyclically; once
+  /// only immovable residents remain every pass reports those same residents
+  /// instead of starving unscanned ones forever.
   // Invariant: as `forEachOccupiedSlot`; writes only below `output.count`.
   @_semantics("tarwin.context.any")
-  public func copyOccupiedSlotIDs(
+  public mutating func copyOccupiedSlotIDs(
     into output: UnsafeMutableBufferPointer<UInt64>
   ) -> (copied: Int, incomplete: Bool) {
+    guard residentCount != 0 else {
+      evacuationScanOffset = 0
+      return (0, false)
+    }
+    let start = evacuationScanOffset % residentCount
     let limit = min(output.count, residentCount)
     for position in 0..<limit {
-      let i = unsafe position < 64
-        ? Int(inlinePermutation[position])
-        : Int(slots.extended.unsafelyUnwrapped[position - 64].permutation)
+      let residentPosition = (start + position) % residentCount
+      let i = unsafe residentPosition < 64
+        ? Int(inlinePermutation[residentPosition])
+        : Int(slots.extended.unsafelyUnwrapped[residentPosition - 64].permutation)
       unsafe output[position] = slots.residentID(i)
     }
+    evacuationScanOffset = (start + limit) % residentCount
     return (limit, limit != residentCount)
   }
 

@@ -179,7 +179,10 @@ final class LinuxHostedTests: XCTestCase {
     XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
     try worker.apply(.interactive)
     try worker.apply(.default)
-    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 1, computationNanos: 2)))
+    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 1, computationNanos: 2, constraintNanos: 2)))
+    XCTAssertThrowsError(try worker.currentTimeConstraint()) {
+      XCTAssertEqual(($0 as? HostError)?.code, ENOSYS)
+    }
   }
 
   func testMachSurfaceFailsClosedAndPlatformRegistryWorks() throws {

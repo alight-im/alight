@@ -126,6 +126,38 @@ func imageProcessLoadPinnedMemoryOwnership(
     && separateFromState(stagingExtent) && separateFromState(frameExtent)
 }
 
+/// Whether page-in scratch and evidence are exactly separate from the mutable
+/// instance state population advances. Witness generation and the storage read
+/// happen before verification, so either writable extent overlapping the code
+/// state or attachment table could rewrite the bookkeeping the same page-in
+/// then acts on. The immutable chaining values must be outside those mutable
+/// extents too: publishing a page advances `populatedPages`, and a later
+/// attachment withdrawal rewrites table links.
+func imageInstancePageInMemoryOwnership(
+  frame: UnsafeMutableBufferPointer<UInt8>,
+  witnessScratch: UnsafeMutableRawBufferPointer,
+  nodes: UnsafeBufferPointer<BlakeCv>,
+  state: UnsafeMutablePointer<ImageCodeState>,
+  attachments: UnsafeMutableBufferPointer<ImageAttachment>
+) -> Bool {
+  guard imagePageInMemoryOwnership(
+    frame: frame, witnessScratch: witnessScratch, nodes: nodes),
+    let frameExtent = loaderMemoryTypedExtent(frame),
+    let witnessExtent = loaderMemoryExtent(witnessScratch.baseAddress, witnessScratch.count),
+    let nodesExtent = loaderMemoryTypedExtent(nodes),
+    let stateExtent = loaderMemoryPointerExtent(UnsafePointer(state)),
+    let attachmentsExtent = loaderMemoryTypedExtent(attachments)
+  else { return false }
+
+  return loaderMemorySeparate(stateExtent, attachmentsExtent)
+    && loaderMemorySeparate(frameExtent, stateExtent)
+    && loaderMemorySeparate(frameExtent, attachmentsExtent)
+    && loaderMemorySeparate(witnessExtent, stateExtent)
+    && loaderMemorySeparate(witnessExtent, attachmentsExtent)
+    && loaderMemorySeparate(nodesExtent, stateExtent)
+    && loaderMemorySeparate(nodesExtent, attachmentsExtent)
+}
+
 /// The memory contract of `unloadProcess`: the final protection plan and the
 /// page frame must survive the whole unload, and neither may be part of the
 /// pinned instance or process state the unload rewrites.

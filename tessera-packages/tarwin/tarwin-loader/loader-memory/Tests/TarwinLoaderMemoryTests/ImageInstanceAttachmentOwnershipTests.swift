@@ -584,6 +584,52 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
       nodes: UnsafeBufferPointer(nodes)))
   }
 
+  // Page-in scratch is also outside the mutable instance bookkeeping the
+  // population itself advances: a frame, witness output or chaining-value
+  // input inside the code state or attachment table is refused before the
+  // first witness or storage byte is produced.
+  func testPageInMemoryOwnershipRejectsPinnedInstanceStateAliases() throws {
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4096)
+    frame.initialize(repeating: 0)
+    let witness = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 8)
+    witness.initializeMemory(as: UInt8.self, repeating: 0)
+    let nodes = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: 1)
+    nodes.initialize(repeating: BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0))
+    let state = UnsafeMutablePointer<ImageCodeState>.allocate(capacity: 1)
+    state.initialize(to: ImageCodeState())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 1)
+    attachments.initialize(repeating: ImageAttachment())
+    defer {
+      attachments.deallocate()
+      state.deallocate()
+      nodes.deallocate()
+      witness.deallocate()
+      frame.deallocate()
+    }
+
+    XCTAssertTrue(imageInstancePageInMemoryOwnership(
+      frame: frame, witnessScratch: witness, nodes: UnsafeBufferPointer(nodes),
+      state: state, attachments: attachments))
+
+    let frameOverState = UnsafeMutableBufferPointer<UInt8>(
+      start: UnsafeMutableRawPointer(state).assumingMemoryBound(to: UInt8.self), count: 16)
+    XCTAssertFalse(imageInstancePageInMemoryOwnership(
+      frame: frameOverState, witnessScratch: witness, nodes: UnsafeBufferPointer(nodes),
+      state: state, attachments: attachments))
+
+    let witnessOverAttachments = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(try XCTUnwrap(attachments.baseAddress)), count: 16)
+    XCTAssertFalse(imageInstancePageInMemoryOwnership(
+      frame: frame, witnessScratch: witnessOverAttachments, nodes: UnsafeBufferPointer(nodes),
+      state: state, attachments: attachments))
+
+    let nodesOverState = UnsafeBufferPointer<BlakeCv>(
+      start: UnsafeRawPointer(state).bindMemory(to: BlakeCv.self, capacity: 1), count: 1)
+    XCTAssertFalse(imageInstancePageInMemoryOwnership(
+      frame: frame, witnessScratch: witness, nodes: nodesOverState,
+      state: state, attachments: attachments))
+  }
+
   // Loader-write staging and the page-in frame are outputs. Neither may
   // overlap the immutable image, the protection plan read across sealing
   // and rollback, or each other.

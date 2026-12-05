@@ -143,10 +143,15 @@ overrides for remote class changes, releasing overrides on change and exit.
 On Linux the CPU counts are the calling thread's affinity mask (falling back
 to the online count only when the kernel refuses that read), never the whole
 machine's count when a container or cpuset admits fewer processors.
-Initial policy is applied before the body runs. Failed time constraints
-throw rather than silently claiming realtime service. `waitUntilFinished()`
-must not be called on the worker itself. Memory-pressure callbacks run on a
-private Dispatch queue; cancellation does not interrupt a callback in flight.
+Initial policy is applied before the body runs. A realtime policy carries
+Tarwin's three independent nanosecond values through XNU's time-constraint
+policy: computation, constraint and period remain distinct rather than the
+constraint collapsing to the period; `currentTimeConstraint()` reads the
+policy XNU holds, converted back to nanoseconds, and leaving realtime resets
+the thread to standard scheduling. Failed time constraints throw rather than
+silently claiming realtime service. `waitUntilFinished()` must not be called
+on the worker itself. Memory-pressure callbacks run on a private Dispatch
+queue; cancellation does not interrupt a callback in flight.
 
 Exceptions use `EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES`, retrieving
 `ARM_THREAD_STATE64` from the supplied faulting thread right. This avoids

@@ -93,7 +93,8 @@ void th_mach_read_guarded_port_descriptor(const void *, th_mach_guarded_port_des
 
 typedef struct { pthread_override_t override; int realtime; } th_scheduling_state;
 int th_initialize_worker(void);
-int th_apply_policy(pthread_t, th_scheduling_state *, int, uint64_t, uint64_t);
+int th_apply_policy(pthread_t, th_scheduling_state *, int, uint64_t, uint64_t, uint64_t);
+int th_read_time_constraint(pthread_t, uint64_t *, uint64_t *, uint64_t *);
 void th_release_policy(th_scheduling_state *);
 void th_deliberate_fault(void);
 int th_kevent(int, const struct kevent *, int, struct kevent *, int, const struct timespec *);

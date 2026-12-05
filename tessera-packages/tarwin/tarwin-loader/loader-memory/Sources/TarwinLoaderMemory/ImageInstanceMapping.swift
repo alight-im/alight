@@ -91,8 +91,9 @@ public enum ImageCodePopulation: Equatable {
   /// The complete object could not be sealed or mapped (no mapping record,
   /// or the reservation does not cover the code).
   case mapFailed
-  /// The pinned page frame, witness scratch, immutable image file or
-  /// page-index storage overlap. Nothing was read or written.
+  /// The pinned page frame, witness scratch, immutable image file,
+  /// page-index storage or mutable instance bookkeeping overlap. Nothing was
+  /// read or written.
   case invalid
 }
 
@@ -174,8 +175,16 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   public let pageSize: UInt64
   public var machine: Machine
 
-  /// The pinned page-in scratch whose ownership `populateImageCode` proves.
-  var pageFrame: UnsafeMutableBufferPointer<UInt8> { frame }
+  /// Whether the call's witness scratch and immutable chaining values are
+  /// exactly outside both the pinned frame and the mutable instance state this
+  /// mapping can advance.
+  func hasPageInMemoryOwnership(
+    witnessScratch: UnsafeMutableRawBufferPointer, nodes: UnsafeBufferPointer<BlakeCv>
+  ) -> Bool {
+    imageInstancePageInMemoryOwnership(
+      frame: frame, witnessScratch: witnessScratch, nodes: nodes,
+      state: state, attachments: attachments)
+  }
 
   /// Nil when the geometry disagrees: the page size of the segment, the
   /// object space, the address space and the scratch frame must be one, and
@@ -520,10 +529,9 @@ extension KernelProtectedData {
   ) -> ImageCodePopulation {
     // Prove scratch ownership before the first witness is emitted or storage
     // is read. Otherwise witness generation can overwrite part of the page
-    // frame, or storage read back over the immutable chaining values, before
-    // verification consumes them.
-    guard imagePageInMemoryOwnership(
-      frame: memory.pageFrame, witnessScratch: witnessScratch, nodes: nodes)
+    // frame, the immutable chaining values, or the instance bookkeeping whose
+    // populated-page count and attachment links the same population advances.
+    guard memory.hasPageInMemoryOwnership(witnessScratch: witnessScratch, nodes: nodes)
     else { return .invalid }
     var budget = pageBudget
     while let pageRVA = memory.nextPageRVA {
