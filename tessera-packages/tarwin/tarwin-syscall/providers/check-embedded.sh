@@ -7,6 +7,8 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tarwin=$(CDPATH= cd -- "$root/../.." && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../swiftq.sh"
 compiler=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
@@ -16,7 +18,7 @@ compile_one() {
     directory=$2
     target=$3
     stage=$4
-    nice -n 10 "$compiler" -target "$target" \
+    tarwin_syscall_swiftq "$compiler" -target "$target" \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
         -enable-experimental-feature RawLayout \

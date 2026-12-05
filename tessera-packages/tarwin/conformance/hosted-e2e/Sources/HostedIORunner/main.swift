@@ -56,7 +56,7 @@ private final class PreflightHost: TarwindSystemVolumeVerifier, @unchecked Senda
 
 private enum RunnerError: Error {
   case didNotBoot, terminateRejected, abnormalExit, timeout, dataWriteFailed, dataDidNotPersist
-  case damagedDataBooted, damagedDataOverwritten
+  case damagedDataBooted, damagedDataOverwritten, concurrentBootAccepted
 }
 
 private func boot(data: String, system: String, task: String, panic: String) throws -> (Tarwind, PreflightHost) {
@@ -112,6 +112,20 @@ private func preflight(task: String, system: String) throws {
   defer { if firstRunning { first.shutdown() } }
 
   try proveTaskLifecycle(task: task)
+
+  // While the first kernel holds the data image, a concurrent boot of the
+  // same image must be refused: two writers of one TRFS volume would corrupt
+  // its commit ordering. The refusal is the exclusive media lock doing its
+  // work rather than an environment failure exactly because the identical
+  // boot below succeeds once this kernel has shut down and released it.
+  var concurrentRefused = false
+  do {
+    let concurrent = try boot(data: data, system: system, task: task, panic: panic)
+    concurrent.0.shutdown()
+  } catch {
+    concurrentRefused = true
+  }
+  guard concurrentRefused else { throw RunnerError.concurrentBootAccepted }
 
   let markerName = Array("preflight-warm-boot".utf8)
   var generator = SystemRandomNumberGenerator()
@@ -182,7 +196,7 @@ guard args.count == 3 && args[0] == "preflight" else {
 }
 do {
   try preflight(task: args[1], system: args[2])
-  print("Preflight: ordered kernel boot witnessed; data persisted across warm remount; damaged data volume refused without reformatting; task checked in and exited. No guest application was launched.")
+  print("Preflight: ordered kernel boot witnessed; concurrent boot of the held data image refused; data persisted across warm remount; damaged data volume refused without reformatting; task checked in and exited. No guest application was launched.")
 } catch {
   FileHandle.standardError.write(Data("preflight failed: \(error)\n".utf8))
   exit(1)

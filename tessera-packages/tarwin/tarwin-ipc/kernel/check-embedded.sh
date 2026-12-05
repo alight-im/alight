@@ -8,12 +8,14 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../swiftq.sh"
 compiler=${SWIFTC:-swiftc}
 
 compile_module() {
     module=$1
     path=$2
-    nice -n 10 "$compiler" \
+    tarwin_ipc_swiftq "$compiler" \
         -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \

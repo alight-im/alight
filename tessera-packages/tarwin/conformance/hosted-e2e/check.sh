@@ -34,4 +34,4 @@ if "$runner" preflight "$host" "$tmp/system.trfs" >"$tmp/damaged" 2>&1; then
   exit 1
 fi
 grep -Fx 'preflight failed: measure' "$tmp/damaged"
-echo "hosted I/O preflight: kernel boot, warm remount, damaged-data refusal, task lifecycle and image refusal passed"
+echo "hosted I/O preflight: kernel boot, media exclusion, warm remount, damaged-data refusal, task lifecycle and image refusal passed"

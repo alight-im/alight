@@ -679,6 +679,29 @@ adoption no longer copies the scheduler value as a transaction — copies
 share the fixed memory — so its failure path returns the unpublished
 assignment and rewinds the never-observed tail before reporting refusal.
 
+NET-125 converts the pipe's receive-plane ownership. `MpPipe` no longer
+reaches the growing `MpReceivePlane` array wrapper: its reassembly core is
+`MpReceiveStream` over memory fixed at pipe creation in
+`MpPipeReceiveHosted.swift` — one byte ring of the creation receive-memory
+geometry and the same 32 run words the growing plane used. The hosted
+owner is still intermediate exactly as in NET-122/123/124; when the pipe
+layout exists, that memory becomes owner supply rather than per-pipe
+allocation. Receive memory geometry is now honest end to end: ordered
+bytes wait in the fixed readable ring, out-of-order bytes wait in this
+fixed reassembly ring, and admission charges their sum against the
+session ReceiveBuffer before a mapping leaves the subflow window. A
+mapping beyond the position-indexed window is still dropped whole for
+connection-level retransmission; fixed creation memory must not widen the
+window negotiated by the first subflow. Adoption therefore narrows the
+stream's position-indexed capacity inside the creation memory before any
+input touches it, while refusing both growth beyond that memory and late
+resizing that would rewrite live reassembly state. The array emission
+surface remains only a hosted adapter at the pipe boundary: emitted
+pieces are copied synchronously into the readable ring while held bytes
+never leave the fixed storage. With this conversion neither data plane of
+`MpPipe` reaches a growing array wrapper; `MpSendPlane`, `MpReceivePlane`
+and `MpScheduler` remain hosted test bridges in `LegacyArrayForms.swift`.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

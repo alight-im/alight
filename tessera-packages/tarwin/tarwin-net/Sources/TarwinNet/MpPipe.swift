@@ -16,7 +16,7 @@
 public struct MpPipe {
   public private(set) var session: MpSession
   private var scheduler: MpPipeScheduler
-  private var plane: MpReceivePlane
+  private var plane: MpPipeReceivePlane
   /// Endpoint SendBuffer budget for this session's connection-level send
   /// plane. Shrinking never discards already accepted data; it only stops
   /// further admission until subflow/data acknowledgments drain the excess.
@@ -153,7 +153,7 @@ public struct MpPipe {
     self.session = session
     self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpPipeScheduler(idsn: session.localIdsn &+ 1)
-    plane = MpReceivePlane(idsn: session.peerIdsn &+ 1)
+    plane = MpPipeReceivePlane(idsn: session.peerIdsn &+ 1, byteCapacity: receiveBufferLimit)
     switch session.role {
     case .initiator: initialMappingRequired = true
     case .responder: initialMappingRequired = false
@@ -169,10 +169,12 @@ public struct MpPipe {
   /// largest receive capacity it negotiates, so a refusal is owner geometry
   /// damage rather than peer pressure, and the smaller current budget stays
   /// safe because unadmitted bytes simply remain in the subflow window.
+  /// Adoption after input is refused as well: the fixed reassembly plane
+  /// cannot rewrite positions underneath data the wire already carried.
   @discardableResult
   mutating func adoptReceiveBufferLimit(_ bytes: Int) -> Bool {
     precondition((1...1_048_576).contains(bytes))
-    guard bytes <= readable.capacity else { return false }
+    guard bytes <= readable.capacity, plane.adoptCapacity(bytes) else { return false }
     receiveBufferLimit = bytes
     return true
   }
@@ -727,8 +729,7 @@ public struct MpPipe {
       let length = min(bytes.count, payloadLength)
       var emitted: [UInt8] = []
       let completed = plane.receive(
-        dsn: event.dsn, payload: bytes.prefix(length)[...], dataFin: event.fin,
-        capacity: receiveBufferLimit
+        dsn: event.dsn, payload: bytes.prefix(length)[...], dataFin: event.fin
       ) { emitted.append(contentsOf: $0) }
       // Admission above charged exactly these bytes against the budget the
       // ring storage was formatted to hold, so a refusal is impossible in

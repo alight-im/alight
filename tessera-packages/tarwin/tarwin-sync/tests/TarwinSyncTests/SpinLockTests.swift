@@ -16,9 +16,22 @@ private final class FairnessProbe: @unchecked Sendable {
   var order: [Int] = []
 }
 
+private final class AddressBucketFairnessProbe: @unchecked Sendable {
+  let bucket = AddressBucket()
+  // Written only under `bucket`; the test reads it after both workers finish.
+  var order: [Int] = []
+}
+
 private func ticketNextReaches(_ lock: borrowing KernelSpinLock, _ ticket: UInt64) -> Bool {
   for _ in 0..<1_000_000 {
     if lock.ticketSnapshot.next == ticket { return true }
+  }
+  return false
+}
+
+private func ticketNextReaches(_ bucket: borrowing AddressBucket, _ ticket: UInt64) -> Bool {
+  for _ in 0..<1_000_000 {
+    if bucket.ticketSnapshot.next == ticket { return true }
   }
   return false
 }
@@ -73,6 +86,32 @@ final class SpinLockTests: XCTestCase {
     XCTAssertTrue(ticketNextReaches(probe.lock, 3))
 
     probe.lock.unlock()
+    held = false
+    group.wait()
+    XCTAssertEqual(probe.order, [0, 1])
+  }
+
+  func testAddressBucketWaitingAcquisitionIsFIFO() {
+    let probe = AddressBucketFairnessProbe()
+    let group = DispatchGroup()
+    probe.bucket.acquire()
+    var held = true
+    defer { if held { probe.bucket.release() } }
+
+    DispatchQueue.global().async(group: group) {
+      probe.bucket.acquire()
+      probe.order.append(0)
+      probe.bucket.release()
+    }
+    XCTAssertTrue(ticketNextReaches(probe.bucket, 2))
+    DispatchQueue.global().async(group: group) {
+      probe.bucket.acquire()
+      probe.order.append(1)
+      probe.bucket.release()
+    }
+    XCTAssertTrue(ticketNextReaches(probe.bucket, 3))
+
+    probe.bucket.release()
     held = false
     group.wait()
     XCTAssertEqual(probe.order, [0, 1])

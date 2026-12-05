@@ -5,7 +5,9 @@ and the neighboring Tarwin packages present. It builds **the real sandboxed
 tarwin-task executable**, boots TarwindKernel over a fresh disposable data disk
 and a repository-generated read-only TRFS system fixture, checks its known
 metadata root and exact ordered stage/measurement witness, receives the child's
-Mach check-in, terminates and reaps it, writes one authenticated data file,
+Mach check-in, terminates and reaps it, requires a concurrent boot of the
+same data image to be refused while the first kernel holds it, writes one
+authenticated data file,
 shuts down, reboots the same data image and reads that file back. It then
 damages both anchor slots of the committed data image and requires the next
 boot to refuse it without writing the volume: a damaged data disk fails
@@ -21,8 +23,8 @@ file/network dispatch and exit are wired. A successful preflight, signer
 test or SDK source file is not guest I/O.
 
 The host-suite runner wires this script as `integration.hosted-io-preflight`.
-That entry is macOS boot, warm-remount, damaged-data refusal and
-task-lifecycle development evidence; the `integration.hosted-io` SwiftPM
+That entry is macOS boot, media-exclusion, warm-remount, damaged-data
+refusal and task-lifecycle development evidence; the `integration.hosted-io` SwiftPM
 entry remains the separate proof-code unit suite, and neither claims the
 unavailable guest application run.
 
