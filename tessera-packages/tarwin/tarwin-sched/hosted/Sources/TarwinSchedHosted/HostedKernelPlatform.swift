@@ -108,8 +108,18 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     }
 
     if machine.clusterCount == 0 {
-      copied.capacities = []
-      copied.staticEnergy = []
+      // A hosted machine with no frequency model exposes no performance or
+      // energy differentiation: every virtual CPU is the machine-reference
+      // CPU, and uniform zero energy is the exact absence of a controllable
+      // operating cost rather than a claim about host power consumption.
+      guard let capacities = hostedSchedulerHomogeneousCapacityModels(cpuCount: machine.cpuCount)
+      else { return nil }
+      copied.capacities = capacities
+      copied.staticEnergy = capacities.map {
+        CPUStaticEnergyModel(
+          capacityPpb: $0.capacityPpb, efficientCapacityPpb: $0.capacityPpb,
+          energyMicrowattsPerReferenceCPU: 0)
+      }
     } else {
       guard let capacities = hostedSchedulerCapacityModels(machine: machine) else { return nil }
       copied.capacities = capacities

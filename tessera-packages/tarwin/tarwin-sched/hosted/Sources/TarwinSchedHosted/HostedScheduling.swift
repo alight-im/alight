@@ -40,6 +40,23 @@ func hostedSchedulerCapacityModels(machine: HostedMachine) -> [CPUCapacityModel]
   return built ? models : nil
 }
 
+/// The capacity model of a hosted machine that exposes no frequency clusters.
+/// Its virtual CPUs carry no performance differentiation at all, so every one
+/// is exactly the machine-reference CPU. This is distinct from a partially
+/// unclustered frequency machine, which `hostedSchedulerCapacityModels`
+/// refuses as contradictory firmware evidence.
+func hostedSchedulerHomogeneousCapacityModels(cpuCount: Int) -> [CPUCapacityModel]? {
+  guard cpuCount > 0, let unit = CPUFirmwareCapacity.invariantCapacity(1) else { return nil }
+  let inputs = [CPUFirmwareCapacity](repeating: unit, count: cpuCount)
+  var models = [CPUCapacityModel](repeating: CPUCapacityModel(), count: cpuCount)
+  let built = inputs.withUnsafeBufferPointer { input in
+    models.withUnsafeMutableBufferPointer { output in
+      buildCPUCapacityModels(input, into: output)
+    }
+  }
+  return built ? models : nil
+}
+
 /// Convert one cluster's hosted operating points. Equal capacities are kept:
 /// they are distinct frequencies with potentially distinct energy costs, and
 /// `selectFrequency` chooses between them. Values that quantize to zero are
