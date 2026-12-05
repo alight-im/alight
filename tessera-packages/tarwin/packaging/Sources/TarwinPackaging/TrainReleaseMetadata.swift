@@ -59,6 +59,7 @@ public enum TrainReleaseMetadataError: Error, Equatable, CustomStringConvertible
   case imageInconsistent(String)
   case bootSetInconsistent(String)
   case archiveUnverified(String)
+  case outputConflict(String)
 
   public var description: String {
     switch self {
@@ -68,6 +69,7 @@ public enum TrainReleaseMetadataError: Error, Equatable, CustomStringConvertible
     case .imageInconsistent(let detail): return "image object disagrees with its manifest: \(detail)"
     case .bootSetInconsistent(let detail): return "boot-set object disagrees with the release: \(detail)"
     case .archiveUnverified(let detail): return "archive does not verify: \(detail)"
+    case .outputConflict(let path): return "metadata output exists: \(path)"
     }
   }
 }
@@ -422,7 +424,9 @@ public func deriveTrainReleaseMetadata(
 
 /// Verify a train package archive end to end, derive its release metadata
 /// and write the canonical record. Verification is part of emission: the
-/// metadata of an archive whose bytes do not verify is never written.
+/// metadata of an archive whose bytes do not verify is never written. The
+/// output must not exist; the record is synchronized below a temporary
+/// sibling and moved into place only when complete.
 @discardableResult
 public func emitTrainReleaseMetadata(package: String, output: String) throws -> TrainReleaseMetadata {
   let contents: TrainPackageContents
@@ -438,7 +442,17 @@ public func emitTrainReleaseMetadata(package: String, output: String) throws -> 
     try readArchiveObject(handle, path: package, dataStart: dataStart, entry: entry)
   }
   let encoded = encodeTrainReleaseMetadata(metadata)
-  guard FileManager.default.createFile(atPath: output, contents: Data(encoded)) else {
+  var atomicOutput: AtomicFileOutput
+  do { atomicOutput = try openAtomicFileOutput(output) }
+  catch AtomicOutputError.conflict { throw TrainReleaseMetadataError.outputConflict(output) }
+  catch { throw TrainReleaseMetadataError.malformedMetadata("cannot write \(output)") }
+  var finished = false
+  defer { if !finished { atomicOutput.abandon() } }
+  do {
+    try atomicOutput.handle.write(contentsOf: Data(encoded))
+    try atomicOutput.finish()
+    finished = true
+  } catch {
     throw TrainReleaseMetadataError.malformedMetadata("cannot write \(output)")
   }
   return metadata

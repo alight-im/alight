@@ -83,11 +83,17 @@ against it. Object paths are portable relative names with no dot components
 or host separators, so extraction can never write outside its target
 directory; extraction refuses a directory that already exists.
 
-Packing hashes each object once and copies it once in streaming passes;
-verification checks the trailer and every object digest in one sequential
-pass over the archive's bytes without holding an image in memory. `pack`
-refuses incomplete `*.partial` objects, non-regular publication entries and
-directories whose `TRAIN-A.MAN` is not one decodable train manifest.
+Packing hashes each object once and copies it once in streaming passes. The
+copy pass independently hashes the bytes reaching the artifact and abandons
+it when a publication object changes between those passes, so the index never
+names bytes other than the ones the package carries. Verification checks the
+trailer and every object digest in one sequential pass over the archive's
+bytes without holding an image in memory. `pack` refuses incomplete
+`*.partial` objects, non-regular publication entries and directories whose
+`TRAIN-A.MAN` is not one decodable train manifest. Archive, metadata and
+extraction outputs must not already exist: output bytes are written under a
+temporary sibling, synchronized and moved into place only when complete, so
+failure never replaces or exposes a partial artifact.
 
 
 ## End-to-end archive authentication
@@ -307,9 +313,10 @@ carries never becomes metadata. The kernel architecture is read from both
 boot-set kernel images and emission refuses the archive when they differ.
 The record is reproducible - one archive, one byte sequence on every host -
 so release automation checks reproduction with `metacheck`, which
-byte-compares a served pair. Metadata binds digests and the architecture
-only; authenticating the signatures against enrolled roots remains
-`tarwin-package-check`'s contract.
+byte-compares a served pair. Emission never replaces an existing output and
+publishes the record by rename only after its complete bytes are synchronized.
+Metadata binds digests and the architecture only; authenticating the
+signatures against enrolled roots remains `tarwin-package-check`'s contract.
 
 ## Served-mirror validation
 

@@ -154,6 +154,22 @@ final class TrainReleaseMetadataTests: XCTestCase {
       encodeTrainReleaseMetadata(emitted))
   }
 
+  func testEmissionRefusesExistingOutputWithoutReplacingIt() throws {
+    let (archive, root) = try packFixture()
+    defer {
+      try? FileManager.default.removeItem(atPath: archive)
+      try? FileManager.default.removeItem(at: root)
+    }
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    try Data([55, 66]).write(to: URL(fileURLWithPath: output))
+    XCTAssertThrowsError(try emitTrainReleaseMetadata(package: archive, output: output)) { error in
+      XCTAssertEqual(error as? TrainReleaseMetadataError, .outputConflict(output))
+    }
+    XCTAssertEqual(FileManager.default.contents(atPath: output), Data([55, 66]))
+  }
+
   func testMetadataIsReproducibleAcrossRuns() throws {
     let (archive, root) = try packFixture(editionBases: [baseRoot(1), baseRoot(2)])
     defer {

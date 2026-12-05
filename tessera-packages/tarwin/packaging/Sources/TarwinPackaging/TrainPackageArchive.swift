@@ -44,6 +44,8 @@ public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible 
   case objectDigestMismatch(String)
   case packageDigestMismatch
   case extractionConflict(String)
+  case outputConflict(String)
+  case objectChanged(String)
 
   public var description: String {
     switch self {
@@ -57,6 +59,8 @@ public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible 
     case .objectDigestMismatch(let path): return "object digest mismatch: \(path)"
     case .packageDigestMismatch: return "package digest mismatch"
     case .extractionConflict(let path): return "extraction target exists: \(path)"
+    case .outputConflict(let path): return "package output exists: \(path)"
+    case .objectChanged(let path): return "publication object changed while packing: \(path)"
     }
   }
 }
@@ -204,22 +208,52 @@ private func streamDigest(_ handle: FileHandle) throws -> (Digest256, UInt64) {
   return (hash.finish(), total)
 }
 
-private func writeStream(
-  _ output: FileHandle, source: FileHandle, hash: inout SHA256
-) throws {
+private enum CopyObjectFailure: Error {
+  case read
+  case write
+}
+
+private func writeObjectStream(
+  _ output: FileHandle, source: FileHandle, packageHash: inout SHA256
+) throws -> (digest: Digest256, bytes: UInt64) {
+  var objectHash = SHA256()
+  var total: UInt64 = 0
   while true {
-    let piece = try readChunk(source, count: 1024 * 1024)
-    if piece.isEmpty { return }
-    piece.withUnsafeBytes { hash.update($0) }
-    try output.write(contentsOf: piece)
+    let piece: Data
+    do { piece = try readChunk(source, count: 1024 * 1024) }
+    catch { throw CopyObjectFailure.read }
+    if piece.isEmpty { return (objectHash.finish(), total) }
+    piece.withUnsafeBytes { bytes in
+      packageHash.update(bytes)
+      objectHash.update(bytes)
+    }
+    do { try output.write(contentsOf: piece) }
+    catch { throw CopyObjectFailure.write }
+    total += UInt64(piece.count)
+  }
+}
+
+// Separating the copy from the packing loop lets the mutation contract be
+// exercised directly: the bytes that reached the artifact, not the bytes an
+// earlier hashing pass saw, are the bytes the index must name.
+func copyPublicationObject(
+  source: FileHandle, output: FileHandle, entry: TrainPackageEntry, packageHash: inout SHA256
+) throws {
+  let copied = try writeObjectStream(output, source: source, packageHash: &packageHash)
+  guard copied.bytes == entry.size, copied.digest == entry.digest else {
+    throw TrainPackageArchiveError.objectChanged(entry.path)
   }
 }
 
 /// Pack a publication directory into one reproducible train package
 /// archive. The publication's objects are hashed once and copied once, each
-/// in a streaming pass; no image object is ever held whole. The train
-/// metadata in the header comes from the root edition's decoded manifest,
-/// so the artifact is self-describing without trusting its filename.
+/// in a streaming pass; no image object is ever held whole. The copy pass
+/// proves the bytes written are still the indexed bytes, refusing a changed
+/// publication object rather than emitting an inconsistent artifact. The
+/// output must not exist; its bytes are synchronized below a temporary
+/// sibling and moved into place only when complete. The train metadata in
+/// the header comes from the root edition's decoded manifest, so the
+/// artifact is self-describing without trusting its filename.
 @discardableResult
 public func packTrainPublication(directory: String, output: String) throws -> TrainPackageContents {
   let root = URL(fileURLWithPath: directory, isDirectory: true)
@@ -250,10 +284,13 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
     dataOffset += hashed.1
   }
 
-  FileManager.default.createFile(atPath: output, contents: nil)
-  guard let outputHandle = try? FileHandle(forWritingTo: URL(fileURLWithPath: output)) else {
-    throw TrainPackageArchiveError.unwritable(output)
-  }
+  var atomicOutput: AtomicFileOutput
+  do { atomicOutput = try openAtomicFileOutput(output) }
+  catch AtomicOutputError.conflict { throw TrainPackageArchiveError.outputConflict(output) }
+  catch { throw TrainPackageArchiveError.unwritable(output) }
+  var finished = false
+  defer { if !finished { atomicOutput.abandon() } }
+  let outputHandle = atomicOutput.handle
   var written: UInt64 = 0
   do {
     var hash = SHA256()
@@ -290,8 +327,17 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
         throw TrainPackageArchiveError.unreadable(entry.path)
       }
       do {
-        try writeStream(outputHandle, source: source, hash: &hash)
+        try copyPublicationObject(source: source, output: outputHandle, entry: entry, packageHash: &hash)
         try source.close()
+      } catch CopyObjectFailure.read {
+        try? source.close()
+        throw TrainPackageArchiveError.unreadable(entry.path)
+      } catch CopyObjectFailure.write {
+        try? source.close()
+        throw TrainPackageArchiveError.unwritable(output)
+      } catch let error as TrainPackageArchiveError {
+        try? source.close()
+        throw error
       } catch {
         try? source.close()
         throw TrainPackageArchiveError.unreadable(entry.path)
@@ -302,17 +348,17 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
     let packageDigest = hash.finish()
     for index in 0..<32 { trailer[index] = packageDigest.byte(index) }
     try outputHandle.write(contentsOf: trailer)
-    try outputHandle.close()
     written += UInt64(trainPackageTrailerBytes)
+    do { try atomicOutput.finish() }
+    catch { throw TrainPackageArchiveError.unwritable(output) }
+    finished = true
     return TrainPackageContents(
       train: manifest.train, securityVersion: manifest.securityVersion,
       systemRoot: manifest.targetRoot, entries: entries, packageDigest: packageDigest,
       packageBytes: written)
   } catch let error as TrainPackageArchiveError {
-    try? outputHandle.close()
     throw error
   } catch {
-    try? outputHandle.close()
     throw TrainPackageArchiveError.unwritable(output)
   }
 }
@@ -506,7 +552,9 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
 
 /// Verify an archive and extract its objects into a directory, reproducing
 /// the original publication tree byte for byte. The directory must not
-/// exist: extraction never merges into or overwrites existing content.
+/// exist: extraction never merges into or overwrites existing content. The
+/// tree is written below a temporary sibling and moved into place only when
+/// every object is complete.
 @discardableResult
 public func extractTrainPackage(path: String, directory: String) throws -> TrainPackageContents {
   let contents = try verifyTrainPackage(path: path)
@@ -514,8 +562,11 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
   guard !FileManager.default.fileExists(atPath: root.path) else {
     throw TrainPackageArchiveError.extractionConflict(directory)
   }
+  let stagingRoot = atomicStagingURL(for: root)
+  var moved = false
+  defer { if !moved { try? FileManager.default.removeItem(at: stagingRoot) } }
   do {
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
   } catch { throw TrainPackageArchiveError.unwritable(directory) }
 
   guard let source = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
@@ -524,7 +575,7 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
   defer { try? source.close() }
   let dataStart = UInt64(trainPackageHeaderBytes + contents.entries.count * trainPackageRecordBytes)
   for entry in contents.entries {
-    let target = objectFileURL(root, entry.path)
+    let target = objectFileURL(stagingRoot, entry.path)
     do {
       try FileManager.default.createDirectory(
         at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -547,6 +598,7 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
         try output.write(contentsOf: piece)
         remaining -= amount
       }
+      try output.synchronize()
       try output.close()
     } catch let error as TrainPackageArchiveError {
       try? output.close()
@@ -556,5 +608,8 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
       throw TrainPackageArchiveError.unwritable(entry.path)
     }
   }
+  do { try FileManager.default.moveItem(at: stagingRoot, to: root) }
+  catch { throw TrainPackageArchiveError.unwritable(directory) }
+  moved = true
   return contents
 }

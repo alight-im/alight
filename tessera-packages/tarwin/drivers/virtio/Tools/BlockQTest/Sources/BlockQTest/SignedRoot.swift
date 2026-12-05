@@ -26,20 +26,38 @@ func signedFixtureRoot(archiveDirectory: URL, corpus: URL) throws -> Data {
   var hashes = [BlakeCv](
     repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0), count: 54)
   var work = [Int32](repeating: 0, count: 2048), message = Data(repeating: 0, count: 1024)
+  var chain = [UInt8](repeating: 0, count: 65536)
   let root: Data? = hashes.withUnsafeMutableBufferPointer { h in
-    work.withUnsafeMutableBufferPointer { w in message.withUnsafeMutableBytes { m in
-      system.withUnsafeBytes { s in sdk.withUnsafeBytes { k in receipt.withUnsafeBytes { r in
-        withProvisionedDebugW1SDK(k, receipt: r, systemEnrollment: s, policy: policy,
-          hashes: h, polynomials: w, message: m) { contract -> Data? in
-          boot.withUnsafeBytes { b in signature.withUnsafeBytes { sig in archive.withUnsafeBytes { a in
-            guard let verified = authorizeQEMUSystemRoot(archive: a, signature: sig, enrollment: b,
-              systemEnrollment: s, policy: policy, contract: contract,
-              hashes: h, polynomials: w, message: m) else { return nil }
-            return withUnsafeBytes(of: verified.metadataHeadSHA256) { Data($0) }
-          } } }
-        } ?? nil
-      } } }
-    } }
+    work.withUnsafeMutableBufferPointer { w in
+      message.withUnsafeMutableBytes { m in
+        chain.withUnsafeMutableBytes { cw in
+          system.withUnsafeBytes { s in
+            sdk.withUnsafeBytes { k in
+              receipt.withUnsafeBytes { r in
+                withProvisionedDebugW1SDK(
+                  k, receipt: r, systemEnrollment: s, policy: policy,
+                  hashes: h, polynomials: w, message: m, chainWork: cw
+                ) { contract -> Data? in
+                  boot.withUnsafeBytes { b in
+                    signature.withUnsafeBytes { sig in
+                      archive.withUnsafeBytes { a in
+                        guard
+                          let verified = authorizeQEMUSystemRoot(
+                            archive: a, signature: sig, enrollment: b,
+                            systemEnrollment: s, policy: policy, contract: contract,
+                            hashes: h, polynomials: w, message: m, chainWork: cw)
+                        else { return nil }
+                        return withUnsafeBytes(of: verified.metadataHeadSHA256) { Data($0) }
+                      }
+                    }
+                  }
+                } ?? nil
+              }
+            }
+          }
+        }
+      }
+    }
   }
   guard let root else { throw Failure("Signed test boot set or SDK receipt refused") }
   return root

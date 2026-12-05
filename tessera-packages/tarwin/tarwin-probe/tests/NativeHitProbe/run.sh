@@ -114,7 +114,7 @@ LAYOUT
       status=$?
       expected=0 ;;
     rv64)
-      timeout 300s qemu-system-riscv64 -machine virt -cpu rv64 -accel tcg -smp 1 -m 128M \
+      timeout 300s qemu-system-riscv64 -machine virt -cpu max -accel tcg -smp 1 -m 128M \
         -nodefaults -nographic -serial stdio -monitor none -bios none \
         -kernel "$work/probe.elf" >"$log" 2>&1
       status=$?
@@ -139,4 +139,14 @@ LAYOUT
   fi
   tr -d '\r' <"$log" | grep -Fx "NATIVE-HIT-PROBE $isa" >/dev/null
   echo "$isa: compiled probes ran against real maps; trapped hits failed and unwound"
+  if [ "$isa" = rv64 ]; then
+    if tr -d '\r' <"$log" | grep -Fx "NATIVE-HIT-SHADOW-LIVE" >/dev/null; then
+      echo "rv64: hits ran with a live Zicfiss shadow stack, balanced across trapped hits"
+    elif tr -d '\r' <"$log" | grep -Fx "NATIVE-HIT-SHADOW-ABSENT" >/dev/null; then
+      echo "rv64: no shadow-stack extension on this machine; shadow evidence not claimed"
+    else
+      echo "rv64 native hit probe: the machine reported neither shadow state" >&2
+      exit 1
+    fi
+  fi
 done

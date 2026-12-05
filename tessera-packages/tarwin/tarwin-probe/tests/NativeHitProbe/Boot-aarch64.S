@@ -61,6 +61,18 @@ harness_sync_text:
     isb
     ret
 
+/* Shadow-stack machine evidence is rv64-only in this harness: answer absent
+ * here so the shared kernel never enters hits in shadow mode. */
+.balign 16
+.globl harness_shadow_stack
+harness_shadow_stack:
+    mov x0, xzr
+    ret
+.balign 16
+.globl harness_ssp
+harness_ssp:
+    brk #0x1
+
 /* uint64_t harness_foreign_trap(void): kernel code that traps. The handler
  * steps over the instruction, so it returns 9. Also copied as an image. */
 .balign 16

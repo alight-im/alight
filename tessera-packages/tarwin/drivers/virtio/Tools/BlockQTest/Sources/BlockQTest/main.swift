@@ -57,7 +57,8 @@ final class QTest {
   init(
     binary: String, machine: Machine, disk: URL, translated: Bool, neighbors: Bool,
     extraDevices: [String] = [], tcpFixture: Bool = false, listenerSocket: String? = nil,
-    storage: TestDisk = .virtio, unmap: Bool = false, qcow2: Bool = false
+    storage: TestDisk = .virtio, unmap: Bool = false, qcow2: Bool = false,
+    blockQueueCount: UInt16 = 1
   ) throws {
     process.executableURL = URL(fileURLWithPath: binary)
     process.arguments = [
@@ -77,10 +78,12 @@ final class QTest {
         "ufs,id=ufs0,mcq=off", "-device", "ufs-lu,bus=ufs0,lun=2,drive=scratch",
       ]
     case .virtio:
-      process.arguments!.append(
+      var device =
         machine == .x64
-          ? "virtio-blk-pci,disable-legacy=on,addr=04.0,drive=scratch,iommu_platform=on"
-          : "virtio-blk-device,drive=scratch,iommu_platform=on")
+        ? "virtio-blk-pci,disable-legacy=on,addr=04.0,drive=scratch,iommu_platform=on"
+        : "virtio-blk-device,drive=scratch,iommu_platform=on"
+      if blockQueueCount > 1 { device += ",num-queues=\(blockQueueCount)" }
+      process.arguments!.append(device)
     }
     process.arguments! += extraDevices
     if translated {
@@ -268,6 +271,16 @@ struct TestClient: IoPorts, ~Copyable {
   mutating func wakePort(_ id: UInt64, count: Int) { notifications += count }
 }
 
+func virtioBlockLimits(_ config: BlockConfiguration) throws -> BlockLimits {
+  guard
+    let limits = BlockLimits(
+      capacity: config.capacity, blockBytes: 512, maxVectors: config.maxSegments,
+      flush: config.features & 512 != 0, fua: false, discard: config.discard != nil,
+      zero: config.zero != nil, readOnly: config.features & 32 != 0)
+  else { throw Failure("Invalid virtio-blk scheduler limits") }
+  return limits
+}
+
 func testBlock(_ q: QTest, _ machine: Machine, _ dma: TranslatedDisk?, encrypted: Bool, intx: Bool)
   throws
 {
@@ -294,7 +307,7 @@ func testBlock(_ q: QTest, _ machine: Machine, _ dma: TranslatedDisk?, encrypted
   let data: UInt64 = machine.ram + 0x111000
   let status: UInt64 = machine.ram + 0x112000
   let pattern = (0..<512).map { String(format: "%02x", ($0 ^ 0xa5) & 255) }.joined()
-  let channel = BlockChannel(capacity: capacity, blockBytes: 512)
+  let channel = BlockChannel(limits: try virtioBlockLimits(config))
   let list = machine.ram + 0x113000
   let scatter = dma == nil
   let firstBytes = scatter ? 193 : 512
@@ -451,6 +464,243 @@ func testBlock(_ q: QTest, _ machine: Machine, _ dma: TranslatedDisk?, encrypted
   try q.require(channel.notifications == ops.count, "Expected one wake per terminal packet")
 }
 
+private struct VirtioBlockMqLane {
+  let memory: QueueMemory
+  let header: UInt64, data: UInt64, status: UInt64, list: UInt64
+  let lba: UInt64
+}
+
+private func virtioBlockMqLanes(_ ram: UInt64) -> [VirtioBlockMqLane] {
+  [
+    VirtioBlockMqLane(
+      memory: QueueMemory(
+        count: 8, descriptors: ram + 0x100000, available: ram + 0x101000,
+        used: ram + 0x102000),
+      header: ram + 0x140000, data: ram + 0x141000, status: ram + 0x142000,
+      list: ram + 0x143000, lba: 7),
+    VirtioBlockMqLane(
+      memory: QueueMemory(
+        count: 8, descriptors: ram + 0x130000, available: ram + 0x131000,
+        used: ram + 0x132000),
+      header: ram + 0x150000, data: ram + 0x151000, status: ram + 0x152000,
+      list: ram + 0x153000, lba: 9),
+  ]
+}
+
+func virtioBlockMqPattern(_ lane: UInt32) -> Data {
+  let seed = lane == 0 ? 0xa5 : 0x3c
+  return Data((0..<512).map { UInt8(truncatingIfNeeded: ($0 ^ seed) & 255) })
+}
+
+private func virtioBlockMqHex(_ data: Data) -> String {
+  data.map { String(format: "%02x", $0) }.joined()
+}
+
+/// Publish one write or read on each hardware lane before notifying either
+/// device queue, so both kernel ring pairs and both virtio rings are live
+/// together. Completion order is not assumed: each used ring is polled until
+/// its own exact cookie completes.
+private func runBlockMqPhase(
+  _ q: QTest, transport: DeviceTransport, multi: inout VirtioBlockMultiQueue,
+  channel: BlockMultiChannel, config: BlockConfiguration, lanes: [VirtioBlockMqLane],
+  op: BlockOp, firstKey: UInt64
+) throws {
+  var operations: [(lane: UInt32, id: UInt64, key: UInt64, pending: PendingBlockIo)] = []
+  for index in lanes.indices {
+    let lane = UInt32(index)
+    let fixture = lanes[index]
+    let key = firstKey + UInt64(index)
+    if op == .write {
+      _ = q.send("write \(fixture.data) 512 0x" + virtioBlockMqHex(virtioBlockMqPattern(lane)))
+    } else {
+      _ = q.send("memset \(fixture.data) 512 0")
+    }
+    let id = try channel.submit(
+      BlockCommand(op: op, lba: fixture.lba, blocks: 1, qos: .interactive, queue: lane),
+      key: key, payload: BlockPayload(list: fixture.list, vectors: 1))
+    var record = RingRecord()
+    try q.require(
+      channel.publish(queue: lane, record: &record) == id,
+      "Scheduler published the wrong operation on queue \(lane)")
+    guard
+      case .ready(let pending) = prepareBlockIo(
+        record, epoch: channel.epoch, queue: lane, config: config,
+        header: fixture.header, status: fixture.status, rangeBuffer: nil,
+        allows: { address, bytes, writable in
+          (address == fixture.list && bytes == 16 && !writable)
+            || (address == fixture.data && bytes == 512 && writable == (op == .read))
+        },
+        readVector: { address in
+          guard q.read("l", address + 12) == 0 else { return nil }
+          return BlockDmaVector(
+            address: q.read("q", address), bytes: UInt32(q.read("l", address + 8)))
+        })
+    else { throw q.error ?? Failure("Guest driver rejected queue \(lane) block request") }
+    operations.append((lane: lane, id: id, key: key, pending: pending))
+  }
+
+  for operation in operations {
+    let fixture = lanes[Int(operation.lane)]
+    let memory = fixture.memory
+    let submitted = multi.submit(
+      queue: operation.lane, operation.pending,
+      storeHeader: { address, kind, sector in
+        q.write("l", address, kind)
+        q.write("l", address + 4, 0)
+        q.write("q", address + 8, sector)
+      },
+      storeRange: { address, lba, count, flags in
+        q.write("q", address, lba)
+        q.write("l", address + 8, count)
+        q.write("l", address + 12, flags)
+      },
+      setStatus: { address, value in q.write("b", address, value) },
+      descriptor: { index, address, length, flags, next in
+        let slot = memory.descriptors + UInt64(index) * 16
+        q.write("q", slot, address)
+        q.write("l", slot + 8, length)
+        q.write("w", slot + 12, flags)
+        q.write("w", slot + 14, next)
+      },
+      putAvailable: { index, head in
+        q.write("w", memory.available + 4 + UInt64(index) * 2, head)
+      },
+      releaseAvailable: { index in q.write("w", memory.available + 2, index) })
+    try q.require(submitted, "Queue \(operation.lane) rejected its ring-pair request")
+  }
+  for operation in operations { transport.notify(Int(operation.lane)) }
+
+  var completions: [UInt32: BlockCompletion] = [:]
+  let deadline = ContinuousClock.now + .seconds(3)
+  while completions.count < operations.count {
+    for operation in operations where completions[operation.lane] == nil {
+      let memory = lanes[Int(operation.lane)].memory
+      if let done = multi.poll(
+        queue: operation.lane,
+        acquire: { UInt16(q.read("w", memory.used + 2)) },
+        head: { UInt32(q.read("l", memory.used + 4 + UInt64($0) * 8)) },
+        written: { UInt32(q.read("l", memory.used + 8 + UInt64($0) * 8)) },
+        readStatus: { UInt8(q.read("b", $0)) })
+      {
+        try q.require(
+          done.id == operation.id && done.queue == operation.lane,
+          "Used ring returned another lane's completion")
+        completions[operation.lane] = done
+      }
+    }
+    try q.require(!multi.broken, "Multi-queue virtio-blk composition broke")
+    try q.require(.now < deadline, "Multi-queue virtio-blk completion timed out")
+    usleep(200)
+  }
+
+  for operation in operations {
+    let done = completions[operation.lane]!
+    try channel.finish(done, id: operation.id, key: operation.key, bytes: 512) {
+      $0 == operation.id
+    }
+  }
+  if op == .read {
+    for operation in operations {
+      let fixture = lanes[Int(operation.lane)]
+      try q.require(
+        q.send("read \(fixture.data) 512") == "0x"
+          + virtioBlockMqHex(virtioBlockMqPattern(operation.lane)),
+        "Queue \(operation.lane) readback bytes differ")
+    }
+  }
+}
+
+func testBlockMultiQueue(_ q: QTest, _ machine: Machine) throws {
+  let lanes = virtioBlockMqLanes(machine.ram)
+  let transport = try transport(
+    q, machine, type: 2, supported: 0x6226 | virtioBlockMqFeature,
+    queues: lanes.map(\.memory))
+  guard
+    let config = BlockConfiguration.snapshot(
+      features: transport.features, configBytes: transport.configBytes,
+      generation: transport.generation, read: transport.config)
+  else { throw Failure("Invalid or changing multi-queue block configuration") }
+  try q.require(
+    config.features & virtioBlockMqFeature != 0 && config.queueCount >= 2,
+    "QEMU did not expose negotiated virtio-blk multi-queue")
+  guard
+    var multi = VirtioBlockMultiQueue(
+      configuration: config, chosen: 2, queueSizes: lanes.map { Int($0.memory.count) })
+  else { throw Failure("Invalid two-queue virtio-blk composition") }
+  for lane in 0..<UInt32(lanes.count) {
+    try q.require(multi.established(queue: lane), "Queue \(lane) establishment was not accepted")
+  }
+  try q.require(multi.enable(), "Multi-queue virtio-blk composition did not open")
+  let channel = BlockMultiChannel(limits: try virtioBlockLimits(config), queueCount: 2)
+
+  try runBlockMqPhase(
+    q, transport: transport, multi: &multi, channel: channel, config: config, lanes: lanes,
+    op: .write, firstKey: 1)
+  try runBlockMqPhase(
+    q, transport: transport, multi: &multi, channel: channel, config: config, lanes: lanes,
+    op: .read, firstKey: 11)
+
+  // A flush on hardware queue zero completes through queue zero's own A.4
+  // completion ring after both writers have retired. Virtio flush is device
+  // wide; running it on one lane also proves a zero-length command beside
+  // the multi-queue data path.
+  let fixture = lanes[0]
+  var record = RingRecord()
+  let id = try channel.submit(
+    BlockCommand(op: .flush, lba: 0, blocks: 0, qos: .interactive, queue: 0),
+    key: 21, payload: BlockPayload())
+  try q.require(
+    channel.publish(queue: 0, record: &record) == id, "Flush did not reach queue zero's ring")
+  guard
+    case .ready(let pending) = prepareBlockIo(
+      record, epoch: channel.epoch, queue: 0, config: config,
+      header: fixture.header, status: fixture.status, rangeBuffer: nil,
+      allows: { _, _, _ in false }, readVector: { _ in nil })
+  else { throw q.error ?? Failure("Guest driver rejected multi-queue flush") }
+  let memory = fixture.memory
+  let submitted = multi.submit(
+    queue: 0, pending,
+    storeHeader: { address, kind, sector in
+      q.write("l", address, kind)
+      q.write("l", address + 4, 0)
+      q.write("q", address + 8, sector)
+    },
+    storeRange: { address, lba, count, flags in
+      q.write("q", address, lba)
+      q.write("l", address + 8, count)
+      q.write("l", address + 12, flags)
+    },
+    setStatus: { address, value in q.write("b", address, value) },
+    descriptor: { index, address, length, flags, next in
+      let slot = memory.descriptors + UInt64(index) * 16
+      q.write("q", slot, address)
+      q.write("l", slot + 8, length)
+      q.write("w", slot + 12, flags)
+      q.write("w", slot + 14, next)
+    },
+    putAvailable: { index, head in
+      q.write("w", memory.available + 4 + UInt64(index) * 2, head)
+    },
+    releaseAvailable: { index in q.write("w", memory.available + 2, index) })
+  try q.require(submitted, "Queue zero rejected flush")
+  transport.notify(0)
+  let deadline = ContinuousClock.now + .seconds(3)
+  var flushDone: BlockCompletion?
+  while flushDone == nil {
+    flushDone = multi.poll(
+      queue: 0,
+      acquire: { UInt16(q.read("w", memory.used + 2)) },
+      head: { UInt32(q.read("l", memory.used + 4 + UInt64($0) * 8)) },
+      written: { UInt32(q.read("l", memory.used + 8 + UInt64($0) * 8)) },
+      readStatus: { UInt8(q.read("b", $0)) })
+    try q.require(!multi.broken, "Flush broke the multi-queue composition")
+    try q.require(.now < deadline, "Multi-queue flush timed out")
+    usleep(200)
+  }
+  try channel.finish(flushDone!, id: id, key: 21, bytes: 0) { $0 == id }
+  try q.require(channel.notifications == 5, "Expected one wake per multi-queue operation")
+}
+
 func run() throws {
   let encrypted = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--vtd-xts"
   let translated =
@@ -460,6 +710,7 @@ func run() throws {
   let tcp = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--tcp-receive"
   let listen = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--tcp-listen"
   let intx = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--intx"
+  let blockMQ = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--block-mq"
   let nvme = CommandLine.arguments.count == 3 && ["--nvme", "--nvme-vtd", "--nvme-discard"].contains(CommandLine.arguments[2])
   let coldPCI = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--cold-virt-pci"
   let signed = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--trfs-signed-pcr11"
@@ -472,7 +723,7 @@ func run() throws {
     CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd"].contains(CommandLine.arguments[2])
   guard
     CommandLine.arguments.count == 2 || translated || neighbors || streams || tcp || listen || intx
-      || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
+      || blockMQ || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
     let machine = Machine(
       rawValue: URL(fileURLWithPath: CommandLine.arguments[1]).lastPathComponent)
   else {
@@ -583,6 +834,23 @@ func run() throws {
     try testByteStreams(binary: CommandLine.arguments[1], disk: disk, machine: machine)
     return
   }
+  if blockMQ {
+    let q = try QTest(
+      binary: CommandLine.arguments[1], machine: machine, disk: disk, translated: false,
+      neighbors: false, blockQueueCount: 2)
+    do {
+      defer { q.close() }
+      try testBlockMultiQueue(q, machine)
+    }
+    let contents = try Data(contentsOf: disk)
+    var expected = Data(repeating: 0x6c, count: 1 << 20)
+    for lane in 0..<UInt32(2) {
+      let offset = Int(lane == 0 ? 7 : 9) * 512
+      expected.replaceSubrange(offset..<offset + 512, with: virtioBlockMqPattern(lane))
+    }
+    guard contents == expected else { throw Failure("Multi-queue backing disk differs") }
+    return
+  }
   let q = try QTest(
     binary: CommandLine.arguments[1], machine: machine, disk: disk, translated: translated,
     neighbors: neighbors)
@@ -651,6 +919,8 @@ do {
           ? "PASS: q35 NVMe translated queues and PRP list, eight directional data-page drains, remapped readback and disk verified"
         : CommandLine.arguments.last == "--nvme"
           ? "PASS: q35 NVMe four-page FUA write, three-block Write Zeroes, flush, guarded readback and backing-file check"
+          : CommandLine.arguments.last == "--block-mq"
+            ? "PASS: two virtio-blk hardware queues carried concurrent ring-pair write/read traffic and queue-zero flush under QEMU"
           : CommandLine.arguments.last == "--intx"
             ? "PASS: observed disk INTx, IOAPIC masking, Device notifications and handle-authorized rearm on q35"
             : CommandLine.arguments.last == "--tcp-receive"
