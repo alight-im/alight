@@ -54,27 +54,27 @@ public struct MountedWrite: ~Copyable {
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let f):
-      guard let payload = resolve(f.header), stage == nil || stage?.volume == payload.volume else {
-        f.drop(retire: retire)
+      guard let payload = unsafe resolve(f.header), stage == nil || stage?.volume == payload.volume else {
+        unsafe f.drop(retire: retire)
         return .unmounted
       }
       switch table.pinWithinEpoch(port, kind: TarwinKind.port, need: TarwinRights.write) {
       case .invalidHandle:
-        f.drop(retire: retire)
+        unsafe f.drop(retire: retire)
         return .invalidHandle
       case .wrongType:
-        f.drop(retire: retire)
+        unsafe f.drop(retire: retire)
         return .wrongType
       case .accessDenied:
-        f.drop(retire: retire)
+        unsafe f.drop(retire: retire)
         return .denied
       case .found(let p):
-        let reserved = IoReservation(
+        let reserved = unsafe IoReservation(
           port: p.header.pointee.koid, object: f.header.pointee.koid, key: key, kind: 3,
           owner: OperationHandle(process: caller.header.pointee.koid, name: name), ports: &ports)
-        p.drop(retire: retire)
+        unsafe p.drop(retire: retire)
         guard let reserved else {
-          f.drop(retire: retire)
+          unsafe f.drop(retire: retire)
           return .full
         }
         return .ready(MountedWrite(payload, offset, stage, consume f, consume reserved))
@@ -104,7 +104,7 @@ public struct MountedWrite: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
     guard request == 0, credit != nil, drain() else { return false }
-    settle(status: nil, count: 0, now: now, ports: &ports, release: release, retire: retire)
+    unsafe settle(status: nil, count: 0, now: now, ports: &ports, release: release, retire: retire)
     return true
   }
 
@@ -119,7 +119,7 @@ public struct MountedWrite: ~Copyable {
     guard request != 0, credit != nil, done.volume == file.volume, done.epoch == file.epoch,
       done.request == request, done.count <= share?.length ?? 0
     else { return false }
-    settle(status: done.status, count: done.count, now: now, ports: &ports, release: release,
+    unsafe settle(status: done.status, count: done.count, now: now, ports: &ports, release: release,
       retire: retire)
     return true
   }
@@ -149,6 +149,6 @@ public struct MountedWrite: ~Copyable {
       return p
     }
     release()
-    pinned.take()!.drop(retire: retire)
+    unsafe pinned.take()!.drop(retire: retire)
   }
 }

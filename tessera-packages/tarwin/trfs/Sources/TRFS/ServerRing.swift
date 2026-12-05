@@ -29,7 +29,7 @@ public func fsEncodeRequest(_ r: FsRecord, into output: UnsafeMutableBufferPoint
   guard output.count == 64 else { return false }
   let record = r.record()
   for i in 0..<64 {
-    output[i] = UInt8(truncatingIfNeeded: record.words[i / 4] >> ((i % 4) * 8))
+    unsafe output[i] = UInt8(truncatingIfNeeded: record.words[i / 4] >> ((i % 4) * 8))
   }
   return true
 }
@@ -37,7 +37,7 @@ public func fsEncodeRequest(_ r: FsRecord, into output: UnsafeMutableBufferPoint
 #if !hasFeature(Embedded)
 public func fsRequestBytes(_ r: FsRecord) -> [UInt8] {
   var output = [UInt8](repeating: 0, count: 64)
-  let encoded = output.withUnsafeMutableBufferPointer { fsEncodeRequest(r, into: $0) }
+  let encoded = output.withUnsafeMutableBufferPointer { unsafe fsEncodeRequest(r, into: $0) }
   return encoded ? output : []
 }
 #endif
@@ -80,17 +80,18 @@ public struct FsPendingSlot {
   }
 }
 
+@safe
 public struct FsChannel: ~Copyable {
   public let volume: UInt64
   public let epoch: UInt64
-  public var limit: Int { slots.count }
+  public var limit: Int { unsafe slots.count }
   public internal(set) var last: UInt64 = 0
   public internal(set) var live: Int = 0
   private let slots: UnsafeMutableBufferPointer<FsPendingSlot>
   public internal(set) var disconnected: Bool = false
 
   func pendingRecord(_ id: UInt64) -> FsRecord? {
-    for i in 0..<live where slots[i].record?.id == id { return slots[i].record }
+    for i in 0..<live where unsafe slots[i].record?.id == id { return unsafe slots[i].record }
     return nil
   }
 
@@ -136,16 +137,16 @@ public struct FsChannel: ~Copyable {
     guard input == 0 || source != nil, output == 0 || destination != nil,
       source?.overlaps(destination) != true
     else { return false }
-    for i in 0..<live where slots[i].conflicts(source) || slots[i].conflicts(destination) {
+    for i in 0..<live where unsafe slots[i].conflicts(source) || slots[i].conflicts(destination) {
       return false
     }
     let record = FsRecord(
       op: op, id: last + 1, node: primary.node, other: secondary.node,
       offset: offset, input: input, output: output, inputBytes: inBytes, outputBytes: outBytes)
     if !publish(record) { return false }
-    slots[live].record = record
-    slots[live].source = source
-    slots[live].destination = destination
+    unsafe slots[live].record = record
+    unsafe slots[live].source = source
+    unsafe slots[live].destination = destination
     live += 1
     last += 1
     return true
@@ -157,11 +158,11 @@ public struct FsChannel: ~Copyable {
   ) -> Bool {
     if disconnected || sourceEpoch != epoch || id == 0 { return false }
     for i in 0..<live {
-      guard let p = slots[i].record else { return false }
+      guard let p = unsafe slots[i].record else { return false }
       if p.id == id {
         if produced > fsProducedLimit(p) || !revoke(p) { return false }
-        slots[i] = slots[live - 1]
-        slots[live - 1].clear()
+        unsafe slots[i] = slots[live - 1]
+        unsafe slots[live - 1].clear()
         live -= 1
         return true
       }
@@ -174,9 +175,9 @@ public struct FsChannel: ~Copyable {
   {
     disconnected = true
     while live > 0 {
-      guard let p = slots[live - 1].record else { return false }
+      guard let p = unsafe slots[live - 1].record else { return false }
       if !revoke(p) { return false }
-      slots[live - 1].clear()
+      unsafe slots[live - 1].clear()
       live -= 1
       failPending(p.id)
     }
@@ -186,11 +187,11 @@ public struct FsChannel: ~Copyable {
   /// The slot storage must already be initialized, empty and pinned by the
   /// mount owner for the channel's entire lifetime. Its count is the maximum
   /// outstanding server operations.
-  public init?(volume: UInt64, epoch: UInt64, slots: UnsafeMutableBufferPointer<FsPendingSlot>) {
+  @unsafe public init?(volume: UInt64, epoch: UInt64, slots: UnsafeMutableBufferPointer<FsPendingSlot>) {
     guard volume != 0, epoch != 0, (1...65_536).contains(slots.count) else { return nil }
-    for i in 0..<slots.count where slots[i].used { return nil }
+    for i in 0..<slots.count where unsafe slots[i].used { return nil }
     self.volume = volume
     self.epoch = epoch
-    self.slots = slots
+    unsafe self.slots = slots
   }
 }

@@ -13,6 +13,7 @@ import TarwinMM
 /// Fixed-stride slots over one reserved extent. The mount owner serializes
 /// the store with the volume. `staging` is pinned kernel memory of one slot's
 /// length and is never driver memory.
+@safe
 public struct TrfsSwapStore {
   public let extent: TrfsExtent
   /// Slots the extent holds.
@@ -23,8 +24,8 @@ public struct TrfsSwapStore {
 
   /// `slotBytes` is the longest frame a slot must hold; the stride is that
   /// rounded up to whole sectors.
-  public init?(extent: TrfsExtent, slotBytes: Int, staging: UnsafeMutableRawBufferPointer) {
-    guard slotBytes > 0, slotBytes <= Int.max - 4095, staging.baseAddress != nil else {
+  @unsafe public init?(extent: TrfsExtent, slotBytes: Int, staging: UnsafeMutableRawBufferPointer) {
+    guard slotBytes > 0, slotBytes <= Int.max - 4095, unsafe staging.baseAddress != nil else {
       return nil
     }
     let stride = UInt64((slotBytes + 4095) / 4096)
@@ -35,7 +36,7 @@ public struct TrfsSwapStore {
     self.extent = extent
     self.stride = stride
     self.slots = Int(count)
-    self.staging = staging
+    unsafe self.staging = staging
   }
 
   /// Tell the device that no slot holds a frame. Called once per boot,
@@ -53,11 +54,11 @@ public struct TrfsSwapStore {
   /// shape of the memory manager's `SwapFrameSink`.
   public func stage(_ slot: Int) -> UnsafeMutableBufferPointer<UInt8>? {
     guard slot >= 0, slot < slots else { return nil }
-    return UnsafeMutableBufferPointer(
+    return unsafe UnsafeMutableBufferPointer(
       start: staging.baseAddress?.assumingMemoryBound(to: UInt8.self), count: staging.count)
   }
   private func sectors(_ bytes: Int) -> UInt64? {
-    guard bytes > 0, bytes <= staging.count else { return nil }
+    guard bytes > 0, unsafe bytes <= staging.count else { return nil }
     return UInt64((bytes + 4095) / 4096)
   }
   /// Write the first `bytes` staged bytes to `slot`. The rest of the last
@@ -65,12 +66,12 @@ public struct TrfsSwapStore {
   public func commit<M: TrfsMedia>(_ slot: Int, bytes: Int, to volume: borrowing TrfsVolume<M>)
     -> Bool
   {
-    guard slot >= 0, slot < slots, let count = sectors(bytes), let base = staging.baseAddress
+    guard slot >= 0, slot < slots, let count = sectors(bytes), let base = unsafe staging.baseAddress
     else { return false }
-    for i in bytes..<(Int(count) * 4096) { staging[i] = 0 }
+    for i in bytes..<(Int(count) * 4096) { unsafe staging[i] = 0 }
     for sector in 0..<count {
-      let source = UnsafeRawBufferPointer(start: base + Int(sector) * 4096, count: 4096)
-      guard volume.writeExtent(extent, sector: UInt64(slot) * stride + sector, from: source)
+      let source = unsafe UnsafeRawBufferPointer(start: base + Int(sector) * 4096, count: 4096)
+      guard unsafe volume.writeExtent(extent, sector: UInt64(slot) * stride + sector, from: source)
       else { return false }
     }
     return true
@@ -81,17 +82,17 @@ public struct TrfsSwapStore {
     _ slot: Int, into output: UnsafeMutableRawBufferPointer, from volume: borrowing TrfsVolume<M>
   ) -> Bool {
     guard slot >= 0, slot < slots, let count = sectors(output.count),
-      let base = staging.baseAddress, let target = output.baseAddress
+      let base = unsafe staging.baseAddress, let target = output.baseAddress
     else { return false }
     for sector in 0..<count {
-      let sink = UnsafeMutableRawBufferPointer(start: base + Int(sector) * 4096, count: 4096)
-      guard volume.readExtent(extent, sector: UInt64(slot) * stride + sector, into: sink) else {
-        for i in staging.indices { staging[i] = 0 }
-        for i in output.indices { output[i] = 0 }
+      let sink = unsafe UnsafeMutableRawBufferPointer(start: base + Int(sector) * 4096, count: 4096)
+      guard unsafe volume.readExtent(extent, sector: UInt64(slot) * stride + sector, into: sink) else {
+        for i in unsafe staging.indices { unsafe staging[i] = 0 }
+        for i in output.indices { unsafe output[i] = 0 }
         return false
       }
     }
-    if target != UnsafeMutableRawPointer(base) { target.copyMemory(from: base, byteCount: output.count) }
+    if unsafe target != UnsafeMutableRawPointer(base) { unsafe target.copyMemory(from: base, byteCount: output.count) }
     return true
   }
 }
@@ -107,9 +108,9 @@ public func trfsSwapOut<M: TrfsMedia>(
   nonceScratch: UnsafeMutableBufferPointer<UInt8>
 ) -> Int? {
   guard
-    let slot = swapWriteFrame(
+    let slot = unsafe swapWriteFrame(
       ledger: &ledger, key: key, compressed: compressed, logicalBytes: logicalBytes,
-      tagged: tagged, codec: codec, swapOutput: { store.stage($0) }, nonceScratch: nonceScratch)
+      tagged: tagged, codec: codec, swapOutput: { unsafe store.stage($0) }, nonceScratch: nonceScratch)
   else { return nil }
   guard store.commit(slot, bytes: compressed.count, to: volume) else {
     let retired = ledger.retire(slot)
@@ -128,11 +129,11 @@ public func trfsSwapIn<M: TrfsMedia>(
   output: UnsafeMutableBufferPointer<UInt8>, nonceScratch: UnsafeMutableBufferPointer<UInt8>
 ) -> (logicalBytes: Int, tagged: Bool, codec: CompressedCodec)? {
   guard let metadata = ledger.metadata(slot), metadata.compressedBytes == output.count,
-    let staged = store.stage(slot), output.count <= staged.count
+    let staged = unsafe store.stage(slot), output.count <= staged.count
   else { return nil }
-  let frame = UnsafeMutableRawBufferPointer(start: staged.baseAddress, count: output.count)
-  guard store.load(slot, into: frame, from: volume) else { return nil }
-  return swapReadFrame(
+  let frame = unsafe UnsafeMutableRawBufferPointer(start: staged.baseAddress, count: output.count)
+  guard unsafe store.load(slot, into: frame, from: volume) else { return nil }
+  return unsafe swapReadFrame(
     ledger: ledger, key: key, slot: slot, swapInput: UnsafeRawBufferPointer(frame),
     output: output, nonceScratch: nonceScratch)
 }

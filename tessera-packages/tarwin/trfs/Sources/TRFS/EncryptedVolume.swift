@@ -32,6 +32,7 @@ extension TrfsRetiredBlockIO {
 /// Serialize all uses of this binding. The cipher and both 4 KiB pins are
 /// kernel-owned, disjoint from the volume's private scratch and client spans,
 /// and remain live until the last operation returns.
+@safe
 public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedia {
   private let io: IO, cipher: UnsafeMutablePointer<C>, cache: SectorPin, stage: SectorPin
   /// The trusted geometry/key binding admitted at construction. Exposing the
@@ -39,19 +40,19 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
   /// key reference transferable or exportable.
   public let binding: TrfsVolumeCryptoBinding
   public var blocks: UInt64 { io.blocks }
-  public init?(
+  @unsafe public init?(
     io: IO, cipher: UnsafeMutablePointer<C>, privatePage: SectorPin, ciphertext: SectorPin,
     binding: TrfsVolumeCryptoBinding
   ) {
-    guard binding.matches(io), cipher.pointee.keyObject == binding.keyObject,
-      privatePage.bytes.count == 4096, ciphertext.bytes.count == 4096,
+    guard binding.matches(io), unsafe cipher.pointee.keyObject == binding.keyObject,
+      unsafe privatePage.bytes.count == 4096, unsafe ciphertext.bytes.count == 4096,
       XtsSector(
         unit: .init(block: 0, tweak: 0, keyObject: binding.keyObject), cache: privatePage,
         staging: ciphertext)
         != nil
     else { return nil }
     self.io = io
-    self.cipher = cipher
+    unsafe self.cipher = cipher
     self.cache = privatePage
     self.stage = ciphertext
     self.binding = binding
@@ -60,7 +61,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     guard bytes.count == 4096, let address = bytes.baseAddress else { return false }
     let a = UInt(bitPattern: address)
     for base in (0..<2) {
-      let b = UInt(bitPattern: base == 0 ? cache.bytes.baseAddress : stage.bytes.baseAddress)
+      let b = unsafe UInt(bitPattern: base == 0 ? cache.bytes.baseAddress : stage.bytes.baseAddress)
       if (a > b ? a - b : b - a) < 4096 { return false }
     }
     return true
@@ -72,7 +73,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
         cache: cache, staging: stage)
     else { return false }
     var transferred: Int?
-    let ok = t.begin(read: read, cipher: &cipher.pointee, erase: { io.erase($0) }) {
+    let ok = unsafe t.begin(read: read, cipher: &cipher.pointee, erase: { unsafe io.erase($0) }) {
       block, pin, n, direction in
       transferred =
         durable && !direction
@@ -81,28 +82,28 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
       return true  // including a terminal short/error completion
     }
     guard ok else { return false }
-    return t.finish(
-      transferred: transferred, cipher: &cipher.pointee, drain: { true }, erase: { io.erase($0) })
+    return unsafe t.finish(
+      transferred: transferred, cipher: &cipher.pointee, drain: { true }, erase: { unsafe io.erase($0) })
       == .completed
   }
   public func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
-    guard valid(.init(dst)) else { return false }
-    defer { io.erase(cache.bytes) }
+    guard unsafe valid(.init(dst)) else { return false }
+    defer { unsafe io.erase(cache.bytes) }
     guard operate(block, read: true) else { return false }
-    dst.copyMemory(from: .init(cache.bytes))
+    unsafe dst.copyMemory(from: .init(cache.bytes))
     return true
   }
   public func write(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    guard valid(bytes) else { return false }
-    defer { io.erase(cache.bytes) }
-    cache.bytes.copyMemory(from: bytes)
+    guard unsafe valid(bytes) else { return false }
+    defer { unsafe io.erase(cache.bytes) }
+    unsafe cache.bytes.copyMemory(from: bytes)
     return operate(block, read: false)
   }
   public func flush() -> Bool { io.flush() }
   public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    guard valid(bytes) else { return false }
-    defer { io.erase(cache.bytes) }
-    cache.bytes.copyMemory(from: bytes)
+    guard unsafe valid(bytes) else { return false }
+    defer { unsafe io.erase(cache.bytes) }
+    unsafe cache.bytes.copyMemory(from: bytes)
     return operate(block, read: false, durable: true)
   }
   @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {
@@ -122,16 +123,17 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
 /// no CPU mapping, key, or authority over the pin. Software encryption above
 /// remains mandatory unless the platform's inline-encryption contract proves
 /// this isolation and hardware-wrapped-key use.
+@safe
 public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
   private let io: IO, pin: SectorPin
   public let binding: TrfsVolumeCryptoBinding
   public var blocks: UInt64 { io.blocks }
 
-  public init?(
+  @unsafe public init?(
     io: IO, plaintext pin: SectorPin, binding: TrfsVolumeCryptoBinding,
     programWrappedKey: (TrfsVolumeCryptoBinding) -> Bool
   ) {
-    guard pin.bytes.count == 4096, binding.matches(io), programWrappedKey(binding)
+    guard unsafe pin.bytes.count == 4096, binding.matches(io), programWrappedKey(binding)
     else { return nil }
     self.io = io
     self.pin = pin
@@ -139,35 +141,35 @@ public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
   }
 
   private func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    guard bytes.count == 4096, let a = bytes.baseAddress, let b = pin.bytes.baseAddress
+    guard bytes.count == 4096, let a = bytes.baseAddress, let b = unsafe pin.bytes.baseAddress
     else { return false }
     let x = UInt(bitPattern: a), y = UInt(bitPattern: b)
     return (x > y ? x - y : y - x) >= 4096
   }
 
   public func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
-    guard block < blocks, valid(.init(dst)) else { return false }
-    io.erase(pin.bytes)
-    defer { io.erase(pin.bytes) }
+    guard block < blocks, unsafe valid(.init(dst)) else { return false }
+    unsafe io.erase(pin.bytes)
+    defer { unsafe io.erase(pin.bytes) }
     guard io.transfer(block, physical: pin.physical, count: 4096, read: true) == 4096
     else { return false }
-    dst.copyMemory(from: .init(pin.bytes))
+    unsafe dst.copyMemory(from: .init(pin.bytes))
     return true
   }
 
   public func write(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    guard block < blocks, valid(bytes) else { return false }
-    pin.bytes.copyMemory(from: bytes)
-    defer { io.erase(pin.bytes) }
+    guard block < blocks, unsafe valid(bytes) else { return false }
+    unsafe pin.bytes.copyMemory(from: bytes)
+    defer { unsafe io.erase(pin.bytes) }
     return io.transfer(block, physical: pin.physical, count: 4096, read: false) == 4096
   }
 
   public func flush() -> Bool { io.flush() }
 
   public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    guard block < blocks, valid(bytes) else { return false }
-    pin.bytes.copyMemory(from: bytes)
-    defer { io.erase(pin.bytes) }
+    guard block < blocks, unsafe valid(bytes) else { return false }
+    unsafe pin.bytes.copyMemory(from: bytes)
+    defer { unsafe io.erase(pin.bytes) }
     return io.transferDurable(block, physical: pin.physical, count: 4096) == 4096
   }
   @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {

@@ -48,7 +48,7 @@ let package = Package(
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         "TarwinFsWire", .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinMM", package: "tarwin-mm"),
-      ]),
+      ], swiftSettings: [.strictMemorySafety()]),
     .target(name: "TRFSAesAsm"),
     .target(
       name: "TRFSCpuAes", dependencies: ["TRFS", "TRFSAesAsm"],
