@@ -26,7 +26,7 @@ public enum HIDKeyboardLEDs {
   /// indicator. Output is the usual LED report type; feature is accepted for
   /// keyboards that expose indicator control as a feature report instead.
   static func isWritableLED(type: IOHIDElementType, usagePage: UInt32, usage: UInt32) -> Bool {
-    (type == .output || type == .feature) && usagePage == 0x08 && (1...5).contains(usage)
+    (type == kIOHIDElementTypeOutput || type == kIOHIDElementTypeFeature) && usagePage == 0x08 && (1...5).contains(usage)
   }
 }
 
@@ -74,7 +74,7 @@ public final class MacKeyboardLEDController {
     self.manager = manager
   }
 
-  deinit {
+  isolated deinit {
     cleanup()
   }
 
@@ -94,8 +94,7 @@ public final class MacKeyboardLEDController {
   private func enumerateDevices() {
     guard let copied = IOHIDManagerCopyDevices(manager) else { return }
     for object in (copied as NSSet).allObjects {
-      guard let device = object as? IOHIDDevice else { continue }
-      addDevice(device)
+      addDevice(object as! IOHIDDevice)
     }
   }
 
@@ -118,7 +117,7 @@ public final class MacKeyboardLEDController {
   private func writeState(to device: IOHIDDevice) {
     guard let copied = IOHIDDeviceCopyMatchingElements(device, nil, 0) else { return }
     for object in copied as NSArray {
-      guard let element = object as? IOHIDElement else { continue }
+      let element = object as! IOHIDElement
       let type = IOHIDElementGetType(element)
       let usage = IOHIDElementGetUsage(element)
       guard HIDKeyboardLEDs.isWritableLED(
@@ -144,7 +143,6 @@ public final class MacKeyboardLEDController {
     IOHIDManagerClose(manager, 0)
   }
 }
-
 
 /// IOHID invokes matching callbacks on the run loop the manager is scheduled
 /// with. This controller schedules only the main run loop, so the device can

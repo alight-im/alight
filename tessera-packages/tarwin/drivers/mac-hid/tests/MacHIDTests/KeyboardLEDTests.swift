@@ -17,13 +17,13 @@ final class KeyboardLEDTests: XCTestCase {
   }
 
   func testOnlyWritableLEDPageElementsAreControlled() {
-    for type in [IOHIDElementType.output, .feature] {
+    for type in [kIOHIDElementTypeOutput, kIOHIDElementTypeFeature] {
       XCTAssertTrue(HIDKeyboardLEDs.isWritableLED(type: type, usagePage: 0x08, usage: 1))
       XCTAssertTrue(HIDKeyboardLEDs.isWritableLED(type: type, usagePage: 0x08, usage: 5))
     }
-    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: .input, usagePage: 0x08, usage: 2))
-    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: .output, usagePage: 0x07, usage: 2))
-    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: .output, usagePage: 0x08, usage: 0))
-    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: .output, usagePage: 0x08, usage: 6))
+    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: kIOHIDElementTypeInput_Misc, usagePage: 0x08, usage: 2))
+    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: kIOHIDElementTypeOutput, usagePage: 0x07, usage: 2))
+    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: kIOHIDElementTypeOutput, usagePage: 0x08, usage: 0))
+    XCTAssertFalse(HIDKeyboardLEDs.isWritableLED(type: kIOHIDElementTypeOutput, usagePage: 0x08, usage: 6))
   }
 }
