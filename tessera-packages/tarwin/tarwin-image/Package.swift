@@ -51,14 +51,20 @@ let package = Package(
         "TarwinImage", "TarwinImageLink",
         .product(name: "TarbootSet", package: "tarboot"),
       ]),
+    // Hosted verifier command implementation, separated from process entry so
+    // release fixtures exercise the exact command behavior in tests.
+    .target(
+      name: "TarwinImageVerify",
+      dependencies: [
+        "TarwinImage", "TarwinImageLink",
+        .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinLoader", package: "tarwin-loader"),
+      ]),
     // Hosted: verifies a linked or signed image against the loader's own
     // consumer inspections and reports exactly what verification established.
     .executableTarget(
       name: "tarwin-image-verify",
-      dependencies: [
-        "TarwinImageLink",
-        .product(name: "TarwinLoader", package: "tarwin-loader"),
-      ]),
+      dependencies: ["TarwinImageVerify"]),
     // Hosted staging artifact proofs shared by the tool and its tests.
     .target(
       name: "TarwinImageStage",
@@ -82,7 +88,7 @@ let package = Package(
     .testTarget(
       name: "TarwinImageLinkTests",
       dependencies: [
-        "TarwinImage", "TarwinImageLink", "TarwinImageStage",
+        "TarwinImage", "TarwinImageLink", "TarwinImageStage", "TarwinImageVerify",
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "Tarboot", package: "tarboot"),

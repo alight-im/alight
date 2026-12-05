@@ -59,6 +59,27 @@ public enum DeepMachineClockTransition: Equatable, Sendable {
   case pending(ticket: UInt64, local: DeepLaneClockRefresh)
 }
 
+/// The target-CPU half of one machine clock-refresh generation. The lane is
+/// always refreshed before acknowledgment is attempted; a generation that is
+/// superseded while the target runs is explicit uncertainty and is never
+/// counted as completion evidence for either generation.
+public enum DeepClockRefreshOutcome: Equatable, Sendable {
+  /// The CPU has no outstanding unacknowledged refresh request.
+  case none
+  /// The lane and comparator were refreshed from the published clock and the
+  /// exact ticket was accepted as complete by the rendezvous.
+  case acknowledged(ticket: UInt64, refresh: DeepLaneClockRefresh)
+  /// A refresh is owed, but the time-page owner could not supply its kernel
+  /// clock snapshot. The ticket remains unacknowledged so the machine owner
+  /// can repair the evidence path rather than dropping the deadline repair.
+  case snapshotUnavailable(ticket: UInt64)
+  /// The lane and comparator were refreshed, but the ticket sampled at entry
+  /// was superseded before acknowledgment. The refresh may correspond to a
+  /// newer publication and is not completion evidence; the newest request
+  /// must be served again on this CPU.
+  case superseded(ticket: UInt64, refresh: DeepLaneClockRefresh)
+}
+
 /// Publication of system sleep and disarm of this CPU's architectural
 /// comparator. Suspend intentionally does not refresh timer publications:
 /// Monotonic is stopped by definition while the system is asleep. Resume is
@@ -173,10 +194,9 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
 /// Apply an awake clock transition once, then rendezvous every captured CPU
 /// lane behind that publication. The initiating CPU's lane and hardware are
 /// supplied directly because only the current CPU may program its comparator;
-/// each remote CPU's execution context obtains the rendezvous ticket through
-/// `requestedRefresh`, invokes `deepRefreshLaneAfterClockPublication` (or its
-/// interrupt-safe form) under its own lane serialization, and then calls
-/// `acknowledgeRefresh`. `kick` is the platform operation that arranges that
+/// each remote CPU's execution context serves the request through
+/// `deepServeClockRefresh` (or its interrupt-safe form) under its own lane
+/// serialization. `kick` is the platform operation that arranges that
 /// execution and returns only delivery acceptance.
 ///
 /// This composition deliberately requires the initiating CPU to appear in
@@ -280,6 +300,38 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
     initiatingCpu: initiatingCpu, targets: targets, kick: kick)
 }
 
+/// Serve one target CPU's outstanding machine clock-refresh request. This is
+/// the complete remote half of the rendezvous contract: sample the exact owed
+/// ticket, refresh this CPU's lane and architectural comparator from the
+/// published kernel clock, and only then acknowledge that ticket. A missing
+/// clock snapshot is not acknowledged. If abandonment and retry supersede the
+/// ticket while this CPU is refreshing, the refresh is returned as explicit
+/// uncertainty and the newest ticket remains to be served; neither generation
+/// may count uncertain evidence. The rendezvous half is constant-cost — one
+/// mailbox read and at most one acknowledgment — so service cost remains the
+/// owning lane's existing republication and comparator programming cost,
+/// never a scan of unrelated CPUs.
+///
+/// Invoke only on the CPU that owns `lane` and `hardware`, under that lane's
+/// serialization and the machine clock serialization `withKernelClocks`
+/// requires. `clock` is borrowed because the machine clock owner retains
+/// publication ownership while target CPUs consume the already-published
+/// snapshot.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepServeClockRefresh<Hardware: DeepDeadlineTimerHardware>(
+  on cpu: Int, clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, rendezvous: borrowing DeepClockRefreshRendezvous
+) -> DeepClockRefreshOutcome {
+  guard let ticket = rendezvous.requestedRefresh(on: cpu) else { return .none }
+  guard let refresh = deepRefreshLaneAfterClockPublication(
+    clock: clock, lane: &lane, hardware: &hardware)
+  else { return .snapshotUnavailable(ticket: ticket) }
+  guard rendezvous.acknowledgeRefresh(on: cpu, ticket: ticket)
+  else { return .superseded(ticket: ticket, refresh: refresh) }
+  return .acknowledged(ticket: ticket, refresh: refresh)
+}
+
 /// Publish system sleep and cancel this CPU lane's architectural compare.
 /// The caller performs this only after due timers have been drained and
 /// `deepSleepClockPlan` has admitted the sleep/programmed any independent
@@ -342,6 +394,25 @@ public func deepRefreshLaneAfterClockPublicationInterrupts<Hardware: DeepDeadlin
   let ticket = mask()
   defer { restore(ticket) }
   return deepRefreshLaneAfterClockPublication(clock: clock, lane: &lane, hardware: &hardware)
+}
+
+/// Interrupt-safe target-CPU clock-refresh service. Masking begins before
+/// the owed ticket is sampled and covers counter sampling, lane publication
+/// repair, architectural programming and acknowledgment, so a comparator
+/// interrupt on the target CPU cannot split service of one generation. The
+/// exact token is restored once even when there is no request or the ticket
+/// was superseded.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepServeClockRefreshInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  on cpu: Int, clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, rendezvous: borrowing DeepClockRefreshRendezvous,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepClockRefreshOutcome {
+  let interruptTicket = mask()
+  defer { restore(interruptTicket) }
+  return deepServeClockRefresh(
+    on: cpu, clock: clock, lane: &lane, hardware: &hardware, rendezvous: rendezvous)
 }
 
 /// Interrupt-safe UTC step composition. Publication of the step, every lane
