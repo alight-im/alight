@@ -125,6 +125,12 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mirrordiscoverycheck --package <archive>
+           --host <host> [--port <port>] [--root <path>] --release-prefix <path>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -182,7 +188,7 @@ guard let mode = arguments.first,
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
     "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
     "macosarchivecheck", "mirrorstage", "mirrorlayoutcheck", "mirrorrelease",
-    "mirrorreleasecheck", "mirrorcheck", "catalog", "catalogcheck",
+    "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "catalog", "catalogcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -205,6 +211,8 @@ var mirrorLayoutPath: String?
 var mirrorHost: String?
 var mirrorPort: UInt16 = 80
 var mirrorPrefix: String?
+var mirrorRoot = "/"
+var discoveryPrefix: String?
 var recoveryBootSetPath: String?
 var recoverySignaturePath: String?
 var drivers: [String] = []
@@ -244,8 +252,13 @@ while !arguments.isEmpty {
   case "--catalog": catalogPath = value
   case "--release-prefix":
     guard mode == "catalog" || mode == "catalogcheck" || mode == "mirrorrelease"
-      || mode == "mirrorreleasecheck"
+      || mode == "mirrorreleasecheck" || mode == "mirrordiscoverycheck"
     else { stop(2, "unknown option \(name)") }
+    if mode == "mirrordiscoverycheck" {
+      guard discoveryPrefix == nil else { stop(2, "one --release-prefix only") }
+      discoveryPrefix = value
+      continue
+    }
     if mode == "catalog" || mode == "catalogcheck" {
       guard pendingCatalogPrefix == nil else {
         stop(2, "--release-prefix needs its --metadata before another prefix")
@@ -264,6 +277,7 @@ while !arguments.isEmpty {
   case "--mirror": mirrorLayoutPath = value
   case "--host": mirrorHost = value
   case "--prefix": mirrorPrefix = value
+  case "--root": mirrorRoot = value
   case "--port":
     guard let port = UInt16(value) else { stop(2, "--port is not a port number") }
     mirrorPort = port
@@ -356,6 +370,17 @@ func printMirrorReport(_ report: TrainMirrorReport) {
   printReport(report.train)
   print("mirror objects \(report.objects)")
   print("mirror bytes \(report.bytes)")
+}
+
+func printMirrorDiscoveryReport(_ report: TrainMirrorDiscoveryReport) {
+  printReport(report.train)
+  print("catalog entries \(report.catalogEntries)")
+  print("discovery metadata bytes \(report.metadataBytes)")
+  print("discovery catalog bytes \(report.catalogBytes)")
+  print(
+    "\(report.catalogEntry.releasePrefix)\t\(architectureName(report.catalogEntry.kernelArchitecture))\t"
+      + "\(report.catalogEntry.train.year).\(report.catalogEntry.train.month).\(report.catalogEntry.train.week)\t"
+      + "package \(hex(report.catalogEntry.packageDigest))")
 }
 
 func printMirrorLayoutReport(_ report: TrainMirrorLayoutReport) {
@@ -547,6 +572,12 @@ do {
       try validateTrainMirror(
         package: package, host: mirrorHost, port: mirrorPort, prefix: mirrorPrefix,
         options: validationOptions()))
+  case "mirrordiscoverycheck":
+    guard let package, let mirrorHost, let discoveryPrefix else { usage() }
+    printMirrorDiscoveryReport(
+      try validateTrainMirrorDiscovery(
+        package: package, host: mirrorHost, port: mirrorPort, root: mirrorRoot,
+        releasePrefix: discoveryPrefix, options: validationOptions()))
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {
@@ -568,6 +599,8 @@ do {
 } catch let error as TrainMirrorLayoutError {
   stop(1, error.description)
 } catch let error as TrainMirrorReleaseError {
+  stop(1, error.description)
+} catch let error as TrainMirrorDiscoveryError {
   stop(1, error.description)
 } catch let error as MacOSReleaseArchiveError {
   stop(1, error.description)

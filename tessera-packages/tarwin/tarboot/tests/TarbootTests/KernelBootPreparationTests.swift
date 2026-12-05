@@ -705,6 +705,11 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
   #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 4, value: 64 * mib) == nil)
   #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 64 * mib + 1) == nil)
   #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 0) == nil)
+  // Fresh placement never uses the first MiB, so a variable naming it cannot
+  // be the address of a region a previous boot of this tarboot handed over.
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 4096) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: mib - 4096) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: mib) == mib)
   #expect(
     rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: UInt64.max - 4095) == nil)
 

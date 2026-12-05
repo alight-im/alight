@@ -1,4 +1,139 @@
 # Tarwin specification audit
+Round 156, first increment, at 17864: fold the Tarwin-affecting landed
+changes of 17837 to 17864. They are 17837 (static image conversion now
+carries native binding loader records exactly: `.rela.dyn` remains the single
+source of the output RELR relative table, while an input `.tirload` is
+consumed as evidence rather than copied; after the consumer's complete
+structural proof its authenticated, import, runtime-entry, dispatch, TLS,
+GPU, feature and TLD1 version-2 dispatch-field tables are re-emitted
+byte-exactly beside the generated RELR table, any input relative table
+refuses the link, allocated `.tirimport` and `.tirfeat` sections remain
+RELRO image content at exact RVAs with import/runtime/dispatch/data slots
+zero and contiguous, foreign relocation writes into them or over dispatch
+fields never leave the producer, and the producer proves artifact
+inspection, the complete disjoint loader write set and writable file-backed
+load bytes before returning; sections 7 and 16),
+17839 (the exact syscall argument, error, dispatch and architecture-entry
+implementation is split into the allocation-free kernel module
+`TarwinSyscallExact`, recorded as EX-218: `TarwinSyscallEdge` becomes only
+the hosted conformance oracle over it, the user-trap probe no longer
+compiles a hand-picked subset of oracle files, and the system-call layer's
+kernel-profile gate holds the same dispatch implementation on aarch64, x64
+and rv64 that user-mode exactness tests exercise; sections 8, 10 and 34),
+17840 (hosted conformance evidence capture is hardened around interruption
+and hostile metadata: the output directory is created before the first case
+consumes machine time, each completed case's capture is written immediately
+and the TSV index finishes the run, so completed evidence survives a stopped
+driver; case keys and suite names are confined to the machine token alphabet
+because they are both TSV fields and path components, case-insensitive
+duplicate capture names are refused rather than overwritten, output mistakes
+fail before the run, and `--list` takes no other arguments; section 34),
+17841 (tvmm's virtio-vsock transmit backpressure is exact pre-transfer
+ownership: when the host switch refuses a transmit head the device retains
+the gathered packet bytes and retries those bytes, never rereading driver
+memory that remains owned by the guest and may be overwritten or reusing a
+descriptor that may have been rewritten; reset is the cancellation point for
+retained snapshots, and the machine-level test mutates the original memory
+before proving the switch receives the first packet exactly; section 24),
+17845 (W1 user code faults are served exactly:
+`segments.serveUserCodeFault` translates the raw faulting user virtual
+address only through the placed plan's reservations, requires the unchanged
+pinned witness caches, one exact machine-page frame and witness scratch
+disjoint from it, serves only file-backed RX pages, and leaves the frame
+byte-for-byte untouched on every refusal so no half-verified page can be
+published; verification failure discards the frame and terminates the
+process with CodeSignatureInvalid rather than retrying through an unsigned
+mapping, while success fills only the frame with file bytes to the end of
+the segment and zeroes beyond it, names the exact page-aligned fault address
+and image, and still leaves PTE installation and entry to the caller;
+sections 7, 13 and 16),
+17849 (block DMA vector disjointness validation handles the end of the u64
+IOVA address space exactly: sorted vectors are compared with their immediate
+predecessor by distance and length rather than by an unrepresentable
+exclusive end address, so a vector validly occupying the final byte remains
+valid when disjoint while overlapping vectors at that boundary cannot wrap
+their evidence away; sections 19 and 20),
+17851 (`MosaicMetalMachineDevice` composes hosted Metal machine lanes over
+the same `TvGpuDeviceInterface` register file: the host supplies the Metal
+device, command queue and trusted execution clock once, lane objects remain
+placement-initialized in caller-owned storage, fresh rings bind through
+`MosaicMetalDeviceLaneBinding`, a first command before surface binding uses
+the portable terminal composition, retired surfaces pause until drain-gated
+rebind, serial order survives rebind, reset and power loss retain ownership
+semantics, interrupt edge cells are monotonic, blit sources are re-resolved
+from live registrations through exact guest-memory spans with whole-backing
+disjointness proven, and Metal resource creation remains confined to surface
+binding and command execution; the tests drive negotiation, registration,
+doorbells, reset, drain, rebind, clear and blit through the real register
+file and a real Metal queue, comparing pixels directly in registered machine
+memory, with an empty-service-pass scale benchmark; sections 20 and 22),
+17853 (`TarwinArchEntropy` adapts architecture hardware entropy sources to
+the canonical collector, recorded as SE-090: aarch64 preserves the exact
+word/busy/failure outcome of FEAT_RNG or TRNG firmware, x64 RDSEED
+construction requires machine-wide feature evidence and maps one
+architectural underflow attempt to transient busy, and rv64 assembles four
+sixteen-bit Zkr samples into one little-endian word while preserving partial
+samples across BIST or WAIT, bounding one word draw at four CSR polls,
+volatile-erasing incomplete material and latching DEAD or malformed evidence
+independently of collector health; cross-sample health, retry budgeting,
+byte order and output erasure remain with the canonical collector, and the
+freestanding compile gate covers the kernel-image construction; sections 5
+and 31),
+17857 (the platform gate repairs the power-probe directory letter case and
+preflights every literal `$root/...sh` harness reference it contains,
+reporting every renamed or missing reference up front as harness breakage
+rather than a kernel verdict; the diagnostic is a warning because a host
+without the probe's emulator or toolchain would not execute that script in
+any case, while probes that do execute still fail their own invocation when
+the file is absent; section 34),
+17858 (hosted TRFS rename-mode answers are exact for the backing filesystem:
+after the request's mode, names and tree shape are validated, ENOSYS,
+EINVAL, ENOTSUP or EOPNOTSUPP from the atomic no-replace/exchange interface
+mean the backing filesystem lacks that atomic mode and answer unsupported,
+while EEXIST remains the no-replace collision answer and other errors keep
+the ordinary mapping rather than becoming I/O damage; section 21),
+17859 (compression byte witnesses in `CompressedSegment`, `MemoryObject` and
+the zstd tree byte buffer are declared with the any-context semantics
+annotation, making the byte-count/read/write operations visible in the
+context discipline the kernel profile checks without changing compressed
+formats, memory ownership or hosted behavior; sections 8 and 13),
+17861 (the conformance host-suite registry uses the tree's lowercase
+power-ports probe paths and the runner checks exact-case existence component
+by component for registered scripts and package manifests, so a
+case-insensitive macOS volume can no longer hide wiring that is absent on
+the case-sensitive systems where the same suites run; missing exact files
+remain missing harness evidence, never permission to run a substitute path;
+section 34), and
+17862 (shared-virtual-address binding authenticates exact process consent
+before any hardware programming: a driver presents a `SvaConsentProof`
+naming consent identifier, client process and exact lease, `SvaDomain.bind`
+rejects a proof outside the domain group first, a stale or dead lease second
+and a forged or withdrawn consent third, and none reaches the IOMMU attach
+operation; only after exact validation does the kernel choose the PASID,
+retain the consent in the binding record, index lookup by both process and
+consent identifier without registry scans, and drop both indexes with
+retirement, while the DeviceKit manager-owned validator proves genuine,
+forged and withdrawn consent behavior at the same boundary; sections 13, 19
+and 22).
+
+Sequences 17838, 17846, 17847, 17848, 17852, 17854, 17855, 17856, 17863 and
+17864 are KiOS implementation work with no Tarwin implementation change in
+their landed paths. Sequence 17842 is KiOS data-index work and sequence
+17844 is swift-package database work outside the Tarwin implementation.
+Sequence 17843 is release/continuous-integration automation with no Tarwin
+implementation behavior change, though its builder-staged name-bound SHA-256
+sidecars strengthen the artifact-transport evidence chain. Sequence 17850 is
+public-mirror audit documentation. Sequence 17860 is the previous Tarwin
+documentation audit fold itself. Sequences after 17864 remain unaudited.
+Run here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the coverage evidence update and
+the implementation-decision copies are recorded in their own files.
+
+Decision-log integrity in this increment: EX-218 is rendered from
+`tarwin-syscall/decisions.md` and SE-090 from `tarwin-security/decisions.md`
+into the central ledger's table form. The pre-existing duplicate identifiers
+AR-045, RC-014 and SY-001 still require implementer renumbering.
+
 Round 155, first increment, at 17836: fold the Tarwin-affecting landed
 changes of 17816 to 17836. They are 17820 (the rv64 cache-block zero probe,
 which executes the production Zicboz span loop on a hart with the extension

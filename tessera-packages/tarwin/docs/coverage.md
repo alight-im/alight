@@ -22,6 +22,56 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, and served-mirror validation through the device's HTTP range transport; packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive and kernel authentication through the tool processes, with repeated archive composition and envelope attachment byte-identical and refusals on standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 17837–17864
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation evidence landed after the previous audit fold without
+changing the release-blocked status.
+
+- Loading, execution and memory: static image conversion now carries native
+  binding loader records exactly. `.rela.dyn` remains the only source of the
+  output RELR table; validated input `.tirload` authenticated, import,
+  runtime-entry, dispatch, TLS, GPU, feature and TLD1 v2 dispatch-field
+  tables are re-emitted byte-exactly, while allocated `.tirimport` and
+  `.tirfeat` content keeps its exact RELRO placement and foreign relocation
+  writes never leave the producer. Exact syscall dispatch is now the
+  allocation-free kernel module `TarwinSyscallExact`, with the edge module
+  reduced to the hosted conformance oracle and the same dispatch code held
+  by the three-architecture kernel-profile gate (EX-218). W1 user code
+  demand paging can serve one raw fault through the plan's reservations:
+  refusals write nothing, verification failure forfeits the process with
+  CodeSignatureInvalid, and a prepared frame carries exactly file bytes plus
+  trailing zeroes without installing a PTE. Compression byte-buffer witness
+  operations are declared any-context for the kernel profile without a wire
+  or memory-format change.
+- Security, devices and virtualization: architecture entropy adapters now
+  present FEAT_RNG/TRNG, RDSEED and Zkr through the canonical bounded health
+  collector, with rv64 partial-sample preservation and terminal DEAD or
+  malformed evidence (SE-090). Shared-virtual-address binding authenticates
+  a presented consent proof against the exact live lease and manager-owned
+  consent before any IOMMU attach, retains the proof in the PASID record and
+  exposes indexed consent lookup for exact revocation and retirement. Block
+  DMA vector disjointness now handles vectors reaching the final byte of the
+  u64 IOVA space without wraparound hiding overlap. Hosted TRFS rename
+  reports unsupported atomic no-replace/exchange modes exactly rather than
+  as I/O damage. tvmm retains the exact bytes of a transmit packet refused
+  by vsock host backpressure even when the guest rewrites its still-owned
+  descriptor memory, and the hosted MosaicMetal whole-device service composes
+  lane lifecycle, terminal pre-surface evidence, reset/power-loss ownership,
+  serialized service and exact registered-memory blits through a real Metal
+  queue.
+- Validation and release: hosted conformance evidence is created before the
+  first case, each completed capture is written immediately, unsafe machine
+  tokens and case-insensitive duplicate capture names are refused, and the
+  index finishes the run. Platform and host-suite wiring now uses the
+  tree's lowercase power-probe paths, preflights literal harness script
+  references and checks exact-case file existence so case-insensitive macOS
+  volumes cannot hide wiring broken on case-sensitive systems. Release
+  automation binds every planned artifact to the SHA-256 digest its builder
+  staged before the artifact-service round trip. These remain development,
+  host/emulator and release-automation gates, not release acceptance
+  evidence.
+
 ### Landed evidence supplement: sequences 17816–17836
 
 The table above remains the milestone summary; this supplement records the

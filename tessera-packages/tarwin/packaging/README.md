@@ -579,6 +579,41 @@ automation treats the upload as published only after this passes. Integrity
 never comes from the channel: even over a flawless connection the bytes are
 the authenticated publication's or they are rejected.
 
+## Served-mirror discovery validation
+
+`mirrorcheck` proves the object payload, but a device never starts from the
+objects: it discovers the train through `catalog.trc` at the mirror document
+root and the canonical metadata at `<prefix>train.trm` before selecting
+anything. `mirrordiscoverycheck` closes that half of the distribution loop.
+
+```
+tarwin-package-pack mirrordiscoverycheck --package <archive> \
+  --host <host> [--port <port>] [--root <path>] --release-prefix <path> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+`root` is the mirror document root's URL path, starting and ending with `/`;
+it defaults to `/`, the server root. `release-prefix` is the catalog layout
+prefix exactly as it appears in the catalog. The package authenticates end
+to end under installation trust first; discovery validation can never
+describe bytes the artifact did not authenticate. The canonical TRM1
+metadata is derived from the authenticated extraction, then both documents
+are fetched as whole documents over the same plain HTTP/1.1 transport: the
+served `train.trm` must reproduce the canonical bytes exactly, and the
+served `catalog.trc` must decode as a canonical TRC1 record carrying an
+entry for this release prefix whose train, security version, kernel
+architecture, system root, package size and digest match the authenticated
+train and whose metadata size and SHA-256 bind the exact metadata bytes the
+mirror served. A tampered, truncated, overlong, coded or missing document,
+a catalog without an entry for the prefix, an entry whose train facts
+diverge and an entry that does not bind the served metadata all fail closed.
+Discovery documents are small bounded records - a catalog caps at 1024
+fixed-size entries - so each fetch is one bounded pass with a hard size
+ceiling a hostile mirror cannot stream past.
+
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
@@ -589,6 +624,8 @@ plus `validateTrainPackage` for the end-to-end artifact gate,
 pre-upload mirror document tree,
 `validateTrainMirror` and the host-side `TrainMirrorConnection` for the
 served-mirror distribution gate,
+`validateTrainMirrorDiscovery` for the served discovery-document chain of
+`catalog.trc` and per-release metadata,
 `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete
 mirror document tree carrying `catalog.trc`, per-release metadata and object
 payloads,
