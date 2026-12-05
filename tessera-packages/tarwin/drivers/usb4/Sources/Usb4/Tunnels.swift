@@ -674,6 +674,25 @@ public final class Usb4Tunneling {
     }
   }
 
+  /// Tears down every tunnel in force while the fabric is still powered:
+  /// the orderly power-down of DeviceKit.md section 16, the opposite of
+  /// `removeUnpluggedTunnels`' dead-fabric retraction. Every adapter write
+  /// reaches a live router, so both ends of every tunnel are disabled and
+  /// every hop entry is dropped before the machine removes power; nothing
+  /// is left enabled in a router that keeps its own power through sleep,
+  /// which means resume reprograms a clean fabric rather than merging with
+  /// entries written before it. A write the fabric does not answer is
+  /// abandoned: power is leaving either way, and the retry limit bounds
+  /// what the teardown costs.
+  public func removeAllTunnels(topology: Usb4Topology, now: inout UInt64) {
+    for raw in pciTunnels.keys.sorted() {
+      removePCIeTunnel(to: Usb4Route(raw: raw), topology: topology, now: &now)
+    }
+    for raw in usb3Tunnels.sorted() {
+      removeUSB3Tunnel(to: Usb4Route(raw: raw), topology: topology, now: &now)
+    }
+  }
+
   private func setAdapterBit(
     router: Usb4Route, adapter: UInt8, register: Int, bit: UInt32, enabled: Bool,
     now: inout UInt64

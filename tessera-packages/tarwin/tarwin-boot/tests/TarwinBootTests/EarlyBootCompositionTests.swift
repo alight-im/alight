@@ -562,11 +562,61 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var entropyAdmitted = false
   if case .success = composition.admitBootEntropy() { entropyAdmitted = true }
   try #require(entropyAdmitted)
+  var seedTaken = false
+  if case .success = composition.takeBootEntropySeed() { seedTaken = true }
+  try #require(seedTaken)
   var failure: EarlyBootCompositionFailure?
   if case .failure(let exact) = composition.establishHeap(
     allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
   { failure = exact }
   #expect(failure == .ordering(.machineSecurityNotActivated))
+}
+
+@Test func theHeapCannotPrecedeBootSeedHandout() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  try #require(published)
+  var capabilityStates = [UInt8](repeating: 0, count: 2)
+  let activated = capabilityStates.withUnsafeMutableBufferPointer { state in
+    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
+      .admit(population: 2, states: state)
+    else { return false }
+    var features = MachineFeatureWords()
+    features.insert(bit: 3)
+    for index in 0..<2 {
+      guard case .success = reduction.publish(
+        inventoryIndex: index,
+        evidence: BitsetCapabilityEvidence(
+          features: features, physicalAddressBits: 46, virtualAddressBits: 48))
+      else { return false }
+    }
+    if case .success = composition.activateMachineSecurity(reduction: reduction) { return true }
+    return false
+  }
+  try #require(activated)
+  var entropyAdmitted = false
+  if case .success = composition.admitBootEntropy() { entropyAdmitted = true }
+  try #require(entropyAdmitted)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  { failure = exact }
+  #expect(
+    failure == .bootSeedNotTaken && composition.heapLayout == nil
+      && !composition.heapEstablished)
 }
 
 @Test func theHeapCannotPrecedeBootEntropyAdmission() throws {

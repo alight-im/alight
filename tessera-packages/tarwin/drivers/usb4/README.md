@@ -83,6 +83,25 @@ whose sequence slots and retransmissions exist for packets that expect
 an answer. (An acknowledgement queued as a request held its sequence
 slot for the whole time limit, and four events silenced the channel.)
 
+Power-down sleep. A power state that removes the host interface's power
+(`suspend(target: .off)`) is quiesced while the hardware is still alive:
+the connection manager tears down every tunnel in force — both ends of
+each, with every adapter write reaching a live router — so a device router
+that keeps its own power through the machine's sleep holds no enabled
+entries of the machine's tunnels, then the control rings are stopped and
+every driver-side ring, request and event fact is forgotten, since none of
+it describes the interface that comes back. Interrupt rounds while the
+interface is powerless are completed without touching hardware that is not
+there. `resume()` treats the returned interface as fresh hardware: it is
+reset again, the rings are programmed into it, and the fabric is read and
+connected anew — what arrived or left while the machine slept needs no
+events, because the fresh enumeration is the fabric exactly as it is, and
+a tunnel the policy approved before sleep is approved again without asking
+because the policy object is the system service's live one. Context-
+retaining states (`idle`, `standby`) keep the old behavior: the host
+router stays powered as the fabric's wake source and resume services what
+accumulated.
+
 `Usb4HostDriver` (`Driver.swift`) is the DeviceKit driver of the host
 interface's PCI function (class `0x0c0340`). The driver runtime supplies
 BAR0, DMA memory in the slot's IOMMU domain, the interrupt, time and the
@@ -96,16 +115,15 @@ Approval deferred because the system was locked is retried through
 register entries before their DMA memory can be released; removal does
 not write to hardware that has gone. In a context-retaining sleep state
 the host router stays powered as the fabric's wake source, and resume
-services what accumulated; power states that lose the interface's context
-are refused until save and restoration exist.
+services what accumulated; a power-down sleep tears the tunnels down,
+forgets the interface's state and rebuilds both at resume, as above.
 
 ## What is not here yet
 
 DisplayPort tunnels, USB3 isochronous bandwidth allocation and reclaim,
 interdomain service, retimer access, the DROM's richer device identity
-for the approval decision, protocol-ring tunnel data paths beyond the
-control channel, and power-down state save and restoration for machines
-that remove power from the host interface in sleep.
+for the approval decision, and protocol-ring tunnel data paths beyond the
+control channel.
 
 ## Simulation
 

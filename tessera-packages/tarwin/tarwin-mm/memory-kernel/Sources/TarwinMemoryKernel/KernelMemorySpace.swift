@@ -1007,8 +1007,28 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     device: SwapDeviceClass, coldThreshold: UInt8, translations: T,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ReclaimMechanism? {
+    reclaimStep(
+      device: device, compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
+      translations: translations, invalidateDevice: invalidateDevice)
+  }
+
+  /// The translating composition's step with the exact age boundaries of
+  /// resident compression and compressed-block swap. Compression coldness is
+  /// not swap coldness: section 13.7 writes out only the coldest compressed
+  /// segments, so giving both mechanisms the compression boundary would
+  /// write memory out long before its policy class.
+  // Invariant: as for the uniform-threshold step above.
+  @_semantics("tarwin.context.sleepable")
+  public func reclaimStep<T: KernelAddressTranslations>(
+    device: SwapDeviceClass, compressionColdThreshold: UInt8, swapColdThreshold: UInt8,
+    translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> ReclaimMechanism? {
     let step: ReclaimMechanism?? = serialized {
-      unsafe composition.pointee.reclaimStep(device: device, coldThreshold: coldThreshold) {
+      unsafe composition.pointee.reclaimStep(
+        device: device, compressionColdThreshold: compressionColdThreshold,
+        swapColdThreshold: swapColdThreshold
+      ) {
         object, pages in
         revokeTranslations(
           .all, of: object, pageRange: pages, translations: translations,

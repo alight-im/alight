@@ -53,7 +53,7 @@ public final class Usb4MmioRegisterBlock: Usb4RegisterBlock {
 /// different parts of the driver process, while the channel and connection
 /// manager are single-threaded objects.
 final class Usb4HostCore: @unchecked Sendable {
-  enum Phase: Sendable { case running, suspended, stopped, removed }
+  enum Phase: Sendable { case running, suspended, powerless, stopped, removed }
 
   struct State {
     var phase = Phase.running
@@ -69,6 +69,29 @@ final class Usb4HostCore: @unchecked Sendable {
   let log: any DriverLog
   let hopCount: Int
   private let state = Mutex(State())
+
+  /// Reset a version 2 or later host router before programming its rings.
+  /// Earlier interfaces predate the host-router reset bit. The reset is given
+  /// the specification's settling time and then half a second to clear.
+  static func resetHostInterface(
+    registers: Usb4MmioRegisterBlock, delay: any UsbDelay
+  ) -> Result<Void, DriverError> {
+    let capabilities = registers.read32(Usb4Registers.capabilities)
+    guard (capabilities >> 16) & 0xff >= Usb4Registers.capabilitiesVersion2 else {
+      return .success(())
+    }
+    registers.write32(Usb4Registers.reset, Usb4Registers.hostRouterReset)
+    delay.wait(microseconds: 100_000)
+    var waited: UInt64 = 0
+    while waited < 500_000 {
+      if registers.read32(Usb4Registers.reset) & Usb4Registers.hostRouterReset == 0 {
+        return .success(())
+      }
+      delay.wait(microseconds: 20)
+      waited += 20
+    }
+    return .failure(.deviceNotResponding)
+  }
 
   init(
     environment: any Usb4Environment, registers: Usb4MmioRegisterBlock,
@@ -143,7 +166,8 @@ final class Usb4HostCore: @unchecked Sendable {
   /// One interrupt round: take the channel's receive frames, answer plug
   /// events through the connection manager, then let the kernel unmask.
   func service() {
-    if state.withLock({ $0.phase }) != .removed {
+    let phase = state.withLock { $0.phase }
+    if phase != .removed, phase != .powerless {
       clearControlInterruptStatus()
     }
     let work = serviceFabric()
@@ -181,17 +205,74 @@ final class Usb4HostCore: @unchecked Sendable {
     }
   }
 
-  func resume() -> Result<Void, DriverError> {
-    let shouldService = state.withLock { state -> Bool in
-      guard state.phase != .removed else { return false }
-      guard state.phase == .suspended else { return false }
-      state.phase = .running
-      return true
+  /// A power state that removes the host interface's power. While the
+  /// hardware is still alive the manager tears down every tunnel in force,
+  /// so a device router that keeps its own power through the machine's
+  /// sleep holds no enabled entries of the machine's tunnels; then the
+  /// rings are stopped and every driver-side ring, request and event fact
+  /// is forgotten, since none of it describes the interface that comes
+  /// back. Interrupt rounds while powerless are completed without touching
+  /// hardware that is not there.
+  func suspendPowerless() -> Result<Void, DriverError> {
+    state.withLock { state in
+      guard state.phase != .removed else { return .failure(.deviceRemoved) }
+      guard state.phase == .running else {
+        return .failure(.invalidRequest("driver is not running"))
+      }
+      var now = environment.monotonicMicroseconds()
+      manager.tearDownForPowerDown(now: &now)
+      setControlInterruptsEnabled(false)
+      channel.stop()
+      channel.resetAfterPowerLoss()
+      state.phase = .powerless
+      return .success(())
     }
-    guard shouldService else {
+  }
+
+  /// The powerless half of resume. The interface that comes back is fresh
+  /// hardware: it is reset again (a warm return may carry a partially
+  /// powered host router's leftover state), the control rings are
+  /// programmed into it and the fabric is read and connected anew. What
+  /// arrived or left while the machine slept needs no events: the fresh
+  /// enumeration is the fabric exactly as it is now.
+  private func resumePowerless() -> Result<Void, DriverError> {
+    state.withLock { state in
+      let delay = environment.delay()
+      if case .failure(let error) = Self.resetHostInterface(registers: registers, delay: delay) {
+        return .failure(error)
+      }
+      do throws(DriverError) { try channel.start() } catch { return .failure(error) }
+      setControlInterruptsEnabled(true)
+      var now = environment.monotonicMicroseconds()
+      let established = manager.restart(now: &now)
+      state.phase = .running
+      if !established.isEmpty {
+        log.write(
+          level: .info, category: "fabric",
+          message: "powered resume established \(established.count) tunnels")
+      }
+      return .success(())
+    }
+  }
+
+  func resume() -> Result<Void, DriverError> {
+    let phase = state.withLock { state -> Phase? in
+      guard state.phase != .removed else { return nil }
+      guard state.phase == .suspended || state.phase == .powerless else { return nil }
+      return state.phase
+    }
+    guard let phase else {
       return state.withLock { state in
         state.phase == .removed
           ? .failure(.deviceRemoved) : .failure(.invalidRequest("driver is not suspended"))
+      }
+    }
+    if phase == .powerless {
+      let result = resumePowerless()
+      guard case .success = result else { return result }
+    } else {
+      state.withLock { state in
+        if state.phase == .suspended { state.phase = .running }
       }
     }
     clearControlInterruptStatus()
@@ -200,12 +281,14 @@ final class Usb4HostCore: @unchecked Sendable {
   }
 
   func close(removed: Bool, stopHardware: Bool) {
+    var wasPowerless = false
     let closeHardware = state.withLock { state -> Bool in
       guard state.phase != .stopped, state.phase != .removed else { return false }
+      wasPowerless = state.phase == .powerless
       state.phase = removed ? .removed : .stopped
       return true
     }
-    guard closeHardware, stopHardware else { return }
+    guard closeHardware, stopHardware, !wasPowerless else { return }
     setControlInterruptsEnabled(false)
     channel.stop()
   }
@@ -258,29 +341,6 @@ public final class Usb4HostDriver: Driver {
       ? .accept(0) : .decline("node is not a USB4 host interface")
   }
 
-  /// Reset a version 2 or later host router before programming its rings.
-  /// Earlier interfaces predate the host-router reset bit. The reset is given
-  /// the specification's settling time and then half a second to clear.
-  private static func resetHostInterface(
-    registers: Usb4MmioRegisterBlock, delay: any UsbDelay
-  ) -> Result<Void, DriverError> {
-    let capabilities = registers.read32(Usb4Registers.capabilities)
-    guard (capabilities >> 16) & 0xff >= Usb4Registers.capabilitiesVersion2 else {
-      return .success(())
-    }
-    registers.write32(Usb4Registers.reset, Usb4Registers.hostRouterReset)
-    delay.wait(microseconds: 100_000)
-    var waited: UInt64 = 0
-    while waited < 500_000 {
-      if registers.read32(Usb4Registers.reset) & Usb4Registers.hostRouterReset == 0 {
-        return .success(())
-      }
-      delay.wait(microseconds: 20)
-      waited += 20
-    }
-    return .failure(.deviceNotResponding)
-  }
-
   public func start(
     context: DriverContext, restart: RestartInfo?
   ) async -> Result<Void, DriverError> {
@@ -305,7 +365,9 @@ public final class Usb4HostDriver: Driver {
 
     let registers = Usb4MmioRegisterBlock(backend: backend)
     let delay = environment.delay()
-    if case .failure(let error) = Self.resetHostInterface(registers: registers, delay: delay) {
+    if case .failure(let error) = Usb4HostCore.resetHostInterface(
+      registers: registers, delay: delay)
+    {
       return .failure(error)
     }
     let capabilities = registers.read32(Usb4Registers.capabilities)
@@ -364,13 +426,10 @@ public final class Usb4HostDriver: Driver {
 
   public func suspend(target: NodePowerState) async -> Result<Void, DriverError> {
     guard target != .on else { return .failure(.invalidRequest("on is not a suspended state")) }
-    guard target != .off else {
-      return .failure(.unsupported("host interface power-down state restoration is not implemented"))
-    }
     guard let core = running.withLock({ $0 }) else {
       return .failure(.invalidRequest("driver is not started"))
     }
-    return core.suspend()
+    return target == .off ? core.suspendPowerless() : core.suspend()
   }
 
   public func resume() async -> Result<Void, DriverError> {

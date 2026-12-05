@@ -975,13 +975,24 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
       clusterCapacityPpb: clusterCapacityPpb)
   }
 
+  /// Install or clear this thread's independent work-interval miss boost
+  /// without choosing on this processor. SMP composition uses this form for
+  /// a heart whose registers only that processor may switch; the caller
+  /// notifies that processor, or settles locally when this is its own heart.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func stateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
+    cpu.propagateWorkIntervalBoost(id, enabled: enabled, now: now)
+  }
+
   /// Install or clear this thread's independent work-interval miss boost and
   /// immediately reconsider the incumbent. A boost that waits for the next
-  /// timer or wake cannot meet the interval it was meant to rescue.
+  /// timer or wake cannot meet the interval it was meant to rescue. This is
+  /// the local-processor form; never use it through another processor's heart.
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func propagateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
-    guard cpu.propagateWorkIntervalBoost(id, enabled: enabled, now: now) else { return false }
+    guard stateWorkIntervalBoost(id, enabled: enabled, now: now) else { return false }
     _ = dispatch(now: now)
     return true
   }

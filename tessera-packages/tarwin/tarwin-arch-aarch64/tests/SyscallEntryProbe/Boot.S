@@ -15,6 +15,10 @@
  *     other user register, floating-point control state and the ordinary
  *     vector lane included, is restored exactly, even when the kernel-side
  *     dispatcher deliberately uses the floating-point bracket and vector lane;
+ *   - the full four-register result contract of Tarwin's system-call
+ *     boundary: status, detail and both value words written by the
+ *     dispatcher into frame x0...x3 reach user x0...x3 at full 64-bit
+ *     width, in order, while the argument registers return intact;
  *   - a nonzero svc immediate is reported in the syndrome unchanged, which is
  *     the undefined-instruction evidence Tarwin's dispatcher classifies.
  *
@@ -26,11 +30,21 @@
 
 /* Probe-owned calling convention over svc #0: x8 is the call selector,
  * x0...x5 the arguments and x0 the result. Selector 1 folds the arguments;
- * selector 2 is the terminal report. svc #7 is the nonzero-immediate case.
+ * selector 2 is the terminal report; selector 3 is the four-register result
+ * contract, where the dispatcher writes frame x0...x3 with the witnesses
+ * below and x4...x7 carry arguments that must return intact. Every 16-bit
+ * chunk of the four witnesses is globally distinct, so a lost write, a
+ * truncated width, a swapped register or a misplaced chunk is exact failure
+ * evidence. svc #7 is the nonzero-immediate case.
  */
 .equ PROBE_CALL_FOLD, 1
 .equ PROBE_CALL_REPORT, 2
+.equ PROBE_CALL_RESULT4, 3
 .equ PROBE_NONZERO_IMM, 7
+.equ PROBE_R4_X0, 0xC000C001C002C003
+.equ PROBE_R4_X1, 0xC100C101C102C103
+.equ PROBE_R4_X2, 0xC200C201C202C203
+.equ PROBE_R4_X3, 0xC300C301C302C303
 .equ PROBE_PASS_WORD, 0xA11C0DE
 .equ PROBE_FAIL_WORD, 0xFA17
 .equ PROBE_FOLD_BIAS, 0x5151
@@ -285,6 +299,63 @@ user_main:
     cmp x30, #0x21e
     b.ne user_fail
 
+    /* The four-register result contract of Tarwin's system-call boundary:
+     * status, detail and both value words return in x0...x3.  Distinct
+     * argument evidence in x4...x7 must return intact, and the selector in
+     * x8 must survive the round trip.  x9...x30 still carry their evidence
+     * for the dispatcher's entry validation, so the full-width compares
+     * below use x8 as scratch only after its own evidence is checked.
+     */
+    mov x4, #0x707
+    mov x5, #0x808
+    mov x6, #0x909
+    mov x7, #0xa0a
+    mov x8, #PROBE_CALL_RESULT4
+    svc #0
+
+    cmp x4, #0x707
+    b.ne user_fail
+    cmp x5, #0x808
+    b.ne user_fail
+    cmp x6, #0x909
+    b.ne user_fail
+    cmp x7, #0xa0a
+    b.ne user_fail
+    cmp x8, #PROBE_CALL_RESULT4
+    b.ne user_fail
+    /* x8 is scratch from here.  Every compare is against the register's own
+     * witness: each of the sixteen chunks is globally distinct, so a lost
+     * write, truncation or permutation cannot pass as another register's
+     * correct value. */
+    mov x8, #(PROBE_R4_X0 & 0xffff)
+    movk x8, #((PROBE_R4_X0 >> 16) & 0xffff), lsl #16
+    movk x8, #((PROBE_R4_X0 >> 32) & 0xffff), lsl #32
+    movk x8, #((PROBE_R4_X0 >> 48) & 0xffff), lsl #48
+    cmp x0, x8
+    b.ne user_fail
+    mov x8, #(PROBE_R4_X1 & 0xffff)
+    movk x8, #((PROBE_R4_X1 >> 16) & 0xffff), lsl #16
+    movk x8, #((PROBE_R4_X1 >> 32) & 0xffff), lsl #32
+    movk x8, #((PROBE_R4_X1 >> 48) & 0xffff), lsl #48
+    cmp x1, x8
+    b.ne user_fail
+    mov x8, #(PROBE_R4_X2 & 0xffff)
+    movk x8, #((PROBE_R4_X2 >> 16) & 0xffff), lsl #16
+    movk x8, #((PROBE_R4_X2 >> 32) & 0xffff), lsl #32
+    movk x8, #((PROBE_R4_X2 >> 48) & 0xffff), lsl #48
+    cmp x2, x8
+    b.ne user_fail
+    mov x8, #(PROBE_R4_X3 & 0xffff)
+    movk x8, #((PROBE_R4_X3 >> 16) & 0xffff), lsl #16
+    movk x8, #((PROBE_R4_X3 >> 32) & 0xffff), lsl #32
+    movk x8, #((PROBE_R4_X3 >> 48) & 0xffff), lsl #48
+    cmp x3, x8
+    b.ne user_fail
+
+    /* x9...x30 were never touched: the remaining entries revalidate them.
+     * x8 is the call selector rather than evidence, so nothing is owed here.
+     */
+
     /* The interrupted user stack pointer must not have moved: this svc is
      * entered and left with sp still exactly at the frame's published top.
      * x0 and x1 are scratch now: their own evidence has already been checked.
@@ -423,6 +494,8 @@ validate_vectors:
     ldr x14, [x0, #64]            /* user x8: the call selector */
     cmp x14, #PROBE_CALL_REPORT
     b.eq dispatch_report
+    cmp x14, #PROBE_CALL_RESULT4
+    b.eq dispatch_result4
     cmp x14, #PROBE_CALL_FOLD
     b.ne fail_dispatch
 
@@ -457,6 +530,34 @@ validate_vectors:
     mov x10, #PROBE_FOLD_BIAS
     add x9, x9, x10
     str x9, [x0, #0]
+    b dispatch_advance_and_return
+
+dispatch_result4:
+    /* The four-register result contract: status, detail and both value
+     * words occupy frame x0...x3.  Write each witness in full because the
+     * user-side compare proves the write's width, order and completeness;
+     * the argument words in frame x4...x7 are evidence the call does not
+     * consume and are left exactly as they arrived. */
+    mov x9, #(PROBE_R4_X0 & 0xffff)
+    movk x9, #((PROBE_R4_X0 >> 16) & 0xffff), lsl #16
+    movk x9, #((PROBE_R4_X0 >> 32) & 0xffff), lsl #32
+    movk x9, #((PROBE_R4_X0 >> 48) & 0xffff), lsl #48
+    str x9, [x0, #0]
+    mov x9, #(PROBE_R4_X1 & 0xffff)
+    movk x9, #((PROBE_R4_X1 >> 16) & 0xffff), lsl #16
+    movk x9, #((PROBE_R4_X1 >> 32) & 0xffff), lsl #32
+    movk x9, #((PROBE_R4_X1 >> 48) & 0xffff), lsl #48
+    str x9, [x0, #8]
+    mov x9, #(PROBE_R4_X2 & 0xffff)
+    movk x9, #((PROBE_R4_X2 >> 16) & 0xffff), lsl #16
+    movk x9, #((PROBE_R4_X2 >> 32) & 0xffff), lsl #32
+    movk x9, #((PROBE_R4_X2 >> 48) & 0xffff), lsl #48
+    str x9, [x0, #16]
+    mov x9, #(PROBE_R4_X3 & 0xffff)
+    movk x9, #((PROBE_R4_X3 >> 16) & 0xffff), lsl #16
+    movk x9, #((PROBE_R4_X3 >> 32) & 0xffff), lsl #32
+    movk x9, #((PROBE_R4_X3 >> 48) & 0xffff), lsl #48
+    str x9, [x0, #24]
     b dispatch_advance_and_return
 
 dispatch_nonzero_immediate:

@@ -165,6 +165,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// handout would copy the machine's boot secret into a second owner, so
   /// the composition refuses exactly rather than aliasing it.
   case bootSeedAlreadyTaken
+  /// Heap establishment requires the seed's exact-once handout to kernel
+  /// randomness. The allocator-range base is caller-supplied, so a seed
+  /// still owned by the composition is proof that randomness did not
+  /// consume the machine secret through the one transfer the composition
+  /// provides; admitting entropy alone cannot authorise the range draw.
+  case bootSeedNotTaken
   /// The complete measured-boot artifact already exists. Re-verification
   /// cannot replace it because the boot's authority is the first log
   /// proven against the live machine, not whichever bytes a later caller
@@ -942,6 +948,9 @@ public struct EarlyBootComposition {
   /// The usable-memory total is the inventory's own computed evidence, the
   /// same number the heap's sizing policy is defined over; the caller
   /// supplies only the randomized allocator-range draw and the page size.
+  /// The boot seed must already have moved to kernel randomness through its
+  /// exact-once handout: without that transfer the supplied range draw has
+  /// no seed-ownership evidence behind it.
   public mutating func establishHeap(
     allocatorRangeBase: UInt64,
     allocatorRangeLength: UInt64,
@@ -956,6 +965,7 @@ public struct EarlyBootComposition {
     }
     guard heapLayout == nil else { return .failure(.ordering(.heapAlreadyEstablished)) }
     guard bootEntropyAdmitted else { return .failure(.bootEntropyNotAdmitted) }
+    guard bootSeedConsumed else { return .failure(.bootSeedNotTaken) }
     switch ordering.establishHeap(
       usableMemoryBytes: usable,
       allocatorRangeBase: allocatorRangeBase,

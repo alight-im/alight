@@ -256,6 +256,9 @@ public final class SimulatedNhi: Usb4RegisterBlock {
   private var outbox: [(type: Usb4PacketType, packet: Usb4Packet)] = []
   /// Frames delivered, for tests.
   public private(set) var framesDelivered = 0
+  /// Register writes the driver side made, for tests that watch what the
+  /// hardware is asked while it should be left alone.
+  public private(set) var writes = 0
   /// Corruption a test injects: bits to flip in the next delivered frame.
   public var corruptNextFrame = false
 
@@ -274,7 +277,24 @@ public final class SimulatedNhi: Usb4RegisterBlock {
       | UInt32(registers[at + 3]) << 24
   }
 
+  /// The machine removing and restoring the interface's power, as one
+  /// step because power is always back before the driver is resumed.
+  /// Every programmable register returns to its power-on state — the ring
+  /// entries, their enable bits and the interrupt masks are simply gone —
+  /// while the hardwired capabilities stay. Transmit and receive positions
+  /// the interface had consumed die with it, and answers it had not yet
+  /// delivered are lost: the driver re-asks everything it still needs
+  /// through its own restart.
+  public func powerCycle() {
+    registers = [UInt8](repeating: 0, count: 1 << 18)
+    write32(Usb4Registers.capabilities, 0x40 << 16 | 12)
+    txConsumer = 0
+    rxFiller = 0
+    outbox = []
+  }
+
   public func write32(_ offset: UInt64, _ value: UInt32) {
+    writes += 1
     let at = Int(offset)
     guard at + 4 <= registers.count else { return }
     registers[at] = UInt8(truncatingIfNeeded: value)

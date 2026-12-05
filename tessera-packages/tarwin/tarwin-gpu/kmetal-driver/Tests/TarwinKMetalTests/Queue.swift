@@ -25,7 +25,7 @@ struct ScriptedBackend: KMetalPresentationBackend {
   mutating func revoke() { revoked = true }
 }
 
-private func scripted(
+func scripted(
   _ backend: ScriptedBackend = ScriptedBackend(), textureCapacity: Int = 4,
   operations: UInt64 = KMetalOperation.render,
   lowLatency: Bool = false,

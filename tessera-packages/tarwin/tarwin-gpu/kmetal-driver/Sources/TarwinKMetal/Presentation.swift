@@ -153,6 +153,44 @@ public enum KMetalPresentationEvent: Equatable {
   case failed(KMetalFrame)
   /// The queue failed with no frame whose GPU completion was outstanding.
   case queueLost
+  /// A frame held behind timeline waits was published to the device; its
+  /// serial is what completion evidence now matches.
+  case deferredPublication(KMetalFrame)
+}
+
+/// One point of one timeline a queue waits on or signals (Tarwin.md
+/// section 22.9 rule 1). The timeline identity is driver-local: the driver
+/// resolves it against the authenticated context's own objects before the
+/// operation is recorded, never trusting a client-supplied number by itself
+/// (section 22.5 rule 3).
+public struct KMetalTimelinePoint: Equatable {
+  public let timeline: UInt64
+  public let value: UInt64
+
+  public init(timeline: UInt64, value: UInt64) {
+    self.timeline = timeline
+    self.value = value
+  }
+}
+
+/// One ordered timeline operation of a serial queue: pass only once the
+/// timeline reaches the point, or advance the timeline when every operation
+/// and frame submitted before it has completed.
+public enum KMetalTimelineOperation: Equatable {
+  case wait(KMetalTimelinePoint)
+  case signal(KMetalTimelinePoint)
+}
+
+public enum KMetalTimelineRefusal: Equatable {
+  /// The context's epoch ended.
+  case contextLost
+  /// The context is not the one this queue belongs to.
+  case wrongContext
+  /// The queue failed and must be recreated.
+  case queueLost
+  /// Every timeline operation slot of the queue is in use; nothing was
+  /// recorded.
+  case capacityFull
 }
 
 /// A serial presentation queue for one drawable (Tarwin.md sections 22.8 and 22.9). One frame is in flight at a time: it is the client's until
@@ -162,7 +200,12 @@ public enum KMetalPresentationEvent: Equatable {
 /// API-visible state is validated before anything is encoded (section 5);
 /// the backend's driver validates the command again.
 public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copyable>: ~Copyable {
-  private enum Flight: Equatable { case idle, onGpu, withCompositor, failed }
+  /// The most timeline operations one queue holds at a time. The queue is
+  /// serial, so its ordering storage is fixed and bounded exactly like its
+  /// ring geometry (Tarwin.md section 22.8 rule 3).
+  public static var timelineOperationLimit: Int { 16 }
+
+  private enum Flight: Equatable { case idle, waiting, onGpu, withCompositor, failed }
 
   public let process: UInt64
   public let context: UInt64
@@ -173,6 +216,15 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   private var frame: KMetalFrame?
   private var source: KMetalTexture?
   private var lost = false
+  /// Timeline operations in submission order; entries past `operationCount`
+  /// are nil. Operations ordered before the frame in flight are the leading
+  /// `preFrameOperations` ones; the rest are ordered after it.
+  private var timelineOperations = InlineArray<16, KMetalTimelineOperation?>(repeating: nil)
+  private var operationCount = 0
+  private var preFrameOperations = 0
+  /// The validated publication of a frame held behind timeline waits.
+  private var pendingSource: KMetalBackendSource?
+  private var pendingNow: UInt64 = 0
   /// The timeline of this queue's GPU completions.
   public private(set) var event: KMetalSharedEvent
 
@@ -237,6 +289,23 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       event.unreserve(point)
       return .refused(.invalidSource)
     }
+    if operationCount > 0 {
+      // Timeline operations submitted before this frame have not executed:
+      // the queue's order forbids publishing the frame yet (section 22.9
+      // rule 1). The frame is submitted to the queue exactly as a published
+      // one is — its timeline point is reserved and its source retained —
+      // and `service` publishes it when the operations ahead of it pass.
+      // Its serial is zero until then; completion evidence can never match
+      // it first, because the device has not seen the command.
+      preFrameOperations = operationCount
+      pendingSource = backendSource
+      pendingNow = now
+      let waiting = KMetalFrame(serial: 0, signalValue: point, deadline: deadline)
+      frame = waiting
+      source = texture
+      flight = .waiting
+      return .submitted(waiting)
+    }
     switch backend.submit(
       process: process, epoch: epoch, now: now, deadline: deadline, source: backendSource)
     {
@@ -262,6 +331,107 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     }
   }
 
+  /// Record a timeline operation in the queue's submission order. The
+  /// driver resolves `point`'s timeline against the authenticated context's
+  /// own objects before recording it; the queue orders exactly what it is
+  /// given. Answers nil once recorded.
+  private mutating func recordTimelineOperation(
+    _ operation: KMetalTimelineOperation, context: borrowing KMetalContext
+  ) -> KMetalTimelineRefusal? {
+    guard context.process == process, context.id == self.context, context.epoch == epoch
+    else { return .wrongContext }
+    guard context.acceptsWork else { return .contextLost }
+    guard !lost else { return .queueLost }
+    guard operationCount < Self.timelineOperationLimit else { return .capacityFull }
+    timelineOperations[operationCount] = operation
+    operationCount += 1
+    return nil
+  }
+
+  /// Order the queue to wait: work submitted after this operation executes
+  /// only once `point`'s timeline has reached its value (Tarwin.md
+  /// section 22.9 rule 1). Recording never moves any timeline.
+  public mutating func wait(
+    on point: KMetalTimelinePoint, context: borrowing KMetalContext
+  ) -> KMetalTimelineRefusal? {
+    recordTimelineOperation(.wait(point), context: context)
+  }
+
+  /// Order the queue to signal `point`'s timeline when every frame and
+  /// operation submitted before it has completed. The signal itself is
+  /// delivered through `service`; recording never moves any timeline.
+  public mutating func signal(
+    _ point: KMetalTimelinePoint, context: borrowing KMetalContext
+  ) -> KMetalTimelineRefusal? {
+    recordTimelineOperation(.signal(point), context: context)
+  }
+
+  private mutating func popTimelineOperation() {
+    var index = 0
+    while index + 1 < operationCount {
+      timelineOperations[index] = timelineOperations[index + 1]
+      index += 1
+    }
+    operationCount -= 1
+    timelineOperations[operationCount] = nil
+    if preFrameOperations > 0 { preFrameOperations -= 1 }
+  }
+
+  /// Run the queue's ordered timeline operations and publish a frame their
+  /// passing unblocked. `reached` answers whether the point's timeline has
+  /// reached its value, from the driver's own resolution of the timeline —
+  /// a coherent fence word or another event of the driver, never client
+  /// bytes. `deliver` advances the timeline of a signal whose turn it is;
+  /// each point is delivered exactly once, in submission order. The driver
+  /// calls this on at least the cadence of `poll`: a satisfied wait publishes
+  /// its frame and a completed frame unblocks the operations ordered behind
+  /// it. An operation ordered after the frame in flight executes only once
+  /// that frame's GPU completion or failure is known, because completion is
+  /// what work ordered before it proving itself is (section 22.9 rule 1).
+  public mutating func service(
+    reached: (KMetalTimelinePoint) -> Bool,
+    signal deliver: (KMetalTimelinePoint) -> Void
+  ) -> KMetalPresentationEvent {
+    guard !lost else { return .none }
+    operationLoop: while operationCount > 0, let head = timelineOperations[0] {
+      // An operation the frame in flight precedes executes only once that
+      // frame's work is complete; compositor ownership is past completion.
+      if preFrameOperations == 0, flight == .waiting || flight == .onGpu { break }
+      switch head {
+      case .wait(let point):
+        guard reached(point) else { break operationLoop }
+        popTimelineOperation()
+      case .signal(let point):
+        deliver(point)
+        popTimelineOperation()
+      }
+    }
+    guard flight == .waiting, preFrameOperations == 0, let current = frame,
+      let backendSource = pendingSource
+    else { return .none }
+    switch backend.submit(
+      process: process, epoch: epoch, now: pendingNow, deadline: current.deadline,
+      source: backendSource)
+    {
+    case .accepted(let serial):
+      let published = KMetalFrame(
+        serial: serial, signalValue: current.signalValue, deadline: current.deadline)
+      frame = published
+      pendingSource = nil
+      flight = .onGpu
+      return .deferredPublication(published)
+    case .full:
+      // A full valid ring is definite non-submission (section 22.8 rule 7):
+      // the frame stays waiting and the next service tries again.
+      return .none
+    case .fault:
+      fail(current.signalValue)
+      flight = .failed
+      lost = true
+      return .failed(current)
+    }
+  }
+
   /// The point completed: the event advances, then its fence.
   private mutating func complete(_ point: UInt64) -> Bool {
     guard event.complete(point) else { return false }
@@ -278,7 +448,14 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   private mutating func lose(_ textures: inout KMetalTextureTable) -> KMetalPresentationEvent {
     lost = true
     backend.revoke()
-    guard let current = frame, flight == .onGpu else {
+    // Ordered timeline operations die with the queue: no waiter on this
+    // queue's own timeline is left indeterminate, because the frame's point
+    // fails below, and a timeline the queue was going to signal simply
+    // never advances from this queue, exactly as work that never completed.
+    operationCount = 0
+    preFrameOperations = 0
+    pendingSource = nil
+    guard let current = frame, flight == .onGpu || flight == .waiting else {
       if flight == .withCompositor { flight = .failed }
       return .queueLost
     }

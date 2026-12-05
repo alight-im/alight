@@ -308,6 +308,43 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
+  /// Section 12.4: cross-processor interval boosting changes resident queue
+  /// state, but only the processor that owns a heart may switch its machine.
+  /// The coordinator therefore leaves dispatch to the notified processor
+  /// instead of switching a remote processor from the caller's context.
+  func testWorkIntervalBoostDoesNotSwitchARemoteProcessorsMachine() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 1, energy: 20),
+    ])
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(1, now: 1), .unchanged(thread: 2))
+    fixture.heart(1).pointee.machine.recorded.removeAll()
+
+    var members = [UInt64](repeating: 0, count: 2)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(interval.join(1, by: 9))
+      guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 10, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+      guard interval.begin(by: 9, start: 100, deadline: 200) != nil else { return XCTFail() }
+
+      fixture.withCoordinator { coordinator in
+        XCTAssertTrue(
+          coordinator.applyWorkIntervalBoosts(interval, now: 190) { thread in
+            fixture.residentIfAny(of: thread)
+          })
+      }
+      XCTAssertTrue(fixture.heart(1).pointee.machine.recorded.isEmpty)
+      XCTAssertEqual(fixture.heart(1).pointee.dispatch(now: 191), .switched(from: 2, to: 1))
+      XCTAssertEqual(fixture.heart(1).pointee.machine.recorded.count, 1)
+    }
+  }
+
   func testWorkIntervalFrequencyDemandIsClusterScopedNormalizedAndComposed() throws {
     let fixture = SMPFixture([
       SMPTopology(cluster: 0, energy: 10),

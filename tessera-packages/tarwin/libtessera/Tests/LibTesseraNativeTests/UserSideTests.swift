@@ -421,13 +421,258 @@ import Testing
     Issue.record("an unknown event was not passed through")
     return
   }
+  // Unknown ordinals pass through only whole wire-format messages; their
+  // opacity is not a licence for a nonaligned final byte count.
+  refused { _ = try decode(future + [0]) }
   var request = [UInt8](repeating: 0, count: 64)
   let length = try request.withUnsafeMutableBytes {
     try SystemProtocol.encodeAckLifecycle(sequence: 12, into: $0)
   }
   refused { _ = try decode(Array(request[..<length])) }
-  // A truncated event never reads past its end.
+  // A truncated event never reads past its end, and a known ordinal does
+  // not acquire unversioned trailing fields: growth happens by new ordinals.
   refused { _ = try decode(Array(lifecycle.dropLast(16))) }
+  refused { _ = try decode(lifecycle + [0, 0, 0, 0, 0, 0, 0, 0]) }
+}
+
+@Test func systemEventsEncodeCanonicallyAndRoundTrip() throws {
+  var messageStorage = [UInt8](repeating: 0xAA, count: 256)
+  var handleStorage = [Handle](repeating: .invalid, count: 4)
+  func lengthOf(
+    _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<Handle>) throws -> Int
+  ) throws -> Int {
+    try messageStorage.withUnsafeMutableBytes { raw in
+      try handleStorage.withUnsafeMutableBufferPointer { handles in
+        try body(raw, handles)
+      }
+    }
+  }
+  func decode(_ length: Int, handles handleCount: Int = 0) throws -> SystemEvent {
+    try messageStorage.withUnsafeBytes { raw in
+      try handleStorage.withUnsafeBufferPointer { allHandles in
+        try SystemEvent(
+          bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]),
+          handles: UnsafeBufferPointer(rebasing: allHandles[..<handleCount]))
+      }
+    }
+  }
+
+  let lifecycleLength = try lengthOf { raw, _ in
+    try SystemProtocol.encodeLifecycleEvent(
+      sequence: 44, state: .background, deadline: 900, needsAck: true, into: raw)
+  }
+  guard case .lifecycle(44, .background, .some(900), true) = try decode(lifecycleLength) else {
+    Issue.record("encoded lifecycle did not round trip")
+    return
+  }
+
+  let pressureLength = try lengthOf { raw, _ in
+    try SystemProtocol.encodeMemoryPressureEvent(.critical, into: raw)
+  }
+  guard case .memoryPressure(.critical) = try decode(pressureLength) else {
+    Issue.record("encoded memory pressure did not round trip")
+    return
+  }
+
+  let terminateLength = try lengthOf { raw, _ in
+    try SystemProtocol.encodeTerminateSoonEvent(deadline: 7_000, reason: 3, into: raw)
+  }
+  guard case .terminateSoon(7_000, 3) = try decode(terminateLength) else {
+    Issue.record("encoded terminateSoon did not round trip")
+    return
+  }
+
+  handleStorage[0] = Handle(raw: 0x51)
+  let deliveredLength = try lengthOf { raw, handles in
+    try SystemProtocol.encodeGrantDeliveredEvent(
+      requestId: 19, node: Handle(raw: 0x51), grantId: GrantId(low: 5, high: 6),
+      into: raw, handles: handles)
+  }
+  guard case .grantDelivered(19, Handle(raw: 0x51), GrantId(low: 5, high: 6)) =
+    try decode(deliveredLength, handles: 1)
+  else {
+    Issue.record("encoded grantDelivered did not round trip")
+    return
+  }
+
+  let revokedLength = try lengthOf { raw, _ in
+    try SystemProtocol.encodeGrantRevokedEvent(
+      grantId: GrantId(low: 7, high: 8), reason: 2, into: raw)
+  }
+  guard case .grantRevoked(GrantId(low: 7, high: 8), 2) = try decode(revokedLength) else {
+    Issue.record("encoded grantRevoked did not round trip")
+    return
+  }
+
+  let expiredLength = try lengthOf { raw, _ in
+    try SystemProtocol.encodeGrantExpiredEvent(grantId: GrantId(low: 9, high: 10), into: raw)
+  }
+  guard case .grantExpired(GrantId(low: 9, high: 10)) = try decode(expiredLength) else {
+    Issue.record("encoded grantExpired did not round trip")
+    return
+  }
+
+  handleStorage[0] = Handle(raw: 0x88)
+  let entitlementLength = try lengthOf { raw, handles in
+    try SystemProtocol.encodeEntitlementChangedEvent(
+      page: Handle(raw: 0x88), into: raw, handles: handles)
+  }
+  guard case .entitlementChanged(Handle(raw: 0x88)) = try decode(entitlementLength, handles: 1)
+  else {
+    Issue.record("encoded entitlementChanged did not round trip")
+    return
+  }
+
+  var power = [UInt8](repeating: 0, count: PowerInfo.byteCount)
+  power.withUnsafeMutableBytes { record in
+    Wire.put(UInt32(88), record, 0)
+    Wire.put(UInt32(2), record, 4)
+    Wire.put(UInt32(1), record, 8)
+    Wire.put(UInt32(2), record, 12)
+    record[16] = 1
+    Wire.put(UInt64(300), record, 24)
+    Wire.put(UInt64(0), record, 32)
+    Wire.put(UInt32(12_000), record, 40)
+    Wire.put(UInt32(20), record, 44)
+    Wire.put(UInt32(30), record, 48)
+    Wire.put(UInt64(1234), record, 56)
+  }
+  let powerLength = try power.withUnsafeBytes { record in
+    try lengthOf { raw, _ in
+      try SystemProtocol.encodePowerChangedEvent(info: record, into: raw)
+    }
+  }
+  guard case .powerChanged(let powerInfo) = try decode(powerLength),
+    powerInfo.batteryPercent == 88 && powerInfo.cpuThrottlePercent == 20
+  else {
+    Issue.record("encoded powerChanged did not round trip")
+    return
+  }
+  // A producer is not the only strict side: the same reserved byte makes
+  // the encoded event malformed when it arrives.
+  messageStorage[MessageHeader.byteCount + 17] = 1
+  refused { _ = try decode(powerLength) }
+
+  let thermalLength = try lengthOf { raw, _ in
+    try SystemProtocol.encodeThermalChangedEvent(level: 3, into: raw)
+  }
+  guard case .thermalChanged(3) = try decode(thermalLength) else {
+    Issue.record("encoded thermalChanged did not round trip")
+    return
+  }
+
+  let summary: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+  let networkLength = try summary.withUnsafeBytes { summaryBytes in
+    try lengthOf { raw, _ in
+      try SystemProtocol.encodeNetworkChangedEvent(summary: summaryBytes, into: raw)
+    }
+  }
+  guard case .networkChanged(let decodedSummary) = try decode(networkLength),
+    decodedSummary.count == summary.count,
+    decodedSummary.elementsEqual(summary)
+  else {
+    Issue.record("encoded networkChanged did not round trip")
+    return
+  }
+
+  let deviceLength = try lengthOf { raw, _ in
+    try SystemProtocol.encodeDeviceChangedEvent(
+      deviceClass: .camera, deviceId: 91, added: true, into: raw)
+  }
+  guard case .deviceChanged(.camera, 91, true) = try decode(deviceLength) else {
+    Issue.record("encoded deviceChanged did not round trip")
+    return
+  }
+
+  let path = bytes("Volumes/Card")
+  let volumeLength = try path.withUnsafeBytes { pathBytes in
+    try lengthOf { raw, _ in
+      try SystemProtocol.encodeVolumeChangedEvent(mounted: true, path: pathBytes, into: raw)
+    }
+  }
+  try messageStorage.withUnsafeBytes { raw in
+    let event = try SystemEvent(
+      bytes: UnsafeRawBufferPointer(rebasing: raw[..<volumeLength]),
+      handles: UnsafeBufferPointer(start: nil, count: 0))
+    guard case .volumeChanged(true, let decodedPath) = event else {
+      Issue.record("encoded volumeChanged did not round trip")
+      return
+    }
+    #expect(string(decodedPath) == "Volumes/Card")
+  }
+
+  let locale = bytes("français")
+  let localeLength = try locale.withUnsafeBytes { localeBytes in
+    try lengthOf { raw, _ in
+      try SystemProtocol.encodeLocaleChangedEvent(locale: localeBytes, into: raw)
+    }
+  }
+  guard case .localeChanged(let decodedLocale) = try decode(localeLength),
+    string(decodedLocale) == "français"
+  else {
+    Issue.record("encoded localeChanged did not round trip")
+    return
+  }
+
+  var realtime = [UInt8](repeating: 0, count: RealtimeDetails.byteCount)
+  realtime.withUnsafeMutableBytes { record in
+    Wire.put(Int64(-40), record, 0)
+    record[8] = 1
+    Wire.put(UInt64(123), record, 16)
+    Wire.put(UInt64(4), record, 24)
+  }
+  let timeLength = try realtime.withUnsafeBytes { record in
+    try lengthOf { raw, _ in
+      try SystemProtocol.encodeTimeChangedEvent(details: record, into: raw)
+    }
+  }
+  guard case .timeChanged(let details) = try decode(timeLength),
+    details.monotonicOffset == -40 && details.synchronised && details.lastSet == 123
+  else {
+    Issue.record("encoded timeChanged did not round trip")
+    return
+  }
+  messageStorage[MessageHeader.byteCount + 9] = 1
+  refused { _ = try decode(timeLength) }
+}
+
+@Test func systemEventEncodingRefusesNoncanonicalInputBeforeWriting() throws {
+  var messageStorage = [UInt8](repeating: 0xAA, count: 128)
+  var handleStorage = [Handle](repeating: .invalid, count: 1)
+  messageStorage.withUnsafeMutableBytes { raw in
+    handleStorage.withUnsafeMutableBufferPointer { handles in
+      #expect(
+        (try? SystemProtocol.encodeEntitlementChangedEvent(
+          page: .invalid, into: raw, handles: handles)) == nil)
+      #expect((try? SystemProtocol.encodeThermalChangedEvent(level: 4, into: raw)) == nil)
+      let malformed: [UInt8] = [0xED, 0xA0, 0x80]
+      malformed.withUnsafeBytes { text in
+        #expect((try? SystemProtocol.encodeLocaleChangedEvent(locale: text, into: raw)) == nil)
+        #expect(
+          (try? SystemProtocol.encodeVolumeChangedEvent(mounted: true, path: text, into: raw)) == nil)
+      }
+      let unalignedSummary: [UInt8] = [1]
+      unalignedSummary.withUnsafeBytes { summary in
+        #expect(
+          (try? SystemProtocol.encodeNetworkChangedEvent(summary: summary, into: raw)) == nil)
+      }
+    }
+  }
+
+  var power = [UInt8](repeating: 0, count: PowerInfo.byteCount)
+  power[17] = 1
+  power.withUnsafeBytes { record in
+    messageStorage.withUnsafeMutableBytes { raw in
+      #expect((try? SystemProtocol.encodePowerChangedEvent(info: record, into: raw)) == nil)
+    }
+  }
+  var realtime = [UInt8](repeating: 0, count: RealtimeDetails.byteCount)
+  realtime[9] = 1
+  realtime.withUnsafeBytes { record in
+    messageStorage.withUnsafeMutableBytes { raw in
+      #expect((try? SystemProtocol.encodeTimeChangedEvent(details: record, into: raw)) == nil)
+    }
+  }
 }
 
 @Test func theStartupMessageYieldsItsHandlesByTag() throws {

@@ -236,13 +236,10 @@ final class Usb4DriverTests: XCTestCase {
     XCTAssertTrue(events.contains { $0.route == route && $0.port == 0 && !$0.unplug })
   }
 
-  func testStandbyResumeServicesAccumulatedEventsAndOffIsRefused() async throws {
+  func testStandbyResumeServicesAccumulatedEvents() async throws {
     let bench = Bench()
     bench.bareHost()
     try await bench.start().get()
-    guard case .failure(.unsupported(_)) = await bench.driver.suspend(target: .off) else {
-      return XCTFail("context-losing power-down must not be silently accepted")
-    }
     try await bench.driver.suspend(target: .standby).get()
 
     _ = bench.plugDevice()
@@ -253,6 +250,75 @@ final class Usb4DriverTests: XCTestCase {
 
     try await bench.driver.resume().get()
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("routers 2"))
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("pcie tunnels 1"))
+  }
+
+  func testPowerDownTunnelsAreTornDownBeforePowerLeavesAndRebuiltAtResume() async throws {
+    let bench = Bench()
+    bench.bareHost()
+    let route = bench.plugDevice()
+    try await bench.start().get()
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("usb3 tunnels 1"))
+    let device = try XCTUnwrap(bench.network.routers[route.raw])
+    XCTAssertNotEqual(try XCTUnwrap(device.ports[2]).space[0] & (1 << 31), 0)
+
+    try await bench.driver.suspend(target: .off).get()
+    // The teardown reached the live fabric before power left: both ends of
+    // every tunnel are disabled and the rings are stopped.
+    XCTAssertEqual(try XCTUnwrap(device.ports[2]).space[0] & (1 << 31), 0)
+    XCTAssertEqual(try XCTUnwrap(device.ports[1]).space[0] & (1 << 31), 0)
+    XCTAssertEqual(try XCTUnwrap(device.ports[1]).space[1], 0)
+    XCTAssertEqual(bench.nhi.read32(Usb4Registers.txOptionsBase), 0)
+    XCTAssertEqual(bench.nhi.read32(Usb4Registers.ringInterruptBase), 0)
+
+    bench.nhi.powerCycle()
+    XCTAssertEqual(bench.nhi.read32(Usb4Registers.txRingBase), 0)
+    // An interrupt round while powerless is completed without touching
+    // hardware that is not there.
+    let writesBefore = bench.nhi.writes
+    bench.driver.interruptDelivered()
+    XCTAssertEqual(bench.nhi.writes, writesBefore)
+
+    try await bench.driver.resume().get()
+    XCTAssertNotEqual(
+      bench.nhi.read32(Usb4Registers.txOptionsBase) & Usb4Registers.ringEnable, 0)
+    XCTAssertNotEqual(bench.nhi.read32(Usb4Registers.rxRingBase), 0)
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("routers 2"))
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("usb3 tunnels 1"))
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("pcie tunnels 1"))
+    XCTAssertNotEqual(try XCTUnwrap(device.ports[2]).space[0] & (1 << 31), 0)
+  }
+
+  func testARouterGoneDuringPowerDownIsNotReprogrammedAtResume() async throws {
+    let bench = Bench()
+    bench.bareHost()
+    let route = bench.plugDevice()
+    try await bench.start().get()
+    try await bench.driver.suspend(target: .off).get()
+    bench.nhi.powerCycle()
+
+    bench.network.unplug((.host, 1), (route, 0))
+    bench.nhi.service()
+    try await bench.driver.resume().get()
+
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("routers 1"))
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("usb3 tunnels 0"))
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("pcie tunnels 0"))
+  }
+
+  func testARouterArrivingDuringPowerDownIsEnumeratedAndTunneledAtResume() async throws {
+    let bench = Bench()
+    bench.bareHost()
+    try await bench.start().get()
+    try await bench.driver.suspend(target: .off).get()
+    bench.nhi.powerCycle()
+
+    _ = bench.plugDevice()
+    bench.nhi.service()
+    try await bench.driver.resume().get()
+
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("routers 2"))
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("usb3 tunnels 1"))
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("pcie tunnels 1"))
   }
 

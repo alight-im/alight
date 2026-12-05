@@ -1,0 +1,1078 @@
+// §23.2-§23.4 on AMD SVM: one virtual CPU's run path.
+//
+// `SVMGuestCpu.run` is everything between a `VirtualCpu.run` call and the
+// exit record it returns: load the register sets into the VMCB, deliver what
+// the in-kernel local APIC has pending, enter the guest, and handle every
+// exit the kernel owns (CPUID, model-specific and control registers, the
+// APIC's page and MSRs, its timer, the paravirtual calls, extended-state
+// control) without leaving the kernel. Only what §23.3 gives the VMM comes
+// back: MMIO, port I/O, a forwarded hypercall, wait, shutdown, an exception.
+//
+// The processor is reached through `SVMProcessor`, so the same code runs on
+// a logical CPU executing VMRUN and, in the host tests, against a processor
+// that replays exits. The kernel owns what is not the guest's: the VMCB
+// page, the host-save area, the nested table and its ASID, the permission
+// maps, the thread that runs the vCPU. This is the AMD composition of the
+// Intel run path in VMXGuestCpu.swift.
+//
+// Two shape differences from Intel are architectural, not choices. SVM has
+// no fixed control-register bits and no VM-entry consistency checks in the
+// hypervisor's favour: the guest owns CR0 and CR3 outright, CR4 writes are
+// intercepted only because the machine's feature policy (HV-030) withholds
+// bits, and CR8 is intercepted because the task priority is the in-kernel
+// APIC's. And SVM reports the next instruction pointer instead of an
+// instruction length: with next-RIP save mandatory in this profile
+// (SVMControls.requiredFeatures) stepping past an instruction is exact
+// without the kernel decoding it. External interrupts are injected through
+// the event-injection control when the window is open at the evaluation
+// point; a closed window defers delivery to the next exit, at which the run
+// loop evaluates again. A vCPU whose guest never exits is still re-evaluated
+// because every slice ends at a host interrupt or an intercepted exit, and
+// the machine object cancels the run when it posts work to the CPU.
+
+/// Guest state the VMCB does not hold. XCR0 and TSC_AUX are real machine
+/// registers the guest owns; VMLOAD/VMSAVE do not transfer them, so they
+/// travel with the vCPU thread's context and the entry code swaps them.
+public struct SVMVolatileState: Sendable {
+  public var xcr0: UInt64 = 1
+  public var tscAux: UInt64 = 0
+  public init() {}
+}
+
+public protocol SVMProcessor {
+  /// Run the guest until the next #VMEXIT. `spills` is the entry stub's
+  /// register order: RBX, RCX, RDX, RSI, RDI, RBP, R8...R15. RAX, RSP, RIP
+  /// and RFLAGS move through the VMCB. False for VMEXIT_INVALID, which is
+  /// terminal for the vCPU.
+  mutating func enter(spills: UnsafeMutablePointer<UInt64>, state: inout SVMVolatileState) -> Bool
+  func cpuid(_ leaf: UInt32, _ subleaf: UInt32) -> X64CpuidResult
+  func timestamp() -> UInt64
+  /// A little-endian load of 1, 2, 4 or 8 bytes of guest memory that does
+  /// not cross a page; nil where the guest has no memory.
+  func readGuest(physical: UInt64, width: Int) -> UInt64?
+  /// The kernel's pinned mapping of a guest record that does not cross a
+  /// page, for the paravirtual records the kernel writes.
+  func guestRecord(physical: UInt64, length: Int) -> UnsafeMutableRawPointer?
+  /// True when the access lies in no guest memory mapping, so it is the
+  /// VMM's device access to emulate.
+  func isDevice(physical: UInt64, width: UInt64) -> Bool
+  /// A nested fault on mapped memory the kernel can satisfy itself (a
+  /// write-tracked page). True when the access may simply be retried.
+  mutating func resolve(violation physical: UInt64, write: Bool) -> Bool
+}
+
+public struct SVMGuestConfiguration: Sendable {
+  /// This vCPU's index in the machine, and in its APIC bus.
+  public var index: Int
+  public var cpuCount: Int
+  public var physicalBits: UInt8
+  public var cr4Allowed: UInt64
+  /// This vCPU's address-space identifier within its generation, assigned
+  /// by the machine's pool.
+  public var asid: UInt32
+  /// The TSC's frequency, and the guest TSC value at which the machine's
+  /// paravirtual clock reads zero. Guest TSC is host TSC plus `tscOffset`.
+  public var tscHz: UInt64
+  public var tscOffset: UInt64
+  public var clockOrigin: UInt64
+  /// Nanoseconds since 1970 at the clock's zero, for the wall-clock record.
+  public var wallClock: UInt64
+  /// The physical pages AVIC needs, or zero where the software APIC model
+  /// answers everything itself.
+  public var avicBacking: UInt64
+  public var avicLogical: UInt64
+  public var avicPhysical: UInt64
+  /// The instruction-set groups the machine was created with (HV-030).
+  public var features: X64GuestFeatures
+  public init(
+    index: Int, cpuCount: Int, physicalBits: UInt8, cr4Allowed: UInt64, asid: UInt32,
+    tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64,
+    avicBacking: UInt64 = 0, avicLogical: UInt64 = 0, avicPhysical: UInt64 = 0,
+    features: X64GuestFeatures = .all
+  ) {
+    self.index = index
+    self.cpuCount = cpuCount
+    self.physicalBits = physicalBits
+    self.cr4Allowed = cr4Allowed
+    self.asid = asid
+    self.tscHz = tscHz
+    self.tscOffset = tscOffset
+    self.clockOrigin = clockOrigin
+    self.wallClock = wallClock
+    self.avicBacking = avicBacking
+    self.avicLogical = avicLogical
+    self.avicPhysical = avicPhysical
+    self.features = features
+  }
+}
+
+public enum SVMGuestEffect: Equatable, Sendable {
+  /// A message this vCPU sent reached another CPU's APIC (HV-024).
+  case ipi(X64IpiEffect)
+  /// Paravirtual hints (HV-019): wake `cpu` from its halt; prefer `cpu`.
+  case kick(cpu: Int)
+  case yield(cpu: Int)
+}
+
+public enum SVMRunOutcome {
+  /// What `VirtualCpu.run` returns to the VMM.
+  case exit(ExitRecord)
+  /// The host needs the CPU (an interrupt for it arrived, or the slice
+  /// ended). Nothing is owed to the VMM; `run` again continues the guest.
+  case preempted
+  /// A load exit is pending and the VMM supplied no value (set 2).
+  case incomplete
+  /// VMEXIT_INVALID. The vCPU does not run again.
+  case failed
+}
+
+private let cr0PG: UInt64 = 1 << 31
+private let eferLME: UInt64 = 1 << 8, eferLMA: UInt64 = 1 << 10
+private let eferSVM: UInt64 = 1 << 12
+
+public struct SVMGuestCpu {
+  /// APIC bus cycles are TSC ticks divided by 2^busShift.
+  public static let busShift: UInt64 = 4
+  /// Words of `registers`: RAX, the fourteen spills, RSP, in the same bank
+  /// order as the Intel composition; the entry stub consumes words 1...14
+  /// directly.
+  public static let registerWords = 16
+
+  public let controls: SVMControls
+  public let configuration: SVMGuestConfiguration
+  public let cpuid: X64GuestCpuid
+  /// The pinned VMCB page; the processor enters on its physical address.
+  private let vmcb: UnsafeMutableRawPointer
+  private let registers: UnsafeMutablePointer<UInt64>
+  private let system: UnsafeMutablePointer<UInt64>
+
+  /// Register set 1.
+  public var pc: UInt64 = 0xfff0
+  public var flags: UInt64 = 2
+  /// Register set 2.
+  public var completion = ExitCompletion()
+  /// The VMM wrote set 3, or the vCPU was reset: `system` is loaded into
+  /// the VMCB at the next run.
+  public var systemDirty = true
+  /// The guest has run since `system` was last read from the VMCB.
+  public private(set) var systemStale = false
+  public var volatile = SVMVolatileState()
+  public var steal = StealTimeAccount()
+  public private(set) var failed = false
+
+  private var tscOffset: UInt64
+  private var lastTimer: UInt64 = 0
+  private var timerStarted = false
+  private var access: X64MMIOAccess?
+  private var portWidth: UInt8 = 0
+  /// A pending event in the VMX interruption-information packing of set 4;
+  /// the SVM injection encoding is one shift away.
+  private var event: UInt32 = 0
+  private var eventError: UInt32 = 0
+  private var clockRecord: UInt64?
+  private var stealRecord: UInt64?
+  private var kicked = false
+  private var halted = false
+  /// Set 4 said the guest was halted: the next `run` reports the wait again.
+  private var resumeHalted = false
+  /// INIT has happened since the VMCB was last entered: the next use of
+  /// the interrupt shadow finds none.
+  private var blockingReset = false
+  private var clockOrigin: UInt64
+
+  /// `vmcb` is this vCPU's pinned control page (zero-filled before the
+  /// first use), `registers` (16 words) and `system` (the 24 words of set
+  /// 3, holding valid state such as `X64SystemRegisters.reset`) its private
+  /// save area. `ioMap` (three pages) and `msrMap` (two pages) are the
+  /// kernel-private permission maps at the physical addresses the controls
+  /// name.
+  public init?(
+    controls: SVMControls, configuration: SVMGuestConfiguration, apicIdentifier: UInt32,
+    vmcb: UnsafeMutableRawPointer, registers: UnsafeMutablePointer<UInt64>,
+    system: UnsafeMutablePointer<UInt64>, ioMap: UnsafeMutableRawPointer,
+    msrMap: UnsafeMutableRawPointer
+  ) {
+    guard configuration.index >= 0, configuration.index < configuration.cpuCount,
+      configuration.tscHz != 0
+    else { return nil }
+    self.controls = controls
+    self.configuration = configuration
+    self.vmcb = vmcb
+    self.registers = registers
+    self.system = system
+    cpuid = X64GuestCpuid(
+      cpuCount: UInt32(configuration.cpuCount), apicIdentifier: apicIdentifier,
+      physicalBits: configuration.physicalBits, cr4Allowed: configuration.cr4Allowed,
+      rdtscp: true, invpcid: true, features: configuration.features)
+    tscOffset = configuration.tscOffset
+    clockOrigin = configuration.clockOrigin
+
+    // Every port exits: the I/O permission map intercepts what its bits
+    // set, and no port is the guest's.
+    let ioBytes = ioMap.bindMemory(to: UInt8.self, capacity: 3 * 4096)
+    for i in 0..<(3 * 4096) { ioBytes[i] = 0xff }
+
+    // Every MSR exits except the ones VMLOAD, VMSAVE or the VMCB switch:
+    // the SYSCALL and SYSENTER registers, PAT, and the FS/GS bases.
+    let msrBytes = msrMap.bindMemory(to: UInt8.self, capacity: 2 * 4096)
+    for i in 0..<(2 * 4096) { msrBytes[i] = 0xff }
+    func pass(_ msr: UInt32) {
+      let base: Int
+      let index: UInt32
+      switch msr {
+      case 0...0x1fff:
+        base = 0
+        index = msr
+      case 0xc000_0000...0xc000_1fff:
+        base = 0x800
+        index = msr - 0xc000_0000
+      case 0xc001_0000...0xc001_1fff:
+        base = 0x1000
+        index = msr - 0xc001_0000
+      default: return
+      }
+      let bit = Int(index) * 2
+      msrBytes[base + bit / 8] &= ~(1 << UInt8(bit % 8))
+      msrBytes[base + bit / 8] &= ~(1 << UInt8(bit % 8 + 1))
+    }
+    for msr: UInt32 in 0x174...0x176 { pass(msr) }
+    pass(0x277)
+    for msr: UInt32 in 0xc000_0081...0xc000_0084 { pass(msr) }
+    for msr: UInt32 in 0xc000_0100...0xc000_0103 { pass(msr) }
+  }
+
+  // MARK: VMCB access
+
+  private func word<T: FixedWidthInteger>(_ offset: Int, as type: T.Type = T.self) -> T {
+    vmcb.load(fromByteOffset: offset, as: T.self)
+  }
+  private func put<T: FixedWidthInteger>(_ offset: Int, _ value: T) {
+    vmcb.storeBytes(of: value, toByteOffset: offset, as: T.self)
+  }
+  private var qword: (Int) -> UInt64 {
+    { offset in vmcb.load(fromByteOffset: offset, as: UInt64.self) }
+  }
+
+  // MARK: Registers
+
+  private static func slot(_ index: UInt64) -> Int {
+    switch index & 15 {
+    case 0: return 0
+    case 1: return 2
+    case 2: return 3
+    case 3: return 1
+    case 4: return 15
+    case 5: return 6
+    case 6: return 4
+    case 7: return 5
+    // R8...R15 follow RBP in the spill order: words 7 to 14.
+    case let high: return Int(high) - 1
+    }
+  }
+  private func gpr(_ index: UInt64) -> UInt64 { registers[Self.slot(index)] }
+  private func setGpr(_ index: UInt64, _ value: UInt64) { registers[Self.slot(index)] = value }
+  private var rax: UInt64 {
+    get { registers[0] }
+    nonmutating set { registers[0] = newValue }
+  }
+  private var rcx: UInt64 { registers[2] }
+  private var rdx: UInt64 {
+    get { registers[3] }
+    nonmutating set { registers[3] = newValue }
+  }
+
+  // MARK: System state
+
+  // VMCB save-area offsets for set 3's segment order (CS, DS, ES, FS, GS,
+  // SS, TR, LDTR).
+  private static let segmentOffset: InlineArray<8, Int> = [
+    VMCB.cs, VMCB.ds, VMCB.es, VMCB.fs, VMCB.gs, VMCB.ss, VMCB.tr, VMCB.ldtr,
+  ]
+
+  private mutating func loadSystem() {
+    let cr0 = system[0], cr4 = system[2]
+    put(VMCB.cr0, cr0)
+    put(VMCB.cr3, system[1])
+    put(VMCB.cr4, cr4)
+    put(VMCB.efer, system[3] | eferLMA & system[3])
+    put(VMCB.gdtr + 4, UInt32(truncatingIfNeeded: system[5]))
+    put(VMCB.gdtr + 8, system[4])
+    put(VMCB.idtr + 4, UInt32(truncatingIfNeeded: system[7]))
+    put(VMCB.idtr + 8, system[6])
+    for i in 0..<8 {
+      let offset = Self.segmentOffset[i]
+      let word = system[8 + 2 * i]
+      put(offset, UInt16(truncatingIfNeeded: word))
+      put(offset + 2, UInt16(truncatingIfNeeded: word >> 16))
+      put(offset + 4, UInt32(truncatingIfNeeded: word >> 32))
+      put(offset + 8, system[9 + 2 * i])
+    }
+  }
+
+  /// Bring `system` up to date with the VMCB (a set 3 read).
+  public mutating func captureSystem() {
+    guard systemStale, !systemDirty else { return }
+    systemStale = false
+    system[0] = qword(VMCB.cr0)
+    system[1] = qword(VMCB.cr3)
+    system[2] = qword(VMCB.cr4)
+    system[3] = qword(VMCB.efer)
+    system[4] = qword(VMCB.gdtr + 8)
+    system[5] = UInt64(word(VMCB.gdtr + 4, as: UInt32.self))
+    system[6] = qword(VMCB.idtr + 8)
+    system[7] = UInt64(word(VMCB.idtr + 4, as: UInt32.self))
+    for i in 0..<8 {
+      let offset = Self.segmentOffset[i]
+      system[8 + 2 * i] =
+        UInt64(word(offset, as: UInt16.self)) | UInt64(word(offset + 2, as: UInt16.self)) << 16
+        | UInt64(word(offset + 4, as: UInt32.self)) << 32
+      system[9 + 2 * i] = qword(offset + 8)
+    }
+  }
+
+  /// Fill a zeroed VMCB with everything but the host state, which is the
+  /// kernel's, and the guest state the first run loads. The exception
+  /// bitmap is the VMM's requested set plus #MC, which always reaches the
+  /// host.
+  @discardableResult
+  public mutating func install(exceptions: UInt32 = 0) -> Bool {
+    guard controls.install(
+      into: vmcb, asid: configuration.asid, exceptions: exceptions, tscOffset: tscOffset,
+      avicBacking: configuration.avicBacking, avicLogical: configuration.avicLogical,
+      avicPhysical: configuration.avicPhysical, avicMaxIndex: 0)
+    else { return false }
+    // CR8 reads and writes are the task priority of the in-kernel APIC,
+    // and CR4 writes carry the machine's feature policy.
+    put(VMCB.interceptCR, UInt32(1 << 8 | 1 << 24 | 1 << 20))
+    put(VMCB.dr7, UInt64(0x400))
+    systemDirty = true
+    return true
+  }
+
+  /// INIT (HV-024 `.initialized`): the architectural reset state. The vCPU
+  /// is not running.
+  public mutating func initialize() {
+    X64SystemRegisters.reset(into: UnsafeMutableBufferPointer(start: system, count: 24))
+    for i in 0..<Self.registerWords { registers[i] = 0 }
+    rdx = 0x600
+    pc = 0xfff0
+    flags = 2
+    volatile.xcr0 = 1
+    volatile.tscAux = 0
+    systemDirty = true
+    completion.redirected()
+    access = nil
+    event = 0
+    kicked = false
+    halted = false
+    resumeHalted = false
+    blockingReset = true
+  }
+
+  // MARK: Register set 4 (HV-028)
+
+  /// Set 4 read: fill `words` (24) with the extended state. The vCPU is
+  /// not running and the caller holds its thread; the debug registers
+  /// DR0-DR3 travel with the thread's context. False while the last exit
+  /// is still owed its completion.
+  public mutating func captureExtended(
+    bus: X64ApicBus, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    typealias R = X64ExtendedRegisters
+    precondition(words.count == R.wordCount)
+    guard !completion.owed, !failed else { return false }
+    words[R.sysenterCs] = qword(VMCB.sysenterCs) & 0xffff_ffff
+    words[R.sysenterEsp] = qword(VMCB.sysenterEsp)
+    words[R.sysenterEip] = qword(VMCB.sysenterEip)
+    words[R.star] = qword(VMCB.star)
+    words[R.lstar] = qword(VMCB.lstar)
+    words[R.cstar] = qword(VMCB.cstar)
+    words[R.sfmask] = qword(VMCB.sfmask)
+    words[R.kernelGsBase] = qword(VMCB.kernelGsBase)
+    words[R.pat] = qword(VMCB.pat)
+    words[R.tscAux] = volatile.tscAux
+    words[R.xcr0] = volatile.xcr0
+    words[R.cr2] = qword(VMCB.cr2)
+    words[R.dr7] = qword(VMCB.dr7) & 0xffff_ffff
+    words[R.tsc] = 0
+    let waiting = bus.waitingForStartup[configuration.index]
+    var activity: UInt64 = waiting ? R.awaitingStartup : 0
+    if !waiting, halted || resumeHalted { activity |= R.halted }
+    if !waiting, !blockingReset {
+      let shadow = word(VMCB.interruptShadow, as: UInt8.self)
+      if shadow & 1 != 0 { activity |= R.blockedBySti | R.blockedByMovSs }
+    }
+    words[R.activity] = activity
+    var pending = UInt64(event)
+    if event >> 11 & 1 != 0 { pending |= UInt64(eventError) << 32 }
+    words[R.event] = pending
+    words[R.clock] = clockRecord.map { $0 | 1 } ?? 0
+    words[R.stealTime] = stealRecord.map { $0 | 1 } ?? 0
+    words[R.clockOrigin] = clockOrigin
+    return true
+  }
+
+  /// Set 4 write: install `words`, which `validExtended` accepted. The
+  /// vCPU is not running. `host` is the host time-stamp counter now.
+  public mutating func loadExtended(
+    bus: inout X64ApicBus, from words: UnsafeBufferPointer<UInt64>, host: UInt64
+  ) {
+    typealias R = X64ExtendedRegisters
+    precondition(words.count == R.wordCount)
+    put(VMCB.sysenterCs, words[R.sysenterCs])
+    put(VMCB.sysenterEsp, words[R.sysenterEsp])
+    put(VMCB.sysenterEip, words[R.sysenterEip])
+    put(VMCB.star, words[R.star])
+    put(VMCB.lstar, words[R.lstar])
+    put(VMCB.cstar, words[R.cstar])
+    put(VMCB.sfmask, words[R.sfmask])
+    put(VMCB.kernelGsBase, words[R.kernelGsBase])
+    put(VMCB.pat, words[R.pat])
+    volatile.tscAux = words[R.tscAux]
+    volatile.xcr0 = words[R.xcr0]
+    put(VMCB.cr2, words[R.cr2])
+    put(VMCB.dr7, words[R.dr7])
+    tscOffset = words[R.tsc] &- host
+    put(VMCB.tscOffset, tscOffset)
+    // The APIC timer counts from the next run.
+    timerStarted = false
+    let activity = words[R.activity]
+    bus.restore(cpu: configuration.index, waitingForStartup: activity & R.awaitingStartup != 0)
+    halted = false
+    resumeHalted = activity & R.halted != 0
+    kicked = false
+    // One shadow bit covers both STI and MOV SS blocking; the restore is
+    // exact for either, and impossible to distinguish in the hardware state.
+    let shadow: UInt8 = activity & (R.blockedBySti | R.blockedByMovSs) != 0 ? 1 : 0
+    put(VMCB.interruptShadow, shadow)
+    blockingReset = false
+    let pending = words[R.event]
+    event = UInt32(truncatingIfNeeded: pending)
+    eventError = event >> 11 & 1 != 0 ? UInt32(truncatingIfNeeded: pending >> 32) : 0
+    clockRecord = words[R.clock] & 1 != 0 ? words[R.clock] & ~1 : nil
+    stealRecord = words[R.stealTime] & 1 != 0 ? words[R.stealTime] & ~1 : nil
+    clockOrigin = words[R.clockOrigin]
+    completion.redirected()
+    access = nil
+  }
+
+  /// Resume the steal-time account from a restored guest record. Called by
+  /// the machine once it has pinned the record the restored state names.
+  public mutating func resumeSteal<P: SVMProcessor>(_ p: inout P) {
+    guard let address = stealRecord,
+      let record = p.guestRecord(physical: address, length: StealTimeAccount.recordSize)
+    else { return }
+    steal.resume(from: record.load(as: UInt64.self))
+  }
+
+  /// True when `words` is a set 4 this vCPU can load.
+  public func validExtended<P: SVMProcessor>(_ words: UnsafeBufferPointer<UInt64>, _ p: P) -> Bool {
+    X64ExtendedRegisters.valid(
+      words, physicalBits: configuration.physicalBits,
+      components: cpuid.extendedState(host: { p.cpuid($0, $1) }), rdtscp: true)
+  }
+
+  /// True when `image` is a set 6 the kernel can XRSTOR for this vCPU with
+  /// every offered component enabled. `mxcsrMask` is the processor's.
+  public func validVector<P: SVMProcessor>(
+    _ image: UnsafeRawBufferPointer, mxcsrMask: UInt32, _ p: P
+  ) -> Bool {
+    let components = cpuid.extendedState(host: { p.cpuid($0, $1) }) | 3
+    return X64VectorState.valid(
+      image, components: components,
+      areaBytes: Int(cpuid.standardArea(components, host: { p.cpuid($0, $1) })),
+      mxcsrMask: mxcsrMask)
+  }
+
+  /// Startup after INIT (HV-024 `.started`): real mode at `vector << 12`.
+  public mutating func start(vector: UInt8) {
+    let cs = 8 + 2 * X64SystemRegisters.cs
+    system[cs] = system[cs] & ~0xffff | UInt64(vector) << 8
+    system[cs + 1] = UInt64(vector) << 12
+    pc = 0
+    systemDirty = true
+  }
+
+  // MARK: Time
+
+  private func guestTsc(_ host: UInt64) -> UInt64 { host &+ tscOffset }
+
+  private mutating func advanceTimer(_ now: UInt64, _ bus: inout X64ApicBus) {
+    if !timerStarted {
+      timerStarted = true
+      lastTimer = now
+    }
+    let cycles = (now &- lastTimer) >> Self.busShift
+    lastTimer &+= cycles << Self.busShift
+    let tsc = guestTsc(now)
+    bus.access(cpu: configuration.index) { $0.advanceTimer(elapsedBusCycles: cycles, tsc: tsc) }
+  }
+
+  /// The host TSC value at which this vCPU's APIC timer next fires, nil
+  /// when it is not counting. A blocked vCPU's thread sleeps until then.
+  public func timerDeadline(bus: X64ApicBus) -> UInt64? {
+    let timer = bus.apics[configuration.index].timer
+    guard !timer.masked else { return nil }
+    if timer.mode == .tscDeadline {
+      return timer.deadlineArmed ? timer.tscDeadline &- tscOffset : nil
+    }
+    guard timer.currentCount != 0 else { return nil }
+    return lastTimer &+ (UInt64(timer.currentCount) * timer.divisor) << Self.busShift
+  }
+
+  /// Advance the APIC timer to `now` and say whether this vCPU has
+  /// something to run for: the `interruptPending` of an idle-aware run
+  /// (HV-023). A CPU waiting for its startup message has nothing.
+  public mutating func interruptPending(now: UInt64, bus: inout X64ApicBus) -> Bool {
+    guard !bus.waitingForStartup[configuration.index] else { return false }
+    advanceTimer(now, &bus)
+    let apic = bus.apics[configuration.index]
+    return apic.deliverable != nil || apic.nmiPending || kicked
+  }
+
+  /// A paravirtual kick addressed to this vCPU (HV-019): its halt ends.
+  public mutating func kick() { kicked = true }
+
+  private func nanoseconds(sinceOrigin tsc: UInt64) -> UInt64 {
+    let product = (tsc &- clockOrigin).multipliedFullWidth(by: 1_000_000_000)
+    guard product.high < configuration.tscHz else { return .max }
+    return configuration.tscHz.dividingFullWidth(product).quotient
+  }
+
+  private func publishClock<P: SVMProcessor>(_ p: inout P) {
+    guard let address = clockRecord,
+      let record = p.guestRecord(physical: address, length: ParavirtualClock.recordSize)
+    else { return }
+    let tsc = guestTsc(p.timestamp())
+    ParavirtualClock(
+      guestTscHz: configuration.tscHz, tscTimestamp: tsc,
+      systemTime: nanoseconds(sinceOrigin: tsc), stable: true)?.publish(to: record) {}
+  }
+
+  private mutating func publishSteal<P: SVMProcessor>(_ p: inout P) {
+    guard let address = stealRecord,
+      let record = p.guestRecord(physical: address, length: StealTimeAccount.recordSize)
+    else { return }
+    if !steal.publish(to: record, format: .x64, barrier: {}) { stealRecord = nil }
+  }
+
+  // MARK: Events
+
+  /// Queue an exception for the next entry. `event` uses the VMX packing
+  /// of set 4; writing the VMCB shifts the error code to the high half.
+  private mutating func raise(_ vector: UInt32, error: UInt32?) {
+    event = 1 << 31 | 3 << 8 | vector
+    if let error, qword(VMCB.cr0) & 1 != 0 {
+      event |= 1 << 11
+      eventError = error
+    }
+  }
+  private mutating func protection() { raise(13, error: 0) }
+  private mutating func undefined() { raise(6, error: nil) }
+
+  /// Step past the intercepted instruction: with next-RIP save the
+  /// hardware has already named the successor exactly.
+  private mutating func advance() {
+    var next = qword(VMCB.nextRip)
+    if !long64 { next &= 0xffff_ffff }
+    put(VMCB.rip, next)
+    // The instruction completed: an interrupt shadow ends with it.
+    put(VMCB.interruptShadow, UInt8(0))
+  }
+
+  /// True in the long mode whose code segment is 64-bit.
+  private var long64: Bool {
+    qword(VMCB.efer) & eferLMA != 0 && word(VMCB.cs + 2, as: UInt16.self) >> 9 & 1 != 0
+  }
+
+  /// Hand the guest what is pending. Interrupts are injected only when
+  /// the window is open now; a closed window defers them to the next
+  /// exit's evaluation.
+  private mutating func deliver(_ bus: inout X64ApicBus) {
+    if event == 0 {
+      let index = configuration.index
+      let apic = bus.apics[index]
+      let shadow = blockingReset ? 0 : word(VMCB.interruptShadow, as: UInt8.self)
+      if apic.nmiPending {
+        if shadow == 0, bus.access(cpu: index, { $0.takeNmi() }) {
+          event = 1 << 31 | 2 << 8 | 2
+        }
+      } else if apic.deliverable != nil,
+        shadow == 0 && qword(VMCB.rflags) >> 9 & 1 != 0
+      {
+        if let vector = bus.access(cpu: index, { $0.acknowledge() }) {
+          event = 1 << 31 | UInt32(vector)
+        }
+      }
+    }
+    if event != 0 {
+      var injection = UInt64(event & 0xff) | UInt64((event >> 8) & 7) << 8
+        | UInt64(event & (1 << 11)) | UInt64(1) << 31
+      if event >> 11 & 1 != 0 { injection |= UInt64(eventError) << 32 }
+      put(VMCB.eventInjection, injection)
+    }
+  }
+
+  private func apply(
+    _ result: X64ApicWrite, _ bus: inout X64ApicBus, _ effect: (SVMGuestEffect) -> Void
+  ) -> Bool {
+    switch result {
+    case .fault: return false
+    case .done, .endOfInterrupt: return true
+    case .send(let message):
+      bus.send(message, from: configuration.index) { effect(.ipi($0)) }
+      return true
+    }
+  }
+
+  // MARK: Model-specific registers
+
+  /// True when the kernel answers `msr` itself rather than reporting a
+  /// system-register exit.
+  public static func kernelHandles(msr: UInt32, write: Bool) -> Bool {
+    switch msr {
+    case 0x10, X64LocalApicRegisters.baseMsr, X64LocalApicRegisters.tscDeadlineMsr,
+      0x800...0x8ff, 0xc000_0080, ParavirtualABI.x64WallClockMSR,
+      ParavirtualABI.x64SystemTimeMSR, ParavirtualABI.x64StealTimeMSR:
+      return true
+    default: return false
+    }
+  }
+
+  private mutating func readMsr<P: SVMProcessor>(
+    _ index: UInt32, _ p: inout P, _ bus: inout X64ApicBus
+  ) -> UInt64? {
+    let apic = bus.apics[configuration.index]
+    switch index {
+    case 0x10: return guestTsc(p.timestamp())
+    case X64LocalApicRegisters.baseMsr: return apic.base
+    case X64LocalApicRegisters.tscDeadlineMsr:
+      advanceTimer(p.timestamp(), &bus)
+      return bus.apics[configuration.index].tscDeadline
+    case 0x800...0x8ff: return apic.readMsr(index)
+    case 0xc000_0080: return qword(VMCB.efer)
+    case ParavirtualABI.x64SystemTimeMSR: return clockRecord.map { $0 | 1 } ?? 0
+    case ParavirtualABI.x64StealTimeMSR: return stealRecord.map { $0 | 1 } ?? 0
+    default: return nil
+    }
+  }
+
+  private mutating func writeMsr<P: SVMProcessor>(
+    _ index: UInt32, _ value: UInt64, _ p: inout P, _ bus: inout X64ApicBus,
+    _ effect: (SVMGuestEffect) -> Void
+  ) -> Bool {
+    let cpu = configuration.index
+    switch index {
+    case 0x10:
+      tscOffset = value &- p.timestamp()
+      put(VMCB.tscOffset, tscOffset)
+      return true
+    case X64LocalApicRegisters.baseMsr: return bus.access(cpu: cpu) { $0.writeBase(value) }
+    case X64LocalApicRegisters.tscDeadlineMsr:
+      advanceTimer(p.timestamp(), &bus)
+      bus.access(cpu: cpu) { $0.writeTscDeadline(value) }
+      return true
+    case 0x800...0x8ff:
+      return apply(bus.access(cpu: cpu) { $0.writeMsr(index, value: value) }, &bus, effect)
+    case 0xc000_0080:
+      // SCE, LME and NXE; LMA follows paging and is not the guest's to set.
+      // SVME is never the guest's either: SVM is not presented.
+      let efer = qword(VMCB.efer)
+      let wanted = value & ~(eferLMA | eferSVM)
+      guard wanted & ~(1 | eferLME | 1 << 11) == 0,
+        (wanted ^ efer) & eferLME == 0 || qword(VMCB.cr0) & cr0PG == 0
+      else { return false }
+      put(VMCB.efer, wanted | efer & (eferLMA | eferSVM))
+      return true
+    case ParavirtualABI.x64WallClockMSR:
+      // Seconds and nanoseconds at the paravirtual clock's zero; the guest
+      // adds the clock.
+      guard value >> UInt64(configuration.physicalBits) == 0, value & 0xfff <= 4096 - 12,
+        value & 3 == 0,
+        let record = p.guestRecord(physical: value, length: 12)
+      else { return false }
+      let version = record.load(as: UInt32.self) | 1
+      record.storeBytes(of: version, as: UInt32.self)
+      record.storeBytes(
+        of: UInt32(truncatingIfNeeded: configuration.wallClock / 1_000_000_000), toByteOffset: 4,
+        as: UInt32.self)
+      record.storeBytes(
+        of: UInt32(configuration.wallClock % 1_000_000_000), toByteOffset: 8, as: UInt32.self)
+      record.storeBytes(of: version &+ 1, as: UInt32.self)
+      return true
+    default:
+      switch x64ParavirtualWrite(
+        msr: index, value: value, physicalBits: configuration.physicalBits)
+      {
+      case .clock(let address):
+        clockRecord = address
+        publishClock(&p)
+        return true
+      case .stealTime(let address):
+        stealRecord = address
+        publishSteal(&p)
+        return true
+      case nil: return false
+      }
+    }
+  }
+
+  // MARK: Exits
+
+  private enum Step {
+    case resume
+    case exit(ExitRecord, length: UInt8)
+    case preempted
+    case failed
+  }
+
+  /// Decode the GPR operand of a trapped MOV to or from a control
+  /// register from the decode-assist bytes. Nil when the bytes are not
+  /// exactly that instruction; decode assists are mandatory in this
+  /// profile, so inconsistency is machine corruption, not an emulation
+  /// fallback.
+  private func controlRegisterOperand() -> Int? {
+    var byteOffset = 0
+    func nextByte() -> UInt8? {
+      let byte = svmFetchedByte(UnsafeRawPointer(vmcb), UInt64(byteOffset))
+      byteOffset += 1
+      return byte
+    }
+    var rexB = false
+    while true {
+      guard let byte = nextByte() else { return nil }
+      if byte == 0x66 || byte == 0x67 { continue }
+      if byte >= 0x40 && byte <= 0x4f {
+        rexB = byte & 1 != 0
+        continue
+      }
+      guard byte == 0x0f else { return nil }
+      break
+    }
+    guard let second = nextByte(), second == 0x20 || second == 0x22,
+      let modrm = nextByte(), modrm >> 6 == 3
+    else { return nil }
+    return Int(modrm & 7) | (rexB ? 8 : 0)
+  }
+
+  /// A MOV CR4 or MOV CR8 exit (the only control registers intercepted).
+  private mutating func controlRegister(
+    write: Bool, _ bus: inout X64ApicBus, _ effect: (SVMGuestEffect) -> Void
+  ) -> Bool {
+    guard let operand = controlRegisterOperand() else { return false }
+    let cpu = configuration.index
+    if !write {
+      // CR8 read: the task priority's upper four bits.
+      setGpr(UInt64(operand), UInt64(bus.apics[cpu].taskPriority >> 4))
+      return true
+    }
+    let value = gpr(UInt64(operand))
+    // The exit code names the register: write CR4 is 0x14, write CR8 0x18.
+    switch qword(VMCB.exitCode) {
+    case 0x14:
+      // Every bit the write sets is one the machine offers; the processor
+      // itself refuses the architecturally reserved ones.
+      guard value & ~configuration.cr4Allowed == 0 else { return false }
+      put(VMCB.cr4, value)
+      return true
+    case 0x18:
+      guard value >> 4 == 0 else { return false }
+      let priority = UInt32(value) << 4
+      let result: X64ApicWrite? = bus.access(cpu: cpu) {
+        $0.mode == .x2apic
+          ? $0.writeMsr(0x808, value: UInt64(priority)) : $0.writePage(offset: 0x80, value: priority)
+      }
+      return result.map { apply($0, &bus, effect) } ?? true
+    default:
+      return false
+    }
+  }
+
+  /// A nested page fault: write-tracked memory the kernel resolves, the
+  /// APIC's page, a device access, or a faulting guest access the VMM owns.
+  private mutating func memory<P: SVMProcessor>(
+    qualification: UInt64, address: UInt64, _ p: inout P, _ bus: inout X64ApicBus,
+    _ effect: (SVMGuestEffect) -> Void
+  ) -> Step {
+    if p.resolve(violation: address, write: qualification & 2 != 0) {
+      return .resume
+    }
+    let fault = ExitRecord(
+      reason: .exception, address: address, width: 0, write: qualification & 2 != 0,
+      data: qword(VMCB.rip), registerIndex: 0)
+    // An instruction fetch is never a device access.
+    guard qualification & 4 == 0 else { return .exit(fault, length: 0) }
+    let cpu = configuration.index
+    let apic = bus.apics[cpu]
+    let local = apic.mode == .xapic && address >> 12 == X64LocalApicRegisters.defaultBase >> 12
+    let registers = self.registers
+    let vmcbPointer = UnsafeRawPointer(vmcb)
+    let decoded = X64MMIOAccess(
+      qualification: qualification, guestPhysicalAddress: address,
+      instructionLength: nil, longMode: long64,
+      defaultOperand16: !long64 && word(VMCB.cs + 2, as: UInt16.self) >> 10 & 1 == 0,
+      readGPR: { registers[Self.slot($0)] },
+      fetch: { svmFetchedByte(vmcbPointer, $0) },
+      registered: { local || p.isDevice(physical: $0, width: $1) })
+    guard let decoded else { return .exit(fault, length: 0) }
+    let record = decoded.exit(readGPR: { registers[Self.slot($0)] })
+    guard local else {
+      access = decoded
+      return .exit(record, length: UInt8(decoded.instructionLength))
+    }
+    // The in-kernel APIC answers its own page (HV-024). Its registers are
+    // 32 bits wide whatever the access width.
+    let offset = address & 0xfff
+    if record.write {
+      let result = bus.access(cpu: cpu) {
+        $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: record.data))
+      }
+      if let result { _ = apply(result, &bus, effect) }
+    } else {
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
+      decoded.completeLoad(UInt64(value)) { index, word in
+        registers[Self.slot(index)] = word
+      }
+    }
+    advance()
+    return .resume
+  }
+
+  /// The linear address of a string port operand: the flat ES or DS base
+  /// with the index register, truncated by the instruction's address size.
+  private func stringAddress(input: Bool) -> UInt64 {
+    // ES is the destination of INS, DS the source of OUTS. In 64-bit mode
+    // both bases are flat; the VMCB holds the architectural value either way.
+    let segment = input ? VMCB.es : VMCB.ds
+    let index = input ? registers[Self.slot(7)] : registers[Self.slot(6)]
+    return long64 ? index : (qword(segment + 8) &+ index) & 0xffff_ffff
+  }
+
+  private mutating func handle<P: SVMProcessor>(
+    _ p: inout P, _ bus: inout X64ApicBus, _ effect: (SVMGuestEffect) -> Void
+  ) -> Step {
+    let cpu = configuration.index
+    func plain(_ kind: GuestExit, _ address: UInt64 = 0) -> ExitRecord {
+      ExitRecord(reason: kind, address: address, width: 0, write: false, data: 0, registerIndex: 0)
+    }
+    let code = qword(VMCB.exitCode)
+    if code < 0x20 {
+      // A control-register intercept: reads and writes of CR8, writes of
+      // CR4. The exit code is the register with the direction in bit 4.
+      if controlRegister(write: code & 0x10 != 0, &bus, effect) {
+        advance()
+      } else {
+        protection()
+      }
+      return .resume
+    }
+    let info1 = qword(VMCB.exitInfo1)
+    let state = SVMExitState(
+      code: qword(VMCB.exitCode), info1: info1, info2: qword(VMCB.exitInfo2),
+      rax: rax, rcx: rcx, rdx: rdx,
+      stringAddress: stringAddress(input: info1 & 1 != 0),
+      interruptPending: interruptPending(now: p.timestamp(), bus: &bus))
+    switch svmExit(state, kernelHandles: Self.kernelHandles(msr:write:)) {
+    case .hostEvent:
+      return .preempted
+    case .failed:
+      return .failed
+    case .cpuid:
+      let host = p
+      let answer = cpuid.answer(
+        leaf: UInt32(truncatingIfNeeded: rax), subleaf: UInt32(truncatingIfNeeded: rcx),
+        cr4: qword(VMCB.cr4), xcr0: volatile.xcr0, host: { host.cpuid($0, $1) })
+      rax = UInt64(answer.eax)
+      registers[1] = UInt64(answer.ebx)
+      registers[2] = UInt64(answer.ecx)
+      rdx = UInt64(answer.edx)
+      advance()
+      return .resume
+    case .xsetbv:
+      let value = rdx << 32 | rax & 0xffff_ffff
+      let host = p
+      // Ring 0 only, register 0 only, a combination the processor accepts.
+      if rcx & 0xffff_ffff == 0, word(VMCB.cpl, as: UInt8.self) == 0,
+        cpuid.validExtendedControl(value, host: { host.cpuid($0, $1) })
+      {
+        volatile.xcr0 = value
+        advance()
+      } else {
+        protection()
+      }
+      return .resume
+    case .pauseLoop:
+      advance()
+      return .preempted
+    case .kernelRegister(let index, let write, let value):
+      if write {
+        if writeMsr(index, value, &p, &bus, effect) {
+          advance()
+        } else {
+          protection()
+        }
+      } else if let value = readMsr(index, &p, &bus) {
+        rax = value & 0xffff_ffff
+        rdx = value >> 32
+        advance()
+      } else {
+        protection()
+      }
+      return .resume
+    case .nestedFault(let qualification, let address):
+      return memory(qualification: qualification, address: address, &p, &bus, effect)
+    case .avicIncompleteIPI(_, _, _), .avicUnaccelerated(_, _, _):
+      // The AVIC page is not yet composed behind this run path; an AVIC
+      // exit in this configuration is evidence the hardware was given a
+      // backing page it cannot accelerate through the in-kernel model.
+      return .failed
+    case .exit(let record):
+      switch record.reason {
+      case .wait:
+        advance()
+        let apic = bus.apics[cpu]
+        if apic.deliverable != nil || apic.nmiPending || kicked {
+          kicked = false
+          return .resume
+        }
+        halted = true
+        return .exit(record, length: 0)
+      case .portIo:
+        portWidth = record.portIO?.width ?? 0
+        let length = UInt8(truncatingIfNeeded: qword(VMCB.nextRip) - qword(VMCB.rip))
+        return .exit(record, length: length)
+      case .hypercall:
+        switch x64ParavirtualCall(
+          rax: rax, rbx: registers[1], rcx: rcx, cpuCount: UInt64(configuration.cpuCount))
+        {
+        case .complete(let first, _): rax = first
+        case .kick(let target):
+          effect(.kick(cpu: Int(target)))
+          rax = 0
+        case .yield(let target):
+          effect(.yield(cpu: Int(target)))
+          rax = 0
+          advance()
+          return .preempted
+        default:
+          let length = UInt8(truncatingIfNeeded: qword(VMCB.nextRip) - qword(VMCB.rip))
+          return .exit(record, length: length)
+        }
+        advance()
+        return .resume
+      default:
+        // System-register exits owe their completion: the length is the
+        // trapped instruction's. Exceptions, shutdown and debug exits owe
+        // nothing, so their length never applies.
+        let length = UInt8(truncatingIfNeeded: qword(VMCB.nextRip) - qword(VMCB.rip))
+        return .exit(record, length: length)
+      }
+    }
+  }
+
+  /// Run the guest until an exit is owed to the VMM, the host needs the
+  /// CPU, or `slice` TSC ticks have passed. The caller armed the run
+  /// (`VirtualCpuState.begin`) and `bus` is the machine's.
+  public mutating func run<P: SVMProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, slice: UInt64, effect: (SVMGuestEffect) -> Void
+  ) -> SVMRunOutcome {
+    guard !failed else { return .failed }
+    if systemDirty {
+      loadSystem()
+      systemDirty = false
+    }
+    if blockingReset {
+      put(VMCB.interruptShadow, UInt8(0))
+      blockingReset = false
+    }
+    put(VMCB.rsp, registers[15])
+    put(VMCB.rip, pc)
+    put(VMCB.rflags, flags | 2)
+    put(VMCB.rax, registers[0])
+    switch completion.resume() {
+    case .incomplete: return .incomplete
+    case .enter: break
+    case .advance: advance()
+    case .load(let value, _):
+      if let access {
+        let registers = self.registers
+        access.completeLoad(value) { index, word in
+          registers[Self.slot(index)] = word
+        }
+      } else {
+        // IN: AL and AX keep the rest of RAX, EAX clears the upper half.
+        switch portWidth {
+        case 1: rax = rax & ~0xff | value & 0xff
+        case 2: rax = rax & ~0xffff | value & 0xffff
+        default: rax = value & 0xffff_ffff
+        }
+      }
+      advance()
+    }
+    access = nil
+    publishSteal(&p)
+    if halted {
+      // Whatever ended the halt, a kick that arrived during it is spent.
+      halted = false
+      kicked = false
+    }
+    if resumeHalted {
+      // A restored guest that was halted is halted still, unless something
+      // has arrived for it since.
+      resumeHalted = false
+      advanceTimer(p.timestamp(), &bus)
+      let apic = bus.apics[configuration.index]
+      if apic.deliverable == nil && !apic.nmiPending {
+        halted = true
+        let record = ExitRecord(
+          reason: .wait, address: 0, width: 0, write: false, data: 0, registerIndex: 0)
+        completion.exited(record, instructionLength: 0)
+        return .exit(record)
+      }
+    }
+    let start = p.timestamp()
+    var outcome = SVMRunOutcome.preempted
+    while true {
+      let now = p.timestamp()
+      let used = now &- start
+      guard used < slice else { break }
+      advanceTimer(now, &bus)
+      deliver(&bus)
+      put(VMCB.rax, registers[0])
+      guard p.enter(spills: registers + 1, state: &volatile) else {
+        failed = true
+        return .failed
+      }
+      registers[0] = qword(VMCB.rax)
+      registers[15] = qword(VMCB.rsp)
+      // The entry's event was delivered, or the exit interrupted its
+      // delivery and reports it in the exit-interrupt information: then it
+      // is delivered again, whatever the exit was.
+      event = 0
+      put(VMCB.eventInjection, UInt64(0))
+      let interrupted = qword(VMCB.exitInterruptInfo)
+      if interrupted >> 31 != 0 {
+        event = UInt32(truncatingIfNeeded: interrupted) | 1 << 31
+        if interrupted >> 11 & 1 != 0 {
+          eventError = UInt32(truncatingIfNeeded: interrupted >> 32)
+        }
+      }
+      let step = handle(&p, &bus, effect)
+      if case .resume = step { continue }
+      switch step {
+      case .exit(let record, let length):
+        completion.exited(record, instructionLength: length)
+        outcome = .exit(record)
+      case .failed:
+        failed = true
+        outcome = .failed
+      case .resume, .preempted: break
+      }
+      break
+    }
+    pc = qword(VMCB.rip)
+    flags = qword(VMCB.rflags)
+    systemStale = true
+    return outcome
+  }
+}
