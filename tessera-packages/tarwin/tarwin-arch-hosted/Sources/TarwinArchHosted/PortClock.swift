@@ -146,8 +146,16 @@ public struct HostClock: Sendable {
   private func nanos(_ ticks: UInt64) -> UInt64 {
     denominator.dividingFullWidth(ticks.multipliedFullWidth(by: numerator)).quotient
   }
+  /// Ticks of the host counter for a nanosecond deadline, rounded up: a
+  /// truncating conversion names a tick up to one tick before the requested
+  /// instant (about 42 nanoseconds at the 125/3 timebase), which would let a
+  /// timer fire ahead of its deadline. The ceiling never does, and every
+  /// rearm converts an exact nanosecond deadline again, so rounding up costs
+  /// no drift. Saturates at the largest tick rather than overflowing.
   func ticks(_ ns: UInt64) -> UInt64 {
-    numerator.dividingFullWidth(ns.multipliedFullWidth(by: denominator)).quotient
+    let division = numerator.dividingFullWidth(ns.multipliedFullWidth(by: denominator))
+    guard division.remainder != 0, division.quotient < .max else { return division.quotient }
+    return division.quotient + 1
   }
 }
 #endif

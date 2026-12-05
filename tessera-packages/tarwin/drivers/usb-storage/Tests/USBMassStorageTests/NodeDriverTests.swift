@@ -483,6 +483,38 @@ final class NodeDriverTests: XCTestCase {
     XCTAssertEqual(Array(side.grants.buffer), pattern)
   }
 
+  func testMultiLUNUASDeviceServesEachUnitsOwnMedium() async throws {
+    let device = SimulatedUASStorage(
+      speed: .superSpeed, maximumLUN: 2, servedLUNs: [0, 2])
+    let bench = try Bench(device: device, port: 3)
+    guard case .success = await bench.start() else {
+      return XCTFail("driver did not start on multi-LUN UAS")
+    }
+    XCTAssertEqual(bench.environment.registrations.map(\.unit), [0, 2])
+
+    let first = [UInt8](repeating: 0x1d, count: 512)
+    let second = [UInt8](repeating: 0xe2, count: 512)
+    let side0 = try XCTUnwrap(bench.environment.kernels[0])
+    let side2 = try XCTUnwrap(bench.environment.kernels[2])
+    _ = side0.grants.prepare(512, write: true)
+    first.withUnsafeBytes { bytes in side0.grants.buffer.copyMemory(from: bytes) }
+    XCTAssertEqual(try bench.request(unit: 0, op: .write, lba: 1, blocks: 1, write: true).status, .ok)
+    _ = side2.grants.prepare(512, write: true)
+    second.withUnsafeBytes { bytes in side2.grants.buffer.copyMemory(from: bytes) }
+    XCTAssertEqual(try bench.request(unit: 2, op: .write, lba: 1, blocks: 1, write: true).status, .ok)
+
+    // The same address on each unit reads its own medium back. A channel
+    // that forgets the unit number makes the first read return the second
+    // unit's bytes instead.
+    side0.grants.data.initializeMemory(as: UInt8.self, repeating: 0)
+    XCTAssertEqual(try bench.request(unit: 0, op: .read, lba: 1, blocks: 1).status, .ok)
+    XCTAssertEqual(Array(side0.grants.buffer), first)
+    side2.grants.data.initializeMemory(as: UInt8.self, repeating: 0)
+    XCTAssertEqual(try bench.request(unit: 2, op: .read, lba: 1, blocks: 1).status, .ok)
+    XCTAssertEqual(Array(side2.grants.buffer), second)
+    XCTAssertEqual(device.protocolErrors, [])
+  }
+
   func testUnservicedDeviceFailsStart() async throws {
     // A device whose transport never answers: block the model's clock by
     // never turning the bus. The scan's commands time out inside their

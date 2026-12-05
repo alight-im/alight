@@ -129,6 +129,9 @@ public final class HostEventQueue: @unchecked Sendable {
     }
     lock.lock()
     defer { lock.unlock() }
+    // One timebase capture for the whole batch: reading it is a host
+    // operation and its result cannot change within a process.
+    let clock = HostClock()
     var output: [HostEvent] = []
     for event in events.prefix(Int(count)) {
       let token = HostEventToken(rawValue: UInt64(UInt(bitPattern: event.udata)))
@@ -136,12 +139,12 @@ public final class HostEventQueue: @unchecked Sendable {
       if event.flags & UInt16(EV_ERROR) != 0 { throw HostError("kevent event", code: Int32(event.data)) }
       var data = Int64(event.data)
       if var timer = repeats[token] {
-        let now = HostClock().absoluteNanos()
+        let now = clock.absoluteNanos()
         let elapsed = now >= timer.deadline ? (now - timer.deadline) / timer.interval : 0
         let (count, countOverflow) = elapsed.addingReportingOverflow(1)
         let (advance, advanceOverflow) = count.multipliedReportingOverflow(by: timer.interval)
         let (deadline, deadlineOverflow) = timer.deadline.addingReportingOverflow(advance)
-        let ticks = HostClock().ticks(deadline)
+        let ticks = clock.ticks(deadline)
         guard !countOverflow, !advanceOverflow, !deadlineOverflow, ticks <= UInt64(Int.max) else {
           remove(token, entry)
           throw HostError("repeat timer overflow", code: EOVERFLOW)
