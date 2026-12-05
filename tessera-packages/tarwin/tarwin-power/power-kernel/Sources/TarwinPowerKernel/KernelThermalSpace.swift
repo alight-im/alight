@@ -15,6 +15,7 @@ public struct KernelThermalState: ~Copyable {
   var evaluatedAt: UInt64 = 0
   var lastPropagation: ThermalPropagationRound?
   var lastPressurePublication: ThermalPressurePublication?
+  var lastPowerPageRevision: KernelThermalPowerPageRevision?
   public init(zones: consuming ThermalZones, polls: consuming ThermalPoll) {
     self.zones = zones
     self.polls = polls
@@ -28,6 +29,24 @@ public struct ThermalStateInForce: Equatable {
   public let evaluatedAt: UInt64
 }
 
+/// What one propagated evaluation did to the process-visible PowerInfo
+/// page. `published` is false when the page had no valid service baseline
+/// yet (or the writer otherwise refused the revision); the thermal state is
+/// still enforced and the refusal changes nothing on the page.
+public struct KernelThermalPowerPageRevision: Equatable {
+  public let band: ThermalBand
+  public let cpuThrottle: UInt32
+  public let at: UInt64
+  public let published: Bool
+
+  public init(band: ThermalBand, cpuThrottle: UInt32, at: UInt64, published: Bool) {
+    self.band = band
+    self.cpuThrottle = cpuThrottle
+    self.at = at
+    self.published = published
+  }
+}
+
 /// One bounded firmware-poll pass, the evaluation after its samples, and the
 /// deadline the composition programs its thermal timer for next.
 public struct KernelThermalPollOutcome: Equatable {
@@ -39,17 +58,22 @@ public struct KernelThermalPollOutcome: Equatable {
   /// What the visible evaluation did to the pinned pressure fan-out; nil
   /// when the composition has not pinned one.
   public let pressurePublication: ThermalPressurePublication?
+  /// What the enforced evaluation did to the pinned PowerInfo page; nil
+  /// when the composition has not pinned one.
+  public let powerPageRevision: KernelThermalPowerPageRevision?
   public let nextDue: UInt64?
 
   public init(
     batch: ThermalPollBatch, evaluation: ThermalZoneEvaluation,
     propagation: ThermalPropagationRound, nextDue: UInt64?,
-    pressurePublication: ThermalPressurePublication? = nil
+    pressurePublication: ThermalPressurePublication? = nil,
+    powerPageRevision: KernelThermalPowerPageRevision? = nil
   ) {
     self.batch = batch
     self.evaluation = evaluation
     self.propagation = propagation
     self.pressurePublication = pressurePublication
+    self.powerPageRevision = powerPageRevision
     self.nextDue = nextDue
   }
 }
@@ -85,6 +109,7 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   private let state: UnsafeMutablePointer<KernelThermalState>
   private let propagation: UnsafeMutablePointer<ThermalPropagationTable>
   private let pressure: UnsafeMutablePointer<ThermalPressureBroadcaster>?
+  private let powerPage: UnsafePointer<KernelPowerPage>?
   private let lock = KernelSpinLock()
   private let pressureLock = KernelSpinLock()
   /// What firmware says the machine is: skin zones count on a handheld.
@@ -97,16 +122,21 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   /// supplied, is the pinned System-channel pressure fan-out. It has its own
   /// lock so channel delivery never runs under the thermal lock; publication
   /// takes the thermal lock outside the pressure lock, and no path takes them
-  /// in the opposite order.
+  /// in the opposite order. `powerPage`, when supplied, is the pinned owner
+  /// of the PowerInfo page's serialized writer; its leaf lock is inside the
+  /// thermal lock, so one evaluation's enforcement, page revision and
+  /// pressure publication cannot be reordered.
   // Invariant: The caller's promise above, taken once.
   public init(
     state: UnsafeMutablePointer<KernelThermalState>, form: MachineForm,
     propagation: UnsafeMutablePointer<ThermalPropagationTable>,
-    pressure: UnsafeMutablePointer<ThermalPressureBroadcaster>? = nil
+    pressure: UnsafeMutablePointer<ThermalPressureBroadcaster>? = nil,
+    powerPage: UnsafePointer<KernelPowerPage>? = nil
   ) {
     unsafe self.state = state
     unsafe self.propagation = propagation
     unsafe self.pressure = pressure
+    unsafe self.powerPage = powerPage
     self.form = form
   }
 
@@ -373,6 +403,39 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     return publication
   }
 
+  /// The newest PowerInfo revision, nil before the first evaluation or
+  /// when no page is pinned.
+  // Invariant: As for `withZoneTable`.
+  public var powerPageRevision: KernelThermalPowerPageRevision? {
+    lock.lock()
+    let revision = unsafe state.pointee.lastPowerPageRevision
+    lock.unlock()
+    return revision
+  }
+
+  /// Revise the PowerInfo page for one enforced evaluation. The machine
+  /// chooses the machine-wide throttle from the completed propagation
+  /// table; the thermal space does not invent a cluster weighting. The page
+  /// hook is the same `powerInfoPublished` publication signal the service's
+  /// baseline uses, and it runs inside the page's leaf lock inside the
+  /// thermal lock. A missing baseline makes `published` false but leaves
+  /// enforcement and subscriber publication intact.
+  // Invariant: The caller holds `lock`; `powerPage` is pinned.
+  private func revisePowerPage<M: PowerCallMachine>(
+    _ evaluation: ThermalZoneEvaluation, round: ThermalPropagationRound,
+    at now: UInt64, machine: M
+  ) -> KernelThermalPowerPageRevision? {
+    guard let powerPage = unsafe powerPage else { return nil }
+    let chosen = unsafe machine.powerThermalCPUThrottle(
+      round: round, decisions: UnsafePointer(propagation))
+    let throttle = min(chosen, 100)
+    let band = thermalVisibleBand(evaluation)
+    let published = unsafe powerPage.pointee.reviseThermal(
+      band, cpuThrottle: throttle, at: now, notify: { machine.powerInfoPublished() })
+    return KernelThermalPowerPageRevision(
+      band: band, cpuThrottle: throttle, at: now, published: published)
+  }
+
   /// Run one stored evaluation through the pinned machine-wide propagation
   /// table. The table itself guarantees the §26.4 order at machine scope:
   /// every cluster's frequency ceiling is committed before any cluster's
@@ -419,14 +482,16 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     }
     let evaluation = evaluateInForce(now: now)
     let round = propagateInForce(evaluation, machine: machine)
+    let revision = revisePowerPage(evaluation, round: round, at: now, machine: machine)
     let publication = publishPressure(evaluation, evaluatedAt: now)
     unsafe state.pointee.lastPropagation = round
+    unsafe state.pointee.lastPowerPageRevision = revision
     unsafe state.pointee.lastPressurePublication = publication
     let nextDue = unsafe state.pointee.polls.nextDue
     lock.unlock()
     return KernelThermalPollOutcome(
       batch: batch, evaluation: evaluation, propagation: round, nextDue: nextDue,
-      pressurePublication: publication)
+      pressurePublication: publication, powerPageRevision: revision)
   }
 
   /// Evaluate every zone at `now` for this machine's form and keep the answer
@@ -450,7 +515,10 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   {
     lock.lock()
     let evaluation = evaluateInForce(now: now)
-    unsafe state.pointee.lastPropagation = propagateInForce(evaluation, machine: machine)
+    let round = propagateInForce(evaluation, machine: machine)
+    unsafe state.pointee.lastPropagation = round
+    unsafe state.pointee.lastPowerPageRevision = revisePowerPage(
+      evaluation, round: round, at: now, machine: machine)
     unsafe state.pointee.lastPressurePublication = publishPressure(evaluation, evaluatedAt: now)
     lock.unlock()
     return evaluation

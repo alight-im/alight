@@ -84,6 +84,7 @@ Implemented suites so far:
 | `power.connected-standby` | Connected-standby admission, maintenance wake handling and return to Running over the same production suspend path |
 | `power.wake` | Wake-source ownership and authority, fixed network-pattern validation, sleep arming rollback and deferred process teardown |
 | `power.thermal` | Thermal-zone band selection, fail-closed frequency actuation, escalation allowances and scheduler-class protection |
+| `device.interrupts` | Production enumeration, MSI and MSI-X programming and activation over the hosted hierarchy: exact remapped delivery on the target CPU, pending while masked, substituted-message refusal and level-pin in-service masking |
 | `trace.monotonic` | Concurrent per-CPU ring publication through production `KernelTraceRings` on hosted virtual CPUs, machine-clock bounded ordering, stale-reading clamping, cross-CPU emission order and producer refusal of older records |
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog

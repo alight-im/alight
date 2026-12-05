@@ -383,6 +383,56 @@ run_embedded_script "$root/tarwin-panic/recovery/check-kernel-profile.sh" aarch6
 run_embedded_script "$root/tarwin-device/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-gpu/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-hv/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+
+# The loader-core, power-profile and security embedded compile gates: each
+# script compiles its package's production sources as Embedded Swift for all
+# three kernel targets in one pass, proving the hot boundaries carry no
+# implicit allocation or host-runtime dependency. They are compile-time
+# kernel evidence of the same family as the kernel-profile gates above, so
+# each gates on all three embedded targets. The power profiles compile the
+# cold boot-time firmware interpretation and policy machinery through nice;
+# the loader core additionally proves the complete loader module with one
+# concrete use of every generic piece of the core.
+run_embedded_script "$root/tarwin-loader/check-loader-core-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-security/check-crypto-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-security/check-keys-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-security/check-revocation-wire-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-security/check-security-core-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+if have nice; then
+    run_embedded_script "$root/tarwin-power/check-acpi-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/check-calls-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/check-devices-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/check-energy-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/check-firmware-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/check-policy-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+else
+    echo "power embedded profile gates: not run on this host (nice is not on PATH)" >&2
+fi
+
+# The speculation-index and stack-protector gates inspect the compiled
+# security objects with the LLVM binutils: the first reads symbols and
+# disassembly through llvm-nm and llvm-objdump on PATH, the second links
+# with the ld.lld and reads with the llvm-nm beside the compiler. Both
+# resolve through the embedded toolchain shims of run_script_embedded, so a
+# host whose toolchain carries no LLVM companions reports the gates as
+# machine-local absence instead of failing the kernel property under test.
+security_object_tools=yes
+for tool in llvm-nm llvm-objdump; do
+    if ! llvm_tool "$tool"; then
+        security_object_tools=
+    fi
+done
+if [ -n "$security_object_tools" ]; then
+    run_embedded_script "$root/tarwin-security/check-speculation-index-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+else
+    echo "speculation-index embedded gate: not run on this host (llvm-nm or llvm-objdump is not available)" >&2
+fi
+if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
+    run_embedded_script "$root/tarwin-security/check-stack-protector-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+else
+    echo "stack-protector embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)" >&2
+fi
+
 entry_assembly_tools=yes
 for tool in clang llvm-nm llvm-objdump; do
     if ! llvm_tool "$tool"; then

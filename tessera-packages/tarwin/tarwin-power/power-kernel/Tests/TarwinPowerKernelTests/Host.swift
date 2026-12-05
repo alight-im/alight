@@ -332,7 +332,8 @@ final class Host: @unchecked Sendable {
     }
     thermal.initialize(
       to: KernelThermalSpace(
-        state: zones, form: form, propagation: thermalPropagation, pressure: pressurePointer))
+        state: zones, form: form, propagation: thermalPropagation, pressure: pressurePointer,
+        powerPage: UnsafePointer(powerPage)))
 
     let allowanceSlots = slab(PollingAllowanceSlot.self, cpus)
     allowanceSlots.initialize(repeating: PollingAllowanceSlot())
@@ -761,6 +762,15 @@ final class Host: @unchecked Sendable {
           $0.thermalEnforcements[cluster] = decision
         }
       }
+    }
+    func powerThermalCPUThrottle(
+      round: ThermalPropagationRound, decisions: UnsafePointer<ThermalPropagationTable>
+    ) -> UInt32 {
+      var throttle: UInt32 = 0
+      unsafe decisions.pointee.forEachTarget { target in
+        if let decision = target.latest { throttle = max(throttle, decision.cpuThrottlePercent) }
+      }
+      return throttle
     }
     func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int? {
       host.record {

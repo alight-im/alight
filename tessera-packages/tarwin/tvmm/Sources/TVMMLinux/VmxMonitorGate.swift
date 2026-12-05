@@ -17,6 +17,23 @@ import TarwinSyscall
 // The monitor holds one machine for its whole life and never closes a
 // vCPU: a gate serves one guest.
 
+/// One simultaneous host sample of physical time and the x86 time-stamp
+/// counter. `realtime` is the host realtime clock when the host can pair it
+/// with the same counter instant; `monotonic` is the machine's monotonic
+/// clock at that instant. A sample is exact only when the host kernel makes
+/// the pair itself; user space never approximates one by sampling twice.
+public struct TvmmHostClockSample: Equatable, Sendable {
+  public let realtime: UInt64?
+  public let monotonic: UInt64
+  public let counterCycles: UInt64
+
+  public init(realtime: UInt64?, monotonic: UInt64, counterCycles: UInt64) {
+    self.realtime = realtime
+    self.monotonic = monotonic
+    self.counterCycles = counterCycles
+  }
+}
+
 /// What a host embedder needs beside the calls: guest memory objects and
 /// the release of handles.
 public protocol TvmmHostGate: TvmmCallGate {
@@ -53,10 +70,20 @@ public protocol TvmmHostGate: TvmmCallGate {
   /// Have a range of the memory object be zero-filled memory of its own
   /// again, whatever it showed.
   func showNothing(inMemory handle: UInt64, offset: UInt64, length: UInt64) -> Bool
+  /// Whether a machine of this host can sample physical time and the x86
+  /// time-stamp counter at one instant. The composition advertises the
+  /// cross-timestamp capability only when this is true.
+  var offersCounterClockSamples: Bool { get }
+  /// One simultaneous physical-time/counter sample of `machine`, or nil
+  /// when this host cannot make one exactly. The machine handle is the
+  /// hypervisor object created by the same gate.
+  func counterClockSample(machine handle: UInt64) -> TvmmHostClockSample?
 }
 
 extension TvmmHostGate {
   public var showsFiles: Bool { false }
+  public var offersCounterClockSamples: Bool { false }
+  public func counterClockSample(machine handle: UInt64) -> TvmmHostClockSample? { nil }
   public func show(
     file descriptor: Int32, fileOffset: UInt64, writable: Bool, inMemory handle: UInt64,
     offset: UInt64, length: UInt64

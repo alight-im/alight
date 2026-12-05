@@ -135,6 +135,20 @@ public protocol PowerCallMachine: CallMachine {
   /// the earlier frequency step could not be enforced; that escalation is
   /// part of §26.4's ordered protection, not a new thermal state.
   func powerThermalEnforce(cluster: UInt32, decision: ThermalPressureDecision)
+  /// Choose the machine-wide CPU throttle processes see for one completed
+  /// propagation round, as a percentage in 0...100. `decisions` is the
+  /// pinned propagation table, borrowed only for this call under the thermal
+  /// lock: the implementation may inspect every cluster's latest decision
+  /// and its own topology weights, must not mutate or retain the table, and
+  /// must not reenter the thermal space. The choice is the composition's
+  /// because only it knows how the machine's clusters are weighted; the
+  /// thermal space publishes exactly that machine-wide answer after
+  /// enforcement, never a per-cluster value invented here. An answer above
+  /// 100 is composition evidence outside the ABI and is published as 100,
+  /// the fail-closed end of the range.
+  func powerThermalCPUThrottle(
+    round: ThermalPropagationRound, decisions: UnsafePointer<ThermalPropagationTable>
+  ) -> UInt32
   /// Read the current temperature of one firmware thermal zone, in
   /// millidegrees Celsius, or nil when its sensor is unavailable. `zone` is
   /// the registry identifier answered by `registerFirmwareZone` and `owner`

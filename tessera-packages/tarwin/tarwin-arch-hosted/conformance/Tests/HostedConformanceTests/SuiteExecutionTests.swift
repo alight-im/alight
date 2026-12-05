@@ -444,6 +444,16 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.rows.contains { $0 == "power-behavior\tthermal-policy\tcompleted-passed" })
   }
 
+  func testInterruptDeliveryHolds() {
+    let result = run("device.interrupts")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "interrupt delivery wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-behavior\tinterrupt-delivery\tcompleted-passed"
+      })
+  }
+
   func testTraceMonotonicOrderingHolds() {
     let result = run("trace.monotonic")
     XCTAssertEqual(
