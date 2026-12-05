@@ -68,7 +68,7 @@ final class LifecyclePolicyProjectionTests: XCTestCase {
         let slot = (index * 16 + 3) % 16_384
         keys.append(UInt64(0x30_0000 + slot * 131))
       }
-      measure {
+      measureKernelOperations {
         var sum: UInt8 = 0
         for key in keys { sum &+= projection.policy(forProcess: key)?.ioRank ?? 0 }
         XCTAssertNotEqual(sum, UInt8.max)

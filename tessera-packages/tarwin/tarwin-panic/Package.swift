@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinPanic",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS("26.0")],
   products: [
     .library(name: "TarwinPanic", targets: ["TarwinPanic"]),
     // The linked kernel's panic entries. It needs the composition's

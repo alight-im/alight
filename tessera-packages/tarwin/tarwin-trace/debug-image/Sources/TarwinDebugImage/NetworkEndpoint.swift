@@ -77,6 +77,15 @@ public struct DebugNetworkEndpoint: ~Copyable {
     phase == .established || phase == .closeWait || phase == .lastAck
   }
 
+  /// Forget any connection or half-finished handshake without emitting another
+  /// frame. The device composition uses this when the polled NIC itself has
+  /// failed: no TCP reset can be trusted to reach the peer, and keeping local
+  /// sequence state would make a later connection inherit a broken byte stream.
+  /// Retransmission storage is erased with the connection state.
+  public mutating func discardConnection() {
+    resetState()
+  }
+
   /// True while a sequence-consuming TCP segment waits for its ACK.
   public var outputInFlight: Bool { hasInFlight }
 

@@ -47,9 +47,47 @@ public enum TimerTolerance: Equatable {
 
 /// Kernel-private cancellation key, never a process handle. Use a fresh
 /// nonzero queue identity on every initialization, including after teardown.
-public struct TimerKey {
+public struct TimerKey: Equatable, Sendable {
   fileprivate let owner, generation: UInt64
   fileprivate let index: Int
+}
+
+/// The complete pending arming of one timer, exported for migration to
+/// another queue of exactly the same clock and binding. `deadline` and
+/// `windowEnd` are nanoseconds on that clock; `windowEnd - deadline` is the
+/// already-applied coalescing width. A zero period is a one-shot timer. The
+/// source key is evidence for the owner's key remapping; it is never valid
+/// in the destination queue.
+public struct TimerMigration: Equatable, Sendable {
+  public let key: TimerKey
+  public let cookie, deadline, windowEnd, period: UInt64
+  public let wakeSource: Bool
+
+  @_semantics("tarwin.context.any")
+  init(validKey key: TimerKey, cookie: UInt64, deadline: UInt64, windowEnd: UInt64,
+    period: UInt64, wakeSource: Bool
+  ) {
+    self.key = key
+    self.cookie = cookie
+    self.deadline = deadline
+    self.windowEnd = windowEnd
+    self.period = period
+    self.wakeSource = wakeSource
+  }
+
+  /// Validate a migration record copied through fixed storage. Queues are
+  /// the ordinary producers of these records; validation here makes a torn
+  /// or hand-built record unusable rather than a malformed timer.
+  @_semantics("tarwin.context.any")
+  public init?(
+    key: TimerKey, cookie: UInt64, deadline: UInt64, windowEnd: UInt64,
+    period: UInt64, wakeSource: Bool
+  ) {
+    guard cookie != 0, windowEnd >= deadline else { return nil }
+    self.init(
+      validKey: key, cookie: cookie, deadline: deadline, windowEnd: windowEnd,
+      period: period, wakeSource: wakeSource)
+  }
 }
 
 /// Backing for three indexed binary heaps over the same armed one-shot and
@@ -505,6 +543,93 @@ public struct OneShotTimers: ~Copyable {
     guard owns(key) else { return false }
     remove(key.index)
     return true
+  }
+
+  // Invariant: as `takeExpiration`; `i` is a live slot index whose fields
+  // have not yet been cleared.
+  @_semantics("tarwin.context.any")
+  private func migration(of i: Int) -> TimerMigration {
+    unsafe TimerMigration(
+      validKey: TimerKey(owner: owner, generation: slots[i].generation, index: i),
+      cookie: slots[i].cookie, deadline: slots[i].deadline, windowEnd: slots[i].latest,
+      period: slots[i].period, wakeSource: slots[i].wakeSource)
+  }
+
+  /// The earliest-deadline timer's complete pending arming, without removing
+  /// it. Migration uses this as a preflight record: under the serialization
+  /// that both queues require, the following destructive export observes
+  /// exactly this slot.
+  // Invariant: as `takeExpiration`; heap position zero is live whenever
+  // `count` is nonzero.
+  @_semantics("tarwin.context.any")
+  public func peekEarliestForMigration() -> TimerMigration? {
+    guard count > 0 else { return nil }
+    return migration(of: at(0, false))
+  }
+
+  /// Remove and return the earliest-deadline timer's complete pending
+  /// arming. The caller must already have proved that the destination can
+  /// accept the record (`canAcceptMigration`) and must arm it before
+  /// dropping the serialization joining both queues. Due timers are exported
+  /// exactly like future timers: migration is ownership movement, never
+  /// delivery, so an overdue deadline remains overdue in the destination.
+  // Invariant: as `takeExpiration`; heap position zero is live whenever
+  // `count` is nonzero.
+  @_semantics("tarwin.context.any")
+  public mutating func takeEarliestForMigration() -> TimerMigration? {
+    guard count > 0 else { return nil }
+    let i = at(0, false)
+    let record = migration(of: i)
+    remove(i)
+    return record
+  }
+
+  /// Whether this queue can accept `migration` from `source` right now.
+  /// Migration never reinterprets a clock: both queues must have the same
+  /// clock domain and the same CPU-clock binding. The destination must have
+  /// a free slot and generation, and a wake-marked timer may move only into
+  /// a wake-capable queue. When the caller holds the serialization joining
+  /// both queues, a true answer means the immediately following export and
+  /// `armMigrated` cannot fail for queue-state reasons.
+  // Invariant: reads only the two queues' immutable bindings and their
+  // serialized generation/free/wake-capability state.
+  @_semantics("tarwin.context.any")
+  public func canAcceptMigration(
+    _ migration: TimerMigration, from source: borrowing OneShotTimers
+  ) -> Bool {
+    domain == source.domain && clockBinding == source.clockBinding
+      && free >= 0 && nextGeneration != 0
+      && (!migration.wakeSource || wakesSystem)
+  }
+
+  /// Insert an exported timer with its exact existing deadline, window end,
+  /// period, cookie and wake mark. No slack is recomputed: migration must
+  /// neither tighten nor loosen a window the timer already had, and periodic
+  /// catch-up must continue from exactly the same phase. The returned key is
+  /// new because queue ownership and slot generations are local; the timer
+  /// object owner replaces its stored key atomically under its own rules.
+  // Invariant: as `arm`. The exact fields are copied only after
+  // `canAcceptMigration` proves the two queues' clock meanings agree.
+  @_semantics("tarwin.context.any")
+  public mutating func armMigrated(
+    _ migration: TimerMigration, from source: borrowing OneShotTimers
+  ) -> TimerKey? {
+    guard canAcceptMigration(migration, from: source) else { return nil }
+    let i = free
+    free = unsafe slots[i].next
+    unsafe slots[i].deadline = migration.deadline
+    unsafe slots[i].latest = migration.windowEnd
+    unsafe slots[i].cookie = migration.cookie
+    unsafe slots[i].generation = nextGeneration
+    unsafe slots[i].period = migration.period
+    unsafe slots[i].wakeSource = migration.wakeSource
+    let key = TimerKey(owner: owner, generation: nextGeneration, index: i)
+    nextGeneration &+= 1 // zero permanently closes this queue to new timers
+    repair(i, from: count, size: count + 1, end: false)
+    repair(i, from: count, size: count + 1, end: true)
+    count += 1
+    if unsafe slots[i].wakeSource { insertWake(i) }
+    return key
   }
 
   /// Visit the kernel-object cookie of every occupied slot exactly once.

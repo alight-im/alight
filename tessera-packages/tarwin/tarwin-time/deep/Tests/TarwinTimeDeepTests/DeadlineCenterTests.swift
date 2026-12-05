@@ -226,11 +226,13 @@ final class DeepDeadlineCenterTests: XCTestCase {
         keys.append(key)
       }
       var generation = UInt64(0)
-      measure {
-        for i in 0..<1_024 {
-          generation &+= 1
-          XCTAssertTrue(center.publish(
-            keys[i], windowEnd: 1_000_000 + generation * 31 + UInt64((i * 19) % 97)))
+      withUnsafeMutablePointer(to: &center) { centerPointer in
+        measure {
+          for i in 0..<1_024 {
+            generation &+= 1
+            XCTAssertTrue(centerPointer.pointee.publish(
+              keys[i], windowEnd: 1_000_000 + generation * 31 + UInt64((i * 19) % 97)))
+          }
         }
       }
       XCTAssertEqual(center.count, 1_024)
@@ -253,9 +255,11 @@ final class DeepDeadlineCenterTests: XCTestCase {
       }
       let now = SystemTime(monotonic: 0, boot: 0, utc: nil)
       var observed = UInt64(0)
-      measure {
-        for _ in 0..<1_024 {
-          observed &+= center.next(at: now)?.boot ?? 0
+      withUnsafeMutablePointer(to: &center) { centerPointer in
+        measure {
+          for _ in 0..<1_024 {
+            observed &+= centerPointer.pointee.next(at: now)?.boot ?? 0
+          }
         }
       }
       XCTAssertNotEqual(observed, 0)

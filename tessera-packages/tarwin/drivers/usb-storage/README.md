@@ -18,7 +18,7 @@ controller error it stops submitting. Only the domain owner can retire pins
 after stopping DMA and draining the IOMMU. A failed halt is not a drain.
 Stopping before cold-controller acceptance never writes its registers; an
 absent function or controller fault is not accepted as a halt acknowledgement.
-Hubs, low/high/super speed UHCI scheduling, UAS and multi-device enumeration are
+Hubs, low/high/super speed UHCI scheduling and multi-device enumeration are
 outside this legacy bus driver.
 
 `XHCIStoragePipes` carries the same Bulk-Only transport through the xHCI USB
@@ -27,6 +27,21 @@ control and bulk transfers on one serialized caller, preserves stall prefixes
 and endpoint-halt recovery, and maps removal of the slot to a detached
 transport. It is not the asynchronous ring transport of the final user-space
 class driver.
+
+`XHCIUASTransport` carries the same serialized SCSI command contract over USB
+Attached SCSI (mass-storage subclass 6, protocol 0x62). `UASInterface` reads
+pipe-usage descriptors from the raw configuration and requires separate bulk
+command, status, data-in and data-out pipes with the directions the UAS
+specification assigns. The transport queues a status transfer before the
+command IU, honors READ_READY and WRITE_READY rather than assuming Bulk-Only's
+fixed phase order, validates tags and status information units, preserves the
+sense bytes a status IU carries for media-change and unit-attention decisions,
+and never replays an ambiguous write. At SuperSpeed it enables matching xHCI stream sets
+on the status and data pipes and uses the command tag as the stream; at USB 2
+speeds the same serialized contract uses stream zero. Transport recovery cancels
+the active pipes, performs a UAS logical-unit reset and clears endpoint halts;
+failure of that recovery detaches the transport. Concurrent multi-LUN or
+multi-command queueing remains outside this boot transport.
 
 `USBDisk` probes a LUN and its geometry. It supports read/write (10 and 16),
 SYNCHRONIZE CACHE, and FUA only if reported. It never retries an ambiguous
@@ -55,8 +70,9 @@ swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(com
 ```
 
 The package test checks CBW/CSW framing, stalls, media changes and bad grants,
-runs a Bulk-Only disk through the real xHCI core on the register-level
-simulated controller, then uses a QEMU UHCI controller and USB disk for scatter
+runs Bulk-Only and UAS disks through the real xHCI core on the register-level
+simulated controller, including SuperSpeed UAS streams and high-speed
+stream-less operation, then uses a QEMU UHCI controller and USB disk for scatter
 I/O through the block rings and completion port. The separate q35 check uses translated
 private pages, verifies with qemu-img that only the requested 4 KiB cluster
 was deallocated in a fully allocated qcow2 image, compares the complete

@@ -60,6 +60,11 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   var footprintViolationQueued = false
   var footprintViolationGeneration: UInt32 = 0
   var nextFootprintViolation = -1
+  /// Termination cleanup is an exactly-once publication edge. The record is
+  /// not recycled while this entry is queued, so the fixed slot itself is the
+  /// death notice's ownership storage and no recycled process can inherit it.
+  var terminationQueued = false
+  var nextTermination = -1
   var nextFree = -1
   public var treeLink = IntrusiveTreeLink()
   public var treeKey: UInt64 { koid }
@@ -132,6 +137,16 @@ public struct LifecycleStandingDrain: Equatable, Sendable {
   public init() {}
 }
 
+/// The bounded result of one death-publication pass. Every popped entry is a
+/// removal publication: removal from a policy projection cannot fail because
+/// the projection is level state keyed by a never-reused process koid.
+public struct LifecycleTerminationDrain: Equatable, Sendable {
+  public var popped: Int = 0
+  public var remaining = false
+
+  public init() {}
+}
+
 /// The bounded result of one job-footprint enforcement pass. `resolved` means
 /// current job accounting accepted the footprint when retried (another process
 /// may have exited or the footprint may have shrunk); `terminationRequested`
@@ -172,6 +187,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   private var freeHead = -1
   var standingHead = -1
   var footprintViolationHead = -1
+  private var terminationHead = -1
+  private var terminationTail = -1
   private let liveCount = Atomic<Int>(0)
 
   /// `memory`, `pressure`, `records` and the node buffers are pinned for
@@ -246,6 +263,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let footprintViolationQueued = unsafe records[slot].footprintViolationQueued
     let footprintViolationGeneration = unsafe records[slot].footprintViolationGeneration
     let nextFootprintViolation = unsafe records[slot].nextFootprintViolation
+    // Unlike standing or footprint level state, an exact death notice owns
+    // the record itself: recycling is blocked until publication pops it, so
+    // no queued termination chain entry can reach this recycling path.
     unsafe records[slot].state = LifecycleProcessRecord.free
     unsafe records[slot].koid = 0
     unsafe records[slot].process = 0
@@ -628,6 +648,61 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return nil
   }
 
+  /// Pop one termination-publication entry. The slot cannot have been
+  /// recycled while queued, so its koid is still the exact dead process's
+  /// identity. Publication is infallible level-state removal, therefore the
+  /// entry is retired at the pop; when it was the last outstanding teardown
+  /// half the fixed record is recycled here.
+  @_semantics("tarwin.context.any")
+  mutating func takeTermination() -> (koid: UInt64, token: LifecycleProcessToken)? {
+    gate.lock()
+    while terminationHead != -1 {
+      let slot = terminationHead
+      terminationHead = unsafe records[slot].nextTermination
+      if terminationHead == -1 { terminationTail = -1 }
+      guard unsafe records[slot].terminationQueued else { continue }
+      let koid = unsafe records[slot].koid
+      let generation = unsafe records[slot].generation
+      unsafe records[slot].terminationQueued = false
+      unsafe records[slot].nextTermination = -1
+      let retired = unsafe records[slot].state == LifecycleProcessRecord.retired
+      let pressureDone = unsafe records[slot].pressureRetired
+      let hasMemoryMap = unsafe records[slot].hasMap
+      let releaseQueued = unsafe records[slot].memoryReleaseQueued
+      if retired && pressureDone && !(hasMemoryMap && releaseQueued) {
+        recycleLocked(slot)
+      }
+      gate.unlock()
+      return (koid, LifecycleProcessToken(slot: slot, generation: generation))
+    }
+    gate.unlock()
+    return nil
+  }
+
+  @_semantics("tarwin.context.any")
+  func hasTerminations() -> Bool {
+    gate.lock()
+    defer { gate.unlock() }
+    return terminationHead != -1
+  }
+
+  /// Queue exactly one death-publication notice while `gate` is held. This is
+  /// not level state like a standing kick: it is the single terminal fact of
+  /// the process generation, so it cannot be collapsed or replaced.
+  // Invariant: `slot` is a live record whose accepted retirement is unique.
+  @_semantics("tarwin.context.any")
+  private mutating func queueTerminationLocked(slot: Int) {
+    guard !(unsafe records[slot].terminationQueued) else { return }
+    unsafe records[slot].terminationQueued = true
+    unsafe records[slot].nextTermination = -1
+    if terminationTail == -1 {
+      terminationHead = slot
+    } else {
+      unsafe records[terminationTail].nextTermination = slot
+    }
+    terminationTail = slot
+  }
+
   @_semantics("tarwin.context.any")
   func hasFootprintViolations() -> Bool {
     gate.lock()
@@ -959,7 +1034,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].map = 0
     let retiredState = unsafe records[slot].state == LifecycleProcessRecord.retired
     let pressureDone = unsafe records[slot].pressureRetired
-    let recycle = retiredState && pressureDone
+    let terminationDone = !(unsafe records[slot].terminationQueued)
+    let recycle = retiredState && pressureDone && terminationDone
     if recycle { recycleLocked(slot) }
     gate.unlock()
     noteLifecycleChange()
@@ -979,6 +1055,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard isLive(token) else { gate.unlock(); return false }
     let slot = token.slot
     unsafe records[slot].state = LifecycleProcessRecord.retired
+    queueTerminationLocked(slot: slot)
     let pressureToken = unsafe records[slot].pressure
     gate.unlock()
     if let pressureToken { _ = unsafe pressure.pointee.retire(pressureToken) }
@@ -987,7 +1064,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].pressureRetired = true
     let hasMemoryMap = unsafe records[slot].hasMap
     let releaseQueued = unsafe records[slot].memoryReleaseQueued
-    if !(hasMemoryMap && releaseQueued) { recycleLocked(slot) }
+    let terminationQueued = unsafe records[slot].terminationQueued
+    if !(hasMemoryMap && releaseQueued) && !terminationQueued { recycleLocked(slot) }
     gate.unlock()
     liveCount.wrappingSubtract(1, ordering: .releasing)
     noteLifecycleChange()
@@ -1023,6 +1101,27 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   ) -> Bool {
     guard let token = unsafe token(ofProcess: process) else { return false }
     return terminated(token)
+  }
+
+  /// Drain at most `maximum` exact death publications. This is the one edge
+  /// that removes scheduler/I/O policy for a dead process: termination only
+  /// queues the fixed record's notice, while the single lifecycle worker
+  /// publishes removal after every standing application it had already begun.
+  /// That ordering closes the recycle race without scanning or retaining a
+  /// tombstone for a koid that can never be reused.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func drainTerminations<Consumer: LifecyclePolicyConsumer & ~Copyable>(
+    maximum: Int, consumer: inout Consumer
+  ) -> LifecycleTerminationDrain {
+    var result = LifecycleTerminationDrain()
+    while result.popped < maximum {
+      guard let termination = takeTermination() else { break }
+      result.popped += 1
+      consumer.remove(process: termination.koid)
+    }
+    result.remaining = hasTerminations()
+    return result
   }
 
   /// Drain at most `maximum` queued standing synchronizations. The bound is

@@ -887,3 +887,250 @@ func networkTransportReportsProtocolInterruptAndPublishesTheMachineStop() {
         flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
         payload: [3])))
 }
+
+private final class NetworkDeviceTransportState {
+  var endpoint: DebugNetworkEndpoint
+  var transport = DebugTransport()
+  var stream = DebugOutputBuffer()
+  var scratch = DebugPacketScratch()
+  var registers: [UInt8] = [0xab, 0xcd]
+  var stops = 0
+  var resumes = 0
+
+  init(mac: DebugMacAddress) {
+    endpoint = DebugNetworkEndpoint(
+      configuration: DebugNetworkConfiguration(
+        localMAC: mac, localIPv4: endpointLocalIP, port: endpointPort,
+        initialSequence: 5000, retransmitNanoseconds: 200))
+  }
+}
+
+private func pollVirtioDebugDevice(
+  _ device: inout PolledVirtioNet<VirtioNetModel>,
+  _ state: NetworkDeviceTransportState,
+  _ receiveBuffer: UnsafeMutableRawBufferPointer,
+  now: UInt64 = 0
+) -> DebugNetworkDevicePollResult {
+  pollDebugNetworkDeviceTransport(
+    now: now, device: &device, receiveBuffer: receiveBuffer,
+    endpoint: &state.endpoint, transport: &state.transport,
+    stream: &state.stream, scratch: &state.scratch,
+    verifiedDebug: true, exclusiveTransport: true,
+    stopAll: {
+      state.stops += 1
+      return true
+    },
+    resumeAll: { state.resumes += 1 },
+    registerBytes: UInt64(state.registers.count),
+    getRegisterByte: { state.registers[Int($0)] },
+    setRegisterByte: { index, value in
+      state.registers[Int(index)] = value
+      return true
+    },
+    readMemory: { _ in nil },
+    writeMemory: { _, _ in false },
+    continueAll: { true },
+    stepAll: { true })
+}
+
+@Test
+func virtioNetDeviceCarriesTheTcpDebugSessionEndToEnd() {
+  let rig = DumpRig(
+    workPages: PolledVirtioNetLayout.requiredPages, memoryBytes: 4096, diskBytes: 512)
+  let model = VirtioNetModel(rig: rig, bus: .mmio)
+  model.macBytes = [0x02, 0, 0, 0, 0, 1]
+  let limits = PolledLimits(
+    commandMicroseconds: 100, resetMicroseconds: 1000, spins: 0, pollMicroseconds: 10)
+  guard var device = PolledVirtioNet(
+    access: model, transport: model.transport, work: rig.work, limits: limits)
+  else {
+    Issue.record("virtio-net device did not start")
+    return
+  }
+  let state = NetworkDeviceTransportState(mac: device.mac)
+  var frameBytes = [UInt8](repeating: 0, count: Int(device.maximumFrameBytes))
+
+  model.ingest(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  let synResult = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(synResult == .receivedFrame)
+  #expect(model.transmitted.count == 1)
+
+  model.ingest(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  let ackResult = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(ackResult == .receivedFrame)
+  #expect(state.stops == 1)
+  #expect(model.transmitted.count == 1)
+
+  model.ingest(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("g")))
+  let readResult = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(readResult == .receivedFrame)
+  #expect(model.transmitted.count == 2)
+  guard model.transmitted.count == 2,
+    let reply = parseEndpointFrame(model.transmitted[1])
+  else {
+    Issue.record("virtio-net debugger reply did not parse")
+    return
+  }
+  let payload = endpointPayload(model.transmitted[1], reply)
+  #expect(payload.first == 43)
+  #expect(payload.count >= 8)
+  if payload.count >= 8 {
+    #expect(String(decoding: payload[2..<6], as: UTF8.self) == "abcd")
+  }
+
+  let replyEnd = reply.tcp.sequence &+ UInt32(truncatingIfNeeded: reply.tcp.payloadBytes)
+  model.ingest(
+    peerTCPFrame(
+      sequence: 1006, acknowledgement: replyEnd, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("c")))
+  let continueResult = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(continueResult == .receivedFrame)
+  let runningAfterContinue = state.transport.stop.running
+  #expect(runningAfterContinue)
+  #expect(model.transmitted.count == 3)
+  guard model.transmitted.count == 3,
+    let continuation = parseEndpointFrame(model.transmitted[2])
+  else {
+    Issue.record("virtio-net continue acknowledgement did not parse")
+    return
+  }
+  let continuationEnd = continuation.tcp.sequence
+    &+ UInt32(truncatingIfNeeded: continuation.tcp.payloadBytes)
+
+  model.ingest(
+    peerTCPFrame(
+      sequence: 1011, acknowledgement: continuationEnd,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [3]))
+  let interruptResult = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(interruptResult == .interruptRequested)
+  #expect(
+    machineStoppedDebugNetworkDeviceTransport(
+      thread: 0, now: 0, device: &device, endpoint: &state.endpoint,
+      transport: &state.transport, stream: &state.stream,
+      resumeAll: { state.resumes += 1 }))
+  guard let stop = parseEndpointFrame(model.transmitted[model.transmitted.count - 1]) else {
+    Issue.record("virtio-net stop reply did not parse")
+    return
+  }
+  let stopPayload = endpointPayload(model.transmitted[model.transmitted.count - 1], stop)
+  #expect(String(decoding: stopPayload, as: UTF8.self) == "$S05#b8")
+  #expect(model.invalidChains == 0)
+}
+
+@Test
+func virtioNetDeviceInputAcknowledgementPreventsSpuriousRetransmission() {
+  let rig = DumpRig(
+    workPages: PolledVirtioNetLayout.requiredPages, memoryBytes: 4096, diskBytes: 512)
+  let model = VirtioNetModel(rig: rig, bus: .mmio)
+  model.macBytes = [0x02, 0, 0, 0, 0, 1]
+  let limits = PolledLimits(
+    commandMicroseconds: 100, resetMicroseconds: 1000, spins: 0, pollMicroseconds: 10)
+  guard var device = PolledVirtioNet(
+    access: model, transport: model.transport, work: rig.work, limits: limits)
+  else {
+    Issue.record("virtio-net device did not start")
+    return
+  }
+  let state = NetworkDeviceTransportState(mac: device.mac)
+  var frameBytes = [UInt8](repeating: 0, count: Int(device.maximumFrameBytes))
+
+  model.ingest(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  model.ingest(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  model.ingest(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("g")))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(model.transmitted.count == 2)
+  guard model.transmitted.count == 2,
+    let reply = parseEndpointFrame(model.transmitted[1])
+  else {
+    Issue.record("virtio-net reply did not parse")
+    return
+  }
+  let replyEnd = reply.tcp.sequence &+ UInt32(truncatingIfNeeded: reply.tcp.payloadBytes)
+
+  // The ACK reaches the receive ring exactly when the retransmission deadline
+  // arrives. Input is processed first, so the deadline poll has no in-flight
+  // segment left to resend.
+  model.ingest(peerTCPFrame(sequence: 1006, acknowledgement: replyEnd, flags: DebugTCPFlag.ack))
+  let result = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer, now: 200)
+  }
+  #expect(result == .receivedFrame)
+  #expect(model.transmitted.count == 2)
+}
+
+@Test
+func virtioNetDeviceTransmitFailureDiscardsTheDebugByteStream() {
+  let rig = DumpRig(
+    workPages: PolledVirtioNetLayout.requiredPages, memoryBytes: 4096, diskBytes: 512)
+  let model = VirtioNetModel(rig: rig, bus: .mmio)
+  model.macBytes = [0x02, 0, 0, 0, 0, 1]
+  let limits = PolledLimits(
+    commandMicroseconds: 100, resetMicroseconds: 1000, spins: 0, pollMicroseconds: 10)
+  guard var device = PolledVirtioNet(
+    access: model, transport: model.transport, work: rig.work, limits: limits)
+  else {
+    Issue.record("virtio-net device did not start")
+    return
+  }
+  let state = NetworkDeviceTransportState(mac: device.mac)
+  var frameBytes = [UInt8](repeating: 0, count: Int(device.maximumFrameBytes))
+
+  model.ingest(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  model.ingest(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  _ = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(state.stops == 1)
+
+  model.silentAtTransmit = model.transmitRequests + 1
+  model.ingest(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("g")))
+  let failed = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(failed == .failed)
+  #expect(state.resumes == 1)
+  let connectedAfterFailure = state.transport.connected
+  let phaseAfterFailure = state.endpoint.phase
+  let outputAfterFailure = state.stream.count
+  #expect(!connectedAfterFailure)
+  #expect(phaseAfterFailure == .listen)
+  #expect(outputAfterFailure == 0)
+  #expect(model.transmitted.count == 1)
+
+  let afterFailure = frameBytes.withUnsafeMutableBytes { buffer in
+    pollVirtioDebugDevice(&device, state, buffer)
+  }
+  #expect(afterFailure == .failed)
+  #expect(state.resumes == 1)
+}

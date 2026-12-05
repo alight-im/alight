@@ -134,15 +134,21 @@ final class SleepTimerTests: XCTestCase {
   /// and a table's two words, whatever is armed.
   func testFullTablesSleepFoldBenchmark() throws {
     let (clock, counter, now) = try clocks()
-    withQueue(.boot, identity: 6, capacity: 4_096) { boot in
-      withQueue(.monotonic, identity: 7, capacity: 4_096) { monotonic in
+    // Reference-type boxes: the escaping `measure` closure may not capture
+    // the noncopyable queues themselves.
+    var bootSlots = Array(repeating: TimerSlot(), count: 4_096)
+    var monotonicSlots = Array(repeating: TimerSlot(), count: 4_096)
+    bootSlots.withUnsafeMutableBufferPointer { bootStorage in
+      monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
+        let bootBox = QueueBox(storage: bootStorage, identity: 6, domain: .boot)
+        let monotonicBox = QueueBox(storage: monotonicStorage, identity: 7, domain: .monotonic)
         for i in 0..<4_096 {
           XCTAssertNotNil(
-            boot.arm(
+            bootBox.queue.arm(
               deadline: now.boot + second + UInt64(i) * 1_507, at: now, tolerance: .strict,
               cookie: UInt64(i + 1), wakeSource: i % 2 == 0))
           XCTAssertNotNil(
-            monotonic.arm(
+            monotonicBox.queue.arm(
               deadline: now.monotonic + second + UInt64(i) * 1_307, at: now, tolerance: .strict,
               cookie: UInt64(i + 1), wakeSource: false))
         }
@@ -150,8 +156,8 @@ final class SleepTimerTests: XCTestCase {
         measure {
           for _ in 0..<1_024 {
             owed = SystemSleepTimers()
-            owed.include(boot, clock: clock, counter: counter)
-            owed.include(monotonic, clock: clock, counter: counter)
+            owed.include(bootBox.queue, clock: clock, counter: counter)
+            owed.include(monotonicBox.queue, clock: clock, counter: counter)
             owed.includeTimerObjects(
               nextWakeBoot: now.boot + 2 * second, monotonicWakeSources: 0, at: now)
           }

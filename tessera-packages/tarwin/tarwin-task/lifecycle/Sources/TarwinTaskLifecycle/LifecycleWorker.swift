@@ -7,13 +7,14 @@ import TarwinMemoryKernel
 /// to decide whether the worker must run again before idling.
 public struct LifecycleWorkerReport: Sendable, Equatable {
   public var standing = LifecycleStandingDrain()
+  public var terminations = LifecycleTerminationDrain()
   public var footprintViolations = LifecycleFootprintViolationDrain()
   public var memorySettlePasses = 0
 
   public init() {}
 
   public var hasRemainingWork: Bool {
-    standing.remaining || footprintViolations.remaining
+    standing.remaining || terminations.remaining || footprintViolations.remaining
   }
 }
 
@@ -61,12 +62,14 @@ where Machine.MemoryLock == Lock {
   /// `MemoryCallMachine.addressSpaceReleased` rather than a return count.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func run<Consumer: LifecyclePolicyConsumer>(
+  public mutating func run<Consumer: LifecyclePolicyConsumer & ~Copyable>(
     maximum: Int, consumer: inout Consumer
   ) -> LifecycleWorkerReport {
     var report = LifecycleWorkerReport()
     report.standing = unsafe registry.pointee.drainStandingKicks(
       tasks: tasks, maximum: maximum, consumer: &consumer)
+    report.terminations = unsafe registry.pointee.drainTerminations(
+      maximum: maximum, consumer: &consumer)
     report.footprintViolations = unsafe registry.pointee.drainFootprintViolations(
       tasks: tasks, maximum: maximum, machine: machine)
     unsafe KernelMemorySpace<Lock>.settle(memory, machine: machine)
@@ -92,6 +95,7 @@ where Machine.MemoryLock == Lock {
     total.standing.popped += round.standing.popped
     total.standing.applied += round.standing.applied
     total.standing.missing += round.standing.missing
+    total.terminations.popped += round.terminations.popped
     total.footprintViolations.popped += round.footprintViolations.popped
     total.footprintViolations.resolved += round.footprintViolations.resolved
     total.footprintViolations.terminationRequested += round.footprintViolations.terminationRequested
@@ -103,7 +107,7 @@ where Machine.MemoryLock == Lock {
   /// contract: there is no hidden unbounded loop in the kernel composition.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func runUntilIdle<Consumer: LifecyclePolicyConsumer>(
+  public mutating func runUntilIdle<Consumer: LifecyclePolicyConsumer & ~Copyable>(
     maximum: Int, maximumRounds: Int, consumer: inout Consumer
   ) -> LifecycleWorkerReport {
     var total = LifecycleWorkerReport()
@@ -112,13 +116,17 @@ where Machine.MemoryLock == Lock {
       let round = unsafe run(maximum: maximum, consumer: &consumer)
       rounds += 1
       unsafe accumulate(round, into: &total)
-      if !(round.standing.remaining || round.footprintViolations.remaining) {
+      if !(round.standing.remaining || round.terminations.remaining
+        || round.footprintViolations.remaining)
+      {
         total.standing.remaining = false
+        total.terminations.remaining = false
         total.footprintViolations.remaining = false
         return total
       }
     }
     total.standing.remaining = unsafe registry.pointee.hasStandingKicks()
+    total.terminations.remaining = unsafe registry.pointee.hasTerminations()
     total.footprintViolations.remaining = unsafe registry.pointee.hasFootprintViolations()
     return total
   }
