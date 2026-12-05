@@ -479,6 +479,23 @@ if [ "$(uname -s)" = Darwin ]; then
         --scratch-path "$out/host-kernel-ports"
     swift test --package-path "$root/tarwin-arch-hosted/conformance" \
         --scratch-path "$out/hosted-conformance"
+    # Malformed-input and massive-scale host conformance. The fuzz harnesses
+    # feed valid, tampered and arbitrary bytes to the kernel's input surfaces
+    # (image loading and paging, syscall entry and dispatch, network
+    # reassembly and filters, storage, boot handoff, update trains,
+    # firmware, HID and input rings, virtio, USB, NVMe, TVMM, GPU, power and
+    # the object, IPC and sync primitives) and score acceptance and refusal
+    # against the specification. The scale suite sustains the section 32
+    # populations live at once: hundreds of thousands of handles, messages,
+    # timers, completion operations, threads, mappings and connections,
+    # through the production kernel primitives on the host, the evidence
+    # that the boundaries the limits suite admits stay correct at full
+    # population. Both are host component evidence over the same production
+    # packages the guests boot, never on-target acceptance.
+    swift test --package-path "$root/conformance/fuzz" \
+        --scratch-path "$out/host-fuzz"
+    swift test --package-path "$root/conformance/scale" \
+        --scratch-path "$out/host-scale"
     # Hosted Metal presentation validation: the guest-driver presentation
     # encoder, TVMM and MosaicMetal run against this Mac's actual Metal queue
     # with every pixel read back. Hosted development evidence, not a booted

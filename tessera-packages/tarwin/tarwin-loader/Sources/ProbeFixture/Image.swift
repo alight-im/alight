@@ -6,10 +6,11 @@
 import TarwinLoader
 
 /// The code of the image: the indirect-branch landing pad the machine's
-/// profile requires at the entry, then two typed local function entries the
-/// authenticated relocation slots may name.
+/// profile requires at the entry, then three typed local function entries.
+/// Two authenticate relocation slots; the first and third are a dispatch
+/// set's fallback and preferred candidates.
 func entryCode(_ machine: UInt16) -> [UInt8]? {
-  var code = [UInt8](repeating: 0, count: 0x30)
+  var code = [UInt8](repeating: 0, count: 0x40)
   func write(_ bytes: [UInt8], _ at: Int) {
     for index in 0..<bytes.count { code[at + index] = bytes[index] }
   }
@@ -18,20 +19,20 @@ func entryCode(_ machine: UInt16) -> [UInt8]? {
   switch machine {
   case ElfMachine.aarch64:
     write([0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6], 0)
-    for (target, tag) in [(0x10, firstTag), (0x20, secondTag)] {
+    for (target, tag) in [(0x10, firstTag), (0x20, secondTag), (0x30, firstTag)] {
       write(little(UInt64(tag), 4), target - 4)
       write([0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6], target)
     }
   case ElfMachine.x64:
     write([0xf3, 0x0f, 0x1e, 0xfa, 0xc3], 0)
-    for (target, tag) in [(0x10, firstTag), (0x20, secondTag)] {
+    for (target, tag) in [(0x10, firstTag), (0x20, secondTag), (0x30, firstTag)] {
       code[target - 5] = 0xb8
       write(little(UInt64(tag), 4), target - 4)
       write([0xf3, 0x0f, 0x1e, 0xfa, 0xc3], target)
     }
   case ElfMachine.rv64:
     write([0x17, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00], 0)
-    for (target, tag) in [(0x10, firstTag), (0x20, secondTag)] {
+    for (target, tag) in [(0x10, firstTag), (0x20, secondTag), (0x30, firstTag)] {
       write(little(UInt64(tag), 4), target - 4)
       write(little(UInt64(tag << 12 | 0x17), 4), target)
       write([0x67, 0x80, 0x00, 0x00], target + 4)
@@ -59,6 +60,19 @@ func baselineTargetNote(_ machine: UInt16) -> [UInt8]? {
   return [UInt8(name.utf8.count), 0] + Array(name.utf8) + features + [scale == 0 ? 0 : 1, scale]
 }
 
+/// The optional feature the probe can withhold from its trusted CPU set:
+/// present for ordinary selection, absent for the fallback case. It is never
+/// part of the image's baseline target closure, so both outcomes are real
+/// admissions of the same signed image.
+private func optionalDispatchFeature(_ machine: UInt16) -> String? {
+  switch machine {
+  case ElfMachine.aarch64: return "fpac"
+  case ElfMachine.x64: return "avx512f"
+  case ElfMachine.rv64: return "zvkned"
+  default: return nil
+  }
+}
+
 private func little(_ value: UInt64, _ bytes: Int) -> [UInt8] {
   (0..<bytes).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) }
 }
@@ -74,7 +88,9 @@ private func zeroCv() -> BlakeCv { BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5
 /// The signed image, or nil when the loader's own inspection does not accept
 /// what was laid out.
 func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
-  guard let code = entryCode(machine), let target = baselineTargetNote(machine) else { return nil }
+  guard let code = entryCode(machine), let target = baselineTargetNote(machine),
+    let optionalFeature = optionalDispatchFeature(machine)
+  else { return nil }
   let codeAt = 0x4000
   let dataAt = 0x8000
   let metadataAt = 0xc000
@@ -87,9 +103,9 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
 
   // The loader-record directory: two explicit RELR slots, two authenticated
-  // slots, one function import and one runtime entry. Their slots live in
-  // the image's sealed `.tirimport` area; the GPU table is present only to
-  // carry its required zero entry count.
+  // slots, one function import, one runtime entry and one dispatch set. Their
+  // slots live in the image's sealed `.tirimport` area; the GPU table is
+  // present only to carry its required zero entry count.
   let relative = little(UInt64(dataAt + 0x100), 8) + little(UInt64(dataAt + 0x108), 8)
   let authenticated =
     little(UInt64(dataAt + 0x200), 8) + little(firstTag, 4)
@@ -97,11 +113,20 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let functionImport =
     little(UInt64(dataAt + 0x10), 8) + [0, 1] + [UInt8](repeating: 0, count: 16)
     + little(firstTag, 4) + text("ProbeLib") + text("entry")
-  // Runtime entry 0x0050 (a memory operation of TVISA section 12.2): the
-  // first runtime slot follows the function-import slots in `.tirimport`.
+  // Runtime entry 0x0050 (a memory operation of TVISA section 12.2) follows
+  // the function-import slot, and the dispatch slot follows the runtime slot.
   let runtime = little(UInt64(dataAt + 0x18), 8) + little(0x0050, 2)
-  let tables = [relative, authenticated, functionImport, runtime, [], [], little(0, 4), []]
-  let counts: [UInt64] = [2, 2, 1, 1, 0, 0, 1, 0]
+  // One dispatch set of the first entry's type. Its preferred candidate is
+  // the third local entry and requires one optional feature outside the
+  // baseline; its featureless default is the first local entry.
+  func featureSet(_ names: [String]) -> [UInt8] {
+    little(UInt64(names.count), 2) + names.flatMap { text($0) }
+  }
+  let dispatch = little(UInt64(dataAt + 0x20), 8) + little(firstTag, 4) + little(2, 2)
+    + little(UInt64(codeAt + 0x30), 8) + featureSet([optionalFeature])
+    + little(UInt64(codeAt + 0x10), 8) + featureSet([])
+  let tables = [relative, authenticated, functionImport, runtime, dispatch, [], little(0, 4), []]
+  let counts: [UInt64] = [2, 2, 1, 1, 1, 0, 1, 0]
   let total = 144 + tables.reduce(0) { $0 + $1.count }
   var directory = little(0x3144_4c54, 4) + little(1, 2) + little(8, 2) + little(UInt64(total), 4)
     + little(0, 4)
@@ -144,13 +169,13 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   program(0, 1, 5, codeAt, codeAt, code.count, imagePage(machine))
   program(1, 1, 6, dataAt, dataAt, dataBytes, imagePage(machine))
-  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x20, 8)
+  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x28, 8)
   program(3, 4, 4, notesAt, 0, notes.count, 4)
   put(code, codeAt)
   // Original words of the relocation slots: RVAs that become virtual
-  // addresses when the image's load bias is added. Import and runtime slots
-  // start zero; binding installs their resolved addresses itself.
-  put(little(1, 4) + little(0, 4) + little(1, 4) + little(0, 4), dataAt)
+  // addresses when the image's load bias is added. Import, runtime and
+  // dispatch slots start zero; binding installs their selected addresses.
+  put(little(1, 4) + little(0, 4) + little(1, 4) + little(1, 4), dataAt)
   put(little(UInt64(codeAt), 8), dataAt + 0x100)
   put(little(UInt64(codeAt + 4), 8), dataAt + 0x108)
   put(little(UInt64(codeAt + 0x10), 8), dataAt + 0x200)
@@ -166,7 +191,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
       + little(0, 8) + little(alignment, 8) + little(0, 8), sectionsAt + index * 64)
   }
   section(1, 1, 1, 6, codeAt, codeAt, code.count, 16)
-  section(2, 13, 1, 3, dataAt, dataAt, 0x20, 8)
+  section(2, 13, 1, 3, dataAt, dataAt, 0x28, 8)
   section(3, 7, 1, 3, dataAt + 0x100, dataAt + 0x100, 0x110, 8)
   section(4, 24, 7, 0, 0, notesAt, notes.count, 4)
   section(5, 38, 1, 0, 0, directoryAt, directory.count, 8)

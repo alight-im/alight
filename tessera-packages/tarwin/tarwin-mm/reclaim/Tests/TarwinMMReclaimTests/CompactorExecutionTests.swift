@@ -176,3 +176,182 @@ private func withCompressedSegment(
   }
 }
 
+private func makeNoiseFrame(noiseBytes: Int, seed: UInt32) -> ReclaimTestBytes {
+  var frame = reclaimTestBuffer(4096)
+  var state = seed | 1
+  let count = noiseBytes < 4096 ? noiseBytes : 4096
+  for i in 0..<count {
+    state = state &* 1_664_525 &+ 1_013_904_223
+    frame.data[i] = UInt8(state >> 24)
+  }
+  return frame
+}
+
+private func withMultiShardCompressedSegment(
+  shardCount: Int, identity: UInt64,
+  _ body: (inout CompressedSegment) -> Void
+) {
+  var backing = [UInt8](repeating: 0, count: shardCount * 4096)
+  var slots = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * 64)
+  var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
+  var positions = [Int](repeating: 0, count: shardCount)
+  backing.withUnsafeMutableBufferPointer { storage in
+    slots.withUnsafeMutableBufferPointer { slotBuffer in
+      shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+        positions.withUnsafeMutableBufferPointer { positionBuffer in
+          guard var segment = CompressedSegment(
+            identity: identity, storage: storage, slots: slotBuffer,
+            shards: shardBuffer, shardPositions: positionBuffer)
+          else { Issue.record("segment"); return }
+          body(&segment)
+        }
+      }
+    }
+  }
+}
+
+private func storeNoiseBlocks(
+  segment: inout CompressedSegment, frame: ReclaimTestBytes, count: Int
+) -> [CompressedPage] {
+  var table = ReclaimTestTable()
+  var references: [CompressedPage] = []
+  for _ in 0..<count {
+    guard let stored = segment.store(frame, tagged: false, table: &table)
+    else { break }
+    references.append(stored)
+  }
+  return references
+}
+
+/// Best-fit evacuation packs into the fullest target that fits. When that
+/// target cannot fit a block, the next-best-fit target is used rather than
+/// reporting failure while packed capacity remains.
+@Test func bestFitCompactionTargetUsesFullestShardThatFits() {
+  withMultiShardCompressedSegment(shardCount: 3, identity: 910) { segment in
+    let frame = makeNoiseFrame(noiseBytes: 256, seed: 11)
+    let references = storeNoiseBlocks(segment: &segment, frame: frame, count: 12)
+    let victim = 0
+    let firstTargetRefs = references.filter { segment.storageShard(of: $0) == 1 }
+    let secondTargetRefs = references.filter { segment.storageShard(of: $0) == 2 }
+    guard !firstTargetRefs.isEmpty, !secondTargetRefs.isEmpty else {
+      Issue.record("unbalanced fixed-geometry population")
+      return
+    }
+    for reference in secondTargetRefs {
+      if !segment.discard(reference) { Issue.record("discard fixed block") }
+    }
+    guard let firstFree = segment.shardFreeBytes(1),
+      let secondFree = segment.shardFreeBytes(2)
+    else { Issue.record("shard accounting"); return }
+    #expect(firstFree < secondFree)
+    #expect(pickCompactionTarget(segment: segment, victim: victim, blockBytes: 1) == 1)
+    let spills = UInt64(firstFree + 1)
+    #expect(spills <= UInt64(secondFree))
+    #expect(pickCompactionTarget(segment: segment, victim: victim, blockBytes: spills) == 2)
+    #expect(
+      pickCompactionTarget(
+        segment: segment, victim: victim, blockBytes: UInt64(secondFree) + 1) == nil)
+  }
+}
+
+/// Occupant-list capacity is as real as byte capacity: a full target list
+/// must not attract a move merely because its packed byte tail has room.
+@Test func bestFitCompactionTargetSkipsFullOccupantLists() {
+  withMultiShardCompressedSegment(shardCount: 3, identity: 913) { segment in
+    let frame = reclaimTestBuffer(4096, fill: 0x61)
+    let references = storeNoiseBlocks(segment: &segment, frame: frame, count: 192)
+    let victimRefs = references.filter { segment.storageShard(of: $0) == 0 }
+    let firstTargetRefs = references.filter { segment.storageShard(of: $0) == 1 }
+    let secondTargetRefs = references.filter { segment.storageShard(of: $0) == 2 }
+    guard victimRefs.count == 64, firstTargetRefs.count == 64,
+      secondTargetRefs.count == 64
+    else {
+      Issue.record("compressible population did not fill fixed occupant lists")
+      return
+    }
+    for reference in secondTargetRefs {
+      if !segment.discard(reference) { Issue.record("discard fixed block") }
+    }
+    #expect(segment.shardOccupancyCount(1) == 64)
+    #expect(segment.shardOccupancyCount(2) == 0)
+    #expect(pickCompactionTarget(segment: segment, victim: 0, blockBytes: 1) == 2)
+  }
+}
+
+/// A victim evacuation does not stop when its fullest target fills: exactly
+/// the blocks that fit there pack it, and the rest move to the next shard
+/// with capacity, all without changing compressed-page identities.
+@Test func bestFitCompactionPassSpillsWhenFullestTargetFills() {
+  withMultiShardCompressedSegment(shardCount: 3, identity: 911) { segment in
+    let frame = makeNoiseFrame(noiseBytes: 768, seed: 22)
+    let references = storeNoiseBlocks(segment: &segment, frame: frame, count: 12)
+    let victimRefs = references.filter { segment.storageShard(of: $0) == 0 }
+    let firstTargetRefs = references.filter { segment.storageShard(of: $0) == 1 }
+    let secondTargetRefs = references.filter { segment.storageShard(of: $0) == 2 }
+    guard victimRefs.count >= 2, !firstTargetRefs.isEmpty, !secondTargetRefs.isEmpty,
+      let storedBytes = victimRefs.first?.storedBytes,
+      let firstFree = segment.shardFreeBytes(1)
+    else {
+      Issue.record("unbalanced fixed-geometry population")
+      return
+    }
+    for reference in secondTargetRefs {
+      if !segment.discard(reference) { Issue.record("discard fixed block") }
+    }
+    let packedMoves = firstFree / Int(storedBytes)
+    guard packedMoves > 0, packedMoves < victimRefs.count else {
+      Issue.record("compressed geometry does not exercise target spill")
+      return
+    }
+
+    let report = executeBestFitCompactionPass(
+      segment: &segment, victim: 0, blocks: compactorPassBudget())
+
+    #expect(report.attempted == victimRefs.count)
+    #expect(report.moved == victimRefs.count)
+    #expect(report.failed == 0)
+    #expect(!report.targetExhausted)
+    #expect(report.exhaustedVictim)
+    #expect(segment.shardUsedBytes(0) == 0)
+    let packed = victimRefs.filter { segment.storageShard(of: $0) == 1 }.count
+    let spilled = victimRefs.filter { segment.storageShard(of: $0) == 2 }.count
+    #expect(packed == packedMoves)
+    #expect(spilled == victimRefs.count - packedMoves)
+    #expect(victimRefs.allSatisfy { segment.references($0) != nil })
+  }
+}
+
+/// Capacity exhaustion is exact evidence rather than a hidden retry loop:
+/// every victim occupant is attempted once, none moves while no target fits,
+/// the scan still reports that it reached the victim-list end, and failed
+/// occupants remain for a later pass after memory pressure or recompression
+/// changes pool capacity.
+@Test func bestFitCompactionPassReportsTargetExhaustionWithoutRetries() {
+  withMultiShardCompressedSegment(shardCount: 2, identity: 912) { segment in
+    let frame = makeNoiseFrame(noiseBytes: 768, seed: 33)
+    let references = storeNoiseBlocks(segment: &segment, frame: frame, count: 128)
+    let victimRefs = references.filter { segment.storageShard(of: $0) == 0 }
+    guard let storedBytes = victimRefs.first?.storedBytes,
+      let firstFree = segment.shardFreeBytes(0),
+      let secondFree = segment.shardFreeBytes(1),
+      !victimRefs.isEmpty
+    else { Issue.record("population"); return }
+    // The fill loop stopped only when neither packed tail could accept this
+    // frame shape, so there is genuinely no evacuation target.
+    #expect(UInt64(firstFree) < storedBytes)
+    #expect(UInt64(secondFree) < storedBytes)
+    let victimBytesBefore = segment.shardUsedBytes(0)
+
+    let report = executeBestFitCompactionPass(
+      segment: &segment, victim: 0, blocks: compactorPassBudget())
+
+    #expect(report.attempted == victimRefs.count)
+    #expect(report.moved == 0)
+    #expect(report.failed == victimRefs.count)
+    #expect(report.targetExhausted)
+    #expect(report.exhaustedVictim)
+    #expect(compactionWorkRemains(report))
+    #expect(segment.shardUsedBytes(0) == victimBytesBefore)
+  }
+}
+

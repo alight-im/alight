@@ -488,15 +488,6 @@ public struct MemoryObjectSpace: ~Copyable {
     unsafe index.pointee.cleanFileEvictTail = -1
     unsafe index.pointee.cleanFileEvictCount = 0
     unsafe index.pointee.lastCleanFileEvictVisits = 0
-    for page in pages.indices {
-      let physical = unsafe physicalMemory.map {
-        unsafe $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
-      } ?? false
-      if !physical {
-        let start = page * pageSize
-        for byte in start..<start + pageSize { unsafe bytes[byte] = 0 }
-      }
-    }
     self.objects = unsafe RecordTable(objects)
     self.entries = unsafe RecordTable(entries)
     self.pages = unsafe RecordTable(pages)
@@ -1224,6 +1215,9 @@ public struct MemoryObjectSpace: ~Copyable {
   // duration of the call, or this structure's own storage, fixed for its
   // life. Every position and byte count used comes from those counts or from
   // the structure's page geometry, so no access leaves them.
+  /// Erase a frame exactly when it becomes object backing. Free-frame bytes
+  /// are unreachable storage, so neither boot-time pool construction nor the
+  /// release path pays an erase the next allocation would repeat.
   private func zeroPage(_ page: Int) {
     unsafe pagePointer(page).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
   }
@@ -1986,10 +1980,6 @@ public struct MemoryObjectSpace: ~Copyable {
       unlinkResidentAge(page)
       pages[page].pins = 0
       pages[page].dirty = false
-      if !pagePhysical(page) {
-        clearTags(page)
-        zeroPage(page)
-      }
       if pageOrdinary(page) {
         index.pointee.ordinaryFreeCount += 1
         index.pointee.lastFrameListSteps = 0

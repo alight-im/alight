@@ -10,13 +10,18 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../tarwin-syscall"), .package(path: "../tarwin-object"),
+    .package(name: "TarwinHVNested", path: "nested"),
     // Tests only: tvmm's system-call binding is checked against this
     // package's call providers. No product here depends on tvmm.
     .package(path: "../tvmm"),
   ],
   targets: [
     .target(
-      name: "TarwinHV", dependencies: [.product(name: "TarwinSyscall", package: "tarwin-syscall")]),
+      name: "TarwinHV",
+      dependencies: [
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+        .product(name: "TarwinHVNested", package: "TarwinHVNested"),
+      ]),
     .target(
       name: "TarwinHVCalls",
       dependencies: [
@@ -32,6 +37,10 @@ let package = Package(
         "TarwinHVCalls", .product(name: "TVMM", package: "tvmm"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
       ], path: "tests/TarwinHVPortTests"),
-    .testTarget(name: "TarwinHVTests", dependencies: ["TarwinHV"], path: "tests/TarwinHVTests"),
+    .testTarget(
+      name: "TarwinHVTests",
+      dependencies: [
+        "TarwinHV", .product(name: "TarwinHVNested", package: "TarwinHVNested"),
+      ], path: "tests/TarwinHVTests"),
   ]
 )

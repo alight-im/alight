@@ -748,11 +748,28 @@ public struct JobTree: ~Copyable {
     detach(process, reporting: true, terminationReady: terminationReady)
   }
 
+  /// Detach with a publication edge after the member key has been validated
+  /// but before population and footprint accounting move. Process cleanup uses
+  /// this single tree operation to make TERMINATED visible before the job's
+  /// accounting changes, without a detachable failure edge between those two
+  /// effects. The callback runs in the tree's locking domain and must not
+  /// reenter the tree.
+  @_semantics("tarwin.context.any")
+  func detachPublishingBeforeAccounting(
+    _ process: ProcessKey, publish: () -> Void, terminationReady: (UInt64) -> Void
+  ) -> Bool {
+    detach(
+      process, reporting: true, beforeAccounting: publish,
+      terminationReady: terminationReady)
+  }
+
   @_semantics("tarwin.context.any")
   private func detach(
-    _ process: ProcessKey, reporting: Bool, terminationReady: (UInt64) -> Void
+    _ process: ProcessKey, reporting: Bool, beforeAccounting: () -> Void = {},
+    terminationReady: (UInt64) -> Void
   ) -> Bool {
     guard valid(process) else { return false }
+    beforeAccounting()
     let m = members[process.slot]
     _ = walk(m.job) {
       jobs[$0].usage.footprint -= m.footprint
