@@ -194,6 +194,24 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.rows.contains { $0 == "limit-behavior\tmappings\tcompleted-passed" })
   }
 
+  func testVirtualMachineLimitHolds() {
+    let result = run("limits.virtual-machines")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "virtual machine limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tvirtual-machines\tcompleted-passed"
+      })
+  }
+
+  func testVirtualCPULimitHolds() {
+    let result = run("limits.vcpus")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "virtual cpu limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tvcpus\tcompleted-passed" })
+  }
+
   func testProbeInstructionsLimitHolds() {
     let result = run("limits.probe-instructions")
     XCTAssertEqual(

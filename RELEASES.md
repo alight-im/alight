@@ -95,6 +95,26 @@ fail rather than passing as a Tarwin release image. Like the ZIP transport,
 the disk image is a transport for the install contract, not a seventh
 inventoried release artifact.
 
+Release automation can publish those three representations as one family
+with `tarwin-package-pack releasebundle`. A bundle is one directory whose
+fixed namespace is `release/` (the complete install layout), `release.zip`
+(its canonical macOS ZIP64 transport) and `release.dmg` (its canonical
+macOS UDIF transport). Staging authenticates the train and recovery pair
+once before the layout is written, derives both transports from that same
+staged layout and publishes the whole bundle by one atomic rename; the
+output must not already exist. The transports remain transports rather
+than additional install artifacts, but the bundle closes the family
+ambiguity separate outputs otherwise have: validating three loose files
+can prove that each is authentic without proving all three carry the same
+train. `tarwin-package-pack releasebundlecheck` therefore validates the
+layout end to end, validates both transports end to end and requires each
+transport's authenticated inventory and release report to equal the
+layout's exactly. A ZIP or disk image for another train, security version
+or recovery pair fails as a mixed family even when it is a valid Tarwin
+transport on its own; foreign, missing, linked or otherwise non-regular
+bundle objects fail before validation, apart from the `.DS_Store` and
+`._*` metadata names macOS can add at the bundle root.
+
 `tarwin-package-pack metadata` writes the canonical `TRM1` format-version-2
 release metadata record: the train and security versions, target system root,
 kernel architecture, kernel and system-call-table digests, package size and
@@ -309,6 +329,32 @@ changed object byte and transport coding or framing violations. Validation
 keeps each extraction private and removes it on every path; the discovery
 proof completes before any image object is fetched, so a broken catalog
 never costs an image transfer.
+
+The mirror serves object payloads and discovery documents, not the `TPK1`
+package archive from which release layouts, recovery media and macOS
+transports are staged. `tarwin-package-pack mirrorfetch` closes that
+reproduction loop for an operator working away from the release automation
+host. It fetches `<prefix>train.trm` as bounded discovery evidence, uses
+its edition inventory to fetch both slots' boot-set pairs and every whole
+or delta edition's manifest, signature and image through the same HTTP/1.1
+range transport a device uses, and assembles them only in private staging.
+The assembled publication authenticates under installation trust exactly
+as a locally served train extraction authenticates. Its train, security
+version, target system root, kernel architecture, kernel digest and delta
+editions must then be the facts the served metadata describes. Because
+`TPK1` packing is deterministic, the authenticated tree is packed again
+and the reproduction must match the served metadata's bound package size
+and whole-object SHA-256 exactly, using the current format-version-2
+spelling or the older format-version-1 spelling for trains published
+before shared extents. Only that exact reproduction is left at the output,
+which must not already exist; a transport failure, an inauthentic object,
+metadata describing another train or an archive mismatch produces no
+release artifact. This proof is against the metadata the mirror itself
+served: a mirror that consistently omits a delta edition from both its
+metadata and object tree reproduces the smaller publication it describes,
+so release automation holding the original artifact digest still compares
+the fetch report against that digest when it needs the original train
+rather than merely an authentic described one.
 
 Extraction, authentication and metadata derivation of independent releases
 are independent work on disjoint bytes, so `mirrorrelease`,

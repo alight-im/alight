@@ -22,6 +22,43 @@ extension LogRuntimeSuites {
       }
     }
 
+    @Test func subsystemOverridesInheritDownTheDotHierarchy() {
+      withRecordingLog { recorder in
+        LogRuntime.configure { configuration in
+          configuration.defaultMinimumLevel = .warning
+          configuration.subsystemMinimumLevels["tessera"] = .info
+          configuration.subsystemMinimumLevels["tessera.net"] = .error
+        }
+
+        #log(.info, "boot progress", in: "tessera.boot")
+        #log(.info, "transport progress", in: "tessera.net.transport")
+        #log(.error, "transport failure", in: "tessera.net.transport")
+        #log(.info, "unrelated progress", in: "tesseraflux")
+
+        #expect(recorder.events.map(\.message) == ["boot progress", "transport failure"])
+      }
+    }
+
+    @Test func exactSubsystemOverrideWinsOverInheritedPrefix() {
+      withRecordingLog { recorder in
+        LogRuntime.configure { configuration in
+          configuration.defaultMinimumLevel = .critical
+          configuration.subsystemMinimumLevels["tessera"] = .error
+          configuration.subsystemMinimumLevels["tessera.net"] = .info
+        }
+
+        #log(.info, "exact transport progress", in: "tessera.net")
+        #log(.warning, "inherited transport warning", in: "tessera.net.transport")
+        #log(.error, "inherited subsystem failure", in: "tessera.boot")
+
+        #expect(recorder.events.map(\.message) == [
+          "exact transport progress",
+          "inherited transport warning",
+          "inherited subsystem failure",
+        ])
+      }
+    }
+
     @Test func clearingAnOverrideRestoresTheDefaultThreshold() {
       withRecordingLog { recorder in
         LogRuntime.setMinimumLevel(.error)

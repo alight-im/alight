@@ -45,6 +45,20 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   let accountingLanes: UnsafeMutableBufferPointer<CPUTimeLane>
   let processClock: UnsafeMutablePointer<ProcessCPUTime>
   let threadClocks: UnsafeMutablePointer<ThreadCPUTime>
+  private let accountingAdvanceLock = NSLock()
+  private var accountingBeginAdvanceStorage: UInt64 = 0
+
+  func setAccountingBeginAdvance(_ advance: UInt64) {
+    accountingAdvanceLock.lock()
+    accountingBeginAdvanceStorage = advance
+    accountingAdvanceLock.unlock()
+  }
+
+  func accountingBeginAdvance() -> UInt64 {
+    accountingAdvanceLock.lock()
+    defer { accountingAdvanceLock.unlock() }
+    return accountingBeginAdvanceStorage
+  }
 
   private static func require<T>(_ value: T?, _ fact: String) -> T {
     guard let value else { preconditionFailure(fact) }
@@ -174,8 +188,11 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
 
   static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
     guard thread > 0, thread < UInt64(fixture.records.count) else { return nil }
-    return fixture.processClock.pointee.begin(
+    let run = fixture.processClock.pointee.begin(
       &fixture.threadClocks[Int(thread)], on: cpu, counter: counter)
+    let advance = fixture.accountingBeginAdvance()
+    if advance != 0 { _ = fixture.machine.advanceCounter(by: advance) }
+    return run
   }
 
   static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool {
@@ -344,7 +361,7 @@ final class HostedKernelPlatformTests: XCTestCase {
       boundary.endCPUAccounting(executing: 7, charging: 3)
     })
 
-    XCTAssertFalse(boundary.accountingFailed)
+    XCTAssertFalse(boundary.machine.accountingFailed)
     XCTAssertEqual(machine.cpuTicks(ofThread: 3), 42)
     XCTAssertNil(machine.cpuTicks(ofThread: 7))
     XCTAssertEqual(
@@ -379,12 +396,40 @@ final class HostedKernelPlatformTests: XCTestCase {
       XCTAssertEqual(closed, opened + 42)
     })
 
-    XCTAssertFalse(boundary.accountingFailed)
+    XCTAssertFalse(boundary.machine.accountingFailed)
     XCTAssertEqual(fixture.workIntervalSlices.take(), [
       HostedWorkIntervalSlice(
         thread: 7, fromCounter: opened, toCounter: closed,
         cpu: 1, capacity: fixture.tables.capacityModels[1].capacityPpb)
     ])
+  }
+
+  /// Section 12.11 switch cost ends after the incoming thread's accounting
+  /// run is open, not merely after its frame is restored. The fixture's
+  /// accounting open advances the machine counter as measurable accounting
+  /// work; a correctly nested hosted machine charges that work to the switch
+  /// measurement rather than dropping it from the target evidence.
+  func testHostedTargetMeasurementIncludesIncomingCPUAccountingOpen() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    var boundary = HostedTestPlatform.machine(on: 0)
+    let meter = try XCTUnwrap(HostedTestPlatform.targetMeter(on: 0))
+    let beforeCount = meter.switchBetweenProcesses.count
+    let beforeSum = meter.switchBetweenProcesses.sum
+
+    try XCTUnwrap(machine.run(cpu: 0) {
+      fixture.setAccountingBeginAdvance(75)
+      defer { fixture.setAccountingBeginAdvance(0) }
+      boundary.schedulerEvent(.contextSwitch(
+        cpu: 0, from: 1, fromRunnable: true, to: 2, charging: 2,
+        at: machine.counter()))
+      boundary.beginCPUAccounting(executing: 2, charging: 2)
+      boundary.endCPUAccounting(executing: 2, charging: 2)
+    })
+
+    XCTAssertFalse(boundary.machine.accountingFailed)
+    XCTAssertEqual(meter.switchBetweenProcesses.count, beforeCount + 1)
+    XCTAssertEqual(meter.switchBetweenProcesses.sum, beforeSum + 75)
   }
 
   /// Platform hooks act on the virtual CPU's real comparator, interrupt

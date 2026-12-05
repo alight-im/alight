@@ -16,8 +16,10 @@ private struct MeasurementDigest: ByteSource {
     d = little(source, at: 24, bytes: 8)
   }
 
+  @_semantics("tarwin.context.any")
   func byteCount() -> UInt64 { 32 }
 
+  @_semantics("tarwin.context.any")
   func byteAt(_ offset: UInt64) -> UInt8 {
     precondition(offset < 32)
     let word: UInt64

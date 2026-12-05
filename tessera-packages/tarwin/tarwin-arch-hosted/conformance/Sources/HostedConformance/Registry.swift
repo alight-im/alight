@@ -85,6 +85,7 @@ public func hostedSuites() -> [HostedSuite] {
         makeChannelQueueDefaultLimitCase(), makeChannelQueueOptionLimitCase(),
         makePortPacketLimitCase(), makeRingEntryLimitCase(), makeMappingsLimitCase(),
         makeMemoryObjectBytesLimitCase(), makeTimerLimitCase(),
+        makeVirtualMachineLimitCase(), makeVirtualCPULimitCase(),
         makeProbeInstructionsLimitCase(), makeProbeMapEntriesLimitCase(),
       ]),
     HostedSuite(

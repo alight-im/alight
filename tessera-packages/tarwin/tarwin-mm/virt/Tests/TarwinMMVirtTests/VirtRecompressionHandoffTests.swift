@@ -281,4 +281,127 @@ final class VirtRecompressionHandoffTests: XCTestCase {
       }
     }
   }
+
+  /// Maintenance scheduling is the missing half of the bounded victim pass:
+  /// an aging tick is consumed before victim selection, a full conversion
+  /// quantum continues on the next serialized turn without aging again, and
+  /// the continuation ends exactly when the victim evidence is exhausted.
+  func testRecompressionMaintenanceContinuesAFullQuantumWithoutAnotherAgingEpoch() {
+    var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+    var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 1)
+    var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 1)
+    var memoryIndex = MemoryObjectSpaceIndex()
+    let backingMemory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { backingMemory.deallocate() }
+
+    objectSlots.withUnsafeMutableBufferPointer { objects in
+      entrySlots.withUnsafeMutableBufferPointer { entries in
+        pageSlots.withUnsafeMutableBufferPointer { pages in
+          let bytes = UnsafeMutableRawBufferPointer(start: backingMemory, count: 4096)
+          guard let space = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pages, bytes: bytes,
+            index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+          else { return XCTFail("space") }
+
+          var compressedBytes = [UInt8](repeating: 0, count: 4096)
+          var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 8)
+          var segmentRecords = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+          compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+            compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+              segmentRecords.withUnsafeMutableBufferPointer { recordBuffer in
+                guard var pool = CompressedSegment(
+                  identity: 9103, storage: poolStorage, slots: compressedSlotBuffer)
+                else { return XCTFail("pool") }
+                guard let object = space.create(kind: .anonymous, pages: 1)
+                else { return XCTFail("object") }
+
+                let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                defer {
+                  inputMemory.deallocate()
+                  scratchMemory.deallocate()
+                }
+                for index in 0..<4096 {
+                  inputMemory[index] = index % 512 == 0 ? UInt8(index / 512) : 0x36
+                }
+                let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+                let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+                XCTAssertTrue(space.write(object, offset: 0, from: input))
+                var table = VirtRecompressionTestTable()
+                XCTAssertTrue(
+                  space.compressPage(
+                    object, page: 0, tagged: false, scratch: scratch, pool: &pool,
+                    table: &table))
+                for _ in 0..<6 { pool.ageCompressedBlocks() }
+
+                var directory = CompressedPoolDirectory(records: recordBuffer)
+                guard let poolIndex = directory.register(capacity: 4096)
+                else { return XCTFail("directory") }
+                let accessPool: PoolSegmentAccess = { index, body in
+                  guard index == poolIndex else { return false }
+                  body(&pool)
+                  return true
+                }
+
+                withVirtRecompressionDirector { director in
+                  var state = VirtRecompressionMaintenanceState()
+                  var cursor = VirtTranslationRevocationCursor()
+                  var workspace = ZstdWorkspace()
+                  state.noteAgingEpoch()
+                  XCTAssertTrue(state.workPending)
+                  XCTAssertEqual(state.pendingAgingEpochs, 1)
+
+                  let first = executeVirtRecompressionMaintenance(
+                    state: &state, space: space, directory: &directory,
+                    thresholds: machineColdnessThresholds(), blocks: 1,
+                    scratch: scratch, table: &table, workspace: &workspace,
+                    withPoolSegment: accessPool, director: director,
+                    revocationCursor: &cursor, invalidate: { _ in true })
+
+                  guard let first else { return XCTFail("aging maintenance did not run") }
+                  XCTAssertEqual(first.cause, .agingEpoch)
+                  XCTAssertEqual(first.aging?.segmentsAged, 1)
+                  XCTAssertTrue(first.ranVictimPass)
+                  XCTAssertEqual(first.pass.attempted, 1)
+                  XCTAssertEqual(first.pass.recompressed, 1)
+                  XCTAssertTrue(first.continuationPending)
+                  XCTAssertTrue(state.continuationPending)
+                  XCTAssertEqual(state.pendingAgingEpochs, 0)
+                  guard let replacement = space.compressedReference(object, page: 0),
+                    let ageAfterFirst = pool.accessAge(replacement)
+                  else { return XCTFail("replacement") }
+                  XCTAssertEqual(pool.codec(replacement), .zstdLevel1Background)
+
+                  let second = executeVirtRecompressionMaintenance(
+                    state: &state, space: space, directory: &directory,
+                    thresholds: machineColdnessThresholds(), blocks: 1,
+                    scratch: scratch, table: &table, workspace: &workspace,
+                    withPoolSegment: accessPool, director: director,
+                    revocationCursor: &cursor, invalidate: { _ in true })
+
+                  guard let second else { return XCTFail("continuation did not run") }
+                  XCTAssertEqual(second.cause, .continuation)
+                  XCTAssertNil(second.aging)
+                  XCTAssertTrue(second.ranVictimPass)
+                  XCTAssertEqual(second.pass.attempted, 0)
+                  XCTAssertTrue(second.pass.exhaustedVictims)
+                  XCTAssertFalse(second.continuationPending)
+                  XCTAssertFalse(state.workPending)
+                  XCTAssertEqual(pool.accessAge(replacement), ageAfterFirst)
+
+                  XCTAssertNil(
+                    executeVirtRecompressionMaintenance(
+                      state: &state, space: space, directory: &directory,
+                      thresholds: machineColdnessThresholds(), blocks: 1,
+                      scratch: scratch, table: &table, workspace: &workspace,
+                      withPoolSegment: accessPool, director: director,
+                      revocationCursor: &cursor, invalidate: { _ in true }))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }

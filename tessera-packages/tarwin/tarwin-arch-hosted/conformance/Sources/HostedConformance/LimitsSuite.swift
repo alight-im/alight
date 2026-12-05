@@ -3,6 +3,7 @@ import Synchronization
 import TarwinArchHostedMachine
 import TarwinIPC
 import TarwinIPCChannels
+import TarwinHV
 import TarwinMM
 import TarwinObject
 import TarwinProbe
@@ -21,9 +22,10 @@ import TarwinTime
 // admission, port packet depth through the production credit accounting, the
 // per-process timer width through tarwin-time's production fixed-slot queue,
 // the memory-object byte ceiling through tarwin-mm's production object-space
-// capacity admission and the probe instruction and map-entry maxima through
+// capacity admission, the probe instruction and map-entry maxima through
 // tarwin-probe's production cost algebra, hook-point publication and map
-// shape admission. Each capture
+// shape admission, and the virtual-machine population and per-machine vCPU
+// maxima through tarwin-hv's production guest and vCPU admission. Each capture
 // states the exact accepted boundary, the exact rejected step beyond it,
 // that rejection was whole (no partial success, cleanup complete) and that
 // simultaneous actors on separate virtual CPUs exercised the boundary
@@ -2763,5 +2765,220 @@ func makeMappingsLimitCase() -> HostedCase {
     }
     if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
     return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+// MARK: - Hypervisor population limits
+
+/// Renders the strict section 32 health rows shared by the hypervisor
+/// population cases. `boundary` and `beyond` are decimal text deliberately:
+/// these values are acceptance evidence, not host-local arithmetic output.
+private func hostedHypervisorLimitOutcome(
+  machine: HostedMachine,
+  boundaryAccepted: Bool, beyondRejected: Bool, rejectionWhole: Bool,
+  concurrentUse: Bool, concurrentCleanup: Bool,
+  unit: String, boundary: String, beyond: String, behavior: String,
+  passSummary: String
+) -> HostedCaseOutcome {
+  var rows: [String] = []
+  var failures: [String] = []
+  let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+    && concurrentCleanup && machine.frameFaultCount == 0
+  if !boundaryAccepted { failures.append("boundary") }
+  if !beyondRejected { failures.append("beyond-admitted") }
+  if !rejectionWhole { failures.append("rejection-not-whole") }
+  if !concurrentUse { failures.append("concurrent-use") }
+  if !concurrentCleanup { failures.append("concurrent-cleanup") }
+  rows.append("rule\tmaximum")
+  rows.append("unit\t\(unit)")
+  rows.append("boundary-accepted\t\(boundary)")
+  rows.append("beyond-rejected\t\(beyond)")
+  rows.append("override\tnot-applicable")
+  rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+  rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+  rows.append("concurrent-actors\t2")
+  rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+  rows.append("concurrent-overcommit\tnone")
+  rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+  rows.append(
+    "limit-behavior\t\(behavior)\t\(passed ? "completed-passed" : "completed-failed")")
+  if passed { return .passed(passSummary, rows: rows) }
+  if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+  return .failed(failures.joined(separator: ","), rows: rows)
+}
+
+/// A fully capable host and one architecturally valid aarch64 guest
+/// configuration. The cases measure population admission, not optional
+/// nested or confidential feature admission.
+private func hostedHypervisorGuestConfiguration() -> VirtualMachineConfiguration? {
+  VirtualMachineConfiguration(
+    architecture: .aarch64, interruptController: .vGicv3Its, addressBits: 48,
+    cpuFeatures: 0, nested: false, confidential: false)
+}
+
+private func hostedHypervisorGuestCapabilities() -> GuestCapabilities {
+  GuestCapabilities(
+    stageTwo: true, interruptController: true, architecturalTimer: true,
+    nested: false, confidential: false, attestation: false, nestedConfidential: false,
+    addressBits: 48, cpuFeatures: 0)
+}
+
+/// One actor's evidence for `limits.virtual-machines`: production guest
+/// admission accepts the sixty-four live machines of one process exactly,
+/// refuses the sixty-fifth as the population limit, still distinguishes the
+/// authority refusal from population exhaustion and leaves a lower population
+/// or a cleaned process admitting a later generation.
+private func virtualMachineLimitBoundaryEvidence() -> (Bool, Bool, Bool) {
+  guard let configuration = hostedHypervisorGuestConfiguration() else {
+    return (false, false, false)
+  }
+  let host = hostedHypervisorGuestCapabilities()
+  var live: UInt64 = 0
+  var admissionsExact = true
+  while live < 64 {
+    if admitGuest(host, configuration, true, true, live) != .ok {
+      admissionsExact = false
+      break
+    }
+    live += 1
+  }
+  let authorityStillExact = admitGuest(host, configuration, false, false, 0) == .accessDenied
+    && admitGuest(host, configuration, true, false, 0) == .ok
+    && admitGuest(host, configuration, false, true, 0) == .ok
+  let boundaryAccepted = admissionsExact && live == 64 && authorityStillExact
+
+  let beyondRejected = admitGuest(host, configuration, true, true, 64) == .limit
+  let lowerPopulationStillAdmits = admitGuest(host, configuration, true, true, 63) == .ok
+  let cleanedProcessAdmits = admitGuest(host, configuration, true, true, 0) == .ok
+  let rejectionWhole = beyondRejected && lowerPopulationStillAdmits && cleanedProcessAdmits
+  return (boundaryAccepted, beyondRejected, rejectionWhole)
+}
+
+/// One actor's evidence for `limits.vcpus`: production vCPU admission fills
+/// indexes zero through 511 as one machine's population exactly, refuses the
+/// 513th vCPU whether presented as the next index or as a population already
+/// at the maximum, keeps slot occupancy distinct from population exhaustion
+/// and admits index 511 again after the population has drained back to 511.
+private func virtualCPULimitBoundaryEvidence() -> (Bool, Bool, Bool) {
+  var count: UInt64 = 0
+  var admissionsExact = true
+  while count < 512 {
+    if admitVcpu(count, false, count) != .ok {
+      admissionsExact = false
+      break
+    }
+    count += 1
+  }
+  let occupancyStillExact = admitVcpu(0, true, 1) == .busy
+  let boundaryAccepted = admissionsExact && count == 512 && occupancyStillExact
+
+  let nextIndexRefused = admitVcpu(512, false, 511) == .limit
+  let fullPopulationRefused = admitVcpu(0, false, 512) == .limit
+    && admitVcpu(511, false, 512) == .limit
+  let beyondRejected = nextIndexRefused && fullPopulationRefused
+
+  let drainedPopulationReadmits = admitVcpu(511, false, 511) == .ok
+  let cleanedMachineAdmits = admitVcpu(0, false, 0) == .ok
+  let rejectionWhole = beyondRejected && drainedPopulationReadmits && cleanedMachineAdmits
+  return (boundaryAccepted, beyondRejected, rejectionWhole)
+}
+
+/// Runs a hypervisor boundary evaluation simultaneously on both virtual
+/// CPUs. The barriers make the overlap deliberate even though the production
+/// admission decision itself is deliberately constant-time.
+private func hypervisorLimitConcurrentActor(
+  state: HostedLimitConcurrencyState,
+  evidence: () -> (Bool, Bool, Bool)
+) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  let result = evidence()
+  state.finished.wrappingAdd(1, ordering: .releasing)
+  while state.finished.load(ordering: .acquiring) < 2 {}
+  return result.0 && result.1 && result.2
+}
+
+/// `limits.virtual-machines`: the 64-virtual-machine per-process maximum
+/// through tarwin-hv's production guest admission. Every live population up
+/// to the boundary is admitted, the sixty-fifth is refused as `.limit`, the
+/// refusal remains distinct from missing authority and admits no partial
+/// population, cleanup/readmission is exact, and two simultaneous owners on
+/// separate virtual CPUs exercise the boundary without overcommit.
+func makeVirtualMachineLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.virtual-machines", suite: HostedSuiteName.limits,
+    title: "virtual machine process population maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    let machine = context.machine
+    guard let sequential = machine.run(cpu: 0, { virtualMachineLimitBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          hypervisorLimitConcurrentActor(state: state, evidence: virtualMachineLimitBoundaryEvidence)
+        },
+        second: {
+          hypervisorLimitConcurrentActor(state: state, evidence: virtualMachineLimitBoundaryEvidence)
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+    return hostedHypervisorLimitOutcome(
+      machine: machine,
+      boundaryAccepted: boundaryAccepted, beyondRejected: beyondRejected,
+      rejectionWhole: rejectionWhole, concurrentUse: concurrentUse,
+      concurrentCleanup: concurrentCleanup,
+      unit: "virtual-machines-per-process", boundary: "64", beyond: "65",
+      behavior: "virtual-machines",
+      passSummary: "the 64-virtual-machine process maximum held exactly for simultaneous owners")
+  }
+}
+
+/// `limits.vcpus`: the 512-vCPU per-machine maximum through tarwin-hv's
+/// production vCPU admission. Every index and population below the boundary
+/// is admitted, the 513th vCPU is refused as `.limit` both ways the creator
+/// can present it, existing-slot occupancy remains `.busy` rather than population
+/// exhaustion, cleanup/readmission is exact, and simultaneous actors on
+/// separate virtual CPUs exercise independent boundary populations without
+/// overcommit.
+func makeVirtualCPULimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.vcpus", suite: HostedSuiteName.limits,
+    title: "virtual cpu machine population maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    let machine = context.machine
+    guard let sequential = machine.run(cpu: 0, { virtualCPULimitBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          hypervisorLimitConcurrentActor(state: state, evidence: virtualCPULimitBoundaryEvidence)
+        },
+        second: {
+          hypervisorLimitConcurrentActor(state: state, evidence: virtualCPULimitBoundaryEvidence)
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+    return hostedHypervisorLimitOutcome(
+      machine: machine,
+      boundaryAccepted: boundaryAccepted, beyondRejected: beyondRejected,
+      rejectionWhole: rejectionWhole, concurrentUse: concurrentUse,
+      concurrentCleanup: concurrentCleanup,
+      unit: "virtual-cpus-per-machine", boundary: "512", beyond: "513",
+      behavior: "vcpus",
+      passSummary: "the 512-vCPU machine maximum held exactly for simultaneous actors")
   }
 }

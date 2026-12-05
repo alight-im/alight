@@ -384,31 +384,40 @@ public struct HostedKernelSchedulerTargetClock<Owner: HostedKernelSchedulerOwner
 /// restored the exact register frames, a frequency request is the cluster
 /// actuator and an idle plan enters the selected hosted idle state.
 public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: KernelSchedulerPlatform {
-  public typealias Machine = CPUWorkIntervalAccountingMachine<
-    SchedulerTargetMachine<HostedSchedulerMachine, HostedKernelSchedulerTargetClock<Owner>>,
-    HostedKernelSchedulerCPUAccountingBinding<Owner>,
-    HostedKernelSchedulerCounter<Owner>,
-    HostedKernelSchedulerWorkIntervalSink<Owner>
+  // The target meter is outside the execution-accounting adapter because a
+  // switch's section 12.11 cost ends only after the incoming thread's
+  // accounting run is open. Nesting them the other way would measure the
+  // architecture frame work but silently exclude the accounting half of the
+  // switch the target is defined to include.
+  public typealias Machine = SchedulerTargetMachine<
+    CPUWorkIntervalAccountingMachine<
+      HostedSchedulerMachine,
+      HostedKernelSchedulerCPUAccountingBinding<Owner>,
+      HostedKernelSchedulerCounter<Owner>,
+      HostedKernelSchedulerWorkIntervalSink<Owner>
+    >,
+    HostedKernelSchedulerTargetClock<Owner>
   >
 
   private static var machine: HostedMachine { Owner.machine }
 
   /// The per-CPU scheduler machine `KernelScheduler.compose` installs. It is
-  /// the hosted register machine wrapped in the section 12.11 target meter
-  /// the owner pins for that CPU and in exact ThreadCpu/ProcessCpu and
-  /// WorkInterval execution accounting, all over the machine's one invariant
-  /// counter.
+  /// the hosted register machine wrapped first in exact ThreadCpu/ProcessCpu
+  /// and WorkInterval execution accounting, then in the section 12.11 target
+  /// meter the owner pins for that CPU, all over the machine's one invariant
+  /// counter. That nesting makes the meter's switch endpoint the completion
+  /// of the incoming accounting open rather than the register restore alone.
   public static func machine(on cpu: Int) -> Machine {
     guard let capacity = Owner.schedulerTables.topologyCapacity(ofCPU: cpu) else {
       Owner.fault(.machineCompositionInvalid)
     }
     return Machine(
-      machine: SchedulerTargetMachine(
+      machine: CPUWorkIntervalAccountingMachine(
         machine: HostedSchedulerMachine(machine: Owner.machine),
-        clock: HostedKernelSchedulerTargetClock<Owner>(), meter: Owner.targetMeter(on: cpu)),
-      binding: HostedKernelSchedulerCPUAccountingBinding<Owner>(),
-      counter: HostedKernelSchedulerCounter<Owner>(),
-      sink: HostedKernelSchedulerWorkIntervalSink<Owner>(), cpu: cpu, capacity: capacity)
+        binding: HostedKernelSchedulerCPUAccountingBinding<Owner>(),
+        counter: HostedKernelSchedulerCounter<Owner>(),
+        sink: HostedKernelSchedulerWorkIntervalSink<Owner>(), cpu: cpu, capacity: capacity),
+      clock: HostedKernelSchedulerTargetClock<Owner>(), meter: Owner.targetMeter(on: cpu))
   }
 
   public static func counterTicks() -> UInt64 { machine.counter() }

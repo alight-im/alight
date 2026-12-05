@@ -397,9 +397,13 @@ public func handleDebugPacket(
   }
   if !session.stopped { return .ignored }
   if command == 63 && n == 1 {  // ?
+    let reportThread = session.stopReportThread(
+      currentThread: currentThread, threadCount: threadCount)
     replyStop(
-      thread: threadCount > 1 ? currentThread : 0, cause: session.stopCause,
-      targetArchitecture: targetArchitecture, registerBytes: registerBytes,
+      thread: threadCount > 1 ? reportThread : 0,
+      cause: session.stopCause,
+      targetArchitecture: reportThread == currentThread ? targetArchitecture : nil,
+      registerBytes: registerBytes,
       getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
     return .replied
   }
@@ -516,7 +520,8 @@ public func handleDebugPacket(
     // thread's answer carries its cause and number without inventing which
     // captured register set the accessor names.
     replyStop(
-      thread: threadCount > 1 ? thread.value : 0, cause: session.stopCause,
+      thread: threadCount > 1 ? thread.value : 0,
+      cause: session.stopCause(for: thread.value, threadCount: threadCount),
       targetArchitecture: thread.value == currentThread ? targetArchitecture : nil,
       registerBytes: registerBytes,
       getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)

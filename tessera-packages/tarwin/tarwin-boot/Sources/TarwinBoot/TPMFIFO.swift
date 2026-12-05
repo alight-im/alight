@@ -29,8 +29,11 @@ public struct TPMFIFO<R: TPMFIFORegisters>: TpmPort {
     self.polls = pollLimit
   }
 
+  @_semantics("tarwin.context.any")
   public func byteCount() -> UInt64 { UInt64(bytes.count) }
+  @_semantics("tarwin.context.any")
   public func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  @_semantics("tarwin.context.any")
   public mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 
   private mutating func wait(

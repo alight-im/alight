@@ -7,6 +7,13 @@ private struct ModelBytes: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
+private struct ModelByteBuffer: ByteBuffer {
+  var bytes: [UInt8]
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+}
+
 @Test func littleDecodesEachByteIntoItsOwnLane() {
   // A fixed-width little-endian read must place the byte at the lowest
   // address in the lowest lane: every trust-boundary record parser in the
@@ -31,6 +38,81 @@ private struct ModelBytes: ByteSource {
       expected |= UInt64(bytes[lane]) << (8 * lane)
     }
     #expect(little(model, at: 0, bytes: width) == expected)
+  }
+}
+
+@Test func bigDecodesEachByteIntoItsOwnLane() {
+  // Firmware and device records use their own byte order even on a
+  // little-endian processor: in a big-endian field the byte at the lowest
+  // address is the highest lane, so reversing this ordering corrupts every
+  // multi-byte value the kernel trusts.
+  let source = ModelBytes(bytes: [0x88, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x77])
+  #expect(big(source, at: 1, bytes: 1) == 0x01)
+  #expect(big(source, at: 1, bytes: 2) == 0x0102)
+  #expect(big(source, at: 1, bytes: 4) == 0x0102_0408)
+  #expect(big(source, at: 1, bytes: 8) == 0x0102_0408_1020_4080)
+  #expect(big(source, at: 2, bytes: 2) == 0x0204)
+  #expect(big(source, at: 0, bytes: 1) == 0x88)
+  #expect(big(source, at: 9, bytes: 1) == 0x77)
+  for width in UInt64(1)...8 {
+    var bytes = [UInt8](repeating: 0, count: 16)
+    for lane in 0..<Int(width) { bytes[lane] = UInt8(lane * 17 + 3) }
+    let model = ModelBytes(bytes: bytes)
+    var expected: UInt64 = 0
+    for lane in 0..<Int(width) {
+      expected |= UInt64(bytes[lane]) << (8 * (Int(width) - 1 - lane))
+    }
+    #expect(big(model, at: 0, bytes: width) == expected)
+  }
+}
+
+@Test func writeLittlePlacesExactlyOneByteInEachAscendingLane() {
+  var buffer = ModelByteBuffer(bytes: [UInt8](repeating: 0xa5, count: 12))
+  writeLittle(&buffer, at: 2, bytes: 4, value: 0x0804_0201)
+  #expect(buffer.bytes[0] == 0xa5)
+  #expect(buffer.bytes[1] == 0xa5)
+  #expect(buffer.bytes[2] == 0x01)
+  #expect(buffer.bytes[3] == 0x02)
+  #expect(buffer.bytes[4] == 0x04)
+  #expect(buffer.bytes[5] == 0x08)
+  #expect(buffer.bytes[6] == 0xa5)
+  #expect(little(buffer, at: 2, bytes: 4) == 0x0804_0201)
+
+  for width in UInt64(1)...8 {
+    buffer = ModelByteBuffer(bytes: [UInt8](repeating: 0, count: 16))
+    var value: UInt64 = 0
+    for lane in 0..<Int(width) { value |= UInt64(UInt8(lane * 17 + 3)) << (8 * lane) }
+    writeLittle(&buffer, at: 0, bytes: width, value: value)
+    #expect(little(buffer, at: 0, bytes: width) == value)
+    for lane in 0..<Int(width) {
+      #expect(buffer.bytes[lane] == UInt8((value >> (8 * lane)) & 0xff))
+    }
+  }
+}
+
+@Test func writeBigPlacesExactlyOneByteInEachDescendingLane() {
+  var buffer = ModelByteBuffer(bytes: [UInt8](repeating: 0xa5, count: 12))
+  writeBig(&buffer, at: 2, bytes: 4, value: 0x0102_0408)
+  #expect(buffer.bytes[0] == 0xa5)
+  #expect(buffer.bytes[1] == 0xa5)
+  #expect(buffer.bytes[2] == 0x01)
+  #expect(buffer.bytes[3] == 0x02)
+  #expect(buffer.bytes[4] == 0x04)
+  #expect(buffer.bytes[5] == 0x08)
+  #expect(buffer.bytes[6] == 0xa5)
+  #expect(big(buffer, at: 2, bytes: 4) == 0x0102_0408)
+
+  for width in UInt64(1)...8 {
+    buffer = ModelByteBuffer(bytes: [UInt8](repeating: 0, count: 16))
+    var value: UInt64 = 0
+    for lane in 0..<Int(width) {
+      value |= UInt64(UInt8(lane * 17 + 3)) << (8 * lane)
+    }
+    writeBig(&buffer, at: 0, bytes: width, value: value)
+    #expect(big(buffer, at: 0, bytes: width) == value)
+    for lane in 0..<Int(width) {
+      #expect(buffer.bytes[lane] == UInt8((value >> (8 * (Int(width) - 1 - lane))) & 0xff))
+    }
   }
 }
 
