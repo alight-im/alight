@@ -22,7 +22,7 @@ public struct PoolCompressionRungReport: Equatable, Sendable {
   public var assigned: UInt64 = 0
   /// Bounded batches executed. More than one is quantum repetition, not a
   /// replan or a weakening of the fixed batch bound.
-  public var batches: UInt32 = 0
+  public var batches: UInt64 = 0
   /// Candidate compressions attempted across all batches.
   public var attempted: UInt64 = 0
   /// Pages successfully compressed across all batches.
@@ -100,7 +100,7 @@ public struct SwapVictimRungReport: Equatable, Sendable {
   /// Pages the ladder assigned to swap write-out.
   public var assigned: UInt64 = 0
   /// Bounded victim passes executed.
-  public var passes: UInt32 = 0
+  public var passes: UInt64 = 0
   /// Victim segments attempted across all passes.
   public var victimsAttempted: UInt64 = 0
   /// Victim segments whose cold convertible candidates were drained.

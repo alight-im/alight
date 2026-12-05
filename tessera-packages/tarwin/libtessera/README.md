@@ -42,7 +42,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; `StreamInfo`; the slot and packet of a stream completion |
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the fifteen train-private device calls for slots, register ranges, DMA buffers, interrupt completion and fences |
 | `Power.swift` | Power record, the power page (`Power.read` from it never enters the kernel, LT-048), wake locks |
-| `PowerService.swift` | The power service's eighteen train-private calls (sections 9.4 and 26): wake-lock inspection, thermal zones, polling-CPU policy, frequency ceilings, wake sources, process-energy accounts and machine shutdown, through the `Power` resource |
+| `PowerService.swift` | The power service's nineteen train-private calls (sections 9.4 and 26): wake-lock inspection, thermal zones, polling-CPU policy, frequency ceilings, wake sources, process-energy accounts, machine shutdown and sleep, and PowerInfo baseline publication, through the `Power` resource |
 | `WorkIntervals.swift` | The five train-private work-interval calls (section 12.4): create, join, leave, begin and complete, by which the owner of a periodic production group tells the scheduler which threads work to one deadline |
 | `Random.swift` | `Random.fill` as `ThreadRandom.randomFill` (LT-060): per-thread generators with reseed on a generation change |
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
@@ -178,13 +178,15 @@ the kernel's own `LaunchServiceCalls` decoder on all three ISAs: a request's
 identity, parent, flags, stack, name, entry order, rights and handle transfer,
 successful completion into the parent's port, failure completion, fail-all,
 stale identifiers and malformed local requests that never enter the kernel.
-`PowerServiceKernelTests` runs the eighteen train-private power-service
+`PowerServiceKernelTests` runs the nineteen train-private power-service
 calls through the kernel's own `PowerServiceCalls` decoder on all three ISAs:
 wake-lock and wake-source listing records, thermal-zone registration, samples,
 removal and the packed thermal state, polling grants and their detail-carrying
 refusals, frequency ceilings, network wake patterns encoded and decoded through
 the fixed 288-byte wire record, source selection and enablement, unregistration,
-process-energy accounts, shutdown outcomes and every synchronous sleep outcome.
+process-energy accounts, shutdown outcomes, every synchronous sleep outcome and
+the packed PowerInfo baseline publication, including malformed local baselines
+that never enter the kernel.
 The test context writes exactly
 one kernel wire record into each caller-owned buffer and records the words the
 production decoder understood.
@@ -391,7 +393,7 @@ exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
 from one handle to 2048, a ring submission of a file read, a timer and
 an endpoint `sendTo`, the device end of a stream, with a ring of
-two slots and of thirty-two, the time service's three clock calls, a performance session read and start, a
+two slots and of thirty-two, the time service's three clock calls, a PowerInfo baseline publication, a performance session read and start, a
 sample record of 2 and of 256 addresses, a probe attachment with no maps
 and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring

@@ -24,7 +24,8 @@ XPC authorization and IOSurface transfer) is provided by Tessera.app.
 The view returned by `makeView()` accepts first responder and first mouse. When
 it enters a window it enables mouse-moved events there and claims first
 responder unless an embedded host control already owns it. The view forwards
-keyboard (including key equivalents), button, motion, wheel, gesture and tablet
+keyboard (including key equivalents), button, motion, wheel, gesture, Force
+Touch pressure and tablet
 events through `MacDisplayOutput.inputHandler`, with each location converted
 into the output view's own coordinate system and paired with that view's
 extent. Focus is true only while the output view is first responder of a key

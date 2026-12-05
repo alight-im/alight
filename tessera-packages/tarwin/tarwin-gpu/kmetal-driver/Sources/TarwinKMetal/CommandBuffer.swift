@@ -22,6 +22,9 @@ public enum KMetalCommandKind: UInt8 {
   case indirectIndexedDraw = 8
   /// Copy a validated texel region between two textures.
   case textureCopy = 9
+  /// Copy a validated texel region between linear buffer memory and a
+  /// texture.
+  case bufferTextureCopy = 10
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -47,6 +50,9 @@ public enum KMetalCommandRefusal: Equatable {
   /// The texture copy geometry, usage or object pair is not one the contract
   /// admits.
   case invalidTextureCopy
+  /// The buffer/texture copy geometry, layout, usage or object pair is not
+  /// one the contract admits.
+  case invalidBufferTextureCopy
   /// The command storage is full.
   case full
   /// The command buffer was committed; it records nothing more.
@@ -324,6 +330,35 @@ public struct KMetalRecordedTextureCopy: Equatable {
   public let size: KMetalTextureExtent
 }
 
+/// Which side of a buffer/texture copy is read and which is written.
+public enum KMetalBufferTextureCopyDirection: UInt8, Equatable {
+  /// Linear buffer memory is the source and the texture the destination.
+  case bufferToTexture = 1
+  /// The texture is the source and linear buffer memory the destination.
+  case textureToBuffer = 2
+}
+
+/// One copy between linear buffer memory and a texture. `rowBytes` is the
+/// exact payload bytes of one row of `size.width` in the texture's format,
+/// resolved by the family or KMetal's format knowledge before the driver
+/// contract is entered; `bytesPerRow` and `bytesPerImage` are the exact
+/// strides of the linear layout. The recorded buffer range is the exact
+/// transfer extent derived from those three values, never a client's
+/// unbounded claim. Compressed-block alignment, texel-format density and
+/// family layout constraints remain the family backend's validation.
+public struct KMetalRecordedBufferTextureCopy: Equatable {
+  public let direction: KMetalBufferTextureCopyDirection
+  public let texture: KMetalRecordedTexture
+  public let buffer: KMetalBufferRange
+  public let slice: UInt32
+  public let level: UInt32
+  public let origin: KMetalTextureOrigin
+  public let size: KMetalTextureExtent
+  public let rowBytes: UInt64
+  public let bytesPerRow: UInt64
+  public let bytesPerImage: UInt64
+}
+
 /// One recorded command, validated and copied into private storage when it
 /// was encoded (Tarwin.md section 22.5 rule 3: validation happens on private
 /// copies). What it carries is the driver's evidence — the local object
@@ -353,6 +388,8 @@ public struct KMetalRecordedCommand: Equatable {
   public let indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
   /// The frozen texture copy; nil for every other command.
   public let textureCopy: KMetalRecordedTextureCopy?
+  /// The frozen buffer/texture copy; nil for every other command.
+  public let bufferTextureCopy: KMetalRecordedBufferTextureCopy?
 }
 
 /// Caller-owned storage of one command.
@@ -370,6 +407,7 @@ public struct KMetalCommandSlot {
   internal var indirectDraw: KMetalRecordedIndirectDraw?
   internal var indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
   internal var textureCopy: KMetalRecordedTextureCopy?
+  internal var bufferTextureCopy: KMetalRecordedBufferTextureCopy?
 
   public init() {}
 }
@@ -440,7 +478,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch,
       draw: slot.draw, indexedDraw: slot.indexedDraw,
       indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw,
-      textureCopy: slot.textureCopy)
+      textureCopy: slot.textureCopy, bufferTextureCopy: slot.bufferTextureCopy)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -458,7 +496,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     draw: KMetalRecordedDraw? = nil, indexedDraw: KMetalRecordedIndexedDraw? = nil,
     indirectDraw: KMetalRecordedIndirectDraw? = nil,
     indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw? = nil,
-    textureCopy: KMetalRecordedTextureCopy? = nil
+    textureCopy: KMetalRecordedTextureCopy? = nil,
+    bufferTextureCopy: KMetalRecordedBufferTextureCopy? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -473,6 +512,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].indirectDraw = indirectDraw
     slots[count].indirectIndexedDraw = indirectIndexedDraw
     slots[count].textureCopy = textureCopy
+    slots[count].bufferTextureCopy = bufferTextureCopy
     count += 1
     return nil
   }
@@ -842,6 +882,9 @@ public struct KMetalCommandBuffer: ~Copyable {
         destinationOrigin, size: size, description: destinationDescription,
         level: destinationLevel)
     else { return .invalidTextureCopy }
+    if sourceDescription.usage & KMetalTextureUsage.protected != 0,
+      destinationDescription.usage & KMetalTextureUsage.protected == 0
+    { return .invalidTextureCopy }
     if sourceDescription.binding == destinationDescription.binding,
       sourceSlice == destinationSlice, sourceLevel == destinationLevel,
       Self.textureRegionsOverlap(
@@ -858,6 +901,125 @@ public struct KMetalCommandBuffer: ~Copyable {
       textureCopy: copy)
   }
 
+  /// Derive the exact linear extent of a texture-region transfer. The
+  /// strides are part of the command's layout, not hints: rows may not
+  /// overlap (`rowBytes <= bytesPerRow`) and one depth slice's whole extent
+  /// may not overlap the next (`layerBytes <= bytesPerImage`). Overflow is
+  /// a refusal because an extent that cannot be represented cannot be
+  /// validated.
+  private static func linearTextureTransferBytes(
+    size: KMetalTextureExtent, rowBytes: UInt64, bytesPerRow: UInt64,
+    bytesPerImage: UInt64
+  ) -> UInt64? {
+    guard size.width != 0, size.height != 0, size.depth != 0,
+      rowBytes != 0, bytesPerRow != 0, bytesPerImage != 0,
+      rowBytes <= bytesPerRow
+    else { return nil }
+    let rowSpans = (size.height - 1).multipliedReportingOverflow(by: bytesPerRow)
+    guard !rowSpans.overflow else { return nil }
+    let layer = rowSpans.partialValue.addingReportingOverflow(rowBytes)
+    guard !layer.overflow, layer.partialValue <= bytesPerImage else { return nil }
+    let imageSpans = (size.depth - 1).multipliedReportingOverflow(by: bytesPerImage)
+    guard !imageSpans.overflow else { return nil }
+    let total = imageSpans.partialValue.addingReportingOverflow(layer.partialValue)
+    guard !total.overflow else { return nil }
+    return total.partialValue
+  }
+
+  private mutating func recordBufferTextureCopy(
+    direction: KMetalBufferTextureCopyDirection,
+    buffer: KMetalBuffer, bufferOffset: UInt64,
+    texture: KMetalTexture, slice: UInt32, level: UInt32,
+    origin: KMetalTextureOrigin, size: KMetalTextureExtent,
+    rowBytes: UInt64, bytesPerRow: UInt64, bytesPerImage: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    textures: borrowing KMetalTextureTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = textures.resolve(texture, context: context) else {
+      return .invalidBufferTextureCopy
+    }
+    let textureUsage = direction == .bufferToTexture
+      ? KMetalTextureUsage.blitDestination : KMetalTextureUsage.blitSource
+    guard description.permitsUsage(textureUsage),
+      slice < description.layers, level < description.mipLevels,
+      Self.textureRegionFits(origin, size: size, description: description, level: level)
+    else { return .invalidBufferTextureCopy }
+    // There is no unprotected linear-buffer form of protected memory in
+    // this contract. A protected texture may therefore never be read back
+    // into a buffer here; capture and readback are subject to Tarwin.md
+    // section 22.10 rule 5 as much as presentation is.
+    if direction == .textureToBuffer,
+      description.usage & KMetalTextureUsage.protected != 0
+    { return .invalidBufferTextureCopy }
+    guard
+      let bytes = Self.linearTextureTransferBytes(
+        size: size, rowBytes: rowBytes, bytesPerRow: bytesPerRow,
+        bytesPerImage: bytesPerImage)
+    else { return .invalidBufferTextureCopy }
+    let access = direction == .bufferToTexture
+      ? KMetalBufferAccess.deviceRead : KMetalBufferAccess.deviceWrite
+    guard
+      let range = buffers.range(
+        of: buffer, offset: bufferOffset, bytes: bytes, access: access, context: context)
+    else { return .invalidRange }
+    if range.binding == description.binding { return .overlapping }
+    let copy = KMetalRecordedBufferTextureCopy(
+      direction: direction,
+      texture: KMetalRecordedTexture(ticket: texture, description: description),
+      buffer: range, slice: slice, level: level, origin: origin, size: size,
+      rowBytes: rowBytes, bytesPerRow: bytesPerRow, bytesPerImage: bytesPerImage)
+    return record(
+      kind: .bufferTextureCopy, destination: Self.emptyRange(), source: nil, value: 0,
+      bufferTextureCopy: copy)
+  }
+
+  /// Record a copy from linear buffer memory into a texture region. The
+  /// buffer range validated is exactly the extent derived from `size`,
+  /// `rowBytes` and the two strides, and must carry device-read access.
+  /// `rowBytes` is the exact payload bytes of one row of the region in the
+  /// texture's format; compressed-block and format-density validation remain
+  /// the family backend's because the generic table preserves format tokens
+  /// without interpreting them.
+  public mutating func copyFromBuffer(
+    _ source: KMetalBuffer, sourceOffset: UInt64,
+    rowBytes: UInt64, bytesPerRow: UInt64, bytesPerImage: UInt64,
+    toTexture destination: KMetalTexture, destinationSlice: UInt32,
+    destinationLevel: UInt32, destinationOrigin: KMetalTextureOrigin,
+    size: KMetalTextureExtent,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    textures: borrowing KMetalTextureTable
+  ) -> KMetalCommandRefusal? {
+    recordBufferTextureCopy(
+      direction: .bufferToTexture, buffer: source, bufferOffset: sourceOffset,
+      texture: destination, slice: destinationSlice, level: destinationLevel,
+      origin: destinationOrigin, size: size,
+      rowBytes: rowBytes, bytesPerRow: bytesPerRow, bytesPerImage: bytesPerImage,
+      context: context, buffers: buffers, textures: textures)
+  }
+
+  /// Record a copy from a texture region into linear buffer memory. The
+  /// destination range validated is exactly the extent derived from `size`,
+  /// `rowBytes` and the two strides, and must carry device-write access.
+  /// Protected texture memory is refused outright: this contract has no
+  /// protected linear-buffer evidence, and readback through ordinary memory
+  /// would expose plaintext.
+  public mutating func copyFromTexture(
+    _ source: KMetalTexture, sourceSlice: UInt32, sourceLevel: UInt32,
+    sourceOrigin: KMetalTextureOrigin, size: KMetalTextureExtent,
+    toBuffer destination: KMetalBuffer, destinationOffset: UInt64,
+    rowBytes: UInt64, bytesPerRow: UInt64, bytesPerImage: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    textures: borrowing KMetalTextureTable
+  ) -> KMetalCommandRefusal? {
+    recordBufferTextureCopy(
+      direction: .textureToBuffer, buffer: destination, bufferOffset: destinationOffset,
+      texture: source, slice: sourceSlice, level: sourceLevel,
+      origin: sourceOrigin, size: size,
+      rowBytes: rowBytes, bytesPerRow: bytesPerRow, bytesPerImage: bytesPerImage,
+      context: context, buffers: buffers, textures: textures)
+  }
+
   private func recordsPipelineWork() -> Bool {
     for index in 0..<count where slots[index].live && Self.isPipelineWork(slots[index].kind) {
       return true
@@ -866,7 +1028,10 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   private func recordsTextureWork() -> Bool {
-    for index in 0..<count where slots[index].live && slots[index].kind == .textureCopy {
+    for index in 0..<count
+    where slots[index].live
+      && (slots[index].kind == .textureCopy || slots[index].kind == .bufferTextureCopy)
+    {
       return true
     }
     return false
@@ -876,7 +1041,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     switch kind {
     case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
       return true
-    case .fill, .copy, .textureCopy: return false
+    case .fill, .copy, .textureCopy, .bufferTextureCopy: return false
     }
   }
 
@@ -1106,6 +1271,10 @@ public struct KMetalCommandBuffer: ~Copyable {
     buffers: borrowing KMetalBufferTable
   ) -> Bool {
     if slot.kind == .textureCopy { return true }
+    if slot.kind == .bufferTextureCopy {
+      guard let copy = slot.bufferTextureCopy else { return false }
+      return buffers.resolve(copy.buffer.buffer, context: context) != nil
+    }
     if slot.kind == .dispatch || slot.kind == .draw { return true }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch,
@@ -1159,7 +1328,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     case .indirectIndexedDraw:
       pipeline = slot.indirectIndexedDraw?.pipeline
       render = true
-    case .fill, .copy, .textureCopy:
+    case .fill, .copy, .textureCopy, .bufferTextureCopy:
       return true
     }
     guard let pipeline,
@@ -1181,6 +1350,10 @@ public struct KMetalCommandBuffer: ~Copyable {
     buffers: inout KMetalBufferTable
   ) -> Bool {
     if slot.kind == .textureCopy { return true }
+    if slot.kind == .bufferTextureCopy {
+      guard let copy = slot.bufferTextureCopy else { return false }
+      return buffers.beginUse(copy.buffer.buffer, context: context)
+    }
     if slot.kind == .dispatch || slot.kind == .draw { return true }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch else { return false }
@@ -1216,6 +1389,10 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, buffers: inout KMetalBufferTable
   ) {
     if slot.kind == .textureCopy { return }
+    if slot.kind == .bufferTextureCopy {
+      if let copy = slot.bufferTextureCopy { buffers.endUse(copy.buffer.buffer) }
+      return
+    }
     if slot.kind == .dispatch || slot.kind == .draw { return }
     if slot.kind == .indirectDispatch {
       if let indirect = slot.indirectDispatch { buffers.endUse(indirect.arguments.buffer) }
@@ -1260,7 +1437,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       ticket = slot.indirectDraw?.pipeline.ticket
     case .indirectIndexedDraw:
       ticket = slot.indirectIndexedDraw?.pipeline.ticket
-    case .fill, .copy, .textureCopy:
+    case .fill, .copy, .textureCopy, .bufferTextureCopy:
       return true
     }
     guard let ticket else { return false }
@@ -1289,6 +1466,19 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     textures: borrowing KMetalTextureTable
   ) -> Bool {
+    if slot.kind == .bufferTextureCopy {
+      guard let copy = slot.bufferTextureCopy,
+        let description = textures.resolve(copy.texture.ticket, context: context),
+        copy.texture.matches(description)
+      else { return false }
+      switch copy.direction {
+      case .bufferToTexture:
+        return description.permitsUsage(KMetalTextureUsage.blitDestination)
+      case .textureToBuffer:
+        return description.permitsUsage(KMetalTextureUsage.blitSource)
+          && description.usage & KMetalTextureUsage.protected == 0
+      }
+    }
     guard slot.kind == .textureCopy else { return true }
     guard let copy = slot.textureCopy,
       let source = textures.resolve(copy.source.ticket, context: context),
@@ -1298,12 +1488,17 @@ public struct KMetalCommandBuffer: ~Copyable {
       source.permitsUsage(KMetalTextureUsage.blitSource),
       destination.permitsUsage(KMetalTextureUsage.blitDestination)
     else { return false }
-    return true
+    return source.usage & KMetalTextureUsage.protected == 0
+      || destination.usage & KMetalTextureUsage.protected != 0
   }
 
   private static func beginTextureUse(
     of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
   ) -> Bool {
+    if slot.kind == .bufferTextureCopy {
+      guard let copy = slot.bufferTextureCopy else { return false }
+      return textures.retain(copy.texture.ticket)
+    }
     guard slot.kind == .textureCopy else { return true }
     guard let copy = slot.textureCopy else { return false }
     guard textures.retain(copy.source.ticket) else { return false }
@@ -1317,6 +1512,11 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func endTextureUse(
     of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
   ) {
+    if slot.kind == .bufferTextureCopy {
+      guard let copy = slot.bufferTextureCopy else { return }
+      textures.release(copy.texture.ticket)
+      return
+    }
     guard slot.kind == .textureCopy, let copy = slot.textureCopy else { return }
     textures.release(copy.destination.ticket)
     textures.release(copy.source.ticket)

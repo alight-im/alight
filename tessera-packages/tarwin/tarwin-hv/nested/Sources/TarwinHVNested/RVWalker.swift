@@ -52,7 +52,9 @@ public struct RVStageOneWalker: Sendable {
   }
 
   private func physicalAddress(in entry: UInt64) -> UInt64 {
-    (entry >> 10) << 12
+    // The PPN field is bits 53...10. NAPOT, PBMT and the extension bits above
+    // it are metadata, never high physical-address bits.
+    ((entry >> 10) & ((UInt64(1) << 44) - 1)) << 12
   }
 
   private func reservedPhysicalBits(in entry: UInt64) -> UInt64 {
