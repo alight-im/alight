@@ -811,7 +811,12 @@ composition makes one at boot, arms and disarms the registry for a sleep
 through `armForSleep` and `disarmForSleep` with its bounded per-source board
 operations, activates interrupt sources and matches network packets under the
 same serialization, and calls `processExited` for every process that exits.
-The service calls are:
+When a fixed routing table such as `PacketWakeBindingSet` owns part of the
+sleep dispatch, `armForSleep(token:through:)` lends that composition the
+registry and its pinned rollback scratch under the same lock for exactly one
+whole-registry arming pass (PW-145); resume dispatch borrows the registry
+through `withRegistry`, whose lock is the serialization the binding table
+already requires. The service calls are:
 
 - `Power.wakeSources(power, version, cursor, address, bytes)`: one page of
   registrations, oldest first, as 48-byte version-1 records (source, owner,

@@ -736,6 +736,89 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
   }
 
+  // MARK: ACPI IVRS coverage composition
+
+  /// One segment-zero host carrying the machine's validated IVRS as its
+  /// translation evidence.
+  private func ivrsHost(_ entries: [UInt8]) -> MachinePciHost {
+    MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255,
+      iommu: .ivrs(FirmwareIvrsSet(table: ivrsTable([ivrsBlock(entries)]))))
+  }
+
+  /// AMD IOMMU aliases are device-table identities: requesters firmware
+  /// delivers under one index are inseparable however their ACS evidence
+  /// looks, while a requester no entry covers cannot receive a slot.
+  func testIvrsAliasesJoinGroupsAndUncoveredRequestersFailClosed() throws {
+    let host = ivrsHost(ivrsSelect(0) + ivrsAliasSelect(0x0008, alias: 0) + ivrsSelect(0x0010))
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    sim.add(endpoint(), bus: 0, device: 2)
+    sim.add(endpoint(), bus: 0, device: 4)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let aliased = try XCTUnwrap(inventory.device(pci(0, 1)))
+    let distinct = try XCTUnwrap(inventory.device(pci(0, 2)))
+    let uncovered = try XCTUnwrap(inventory.device(pci(0, 4)))
+    XCTAssertNotNil(first.group)
+    XCTAssertEqual(first.group, aliased.group)
+    XCTAssertNotNil(distinct.group)
+    XCTAssertNotEqual(first.group, distinct.group)
+    XCTAssertNil(uncovered.group)
+  }
+
+  /// The same device-table number at two different AMD IOMMU units is not
+  /// shared identity: unit ownership is part of the stream key.
+  func testIvrsSameDeviceIndexAtDifferentUnitsDoesNotJoinGroups() throws {
+    let table = ivrsTable([
+      ivrsBlock(base: 0xfeb8_0000, ivrsAliasSelect(0, alias: 0)),
+      ivrsBlock(base: 0xfec8_0000, ivrsAliasSelect(0x0008, alias: 0)),
+    ])
+    let host = MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255, iommu: .ivrs(FirmwareIvrsSet(table: table)))
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let second = try XCTUnwrap(inventory.device(pci(0, 1)))
+    XCTAssertNotNil(first.group)
+    XCTAssertNotNil(second.group)
+    XCTAssertNotEqual(first.group, second.group)
+  }
+
+  /// If one function of a multi-function device is outside IVRS coverage,
+  /// the whole inseparable hardware group loses its slot eligibility.
+  func testIvrsUncoveredMemberUncoversItsWholeInseparableGroup() throws {
+    let host = ivrsHost(ivrsSelect(0))
+    var sim = SimMachine()
+    sim.add(endpoint().multifunction, bus: 0, device: 0, function: 0)
+    sim.add(endpoint(), bus: 0, device: 0, function: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 0))).group)
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 1))).group)
+  }
+
+  /// A structurally invalid table is not partially trusted: enumeration
+  /// still lists the function but no coverage can be guessed for it.
+  func testMalformedIvrsRefusesEveryFunctionBehindTheHost() throws {
+    let table = ivrsTable([ivrsBlock(ivrsAll())])
+    var bytes = table.bytes
+    bytes[20] ^= 0xff
+    let host = MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255,
+      iommu: .ivrs(FirmwareIvrsSet(table: IvrsTableBytes(bytes: bytes))))
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
+  }
+
   func testGroupsFollowIsolationEvidence() throws {
     var sim = SimMachine()
     // Two endpoints behind ports that enforce ACS: each alone.

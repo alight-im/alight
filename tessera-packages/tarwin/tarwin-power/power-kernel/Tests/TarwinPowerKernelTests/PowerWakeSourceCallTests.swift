@@ -188,6 +188,48 @@ final class PowerWakeSourceCallTests: XCTestCase {
       status(1), "a boolean is exactly zero or one")
   }
 
+  func testAWholeSleepDispatcherUsesTheSpacesPinnedScratch() {
+    let host = Host(wakeSources: 4)
+    let interrupt = host.wakeSources.pointee.register(
+      owner: 1, device: 44, kind: .interrupt, pattern: nil)
+    XCTAssertNotEqual(interrupt, 0)
+    let pattern = WakePattern(offset: 0, data: [0x45], mask: [0xff])!
+    let packet = host.wakeSources.pointee.register(
+      owner: 1, device: 77, kind: .networkPattern, pattern: pattern)
+    XCTAssertNotEqual(packet, 0)
+
+    var operationRan = false
+    var pinnedWords = 0
+    var armedRoutes: [UInt64] = []
+    let armed = host.wakeSources.pointee.armForSleep(token: 9) { registry, scratch, sleep in
+      operationRan = true
+      pinnedWords = scratch.count
+      return registry.armForSleep(
+        token: sleep, scratch: scratch,
+        arm: { source, _ in
+          // A production dispatcher routes a kernel-matched network pattern
+          // to its device table here and every other source to the board.
+          armedRoutes.append(source.kind == .networkPattern ? 1 : 0)
+          return true
+        },
+        disarm: { _, _ in })
+    }
+    XCTAssertTrue(armed)
+    XCTAssertTrue(operationRan)
+    XCTAssertEqual(pinnedWords, 4)
+    XCTAssertEqual(armedRoutes, [0, 1])
+
+    var disarmedRoutes: [UInt64] = []
+    let disarmed = host.wakeSources.pointee.withRegistry { registry in
+      registry.disarmForSleep(token: 9) { source, _ in
+        disarmedRoutes.append(source.kind == .networkPattern ? 1 : 0)
+        return true
+      }
+    }
+    XCTAssertTrue(disarmed)
+    XCTAssertEqual(disarmedRoutes, [0, 1])
+  }
+
   func testAnArmedRegistrationCannotChangeUntilResumeDisarmDrains() {
     let host = Host(userWords: 512)
     var service = fixture(host)

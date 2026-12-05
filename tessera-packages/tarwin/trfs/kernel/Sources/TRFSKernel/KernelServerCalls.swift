@@ -329,6 +329,52 @@ extension KernelFileContext {
     let range = calls.userRange
     return calls.machine.withServer(volume: view.volume, mount: view.mount) {
       mount -> FileAnswer in
+      if write, offset == .max {
+        // A File.write append is one atomic position reservation. Gather the
+        // whole scatter list before the server is asked anything: splitting it
+        // into several wire appends could interleave another append between
+        // the pieces, while a too-long append must fail before it publishes a
+        // prefix.
+        var gathered: UInt64 = 0
+        var appendFailure: UInt32? = nil
+        var appendIndex: UInt64 = 0
+        let most = unsafe min(mount.bounce.count, mount.volume.transferBytes)
+        while appendIndex < UInt64(bufferCount), appendFailure == nil {
+          var pair: (UInt64, UInt64) = (0, 0)
+          let copied = withUnsafeMutableBytes(of: &pair) {
+            unsafe context.calls.readBytes(from: buffers + appendIndex * 16, into: $0)
+          }
+          guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound)
+          else {
+            appendFailure = FileCode.invalidArgument
+            break
+          }
+          guard pair.1 <= UInt64(most) - gathered else {
+            appendFailure = FileCode.outOfRange
+            break
+          }
+          let start = Int(gathered), size = Int(pair.1)
+          let piece = unsafe UnsafeMutableRawBufferPointer(
+            rebasing: mount.bounce[start..<(start + size)])
+          guard size == 0 || (unsafe context.calls.readBytes(from: pair.0, into: piece)) else {
+            appendFailure = FileCode.invalidArgument
+            break
+          }
+          gathered += pair.1
+          appendIndex += 1
+        }
+        if let appendFailure { return .failed(appendFailure) }
+        let piece = unsafe UnsafeMutableRawBufferPointer(
+          rebasing: mount.bounce[0..<Int(gathered)])
+        switch unsafe mount.volume.writeFile(
+          file: found.file, offset: .max, bytes: UnsafeRawBufferPointer(piece))
+        {
+        case .failure(let error): return .failed(error)
+        case .success(let count):
+          if count != 0 { context.modified(view) }
+          return FileAnswer(result0: UInt64(count))
+        }
+      }
       var done: UInt64 = 0
       var failure: UInt32? = nil
       var index: UInt64 = 0
@@ -368,6 +414,26 @@ extension KernelFileContext {
     let context = self
     let machine = calls.machine
     return machine.withServer(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
+      if write, offset == .max {
+        // The memory-object form is the same single wire append. It is copied
+        // before publication, so a range the mount cannot carry atomically
+        // changes nothing.
+        let most = unsafe min(mount.bounce.count, mount.volume.transferBytes)
+        guard length <= UInt64(most) else { return .failed(FileCode.outOfRange) }
+        let piece = unsafe UnsafeMutableRawBufferPointer(
+          rebasing: mount.bounce[0..<Int(length)])
+        guard length == 0
+          || (unsafe machine.copyMemory(header, offset: memoryOffset, bytes: piece, store: false))
+        else { return .failed(FileCode.outOfRange) }
+        switch unsafe mount.volume.writeFile(
+          file: found.file, offset: .max, bytes: UnsafeRawBufferPointer(piece))
+        {
+        case .failure(let error): return .failed(error)
+        case .success(let count):
+          if count != 0 { context.modified(view) }
+          return FileAnswer(result0: UInt64(count))
+        }
+      }
       var done: UInt64 = 0
       let failure = unsafe context.serverTransfer(
         &mount, found.file, offset: offset, length: length, write: write, done: &done
@@ -382,12 +448,10 @@ extension KernelFileContext {
     }
   }
 
-  /// `File.sync`, `File.resize` and `File.allocate` on a server volume.
-  /// The wire has no clone: it answers unsupported, as it may where the
-  /// backing filesystem shares no blocks. Allocate reaches the server,
-  /// whose backing filesystem performs it or answers unsupported; the
-  /// volume's own backing governs its size, so the namespace limit is the
-  /// wire's range.
+  /// `File.sync`, `File.resize`, `File.allocate` and `File.clone` on a server
+  /// volume. Allocate and clone reach the server, whose backing filesystem
+  /// performs them or answers unsupported; the volume's own backing governs
+  /// its size, so the namespace limit is the wire's range.
   // Invariant: As `serverRun`.
   func serverControl(
     _ number: UInt64, _ words: UnsafeBufferPointer<UInt64>, _ found: FileOperand,

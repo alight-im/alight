@@ -174,6 +174,63 @@ final class ServerVolumeCallTests: XCTestCase {
     XCTAssertEqual(host.links?.refused, 0)
   }
 
+  func testAServerAppendIsOneAtomicRequestOrNothing() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "note", bytes: "base")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let note = lookup(&c, root, "note")
+    let file = open(&c, note.result0, mode: TrfsOpenMode.read | TrfsOpenMode.write)
+    XCTAssertEqual(file.error, 0)
+
+    // The mount's stage and bounce are 8 KiB. A scatter write one byte
+    // longer cannot be one server append, so it fails before the server is
+    // asked rather than publishing a prefix.
+    let oversized = [UInt8](repeating: 0x61, count: 8193)
+    let refused = write(&c, file.result0, oversized, at: .max)
+    XCTAssertEqual(refused.error, 6)
+    XCTAssertEqual(refused.result0, 0)
+    XCTAssertEqual(server.text("note"), "base")
+    XCTAssertEqual(server.seen.filter { $0.op == .write }.count, 0)
+
+    // Within the mount's atomic capacity the whole scatter list is gathered
+    // first and reaches the server as one append request, in list order.
+    let firstBytes = [UInt8](repeating: 0x62, count: 5000)
+    let secondBytes = [UInt8](repeating: 0x63, count: 2000)
+    let first = c.put(firstBytes, at: 4096)
+    let second = c.put(secondBytes, at: 12288)
+    let list = c.put(words([first, 5000, second, 2000]), at: 2048)
+    let written = c.submit(TarwinCall.fileWrite, [file.result0, UInt64.max, list, 2])
+    XCTAssertEqual(written.error, 0)
+    XCTAssertEqual(written.result0, 7000)
+    let writes = server.seen.filter { $0.op == .write }
+    XCTAssertEqual(writes.count, 1)
+    XCTAssertEqual(writes[0].offset, UInt64.max)
+    XCTAssertEqual(writes[0].inputBytes, 7000)
+    XCTAssertEqual(server.text("note"), "base" + String(decoding: firstBytes + secondBytes, as: UTF8.self))
+
+    // The memory-object form follows the same contract: too long fails
+    // before a request, and a carried write is one append request.
+    let header = host.memory(bytes: 8193)
+    let memory = c.install(header, rights: TarwinRights.read | TarwinRights.write)
+    host.memories[header.pointee.koid]!.initializeMemory(as: UInt8.self, repeating: 0x64)
+    let refusedMemory = c.submit(
+      TarwinCall.fileWriteMemory, [file.result0, UInt64.max, memory, 0, 8193])
+    XCTAssertEqual(refusedMemory.error, 6)
+    XCTAssertEqual(refusedMemory.result0, 0)
+    XCTAssertEqual(server.seen.filter { $0.op == .write }.count, 1)
+    let memoryWritten = c.submit(
+      TarwinCall.fileWriteMemory, [file.result0, UInt64.max, memory, 0, 7000])
+    XCTAssertEqual(memoryWritten.error, 0)
+    XCTAssertEqual(memoryWritten.result0, 7000)
+    let allWrites = server.seen.filter { $0.op == .write }
+    XCTAssertEqual(allWrites.count, 2)
+    XCTAssertEqual(allWrites[1].offset, UInt64.max)
+    XCTAssertEqual(allWrites[1].inputBytes, 7000)
+    XCTAssertEqual(server.text("note")?.suffix(7000), String(repeating: "d", count: 7000))
+  }
+
   func testChangesGoToTheServer() throws {
     let host = CallHost()
     let server = host.serve()

@@ -34,6 +34,18 @@ import Testing
       """,
       at: fakebin.appendingPathComponent("swiftc"))
     try executable("#!/bin/bash\nexit 1\n", at: fakebin.appendingPathComponent("swift"))
+    // The script under test must never enter the real compile queue from a
+    // test that is itself running in one of its jobs. Its fixture queue runs
+    // the fake Swift product directly, so the build fails immediately instead
+    // of waiting for a queue slot its parent can never release.
+    try executable(
+      """
+      #!/bin/bash
+      printf '%s\n' "$*" >"\(root.path)/swiftq-invocation"
+      shift
+      exec "$@"
+      """,
+      at: fakebin.appendingPathComponent("swiftq"))
 
     let work = root.appendingPathComponent("work")
     let process = Process()
@@ -47,13 +59,19 @@ import Testing
     environment["TARWIN_E2E_LIVE_TREE"] = "1"
     environment["TARWIN_E2E_WORK"] = work.path
     environment["TARWIN_E2E_TOOLS"] = root.appendingPathComponent("tools").path
+    environment["TARWIN_SWIFTQ"] = fakebin.appendingPathComponent("swiftq").path
     process.environment = environment
-    process.standardOutput = Pipe()
-    process.standardError = Pipe()
+    // This test never inspects the run's output. Pipes would fill and block
+    // the child before the parent could reap it if a fixture regression ever
+    // made the script print a real compile log.
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
     try process.run()
     process.waitUntilExit()
 
     #expect(process.terminationStatus != 0)
     #expect(FileManager.default.fileExists(atPath: work.appendingPathComponent("host-build.log").path))
+    let queued = try String(contentsOf: root.appendingPathComponent("swiftq-invocation"), encoding: .utf8)
+    #expect(queued.contains("build -j 2"))
   }
 }

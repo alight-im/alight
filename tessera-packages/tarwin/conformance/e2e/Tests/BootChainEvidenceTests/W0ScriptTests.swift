@@ -92,6 +92,7 @@ import Testing
     environment["PATH"] = fakebin.path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
     environment["TARWIN_E2E_LIVE_TREE"] = "1"
     environment["TARWIN_E2E_TOOLS"] = shared.path
+    environment["TARWIN_SWIFTQ"] = fakebin.appendingPathComponent("swiftq").path
     process.environment = environment
     process.standardOutput = Pipe()
     let error = Pipe()
