@@ -99,21 +99,46 @@ jobs:
         if: matrix.pkg.tests
         working-directory: ${{ matrix.pkg.path }}
         # SwiftPM only, no xcodebuild: run each test bundle on a booted
-        # iPhone with xctest.
+        # iPhone with xctest. Every matrix job creates its own iOS 27 device:
+        # matrix jobs run concurrently, and sharing whichever simulator happens
+        # to be newest makes their state and boot lifecycle interfere.
         run: |
           set -euo pipefail
           platform=$(xcrun --sdk iphonesimulator --show-sdk-platform-path)
-          device=$(xcrun simctl list devices available -j \
-            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
-          xcrun simctl boot "$device"
-          xcrun simctl bootstatus "$device"
+          runtimes=$(xcrun simctl list runtimes -j)
+          runtime=$(jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable and (.version | startswith("27.")))] | last | .identifier' <<<"$runtimes")
+          device_type=$(jq -r --arg runtime "$runtime" '.runtimes[] | select(.identifier == $runtime) | [.supportedDeviceTypes[] | select(.productFamily == "iPhone")] | first | .identifier' <<<"$runtimes")
+          if [ "$runtime" = null ] || [ "$device_type" = null ]; then
+            echo "an available iOS 27 runtime with an iPhone device type is required" >&2
+            exit 1
+          fi
+          name="ci-${{ matrix.pkg.slug }}-${{ github.run_id }}-${{ github.run_attempt }}-$RANDOM"
+          device=$(xcrun simctl create "$name" "$device_type" "$runtime")
+          cleanup() {
+            xcrun simctl shutdown "$device" &>/dev/null || true
+            xcrun simctl delete "$device" &>/dev/null || true
+          }
+          trap cleanup EXIT
+          xcrun simctl bootstatus "$device" -b
           export SIMCTL_CHILD_DYLD_FRAMEWORK_PATH="$platform/Developer/Library/Frameworks"
           export SIMCTL_CHILD_DYLD_LIBRARY_PATH="$platform/Developer/usr/lib"
-          find .build -maxdepth 5 -name '*.xctest' -path '*iphonesimulator*' -print0 \
-            | while IFS= read -r -d '' bundle; do
-                echo "Running $bundle on simulator $device"
-                xcrun simctl spawn "$device" "$platform/Developer/Library/Xcode/Agents/xctest" "$PWD/$bundle"
-              done
+          found=0
+          failures=0
+          while IFS= read -r -d '' bundle; do
+            found=$((found + 1))
+            echo "Running $bundle on simulator $device"
+            if ! xcrun simctl spawn "$device" "$platform/Developer/Library/Xcode/Agents/xctest" "$PWD/$bundle"; then
+              failures=$((failures + 1))
+            fi
+          done < <(find .build -maxdepth 5 -name '*.xctest' -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "no iOS simulator test bundle was produced" >&2
+            exit 1
+          fi
+          if [ "$failures" -ne 0 ]; then
+            echo "$failures of $found iOS test bundles failed" >&2
+            exit 1
+          fi
 
   linux:
     name: Linux ${{ matrix.pkg.name }} (${{ matrix.pkg.arch }})

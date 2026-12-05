@@ -6,7 +6,7 @@ class as given. Who may put which class on a command is decided here, where
 the thread and its job are known.
 
 Run filtered package tests on the host. `QosScaleBenchmarkTests` is the
-constant-time submission-path benchmark; `sh tests/check-embedded.sh` is an
+constant-time submission-path benchmark; `sh check-embedded.sh` is an
 Embedded Swift object-only check of the module without heap allocation for
 the three kernel targets. Neither demonstrates a booted Tarwin kernel.
 

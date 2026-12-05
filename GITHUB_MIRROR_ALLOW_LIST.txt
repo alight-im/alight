@@ -1,0 +1,89 @@
+# What the Tessera monorepo's GitHub mirror may publish.
+#
+# One repository path per line: a folder (everything under it) or a single
+# file. Anything not listed stays private, and so does the history of
+# sequences that touched only unlisted paths. Blank lines and lines starting
+# with `#` are ignored. Cairn keeps `.env` files, private keys,
+# certificates, credential files and `security-research` folders out even
+# inside a listed folder.
+#
+# A line may end in `since N`: that entry publishes only from sequence N,
+# so the backported history never shows what a file held before it was
+# meant to go public (the README before its rewrite, the subscription
+# client before private code moved out).
+#
+# Changing this file is a request like any other: what goes public changes
+# only when the change lands. Cairn's mirror reads the list as of the newest
+# sequence (the `allowList` setting of a mirror names this file).
+#
+# This file is itself published. Never name a private project, folder or
+# package in it, not even in a comment: saying what stays private is fine,
+# saying what it is called is a leak.
+#
+# Revisited on 2026-12-02 with the owner: the projects already public on
+# GitHub through their own mirrors, plus our open-source infrastructure
+# (Cairn, MeshScale, kcode) and the dependencies they need to build. Only
+# genuinely open-source Swift libraries are listed; the design system, the
+# account packages and the other subscription clients stay private.
+
+# The front door: the README, every public map (`**/NAME` matches that file
+# name in any folder; private folders keep theirs in MAP-INTERNAL.md) and
+# the top-level agent rules. This list itself goes out as well, so the
+# mirror carries the exact record of what it may publish; the `since` gate
+# keeps its earlier revisions, whose comments named private projects, out
+# of the backported history.
+README.md since 1654
+**/MAP.md since 1700
+AGENTS.md since 1700
+GITHUB_MIRROR_ALLOW_LIST.txt since 16500
+# Agent guides inside published folders go out with them; a private
+# folder's AGENTS.md, CLAUDE.md and MAP-INTERNAL.md stay private.
+# CI: the workflows and the script that picks what to build, so the
+# public mirror checks every push.
+.github since 1654
+
+# Tessera OS (public as tessera-os/tessera): the Tarwin kernel, boot
+# loader, architecture ports, drivers and conformance suite under
+# `tarwin/`, and the Linux-based system build with its services, tools
+# and apps.
+tessera-packages
+
+# Swift packages public under tessera-os
+swift-packages/kwift-db
+swift-packages/kten
+swift-packages/model-board
+swift-packages/ai-sdk
+# ChatGPT (Codex) subscriptions only; the other subscription clients stay
+# private.
+swift-packages/ai-subscriptions since 1654
+# model-board builds with it.
+swift-packages/swallowed-error-check since 1654
+# MeshScale logs through it.
+swift-packages/kwift-log since 1654
+
+# Infrastructure: Cairn (version control and review), MeshScale (the mesh
+# VPN) and kcode (the build tool). The cloud services stay private.
+infrastructure/cairn-swift since 1654
+infrastructure/meshscale since 1654
+apps/kcode since 1654
+# Cairn's LZFSE codec on Linux and Windows (the only Kios package listed).
+kios/KCompression since 1654
+
+# Kira language and libraries public under kira-lang-com
+languages/klf-kira
+languages/kira-language-framework
+languages/karc
+kira-packages/ai-sdk
+kira-packages/argument-parser
+kira-packages/ember
+kira-packages/kcoreanimation
+kira-packages/kcoreui
+kira-packages/kira-code
+kira-packages/kira-db
+kira-packages/kira-ipc
+kira-packages/kira-layout
+kira-packages/kira-skill-bench
+kira-packages/kira-system
+kira-packages/kira-ui
+kira-packages/krenderbox
+apps/kira-live
