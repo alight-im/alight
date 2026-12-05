@@ -508,7 +508,15 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
     return true
   }
 
-  private enum RangeEdit { case remove, revokeWrite }
+  private enum RangeEdit {
+    case remove
+    case revokeWrite
+    case revokeExecute
+    case revokeWriteOrExecute
+
+    var write: Bool { self == .revokeWrite || self == .revokeWriteOrExecute }
+    var execute: Bool { self == .revokeExecute || self == .revokeWriteOrExecute }
+  }
 
   /// Remove every translation of `[base, base + size)`. On return no
   /// processor holds one, so the frames behind them may be given to
@@ -529,6 +537,24 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
     base: UInt64, size: UInt64, memory: inout Memory
   ) -> TranslationEditResult {
     edit(.revokeWrite, base: base, size: size, memory: &memory)
+  }
+
+  /// Take the execute permission off every translation of the range
+  /// (`Memory.protect`). On return no processor can execute through one.
+  public mutating func revokeExecute<Memory: TranslationTableMemory & ~Copyable>(
+    base: UInt64, size: UInt64, memory: inout Memory
+  ) -> TranslationEditResult {
+    edit(.revokeExecute, base: base, size: size, memory: &memory)
+  }
+
+  /// Take the write and execute permissions off every translation of the
+  /// range. Read authority remains; Tarwin's W^X rule means no live leaf
+  /// needs more than one of the two revoked bits, but malformed already-live
+  /// entries lose both rather than retaining either.
+  public mutating func revokeWriteOrExecute<Memory: TranslationTableMemory & ~Copyable>(
+    base: UInt64, size: UInt64, memory: inout Memory
+  ) -> TranslationEditResult {
+    edit(.revokeWriteOrExecute, base: base, size: size, memory: &memory)
   }
 
   private mutating func edit<Memory: TranslationTableMemory & ~Copyable>(
@@ -581,9 +607,13 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
         outcome = .refused
         break
       }
-      if operation == .revokeWrite && !decoded.leaf.writable {
-        address = entryBase + extent
-        continue
+      if operation != .remove {
+        let writes = operation.write && decoded.leaf.writable
+        let executes = operation.execute && decoded.leaf.executable
+        if !writes && !executes {
+          address = entryBase + extent
+          continue
+        }
       }
       if !whole {
         // A large page the range only partly covers becomes small ones.
@@ -607,9 +637,10 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
           continue
         }
       }
-      if operation == .revokeWrite {
+      if operation != .remove {
         var leaf = decoded.leaf
-        leaf.writable = false
+        if operation.write { leaf.writable = false }
+        if operation.execute { leaf.executable = false }
         let new = format.leaf(leaf, depth: found.depth, grouped: false)
         guard new != 0 else { outcome = .refused; break }
         if format.replacementNeedsBreak(old: found.entry, new: new, depth: found.depth) {

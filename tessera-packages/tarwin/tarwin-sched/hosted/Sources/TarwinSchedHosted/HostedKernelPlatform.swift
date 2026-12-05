@@ -190,6 +190,15 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     return UnsafeBufferPointer(idleStateStorage[cpu])
   }
 
+  /// One CPU's machine-wide topology capacity, the same unit placement and
+  /// WorkInterval accounting use. Nil for a CPU outside the composed machine
+  /// or a capacity the boot model could not represent.
+  public func topologyCapacity(ofCPU cpu: Int) -> UInt32? {
+    guard cpu >= 0, cpu < capacityModels.count else { return nil }
+    let capacity = capacityModels[cpu].capacityPpb
+    return capacity == 0 ? nil : capacity
+  }
+
   /// Processor descriptions for `KernelScheduler.compose` from the copied
   /// machine facts. Instruction-feature and efficiency-class bits are not
   /// facts the hosted frequency or core model carries, so the kernel supplies
@@ -236,6 +245,14 @@ public protocol HostedKernelSchedulerOwner {
   static func thermalCeilingHz(cluster: UInt32) -> UInt64
   /// What the work intervals with threads on a cluster demand of it now.
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32
+  /// One exactly paired execution slice of a WorkInterval worker. The hook
+  /// runs inside the scheduler's machine switch serialization; the owner
+  /// converts the invariant-counter endpoints to Monotonic time, splits them
+  /// at interval epochs and charges its objects without re-entering the
+  /// scheduler. `thread` is the executing worker even when synchronous-IPC
+  /// donation charges the CPU clock to another subject.
+  static func workIntervalSlice(
+    thread: UInt64, fromCounter: UInt64, toCounter: UInt64, cpu: Int, capacity: UInt32)
   /// A thread left the scheduler for good.
   static func workIntervalThreadExited(_ thread: UInt64)
   /// Open the caller-owned ThreadCpu/ProcessCpu run of an accounting
@@ -314,6 +331,25 @@ public struct HostedKernelSchedulerCPUAccountingBinding<Owner: HostedKernelSched
   }
 }
 
+/// The owner boundary as the destination of exact WorkInterval execution
+/// slices. The value carries no policy: conversion, epoch splitting and the
+/// interval object lock stay with the kernel object owner, while this adapter
+/// preserves the executing thread and per-CPU capacity evidence exactly.
+public struct HostedKernelSchedulerWorkIntervalSink<Owner: HostedKernelSchedulerOwner>:
+  SchedulerWorkIntervalSink
+{
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func workIntervalSlice(
+    thread: UInt64, fromCounter: UInt64, toCounter: UInt64, cpu: Int, capacity: UInt32
+  ) {
+    Owner.workIntervalSlice(
+      thread: thread, fromCounter: fromCounter, toCounter: toCounter,
+      cpu: cpu, capacity: capacity)
+  }
+}
+
 /// The section 12.11 clock of one hosted scheduler machine. Time comes from
 /// the machine's own invariant counter, so the measurement uses the same
 /// Monotonic clock as the scheduler; process identity remains the owner's
@@ -338,25 +374,31 @@ public struct HostedKernelSchedulerTargetClock<Owner: HostedKernelSchedulerOwner
 /// restored the exact register frames, a frequency request is the cluster
 /// actuator and an idle plan enters the selected hosted idle state.
 public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: KernelSchedulerPlatform {
-  public typealias Machine = CPUAccountingMachine<
+  public typealias Machine = CPUWorkIntervalAccountingMachine<
     SchedulerTargetMachine<HostedSchedulerMachine, HostedKernelSchedulerTargetClock<Owner>>,
     HostedKernelSchedulerCPUAccountingBinding<Owner>,
-    HostedKernelSchedulerCounter<Owner>
+    HostedKernelSchedulerCounter<Owner>,
+    HostedKernelSchedulerWorkIntervalSink<Owner>
   >
 
   private static var machine: HostedMachine { Owner.machine }
 
   /// The per-CPU scheduler machine `KernelScheduler.compose` installs. It is
   /// the hosted register machine wrapped in the section 12.11 target meter
-  /// the owner pins for that CPU and in exact ThreadCpu/ProcessCpu execution
-  /// accounting, all over the machine's one invariant counter.
+  /// the owner pins for that CPU and in exact ThreadCpu/ProcessCpu and
+  /// WorkInterval execution accounting, all over the machine's one invariant
+  /// counter.
   public static func machine(on cpu: Int) -> Machine {
-    Machine(
+    guard let capacity = Owner.schedulerTables.topologyCapacity(ofCPU: cpu) else {
+      Owner.fault(.machineCompositionInvalid)
+    }
+    return Machine(
       machine: SchedulerTargetMachine(
         machine: HostedSchedulerMachine(machine: Owner.machine),
         clock: HostedKernelSchedulerTargetClock<Owner>(), meter: Owner.targetMeter(on: cpu)),
       binding: HostedKernelSchedulerCPUAccountingBinding<Owner>(),
-      counter: HostedKernelSchedulerCounter<Owner>(), cpu: cpu)
+      counter: HostedKernelSchedulerCounter<Owner>(),
+      sink: HostedKernelSchedulerWorkIntervalSink<Owner>(), cpu: cpu, capacity: capacity)
   }
 
   public static func counterTicks() -> UInt64 { machine.counter() }

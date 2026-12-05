@@ -14,6 +14,7 @@
 .globl _start
 _start:
     msr daifset, #0xf
+    msr spsel, #1
     mrs x9, CurrentEL
     cmp x9, #0x8
     b.ne fail_wrong_el
@@ -38,6 +39,11 @@ _start:
      */
     adrp x23, probe_tables
     add x23, x23, :lo12:probe_tables
+    mov x1, x23
+    mov x2, #(3 * 16384 / 8)
+1:  str xzr, [x1], #8
+    subs x2, x2, #1
+    b.ne 1b
     add x1, x23, #16384
     orr x2, x1, #3
     str x2, [x23]
@@ -69,14 +75,16 @@ _start:
     isb
     tlbi vmalle1
     tlbi alle2
-    dsb nsh
+    dsb sy
     isb
 
     /* Enable translation, the data cache and the instruction cache before
-     * any instruction bytes are rewritten. */
-    mov x9, #0x180d
-    movk x9, #0x30d0, lsl #16
-    movk x9, #0x0800, lsl #32
+     * any instruction bytes are rewritten. Preserve the reset/architectural
+     * control values and set only the three controls this probe needs. */
+    mrs x9, sctlr_el1
+    orr x9, x9, #1
+    orr x9, x9, #(1 << 2)
+    orr x9, x9, #(1 << 12)
     msr sctlr_el1, x9
     isb
 

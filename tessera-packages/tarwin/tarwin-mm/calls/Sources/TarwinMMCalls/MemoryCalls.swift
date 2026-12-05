@@ -81,6 +81,14 @@ public protocol MemoryCallContext {
   /// unchanged. The default below is correct only for compositions such as
   /// the hosted harness where no guest translations are ever published.
   func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool
+  /// Revoke only the stated authority in the caller's published
+  /// translations. Compositions that publish no translations need no extra
+  /// conformance: the default below validates the extent exactly as the
+  /// all-access entry does. Implementations with live tables override it so
+  /// a protection change does not fault read-only access it never withdrew.
+  func revokeCallerTranslations(
+    base: UInt64, size: UInt64, revocation: TranslationRevocation
+  ) -> Bool
   /// Take the write permission off every published translation of the
   /// frames behind this page-aligned object range, in every address space
   /// and through every object that shares those frames (the object and its
@@ -132,6 +140,18 @@ extension MemoryCallContext {
 
   public func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
     validExtent(base, length: size) && alignedTo(base, alignment: UInt64(memory.objects.pageSize))
+      && alignedTo(size, alignment: UInt64(memory.objects.pageSize))
+  }
+
+  public func revokeCallerTranslations(
+    base: UInt64, size: UInt64, revocation: TranslationRevocation
+  ) -> Bool {
+    // In a composition without published translations every scoped
+    // revocation is already complete. All-access revocation keeps using the
+    // original entry so existing conformers remain the compatibility path.
+    if revocation == .all { return revokeCallerTranslations(base: base, size: size) }
+    return validExtent(base, length: size)
+      && alignedTo(base, alignment: UInt64(memory.objects.pageSize))
       && alignedTo(size, alignment: UInt64(memory.objects.pageSize))
   }
 
@@ -892,6 +912,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     guard base <= UInt64.max - length else { return memoryCallError(1) }
     let end = base + length
     var failure: UInt32 = 0
+    var withdrawWrite = false
+    var withdrawExecute = false
+    var hadAccess = false
     context.withCallerSpace { space in
       var cursor = base
       while cursor < end && failure == 0 {
@@ -907,6 +930,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           return
         }
         let overlapEnd = min(end, info.base + info.size)
+        if info.protection != .none { hadAccess = true }
+        if info.protection == .readWrite, protection != .readWrite { withdrawWrite = true }
+        if info.protection == .readExecute, protection != .readExecute { withdrawExecute = true }
         let offset = info.objectOffset + cursor - info.base
         guard let allowed = self.objectAllowsProtection(
           info.object, offset: offset, length: overlapEnd - cursor, protection: protection)
@@ -922,8 +948,23 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       }
     }
     if failure != 0 { return memoryCallError(failure) }
-    guard context.revokeCallerTranslations(base: base, size: length) else {
-      return memoryCallError(30)
+    // A none protection withdraws read as well as write or execute, so it
+    // is a full removal. Every other target keeps read authority; only the
+    // authorities actually lost need a new fault.
+    let revocation: TranslationRevocation?
+    if protection == .none {
+      revocation = hadAccess ? .all : nil
+    } else {
+      switch (withdrawWrite, withdrawExecute) {
+      case (false, false): revocation = nil
+      case (true, false): revocation = .write
+      case (false, true): revocation = .execute
+      case (true, true): revocation = .writeOrExecute
+      }
+    }
+    if let revocation {
+      guard context.revokeCallerTranslations(base: base, size: length, revocation: revocation)
+      else { return memoryCallError(30) }
     }
     let changed = context.withCallerSpace {
       $0.protectRange(

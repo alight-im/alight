@@ -4,7 +4,13 @@ import XCTest
 
 private final class Counter: SchedulerCounterSource {
   var value: UInt64 = 100
+  var nextValue: UInt64?
   func sample() -> UInt64 {
+    if let nextValue {
+      value = nextValue
+      self.nextValue = nil
+      return value
+    }
     value += 7
     return value
   }
@@ -80,6 +86,27 @@ private final class FrameMachine: SchedulerMachine {
   func enterIdle() { events.append(.idle) }
   func endCPUAccounting(executing: UInt64, charging: UInt64) {}
   func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+}
+
+private final class IntervalSink: SchedulerWorkIntervalSink {
+  struct Slice: Equatable {
+    var thread: UInt64
+    var from: UInt64
+    var to: UInt64
+    var cpu: Int
+    var capacity: UInt32
+  }
+
+  var slices: [Slice] = []
+  var records = true
+
+  func workIntervalSlice(
+    thread: UInt64, fromCounter: UInt64, toCounter: UInt64, cpu: Int, capacity: UInt32
+  ) {
+    guard records else { return }
+    slices.append(Slice(
+      thread: thread, from: fromCounter, to: toCounter, cpu: cpu, capacity: capacity))
+  }
 }
 
 final class CPUAccountingMachineTests: XCTestCase {
@@ -186,5 +213,115 @@ final class CPUAccountingMachineTests: XCTestCase {
     adapted.endCPUAccounting(executing: 1, charging: 1)
     XCTAssertTrue(adapted.accountingFailed)
     XCTAssertTrue(adapted.hasActiveAccountingRun)
+  }
+}
+
+final class CPUWorkIntervalAccountingMachineTests: XCTestCase {
+  private typealias Adapted = CPUWorkIntervalAccountingMachine<
+    FrameMachine, Binding, Counter, IntervalSink
+  >
+
+  private func makeMachine(
+    binding: Binding, sink: IntervalSink, counter: Counter = Counter()
+  ) -> Adapted {
+    Adapted(
+      machine: FrameMachine(), binding: binding, counter: counter, sink: sink,
+      cpu: 0, capacity: 800)
+  }
+
+  /// One execution boundary gives the CPU clock and interval owner the same
+  /// counter pair. The charging subject is the scheduling-context owner,
+  /// while the interval worker is the thread whose frame executed.
+  func testOneCounterPairReachesTheClockAndIntervalExactly() {
+    let binding = Binding()
+    let sink = IntervalSink()
+    var machine = makeMachine(binding: binding, sink: sink)
+
+    machine.beginCPUAccounting(executing: 8, charging: 7)
+    machine.endCPUAccounting(executing: 8, charging: 7)
+
+    XCTAssertFalse(machine.accountingFailed)
+    XCTAssertEqual(binding.events, [
+      .begin(thread: 7, cpu: 0, counter: 107),
+      .end(counter: 114),
+    ])
+    XCTAssertEqual(sink.slices, [
+      IntervalSink.Slice(thread: 8, from: 107, to: 114, cpu: 0, capacity: 800)
+    ])
+  }
+
+  /// The combined adapter keeps the machine-frame order of the separate
+  /// accounting hooks: close before saving the outgoing frame, open after
+  /// restoring the incoming one.
+  func testSwitchKeepsAccountingAtTheFrameBoundary() {
+    let binding = Binding()
+    let sink = IntervalSink()
+    let frames = FrameMachine()
+    var heart = SchedulerHeart(
+      now: 0, identity: 1,
+      machine: Adapted(
+        machine: frames, binding: binding, counter: Counter(), sink: sink,
+        cpu: 0, capacity: 800))
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+
+    frames.events.removeAll()
+    binding.events.removeAll()
+    sink.slices.removeAll()
+    XCTAssertEqual(heart.wake(2, now: 1), .switched(from: 1, to: 2))
+
+    XCTAssertEqual(frames.events, [.save(1), .restore(2)])
+    XCTAssertEqual(binding.events, [
+      .end(counter: 114), .begin(thread: 2, cpu: 0, counter: 121),
+    ])
+    XCTAssertEqual(sink.slices, [
+      IntervalSink.Slice(thread: 1, from: 107, to: 114, cpu: 0, capacity: 800)
+    ])
+  }
+
+  /// Pairing failures are latched before either owner can see a partial or
+  /// duplicated slice.
+  func testMismatchedPairsAndBindingRefusalsLatchWithoutASlice() {
+    let binding = Binding()
+    let sink = IntervalSink()
+    var machine = makeMachine(binding: binding, sink: sink)
+    machine.beginCPUAccounting(executing: 8, charging: 7)
+    machine.endCPUAccounting(executing: 8, charging: 8)
+    XCTAssertTrue(machine.accountingFailed)
+    XCTAssertTrue(machine.hasActiveWorkIntervalSlice)
+    XCTAssertEqual(sink.slices, [])
+
+    let refused = Binding()
+    refused.failEnd = true
+    machine = makeMachine(binding: refused, sink: sink)
+    machine.beginCPUAccounting(executing: 8, charging: 7)
+    machine.endCPUAccounting(executing: 8, charging: 7)
+    XCTAssertTrue(machine.accountingFailed)
+    XCTAssertTrue(machine.hasActiveAccountingRun)
+    XCTAssertEqual(sink.slices, [])
+
+    let backwards = Counter()
+    machine = makeMachine(binding: Binding(), sink: sink, counter: backwards)
+    machine.beginCPUAccounting(executing: 8, charging: 7)
+    backwards.nextValue = 1
+    machine.endCPUAccounting(executing: 8, charging: 7)
+    XCTAssertTrue(machine.accountingFailed)
+    XCTAssertTrue(machine.hasActiveWorkIntervalSlice)
+    XCTAssertEqual(sink.slices, [])
+  }
+
+  func testSharedExecutionAccountingBenchmark() {
+    let binding = Binding()
+    let sink = IntervalSink()
+    sink.records = false
+    var machine = makeMachine(binding: binding, sink: sink)
+    measureOperations {
+      for _ in 0..<1_024 {
+        machine.beginCPUAccounting(executing: 8, charging: 7)
+        machine.endCPUAccounting(executing: 8, charging: 7)
+      }
+    }
+    XCTAssertFalse(machine.accountingFailed)
   }
 }

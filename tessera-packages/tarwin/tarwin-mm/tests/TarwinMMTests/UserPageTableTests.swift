@@ -266,6 +266,32 @@ private func settled(_ memory: TableMemory, sourceLocation: SourceLocation = #_s
   _ = table.destroy(memory: &memory)
 }
 
+@Test func userPageTableRevokesExecuteAndWriteIndependently() {
+  var memory = TableMemory()
+  var table = UserPageTable(format: PlainFormat(), memory: &memory)!
+  #expect(
+    table.publish(virtual: userBase, leaf: page(0x8000_0000, write: true), memory: &memory)
+      == .done)
+  #expect(
+    table.publish(virtual: userBase + 4096, leaf: page(0x8000_1000, execute: true), memory: &memory)
+      == .done)
+  #expect(
+    table.publish(virtual: userBase + 8192, leaf: page(0x8000_2000), memory: &memory)
+      == .done)
+
+  #expect(table.revokeExecute(base: userBase, size: 3 * 4096, memory: &memory) == .done)
+  #expect(table.lookup(userBase, memory: &memory)?.leaf == page(0x8000_0000, write: true))
+  #expect(table.lookup(userBase + 4096, memory: &memory)?.leaf == page(0x8000_1000))
+  #expect(table.lookup(userBase + 8192, memory: &memory)?.leaf == page(0x8000_2000))
+  #expect(table.revokeExecute(base: userBase, size: 3 * 4096, memory: &memory) == .unchanged)
+
+  #expect(table.revokeWrite(base: userBase, size: 3 * 4096, memory: &memory) == .done)
+  #expect(table.lookup(userBase, memory: &memory)?.leaf == page(0x8000_0000))
+  #expect(table.revokeWriteOrExecute(base: userBase, size: 3 * 4096, memory: &memory) == .unchanged)
+  settled(memory)
+  _ = table.destroy(memory: &memory)
+}
+
 @Test func userPageTableRemovesARangeAndReturnsItsTables() {
   var memory = TableMemory()
   var table = UserPageTable(format: PlainFormat(), memory: &memory)!

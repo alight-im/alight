@@ -691,6 +691,11 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelDebugSM
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh" x86_64-unknown-none-elf
+# The x64 wired-interrupt probe completes the wired-interrupt matrix beside
+# aarch64 and rv64 above: the IOAPIC select/data programming routes COM1's
+# IRQ4 wire to an IDT vector, delivery is taken through the production frame
+# path and the mask, unmask and edge evidence boot on QEMU's q35 machine.
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/WiredInterruptProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
 # The exact-vector context switch probe beside the portable context-switch

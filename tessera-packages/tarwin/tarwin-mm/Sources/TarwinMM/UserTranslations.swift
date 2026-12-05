@@ -36,6 +36,12 @@ public enum TranslationRevocation: UInt8, Equatable, Sendable {
   /// Only the permission to write: the frames are about to be shared
   /// copy-on-write.
   case write = 1
+  /// Only the permission to execute: a protection change withdrew it.
+  case execute = 2
+  /// Write or execute authority, in translations that carry either. Used
+  /// when one protection-change range withdraws different authorities in
+  /// different mappings.
+  case writeOrExecute = 3
 }
 
 public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
@@ -213,6 +219,26 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
     return result
   }
 
+  /// Take the execute permission off every translation of the range. On
+  /// return no processor can execute through one.
+  public mutating func revokeExecute<Memory: TranslationTableMemory & ~Copyable>(
+    base: UInt64, size: UInt64, memory: inout Memory
+  ) -> TranslationEditResult {
+    let result = table.revokeExecute(base: base, size: size, memory: &memory)
+    if result == .done { reconcile(base: base, size: size, memory: &memory) }
+    return result
+  }
+
+  /// Take write and execute permissions off the translations of the range.
+  /// Read-only access remains valid where the protection change kept it.
+  public mutating func revokeWriteOrExecute<Memory: TranslationTableMemory & ~Copyable>(
+    base: UInt64, size: UInt64, memory: inout Memory
+  ) -> TranslationEditResult {
+    let result = table.revokeWriteOrExecute(base: base, size: size, memory: &memory)
+    if result == .done { reconcile(base: base, size: size, memory: &memory) }
+    return result
+  }
+
   // MARK: Access aging
 
   /// Collect the hardware access evidence of the whole address space into
@@ -269,6 +295,8 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
           switch revocation {
           case .all: remove(base: base, size: size, memory: &memory)
           case .write: revokeWrite(base: base, size: size, memory: &memory)
+          case .execute: revokeExecute(base: base, size: size, memory: &memory)
+          case .writeOrExecute: revokeWriteOrExecute(base: base, size: size, memory: &memory)
           }
         if result != .done && result != .unchanged { intact = false }
       }

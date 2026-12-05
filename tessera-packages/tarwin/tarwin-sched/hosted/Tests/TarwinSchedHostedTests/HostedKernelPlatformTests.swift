@@ -6,10 +6,38 @@ import TarwinTime
 import TarwinTimeDeep
 import XCTest
 
+private struct HostedWorkIntervalSlice: Equatable {
+  var thread: UInt64
+  var fromCounter: UInt64
+  var toCounter: UInt64
+  var cpu: Int
+  var capacity: UInt32
+}
+
+private final class HostedWorkIntervalSliceLog: @unchecked Sendable {
+  private let lock = NSLock()
+  private var storage: [HostedWorkIntervalSlice] = []
+
+  func append(_ slice: HostedWorkIntervalSlice) {
+    lock.lock()
+    storage.append(slice)
+    lock.unlock()
+  }
+
+  func take() -> [HostedWorkIntervalSlice] {
+    lock.lock()
+    defer { lock.unlock() }
+    let slices = storage
+    storage.removeAll()
+    return slices
+  }
+}
+
 private final class HostedKernelPlatformFixture: @unchecked Sendable {
   let machine: HostedMachine
   let tables: HostedKernelSchedulerTables
   let records: UnsafeMutableBufferPointer<KernelSchedulerThread>
+  let workIntervalSlices = HostedWorkIntervalSliceLog()
   let targetStorage: UnsafeMutableBufferPointer<UInt64>
   let targetMeters: [SchedulerTargetMeter]
   let timerLanes: HostedKernelTimerLanes
@@ -135,6 +163,13 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
 
   static func thermalCeilingHz(cluster: UInt32) -> UInt64 { .max }
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 { 0 }
+  static func workIntervalSlice(
+    thread: UInt64, fromCounter: UInt64, toCounter: UInt64, cpu: Int, capacity: UInt32
+  ) {
+    fixture.workIntervalSlices.append(HostedWorkIntervalSlice(
+      thread: thread, fromCounter: fromCounter, toCounter: toCounter,
+      cpu: cpu, capacity: capacity))
+  }
   static func workIntervalThreadExited(_ thread: UInt64) {}
 
   static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
@@ -321,6 +356,35 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(
       fixture.processClock.pointee.processNanoseconds(sample: { _ in machine.counter() }), 42)
     XCTAssertEqual(fixture.machine.frameFaultCount, 0)
+  }
+
+  /// The composed machine gives the WorkInterval owner the same exact
+  /// execution slice as the CPU clock: one counter pair, the executing worker
+  /// rather than the donated charging subject, and the CPU's topology
+  /// capacity rather than a cluster-frequency unit.
+  func testHostedMachineBoundaryComposesExactWorkIntervalAccounting() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    var boundary = HostedTestPlatform.machine(on: 1)
+    _ = fixture.workIntervalSlices.take()
+
+    var opened = UInt64(0)
+    var closed = UInt64(0)
+    try XCTUnwrap(machine.run(cpu: 1) {
+      opened = machine.counter()
+      boundary.beginCPUAccounting(executing: 7, charging: 3)
+      XCTAssertTrue(machine.advanceCounter(by: 42))
+      closed = machine.counter()
+      boundary.endCPUAccounting(executing: 7, charging: 3)
+      XCTAssertEqual(closed, opened + 42)
+    })
+
+    XCTAssertFalse(boundary.accountingFailed)
+    XCTAssertEqual(fixture.workIntervalSlices.take(), [
+      HostedWorkIntervalSlice(
+        thread: 7, fromCounter: opened, toCounter: closed,
+        cpu: 1, capacity: fixture.tables.capacityModels[1].capacityPpb)
+    ])
   }
 
   /// Platform hooks act on the virtual CPU's real comparator, interrupt

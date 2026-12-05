@@ -28,6 +28,7 @@ object() { # module, extra swiftc arguments..., sources
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -march=rv64imac_zicsr_zicfilp1p0 -Xcc -mabi=lp64 \
     -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch \
+    -Xcc -mcf-branch-label-scheme=unlabeled \
     -Xcc -mcmodel=medany -Xllvm -enable-machine-outliner=never \
     -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
     -module-name "$module" "$@" -c -o "$out/$module.o"

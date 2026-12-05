@@ -57,6 +57,9 @@ public enum KernelSchedulerFault: UInt8, Equatable, Sendable {
   /// The architecture refused to defer preemption work onto the interrupted
   /// thread's own stack.
   case threadWorkRefused
+  /// Machine facts needed to compose a processor boundary contradict one
+  /// another or are missing.
+  case machineCompositionInvalid
 }
 
 /// What programming the processor's wake source did. `programmed` carries
