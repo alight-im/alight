@@ -97,6 +97,25 @@ public enum DeviceKitLogPayload: Equatable, Sendable {
   /// section 6.5. Both sides are carried because clearing policy is as
   /// security- and behavior-significant as installing it.
   case matchOverrideChange(previous: MatchOverridePolicy?, current: MatchOverridePolicy?)
+  /// The device left the machine while exact client requests were still
+  /// outstanding against it (DK-0050). The kernel completes those requests
+  /// with `DeviceRemoved` independently of the manager (DV-020); this record
+  /// is the manager's one exact diagnostic of the data-path loss, attributed
+  /// to the node and carrying how much work was in flight when it left.
+  case deviceRemovedWithOutstandingRequests(outstanding: UInt64)
+
+  /// The section 21 diagnostic code this payload is one spelling of, or nil
+  /// for payloads the diagnostic table does not name. The mapping is part of
+  /// the event itself, so no downstream transport can misfile the record.
+  public var diagnosticCode: DeviceKitDiagnosticCode? {
+    switch self {
+    case .stateChange, .matchOverrideChange: nil
+    case .matchFailure(let failure): failure.diagnostic
+    case .restart: .driverRestarted
+    case .restartBudgetExhausted: .restartBudgetExhausted
+    case .deviceRemovedWithOutstandingRequests: .deviceRemovedWithOutstandingRequests
+    }
+  }
 }
 
 /// One structured manager event. The transport supplies the timestamp and

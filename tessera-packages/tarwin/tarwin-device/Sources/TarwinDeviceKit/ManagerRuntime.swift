@@ -107,6 +107,13 @@ public struct DeviceKitManagerRuntime: Sendable {
   /// strictly increase per node; zero is never a live generation.
   private var restartTimers: [UInt64: (generation: UInt64, dueAt: UInt64)] = [:]
   private var nextRestartGeneration: [UInt64: UInt64] = [:]
+  /// Exact outstanding client-request counts of live nodes, keyed by node.
+  /// Only nonzero counts occupy an entry, so the storage belongs to live
+  /// demand rather than to every device the machine has ever seen, and a
+  /// node leaving the machine drops its entry in the same event that retires
+  /// its supervision (DV-164). The shell reports the same counts it already
+  /// reports for the section 8.8 idle point.
+  private var outstandingRequestCounts: [UInt64: UInt64] = [:]
   public private(set) var pendingLogs: [DeviceKitLogEvent] = []
   public private(set) var logsOverflowed = false
 
@@ -148,12 +155,19 @@ public struct DeviceKitManagerRuntime: Sendable {
     let drained = supervisor.drainLogEvents()
     supervisors[node] = supervisor
     for event in drained {
-      guard pendingLogs.count < Self.pendingLogLimit else {
-        logsOverflowed = true
-        return
-      }
-      pendingLogs.append(event)
+      appendLog(event)
     }
+  }
+
+  /// Buffer one exact manager event for the shell's next drain. The bound is
+  /// the same one supervisor records obey: overflow is explicit rather than
+  /// silent loss or unbounded growth.
+  private mutating func appendLog(_ event: DeviceKitLogEvent) {
+    guard pendingLogs.count < Self.pendingLogLimit else {
+      logsOverflowed = true
+      return
+    }
+    pendingLogs.append(event)
   }
 
   /// Wrap one node's supervisor actions into the decision, arming exact
@@ -478,6 +492,30 @@ public struct DeviceKitManagerRuntime: Sendable {
     return decision
   }
 
+  // MARK: - Outstanding requests
+
+  /// The exact count of client requests outstanding against one live node.
+  /// The shell reports every change as it does for the section 8.8 idle
+  /// point; the runtime keeps the exact count so removal can own the
+  /// DK-0050 diagnostic rather than guessing it from zero/nonzero edges.
+  /// Zero counts free the entry. A report for a node the runtime does not
+  /// supervise — never discovered or already removed — is inert, so a late
+  /// report can never resurrect demand against a device that is gone.
+  public mutating func outstandingRequests(node: UInt64, count: UInt64) {
+    guard supervisors[node] != nil else { return }
+    if count == 0 {
+      outstandingRequestCounts[node] = nil
+    } else {
+      outstandingRequestCounts[node] = count
+    }
+  }
+
+  /// The exact outstanding count of one node, for `devicekit status` and
+  /// the removal diagnostic. Absent and zero are the same fact.
+  public func outstandingRequestCount(of node: UInt64) -> UInt64 {
+    outstandingRequestCounts[node] ?? 0
+  }
+
   // MARK: - Removal
 
   /// The device left the machine in any state (section 8.3 row "Any"). The
@@ -487,6 +525,10 @@ public struct DeviceKitManagerRuntime: Sendable {
   /// health evidence. Terminal supervision state is forgotten rather than
   /// accumulating with hot-plug history; events for the node are inert from
   /// here on, including the exit of the process the manager just stopped.
+  /// A removal with exact requests still outstanding emits DK-0050 exactly
+  /// once (DV-164): the count is forgotten in the same event, no path
+  /// re-reports it, and the diagnostic is emitted after the supervisor's own
+  /// removal records so the log reads in causal order.
   public mutating func nodeRemoved(_ node: UInt64, at now: UInt64) -> ManagerDecision {
     var decision = ManagerDecision()
     let process = processes.process(for: node)
@@ -496,6 +538,13 @@ public struct DeviceKitManagerRuntime: Sendable {
     }
     restartTimers[node] = nil
     nextRestartGeneration[node] = nil
+    if let outstanding = outstandingRequestCounts[node], let stableID = supervisors[node]?.stableID {
+      appendLog(
+        DeviceKitLogEvent(
+          category: .lifecycle, level: .notice, node: node, stableID: stableID,
+          payload: .deviceRemovedWithOutstandingRequests(outstanding: outstanding)))
+    }
+    outstandingRequestCounts[node] = nil
     // The supervisor is terminal: forget it after its final actions and log
     // records have been absorbed, so years of hot-plug history cannot grow
     // the runtime.

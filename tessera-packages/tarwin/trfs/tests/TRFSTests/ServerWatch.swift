@@ -169,6 +169,10 @@ private final class WatchServerLink: FsServerLink {
   let watch: UnsafeMutableRawBufferPointer
   var granted: [UInt64: FsShare] = [:]
   var refusedGrants: Set<UInt64> = []
+  /// Grant attempts made while the link lived, and the first attempt to
+  /// refuse: a walk that needs several requests can be cut in the middle.
+  var grantAttempts = 0
+  var refuseAfter: Int?
   var events: [Event] = []
   var overflows = 0
   var live = true
@@ -184,7 +188,10 @@ private final class WatchServerLink: FsServerLink {
   }
 
   func grant(_ share: FsShare) -> Bool {
-    guard live, !refusedGrants.contains(share.id) else { return false }
+    guard live else { return false }
+    grantAttempts += 1
+    if let refuseAfter, grantAttempts >= refuseAfter { return false }
+    guard !refusedGrants.contains(share.id) else { return false }
     granted[share.id] = share
     return true
   }
@@ -275,6 +282,40 @@ final class ServerWatchTests: XCTestCase {
       }
       XCTAssertNil(link.granted[1], "the already granted input stage was not withdrawn")
       XCTAssertFalse(server.seen.contains { $0.op == .create }, "no request reached the server")
+      XCTAssertTrue(volume.lost)
+    }
+  }
+
+  func testRefusedInputGrantOfAWalkPublishesNothing() throws {
+    try withServerVolume { volume, server, link in
+      server.lookupNode = 7
+      link.refuseAfter = 1
+      let result = [UInt8]("a/b".utf8).withUnsafeBytes {
+        volume.lookup(from: volume.root, relative: $0, followLinks: true)
+      }
+      XCTAssertEqual(result, .unmounted, "a refused input grant must end the walk")
+      XCTAssertTrue(link.granted.isEmpty, "no stage access may outlive the refused walk")
+      XCTAssertFalse(server.seen.contains { $0.op == .lookup }, "no request reached the server")
+      XCTAssertTrue(volume.lost)
+    }
+  }
+
+  func testRefusedOutputGrantMidWalkWithdrawsTheInputStage() throws {
+    try withServerVolume { volume, server, link in
+      server.lookupNode = 7
+      // The first lookup and the attributes of its answer publish and
+      // complete: attempts 1 to 3. The second lookup's input share is
+      // attempt 4; its output share, attempt 5, is refused.
+      link.refuseAfter = 5
+      let result = [UInt8]("a/b".utf8).withUnsafeBytes {
+        volume.lookup(from: volume.root, relative: $0, followLinks: true)
+      }
+      XCTAssertEqual(result, .unmounted, "a refused output grant must end the walk")
+      XCTAssertTrue(
+        link.granted.isEmpty,
+        "the input stage granted for the interrupted request was not withdrawn")
+      XCTAssertEqual(server.seen.filter { $0.op == .lookup }.count, 1)
+      XCTAssertEqual(server.seen.filter { $0.op == .getAttributes }.count, 1)
       XCTAssertTrue(volume.lost)
     }
   }

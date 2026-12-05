@@ -2,9 +2,10 @@
 // `loader-memory/check-embedded.sh`. Embedded Swift checks a generic body
 // for allocation only where it is specialized; without these probes the
 // gate would not prove the instance data, mapping, load, launch, TLS,
-// catalog-provider and installer compositions allocation-free. The probes
-// are part of no product and are never run: their inputs are wild typed
-// pointers, so only the specialized bodies matter, not any runtime state.
+// catalog-provider, installer and process code-fault compositions
+// allocation-free. The probes are part of no product and are never run:
+// their inputs are wild typed pointers, so only the specialized bodies
+// matter, not any runtime state.
 
 import TarwinLoader
 import TarwinLoaderKernel
@@ -399,6 +400,17 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
       if installer.populateCode(of: image, frame: frame, witnessScratch: witnesses, pageBudget: 1)
         != nil
       { completed += 1 }
+      // The fault entry point is a separate generic composition: it proves
+      // the process address against the exact code extent and enforces the
+      // same page-in memory ownership before population. Specialize it here
+      // so the embedded gate proves that path allocation-free as well.
+      if let placement = installer.placement(of: image), let code = installer.code(of: image) {
+        let faultAt = placement.range.lowerBound + code.rva
+        if installer.faultCode(
+          of: image, address: faultAt, frame: frame, witnessScratch: witnesses, pageBudget: 1)
+          != nil
+        { completed += 1 }
+      }
     }
     installer.remove(image)
     installer.close(image)

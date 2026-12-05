@@ -172,6 +172,13 @@ public struct KiosTree: Sendable {
     }
   }
 
+  /// SwiftPM arguments every framework-set build carries before caller-supplied flags.
+  static func frameworkBuildSwiftFlags(_ callerFlags: [String]) -> [String] {
+    // KiOS framework modules are an ABI-carrying Apple-framework replacement, not package-private build products.
+    // Library evolution is therefore part of the framework-set build itself rather than a caller-supplied option.
+    ["-Xswiftc", "-enable-library-evolution"] + callerFlags
+  }
+
   /// Builds every framework package in the tree and collects its
   /// `.swiftmodule`s, libraries, aggregate object archives, C target header
   /// modules and host compiler-plugin tools into `<sdk>/usr/lib/kios`, writing an
@@ -229,7 +236,7 @@ public struct KiosTree: Sendable {
     request.buildSystem = buildSystem
     request.jobs = jobs
     let scratch = driver.derivedData(for: request)
-    var extraSwiftFlags = extraSwiftFlags
+    var extraSwiftFlags = Self.frameworkBuildSwiftFlags(extraSwiftFlags)
     if umbrella.packages.contains("KFoundation") {
       extraSwiftFlags = SwiftPMDriver.curlIncludeFlags(
         environment: ProcessInfo.processInfo.environment) + extraSwiftFlags
