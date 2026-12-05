@@ -15,6 +15,7 @@ let package = Package(
     .package(path: "../tarwin-boot"),
     .package(path: "../tarwin-security"),
     .package(path: "../tarwin-update"),
+    .package(path: "../trfs"),
   ],
   targets: [
     .target(
@@ -26,6 +27,9 @@ let package = Package(
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
         .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
+        .product(name: "TarwinFAT", package: "trfs"),
+        .product(name: "TarwinFsWire", package: "trfs"),
+        .product(name: "TarwinReadOnlyFS", package: "trfs"),
       ]),
     .executableTarget(
       name: "tarwin-package-check",
@@ -50,6 +54,8 @@ let package = Package(
         .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
         .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
+        .product(name: "TarwinFAT", package: "trfs"),
+        .product(name: "TarwinReadOnlyFS", package: "trfs"),
       ],
       path: "tests/TarwinPackagingTests",
       resources: [.copy("Fixtures")]),

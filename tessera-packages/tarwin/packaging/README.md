@@ -184,6 +184,44 @@ atomic: cryptographic authentication completes before output bytes are copied
 and the finished directory moves into place only after every object is
 complete.
 
+## Bootable recovery volume images
+
+`bootimage` turns the same authenticated inputs into the release artifact a
+host can write directly to recovery media: one raw whole-disk FAT volume
+image, formatted natively by the package. No host formatting tool, partition
+tool, timestamps or machine-specific serial numbers enter the artifact. The
+image is FAT16 when that geometry carries the authenticated objects and FAT32
+when it does not; in both cases the type is the one the FAT cluster-count rule
+states. EFI firmware reads the volume from sector zero, which is the
+whole-disk recovery layout tarboot's UEFI media uses.
+
+```
+tarwin-package-pack bootimage --package <archive> --output <volume-image> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack bootimagecheck --package <archive> --image <volume-image> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+The package and recovery boot set authenticate before the output file is
+created. The image is formatted and populated under a temporary sibling name,
+synchronized through the FAT implementation's own clean-volume ordering, and
+moved into place only when complete. Because allocation order, timestamps,
+volume serial, file order and geometry are fixed by the authenticated input,
+packing the same release on any host produces the same image bytes.
+`bootimagecheck` authenticates the inputs again, validates the image's whole
+FAT structure with Tarwin's read-only implementation, requires exactly the
+recovery namespace and compares every object byte for byte. Foreign files,
+a dirty or malformed volume, a changed object and an existing output path all
+fail closed.
+
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
@@ -216,6 +254,8 @@ roots remains `tarwin-package-check`'s contract.
 `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the
 carried-media layout, `stageBootableRecoveryMedia` and
 `validateBootableRecoveryMedia` for authenticated bootable recovery media,
+`stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage`
+for the reproducible raw FAT recovery artifact,
 plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact, and
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,

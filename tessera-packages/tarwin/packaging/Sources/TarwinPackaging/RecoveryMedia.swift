@@ -84,6 +84,7 @@ public enum TrainRecoveryMediaError: Error, Equatable, CustomStringConvertible {
   case objectTooLarge(String)
   case objectMismatch(String)
   case invalidRecoveryBootSet(String)
+  case invalidVolumeImage(String)
 
   public var description: String {
     switch self {
@@ -96,6 +97,7 @@ public enum TrainRecoveryMediaError: Error, Equatable, CustomStringConvertible {
     case .objectTooLarge(let path): return "recovery media object is past the FAT file size limit \(path)"
     case .objectMismatch(let path): return "recovery media object differs from its authenticated input: \(path)"
     case .invalidRecoveryBootSet(let detail): return "recovery boot set does not authenticate: \(detail)"
+    case .invalidVolumeImage(let detail): return "invalid recovery volume image: \(detail)"
     }
   }
 }
@@ -441,7 +443,7 @@ private func mediaInputBytes(_ path: String) throws -> [UInt8] {
   return [UInt8](data)
 }
 
-private func recoveryInputBytes(
+func recoveryInputBytes(
   archivePath: String, signaturePath: String
 ) throws -> (archive: [UInt8], signature: [UInt8]) {
   (
