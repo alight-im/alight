@@ -850,6 +850,133 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     for slot in opened.slots { installer.close(slot) }
   }
 
+  // The slots, TLS layout and page frame pinned for an installer are exact
+  // separate memory. While that ownership is violated no mutating entry
+  // point may run: even rollback writes memory, so it cannot repair memory
+  // corruption it would itself write through. Restoring the exact extents
+  // restores the installer instead of poisoning the process permanently.
+  func testOverlappingPinnedMemoryDisablesMutationUntilOwnershipIsRestored() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+
+    let layoutBytes = UnsafeMutableRawPointer(harness.layout)
+    installer.frame = UnsafeMutableBufferPointer<UInt8>(
+      start: layoutBytes.assumingMemoryBound(to: UInt8.self),
+      count: MemoryLayout<StaticTLSLayout>.stride)
+
+    XCTAssertFalse(installer.finishLoad(context: .processMainThread))
+    XCTAssertFalse(installer.placeOpen(opened.slots[0]))
+    XCTAssertNil(
+      installer.install(
+        opened.slots[0], imports: UnsafeBufferPointer(start: nil, count: 0)))
+    guard case .invalid? = installer.lastRefusal else {
+      XCTFail("install did not report malformed pinned memory")
+      return
+    }
+    installer.remove(opened.slots[0])
+    installer.close(opened.slots[0])
+    XCTAssertEqual(installer.openCount, 2)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+
+    installer.frame = harness.frame
+    for slot in opened.slots { installer.close(slot) }
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  // Resource memory is authoritative input for the image's whole open
+  // lifetime. Staging that aliases the installer's page frame would let the
+  // first staged loader write rewrite scratch the same install relies on, so
+  // adoption refuses and returns those resources before a slot or hold is
+  // consumed.
+  func testOpenRefusesResourcesAliasingTheInstallerFrame() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let fixture = try? ClosureImageFixture(imports: [], exports: ["object"]),
+      let image = ClosureImage(fixture: fixture, name: "aaa", reservationBytes: reservationBytes)
+    else { throw XCTSkip("closure fixture does not build") }
+    var imageResources = resources(
+      for: image, token: 7, imports: 0, objects: UnsafePointer(harness.objects))
+    imageResources.staging = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(harness.frame.baseAddress), count: 64)
+    harness.provider.images["aaa"] = (image.admission, imageResources)
+
+    let opened = Array("aaa".utf8).withUnsafeBytes { installer.open(module: $0) }
+
+    guard case .refused(.invalid) = opened else {
+      XCTFail("aliased provider memory was opened")
+      return
+    }
+    XCTAssertEqual(harness.provider.events, [.giveBack(7)])
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  // Batch rollback is directed by the slot array and writes through the
+  // installer's page frame while installing. If those extents share bytes,
+  // rollback could rewrite the input that directs it; the batch is malformed
+  // before the first placement, as with every other ownership violation.
+  func testAClosureBatchInputOverlappingInstallerFrameIsInvalidBeforePlacement() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let order = opened.order
+    let starts = opened.starts
+    let byteCount = opened.slots.count * MemoryLayout<Int>.stride
+    guard byteCount <= harness.frame.count else { throw XCTSkip("test frame is too small") }
+    let frameBase = try XCTUnwrap(harness.frame.baseAddress)
+    let rawSlots = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(frameBase), count: byteCount)
+    let overlappingSlots = rawSlots.bindMemory(to: Int.self)
+    overlappingSlots.initialize(repeating: 0)
+    for index in opened.slots.indices { overlappingSlots[index] = opened.slots[index] }
+
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+    words.initialize(repeating: 0)
+    defer { words.deallocate() }
+    var handles = [ImageModuleHandle?](repeating: nil, count: closure.count)
+    var marks = [UInt32](repeating: 0, count: closure.count)
+    var installed = [ProcessImageInstalled?](repeating: nil, count: closure.count)
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    var result: ProcessImageClosureInstall = .invalid
+    closure.withUnsafeMutableBufferPointer { imageBuffer in
+      order.withUnsafeBufferPointer { orderBuffer in
+        starts.withUnsafeBufferPointer { startBuffer in
+          handles.withUnsafeMutableBufferPointer { handleBuffer in
+            marks.withUnsafeMutableBufferPointer { markBuffer in
+              installed.withUnsafeMutableBufferPointer { installedBuffer in
+                result = installer.installLinkClosure(
+                  images: imageBuffer, slots: UnsafeBufferPointer(overlappingSlots),
+                  order: orderBuffer,
+                  addresses: LinkClosureImportAddresses(
+                    words: UnsafeMutableBufferPointer(
+                      start: words.baseAddress, count: Int(starts.last ?? 0)),
+                    starts: startBuffer),
+                  handles: handleBuffer, orderMarks: markBuffer, modules: &modules,
+                  installed: installedBuffer)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertEqual(closure[0].base, 0)
+    XCTAssertEqual(closure[1].base, 0)
+    XCTAssertEqual(installer.openCount, 2)
+    for slot in opened.slots { installer.close(slot) }
+  }
+
   func testInstallRefusalWithdrawsPlacementsBindingsAndClosesExactlyOnce() throws {
     guard let harness = Harness() else { throw XCTSkip("harness does not build") }
     var installer = harness.installer()

@@ -140,6 +140,55 @@ func kvmGateReportsEachExitAndCompletesLoadsThroughTheCompletionSet() throws {
   #expect(try guest.dirty(pages: 512).isEmpty)
 }
 
+/// KVM reports one repeated string instruction as one exit with packed
+/// elements. The gate exposes each element as a scalar port transaction and
+/// lets KVM perform the architectural memory and register iteration only
+/// after the last element has been serviced.
+@Test(.enabled(if: kvmAvailable))
+func kvmGateSplitsRepeatedStringPortIOIntoScalarDeviceTransactions() throws {
+  let guest = try Guest(code: [
+    0xba, 0x80, 0, 0, 0,  // mov edx, 0x80
+    0xb9, 3, 0, 0, 0,  // mov ecx, 3
+    0xf3, 0x6e,  // rep outsb
+    0xba, 0x71, 0, 0, 0,  // mov edx, 0x71
+    0xb9, 3, 0, 0, 0,  // mov ecx, 3
+    0xf3, 0x6c,  // rep insb
+    0x0f, 0x0b,  // ud2
+  ])
+  guest.ram[Int(scratch)] = 0xaa
+  guest.ram[Int(scratch) + 1] = 0xbb
+  guest.ram[Int(scratch) + 2] = 0xcc
+  let cpu = guest.cpu
+  #expect(cpu.writeIntegerRegister(7, value: scratch + 16))  // RDI
+
+  for byte in [UInt64(0xaa), 0xbb, 0xcc] {
+    let out = try #require(cpu.run())
+    #expect(out.reason == .portIo)
+    #expect(out.portIO?.port == 0x80)
+    #expect(out.portIO?.input == false)
+    #expect(out.portIO?.string == false)
+    #expect(out.portIO?.count == 1)
+    #expect(out.data == byte)
+    #expect(cpu.completePortOutput(port: 0x80, width: 1, data: out.data))
+  }
+  for byte in [UInt64(0x31), 0x32, 0x33] {
+    let input = try #require(cpu.run())
+    #expect(input.reason == .portIo)
+    #expect(input.portIO?.port == 0x71)
+    #expect(input.portIO?.input == true)
+    #expect(input.portIO?.string == false)
+    #expect(input.portIO?.count == 1)
+    #expect(cpu.completePortInput(port: 0x71, width: 1, value: byte))
+  }
+  #expect(try #require(cpu.run()).reason == .shutdown)
+  #expect(guest.ram[Int(scratch) + 16] == 0x31)
+  #expect(guest.ram[Int(scratch) + 17] == 0x32)
+  #expect(guest.ram[Int(scratch) + 18] == 0x33)
+  #expect(cpu.integerRegister(1) == 0)  // RCX
+  #expect(cpu.integerRegister(6) == scratch + 3)  // RSI
+  #expect(cpu.integerRegister(7) == scratch + 19)  // RDI
+}
+
 @Test(.enabled(if: kvmAvailable))
 func kvmGateExitRequestIsLatchedAndWakesAnIdleCpu() throws {
   let guest = try Guest(code: [0xe6, 0x80, 0xf4])  // out 0x80, al; hlt

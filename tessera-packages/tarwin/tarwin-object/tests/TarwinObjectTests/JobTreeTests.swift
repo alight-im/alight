@@ -180,6 +180,34 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  func testMaskedRealtimeCapStillTightensMonotonically() {
+    graph { tree, ids in
+      var branchPolicy = ceiling
+      branchPolicy.realtimeLimitPpb = 600_000_000
+      let branch = tree.create(
+        header(ids, tree.root, TarwinKind.job), under: tree.root, policy: branchPolicy)!
+      var childPolicy = branchPolicy
+      childPolicy.realtimeLimitPpb = 500_000_000
+      let child = tree.create(header(ids, branch, TarwinKind.job), under: branch, policy: childPolicy)!
+
+      var masked = branchPolicy
+      masked.realtimeLimitPpb = 400_000_000
+      XCTAssertTrue(tree.tighten(branch, to: masked))
+      XCTAssertEqual(tree.policy(child)?.realtimeLimitPpb, 400_000_000)
+
+      var tightened = childPolicy
+      tightened.realtimeLimitPpb = 450_000_000
+      XCTAssertTrue(tree.tighten(child, to: tightened))
+
+      var loosened = tightened
+      loosened.realtimeLimitPpb = 475_000_000
+      XCTAssertFalse(tree.tighten(child, to: loosened))
+      var reset = tightened
+      reset.realtimeLimitPpb = nil
+      XCTAssertFalse(tree.tighten(child, to: reset))
+    }
+  }
+
   func testAncestorProcessAndFootprintReservationsAreAtomic() {
     graph { tree, ids in
       let branch = tree.create(

@@ -14,9 +14,11 @@
 # runner variables inherited by both passes — would let an embedded host
 # detail hash identically in both passes even though a rebuild elsewhere
 # diverges. Source-file modification times are deliberately varied between
-# the exports as well: without that perturbation a build that embeds file
-# mtimes can pass CI while diverging for anyone who checks the tag out
-# normally. Timestamp-aware tools receive the commit time through
+# the exports as well, in the deterministic reverse order of the commit's
+# canonical object listing: without that perturbation a build that embeds
+# file mtimes, newest-input selection or input ordering can pass CI while
+# diverging for anyone who checks the tag out normally. Timestamp-aware
+# tools receive the commit time through
 # SOURCE_DATE_EPOCH, so reproducibility means rebuilding the commit, not
 # freezing whenever CI happened to run.
 #
@@ -135,8 +137,53 @@ fi
 # per file is deliberately simple; the release closures are small beside the
 # compile whose inputs they protect, and correctness of those inputs is the
 # release proof itself.
+# Convert a nonnegative Unix timestamp to the portable UTC spelling
+# `touch -t` accepts. Neither GNU nor BSD date has a portable epoch-input
+# flag, while spawning one date or awk process per source file would make
+# extraction itself measurable beside the compile it protects. The civil
+# calendar conversion is exact integer arithmetic for the positive epochs
+# used here.
+# 2000-01-01 UTC keeps the controlled inputs far in the past: whether the
+# build happens before or after the bytes were checked out cannot decide the
+# ordering being measured.
+mtime_epoch_base=946684800
+# Two-second spacing keeps every input distinct even on a filesystem whose
+# modification-time granularity is coarser than one second.
+mtime_stride=2
+
+touch_timestamp() {
+    local epoch=$1 days seconds z era day_of_era year_of_era year day_of_year
+    local month_prime day month hour minute second
+    days=$((epoch / 86400))
+    seconds=$((epoch - days * 86400))
+    z=$((days + 719468))
+    era=$((z / 146097))
+    day_of_era=$((z - era * 146097))
+    year_of_era=$(((day_of_era - day_of_era / 1460 +
+        day_of_era / 36524 - day_of_era / 146096) / 365))
+    year=$((year_of_era + era * 400))
+    day_of_year=$((day_of_era -
+        (365 * year_of_era + year_of_era / 4 - year_of_era / 100)))
+    month_prime=$(((5 * day_of_year + 2) / 153))
+    day=$((day_of_year - (153 * month_prime + 2) / 5 + 1))
+    if [ "$month_prime" -lt 10 ]; then
+        month=$((month_prime + 3))
+    else
+        month=$((month_prime - 9))
+    fi
+    if [ "$month" -le 2 ]; then
+        year=$((year + 1))
+    fi
+    hour=$((seconds / 3600))
+    minute=$(((seconds % 3600) / 60))
+    second=$((seconds % 60))
+    printf -v touch_stamp '%04d%02d%02d%02d%02d.%02d' \
+        "$year" "$month" "$day" "$hour" "$minute" "$second"
+}
+
 extract_export_objects() {
     tree=$1
+    variant=$2
     object_listing=$(mktemp "$work/export-objects.XXXXXX")
     if ! GIT_LITERAL_PATHSPECS=1 git -C "$repo_root" \
         ls-tree -r -z "$commit" -- "${release_paths[@]}" > "$object_listing"; then
@@ -144,9 +191,18 @@ extract_export_objects() {
         echo "could not enumerate the tagged export's objects" >&2
         exit 1
     fi
+    object_count=$(tr -cd '\000' < "$object_listing" | wc -c | tr -d ' ')
+    case "$object_count" in
+        ''|*[!0-9]*)
+            rm -f "$object_listing"
+            echo "could not count the tagged export's objects" >&2
+            exit 1
+            ;;
+    esac
     previous_umask=$(umask)
     umask 022
     last_parent=
+    object_index=0
     while IFS= read -r -d '' record; do
         metadata=${record%%$'\t'*}
         relative=${record#*$'\t'}
@@ -195,7 +251,53 @@ extract_export_objects() {
         if [ "$mode" = 100755 ]; then
             chmod 755 "$destination"
         fi
+
+        # Git's recursive tree listing is deterministic for one commit and
+        # path set. Use that canonical order itself as the controlled input
+        # ordering dimension: the first export's mtimes ascend with it, the
+        # second's descend. This is not a random perturbation whose ordering
+        # merely probably changes — every pairwise input order is inverted,
+        # so newest-input selection and ordering-sensitive collation are
+        # measured as reproducibility inputs just as embedded timestamps are.
+        case "$variant" in
+            first)
+                mtime_epoch=$((mtime_epoch_base +
+                    mtime_stride * object_index))
+                ;;
+            *)
+                mtime_epoch=$((mtime_epoch_base + mtime_stride *
+                    (2 * object_count - 1 - object_index)))
+                ;;
+        esac
+        touch_timestamp "$mtime_epoch"
+        if ! TZ=UTC0 touch -t "$touch_stamp" "$destination"; then
+            echo "could not perturb the input timestamp for $relative" >&2
+            exit 1
+        fi
+        object_index=$((object_index + 1))
     done < "$object_listing"
+
+    # Creating the files above necessarily changes their containing
+    # directories at extraction time. Pin those directory timestamps after
+    # the content is complete as well; they carry no ordering information in
+    # git, so each export uses one deterministic endpoint outside its file
+    # sequence rather than leaving whatever time the host happened to reach.
+    case "$variant" in
+        first)
+            directory_epoch=$((mtime_epoch_base - mtime_stride))
+            ;;
+        *)
+            directory_epoch=$((mtime_epoch_base +
+                2 * mtime_stride * object_count))
+            ;;
+    esac
+    while IFS= read -r -d '' directory; do
+        touch_timestamp "$directory_epoch"
+        if ! TZ=UTC0 touch -t "$touch_stamp" "$directory"; then
+            echo "could not perturb export directory timestamps" >&2
+            exit 1
+        fi
+    done < <(find "$tree" -depth -type d -print0)
     umask "$previous_umask"
     rm -f "$object_listing"
 }
@@ -233,52 +335,11 @@ build_in_export() {
     # pre-existing .build directories must have no way into either pass. Only
     # the package's dependency closure is exported: the mirror also carries
     # large operating-system payload trees a Swift host tool never reads.
-    extract_export_objects "$tree"
+    extract_export_objects "$tree" "$variant"
     [ -f "$tree/$package/Package.swift" ] || {
         echo "$tree/$package has no Package.swift in the exported commit" >&2
         exit 1
     }
-
-    # Extraction otherwise gives every object whatever current time the build
-    # happened to reach it, while a normal checkout varies that dimension in a
-    # way neither pass controls. Assign each object a stable
-    # pseudorandom timestamp from a small ascending set, keyed by the variant
-    # and its checkout-relative path. The assignments differ between the two
-    # passes without depending on the temporary checkout's name or traversal
-    # order, so a compiler or build system that embeds an input's mtime —
-    # directly, through a newest-input calculation or through ordering — is
-    # measured as nondeterministic instead of being hidden by the export
-    # format. The two variants draw from disjoint years, so every input's
-    # mtime changes even when its pseudorandom bucket does not. The times are
-    # far in the past: reproducibility must not depend on whether the build
-    # happens before or after the bytes were checked out. `touch -t` uses the
-    # portable POSIX timestamp spelling shared by the Linux and macOS release
-    # builders.
-    case "$variant" in
-        first)
-            mtime_stamps=(
-                200001010000.00 200001020307.09 200001031519.23 200001042251.37
-                200001051113.41 200001061729.47 200001072335.53 200001080101.59
-            )
-            ;;
-        *)
-            mtime_stamps=(
-                200101010000.00 200101020307.09 200101031519.23 200101042251.37
-                200101051113.41 200101061729.47 200101072335.53 200101080101.59
-            )
-            ;;
-    esac
-    for release_path in "${release_paths[@]}"; do
-        [ -e "$tree/$release_path" ] || continue
-        find "$tree/$release_path" -depth -print0 |
-            while IFS= read -r -d '' object; do
-                relative=${object#"$tree"/}
-                checksum=$(printf '%s:%s' "$variant" "$relative" \
-                    | cksum | awk '{print $1}')
-                stamp_index=$((checksum % ${#mtime_stamps[@]}))
-                touch -t "${mtime_stamps[$stamp_index]}" "$object"
-            done
-    done
 
     # The export paths already differ, but that alone cannot catch output
     # that embeds a machine detail constant across both passes. Give each

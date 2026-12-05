@@ -100,6 +100,18 @@ private final class Cpu {
   var loadSupplied = false
   var loadIsPort = false
   var loadWidth = 0
+  /// For a port input, the byte in KVM's packed I/O buffer the completion
+  /// writes. Nil means the buffer base; string iterations advance it.
+  var loadByteOffset: Int?
+  /// The state of a string I/O instruction KVM reports once but tvmm's
+  /// device lane services one element at a time.
+  var stringIOActive = false
+  var stringIOInput = false
+  var stringIOPort: UInt16 = 0
+  var stringIOWidth = 0
+  var stringIOCount = 0
+  var stringIOIndex = 0
+  var stringIODataOffset = 0
   /// The last exit was an instruction KVM completes at the next entry.
   var owed = false
   init(fd: Int32, machine: Machine, state: UnsafeMutableRawPointer, stateLength: Int) {
@@ -710,7 +722,9 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       var value = words[0]
       let target =
         cpu.loadIsPort
-        ? cpu.state + Int(cpu.state.load(fromByteOffset: 40, as: UInt64.self)) : cpu.state + 40
+        ? cpu.state
+          + (cpu.loadByteOffset ?? Int(cpu.state.load(fromByteOffset: 40, as: UInt64.self)))
+        : cpu.state + 40
       withUnsafeBytes(of: &value) {
         target.copyMemory(from: $0.baseAddress!, byteCount: cpu.loadWidth)
       }
@@ -1070,11 +1084,47 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     guard !cpu.loadPending || cpu.loadSupplied else { return fail(Status.badState) }
     cpu.loadPending = false
     cpu.loadSupplied = false
+    cpu.loadByteOffset = nil
+
+    var record = [UInt64](repeating: 0, count: TvmmExitWire.wordCount)
+    if cpu.stringIOActive {
+      cpu.stringIOIndex += 1
+      if cpu.stringIOIndex < cpu.stringIOCount {
+        // KVM reports a repeated string instruction once with the elements
+        // packed in its run buffer. The tvmm device lane is scalar: expose
+        // one iteration now, keep KVM's own memory and register update
+        // pending, and re-enter the guest only after the last completion.
+        cpu.owed = true
+        record[0] = 2
+        record[6] = UInt64(cpu.stringIOPort)
+        record[1] = record[6]
+        record[2] = UInt64(cpu.stringIOWidth)
+        record[3] = cpu.stringIOInput ? 0 : 1
+        record[7] = UInt64(cpu.stringIOWidth) | (cpu.stringIOInput ? 1 << 8 : 0)
+        record[8] = 1
+        let elementOffset = cpu.stringIODataOffset + cpu.stringIOIndex * cpu.stringIOWidth
+        if cpu.stringIOInput {
+          cpu.loadPending = true
+          cpu.loadIsPort = true
+          cpu.loadWidth = cpu.stringIOWidth
+          cpu.loadByteOffset = elementOffset
+        } else {
+          var data: UInt64 = 0
+          withUnsafeMutableBytes(of: &data) {
+            $0.baseAddress!.copyMemory(from: cpu.state + elementOffset, byteCount: cpu.stringIOWidth)
+          }
+          record[10] = data
+          record[4] = data
+        }
+        for index in record.indices { words[index] = record[index] }
+        return done()
+      }
+      cpu.stringIOActive = false
+    }
     // Whatever the last exit was owed, this entry completes first, even
     // one that an exit request ends before any guest code runs.
     cpu.owed = false
 
-    var record = [UInt64](repeating: 0, count: TvmmExitWire.wordCount)
     while true {
       // Not retried over EINTR: a signal is how `requestExit` gets here.
       let result = ioctl(cpu.fd, KVM.run)
@@ -1111,24 +1161,45 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
         let input = cpu.state.load(fromByteOffset: 32, as: UInt8.self) == 0
         let width = Int(cpu.state.load(fromByteOffset: 33, as: UInt8.self))
         let count = UInt64(cpu.state.load(fromByteOffset: 36, as: UInt32.self))
+        let port = cpu.state.load(fromByteOffset: 34, as: UInt16.self)
+        let dataOffsetWord = cpu.state.load(fromByteOffset: 40, as: UInt64.self)
+        let packedBytes = UInt64(width) * count
+        guard width == 1 || width == 2 || width == 4,
+          count != 0,
+          dataOffsetWord <= UInt64(cpu.stateLength),
+          packedBytes <= UInt64(cpu.stateLength) - dataOffsetWord
+        else { return fail(Status.badState) }
+        let dataOffset = Int(dataOffsetWord)
+        // KVM buffers string I/O itself and reports only the repetition.
+        // The report to tvmm is scalar; KVM keeps ownership of the memory
+        // iteration while the device lane services every element in turn.
+        let split = count != 1
+        if split {
+          cpu.stringIOActive = true
+          cpu.stringIOInput = input
+          cpu.stringIOPort = port
+          cpu.stringIOWidth = width
+          cpu.stringIOCount = Int(count)
+          cpu.stringIOIndex = 0
+          cpu.stringIODataOffset = dataOffset
+        }
         // The generic words repeat the port, width and direction.
         cpu.owed = true
         record[0] = 2
-        record[6] = UInt64(cpu.state.load(fromByteOffset: 34, as: UInt16.self))
+        record[6] = UInt64(port)
         record[1] = record[6]
         record[2] = UInt64(width)
         record[3] = input ? 0 : 1
-        record[8] = count
-        // KVM buffers string I/O itself and reports only the repetition.
-        let string = count != 1
-        record[7] = UInt64(width) | (input ? 1 << 8 : 0) | (string ? 1 << 9 | 1 << 10 : 0)
+        record[7] = UInt64(width) | (input ? 1 << 8 : 0)
+        record[8] = 1
         if input {
-          cpu.loadPending = !string
+          cpu.loadPending = true
           cpu.loadIsPort = true
           cpu.loadWidth = width
-        } else if !string {
+          cpu.loadByteOffset = dataOffset
+        } else {
           var data: UInt64 = 0
-          let source = cpu.state + Int(cpu.state.load(fromByteOffset: 40, as: UInt64.self))
+          let source = cpu.state + dataOffset
           withUnsafeMutableBytes(of: &data) {
             $0.baseAddress!.copyMemory(from: source, byteCount: width)
           }
