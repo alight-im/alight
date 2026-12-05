@@ -25,7 +25,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     id, kind, entry.suite, entry.packagePath, entry.filter,
     entry.relatedCases.joined(separator: ","), entry.additionalSuites.joined(separator: ","),
     entry.requirements.map(\.rawValue).joined(separator: ","),
-    FileManager.default.fileExists(atPath: manifest) ? "present" : "missing-package",
+    hostExactCaseFileExists(atPath: manifest) ? "present" : "missing-package",
   ]
 }
 
@@ -74,7 +74,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     case .swiftTest(let packagePath, let filter):
       let package = root.appendingPathComponent(packagePath)
       let manifest = package.appendingPathComponent("Package.swift")
-      #expect(FileManager.default.fileExists(atPath: manifest.path), Comment(rawValue: entry.id))
+      #expect(hostExactCaseFileExists(atPath: manifest.path), Comment(rawValue: entry.id))
       let text = try String(contentsOf: manifest, encoding: .utf8)
       let pattern = "\\.testTarget\\s*\\(\\s*name:\\s*\"" + NSRegularExpression.escapedPattern(for: filter) + "\""
       let expression = try NSRegularExpression(pattern: pattern)
@@ -84,7 +84,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
         Comment(rawValue: "\(entry.id): \(filter)"))
     case .script(let path):
       let script = root.appendingPathComponent(path)
-      #expect(FileManager.default.fileExists(atPath: script.path), Comment(rawValue: entry.id))
+      #expect(hostExactCaseFileExists(atPath: script.path), Comment(rawValue: entry.id))
       let text = try String(contentsOf: script, encoding: .utf8)
       if path.hasPrefix("conformance/") {
         // The harness's own scripts are POSIX shell or, where the artifact
@@ -283,7 +283,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
       packagePath: "../tessera/build/tarwin-hosted", filter: "TarwindKernelTests"))
   #expect(entry.requirements == [.apple])
   let package = tarwinRoot().appendingPathComponent(entry.packagePath).standardizedFileURL
-  #expect(FileManager.default.fileExists(atPath: package.appendingPathComponent("Package.swift").path))
+  #expect(hostExactCaseFileExists(atPath: package.appendingPathComponent("Package.swift").path))
   #expect(hostSuiteEntries(suite: "system-calls").contains(entry))
   for suite in entry.additionalSuites {
     #expect(hostSuiteEntries(suite: suite).contains(entry), Comment(rawValue: suite))
@@ -719,4 +719,23 @@ private func writeExecutable(_ text: String, at url: URL) throws {
   let arguments = try String(contentsOf: root.appendingPathComponent("arguments"), encoding: .utf8)
     .split(separator: "\n").map(String.init)
   #expect(arguments == ["-n", "10", "sh", probe.path])
+}
+
+// Exact-case existence is what keeps wiring honest across volume types: a
+// case-insensitive host volume must not pass a registry path whose real
+// casing differs, because the same path is broken on the case-sensitive
+// systems the suites also run on.
+@Test func exactCaseFileExistsRejectsCaseVariants() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let nested = root.appendingPathComponent("ProbeDir")
+  try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let script = nested.appendingPathComponent("run.sh")
+  try "#!/bin/sh\n".write(to: script, atomically: false, encoding: .utf8)
+
+  #expect(hostExactCaseFileExists(atPath: script.path))
+  #expect(!hostExactCaseFileExists(atPath: nested.appendingPathComponent("Run.sh").path))
+  #expect(!hostExactCaseFileExists(atPath: root.appendingPathComponent("probedir/run.sh").path))
+  #expect(!hostExactCaseFileExists(atPath: nested.appendingPathComponent("absent.sh").path))
+  #expect(!hostExactCaseFileExists(atPath: root.appendingPathComponent("absent-dir/run.sh").path))
 }

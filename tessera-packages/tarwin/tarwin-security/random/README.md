@@ -49,6 +49,18 @@ contract: one bounded entropy command supplies exactly 32 bytes, its words
 join the same continuous health test, and command, transport or entropy
 failure closes the source rather than being retried as transient.
 
+`TarwinArchEntropy` adapts each architecture's hardware source to that same
+collector rather than giving each machine composition its own retry, health or
+byte-order policy. On aarch64 it preserves the exact word/busy/failure outcome
+of FEAT_RNG or the TRNG firmware interface; on x64 it exposes one RDSEED
+attempt as word or transient busy only after machine-wide feature evidence;
+on rv64 it assembles four sixteen-bit Zkr samples into one little-endian word,
+keeps already drawn partial samples across BIST/WAIT, bounds one word draw at
+four CSR polls, volatile-erases incomplete material and latches DEAD or
+malformed evidence as terminal. The architectural construction leaves exist
+only in kernel images; portable tests drive the same adapters with model
+sources.
+
 Use `word(generation:)` as the input to the W1 placement sampler. This
 library does not detect hardware, furnish a generation witness or schedule
 the entropy service. Without those platform contracts it does not authorize

@@ -400,6 +400,18 @@ final class HostFolderTests: XCTestCase {
     _ = sub
   }
 
+  func testRenameModeCapabilityFailuresAreUnsupported() {
+    // macOS names ENOTSUP for a rename flag its backing filesystem cannot
+    // perform; Linux can use EOPNOTSUPP or the flag interface's EINVAL, and
+    // an absent syscall is ENOSYS. These are capability answers of the host,
+    // not media damage. Other errno values keep their exact meanings.
+    for error in [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL] {
+      XCTAssertEqual(HostFolderVolume.renameModeStatus(error), .unsupported)
+    }
+    XCTAssertEqual(HostFolderVolume.renameModeStatus(EEXIST), .exists)
+    XCTAssertNil(HostFolderVolume.renameModeStatus(EPERM))
+  }
+
   func testHardLinkCreatesASecondNameInsideTheGrant() throws {
     let docs = try XCTUnwrap(lookup(1, "docs"))
     let file = try XCTUnwrap(lookup(docs, "a.txt"))

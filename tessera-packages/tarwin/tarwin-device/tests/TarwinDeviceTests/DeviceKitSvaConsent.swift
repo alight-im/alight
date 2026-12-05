@@ -189,4 +189,55 @@ final class DeviceKitSvaConsentTests: XCTestCase {
       }
     }
   }
+
+  func testKernelBindAuthenticatesTheManagerRecordExactly() {
+    var (broker, consent) = grantedBroker()
+    guard let proof = SvaConsentProof(
+      id: consent.id, process: consent.process, lease: consent.lease),
+      var domain = SvaDomain(group: consent.lease.group, capacity: 1)
+    else {
+      XCTFail("construction")
+      return
+    }
+    func validator(_ proof: SvaConsentProof) -> Bool {
+      guard let presented = SvaConsent(
+        id: proof.id, process: proof.process, lease: proof.lease)
+      else { return false }
+      return broker.validateConsent(presented)
+    }
+    let result = domain.bind(
+      consent: proof,
+      validateLease: { $0 == consent.lease },
+      validateConsent: validator,
+      attach: { _ in true })
+    guard case .success(let binding) = result else {
+      XCTFail("the live manager consent did not authorize the kernel bind")
+      return
+    }
+    XCTAssertEqual(domain.binding(forConsent: consent.id), binding)
+
+    guard let forgedProcess = SvaConsentProof(
+      id: consent.id, process: 999, lease: consent.lease)
+    else {
+      XCTFail("construction")
+      return
+    }
+    XCTAssertEqual(
+      domain.bind(
+        consent: forgedProcess,
+        validateLease: { $0 == consent.lease },
+        validateConsent: validator,
+        attach: { _ in XCTFail("forged consent reached the IOMMU"); return true }),
+      .failure(.consentInvalid))
+
+    _ = broker.withdraw(process: consent.process, node: consent.lease.node)
+    var replacementDomain = SvaDomain(group: consent.lease.group, capacity: 1)!
+    XCTAssertEqual(
+      replacementDomain.bind(
+        consent: proof,
+        validateLease: { $0 == consent.lease },
+        validateConsent: validator,
+        attach: { _ in XCTFail("withdrawn consent reached the IOMMU"); return true }),
+      .failure(.consentInvalid))
+  }
 }

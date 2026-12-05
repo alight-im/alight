@@ -462,8 +462,11 @@ func zstdBuildHuffman(
 /// Fixed byte buffer for the serialized tree description.
 struct ZstdTreeBytes: ByteBuffer {
   var bytes: InlineArray<128, UInt8>
+  @_semantics("tarwin.context.any")
   func byteCount() -> UInt64 { 128 }
+  @_semantics("tarwin.context.any")
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  @_semantics("tarwin.context.any")
   mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 }
 

@@ -267,12 +267,15 @@ private struct ScratchFrameBuffer: ByteBuffer {
   let bytes: UnsafeMutableBufferPointer<UInt8>
   // Invariant: `bytes` is the caller's scratch frame, valid for its count while
   // this view is used; the codec asks only for offsets below `byteCount()`.
+  @_semantics("tarwin.context.any")
   func byteCount() -> UInt64 { unsafe UInt64(bytes.count) }
   // Invariant: `bytes` is the caller's scratch frame, valid for its count while
   // this view is used; the codec asks only for offsets below `byteCount()`.
+  @_semantics("tarwin.context.any")
   func byteAt(_ offset: UInt64) -> UInt8 { unsafe bytes[Int(offset)] }
   // Invariant: `bytes` is the caller's scratch frame, valid for its count while
   // this view is used; the codec asks only for offsets below `byteCount()`.
+  @_semantics("tarwin.context.any")
   mutating func putByte(_ offset: UInt64, value: UInt8) { unsafe bytes[Int(offset)] = value }
 }
 

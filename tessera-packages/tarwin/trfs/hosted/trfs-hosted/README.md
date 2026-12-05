@@ -111,7 +111,9 @@ reports the consumed byte count and treats offset `UInt64.max` as an
 `O_APPEND` server-side append; `create` takes the name as input and the kind
 in `offset` (1 file, 2 directory) and returns the node; `remove` takes the
 name; `rename` takes `old 0x00 new` from directory `node` to directory
-`other`; `symbolicLink` takes `name 0x00 target` (a target of at most 4,096
+`other`, with the host's atomic no-replace and exchange operations where its
+backing filesystem has them and an unsupported answer where it does not;
+`symbolicLink` takes `name 0x00 target` (a target of at most 4,096
 bytes) and returns the new node; `readLink` returns exact link contents and
 `.noSpace` without a prefix when the output share is too small;
 `setAttributes` sets the size to `offset`; `statFileSystem` returns the fixed
