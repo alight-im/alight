@@ -1,12 +1,40 @@
 import TarwinNetWire
 
-/// One frame for an Ethernet interface's transmit ring. `bytes` is the
-/// whole frame. When `offloads` carries the VLAN bit the device inserts
-/// `vlanTag`; otherwise any tag is already in `bytes`.
-public struct LinkFrame: Equatable {
-  public let bytes: [UInt8]
-  public let offloads: UInt32, segmentSize: UInt32
+/// Runtime access an Ethernet link needs from composition. The link owns
+/// no neighbor-runtime objects: implementations enumerate the runtimes of
+/// one interface epoch and perform their mutation wherever composition
+/// keeps those values. Every operation is serialized with the link.
+public protocol EthernetLinkRuntimes {
+  var runtimeCount: Int { get }
+  func runtimeAddress(at index: Int) -> NetAddress?
+  mutating func inputRuntime(
+    _ index: Int, frame: PacketBytes, at now: UInt64, emit: (PacketBytes) -> Bool
+  ) -> Bool
+  func resolveRuntime(
+    _ index: Int, _ ip: NetAddress, at now: UInt64, emit: (PacketBytes) -> Bool
+  ) -> NeighborResolution
+  mutating func serviceRuntime(
+    _ index: Int, at now: UInt64, emit: (PacketBytes) -> Bool
+  ) -> UInt64?
+  mutating func firstRouterRuntime(_ index: Int, at now: UInt64) -> NetAddress?
+  func confirmRuntime(_ index: Int, _ ip: NetAddress, at now: UInt64) -> Bool
+}
+
+/// One frame offered synchronously to the transmit closure. The byte view
+/// is valid for that call only; the closure copies or publishes it before
+/// returning. Metadata is the exact ring meaning used by the hosted form.
+public struct EthernetTransmitView {
+  public let bytes: PacketBytes
+  public let offloads: UInt32
+  public let segmentSize: UInt32
   public let vlanTag: UInt16
+
+  public init(bytes: PacketBytes, offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16) {
+    self.bytes = bytes
+    self.offloads = offloads
+    self.segmentSize = segmentSize
+    self.vlanTag = vlanTag
+  }
 }
 
 public enum LinkDrop: Equatable {
@@ -21,15 +49,6 @@ public enum LinkDrop: Equatable {
   case unsupported
 }
 
-public enum LinkInput: Equatable {
-  /// An IP packet for the network worker, with link framing and any frame
-  /// padding removed.
-  case packet([UInt8])
-  /// Address resolution or router discovery consumed the frame.
-  case consumed
-  case dropped(LinkDrop)
-}
-
 public enum LinkUnreachable: Equatable {
   /// No on-link prefix covers the destination and there is no router.
   case noRoute
@@ -37,126 +56,159 @@ public enum LinkUnreachable: Equatable {
   case neighbor
 }
 
-public enum LinkOutput: Equatable {
-  /// The frame was handed to `emit`.
+public enum EthernetLinkInput {
+  case packet(PacketBytes)
+  case consumed
+  case dropped(LinkDrop)
+}
+
+public enum EthernetLinkOutput: Equatable {
   case sent
-  /// The link holds the packet until the next hop's address is known.
   case queued
-  /// `emit` refused, or the held-packet budget is spent. The caller still
-  /// owns the packet.
   case backpressure
   case unreachable(LinkUnreachable)
-  /// Not an IPv4 or IPv6 packet.
   case malformed
 }
 
-/// One scatter/gather IP packet after Ethernet next-hop resolution. The
-/// vectors are the packet's original DMA vectors (IP header first); `header`
-/// is the contiguous Ethernet header the driver transmits ahead of them.
-/// `offloads`, `segmentSize` and `vlanTag` are the exact ring metadata: when
-/// the VLAN bit is set the device inserts `vlanTag`; otherwise any tag is
-/// already inside `header`.
-public struct LinkScatterFrame: Equatable {
-  public let header: [UInt8]
-  public let vectors: [NetDmaVector]
-  public let offloads: UInt32, segmentSize: UInt32
-  public let vlanTag: UInt16
-
-  public init(
-    header: [UInt8], vectors: [NetDmaVector], offloads: UInt32, segmentSize: UInt32,
-    vlanTag: UInt16
-  ) {
-    self.header = header
-    self.vectors = vectors
-    self.offloads = offloads
-    self.segmentSize = segmentSize
-    self.vlanTag = vlanTag
-  }
-}
-
-public enum LinkHeader: Equatable {
-  /// The bytes that precede the IP packet on the wire, and the tag for the
-  /// device to insert (meaningful when `hardwareTag` is true).
-  case header([UInt8], vlanTag: UInt16, hardwareTag: Bool)
-  /// Address resolution is in flight; ask again later.
+public enum EthernetLinkHeader: Equatable {
+  case written(vlanTag: UInt16, hardwareTag: Bool)
   case waiting
   case unreachable(LinkUnreachable)
   case malformed
 }
 
-/// The Ethernet layer of one interface (§21.1, §21.4): it sits between the
-/// driver's rings, which carry Ethernet frames, and the network worker,
-/// which handles IP packets.
+private enum EthernetHop {
+  case group(LinkAddress)
+  case neighbor(NetAddress)
+  case none
+}
+
+private enum EthernetResolution {
+  case address(LinkAddress)
+  case waiting(hop: NetAddress, source: NetAddress)
+  case unreachable(LinkUnreachable)
+  case malformed
+}
+
+/// The allocation-free Ethernet link mechanism (decision NET-121): receive
+/// validation, next-hop choice, neighbor-resolution holds, expiry reports
+/// and VLAN framing over storage fixed before the link exists. Route state
+/// is the owner-supplied `EthernetRouteTable` passed at construction. The
+/// pending-hop index is keyed, so lookup does not scan unrelated hops.
 ///
-/// Receive: checks the destination address, removes an 802.1Q tag (from the
-/// frame or from the driver's report), gives ARP, neighbor discovery and
-/// router advertisements to the address runtimes and hands IPv4 and IPv6
-/// packets on without padding.
-///
-/// Transmit: chooses the next hop (the destination when an on-link prefix
-/// covers it, otherwise a router), maps multicast and broadcast
-/// destinations directly, resolves unicast next hops through the address
-/// runtime of the packet's source, holds a bounded number of packets while
-/// resolution is in flight, and adds the header and tag.
-///
-/// The caller serializes it with the worker. Interfaces that carry IP
-/// packets without link framing (cellular, tunnels) do not use it.
-public final class EthernetLink {
-  public let mac: [UInt8]
-  /// VLAN identifier (1...4094) every frame of this link carries; nil for
-  /// an untagged link.
+/// Byte storage is geometrically exact: one fixed packet slot per held
+/// packet, one fixed minimum-MTU error slot per queued error, an input
+/// scratch frame and an output scratch frame. Packet admission therefore
+/// remains the packet-count policy the link has always had for valid IP
+/// packets; memory never grows underneath it. Neighbor runtimes remain
+/// composition-owned behind `EthernetLinkRuntimes`.
+public struct EthernetLinkCore {
+  public let mac: LinkAddress
   public let vlan: UInt16?
-  /// 802.1p priority put in transmitted tags.
   public let priority: UInt8
-  /// The interface negotiated tag insertion and removal (§21.4).
   public let vlanOffload: Bool
+  public let heldPerHop: Int
+  public let heldLimit: Int
+  public let hopLimit: Int
+  public let holdNs: UInt64
+  public let packetSlotBytes: Int
 
-  private var runtimes: [NdRuntime] = []
-  private let runtimeLimit: Int
+  private let words: UnsafeMutableBufferPointer<UInt64>
+  private let bytes: UnsafeMutableRawBufferPointer
+  private let routes: EthernetRouteTable
+  private let hopIndex: FlowTable
 
-  /// On-link prefixes and default gateways in the allocation-free route
-  /// table (NET-090). The hosted link owns the table's words; a kernel
-  /// composition sizes and uses the table directly.
-  private var routeWords: [UInt64]
+  /// Largest ordinary non-jumbogram IP packet: 65535 payload bytes plus
+  /// the IPv6 fixed header. IPv4's own maximum is smaller.
+  public static var maximumPacketBytes: Int { 65_575 }
+  public static var errorSlotBytes: Int { 1280 }
 
-  private struct Held {
-    let packet: [UInt8]
-    let offloads: UInt32, segmentSize: UInt32
+  private static let capacityLimit = 1 << 31
+  private static let header = 16
+  private static let hopWords = 12
+  private static let packetWords = 5
+  private static let failedWords = 3
+
+  private static let hwHopLimit = 1
+  private static let hwHeldLimit = 2
+  private static let hwPacketSlotBytes = 3
+  private static let hwHeldPackets = 4
+  private static let hwOrderHead = 5
+  private static let hwOrderTail = 6
+  private static let hwPacketFree = 7
+  private static let hwErrorStart = 8
+  private static let hwErrorCount = 9
+  private static let hwFailedCount = 10
+  private static let hwDroppedFrames = 13
+  private static let hwDroppedPackets = 14
+
+  private static func flowWords(hopLimit: Int) -> Int? {
+    FlowTable.storageWords(capacity: hopLimit)
   }
-  private struct Pending {
-    var packets: [Held]
-    let source: [UInt8]
-    /// Resolution is given up at this time.
-    let deadline: UInt64
+
+  private static func parts(hopLimit: Int, heldLimit: Int) -> (
+    flow: Int, hops: Int, packets: Int, errors: Int, failed: Int, total: Int
+  )? {
+    guard hopLimit > 0, hopLimit <= capacityLimit, heldLimit > 0, heldLimit <= capacityLimit,
+      let flow = flowWords(hopLimit: hopLimit)
+    else { return nil }
+    let hops = hopLimit * hopWords
+    let packets = heldLimit * packetWords
+    let errors = heldLimit
+    let failed = hopLimit * failedWords
+    let total = header + flow + hops + packets + errors + failed
+    return (flow, header + flow, header + flow + hops, header + flow + hops + packets,
+      header + flow + hops + packets + errors, total)
   }
-  /// Packets waiting for a next hop's address, by next hop.
-  private var pending: [[UInt8]: Pending] = [:]
-  /// Next hops in the order their first packet was held.
-  private var pendingOrder: [[UInt8]] = []
-  private var heldPackets = 0
-  private let heldPerHop: Int, heldLimit: Int, hopLimit: Int
-  private let holdNs: UInt64
-  /// Next hops given up on since the last `takeUnreachable`.
-  private var failed: [[UInt8]] = []
-  /// Destination-unreachable messages for packets this link could not
-  /// send, since the last `takeErrors`.
-  private var errors: [[UInt8]] = []
 
-  public private(set) var droppedFrames: UInt64 = 0
-  public private(set) var droppedPackets: UInt64 = 0
+  /// Words of control storage for one link.
+  public static func storageWords(hopLimit: Int, heldLimit: Int) -> Int? {
+    parts(hopLimit: hopLimit, heldLimit: heldLimit)?.total
+  }
 
-  /// `heldPerHop` packets wait per unresolved next hop (RFC 4861 section
-  /// 7.2.2 asks for at least one), `heldLimit` in total across `hopLimit`
-  /// next hops, each for at most `holdNs`.
+  /// Bytes of packet, error and scratch storage for one link.
+  public static func storageBytes(hopLimit: Int, heldLimit: Int, packetSlotBytes: Int) -> Int? {
+    guard hopLimit > 0, hopLimit <= capacityLimit, heldLimit > 0, heldLimit <= capacityLimit,
+      packetSlotBytes >= 0, packetSlotBytes <= maximumPacketBytes
+    else { return nil }
+    let frame = packetSlotBytes + 18
+    let (packetBytes, overflow0) = heldLimit.multipliedReportingOverflow(by: packetSlotBytes)
+    let (errorBytes, overflow1) = heldLimit.multipliedReportingOverflow(by: errorSlotBytes)
+    let (scratchBytes, overflow2) = frame.multipliedReportingOverflow(by: 2)
+    let (first, overflow3) = packetBytes.addingReportingOverflow(errorBytes)
+    let (total, overflow4) = first.addingReportingOverflow(scratchBytes)
+    guard !overflow0, !overflow1, !overflow2, !overflow3, !overflow4 else { return nil }
+    return total
+  }
+
+  private var flowAt: Int { Self.header }
+  private var hopsAt: Int { Self.header + hopFlowWords }
+  private var packetsAt: Int { hopsAt + hopLimit * Self.hopWords }
+  private var errorLengthsAt: Int { packetsAt + heldLimit * Self.packetWords }
+  private var failedAt: Int { errorLengthsAt + heldLimit }
+  private var hopFlowWords: Int { Self.flowWords(hopLimit: hopLimit) ?? 0 }
+
+  /// Format owner storage as an empty link. `pendingKey` keys the exact
+  /// next-hop index and must come from composition entropy in production.
   public init?(
-    mac: [UInt8], vlan: UInt16? = nil, priority: UInt8 = 0, vlanOffload: Bool = false,
+    mac: LinkAddress, vlan: UInt16? = nil, priority: UInt8 = 0, vlanOffload: Bool = false,
     heldPerHop: Int = 3, heldLimit: Int = 256, hopLimit: Int = 64,
-    holdNs: UInt64 = 3_000_000_000, runtimeLimit: Int = 16, prefixLimit: Int = 64,
-    routeKey: (UInt64, UInt64) = (0, 0)
+    holdNs: UInt64 = 3_000_000_000, packetSlotBytes: Int = EthernetLinkCore.maximumPacketBytes,
+    routes: EthernetRouteTable, pendingKey: (UInt64, UInt64),
+    words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer
   ) {
-    guard unicastMac(mac), vlan.map({ (1...4094).contains($0) }) ?? true, priority < 8,
-      heldPerHop > 0, heldLimit >= heldPerHop, hopLimit > 0, holdNs > 0, runtimeLimit > 0,
-      prefixLimit > 0, vlan != nil || priority == 0
+    guard mac.isUnicast, (vlan == nil || (1...4094).contains(vlan ?? 0)), priority < 8,
+      heldPerHop > 0, heldLimit >= heldPerHop, hopLimit > 0, holdNs > 0,
+      vlan != nil || priority == 0,
+      let wordCount = Self.storageWords(hopLimit: hopLimit, heldLimit: heldLimit),
+      words.count >= wordCount,
+      let byteCount = Self.storageBytes(
+        hopLimit: hopLimit, heldLimit: heldLimit, packetSlotBytes: packetSlotBytes),
+      bytes.count >= byteCount,
+      let flowBytes = Self.flowWords(hopLimit: hopLimit),
+      let hopIndex = FlowTable(
+        formatting: UnsafeMutableBufferPointer(rebasing: words[Self.header..<Self.header + flowBytes]),
+        capacity: hopLimit, key: pendingKey)
     else { return nil }
     self.mac = mac
     self.vlan = vlan
@@ -166,199 +218,314 @@ public final class EthernetLink {
     self.heldLimit = heldLimit
     self.hopLimit = hopLimit
     self.holdNs = holdNs
-    self.runtimeLimit = runtimeLimit
-    guard let routeWords = EthernetRouteTable.storageWords(capacity: prefixLimit).map({
-      [UInt64](repeating: 0, count: $0)
-    }) else { return nil }
-    self.routeWords = routeWords
-    let formatted = self.routeWords.withUnsafeMutableBufferPointer {
-      EthernetRouteTable(formatting: $0, capacity: prefixLimit, key: routeKey) != nil
+    self.packetSlotBytes = packetSlotBytes
+    self.words = words
+    self.bytes = bytes
+    self.routes = routes
+    self.hopIndex = hopIndex
+    for index in 0..<Self.header { words[index] = 0 }
+    words[Self.hwHopLimit] = UInt64(hopLimit)
+    words[Self.hwHeldLimit] = UInt64(heldLimit)
+    words[Self.hwPacketSlotBytes] = UInt64(packetSlotBytes)
+    for slot in 0..<heldLimit {
+      setPacket(slot, field: 0, value: slot + 1 < heldLimit ? UInt64(slot + 2) : 0)
     }
-    guard formatted else { return nil }
+    words[Self.hwPacketFree] = 1
   }
 
-  private func withRoutes<R>(_ body: (EthernetRouteTable) -> R) -> R {
-    routeWords.withUnsafeMutableBufferPointer { body(EthernetRouteTable(attaching: $0)!) }
+  /// Attach a link view to already formatted owner storage.
+  public init?(
+    attachingWords words: UnsafeMutableBufferPointer<UInt64>,
+    bytes: UnsafeMutableRawBufferPointer,
+    mac: LinkAddress, vlan: UInt16?, priority: UInt8, vlanOffload: Bool,
+    heldPerHop: Int, holdNs: UInt64, routes: EthernetRouteTable
+  ) {
+    guard words.count >= Self.header else { return nil }
+    let hopLimit = Int(words[Self.hwHopLimit])
+    let heldLimit = Int(words[Self.hwHeldLimit])
+    let packetSlotBytes = Int(words[Self.hwPacketSlotBytes])
+    guard mac.isUnicast, (vlan == nil || (1...4094).contains(vlan ?? 0)), priority < 8,
+      heldPerHop > 0, heldLimit >= heldPerHop, hopLimit > 0, holdNs > 0,
+      vlan != nil || priority == 0,
+      let wordCount = Self.storageWords(hopLimit: hopLimit, heldLimit: heldLimit),
+      words.count >= wordCount,
+      let byteCount = Self.storageBytes(
+        hopLimit: hopLimit, heldLimit: heldLimit, packetSlotBytes: packetSlotBytes),
+      bytes.count >= byteCount,
+      let flowBytes = Self.flowWords(hopLimit: hopLimit),
+      let hopIndex = FlowTable(
+        attaching: UnsafeMutableBufferPointer(
+          rebasing: words[Self.header..<Self.header + flowBytes]))
+    else { return nil }
+    self.mac = mac
+    self.vlan = vlan
+    self.priority = priority
+    self.vlanOffload = vlanOffload
+    self.heldPerHop = heldPerHop
+    self.heldLimit = heldLimit
+    self.hopLimit = hopLimit
+    self.holdNs = holdNs
+    self.packetSlotBytes = packetSlotBytes
+    self.words = words
+    self.bytes = bytes
+    self.routes = routes
+    self.hopIndex = hopIndex
   }
 
-  // MARK: Configuration
+  public var droppedFrames: UInt64 { words[Self.hwDroppedFrames] }
+  public var droppedPackets: UInt64 { words[Self.hwDroppedPackets] }
+  public var held: Int { Int(words[Self.hwHeldPackets]) }
 
-  /// Add the address runtime of one assigned address. Its interface must
-  /// carry this link's hardware address. The first runtime of a family
-  /// resolves for packets whose source has no runtime of its own.
-  @discardableResult
-  public func attach(_ runtime: NdRuntime) -> Bool {
-    guard runtime.interface.mac == mac, runtimes.count < runtimeLimit,
-      !runtimes.contains(where: { $0.interface.address == runtime.interface.address })
-    else { return false }
-    runtimes.append(runtime)
-    return true
+  private func hop(_ slot: Int, field: Int) -> UInt64 {
+    words[hopsAt + slot * Self.hopWords + field]
+  }
+  private func setHop(_ slot: Int, field: Int, value: UInt64) {
+    words[hopsAt + slot * Self.hopWords + field] = value
+  }
+  private func packet(_ slot: Int, field: Int) -> UInt64 {
+    words[packetsAt + slot * Self.packetWords + field]
+  }
+  private func setPacket(_ slot: Int, field: Int, value: UInt64) {
+    words[packetsAt + slot * Self.packetWords + field] = value
+  }
+  private func address(high: UInt64, low: UInt64, flags: UInt64) -> NetAddress {
+    flags & 1 != 0
+      ? NetAddress(v6High: high, low: low)
+      : NetAddress(v4: UInt32(truncatingIfNeeded: high >> 32))
+  }
+  private func flags(of address: NetAddress) -> UInt64 { address.isV6 ? 1 : 0 }
+  private func hopAddress(_ slot: Int) -> NetAddress {
+    address(high: hop(slot, field: 0), low: hop(slot, field: 1), flags: hop(slot, field: 2))
+  }
+  private func hopSource(_ slot: Int) -> NetAddress {
+    address(high: hop(slot, field: 3), low: hop(slot, field: 4), flags: hop(slot, field: 5))
+  }
+  private func key(for hop: NetAddress) -> TcpFlow {
+    TcpFlow(
+      local: hop, remote: NetAddress.unspecified(hop.family), localPort: 0, remotePort: 0)
+  }
+  private func findHop(_ hop: NetAddress) -> Int? {
+    guard let id = hopIndex.find(key(for: hop)) else { return nil }
+    return hopIndex.slot(of: id)
   }
 
-  /// Remove the runtime of an address that left the interface. Packets
-  /// held for resolution from that source are dropped.
-  @discardableResult
-  public func detach(address: [UInt8]) -> Bool {
-    guard let index = runtimes.firstIndex(where: { $0.interface.address == address }) else {
-      return false
-    }
-    runtimes.remove(at: index)
-    for hop in pendingOrder where pending[hop]?.source == address { discard(hop) }
-    return true
+  private func packetBytesOffset(_ slot: Int) -> Int { slot * packetSlotBytes }
+  private func errorBytesOffset(_ slot: Int) -> Int {
+    heldLimit * packetSlotBytes + slot * Self.errorSlotBytes
+  }
+  private var inputScratchOffset: Int {
+    heldLimit * (packetSlotBytes + Self.errorSlotBytes)
+  }
+  private var outputScratchOffset: Int {
+    inputScratchOffset + packetSlotBytes + 18
+  }
+  private func inputScratch() -> UnsafeMutableRawBufferPointer {
+    UnsafeMutableRawBufferPointer(
+      rebasing: bytes[inputScratchOffset..<inputScratchOffset + packetSlotBytes + 18])
+  }
+  private func outputScratch() -> UnsafeMutableRawBufferPointer {
+    UnsafeMutableRawBufferPointer(
+      rebasing: bytes[outputScratchOffset..<outputScratchOffset + packetSlotBytes + 18])
+  }
+  private func packetSlot(_ slot: Int) -> UnsafeMutableRawBufferPointer {
+    let at = packetBytesOffset(slot)
+    return UnsafeMutableRawBufferPointer(rebasing: bytes[at..<at + packetSlotBytes])
+  }
+  private func errorSlot(_ slot: Int) -> UnsafeMutableRawBufferPointer {
+    let at = errorBytesOffset(slot)
+    return UnsafeMutableRawBufferPointer(rebasing: bytes[at..<at + Self.errorSlotBytes])
+  }
+  private func copy(_ packet: PacketBytes, into slot: Int) {
+    guard packet.count > 0 else { return }
+    packetSlot(slot).copyMemory(from: packet.base)
+  }
+  private func packetView(_ slot: Int) -> PacketBytes {
+    let length = Int(packet(slot, field: 1))
+    let at = packetBytesOffset(slot)
+    return PacketBytes(UnsafeRawBufferPointer(rebasing: bytes[at..<at + length]))
   }
 
-  /// Declare a prefix on-link: its destinations are neighbors. The prefix
-  /// must be canonical (host bits clear); duplicate declarations are
-  /// reference-counted as before.
-  @discardableResult
-  public func addOnLink(prefix: [UInt8], length: Int) -> Bool {
-    guard let address = NetAddress(prefix) else { return false }
-    return withRoutes { $0.add(prefix: address, length: length) }
+  private func allocatePacket() -> Int? {
+    let name = words[Self.hwPacketFree]
+    guard name != 0 else { return nil }
+    let slot = Int(name - 1)
+    words[Self.hwPacketFree] = packet(slot, field: 0)
+    return slot
+  }
+  private func freePacket(_ slot: Int) {
+    setPacket(slot, field: 0, value: words[Self.hwPacketFree])
+    setPacket(slot, field: 1, value: 0)
+    setPacket(slot, field: 4, value: 0)
+    words[Self.hwPacketFree] = UInt64(slot + 1)
   }
 
-  @discardableResult
-  public func removeOnLink(prefix: [UInt8], length: Int) -> Bool {
-    guard let address = NetAddress(prefix) else { return false }
-    return withRoutes { $0.remove(prefix: address, length: length) }
-  }
-
-  /// Set or clear the router for destinations no on-link prefix covers.
-  /// Without one, IPv6 uses the routers its advertisements announced.
-  @discardableResult
-  public func setGateway(family: IpFamily, _ address: [UInt8]?) -> Bool {
-    let inline: NetAddress?
-    if let address {
-      guard let parsed = NetAddress(address) else { return false }
-      inline = parsed
+  private func appendOrder(_ slot: Int) {
+    let tail = Int(words[Self.hwOrderTail])
+    setHop(slot, field: 10, value: UInt64(tail))
+    setHop(slot, field: 11, value: 0)
+    if tail == 0 {
+      words[Self.hwOrderHead] = UInt64(slot + 1)
     } else {
-      inline = nil
+      setHop(Int(tail - 1), field: 11, value: UInt64(slot + 1))
     }
-    return withRoutes { $0.setGateway(family: family, inline) }
+    words[Self.hwOrderTail] = UInt64(slot + 1)
+  }
+  private func removeOrder(_ slot: Int) {
+    let previous = Int(hop(slot, field: 10))
+    let next = Int(hop(slot, field: 11))
+    if previous == 0 { words[Self.hwOrderHead] = UInt64(next) } else {
+      setHop(previous - 1, field: 11, value: UInt64(next))
+    }
+    if next == 0 { words[Self.hwOrderTail] = UInt64(previous) } else {
+      setHop(next - 1, field: 10, value: UInt64(previous))
+    }
+    setHop(slot, field: 10, value: 0)
+    setHop(slot, field: 11, value: 0)
   }
 
-  // MARK: Receive
-
-  /// The VLAN identifier a received frame belongs to: 0 for an untagged or
-  /// priority-tagged frame, nil for a frame no link accepts. An interface
-  /// that carries several VLANs gives each frame to the link this names.
-  public static func vlanIdentifier(
-    ofFrame frame: [UInt8], offloads: UInt32 = 0, vlanTag: UInt16 = 0
-  ) -> UInt16? {
-    frame.withPacketBytes { bytes in
-      ethernetFrameView(bytes, offloads: offloads, vlanTag: vlanTag)
-    }?.vlan
+  private func appendPacket(_ packetSlot: Int, to hopSlot: Int) {
+    setPacket(packetSlot, field: 0, value: 0)
+    setPacket(packetSlot, field: 4, value: UInt64(hopSlot + 1))
+    let tail = Int(hop(hopSlot, field: 8))
+    if tail == 0 {
+      setHop(hopSlot, field: 7, value: UInt64(packetSlot + 1))
+    } else {
+      setPacket(tail - 1, field: 0, value: UInt64(packetSlot + 1))
+    }
+    setHop(hopSlot, field: 8, value: UInt64(packetSlot + 1))
+    setHop(hopSlot, field: 9, value: hop(hopSlot, field: 9) + 1)
+    words[Self.hwHeldPackets] += 1
+  }
+  @discardableResult
+  private func removeHeadPacket(of hopSlot: Int) -> Int? {
+    let head = Int(hop(hopSlot, field: 7))
+    guard head != 0 else { return nil }
+    let slot = head - 1
+    setHop(hopSlot, field: 7, value: packet(slot, field: 0))
+    if hop(hopSlot, field: 7) == 0 { setHop(hopSlot, field: 8, value: 0) }
+    setHop(hopSlot, field: 9, value: hop(hopSlot, field: 9) - 1)
+    words[Self.hwHeldPackets] -= 1
+    freePacket(slot)
+    return slot
   }
 
-  /// One received Ethernet frame, with the driver's offload report.
-  /// `emit` transmits answers (ARP replies, neighbor advertisements) and
-  /// packets that were waiting for the address this frame supplied.
-  public func input(
-    _ frame: [UInt8], offloads: UInt32 = 0, vlanTag: UInt16 = 0, at now: UInt64,
-    emit: (LinkFrame) -> Bool
-  ) -> LinkInput {
-    func drop(_ reason: LinkDrop) -> LinkInput {
-      droppedFrames &+= 1
-      return .dropped(reason)
+  private func removeHop(_ slot: Int, reporting: Bool) {
+    var dropped: UInt64 = 0
+    while hop(slot, field: 7) != 0 {
+      let index = Int(hop(slot, field: 7)) - 1
+      if reporting { report(packetView(index), .neighbor) }
+      _ = removeHeadPacket(of: slot)
+      dropped += 1
     }
-    guard frame.count >= 14 else { return drop(.malformed) }
-    // A group address is accepted here; the IP layer decides membership.
-    guard frame[0] & 1 == 1 || frame[0..<6].elementsEqual(mac) else { return drop(.notForUs) }
-    let reported = offloads & netFrameOffloadVlan != 0
-    if reported, !vlanOffload { return drop(.vlan) }
-    guard let parsed = frame.withPacketBytes({ bytes in
-      ethernetFrameView(bytes, offloads: offloads, vlanTag: vlanTag)
-    }), parsed.vlan == (vlan ?? 0)
-    else { return drop(.vlan) }
-    var untagged = frame
-    if !reported, frame[12] == 0x81, frame[13] == 0 { untagged.removeSubrange(12..<16) }
-    // A coalesced train's length fields describe one of its segments, so
-    // only an ordinary frame is cut to the length its IP header states.
-    let train = offloads & 0xc != 0
-    let type = UInt16(untagged[12]) << 8 | UInt16(untagged[13])
-    switch type {
-    case 0x0806:
-      var consumed = false
-      for runtime in runtimes where runtime.interface.address.count == 4 {
-        if runtime.inputFrame(untagged, at: now, emit: { self.emitControl($0, emit) }) {
-          consumed = true
-        }
+    words[Self.hwDroppedPackets] &+= dropped
+    removeOrder(slot)
+    if let id = hopIndex.id(atSlot: slot) { _ = hopIndex.remove(id) }
+    for field in 0..<Self.hopWords { setHop(slot, field: field, value: 0) }
+  }
+
+  /// Drop every pending hop whose packets were resolved from `source`.
+  /// This is the detach half of runtime ownership; attachment remains a
+  /// composition policy outside the mechanism.
+  public func discardPending(source: NetAddress) {
+    var name = words[Self.hwOrderHead]
+    while name != 0 {
+      let slot = Int(name - 1)
+      let next = hop(slot, field: 11)
+      if hopSource(slot) == source { removeHop(slot, reporting: false) }
+      name = next
+    }
+  }
+
+  private func report(_ packet: PacketBytes, _ reason: LinkUnreachable) {
+    let count = Int(words[Self.hwErrorCount])
+    guard count < heldLimit else { return }
+    let slot = (Int(words[Self.hwErrorStart]) + count) % heldLimit
+    var writer = PacketWriter(errorSlot(slot))
+    guard writeIcmpErrorPacket(
+      offending: packet, kind: reason == .noRoute ? .networkUnreachable : .hostUnreachable,
+      hops: 64, to: &writer)
+    else { return }
+    words[errorLengthsAt + slot] = UInt64(writer.count)
+    words[Self.hwErrorCount] += 1
+  }
+
+  private func appendFailed(_ hop: NetAddress) {
+    let count = Int(words[Self.hwFailedCount])
+    guard count < hopLimit else { return }
+    let at = failedAt + count * Self.failedWords
+    words[at] = hop.high
+    words[at + 1] = hop.low
+    words[at + 2] = flags(of: hop)
+    words[Self.hwFailedCount] += 1
+  }
+
+  /// Visit the failed next hops in the order they failed, then empty the
+  /// list. The view visitor is synchronous and must not mutate the link.
+  public func drainUnreachable(_ body: (NetAddress) -> Void) {
+    let count = Int(words[Self.hwFailedCount])
+    for index in 0..<count {
+      let at = failedAt + index * Self.failedWords
+      body(address(high: words[at], low: words[at + 1], flags: words[at + 2]))
+    }
+    words[Self.hwFailedCount] = 0
+  }
+
+  /// Visit queued destination-unreachable packets oldest first, then empty
+  /// the ring. Each packet view is valid only for its synchronous visit.
+  public func drainErrors(_ body: (PacketBytes) -> Void) {
+    let count = Int(words[Self.hwErrorCount])
+    let start = Int(words[Self.hwErrorStart])
+    for index in 0..<count {
+      let slot = (start + index) % heldLimit
+      let length = Int(words[errorLengthsAt + slot])
+      let at = errorBytesOffset(slot)
+      body(PacketBytes(UnsafeRawBufferPointer(rebasing: bytes[at..<at + length])))
+    }
+    words[Self.hwErrorStart] = 0
+    words[Self.hwErrorCount] = 0
+  }
+
+  private func onLinkLength(_ address: NetAddress) -> Int? {
+    routes.onLinkLength(address)
+  }
+
+  private func runtimeForSource<R: EthernetLinkRuntimes>(
+    _ source: NetAddress, runtimes: borrowing R
+  ) -> Int? {
+    var first: Int?
+    var index = 0
+    while index < runtimes.runtimeCount {
+      if let address = runtimes.runtimeAddress(at: index), address.count == source.count {
+        if address == source { return index }
+        if first == nil { first = index }
       }
-      if consumed { flush(at: now, emit: emit) }
-      return .consumed
-    case 0x0800:
-      guard untagged.count >= 34, untagged[14] >> 4 == 4 else { return drop(.malformed) }
-      let total = Int(untagged[16]) << 8 | Int(untagged[17])
-      if train { return .packet(Array(untagged[14...])) }
-      guard total >= 20, untagged.count >= 14 + total else { return drop(.malformed) }
-      return .packet(Array(untagged[14..<14 + total]))
-    case 0x86dd:
-      guard untagged.count >= 54, untagged[14] >> 4 == 6 else { return drop(.malformed) }
-      let total = 40 + (Int(untagged[18]) << 8 | Int(untagged[19]))
-      if train { return .packet(Array(untagged[14...])) }
-      guard untagged.count >= 14 + total else { return drop(.malformed) }
-      if untagged[20] == 58, untagged.count > 54, (133...137).contains(untagged[54]) {
-        var consumed = false
-        for runtime in runtimes where runtime.interface.address.count == 16 {
-          if runtime.inputFrame(untagged, at: now, emit: { self.emitControl($0, emit) }) {
-            consumed = true
-          }
-        }
-        if consumed {
-          flush(at: now, emit: emit)
-          return .consumed
-        }
-      }
-      return .packet(Array(untagged[14..<14 + total]))
-    default:
-      return drop(.unsupported)
+      index += 1
     }
+    return first
   }
-
-  // MARK: Transmit
-
-  private var tagControl: UInt16 { UInt16(priority) << 13 | (vlan ?? 0) }
-
-  /// Frame an untagged Ethernet frame for the ring: the tag goes into the
-  /// bytes, or into the request when the device inserts it.
-  private func tagged(_ frame: [UInt8], offloads: UInt32, segmentSize: UInt32) -> LinkFrame {
-    guard vlan != nil else {
-      return LinkFrame(bytes: frame, offloads: offloads, segmentSize: segmentSize, vlanTag: 0)
+  private func exactRuntime<R: EthernetLinkRuntimes>(
+    _ source: NetAddress, runtimes: borrowing R
+  ) -> Int? {
+    var index = 0
+    while index < runtimes.runtimeCount {
+      if runtimes.runtimeAddress(at: index) == source { return index }
+      index += 1
     }
-    if vlanOffload {
-      return LinkFrame(
-        bytes: frame, offloads: offloads | netFrameOffloadVlan, segmentSize: segmentSize,
-        vlanTag: tagControl)
-    }
-    var bytes = frame
-    bytes.insert(contentsOf: [0x81, 0, UInt8(tagControl >> 8), UInt8(tagControl & 0xff)], at: 12)
-    return LinkFrame(bytes: bytes, offloads: offloads, segmentSize: segmentSize, vlanTag: 0)
+    return nil
   }
 
-  private func emitControl(_ frame: [UInt8], _ emit: (LinkFrame) -> Bool) -> Bool {
-    emit(tagged(frame, offloads: 0, segmentSize: 0))
-  }
-
-  private enum Hop {
-    case group([UInt8])
-    case neighbor([UInt8])
-    case none
-  }
-
-  /// Longest on-link prefix covering `address`, as its length.
-  private func onLinkLength(_ address: [UInt8]) -> Int? {
-    guard let inline = NetAddress(address) else { return nil }
-    return withRoutes { $0.onLinkLength(inline) }
-  }
-
-  private func hop(source: [UInt8], destination: [UInt8], at now: UInt64) -> Hop {
-    let broadcast: [UInt8] = [255, 255, 255, 255, 255, 255]
-    if destination.count == 4 {
-      if destination == [255, 255, 255, 255] { return .group(broadcast) }
-      if destination[0] >> 4 == 14 {
-        return .group([1, 0, 0x5e, destination[1] & 0x7f, destination[2], destination[3]])
+  private func hop<R: EthernetLinkRuntimes>(
+    source: NetAddress, destination: NetAddress, at now: UInt64, runtimes: inout R
+  ) -> EthernetHop {
+    if !destination.isV6 {
+      if destination == NetAddress(v4: 0xffff_ffff) { return .group(.broadcast) }
+      if destination.isMulticast {
+        let value: UInt64 = 0x0100_5e00_0000
+          | (UInt64(destination[1] & 0x7f) << 16) | (UInt64(destination[2]) << 8)
+          | UInt64(destination[3])
+        return .group(LinkAddress(value))
       }
       if let length = onLinkLength(destination) {
-        // The all-ones host of an on-link prefix is its broadcast address.
         if length <= 30 {
           var hostBitsSet = true
           for index in 0..<4 {
@@ -367,266 +534,408 @@ public final class EthernetLink {
               bit >= length ? 0xff : (length - bit < 8 ? UInt8(0xff >> (length - bit)) : 0)
             if destination[index] & hostMask != hostMask { hostBitsSet = false }
           }
-          if hostBitsSet { return .group(broadcast) }
+          if hostBitsSet { return .group(.broadcast) }
         }
         return .neighbor(destination)
       }
       if destination[0] == 169, destination[1] == 254 { return .neighbor(destination) }
-      if let gateway = withRoutes({ $0.gateway(.v4) }) { return .neighbor(gateway.bytes) }
+      if let gateway = routes.gateway(.v4) { return .neighbor(gateway) }
       return .none
     }
-    if destination[0] == 0xff { return .group(multicastMac(destination)) }
-    if destination[0] == 0xfe, destination[1] & 0xc0 == 0x80 { return .neighbor(destination) }
+    if destination.isMulticast { return .group(multicastMac(destination)) }
+    if destination.isLinkLocalV6 { return .neighbor(destination) }
     if onLinkLength(destination) != nil { return .neighbor(destination) }
-    if let gateway = withRoutes({ $0.gateway(.v6) }) { return .neighbor(gateway.bytes) }
-    for runtime in runtimes where runtime.interface.address.count == 16 {
-      if let router = runtime.defaultRouters(at: now).first { return .neighbor(router) }
+    if let gateway = routes.gateway(.v6) { return .neighbor(gateway) }
+    var index = 0
+    while index < runtimes.runtimeCount {
+      if runtimes.runtimeAddress(at: index)?.count == 16,
+        let router = runtimes.firstRouterRuntime(index, at: now)
+      {
+        return .neighbor(router)
+      }
+      index += 1
     }
     return .none
   }
 
-  private func runtime(forSource source: [UInt8]) -> NdRuntime? {
-    var first: NdRuntime?
-    for runtime in runtimes where runtime.interface.address.count == source.count {
-      if runtime.interface.address == source { return runtime }
-      if first == nil { first = runtime }
-    }
-    return first
-  }
-
-  /// Source and destination of an IP packet, from its fixed header.
-  private static func addresses(_ packet: UnsafeRawBufferPointer) -> (
-    source: [UInt8], destination: [UInt8]
+  private static func addresses(_ packet: PacketBytes) -> (
+    source: NetAddress, destination: NetAddress
   )? {
     guard packet.count >= 20 else { return nil }
     switch packet[0] >> 4 {
     case 4:
-      return (Array(packet[12..<16]), Array(packet[16..<20]))
+      guard let source = NetAddress(packet, at: 12, family: .v4),
+        let destination = NetAddress(packet, at: 16, family: .v4)
+      else { return nil }
+      return (source, destination)
     case 6:
-      guard packet.count >= 40 else { return nil }
-      return (Array(packet[8..<24]), Array(packet[24..<40]))
+      guard packet.count >= 40, let source = NetAddress(packet, at: 8, family: .v6),
+        let destination = NetAddress(packet, at: 24, family: .v6)
+      else { return nil }
+      return (source, destination)
     default:
       return nil
     }
   }
 
-  private enum Resolution {
-    case address([UInt8])
-    case waiting(hop: [UInt8], source: [UInt8])
-    case unreachable(LinkUnreachable)
-    case malformed
-  }
-
-  private func resolve(
-    _ packet: UnsafeRawBufferPointer, at now: UInt64, emit: (LinkFrame) -> Bool
-  ) -> Resolution {
-    guard let (source, destination) = Self.addresses(packet) else { return .malformed }
-    switch hop(source: source, destination: destination, at: now) {
+  private func resolve<R: EthernetLinkRuntimes>(
+    _ packet: PacketBytes, at now: UInt64, runtimes: inout R,
+    emit: (EthernetTransmitView) -> Bool
+  ) -> EthernetResolution {
+    guard let pair = Self.addresses(packet) else { return .malformed }
+    switch hop(source: pair.source, destination: pair.destination, at: now, runtimes: &runtimes) {
     case .group(let address):
       return .address(address)
     case .none:
       return .unreachable(.noRoute)
     case .neighbor(let next):
-      guard let runtime = runtime(forSource: source) else { return .unreachable(.noRoute) }
-      switch runtime.resolve(next, at: now, emit: { self.emitControl($0, emit) }) {
+      guard let runtime = runtimeForSource(pair.source, runtimes: runtimes),
+        let source = runtimes.runtimeAddress(at: runtime)
+      else { return .unreachable(.noRoute) }
+      switch runtimes.resolveRuntime(runtime, next, at: now, emit: {
+        emitControl($0, emit: emit)
+      }) {
       case .resolved(let address):
-        // Packets already held for this next hop go first.
-        if pending[next] != nil {
-          return .waiting(hop: next, source: runtime.interface.address)
-        }
+        if findHop(next) != nil { return .waiting(hop: next, source: source) }
         return .address(address)
       case .send, .waiting:
-        return .waiting(hop: next, source: runtime.interface.address)
+        return .waiting(hop: next, source: source)
       case .unavailable:
-        // A resolution this link is already holding packets for is still
-        // in flight; the runtime only refused to start another probe.
-        if pending[next] != nil {
-          return .waiting(hop: next, source: runtime.interface.address)
-        }
+        if findHop(next) != nil { return .waiting(hop: next, source: source) }
         return .unreachable(.neighbor)
       }
     }
   }
 
-  private func header(to destination: [UInt8], version: UInt8) -> [UInt8] {
-    destination + mac + (version == 4 ? [0x08, 0x00] : [0x86, 0xdd])
+  private var tagControl: UInt16 { UInt16(priority) << 13 | (vlan ?? 0) }
+
+  private func writeUntaggedHeader(
+    to destination: LinkAddress, version: UInt8, into writer: inout PacketWriter
+  ) -> Bool {
+    guard writer.append(destination), writer.append(mac) else { return false }
+    return writer.append(word: version == 4 ? 0x0800 : 0x86dd)
   }
 
-  /// The link header for a packet whose payload is transmitted by
-  /// reference (§21.2): the caller sends these bytes ahead of the packet's
-  /// own vectors. `packet` needs only the IP header. Nothing is held: while
-  /// resolution is in flight the caller keeps the packet queued.
-  public func header(
-    forPacket packet: UnsafeRawBufferPointer, at now: UInt64, emit: (LinkFrame) -> Bool
-  ) -> LinkHeader {
-    switch resolve(packet, at: now, emit: emit) {
+  private func writeFrame(
+    packet: PacketBytes, destination: LinkAddress, offloads: UInt32, segmentSize: UInt32,
+    emit: (EthernetTransmitView) -> Bool
+  ) -> Bool {
+    let tagged = vlan != nil && !vlanOffload
+    let needed = packet.count + (tagged ? 18 : 14)
+    guard needed <= outputScratch().count else { return false }
+    var writer = PacketWriter(outputScratch())
+    let version = packet[0] >> 4
+    if tagged {
+      guard writer.append(destination), writer.append(mac), writer.append(word: 0x8100),
+        writer.append(word: tagControl), writer.append(word: version == 4 ? 0x0800 : 0x86dd),
+        writer.append(packet)
+      else { return false }
+      return emit(EthernetTransmitView(
+        bytes: writer.written, offloads: offloads, segmentSize: segmentSize, vlanTag: 0))
+    }
+    guard writeUntaggedHeader(to: destination, version: version, into: &writer),
+      writer.append(packet)
+    else { return false }
+    let hardware = vlan != nil && vlanOffload
+    return emit(EthernetTransmitView(
+      bytes: writer.written, offloads: hardware ? offloads | netFrameOffloadVlan : offloads,
+      segmentSize: segmentSize, vlanTag: hardware ? tagControl : 0))
+  }
+
+  private func emitControl(_ frame: PacketBytes, emit: (EthernetTransmitView) -> Bool) -> Bool {
+    guard frame.count >= 14 else { return false }
+    if vlan == nil {
+      return emit(EthernetTransmitView(bytes: frame, offloads: 0, segmentSize: 0, vlanTag: 0))
+    }
+    if vlanOffload {
+      return emit(EthernetTransmitView(
+        bytes: frame, offloads: netFrameOffloadVlan, segmentSize: 0, vlanTag: tagControl))
+    }
+    guard frame.count + 4 <= outputScratch().count else { return false }
+    var writer = PacketWriter(outputScratch())
+    guard let head = frame.slice(0, 12), let tail = frame.suffix(from: 12),
+      writer.append(head), writer.append(word: 0x8100), writer.append(word: tagControl),
+      writer.append(tail)
+    else { return false }
+    return emit(EthernetTransmitView(bytes: writer.written, offloads: 0, segmentSize: 0, vlanTag: 0))
+  }
+
+  /// The VLAN identifier a received frame belongs to, zero for untagged
+  /// or priority-tagged traffic and nil for a frame the receive profile
+  /// rejects before demux.
+  public static func vlanIdentifier(
+    ofFrame frame: PacketBytes, offloads: UInt32 = 0, vlanTag: UInt16 = 0
+  ) -> UInt16? {
+    ethernetFrameView(frame, offloads: offloads, vlanTag: vlanTag)?.vlan
+  }
+
+  /// Receive one Ethernet frame. Runtime control traffic is consumed in
+  /// place; IP payloads are views of the caller's frame, or of the fixed
+  /// input scratch when a tag had to be removed. They remain valid until
+  /// the next mutation of this link.
+  public func input<R: EthernetLinkRuntimes>(
+    _ frame: PacketBytes, offloads: UInt32 = 0, vlanTag: UInt16 = 0, at now: UInt64,
+    runtimes: inout R, emit: (EthernetTransmitView) -> Bool
+  ) -> EthernetLinkInput {
+    func drop(_ reason: LinkDrop) -> EthernetLinkInput {
+      words[Self.hwDroppedFrames] &+= 1
+      return .dropped(reason)
+    }
+    guard frame.count >= 14, let destination = LinkAddress(frame, at: 0)
+    else { return drop(.malformed) }
+    guard destination.value & 0x0100_0000_0000 != 0 || destination == mac
+    else { return drop(.notForUs) }
+    let reported = offloads & netFrameOffloadVlan != 0
+    guard let parsed = ethernetFrameView(frame, offloads: offloads, vlanTag: vlanTag)
+    else { return drop(.vlan) }
+    if reported, !vlanOffload { return drop(.vlan) }
+    guard parsed.vlan == (vlan ?? 0) else { return drop(.vlan) }
+
+    var linkFrame = frame
+    if !reported, parsed.payload == 18 {
+      guard frame.count >= 18, frame.count - 4 <= inputScratch().count else {
+        return drop(.malformed)
+      }
+      var writer = PacketWriter(inputScratch())
+      guard let head = frame.slice(0, 12), let tail = frame.suffix(from: 16),
+        writer.append(head), writer.append(tail)
+      else { return drop(.malformed) }
+      linkFrame = writer.written
+    }
+
+    let train = offloads & 0xc != 0
+    switch parsed.etherType {
+    case 0x0806:
+      var consumed = false
+      var index = 0
+      while index < runtimes.runtimeCount {
+        if runtimes.runtimeAddress(at: index)?.count == 4,
+          runtimes.inputRuntime(index, frame: linkFrame, at: now, emit: {
+            emitControl($0, emit: emit)
+          })
+        {
+          consumed = true
+        }
+        index += 1
+      }
+      if consumed { flush(at: now, runtimes: &runtimes, emit: emit) }
+      return .consumed
+    case 0x0800:
+      guard linkFrame.count >= 34, linkFrame[14] >> 4 == 4 else { return drop(.malformed) }
+      let total = Int(word(linkFrame, 16))
+      if train {
+        guard let packet = linkFrame.suffix(from: 14) else { return drop(.malformed) }
+        return .packet(packet)
+      }
+      guard total >= 20, linkFrame.count >= 14 + total,
+        let packet = linkFrame.slice(14, total)
+      else { return drop(.malformed) }
+      return .packet(packet)
+    case 0x86dd:
+      guard linkFrame.count >= 54, linkFrame[14] >> 4 == 6 else { return drop(.malformed) }
+      let total = 40 + Int(word(linkFrame, 18))
+      if train {
+        guard let packet = linkFrame.suffix(from: 14) else { return drop(.malformed) }
+        return .packet(packet)
+      }
+      guard linkFrame.count >= 14 + total else { return drop(.malformed) }
+      if linkFrame[20] == 58, linkFrame.count > 54, (133...137).contains(linkFrame[54]) {
+        var consumed = false
+        var index = 0
+        while index < runtimes.runtimeCount {
+          if runtimes.runtimeAddress(at: index)?.count == 16,
+            runtimes.inputRuntime(index, frame: linkFrame, at: now, emit: {
+              emitControl($0, emit: emit)
+            })
+          {
+            consumed = true
+          }
+          index += 1
+        }
+        if consumed {
+          flush(at: now, runtimes: &runtimes, emit: emit)
+          return .consumed
+        }
+      }
+      guard let packet = linkFrame.slice(14, total) else { return drop(.malformed) }
+      return .packet(packet)
+    default:
+      return drop(.unsupported)
+    }
+  }
+
+  /// Write the Ethernet header of a packet whose payload goes out by
+  /// reference. Nothing is queued while resolution is in flight.
+  public func writeHeader<R: EthernetLinkRuntimes>(
+    forPacket packet: PacketBytes, at now: UInt64, runtimes: inout R,
+    into writer: inout PacketWriter, emit: (EthernetTransmitView) -> Bool
+  ) -> EthernetLinkHeader {
+    switch resolve(packet, at: now, runtimes: &runtimes, emit: emit) {
     case .malformed:
-      droppedPackets &+= 1
+      words[Self.hwDroppedPackets] &+= 1
       return .malformed
     case .unreachable(let reason):
-      droppedPackets &+= 1
-      report(Array(packet), reason)
+      words[Self.hwDroppedPackets] &+= 1
+      report(packet, reason)
       return .unreachable(reason)
     case .waiting:
       return .waiting
     case .address(let destination):
-      var bytes = header(to: destination, version: packet[0] >> 4)
-      guard vlan != nil else { return .header(bytes, vlanTag: 0, hardwareTag: false) }
-      if vlanOffload { return .header(bytes, vlanTag: tagControl, hardwareTag: true) }
-      bytes.insert(contentsOf: [0x81, 0, UInt8(tagControl >> 8), UInt8(tagControl & 0xff)], at: 12)
-      return .header(bytes, vlanTag: 0, hardwareTag: false)
+      let version = packet[0] >> 4
+      if vlan != nil, !vlanOffload {
+        guard writer.append(destination), writer.append(mac), writer.append(word: 0x8100),
+          writer.append(word: tagControl), writer.append(word: version == 4 ? 0x0800 : 0x86dd)
+        else { return .malformed }
+        return .written(vlanTag: 0, hardwareTag: false)
+      }
+      guard writeUntaggedHeader(to: destination, version: version, into: &writer)
+      else { return .malformed }
+      let hardware = vlan != nil && vlanOffload
+      return .written(vlanTag: hardware ? tagControl : 0, hardwareTag: hardware)
     }
   }
 
-  /// Transmit one IP packet. `offloads` and `segmentSize` are the worker's
-  /// request for the frame and pass through unchanged.
-  public func output(
-    _ packet: [UInt8], offloads: UInt32 = 0, segmentSize: UInt32 = 0, at now: UInt64,
-    emit: (LinkFrame) -> Bool
-  ) -> LinkOutput {
-    let resolution = packet.withUnsafeBytes { resolve($0, at: now, emit: emit) }
-    switch resolution {
+  private func hold(
+    _ packet: PacketBytes, hop nextHop: NetAddress, source: NetAddress,
+    offloads: UInt32, segmentSize: UInt32, at now: UInt64
+  ) -> EthernetLinkOutput {
+    guard packet.count <= packetSlotBytes else { return .backpressure }
+    if let hopSlot = findHop(nextHop) {
+      let count = Int(hop(hopSlot, field: 9))
+      guard held < heldLimit || count >= heldPerHop else { return .backpressure }
+      if count >= heldPerHop {
+        _ = removeHeadPacket(of: hopSlot)
+        words[Self.hwDroppedPackets] &+= 1
+      }
+      guard let slot = allocatePacket() else { return .backpressure }
+      copy(packet, into: slot)
+      setPacket(slot, field: 1, value: UInt64(packet.count))
+      setPacket(slot, field: 2, value: UInt64(offloads))
+      setPacket(slot, field: 3, value: UInt64(segmentSize))
+      appendPacket(slot, to: hopSlot)
+      return .queued
+    }
+    guard hopIndex.count < hopLimit, held < heldLimit, now <= UInt64.max - holdNs,
+      packet.count <= packetSlotBytes,
+      let slot = allocatePacket()
+    else { return .backpressure }
+    guard let id = hopIndex.insert(key(for: nextHop)), let hopSlot = hopIndex.slot(of: id) else {
+      freePacket(slot)
+      return .backpressure
+    }
+    setHop(hopSlot, field: 0, value: nextHop.high)
+    setHop(hopSlot, field: 1, value: nextHop.low)
+    setHop(hopSlot, field: 2, value: flags(of: nextHop))
+    setHop(hopSlot, field: 3, value: source.high)
+    setHop(hopSlot, field: 4, value: source.low)
+    setHop(hopSlot, field: 5, value: flags(of: source))
+    setHop(hopSlot, field: 6, value: now + holdNs)
+    setHop(hopSlot, field: 7, value: 0)
+    setHop(hopSlot, field: 8, value: 0)
+    setHop(hopSlot, field: 9, value: 0)
+    appendOrder(hopSlot)
+    copy(packet, into: slot)
+    setPacket(slot, field: 1, value: UInt64(packet.count))
+    setPacket(slot, field: 2, value: UInt64(offloads))
+    setPacket(slot, field: 3, value: UInt64(segmentSize))
+    appendPacket(slot, to: hopSlot)
+    return .queued
+  }
+
+  /// Transmit or hold one IP packet.
+  public func output<R: EthernetLinkRuntimes>(
+    _ packet: PacketBytes, offloads: UInt32 = 0, segmentSize: UInt32 = 0, at now: UInt64,
+    runtimes: inout R, emit: (EthernetTransmitView) -> Bool
+  ) -> EthernetLinkOutput {
+    switch resolve(packet, at: now, runtimes: &runtimes, emit: emit) {
     case .malformed:
-      droppedPackets &+= 1
+      words[Self.hwDroppedPackets] &+= 1
       return .malformed
     case .unreachable(let reason):
-      droppedPackets &+= 1
+      words[Self.hwDroppedPackets] &+= 1
       report(packet, reason)
       return .unreachable(reason)
     case .address(let destination):
-      let frame = header(to: destination, version: packet[0] >> 4) + packet
-      return emit(tagged(frame, offloads: offloads, segmentSize: segmentSize))
-        ? .sent : .backpressure
+      return writeFrame(
+        packet: packet, destination: destination, offloads: offloads,
+        segmentSize: segmentSize, emit: emit) ? .sent : .backpressure
     case .waiting(let hop, let source):
-      let held = Held(packet: packet, offloads: offloads, segmentSize: segmentSize)
-      if var entry = pending[hop] {
-        guard heldPackets < heldLimit || entry.packets.count >= heldPerHop else {
-          return .backpressure
-        }
-        if entry.packets.count >= heldPerHop {
-          // The newest packets are the ones a reply will still be useful
-          // for; the oldest held one gives way.
-          entry.packets.removeFirst()
-          heldPackets -= 1
-          droppedPackets &+= 1
-        }
-        entry.packets.append(held)
-        pending[hop] = entry
-      } else {
-        guard pending.count < hopLimit, heldPackets < heldLimit, now <= UInt64.max - holdNs
-        else { return .backpressure }
-        pending[hop] = Pending(packets: [held], source: source, deadline: now + holdNs)
-        pendingOrder.append(hop)
-      }
-      heldPackets += 1
-      return .queued
+      return self.hold(
+        packet, hop: hop, source: source, offloads: offloads,
+        segmentSize: segmentSize, at: now)
     }
   }
 
-  /// Record the error a router would have sent for `packet`: the
-  /// transports learn of a local delivery failure the same way as of a
-  /// remote one.
-  private func report(_ packet: [UInt8], _ reason: LinkUnreachable) {
-    guard errors.count < heldLimit,
-      let error = icmpErrorPacket(
-        offending: packet, kind: reason == .noRoute ? .networkUnreachable : .hostUnreachable,
-        hops: 64)
-    else { return }
-    errors.append(error)
-  }
-
-  private func discard(_ hop: [UInt8], reporting: Bool = false) {
-    guard let entry = pending.removeValue(forKey: hop) else { return }
-    heldPackets -= entry.packets.count
-    droppedPackets &+= UInt64(entry.packets.count)
-    if reporting { for held in entry.packets { report(held.packet, .neighbor) } }
-    pendingOrder.removeAll { $0 == hop }
-  }
-
-  /// Send what was waiting for next hops that are now resolved, and give
-  /// up on the ones whose time ran out.
-  private func flush(at now: UInt64, emit: (LinkFrame) -> Bool) {
-    for hop in pendingOrder {
-      guard var entry = pending[hop] else { continue }
-      guard let runtime = runtimes.first(where: { $0.interface.address == entry.source }) else {
-        discard(hop)
+  private func flush<R: EthernetLinkRuntimes>(
+    at now: UInt64, runtimes: inout R, emit: (EthernetTransmitView) -> Bool
+  ) {
+    var name = words[Self.hwOrderHead]
+    while name != 0 {
+      let hopSlot = Int(name - 1)
+      let nextName = hop(hopSlot, field: 11)
+      let hopAddress = hopAddress(hopSlot)
+      let source = hopSource(hopSlot)
+      guard let runtime = exactRuntime(source, runtimes: runtimes) else {
+        removeHop(hopSlot, reporting: false)
+        name = nextName
         continue
       }
-      if case .resolved(let address) = runtime.resolve(
-        hop, at: now, emit: { self.emitControl($0, emit) })
+      if case .resolved(let address) = runtimes.resolveRuntime(
+        runtime, hopAddress, at: now, emit: { emitControl($0, emit: emit) })
       {
-        while let held = entry.packets.first {
-          let frame = header(to: address, version: held.packet[0] >> 4) + held.packet
-          guard emit(tagged(frame, offloads: held.offloads, segmentSize: held.segmentSize))
-          else { break }
-          entry.packets.removeFirst()
-          heldPackets -= 1
+        while Int(hop(hopSlot, field: 7)) != 0 {
+          let packetSlot = Int(hop(hopSlot, field: 7)) - 1
+          let sent = writeFrame(
+            packet: packetView(packetSlot), destination: address,
+            offloads: UInt32(truncatingIfNeeded: packet(packetSlot, field: 2)),
+            segmentSize: UInt32(truncatingIfNeeded: packet(packetSlot, field: 3)), emit: emit)
+          guard sent else { break }
+          _ = removeHeadPacket(of: hopSlot)
         }
-        if entry.packets.isEmpty {
-          pending[hop] = nil
-          pendingOrder.removeAll { $0 == hop }
-        } else {
-          // The ring refused: the rest goes out on a later call.
-          pending[hop] = entry
-        }
-      } else if now >= entry.deadline {
-        discard(hop, reporting: true)
-        if failed.count < hopLimit { failed.append(hop) }
+        if hop(hopSlot, field: 7) == 0 { removeHop(hopSlot, reporting: false) }
+      } else if now >= hop(hopSlot, field: 6) {
+        removeHop(hopSlot, reporting: true)
+        appendFailed(hopAddress)
       }
+      name = nextName
     }
   }
 
-  /// Timer and transmit-ready service: retransmits probes, sends held
-  /// packets whose next hop resolved and expires the rest. Returns the next
-  /// time it must run, nil when nothing is outstanding. Held packets a full
-  /// ring refused have no deadline; call again when the ring has room.
-  public func service(at now: UInt64, emit: (LinkFrame) -> Bool) -> UInt64? {
+  /// Timer and transmit-ready service. Returns the next deadline, nil
+  /// when neither a runtime nor a held next hop has one.
+  public func service<R: EthernetLinkRuntimes>(
+    at now: UInt64, runtimes: inout R, emit: (EthernetTransmitView) -> Bool
+  ) -> UInt64? {
     var next: UInt64?
-    for runtime in runtimes {
-      if let deadline = runtime.service(at: now, emit: { self.emitControl($0, emit) }) {
-        next = min(next ?? .max, deadline)
+    var index = 0
+    while index < runtimes.runtimeCount {
+      if let deadline = runtimes.serviceRuntime(index, at: now, emit: {
+        emitControl($0, emit: emit)
+      }) {
+        next = min(next ?? UInt64.max, deadline)
       }
+      index += 1
     }
-    flush(at: now, emit: emit)
-    for hop in pendingOrder {
-      if let deadline = pending[hop]?.deadline { next = min(next ?? .max, deadline) }
+    flush(at: now, runtimes: &runtimes, emit: emit)
+    var name = words[Self.hwOrderHead]
+    while name != 0 {
+      let slot = Int(name - 1)
+      next = min(next ?? UInt64.max, hop(slot, field: 6))
+      name = hop(slot, field: 11)
     }
     return next
   }
 
-  /// Next hops that did not answer since the last call, for the worker to
-  /// report as unreachable to the transports using them.
-  public func takeUnreachable() -> [[UInt8]] {
-    let out = failed
-    failed = []
-    return out
-  }
-
-  /// Destination-unreachable messages (RFC 1122 section 3.3.1, RFC 4861
-  /// section 7.2.2) for packets that had no route or whose next hop never
-  /// answered, as IP packets for this interface's worker: delivered like
-  /// received packets, they reach the connection or endpoint that sent the
-  /// original.
-  public func takeErrors() -> [[UInt8]] {
-    let out = errors
-    errors = []
-    return out
-  }
-
-  /// Packets currently held for address resolution.
-  public var held: Int { heldPackets }
-
-  /// A transport's forward progress to `destination` (an acknowledgment
-  /// that advanced) confirms the next hop it goes through (RFC 4861
-  /// section 7.3.1).
+  /// Confirm neighbor reachability from a transport's forward progress.
   @discardableResult
-  public func confirmReachability(
-    source: [UInt8], destination: [UInt8], at now: UInt64
+  public func confirmReachability<R: EthernetLinkRuntimes>(
+    source: NetAddress, destination: NetAddress, at now: UInt64, runtimes: inout R
   ) -> Bool {
-    guard source.count == destination.count, source.count == 4 || source.count == 16,
-      case .neighbor(let next) = hop(source: source, destination: destination, at: now),
-      let runtime = runtime(forSource: source)
+    guard source.family == destination.family,
+      case .neighbor(let next) = hop(
+        source: source, destination: destination, at: now, runtimes: &runtimes),
+      let runtime = runtimeForSource(source, runtimes: runtimes)
     else { return false }
-    return runtime.confirmReachability(next, at: now)
+    return runtimes.confirmRuntime(runtime, next, at: now)
   }
 }

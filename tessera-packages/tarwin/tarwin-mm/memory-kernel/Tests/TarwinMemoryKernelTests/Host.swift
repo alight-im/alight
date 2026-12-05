@@ -441,10 +441,13 @@ final class Host: @unchecked Sendable {
       positions.initialize(repeating: 0)
       let victimPositions = slab(Int.self, compressedShardCount)
       victimPositions.initialize(repeating: 0)
+      let targetHeads = slab(Int.self, page + 1)
+      targetHeads.initialize(repeating: -1)
       pool.baseAddress!.initialize(
         to: CompressedSegment(
           identity: 41, storage: poolBytes, slots: compressedSlots,
-          shards: shards, shardPositions: positions, victimPositions: victimPositions)!)
+          shards: shards, shardPositions: positions, victimPositions: victimPositions,
+          targetHeads: targetHeads)!)
     }
     let ledger = slab(SwapLedger.self, 1)
     ledger.baseAddress!.initialize(to: SwapLedger(slots: swapSlots))

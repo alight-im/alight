@@ -127,7 +127,7 @@ public struct KernelMemoryEvacuationReport: Equatable, Sendable {
   public let exhaustedVictim: Bool
   public let targetExhausted: Bool
 
-  init(_ report: CompactionPassReport) {
+  init(_ report: CompressedShardEvacuationReport) {
     attempted = report.attempted
     moved = report.moved
     failed = report.failed
@@ -870,7 +870,7 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       let maintenance: (
         aged: Bool, outcome: BackgroundCompactionOutcome?,
         report: ObjectRecompressionBatchReport?, workPending: Bool,
-        evacuation: CompactionPassReport?, evacuationVictim: Int, evacuationPending: Bool
+        evacuation: CompressedShardEvacuationReport?, evacuationVictim: Int, evacuationPending: Bool
       )? = unsafe memory.pointee.serialized {
         var didAge = false
         if takeEpoch, host.collectMemoryAccesses() {
@@ -879,7 +879,7 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
         var outcome: BackgroundCompactionOutcome? = nil
         var batchReport: ObjectRecompressionBatchReport? = nil
         var workPending = false
-        var evacuationReport: CompactionPassReport? = nil
+        var evacuationReport: CompressedShardEvacuationReport? = nil
         var evacuationVictim = -1
         var evacuationPending = false
         var blocksRemaining = recompressionExecutionLimit()
@@ -937,9 +937,8 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
             victim = -1
           }
           if victim >= 0 {
-            let moved = unsafe executeBestFitCompactionPass(
-              segment: &providers.compressedPool.pointee, victim: victim,
-              blocks: blocksRemaining)
+            let moved = unsafe providers.compressedPool.pointee.evacuateShard(
+              victim: victim, blocks: blocksRemaining)
             evacuationReport = moved
             evacuationVictim = victim
             let effective = blocksRemaining < compactionExecutionLimit()

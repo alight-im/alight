@@ -731,10 +731,13 @@ make_repro_checkout() {
     checkout=$1
     mkdir -p "$checkout/some/pkg"
     printf '// fixture\n' > "$checkout/some/pkg/Package.swift"
+    printf 'first mtime witness\n' > "$checkout/some/pkg/mtime-a"
+    printf 'second mtime witness\n' > "$checkout/some/pkg/mtime-b"
     git init -q "$checkout"
     git -C "$checkout" config user.email fixture@example.invalid
     git -C "$checkout" config user.name fixture
-    git -C "$checkout" add some/pkg/Package.swift 2>/dev/null
+    git -C "$checkout" add some/pkg/Package.swift \
+        some/pkg/mtime-a some/pkg/mtime-b 2>/dev/null
     git -C "$checkout" commit -q -m fixture
 }
 
@@ -826,6 +829,15 @@ case "$product" in
         printf 'sde=%s zero=%s\n' \
             "${SOURCE_DATE_EPOCH:-missing}" "${ZERO_AR_DATE:-missing}"
         ;;
+    source-mtime)
+        if [ mtime-a -nt mtime-b ]; then
+            printf 'mtime-order=a-newer\n'
+        elif [ mtime-a -ot mtime-b ]; then
+            printf 'mtime-order=a-older\n'
+        else
+            printf 'mtime-order=same\n'
+        fi
+        ;;
     inherited)
         printf 'inherited=%s\n' "${UNCONTROLLED_CI_VALUE:-missing}"
         ;;
@@ -903,6 +915,15 @@ expect_in "path refusal names reproducibility" "not reproducible"
 check "inherited PATH embedding rejected" 1 \
     run_repro pathvar "$work/repro-pathvar"
 expect_in "PATH refusal names reproducibility" "not reproducible"
+
+# Archive extraction would otherwise give both independent exports the same
+# commit timestamp on every input. The witness files are named so their
+# pseudorandom perturbed mtimes reverse order across the two variants; a
+# product sensitive to that ordering must therefore be caught instead of
+# passing CI and diverging for anyone who checks the tag out normally.
+check "source mtime embedding rejected" 1 \
+    run_repro source-mtime "$work/repro-source-mtime"
+expect_in "mtime refusal names reproducibility" "not reproducible"
 
 # Neither fixture ever exists as a filesystem link: the entries are written
 # straight into the temporary repository index. That keeps the harness itself

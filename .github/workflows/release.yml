@@ -124,7 +124,10 @@ name: Release
 #   making the artifact irreproducible elsewhere. Linker-generated
 #   nondeterminism is removed at its source: debug symbols carrying object
 #   paths are stripped at link time, and macOS links omit the otherwise
-#   random LC_UUID. Symbolic links, submodules and other non-regular objects
+#   random LC_UUID. Input file modification times are deliberately perturbed
+#   differently in the two exports because git archive would otherwise hide
+#   mtime-sensitive output by stamping every source byte at the same commit
+#   time. Symbolic links, submodules and other non-regular objects
 #   are refused before either export is extracted, so the build cannot read
 #   runner state or source bytes the tagged commit does not carry;
 # - checkout and artifact transfer use the current Node action generation,

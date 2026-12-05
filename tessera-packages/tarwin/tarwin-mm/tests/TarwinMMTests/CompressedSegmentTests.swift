@@ -327,8 +327,10 @@ import Testing
           }
             #expect(references.count == 129)
             #expect(pool.lastShardHeapKeyComparisons < 64)
-            #expect(pool.hasEvacuationVictimIndex())
-            #expect(pool.evacuationVictim() != nil)
+            let hasVictimIndex = pool.hasEvacuationVictimIndex()
+            let initialVictim = pool.evacuationVictim()
+            #expect(hasVictimIndex)
+            #expect(initialVictim != nil)
 
           // Recompression publishes the zstd replacement before retiring the
           // old lz4 reference in a pool whose blocks now span shard boundaries.
@@ -372,7 +374,8 @@ import Testing
               #expect(pool.discard(reference) == true)
             }
             #expect(pool.usedBytes == 0)
-            #expect(pool.evacuationVictim() == nil)
+            let emptyVictim = pool.evacuationVictim()
+            #expect(emptyVictim == nil)
           }
         }
       }
@@ -611,6 +614,110 @@ import Testing
           #expect(pool.shardUsedBytes(0) == 0)
           #expect(pool.shardUsedBytes(1) == 0)
           #expect(pool.shardUsedBytes(2) == 0)
+        }
+      }
+    }
+  }
+}
+
+@Test func indexedEvacuationTargetsChooseExactBestFitWithoutShardScan() {
+  let shardCount = 4
+  var backing = [UInt8](repeating: 0, count: shardCount * 4096)
+  var slotRecords = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * 64)
+  var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
+  var positionRecords = [Int](repeating: 0, count: shardCount)
+  var victimPositionRecords = [Int](repeating: 0, count: shardCount)
+  var targetHeadRecords = [Int](repeating: -1, count: 4097)
+
+  backing.withUnsafeMutableBufferPointer { storage in
+    slotRecords.withUnsafeMutableBufferPointer { slots in
+      shardRecords.withUnsafeMutableBufferPointer { shards in
+        positionRecords.withUnsafeMutableBufferPointer { positions in
+          victimPositionRecords.withUnsafeMutableBufferPointer { victimPositions in
+            targetHeadRecords.withUnsafeMutableBufferPointer { targetHeads in
+              guard var pool = CompressedSegment(
+                identity: 509, storage: storage, slots: slots, shards: shards,
+                shardPositions: positions, victimPositions: victimPositions,
+                targetHeads: targetHeads)
+              else {
+                Issue.record("indexed evacuation pool")
+                return
+              }
+              let hasTargetIndex = pool.hasEvacuationTargetIndex()
+              #expect(hasTargetIndex)
+
+              var frame = buffer(4096)
+              var table = TestTable()
+              var references: [CompressedPage] = []
+              for index in 0..<64 {
+                var random: UInt32 = UInt32(truncatingIfNeeded: index &* 747_796_405 &+ 2_891_234)
+                let varyingBytes = (index % 11) * 16
+                for byte in frame.data.indices {
+                  if byte < varyingBytes {
+                    random ^= random << 13
+                    random ^= random >> 17
+                    random ^= random << 5
+                    frame.data[byte] = UInt8(truncatingIfNeeded: random)
+                  } else {
+                    frame.data[byte] = UInt8(truncatingIfNeeded: index &+ 1)
+                  }
+                }
+                guard let stored = pool.store(frame, tagged: false, table: &table) else {
+                  Issue.record("store \(index)")
+                  return
+                }
+                references.append(stored)
+              }
+
+              var victim = -1
+              for shard in 0..<shardCount where (pool.shardOccupancyCount(shard) ?? 0) >= 2 {
+                victim = shard
+                break
+              }
+              guard victim >= 0, let first = pool.firstOccupant(ofShard: victim),
+                let second = pool.nextOccupant(after: first)
+              else {
+                Issue.record("victim occupants")
+                return
+              }
+
+              var freeBefore = [Int](repeating: 0, count: shardCount)
+              var expectedShard = -1
+              var expectedFree = Int.max
+              for shard in 0..<shardCount {
+                let free = pool.shardFreeBytes(shard) ?? 0
+                let occupancy = pool.shardOccupancyCount(shard) ?? Int.max
+                freeBefore[shard] = free
+                if shard != victim, occupancy < 64,
+                  free >= Int(first.storedBytes), free < expectedFree
+                {
+                  expectedShard = shard
+                  expectedFree = free
+                }
+              }
+              guard expectedShard >= 0 else {
+                Issue.record("best-fit target missing")
+                return
+              }
+
+              let report = pool.evacuateShard(victim: victim, blocks: 2)
+              #expect(report.failed == 0)
+              #expect(report.moved == 2)
+              #expect(pool.lastEvacuationTargetShardVisits == 1)
+              guard let firstTarget = pool.storageShard(of: first),
+                let secondTarget = pool.storageShard(of: second)
+              else {
+                Issue.record("moved occupants missing")
+                return
+              }
+              #expect(freeBefore[firstTarget] == expectedFree)
+              #expect(firstTarget != victim)
+              #expect(secondTarget != victim)
+
+              for reference in references { #expect(pool.discard(reference) == true) }
+              #expect(pool.usedBytes == 0)
+            }
+          }
         }
       }
     }
