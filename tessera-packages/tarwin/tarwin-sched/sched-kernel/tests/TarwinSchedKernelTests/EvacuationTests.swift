@@ -14,27 +14,38 @@ final class EvacuationTests: XCTestCase {
   private var memory: UnsafeMutableRawBufferPointer?
   private var clocks: UnsafeMutablePointer<SystemClocks>?
 
-  private func filled(threads limit: Int? = nil) -> KernelScheduler<FlatPlatform> {
+  private func filled(
+    threads limit: Int? = nil, cpus cpuCount: Int? = nil,
+    threadsPerCPU: Int? = nil, timerSlots: Int? = nil, clusterWidth: Int = 0
+  ) -> KernelScheduler<FlatPlatform> {
     typealias Scheduler = KernelScheduler<FlatPlatform>
     let population = limit ?? residents
-    let records = UnsafeMutablePointer<KernelSchedulerThread>.allocate(capacity: residents + 1)
-    records.initialize(repeating: KernelSchedulerThread(), count: residents + 1)
+    let processors = cpuCount ?? cpus
+    let queueCapacity = threadsPerCPU ?? residents
+    let timerCapacity = timerSlots ?? queueCapacity
+    let records = UnsafeMutablePointer<KernelSchedulerThread>.allocate(capacity: population + 1)
+    records.initialize(repeating: KernelSchedulerThread(), count: population + 1)
     FlatPlatform.state = FlatState(
-      pending: [Bool](repeating: false, count: cpus), records: records, threadLimit: population)
+      pending: [Bool](repeating: false, count: processors), records: records,
+      threadLimit: population)
     let clocks = UnsafeMutablePointer<SystemClocks>.allocate(capacity: 1)
     clocks.initialize(to: SystemClocks(frequency: 1_000_000_000, counter: 0)!)
     let memory = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: Scheduler.storageBytes(cpus: cpus, threadsPerCPU: residents, timerSlots: residents)!,
+      byteCount: Scheduler.storageBytes(
+        cpus: processors, threadsPerCPU: queueCapacity, timerSlots: timerCapacity)!,
       alignment: 64)
     self.memory = memory
     self.clocks = clocks
-    let described = [KernelSchedulerCPU](
-      repeating: KernelSchedulerCPU(
-        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false), count: cpus)
+    let described = (0..<processors).map { cpu in
+      KernelSchedulerCPU(
+        cluster: clusterWidth == 0 ? 0 : UInt32(cpu / clusterWidth), features: .max,
+        capacity: 1_000, energy: 1, efficiency: false)
+    }
     let scheduler = described.withUnsafeBufferPointer { described in
       Scheduler.compose(
-        in: memory, cpus: described, clocks: UnsafePointer(clocks), threadsPerCPU: residents,
-        timerSlots: residents, now: 0, machine: { _ in HostMachine() })
+        in: memory, cpus: described, clocks: UnsafePointer(clocks),
+        threadsPerCPU: queueCapacity, timerSlots: timerCapacity, now: 0,
+        machine: { _ in HostMachine() })
     }!
     FlatPlatform.state.scheduler = scheduler
     for thread in 1...UInt64(population) {
@@ -305,5 +316,82 @@ final class EvacuationTests: XCTestCase {
     XCTAssertEqual(evacuation.migratedTimers, count)
     XCTAssertEqual(evacuation.remainingThreads, 0)
     XCTAssertEqual(scheduler.timers(target).pointee.count, 0)
+  }
+
+  /// Hotplug evacuation on the section 32 machine ceiling: every resident
+  /// and timer of one processor moves to the one survivor initially left in
+  /// placement, then rebalanced and woken work runs on the re-opened machine.
+  /// The machine has thousands of processors, while the pass itself may
+  /// touch only the evacuating queue, the migrated threads and the CPUs the
+  /// placement board chooses. The compact pending-interrupt list keeps the
+  /// host harness from hiding a regression behind a scan of the machine.
+  func testEvacuationAndPostHotplugOperationsBenchmarkAtMachineCeiling() {
+    let ceiling = SchedulerSMPCoordinator<HostMachine>.maximumCPUs
+    let sleepers = 6
+    let balancers = 48
+    let population = sleepers + balancers
+    let scheduler = filled(
+      threads: population, cpus: ceiling, threadsPerCPU: 64, timerSlots: 16,
+      clusterWidth: 4)
+    let target = 0
+    let survivor = 1
+
+    // Put every thread on the target by making it the only CPU placement
+    // may choose, then arm the sleepers there. The balancers stay suspended.
+    for cpu in 1..<ceiling { XCTAssertTrue(scheduler.setOnline(cpu, false)) }
+    for thread in 1...UInt64(sleepers) {
+      XCTAssertEqual(
+        sendToSleep(scheduler, thread: thread, deadline: scheduler.monotonic() + 3_600_000_000_000),
+        target)
+    }
+    XCTAssertTrue(scheduler.setOnline(survivor, true))
+
+    FlatPlatform.state.cpu = survivor
+    let storage = scanStorage(2)
+    defer { storage.deallocate() }
+    let (evacuation, _) = evacuateFully(scheduler, target, storage: storage)
+    XCTAssertEqual(evacuation.migratedThreads, population)
+    XCTAssertEqual(evacuation.migratedTimers, sleepers)
+    XCTAssertEqual(evacuation.remainingThreads, 0)
+    XCTAssertEqual(evacuation.remainingTimers, 0)
+    XCTAssertNil(evacuation.firstFailure)
+    for thread in 1...UInt64(population) {
+      XCTAssertEqual(scheduler.resident(of: thread), survivor)
+    }
+
+    // Wake the suspended balancers while the survivor is still the only
+    // online CPU: cluster balancing below starts from the worst hotplug
+    // shape, every runnable thread behind one CPU of a maximum-size machine.
+    for thread in UInt64(sleepers + 1)...UInt64(population) {
+      XCTAssertTrue(scheduler.wake(thread))
+      FlatPlatform.drain()
+      XCTAssertEqual(scheduler.resident(of: thread), survivor)
+    }
+
+    // Reopen the machine except the evacuated processor. The first cluster
+    // has the survivor and two more CPUs, so periodic balancing must offer
+    // the waiting work without consulting thousands of unrelated processors.
+    for cpu in 2..<ceiling { XCTAssertTrue(scheduler.setOnline(cpu, true)) }
+    XCTAssertTrue(scheduler.balance(cluster: 0))
+    FlatPlatform.drain()
+    measure {
+      for _ in 0..<2 {
+        if scheduler.balance(cluster: 0) { FlatPlatform.drain() }
+      }
+    }
+
+    // Wake/block is the hot path after hotplug: with the evacuated CPU
+    // closed and the machine reopened, repeating it must remain placement
+    // work, not a scan of the machine. Draining takes exactly the interrupts
+    // the operations sent, through the compact pending list above.
+    let thread = UInt64(sleepers + 1)
+    measure {
+      for _ in 0..<8 {
+        XCTAssertTrue(scheduler.block(thread))
+        FlatPlatform.drain()
+        XCTAssertTrue(scheduler.wake(thread))
+        FlatPlatform.drain()
+      }
+    }
   }
 }

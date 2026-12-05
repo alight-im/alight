@@ -8,31 +8,26 @@ name: CI
 # touches no Swift package starts no build job.
 #
 # Mirror pushes are synthetic Cairn backports and can arrive seconds apart
-# while the mirror catches up, so this workflow cannot pay one uncancellable
-# matrix per push: that queue would grow faster than any finite runner pool
-# can drain. Canonical review already happened in Cairn, so main is validated
-# in batches: once a green checkpoint exists each batch diffs it to the
-# current head, covering every later net source change once rather than once
-# per synthetic mirror commit. Every default-branch push triggers a batch,
-# because the mirror's pushes are the one trigger GitHub reliably delivers
-# here — in practice the schedule event never fires on this mirror at all,
-# so the hourly and weekly crons below are only a redundant backstop rather
-# than the chain's driver. A push batch whose head is already covered by a
-# queued or in-flight batch over a descendant head deliberately does no work:
-# the covering run's range contains this push's commits, so skipping the
-# duplicate loses no validation while one backport burst collapses into the
-# frontier run instead of a flood of overlapping matrices. The newest push
-# in a burst never has a covering run, so some batch always validates the
-# newest tree; a batch that fails red is re-covered by the next push because
-# only green batches become checkpoints. Before the first green checkpoint
-# exists each batch restarts at the parent of the oldest batch
-# GitHub still reports, so a failed first batch cannot fall out of validation
-# when a later unrelated batch runs; a genuinely first batch starts at its own
-# parent rather than multiplying expensive full matrices before the checkpoint
-# chain can start. A full-matrix backstop is due whenever its newest green
-# checkpoint artifact is absent or too old, so a delayed or dropped schedule
-# slot cannot erase the whole-tree validation cadence. Pull requests still
-# receive an independent verdict for their own merge commit.
+# while the mirror catches up. Canonical review already happened in Cairn,
+# but mirror CI does not retire or coalesce one run into another: every push
+# receives its own complete verdict. Batching happens inside one run's
+# validation range rather than across runs: once a green checkpoint exists
+# each batch diffs it to the current head, covering every later net source
+# change once rather than once per synthetic mirror commit. Every
+# default-branch push triggers a batch, because the mirror's pushes are the
+# one trigger GitHub reliably delivers here — in practice the schedule event
+# never fires on this mirror at all, so the hourly and weekly crons below are
+# only a redundant backstop rather than the chain's driver. A batch that
+# fails red is re-covered by the next push because only green batches become
+# checkpoints. Before the first green checkpoint exists each batch restarts
+# at the parent of the oldest batch GitHub still reports, so a failed first
+# batch cannot fall out of validation when a later unrelated batch runs; a
+# genuinely first batch starts at its own parent rather than multiplying
+# expensive full matrices before the checkpoint chain can start. A
+# full-matrix backstop is due whenever its newest green checkpoint artifact
+# is absent or too old, so a delayed or dropped schedule slot cannot erase
+# the whole-tree validation cadence. Pull requests still receive an
+# independent verdict for their own merge commit.
 #
 # When a validation range touches CI machinery itself — `.github` or
 # `GITHUB_MIRROR_ALLOW_LIST.txt` — detection strips those infrastructure
@@ -54,15 +49,13 @@ name: CI
 #
 # Reliability rules, deliberate for a mirror whose canonical history moves
 # in Cairn and lands here in bursts:
-# - Nothing cancels or skips an in-flight run: every pull request, every
-#   scheduled batch and every push batch that no newer queued or in-flight
-#   batch already covers gets a complete verdict. A covered push batch is
-#   deliberate no work, never a verdict: the covering run validates its
-#   commits, so it neither starts a duplicate matrix nor becomes checkpoint
-#   evidence itself. There is deliberately no
-#   `concurrency` group, because even `cancel-in-progress: false` retires a
-#   queued run when another arrives. Bounded `timeout-minutes` on every job
-#   keeps one hung compile or test from occupying a runner for the six-hour
+# - Nothing cancels, retires or skips a queued or in-flight run: every pull
+#   request, every scheduled batch and every push batch gets a complete
+#   verdict, even when overlapping runs duplicate part of a range. There is
+#   deliberately no `concurrency` group, because even
+#   `cancel-in-progress: false` retires a queued run when another arrives.
+#   Bounded `timeout-minutes` on every job keeps one hung compile or test
+#   from occupying a runner for the six-hour
 #   default and starving the uncancelled queue behind it. Detection enforces
 #   that structure on every run: a reintroduced concurrency key, an unbounded
 #   job, an implicit matrix fail-fast policy, a job-level continue-on-error
@@ -141,9 +134,9 @@ name: CI
 #   fetch and deliberate fallback. A checkpoint is accepted only when GitHub's
 #   comparison API proves the tested head descends from it. Green checkpoint
 #   evidence is the `ci-validation-checkpoint` artifact a genuine green batch
-#   publishes from its aggregate job, never the bare run conclusion: a covered
-#   push batch is deliberate no work yet still concludes success, so only the
-#   artifact distinguishes a validated head from an unvalidated one. The scan
+#   publishes from its aggregate job, never the bare run conclusion: the
+#   artifact is the explicit proof that the aggregate verdict validated this
+#   head rather than merely reporting a workflow conclusion. The scan
 #   walks the trusted checkpoint heads newest-first and uses the newest
 #   reachable one:
 #   an uncancelled queue can finish a newer batch before an older queued run
@@ -267,7 +260,6 @@ jobs:
       linux: ${{ steps.matrix.outputs.linux }}
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
       cold-cache: ${{ steps.validation-base.outputs.cold-cache }}
-      covered: ${{ steps.validation-base.outputs.covered }}
     steps:
       # Checkout is retried once after a backoff: a transient network outage
       # during the action's own fetch is environmental, not a verdict on the
@@ -445,7 +437,6 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           BRANCH_NAME: ${{ github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          RUN_ID: ${{ github.run_id }}
           AFTER: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -480,7 +471,6 @@ jobs:
           base=""
           need_base=0
           cold_cache=0
-          covered=0
           case "$EVENT_NAME" in
             pull_request)
               # The exact merge input is the checked-out merge commit's first
@@ -594,21 +584,17 @@ jobs:
 
           func runsURL(
               repository: String, branch: String, event: String,
-              status: String?, page: Int, perPage: Int) -> URL? {
+              page: Int, perPage: Int) -> URL? {
               guard var components = URLComponents(
                   string: "https://api.github.com/repos/" + repository +
                       "/actions/workflows/ci.yml/runs")
               else { return nil }
-              var items = [
+              components.queryItems = [
                   URLQueryItem(name: "branch", value: branch),
                   URLQueryItem(name: "event", value: event),
                   URLQueryItem(name: "per_page", value: String(perPage)),
                   URLQueryItem(name: "page", value: String(page)),
               ]
-              if let status {
-                  items.append(URLQueryItem(name: "status", value: status))
-              }
-              components.queryItems = items
               return components.url
           }
 
@@ -761,14 +747,11 @@ jobs:
           }
 
           // Green checkpoint evidence is the artifact a genuine green batch
-          // publishes, never the bare run conclusion. A covered push batch
-          // deliberately does no work yet still concludes success, so a
-          // conclusion scan cannot tell evidence apart from no-work: if the
-          // covering run then fails, treating the covered run's head as a
-          // validation base permanently drops the never-validated range
-          // between the last real checkpoint and that head. Only batches that
-          // actually ran detection publish `ci-validation-checkpoint`, so the
-          // artifact is proof of work the conclusion cannot be. Returns the
+          // publishes, never the bare run conclusion. The artifact is the
+          // explicit proof that the aggregate verdict validated a head rather
+          // than merely reporting a workflow conclusion, and only batches
+          // whose matrices ran green publish `ci-validation-checkpoint`.
+          // Returns the
           // trusted checkpoint heads newest-first; an empty array means the
           // query succeeded and no trusted checkpoint exists yet; nil means
           // the query or schema was unreadable.
@@ -975,73 +958,12 @@ jobs:
                   "validation-base query lacks repository, branch or head metadata\n".utf8))
               exit(0)
           }
-          // Backport pushes arrive far faster than one uncancelled matrix
-          // per push can drain, so a push batch whose commits a queued or
-          // in-flight batch already covers deliberately does no work. The
-          // test is ancestry, never timing: a covering run targets a head
-          // the comparison API proves descends from (or equals) this push's
-          // head, and its validation range therefore contains every commit
-          // this run would have diffed. The newest push in a burst has no
-          // such run and always validates. Coverage chains are sound when a
-          // covering run itself coalesces: it does so only into an even
-          // newer covering run, and the chain ends at a frontier run with no
-          // newer batch in flight, which proceeds. A failed query never
-          // coalesces — doing duplicate work is cost, skipping unvalidated
-          // work is a correctness hole. The scan is bounded to the newest
-          // handful of candidates because coverage that far back in the
-          // queue is indistinguishable from none once the API has answered.
-          if environment["EVENT_NAME"] == "push" {
-              let selfID = Int64(environment["RUN_ID"] ?? "") ?? 0
-              var candidates: [BatchRun] = []
-              for batchEvent in ["push", "schedule", "workflow_dispatch"] {
-                  for status in ["in_progress", "queued"] {
-                      guard let url = runsURL(
-                          repository: repository, branch: branch,
-                          event: batchEvent, status: status,
-                          page: 1, perPage: 30),
-                          let data = queryAPI(url: url, token: token)
-                      else { continue }
-                      let (runs, _, malformed) = batchRuns(
-                          from: data, event: batchEvent)
-                      if malformed { continue }
-                      candidates.append(contentsOf: runs.filter {
-                          $0.id != selfID
-                      })
-                  }
-              }
-              let ordered = candidates.sorted {
-                  if $0.created == $1.created { return $0.id > $1.id }
-                  return $0.created > $1.created
-              }
-              coverLoop: for run in ordered.prefix(5) {
-                  if run.sha == head {
-                      // Another run of this very batch is already in flight
-                      // or queued: its range is exactly this push's range.
-                      print("covered")
-                      exit(0)
-                  }
-                  switch reachesHead(
-                      repository: repository, base: head, head: run.sha,
-                      token: token) {
-                  case .ancestor:
-                      print("covered")
-                      exit(0)
-                  case .notAncestor:
-                      continue
-                  case .unknown:
-                      // An incomplete comparison cannot prove coverage.
-                      // Failing toward running a duplicate matrix is cost;
-                      // the opposite direction can skip unvalidated work.
-                      break coverLoop
-                  }
-              }
-          }
           // Push batches are the chain's driver on this mirror, so the
           // whole-tree backstop cadence applies to them exactly as to the
-          // scheduled batches the cadence was designed around. The cadence
-          // is consulted only after coverage: a push another batch already
-          // covers must not even start a full matrix the covering run will
-          // re-cover incrementally.
+          // scheduled batches the cadence was designed around. Every push
+          // reaches this decision itself: no newer queued or in-flight run is
+          // allowed to retire, coalesce or otherwise replace this run's
+          // verdict.
           if (environment["EVENT_NAME"] == "schedule" ||
               environment["EVENT_NAME"] == "push") &&
              fullValidationDue(
@@ -1051,9 +973,9 @@ jobs:
           }
           // The incremental checkpoint chain's evidence is the artifact a
           // genuine green batch publishes, never a bare green run conclusion:
-          // a covered push batch concludes success having validated nothing,
-          // and only the artifact distinguishes proof of work from deliberate
-          // no-work. A newer checkpoint can belong to a newer head when this
+          // the artifact is the explicit proof that the aggregate verdict
+          // validated a head rather than merely reporting a workflow
+          // conclusion. A newer checkpoint can belong to a newer head when this
           // batch queued behind it, or to rewritten history. Neither fact
           // makes an older checkpoint invalid, so scan past unreachable heads
           // instead of paying the everything-dirty fallback merely because the
@@ -1061,10 +983,10 @@ jobs:
           // stays bounded: each comparison is a network query, and the
           // fallback remains the safe outcome when no reachable checkpoint
           // appears near the front of the evidence. The aggregate job prunes
-          // each evidence name down to its newest artifact once publishing
-          // settles — artifact overwrite is scoped to the uploading run and
-          // cannot do it — so the prefix bound cannot strand an older
-          // reachable checkpoint behind a pile of stale ones in practice.
+          // each evidence name to the same bounded newest window this scan
+          // uses — artifact overwrite is scoped to the uploading run and
+          // cannot do it — so a stale backlog cannot strand an older
+          // reachable checkpoint behind evidence the scan will never walk.
           guard let checkpointHeads = validationCheckpointHeads(
               repository: repository, branch: branch, token: token)
           else {
@@ -1108,7 +1030,7 @@ jobs:
               while page <= 5 {
                   guard let url = runsURL(
                       repository: repository, branch: branch, event: event,
-                      status: nil, page: page, perPage: 100)
+                      page: page, perPage: 100)
                   else {
                       scanFailed = true
                       break
@@ -1203,19 +1125,6 @@ jobs:
               exit "$checkpoint_rc"
             fi
             case "$checkpoint" in
-              covered)
-                # A queued or in-flight batch over a descendant head
-                # already validates every commit this push carries, so
-                # this run is deliberate no work: the matrices stay empty,
-                # the matrix jobs skip exactly as they do for a packageless
-                # range, and the aggregate reports the deliberate no-work
-                # pass. A covered run is never evidence itself — it
-                # publishes neither checkpoint nor lease — because its own
-                # range validated nothing the covering run did not.
-                covered=1
-                echo "a queued or in-flight batch over a descendant head" \
-                  "already covers this push; detection deliberately does" \
-                  "no work" ;;
               cadence-full)
                 cold_cache=1
                 echo "full-validation checkpoint is absent or stale;" \
@@ -1271,7 +1180,6 @@ jobs:
           fi
           echo "before=$base" >> "$GITHUB_OUTPUT"
           echo "cold-cache=$cold_cache" >> "$GITHUB_OUTPUT"
-          echo "covered=$covered" >> "$GITHUB_OUTPUT"
       # Once detection chooses the full matrix, publish the retry lease before
       # fan-out starts. The lease is not validation evidence: only the final
       # green checkpoint artifact is. It exists so hourly batches that start
@@ -1356,21 +1264,7 @@ jobs:
         env:
           BEFORE: ${{ steps.validation-base.outputs.before }}
           AFTER: ${{ github.sha }}
-          COVERED: ${{ steps.validation-base.outputs.covered }}
         run: |
-          if [ "$COVERED" = 1 ]; then
-            # A covering batch over a descendant head validates this push's
-            # commits already. Emit empty matrices rather than detecting at
-            # all: the matrix jobs skip exactly as they do for a range that
-            # touches no package, and the aggregate reads the deliberate
-            # no-work pass. Emitting nothing here instead would leave the
-            # matrix filter without its inputs and fail a sound run.
-            echo 'linux=[]' >> "$GITHUB_OUTPUT"
-            echo 'binaries-linux=[]' >> "$GITHUB_OUTPUT"
-            echo 'covered by a newer queued or in-flight batch;' \
-              'detection emitted empty matrices deliberately'
-            exit 0
-          fi
           # Infrastructure under `.github` and the mirror allow-list are not
           # package source. Treating them as package input makes every one-line
           # workflow, script or boundary adjustment fan out into the complete
@@ -2725,12 +2619,12 @@ jobs:
       # stable so detection's exact-name artifact query stays bounded behind
       # however many release-binary artifacts later runs upload.
       # The incremental checkpoint chain reads only this artifact as green
-      # evidence, never the bare run conclusion: a covered push batch is
-      # deliberate no work yet still concludes success, so conclusion scans
-      # cannot tell a validated head from an unvalidated one. Publishing here
-      # is gated on detection not being covered, on the run targeting the
-      # default branch and on the aggregate verdict being green, which makes
-      # the artifact proof that this head's validation range actually ran.
+      # evidence, never the bare run conclusion: the artifact is the explicit
+      # proof that the aggregate verdict validated this head rather than
+      # merely reporting a workflow conclusion. Publishing here is gated on
+      # the run targeting the default branch and on the aggregate verdict
+      # being green, which makes the artifact proof that this head's
+      # validation range actually ran.
       # Pull requests and non-default-branch pushes fail the ref test, so
       # their event-local verdicts never become checkpoint evidence. Upload
       # failure costs later batches a wider range but never a narrower one,
@@ -2743,7 +2637,7 @@ jobs:
       # publishing run's branch server-side, so an over-published artifact
       # can never become evidence; the shape here only avoids noise.
       - name: Write the validation checkpoint marker
-        if: success() && needs.detect.outputs.covered != '1' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+        if: success() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
         continue-on-error: true
         run: |
           {
@@ -2752,7 +2646,7 @@ jobs:
             date -u '+completed=%Y-%m-%dT%H:%M:%SZ\n'
           } > validation-checkpoint
       - id: validation-marker-first
-        if: success() && needs.detect.outputs.covered != '1' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+        if: success() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
         uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
@@ -2765,8 +2659,8 @@ jobs:
           # the retry inside this run. Across runs overwrite deletes nothing,
           # so superseded evidence is the prune step's job below. Out-of-order
           # completion can only move the evidence to a different genuinely
-          # validated head: never to a covered no-work run, and an older base
-          # widens a later range rather than narrowing it.
+          # validated head, and an older base widens a later range rather
+          # than narrowing it.
           overwrite: true
       - if: steps.validation-marker-first.outcome == 'failure'
         run: sleep 15
@@ -2812,21 +2706,24 @@ jobs:
           retention-days: 30
           overwrite: true
       # Artifact overwrite is scoped to the workflow run that uploads, so the
-      # retried publishing above cannot keep exactly one live artifact per
-      # name across runs: every green batch leaves its own checkpoint
+      # retried publishing above cannot keep a bounded set of live artifacts
+      # per name across runs: every green batch leaves its own checkpoint
       # artifacts behind, and inside the thirty-day retention window the
-      # exact-name scan queries fill with superseded evidence. Prune each
-      # stable evidence name down to its newest artifact once publishing is
-      # settled. This is hygiene, never verdict machinery: the checkpoint
-      # scan verifies trust, branch and reachability itself, the newest
-      # artifact is kept whatever its provenance so a prune can never widen
-      # a later validation range into a costlier one, and a failed or partial
-      # prune merely leaves older evidence for a later green run to delete.
-      # Concurrent pruners race harmlessly: deleting an artifact another run
-      # already removed is a tolerated 404, and either survivor set is a
-      # newest-first prefix the scan already walks. The event gate matches
-      # the publishing steps, so pull requests and non-default branches never
-      # exercise the deletion permission their evidenceless runs do not need.
+      # exact-name scan queries fill with evidence the detector never walks.
+      # Prune each stable evidence name to its newest ten artifacts once
+      # publishing is settled. Ten is the detector's existing scan prefix, so
+      # anything older is invisible to validation and deleting it cannot change
+      # a verdict; keeping the whole window matters because uncancelled
+      # overlapping runs can finish out of order and an older queued run can
+      # need older reachable checkpoint evidence. This is hygiene, never
+      # verdict machinery: the checkpoint scan verifies trust, branch and
+      # reachability itself, and a failed or partial prune merely leaves
+      # invisible evidence for a later green run to delete. Concurrent pruners
+      # race harmlessly: deleting an artifact another run already removed is a
+      # tolerated 404, and either survivor set is a newest-first prefix the
+      # scan already walks. The event gate matches the publishing steps, so
+      # pull requests and non-default branches never exercise the deletion
+      # permission their evidenceless runs do not need.
       - name: Prune superseded validation evidence artifacts
         if: github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
         continue-on-error: true
@@ -2841,19 +2738,21 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$REPOSITORY/actions/artifacts?name=$name&per_page=100") || return 0
             # ISO 8601 creation timestamps sort lexicographically, so the
-            # newest artifact is first after the reverse. Everything behind
-            # it is superseded evidence; the newest is never deleted here
-            # because evidence ordering and trust are the scan's job, and a
-            # prune that removed the live checkpoint could widen every later
-            # validation range. A missing or malformed listing deletes
-            # nothing: leaving evidence in place is the safe direction.
-            # Deletion stays bounded well inside this job's timeout: the
-            # steady state prunes the one artifact the previous green run
+            # newest artifact is first after the reverse. The newest ten
+            # survive because that is the detector's scan prefix; everything
+            # behind them is invisible to validation evidence lookup and is
+            # the only safe deletion set. Keeping the window rather than only
+            # the newest artifact preserves the reachable checkpoint an older
+            # uncancelled run can still need when overlapping runs finish out
+            # of order. A missing or malformed listing deletes nothing:
+            # leaving evidence in place is the safe direction. Deletion stays
+            # bounded well inside this job's timeout: once the window is full
+            # the steady state prunes the one artifact the previous green run
             # superseded, and a deeper backlog drains twenty at a time over
             # the frequent green runs rather than risking a hygiene step
             # consuming the verdict job's whole allowance.
             ids=$(printf '%s' "$artifacts" | jq -r \
-              '.artifacts | sort_by(.created_at) | reverse | .[1:][] | .id' \
+              '.artifacts | sort_by(.created_at) | reverse | .[10:][] | .id' \
               2>/dev/null | head -20) || return 0
             for id in $ids; do
               curl -fsS --max-time 30 -o /dev/null -X DELETE \
