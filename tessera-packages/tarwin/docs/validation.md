@@ -36,6 +36,17 @@ without a probe's emulator, firmware image, debugger, TPM simulator or other
 machine-local equipment produces missing evidence (`not run` or `no-verdict`),
 never a pass.
 
+Continuous-integration object-cache reuse is same-input evidence only inside
+the workflow's build semantics. The CI matrix fingerprints the normative
+`Build`, `Test` and `Build release products` steps into a distinct
+`workflowCacheKey` and carries that component through the primary, restore,
+generation-probe and save keys of both package and release-product matrices.
+A package-generation fallback may widen across package generations, but never
+across objects compiled under different validation flags or commands; edits
+outside those normative steps do not by themselves cold-build every package.
+This cache discipline is evidence hygiene, not an additional validation
+verdict.
+
 ## 2. The two root harnesses
 
 ### 2.1 Section 6 boot matrix
@@ -179,9 +190,11 @@ boots a kernel.
 On macOS the gate also executes `conformance/check-hosted-kernel-conformance.sh`
 after the hosted conformance package suites. That driver builds the real
 `tarwin-hosted-conformance` product through the compile queue, boots one
-fresh production `TarwinArchHostedMachine` for each cross-suite smoke case
-and validates the driver-owned evidence envelope of every boot. It is
-stronger hosted wiring evidence than the package tests alone, but it remains
+fresh production `TarwinArchHostedMachine` for each case in the registry's
+current cross-suite population and validates the driver-owned evidence
+envelope of every boot. The script and host-suite registry own that changing
+case list; this guide deliberately does not freeze a count. It is stronger
+hosted wiring evidence than the package tests alone, but it remains
 `tarwin-hosted` development evidence rather than reference-ISA acceptance.
 
 The gate wires several architecture boundaries individually rather than
@@ -328,7 +341,20 @@ The hosted implementation is real, but its scope is exact:
   native scheduler acceptance. Its hosted event queue also implements manual
   user completion edges: macOS uses `EVFILT_USER`, Linux uses an eventfd,
   signals coalesce without carrying a message, delivery resets the edge and
-  cancellation or a non-user token is refused.
+  cancellation or a non-user token is refused. Its Mach receive path reserves
+  the format-zero security trailer even when no audit trailer is requested,
+  so an empty message fits exactly instead of failing as too large.
+- `HostProcess` is the exact child-process launch primitive beneath hosted
+  tasks. It spawns with no inherited file descriptors, an empty environment
+  and clean signal state, starts suspended by default, requires a bootstrap
+  send right rather than exposing the parent's ambient bootstrap namespace,
+  is meant to have its exit edge registered before user code resumes, reaps
+  nonblocking and caches exact exit-or-signal status once, refuses recycled
+  process-number evidence and destroys an unreaped child by killing and
+  reaping it. The launch benchmark
+  compares cost beside unrelated live processes. This is process-supervision
+  evidence only; it is not yet the complete verified guest application
+  launch path.
 - `tessera/build/tarwin-hosted` composes Tarwind, the hosted kernel, as a
   regular Swift macOS process. It boots time, objects, syscalls, storage,
   networking, scheduler integration and diagnostics; it opens or creates a
@@ -361,12 +387,11 @@ The hosted implementation is real, but its scope is exact:
   TarwinLoader admission, page-in verification, relocation and trust-state
   machinery. The host-suite registry also has an end-to-end
   `integration.hosted-kernel-conformance` row: it builds the real runner
-  through the compile queue, boots nine fresh hosted kernel compositions
-  across objects/IPC, syscall dispatch, scheduling, memory, loader
-  integrity, security admission, boot fallback and exact limits, and
-  publishes a strict index plus one capture per key. The root integration
-  gate invokes this driver as well as the conformance package tests. Those
-  captures remain hosted development evidence.
+  through the compile queue, executes the registry's current cross-suite
+  population with one fresh hosted kernel composition per case, and publishes
+  a strict index plus one capture per key. The root integration gate invokes
+  this driver as well as the conformance package tests. Those captures remain
+  hosted development evidence.
 - The hosted I/O preflight builds the real sandboxed `tarwin-task`, boots
   Tarwind over a fresh disposable data disk and a generated read-only TRFS
   fixture, checks ordered boot/measurement witnesses, receives the task
