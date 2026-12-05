@@ -312,6 +312,18 @@ final class SuiteExecutionTests: XCTestCase {
       }, "speculation mechanism wrong: \(result.outcome.summary)")
   }
 
+  func testHostedBootEntropyCompositionHolds() {
+    let result = run("hosted.security.boot-entropy")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tboot-entropy-transfer\tcompleted-passed"
+      }, "boot entropy composition wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-entropy\tpartial-fill-refused\tcompleted-passed"
+      })
+  }
+
   func testConnectedStandbyCyclesHold() {
     let result = run("power.connected-standby")
     XCTAssertEqual(

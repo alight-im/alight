@@ -75,8 +75,10 @@ Implemented suites so far:
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog
 keys: the syscall coverage cases require the full valid and invalid call
-populations, and the security cases below prove the hosted machine mechanism
-rather than the kernel security composition the acceptance keys require):
+populations; the first security cases prove the hosted machine mechanism
+rather than the kernel security composition the acceptance keys require; and
+the boot-entropy case exercises production boot composition for a boundary
+the acceptance catalog does not name):
 
 | Key | Content |
 | --- | --- |
@@ -86,6 +88,7 @@ rather than the kernel security composition the acceptance keys require):
 | `hosted.security.control-flow` | Landing-pad enforcement in declared kernel code plus exact key/modifier/signature pointer authentication |
 | `hosted.security.shadow-stack` | Strict call/return matching, mismatch non-consumption and user-fault versus kernel-panic disposition |
 | `hosted.security.speculation` | Per-model entry history clearing and exact same-job versus cross-job prediction-barrier behavior |
+| `hosted.security.boot-entropy` | Production tarwin-boot seed transfer drawing exactly eight machine entropy words on a hosted CPU, with off-CPU and partial-fill publication refused |
 
 Build and test with the usual capped commands, for example
 `nice -n 10 swift test -j 2 --filter RunnerTests` from this directory.
