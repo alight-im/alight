@@ -1,0 +1,129 @@
+// PCIe Advanced Error Reporting capability discovery (DeviceKit.md section
+// 10.1). Enumeration owns the capability-list scan and this decode; the PCI
+// family must not rediscover a mutable chain when an error interrupt arrives.
+// The error-policy bit sets themselves are consumed by DeviceKit, while the
+// architectural valid-bit masks live here so enumeration and sampling reject
+// exactly the same malformed device evidence.
+
+/// The Architected correctable and uncorrectable AER bits admitted by the
+/// current Driver API contract. Reserved or undefined bits are never ignored:
+/// they make the register malformed rather than becoming a guessed error.
+public enum PciAdvancedErrorArchitecture {
+  public static let correctableValidBits: UInt32 = 0x0000_f1c1
+  public static let uncorrectableValidBits: UInt32 = 0xffff_f030
+
+  public static func correctableBitsAreValid(_ rawValue: UInt32) -> Bool {
+    rawValue & ~correctableValidBits == 0
+  }
+
+  public static func uncorrectableBitsAreValid(_ rawValue: UInt32) -> Bool {
+    rawValue & ~uncorrectableValidBits == 0
+  }
+}
+
+public enum PciAdvancedErrorDiscoveryRejection: Error, Equatable, Sendable {
+  /// A dword the fixed register layout requires did not complete.
+  case malformedConfigurationRead
+  /// The extended-capability chain itself cannot be trusted.
+  case malformedExtendedCapabilityList
+  /// The chain revisits a capability or exceeds the architected bound.
+  case capabilityListCycle
+  /// One function presented AER twice. Which instance hardware error
+  /// delivery obeys would be ambiguous, so the evidence is unusable.
+  case duplicateCapabilities
+  /// The capability header/version, register shape or reserved bits are not
+  /// the exact version-one endpoint evidence this implementation mediates.
+  case malformedAdvancedErrorCapability
+}
+
+/// The location of one validated PCIe Advanced Error Reporting capability.
+/// `offset` names the extended-capability header. The endpoint register block
+/// is validated to fit through offset + 0x2b before this value exists.
+public struct PciAdvancedErrorCapabilityFacts: Equatable, Sendable {
+  public let offset: UInt32
+
+  public init?(offset: UInt32) {
+    guard offset >= 0x100, offset <= 0xfd4, offset & 3 == 0 else { return nil }
+    self.offset = offset
+  }
+
+  public var uncorrectableStatusOffset: UInt32 { offset + 4 }
+  public var uncorrectableMaskOffset: UInt32 { offset + 8 }
+  public var uncorrectableSeverityOffset: UInt32 { offset + 12 }
+  public var correctableStatusOffset: UInt32 { offset + 16 }
+  public var correctableMaskOffset: UInt32 { offset + 20 }
+}
+
+/// The validated AER discovery result of one function. A valid chain with no
+/// AER capability is exact empty evidence rather than indistinguishable
+/// absence: conventional functions and malformed chains have no value here.
+public struct PciAdvancedErrorConfigurationFacts: Equatable, Sendable {
+  public let capability: PciAdvancedErrorCapabilityFacts?
+
+  public init(capability: PciAdvancedErrorCapabilityFacts?) {
+    self.capability = capability
+  }
+
+  /// Decode AER entries in an already validated extended-capability list.
+  /// `read` is a synchronous mediated little-endian dword read; nil means no
+  /// completion. Every status, mask and severity register needed by error
+  /// service is read once during the same enumeration serialization, and all
+  /// reserved bits must be zero. The dynamic values are deliberately not
+  /// retained: error service rereads them under the PCI family's serialized
+  /// configuration access when an event arrives.
+  public static func decode(
+    capabilities: PciConfigSecurityCapabilityList,
+    read: (UInt32) -> UInt32?
+  ) -> Result<PciAdvancedErrorConfigurationFacts, PciAdvancedErrorDiscoveryRejection> {
+    var discovered: PciAdvancedErrorCapabilityFacts?
+    for index in 0..<capabilities.count {
+      let capability = capabilities[index]
+      guard capability.kind == .advancedError else { continue }
+      guard discovered == nil else { return .failure(.duplicateCapabilities) }
+      guard let header = read(capability.offset) else {
+        return .failure(.malformedConfigurationRead)
+      }
+      // Version one is the only register contract this implementation can
+      // mediate exactly. A later version is not approximated by older rules.
+      guard header & 0xffff == 0x0001, (header >> 16) & 0xf == 1,
+        let facts = PciAdvancedErrorCapabilityFacts(offset: capability.offset)
+      else { return .failure(.malformedAdvancedErrorCapability) }
+
+      guard let uncorrectableStatus = read(facts.uncorrectableStatusOffset),
+        let uncorrectableMask = read(facts.uncorrectableMaskOffset),
+        let uncorrectableSeverity = read(facts.uncorrectableSeverityOffset),
+        let correctableStatus = read(facts.correctableStatusOffset),
+        let correctableMask = read(facts.correctableMaskOffset)
+      else { return .failure(.malformedConfigurationRead) }
+      guard PciAdvancedErrorArchitecture.uncorrectableBitsAreValid(uncorrectableStatus),
+        PciAdvancedErrorArchitecture.uncorrectableBitsAreValid(uncorrectableMask),
+        PciAdvancedErrorArchitecture.uncorrectableBitsAreValid(uncorrectableSeverity),
+        PciAdvancedErrorArchitecture.correctableBitsAreValid(correctableStatus),
+        PciAdvancedErrorArchitecture.correctableBitsAreValid(correctableMask)
+      else { return .failure(.malformedAdvancedErrorCapability) }
+      discovered = facts
+    }
+    return .success(PciAdvancedErrorConfigurationFacts(capability: discovered))
+  }
+
+  /// Walk the extended-capability list and decode AER. Machine enumeration
+  /// normally uses `decode` after the single security-capability scan; this
+  /// standalone form is for callers that do not already carry that scan.
+  public static func discover(
+    read: (UInt32) -> UInt32?
+  ) -> Result<PciAdvancedErrorConfigurationFacts, PciAdvancedErrorDiscoveryRejection> {
+    let scan = PciConfigWriteFilter.scanSecurityCapabilities { offset, width in
+      width == 4 ? read(offset) : nil
+    }
+    switch scan {
+    case .success(let capabilities):
+      return decode(capabilities: capabilities, read: read)
+    case .failure(.malformedConfigurationRead):
+      return .failure(.malformedConfigurationRead)
+    case .failure(.malformedExtendedCapabilityList):
+      return .failure(.malformedExtendedCapabilityList)
+    case .failure(.capabilityListCycle):
+      return .failure(.capabilityListCycle)
+    }
+  }
+}

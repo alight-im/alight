@@ -82,6 +82,7 @@ public actor ReplicationNode {
   private var snapshot: ReplicationSnapshot?
   private var members: [Member]
   private var knownLeader: String?
+  private var leadershipTransfer: (target: String, term: Number, until: Date)?
   private var lastIndex = Number.zero
   private var commitIndex = Number.zero
   private var appliedIndex = Number.zero
@@ -197,6 +198,7 @@ public actor ReplicationNode {
       if date.timeIntervalSince(lastHeartbeat) >= ReplicationTuning.heartbeatSeconds {
         for member in members where member.id != group.me { try await sendAppend(to: member.id, at: date) }
         lastHeartbeat = date
+        if let target = transferTarget(at: date) { sendTransfer(to: target) }
       }
     } else if date >= electionDeadline && lastIndex > .zero && members.contains(where: { $0.id == group.me }) {
       try await beginElection(at: date)
@@ -223,6 +225,11 @@ public actor ReplicationNode {
       try await handleInstall(from: sender, term: incomingTerm, leader: leader, index: index, indexTerm: indexTerm, members: newMembers, offset: offset, pairs: pairs, done: done, at: date)
     case .installed(let incomingTerm):
       try await handleInstalled(from: sender, term: incomingTerm, at: date)
+    case .transfer(let leaderTerm, let requiredIndex):
+      if role == .follower, knownLeader == sender, leaderTerm == term,
+         date < electionDeadline, appliedIndex == requiredIndex, lastIndex == requiredIndex {
+        try await beginElection(at: date)
+      }
     case .forward(let payload, let notes):
       try await handleForward(from: sender, payload: payload, notes: notes)
     case .forwarded(let index, let failure):
@@ -236,6 +243,7 @@ public actor ReplicationNode {
     try ensureStarted()
     guard !batch.isEmpty || !notes.isEmpty else { return .unavailable }
     if role == .leader {
+      guard transferTarget(at: Date()) == nil else { return .unavailable }
       let index = try await appendLocal(batch, notes: notes)
       if members.count == 1 {
         commitIndex = index
@@ -254,6 +262,7 @@ public actor ReplicationNode {
   public func changeMembers(_ newMembers: [Member]) async throws -> Number {
     try ensureStarted()
     guard role == .leader else { throw KwiftDBError.table("only the replication leader can change members") }
+    guard transferTarget(at: Date()) == nil else { throw ReplicationError.unavailable }
     guard !newMembers.isEmpty, Set(newMembers.map(\.id)).count == newMembers.count,
           newMembers.allSatisfy({ !$0.id.isEmpty }) else {
       throw KwiftDBError.invalidSchema("replication member ids must be unique and non-empty")
@@ -279,6 +288,37 @@ public actor ReplicationNode {
       for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
     }
     return index
+  }
+
+  /// Freeze mutations briefly and invite the chosen follower to campaign.
+  /// Only the election protocol can appoint the next leader.
+  func startLeadershipTransfer(to target: String, at date: Date = Date()) async throws -> Number {
+    try ensureStarted()
+    guard role == .leader else { throw ReplicationError.unavailable }
+    guard transferTarget(at: date) == nil else {
+      throw ReplicationError.refused("leadership transfer is already in progress")
+    }
+    guard target != group.me, members.contains(where: { $0.id == target }),
+          isLive(target, at: date), matchIndex[target] == lastIndex, appliedIndex == lastIndex else {
+      throw ReplicationError.refused("the target must hold the leader's committed log tip")
+    }
+    leadershipTransfer = (target, term, date.addingTimeInterval(2 * ReplicationTuning.electionSeconds))
+    // Give the target the latest commit before asking it to campaign.
+    try await sendAppend(to: target, at: date)
+    sendTransfer(to: target)
+    return term
+  }
+
+  private func transferTarget(at date: Date) -> String? {
+    guard let transfer = leadershipTransfer, role == .leader, transfer.term == term, date < transfer.until else {
+      leadershipTransfer = nil
+      return nil
+    }
+    return transfer.target
+  }
+
+  private func sendTransfer(to target: String) {
+    outgoing.append(PeerMessage(member: target, message: .transfer(term: term, index: lastIndex)))
   }
 
   /// Takes application notes and leader-election events since the previous drain.
@@ -522,6 +562,10 @@ public actor ReplicationNode {
       } else {
         outgoing.append(PeerMessage(member: sender, message: .forwarded(index: nil, failure: "Unavailable")))
       }
+      return
+    }
+    guard transferTarget(at: Date()) == nil else {
+      outgoing.append(PeerMessage(member: sender, message: .forwarded(index: nil, failure: ReplicationError.unavailableText)))
       return
     }
     let batch = try WriteBatchCodec.decode(payload)

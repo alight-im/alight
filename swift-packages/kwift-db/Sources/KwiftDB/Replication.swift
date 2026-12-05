@@ -125,6 +125,8 @@ public enum ReplicationMessage: Sendable {
   case install(term: Number, leader: String, index: Number, indexTerm: Number, members: [Member], offset: Number, pairs: [KeyValue], done: Bool)
   /// Acknowledges an installed snapshot.
   case installed(term: Number)
+  /// Asks a caught-up follower to stand for election in the next term.
+  case transfer(term: Number, index: Number)
   /// Forwards an application mutation to the known leader.
   case forward(batch: Data, notes: [Value])
   /// Answers a forwarded mutation after application or refusal.
@@ -157,6 +159,8 @@ public enum ReplicationMessage: Sendable {
       ]
     case .installed(let term):
       fields = [DocumentField("type", .text("installed")), DocumentField("term", .number(term))]
+    case .transfer(let term, let index):
+      fields = [DocumentField("type", .text("transfer")), DocumentField("term", .number(term)), DocumentField("index", .number(index))]
     case .forward(let batch, let notes):
       fields = [DocumentField("type", .text("forward")), DocumentField("batch", .bytes(Array(batch))), DocumentField("notes", .list(notes))]
     case .forwarded(let index, let failure):
@@ -212,6 +216,9 @@ public enum ReplicationMessage: Sendable {
     case "installed":
       try fields(document, ["type", "term"])
       return .installed(term: try number("term", document))
+    case "transfer":
+      try fields(document, ["type", "term", "index"])
+      return .transfer(term: try number("term", document), index: try number("index", document))
     case "forward":
       try fields(document, ["type", "batch", "notes"])
       guard case .bytes(let batch)? = document["batch"], case .list(let notes)? = document["notes"] else {

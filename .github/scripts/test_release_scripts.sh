@@ -2183,6 +2183,62 @@ EOF
         "TarwinPackagingTests"
     expect_in "missing validation explains the resolution failure" \
         "name no test target or suite type"
+
+    # The smoke mode is what push validation applies to the real mirror: it
+    # must plan every source-containable Linux registration, not merely the
+    # one package a fixture happened to exercise above. Restore the packaging
+    # target renamed for the missing-validation refusal and restore kmir after
+    # the escape-refusal fixture, then give MeshScale the same kind of remote
+    # dependency its real manifest carries; the rest of the checkout-shaped
+    # fixture already carries every registered Linux release package and its
+    # validation inputs.
+    sed 's/name: "RenamedPackagingTests"/name: "TarwinPackagingTests"/' \
+        "$manifest" > "$work/Package.swift"
+    mv "$work/Package.swift" "$manifest"
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "kmir", targets: [])
+EOF
+    cat > "$mirror/infrastructure/meshscale/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "meshscale",
+    products: [
+        .executable(name: "meshscaled", targets: ["meshscaled"]),
+        .executable(name: "meshscale", targets: ["meshscale"]),
+        .executable(name: "meshscale-management", targets: ["mm"]),
+        .executable(name: "meshscale-signal", targets: ["ms"]),
+        .executable(name: "meshscale-relay", targets: ["mr"]),
+    ],
+    dependencies: [
+        .package(path: "../../languages/kmir"),
+        .package(url: "https://example.invalid/swift-nio.git", from: "1.0.0"),
+    ],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-release-smoke" \
+        "${detect_dirty_runner[@]}" --release-smoke) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        passes=$((passes + 1))
+        echo "ok   release smoke plans every source-containable registered Linux release"
+    else
+        failures=$((failures + 1))
+        echo "FAIL release smoke plans every source-containable registered Linux release (status $status)"
+        sed 's/^/     | /' "$work/last-out" | head -5
+    fi
+    expect_in "release smoke reports the validated plans" "release-smoke="
+    expect_in "release smoke includes packaging" \
+        "release-plan-ok=tessera-packages/tarwin/packaging"
+    expect_in "release smoke includes the Cairn client" \
+        "release-plan-ok=infrastructure/cairn-external"
+    expect_in "release smoke marks MeshScale's remote-dependency deferral" \
+        "release-plan-deferred=infrastructure/meshscale"
 else
     echo "skipped detect_dirty.swift tests: no swift toolchain on PATH"
 fi
@@ -3228,7 +3284,7 @@ while IFS=$'\034' read -r job_name has_timeout condition contents continue_error
                 *) structural_error "release job $job_name is not limited to manual dispatch" ;;
             esac
             ;;
-        automation-test)
+        automation-test|release-plan-smoke)
             if [ "$condition" != "github.event_name != 'workflow_dispatch'" ]; then
                 structural_error "$job_name does not run only for push/pull validation"
             fi
@@ -3243,7 +3299,7 @@ while IFS=$'\034' read -r job_name has_timeout condition contents continue_error
     fi
 done < "$job_table"
 
-for required in automation-test plan validate-linux build-linux release; do
+for required in automation-test release-plan-smoke plan validate-linux build-linux release; do
     if ! awk -F '\034' -v want="$required" \
             '$1 == want { found = 1 } END { exit !found }' "$job_table"; then
         structural_error "release.yml declares no $required job"
@@ -3294,8 +3350,8 @@ if grep -Eq '^    runs-on: (macos|xcode)' "$release_workflow"; then
     structural_error "GitHub releases schedule a macOS runner"
 fi
 if [ "$(grep -Fc 'bash .github/scripts/check_linux_toolchain.sh' \
-        "$release_workflow")" -ne 4 ]; then
-    structural_error "Linux automation, planning, validation and build legs do not all validate the active Swift 6.4.2 toolchain"
+        "$release_workflow")" -ne 5 ]; then
+    structural_error "Linux automation, smoke, planning, validation and build legs do not all validate the active Swift 6.4.2 toolchain"
 fi
 container_refs="$work/release-container-refs"
 awk '$1 == "container:" { print $2 }' "$release_workflow" > "$container_refs"
@@ -3334,6 +3390,25 @@ else
 fi
 if grep -Eq 'xcode-select[[:space:]]+(-s|--switch)([[:space:]]|$)' "$release_workflow"; then
     structural_error "release.yml discovers a toolchain through a machine-specific installation path"
+fi
+
+if [ "$(grep -Fc 'swift .github/scripts/detect_dirty.swift --release-smoke' \
+        "$release_workflow")" -ne 1 ]; then
+    structural_error "release.yml does not smoke-plan the registered Linux releases"
+fi
+for required_path in \
+    GITHUB_MIRROR_ALLOW_LIST.txt \
+    tessera-packages/tarwin/TARWIN-CHANGES.md \
+    tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift \
+    tessera-packages/tarwin/tarwin-image/tests/**/*.swift \
+    tessera-packages/tarwin/tarboot/tests/**/*.swift \
+    tessera-packages/tarwin/packaging/tests/**/*.swift; do
+    if [ "$(grep -Fc -- "- $required_path" "$release_workflow")" -ne 2 ]; then
+        structural_error "push/pull release smoke trigger does not cover $required_path"
+    fi
+done
+if [ "$(grep -Fc -- "- '**/Package.swift'" "$release_workflow")" -ne 2 ]; then
+    structural_error "push/pull release smoke trigger does not cover package manifests"
 fi
 
 regression_counts=$(awk '

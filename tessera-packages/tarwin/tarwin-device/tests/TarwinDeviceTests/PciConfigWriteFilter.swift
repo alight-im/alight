@@ -82,23 +82,29 @@ final class PciConfigWriteFilterTests: XCTestCase {
     XCTAssertFalse(bridge.bytesAreOutsideProtectedExtents(offset: 0x1a, width: 1))
   }
 
-  func testSecurityCapabilitiesProtectControlDwordPair() {
+  func testSecurityCapabilitiesProtectMediatedRegisterBlocks() {
     guard let acs = PciConfigSecurityCapability(kind: .acs, offset: 0x100),
       let ats = PciConfigSecurityCapability(kind: .ats, offset: 0x120),
       let pri = PciConfigSecurityCapability(kind: .pri, offset: 0x140),
-      let pasid = PciConfigSecurityCapability(kind: .pasid, offset: 0x160)
+      let pasid = PciConfigSecurityCapability(kind: .pasid, offset: 0x160),
+      let aer = PciConfigSecurityCapability(kind: .advancedError, offset: 0x180)
     else { return XCTFail("security capabilities rejected") }
-    let filter = filter(security: [acs, ats, pri, pasid], writable: [])
+    let filter = filter(security: [acs, ats, pri, pasid, aer], writable: [])
     for offset in [UInt32(0x100), 0x104, 0x120, 0x124, 0x140, 0x144, 0x160, 0x164] {
       XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
     }
+    for offset in stride(from: UInt32(0x180), through: 0x1a8, by: 4) {
+      XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
+    }
     XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x108, width: 4))
+    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1ac, width: 4))
   }
 
   func testMalformedOrDuplicateSecurityCapabilitiesRejectFilter() {
     XCTAssertNil(PciConfigSecurityCapability(kind: .acs, offset: 0xfc))
     XCTAssertNil(PciConfigSecurityCapability(kind: .acs, offset: 0x101))
     XCTAssertNil(PciConfigSecurityCapability(kind: .acs, offset: 0xffc))
+    XCTAssertNil(PciConfigSecurityCapability(kind: .advancedError, offset: 0xff8))
     guard let first = PciConfigSecurityCapability(kind: .acs, offset: 0x100),
       let duplicate = PciConfigSecurityCapability(kind: .ats, offset: 0x100),
       let overlapping = PciConfigSecurityCapability(kind: .pri, offset: 0x104)
@@ -131,7 +137,7 @@ final class PciConfigWriteFilterTests: XCTestCase {
     }
     let space: [UInt32: UInt32] = [
       0x100: header(0x000f, next: 0x180),  // ATS first in the chain
-      0x180: header(0x0001, next: 0x140),  // unknown-to-this-filter AER is valid
+      0x180: header(0x0001, next: 0x140),  // AER joins the mediated failure-ownership set
       0x140: header(0x000d, next: 0x1c0),  // ACS at a lower later offset
       0x1c0: header(0x001b),  // PASID terminal
     ]
@@ -140,8 +146,8 @@ final class PciConfigWriteFilterTests: XCTestCase {
       return space[offset]
     }) {
     case .success(let capabilities):
-      XCTAssertEqual(capabilities.map(\.kind), [.ats, .acs, .pasid])
-      XCTAssertEqual(capabilities.map(\.offset), [0x100, 0x140, 0x1c0])
+      XCTAssertEqual(capabilities.map(\.kind), [.ats, .acs, .advancedError, .pasid])
+      XCTAssertEqual(capabilities.map(\.offset), [0x100, 0x140, 0x180, 0x1c0])
     case .failure(let rejection):
       XCTFail("scan rejected valid chain: \(rejection)")
     }
@@ -180,6 +186,16 @@ final class PciConfigWriteFilterTests: XCTestCase {
     }) {
       XCTAssertEqual(rejection, .malformedExtendedCapabilityList)
     } else { XCTFail("reserved capability ID accepted") }
+
+    if case .failure(let rejection) = PciConfigWriteFilter.scanSecurityCapabilities(read: { offset, _ in
+      switch offset {
+      case 0x100: return header(0x000d, next: 0x104)
+      case 0x104: return header(0x0001)
+      default: return nil
+      }
+    }) {
+      XCTAssertEqual(rejection, .malformedExtendedCapabilityList)
+    } else { XCTFail("overlapping security capabilities accepted") }
   }
 
   func testFilteredSlotConfigSpaceSuppliesKernelPolicyAndDelegatesAccess() {

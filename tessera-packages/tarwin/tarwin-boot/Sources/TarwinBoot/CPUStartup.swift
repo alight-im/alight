@@ -178,6 +178,15 @@ public enum CPUPublicationFailure: Error, Equatable {
   case startupEvidenceCorrupted(inventoryIndex: Int)
 }
 
+/// Identity of the controller evidence a boot composition drove, written
+/// only inside the composition transition. External callers can copy a
+/// controller value and share the proof, but constructing a replacement over
+/// the same or different memory never manufactures it.
+struct CPUStartupCompositionDriveIdentity: Equatable {
+  var inventoryMemory: Range<UInt>?
+  var stateMemory: Range<UInt>?
+}
+
 /// Validated secondary-CPU startup order and security-first admission state.
 ///
 /// The controller does not issue a PSCI call, x64 IPI/mailbox write or SBI
@@ -198,6 +207,11 @@ public struct CPUStartupController {
   public let bootIndex: Int
   public private(set) var issued = 0
   private var scan = 0
+  /// Proof written by the one composition drive that consumed this controller.
+  /// It is internal rather than public evidence: callers may copy the
+  /// controller value, but only the composition transition can admit the
+  /// proof into a controller it drives.
+  var compositionDriveIdentity: CPUStartupCompositionDriveIdentity?
 
   public var processorCount: Int { processors.count }
   public var issueComplete: Bool { scan == processors.count }

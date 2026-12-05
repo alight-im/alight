@@ -690,6 +690,104 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(publication.allSatisfy { $0.hardwareID == 0 })
 }
 
+@Test func publicationOfAReplacementControllerAfterTheDriveIsSubstitutionEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+
+  let drivenInventory = compositionInventory()
+  var drivenStates = [UInt8](repeating: 0, count: drivenInventory.count)
+  var driveCompleted = false
+  startupController(drivenInventory, states: &drivenStates) { controller in
+    if case .success = compositionDrive(&composition, controller: &controller) {
+      driveCompleted = true
+    }
+  }
+  try #require(driveCompleted)
+
+  // The replacement carries the same firmware identities and can be written
+  // to the same terminal states outside the composition. Those bytes are not
+  // the transitions the composition's one drive admitted, so publication must
+  // refuse before the controller's own publication proof can treat them as
+  // machine evidence.
+  let replacementInventory = compositionInventory()
+  var replacementStates = [UInt8](repeating: 0, count: replacementInventory.count)
+  var publication = blankCompositionPublication(replacementInventory.count)
+  var failure: EarlyBootCompositionFailure?
+  startupController(replacementInventory, states: &replacementStates) { controller in
+    let required = CPUStartupSecurityFeatureSet.required(for: .x64)
+    while let request = controller.nextStartup() {
+      guard controller.securityFeaturesReady(request, features: required),
+        controller.enterKernel(request)
+      else { Issue.record("manual replacement entry writes refused"); return }
+    }
+    publication.withUnsafeMutableBufferPointer { output in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: output)
+      { failure = exact }
+    }
+  }
+  #expect(
+    failure == .secondaryStartupControllerEvidenceMismatch(
+      inventoryMemoryMatches: false, stateMemoryMatches: false,
+      compositionDriveEvidenceMatches: false)
+      && composition.publishedProcessorCount == nil)
+  #expect(publication.allSatisfy { $0.hardwareID == 0 })
+  #expect(
+    drivenInventory.count == replacementInventory.count
+      && drivenStates.count == replacementStates.count)
+}
+
+@Test func reconstructedControllerOverTheDrivenMemoryIsSubstitutionEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+
+  let inventory = compositionInventory()
+  var states = [UInt8](repeating: 0, count: inventory.count)
+  var publication = blankCompositionPublication(inventory.count)
+  var driveCompleted = false
+  var failure: EarlyBootCompositionFailure?
+  inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var driven = CPUStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      else { Issue.record("driven controller admission refused"); return }
+      if case .success = compositionDrive(&composition, controller: &driven) {
+        driveCompleted = true
+      }
+
+      // Reusing the same backing memory is not the same evidence. Admission
+      // of the replacement clears and rewrites the one-shot states outside
+      // the composition, and the replacement never carries the internal proof
+      // the composition admitted into the driven controller value.
+      guard var replacement = CPUStartupController(
+        family: .x64, transport: .x64InitSipiSipi,
+        processors: processors, states: state, bootHardwareID: 11)
+      else { Issue.record("replacement controller admission refused"); return }
+      let required = CPUStartupSecurityFeatureSet.required(for: .x64)
+      while let request = replacement.nextStartup() {
+        guard replacement.securityFeaturesReady(request, features: required),
+          replacement.enterKernel(request)
+        else { Issue.record("manual replacement entry writes refused"); return }
+      }
+      publication.withUnsafeMutableBufferPointer { output in
+        if case .failure(let exact) = composition.publishProcessorPopulation(
+          controller: replacement, into: output)
+        { failure = exact }
+      }
+    }
+  }
+  try #require(driveCompleted)
+  #expect(
+    failure == .secondaryStartupControllerEvidenceMismatch(
+      inventoryMemoryMatches: true, stateMemoryMatches: true,
+      compositionDriveEvidenceMatches: false)
+      && composition.publishedProcessorCount == nil)
+  #expect(publication.allSatisfy { $0.hardwareID == 0 })
+}
+
 @Test func bootProcessorOnlyPublicationNeedsNoDrive() throws {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()

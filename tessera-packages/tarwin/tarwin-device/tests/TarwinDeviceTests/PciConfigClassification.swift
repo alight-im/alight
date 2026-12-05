@@ -231,7 +231,7 @@ final class PciConfigClassificationTests: XCTestCase {
     XCTAssertEqual(rejection(low), .malformedCapabilityList)
     let cycle = ConfigModel()
     cycle.capability(0x10, at: 0x40, [0x02, 0x00])
-    cycle.extended(0x0001, at: 0x100).extended(0x000d, at: 0x140)
+    cycle.extended(0x000b, at: 0x100).extended(0x000d, at: 0x140)
     cycle.set32(0x140, cycle.get(0x140, 4) | 0x100 << 20)
     XCTAssertEqual(rejection(cycle), .malformedExtendedCapabilityList)
     let gone = ConfigModel()

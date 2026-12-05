@@ -146,6 +146,12 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mirrorfetch
+           --host <host> [--port <port>] --release-prefix <path> --output <archive>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrordiscoverycheck --package <archive>
            --host <host> [--port <port>] [--root <path>] --release-prefix <path>
            (--release-root <der> | --platform-root <der>)...
@@ -220,7 +226,7 @@ guard let mode = arguments.first,
     "releasebundlecheck", "mirrorstage",
     "mirrorlayoutcheck", "mirrorrelease",
     "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "mirrorsitecheck",
-    "catalog", "catalogcheck",
+    "mirrorfetch", "catalog", "catalogcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -287,9 +293,9 @@ while !arguments.isEmpty {
   case "--release-prefix":
     guard mode == "catalog" || mode == "catalogcheck" || mode == "mirrorrelease"
       || mode == "mirrorreleasecheck" || mode == "mirrordiscoverycheck"
-      || mode == "mirrorsitecheck"
+      || mode == "mirrorsitecheck" || mode == "mirrorfetch"
     else { stop(2, "unknown option \(name)") }
-    if mode == "mirrordiscoverycheck" {
+    if mode == "mirrordiscoverycheck" || mode == "mirrorfetch" {
       guard discoveryPrefix == nil else { stop(2, "one --release-prefix only") }
       discoveryPrefix = value
       continue
@@ -407,6 +413,15 @@ func printMirrorReport(_ report: TrainMirrorReport) {
   printReport(report.train)
   print("mirror objects \(report.objects)")
   print("mirror bytes \(report.bytes)")
+}
+
+func printMirrorFetchReport(_ report: TrainMirrorFetchReport) {
+  printReport(report.train)
+  print("mirror objects \(report.objects)")
+  print("mirror bytes \(report.bytes)")
+  print("package digest \(hex(report.packageDigest))")
+  print("package bytes \(report.packageBytes)")
+  print("package format version \(report.formatVersion)")
 }
 
 func printMirrorDiscoveryReport(_ report: TrainMirrorDiscoveryReport) {
@@ -657,6 +672,12 @@ do {
       try validateTrainMirror(
         package: package, host: mirrorHost, port: mirrorPort, prefix: mirrorPrefix,
         options: validationOptions()))
+  case "mirrorfetch":
+    guard let mirrorHost, let discoveryPrefix, let output else { usage() }
+    printMirrorFetchReport(
+      try fetchTrainMirrorPackage(
+        host: mirrorHost, port: mirrorPort, releasePrefix: discoveryPrefix,
+        output: output, options: validationOptions()))
   case "mirrordiscoverycheck":
     guard let package, let mirrorHost, let discoveryPrefix else { usage() }
     printMirrorDiscoveryReport(
@@ -693,6 +714,8 @@ do {
 } catch let error as TrainMirrorReleaseError {
   stop(1, error.description)
 } catch let error as TrainMirrorDiscoveryError {
+  stop(1, error.description)
+} catch let error as TrainMirrorFetchError {
   stop(1, error.description)
 } catch let error as TrainMirrorSiteError {
   stop(1, error.description)

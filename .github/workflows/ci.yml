@@ -128,9 +128,12 @@ name: CI
 #   revision. Obvious module-corruption signatures take that path directly,
 #   but a stale object tree can also surface as an ordinary type-check or
 #   linker error, so any otherwise unexplained compile failure after a cache
-#   restore takes the same clean retry. Genuinely broken code fails the clean
-#   retry exactly as it failed the first compile — the retry never masks a
-#   real verdict.
+#   restore takes the same clean retry. Test targets are not compiled by the
+#   package build step, so an unexplained test-step failure after a cache
+#   restore takes that clean retry too: the first exposure to their poisoned
+#   objects can be inside `swift test` rather than inside `swift build`.
+#   Genuinely broken code fails the clean retry exactly as it failed the
+#   first compile or test — the retry never masks a real verdict.
 # - Transient network failure is isolated the same way: a compile or test
 #   whose errors carry the signatures of a network outage while SwiftPM
 #   resolves or fetches (an unreachable host, a dropped connection, a
@@ -2696,6 +2699,8 @@ jobs:
       - name: Test
         if: matrix.pkg.tests
         working-directory: ${{ matrix.pkg.path }}
+        env:
+          CACHE_MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/swift-test.log"
@@ -2718,6 +2723,19 @@ jobs:
             echo "failure matches a transient network outage;" \
               "retrying once after a backoff" >&2
             sleep 20
+            swift test "${test_args[@]}"
+          elif [ -n "$CACHE_MATCHED" ]; then
+            # `swift build` does not compile the test targets, so this step is
+            # the first place their restored objects and modules are exercised.
+            # The same endpoint skew that can make an ordinary compile error
+            # out of a poisoned package build cache can therefore first appear
+            # here rather than in the Build step. Rebuild and run the tests
+            # once from a clean tree; a genuine compile or test failure fails
+            # that retry exactly as it failed the first attempt.
+            echo "unexplained test failure after an incremental cache restore;" \
+              "retesting once from a clean tree" >&2
+            touch "$RUNNER_TEMP/cache-rebuild"
+            rm -rf .build
             swift test "${test_args[@]}"
           else
             exit 1

@@ -705,6 +705,7 @@ enum HostMachine {
       var made: (any NetworkDeviceLink)?
       var mtu = UInt64(network.nat.mtu)
       var receivesOffloads = true
+      var hostTso6 = false
       switch network.attachment {
       case .nat(let configuration):
         made = NatLink(
@@ -717,6 +718,10 @@ enum HostMachine {
         if let tap, tap.start() { made = tap }
         mtu = TapLink.mtu(interface: interface)
         receivesOffloads = false
+        // The TAP boundary is family-neutral Ethernet. tvmm divides a
+        // TCP/IPv6 large send into whole frames there, so the guest may
+        // use the offload exactly as it already may for TCP/IPv4.
+        hostTso6 = true
       }
       guard let made else { return .failure(.network) }
       link = made
@@ -725,7 +730,7 @@ enum HostMachine {
           queueSize: queueSize, vectors: UInt16(pairs * 2 + 2),
           profile: VirtioNetProfile(
             mac: network.mac, mtu: mtu, pairs: pairs, checksum: true,
-            tso4: true, tso6: false, receiveChecksum: receivesOffloads,
+            tso4: true, tso6: hostTso6, receiveChecksum: receivesOffloads,
             receiveTso4: receivesOffloads, mergeable: true),
           host: made)
       else { return .failure(.network) }
