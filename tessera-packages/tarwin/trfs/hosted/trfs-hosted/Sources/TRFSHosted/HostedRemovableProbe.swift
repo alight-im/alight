@@ -76,7 +76,61 @@ public enum HostedRemovableServerMount: ~Copyable {
   }
 }
 
+private enum HostedRemovableMountedVolume {
+  case fat(FatFileSystem<HostedRemovableMedium>)
+  case exFat(ExFatFileSystem<HostedRemovableMedium>)
+}
+
 extension HostedRemovableServer {
+  private static func scan(
+    device: HostedBlockDevice
+  ) -> (media: SectorVolumeMedia<HostedBlockSectorMedia>, volumes: [HostedRemovableVolume])? {
+    guard let medium = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device)),
+      let map = RemovableVolumeMap.scan(
+        media: medium, sectorBytes: HostedBlockDevice.blockBytes)
+    else { return nil }
+    return (medium, HostedRemovableProbe.volumes(media: medium, map: map))
+  }
+
+  private static func prepare(
+    _ volume: HostedRemovableVolume,
+    media: SectorVolumeMedia<HostedBlockSectorMedia>, readOnly: Bool,
+    fatClock: @escaping () -> FatStamp,
+    exFatClock: @escaping () -> ExFatStamp
+  ) -> HostedRemovableMountedVolume? {
+    guard let window = VolumeMediaWindow(
+      medium: media, offset: volume.range.offset, byteCount: volume.range.byteCount)
+    else { return nil }
+    switch volume.format {
+    case .fat:
+      do { return .fat(try FatFileSystem(window, readOnly: readOnly, clock: fatClock)) }
+      catch { return nil }
+    case .exFat:
+      do { return .exFat(try ExFatFileSystem(window, readOnly: readOnly, clock: exFatClock)) }
+      catch { return nil }
+    }
+  }
+
+  private static func serve(
+    _ volume: HostedRemovableMountedVolume, epoch: UInt64,
+    requests: consuming RingEndpoint, replies: consuming RingEndpoint
+  ) -> HostedRemovableServerMount? {
+    switch volume {
+    case .fat(let mounted):
+      guard let server = FatFileServer(
+        handler: FatRequestHandler(mounted), epoch: epoch,
+        requests: requests, replies: replies)
+      else { return nil }
+      return .fat(server)
+    case .exFat(let mounted):
+      guard let server = ExFatFileServer(
+        handler: ExFatRequestHandler(mounted), epoch: epoch,
+        requests: requests, replies: replies)
+      else { return nil }
+      return .exFat(server)
+    }
+  }
+
   /// Mount the first valid FAT or exFAT volume in disk order. Unsupported
   /// partitions before it do not hide it; a malformed candidate does not
   /// construct a partial server, and a malformed partition table never falls
@@ -87,37 +141,40 @@ extension HostedRemovableServer {
     exFatClock: @escaping () -> ExFatStamp = { .epoch },
     epoch: UInt64, requests: consuming RingEndpoint, replies: consuming RingEndpoint
   ) -> HostedRemovableServerMount? {
-    guard epoch != 0,
-      let medium = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device)),
-      let map = RemovableVolumeMap.scan(
-        media: medium, sectorBytes: HostedBlockDevice.blockBytes)
-    else { return nil }
+    guard epoch != 0, let scanned = scan(device: device) else { return nil }
     let mountReadOnly = readOnly || device.readOnly
-    for volume in HostedRemovableProbe.volumes(media: medium, map: map) {
-      guard let window = VolumeMediaWindow(
-        medium: medium, offset: volume.range.offset, byteCount: volume.range.byteCount)
+    for volume in scanned.volumes {
+      guard let prepared = prepare(
+        volume, media: scanned.media, readOnly: mountReadOnly,
+        fatClock: fatClock, exFatClock: exFatClock)
       else { continue }
-      switch volume.format {
-      case .fat:
-        do {
-          let mounted = try FatFileSystem(window, readOnly: mountReadOnly, clock: fatClock)
-          guard let server = FatFileServer(
-            handler: FatRequestHandler(mounted), epoch: epoch,
-            requests: requests, replies: replies)
-          else { return nil }
-          return .fat(server)
-        } catch { continue }
-      case .exFat:
-        do {
-          let mounted = try ExFatFileSystem(window, readOnly: mountReadOnly, clock: exFatClock)
-          guard let server = ExFatFileServer(
-            handler: ExFatRequestHandler(mounted), epoch: epoch,
-            requests: requests, replies: replies)
-          else { return nil }
-          return .exFat(server)
-        } catch { continue }
-      }
+      return serve(prepared, epoch: epoch, requests: requests, replies: replies)
     }
     return nil
+  }
+
+  /// Mount exactly one volume previously returned by `HostedRemovableProbe`.
+  /// This is the launcher boundary for a disk with several mountable
+  /// partitions: the composition scans once, starts one server for each
+  /// volume it chooses, and each server re-authenticates that exact range
+  /// and format against the live partition table before taking its ring.
+  /// Equality includes the table entry, offset and length, so a changed or
+  /// shifted table cannot silently mount different bytes under the old
+  /// assignment. There is no fallback to another partition or to whole-media
+  /// bytes when the exact candidate is absent or malformed.
+  public static func mount(
+    device: HostedBlockDevice, volume expected: HostedRemovableVolume,
+    readOnly: Bool = false,
+    fatClock: @escaping () -> FatStamp = { .epoch },
+    exFatClock: @escaping () -> ExFatStamp = { .epoch },
+    epoch: UInt64, requests: consuming RingEndpoint, replies: consuming RingEndpoint
+  ) -> HostedRemovableServerMount? {
+    guard epoch != 0, let scanned = scan(device: device),
+      let volume = scanned.volumes.first(where: { $0 == expected }),
+      let prepared = prepare(
+        volume, media: scanned.media, readOnly: readOnly || device.readOnly,
+        fatClock: fatClock, exFatClock: exFatClock)
+    else { return nil }
+    return serve(prepared, epoch: epoch, requests: requests, replies: replies)
   }
 }

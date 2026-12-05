@@ -90,7 +90,18 @@ Geometry and feature limits gate flush, FUA, discard, zero, atomic-unit and whol
 
 `PortBlockQueue` binds the driver scheduler to one-shot LibTessera I/O packets. Submission reserves a credit on the caller's retained port before exposing work to the driver, and can carry the submitting operation handle's owner identity into that reservation so handle teardown cancellation reaches the same block operation. Backpressure returns no request ID. Dispatch and driver reply validation use the same queue and epoch. An accepted reply ends the operation's hardware-queue occupancy and range ordering immediately; the slot then carries only terminal status, pinned-buffer retirement and the port reservation, so finished work cannot block the device while client buffers are being retired. Only a successful buffer retirement releases the credit into the port. Out-of-order driver replies stay ordered per client object on its port. Port closure discards packets, not outstanding DMA. `releaseTerminal` releases the oldest terminal operation without knowing its ID; a failed buffer retirement reports `retry` and leaves that operation, its pins and its credit intact.
 
-When draining a failed backend, stop publication first. Do not replay finished or cancelled operations. A failed drain or failed buffer retirement retains the pending references for retry. Remaining operations replay after an epoch change; permanent removal marks every live operation DeviceLost and `releaseTerminal` drains those terminal operations in order at the public ABI. Integration still needs the kernel's real port-object lookup, locks, pinning and wakeup providers.
+When draining a failed backend, stop publication first. Do not replay finished or cancelled operations. A failed drain or failed buffer retirement retains the pending references for retry. Remaining operations replay after an epoch change; permanent removal marks every live operation DeviceLost and `releaseTerminal` drains those terminal operations in order at the public ABI.
+
+`kernel-ports` (`TarwinBlockKernel`) is the kernel-side completion-port
+adapter. Its `BlockKernelPorts` resolves only open PORT KOIDs for new
+reservations, retains the exact port object so outstanding work can finish
+or cancel against that object after close, revisits it under the real port lock
+and forwards ring events to the native port machine.
+`BlockKernelPortCallMachine` supplies the production Object.wait, observer
+and Port.wait wakeup path over the kernel object space. Its retention
+directory is caller-pinned fixed storage sized by the composition.
+Memory-object pinning remains the memory owner's provider boundary rather
+than block state.
 
 ## Request and completion events
 
@@ -104,3 +115,4 @@ A refused publication or a stale or forged reply reports nothing. The device
 owner forwards events to the device's probe hook point and trace ring; this
 package depends on neither, and without an observer the call is an empty
 closure (ST-046).
+

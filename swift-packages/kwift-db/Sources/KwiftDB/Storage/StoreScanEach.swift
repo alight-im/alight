@@ -39,7 +39,7 @@ extension Store {
     for held in frozen { arrays.append(held.memory.entries(from: start, to: end, at: snapshot)) }
     var merge = MergedScan(
       arrays: arrays, tables: tables, from: start, to: end, snapshot: snapshot)
-    while let pair = try merge.next(cache: cache) {
+    while let pair = try merge.next(cache: scanCache) {
       guard try visit(pair) else { return }
     }
   }

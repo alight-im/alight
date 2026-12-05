@@ -31,6 +31,8 @@ public enum KMetalCommandKind: UInt8 {
   case videoDecode = 12
   /// Encode one frame through an explicit video session.
   case videoEncode = 13
+  /// Order execution and memory visibility between pipeline stages.
+  case barrier = 14
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -65,6 +67,9 @@ public enum KMetalCommandRefusal: Equatable {
   /// The session, bitstream, output image or reference frames are not one
   /// explicit video operation of this context (Tarwin.md section 22.11).
   case invalidVideoOperation
+  /// The barrier names no ordered work on one side or asks for a visibility
+  /// outside the contract's bits.
+  case invalidBarrier
   /// The command storage is full.
   case full
   /// The command buffer was committed; it records nothing more.
@@ -483,6 +488,55 @@ extension KMetalRecordedVideoOperation: Equatable {
   }
 }
 
+/// Pipeline stages a barrier orders. The values are the bit positions of
+/// KMetal's stage mask; bits not listed here are carried exactly for the
+/// family backend to accept or reject, since `all` is a wildcard rather than
+/// a finite enumeration of future hardware stages.
+public enum KMetalStage {
+  public static let vertex: UInt64 = 1 << 0
+  public static let fragment: UInt64 = 1 << 1
+  public static let tile: UInt64 = 1 << 2
+  public static let object: UInt64 = 1 << 3
+  public static let mesh: UInt64 = 1 << 4
+  public static let resourceState: UInt64 = 1 << 26
+  public static let dispatch: UInt64 = 1 << 27
+  public static let blit: UInt64 = 1 << 28
+  public static let accelerationStructure: UInt64 = 1 << 29
+  public static let machineLearning: UInt64 = 1 << 30
+  /// Every stage the API can name, including future bits in its wildcard.
+  /// This is KMetal's exact `Int.max` stage wildcard on its 64-bit interface,
+  /// fixed here so the driver-neutral stream does not depend on the host's
+  /// integer width.
+  public static let all: UInt64 = 0x7fff_ffff_ffff_ffff
+}
+
+/// How far a barrier makes writes visible.
+public enum KMetalVisibility {
+  public static let none: UInt64 = 0
+  public static let device: UInt64 = 1
+  public static let resourceAlias: UInt64 = 2
+  /// Every visibility bit the contract defines.
+  public static let mask: UInt64 = 3
+}
+
+/// The frozen ordering facts of one barrier. The masks are exact: execution
+/// reaches later `beforeStages` work only after earlier `afterStages` work,
+/// with writes visible as `visibility` states. A barrier touches no memory
+/// object itself; the work it orders carries the object validation and
+/// entitlement authority. The family backend owns the hardware meaning of
+/// each stage bit.
+public struct KMetalRecordedBarrier: Equatable {
+  public let afterStages: UInt64
+  public let beforeStages: UInt64
+  public let visibility: UInt64
+
+  internal init(afterStages: UInt64, beforeStages: UInt64, visibility: UInt64) {
+    self.afterStages = afterStages
+    self.beforeStages = beforeStages
+    self.visibility = visibility
+  }
+}
+
 /// One recorded command, validated and copied into private storage when it
 /// was encoded (Tarwin.md section 22.5 rule 3: validation happens on private
 /// copies). What it carries is the driver's evidence — the local object
@@ -518,6 +572,8 @@ public struct KMetalRecordedCommand: Equatable {
   public let mipmapGeneration: KMetalRecordedMipmapGeneration?
   /// The frozen video operation; nil for every other command.
   public let videoOperation: KMetalRecordedVideoOperation?
+  /// The frozen barrier; nil for every other command.
+  public let barrier: KMetalRecordedBarrier?
 }
 
 /// Caller-owned storage of one command.
@@ -538,6 +594,7 @@ public struct KMetalCommandSlot {
   internal var bufferTextureCopy: KMetalRecordedBufferTextureCopy?
   internal var mipmapGeneration: KMetalRecordedMipmapGeneration?
   internal var videoOperation: KMetalRecordedVideoOperation?
+  internal var barrier: KMetalRecordedBarrier?
 
   public init() {}
 }
@@ -609,7 +666,8 @@ public struct KMetalCommandBuffer: ~Copyable {
       draw: slot.draw, indexedDraw: slot.indexedDraw,
       indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw,
       textureCopy: slot.textureCopy, bufferTextureCopy: slot.bufferTextureCopy,
-      mipmapGeneration: slot.mipmapGeneration, videoOperation: slot.videoOperation)
+      mipmapGeneration: slot.mipmapGeneration, videoOperation: slot.videoOperation,
+      barrier: slot.barrier)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -630,7 +688,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     textureCopy: KMetalRecordedTextureCopy? = nil,
     bufferTextureCopy: KMetalRecordedBufferTextureCopy? = nil,
     mipmapGeneration: KMetalRecordedMipmapGeneration? = nil,
-    videoOperation: KMetalRecordedVideoOperation? = nil
+    videoOperation: KMetalRecordedVideoOperation? = nil,
+    barrier: KMetalRecordedBarrier? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -648,8 +707,39 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].bufferTextureCopy = bufferTextureCopy
     slots[count].mipmapGeneration = mipmapGeneration
     slots[count].videoOperation = videoOperation
+    slots[count].barrier = barrier
     count += 1
     return nil
+  }
+
+  /// Record execution and memory ordering between `afterStages` and
+  /// `beforeStages` (Tarwin.md sections 22.5 rule 3 and 22.8). Both masks
+  /// must be nonzero and stay inside the API's exact `all` wildcard; unknown
+  /// stage bits inside that wildcard are carried exactly for the family
+  /// backend because it intentionally covers future stages, while visibility
+  /// outside the defined bits is refused. A barrier
+  /// names no memory object of its own, but it is still work of the command
+  /// stream and therefore requires either the render or compute class: the
+  /// work it orders carries the object validation and engine authority. The
+  /// family executor interprets the masks in command order; recording or
+  /// committing the barrier itself moves no work.
+  public mutating func barrier(
+    afterStages: UInt64, beforeStages: UInt64, visibility: UInt64,
+    context: borrowing KMetalContext
+  ) -> KMetalCommandRefusal? {
+    guard !committed else { return .committed }
+    if let refusal = admits(context) { return refusal }
+    guard context.operations & (KMetalOperation.render | KMetalOperation.compute) != 0
+    else { return .missingOperationClass }
+    guard afterStages != 0, beforeStages != 0,
+      afterStages & ~KMetalStage.all == 0, beforeStages & ~KMetalStage.all == 0,
+      visibility & ~KMetalVisibility.mask == 0
+    else { return .invalidBarrier }
+    let ordering = KMetalRecordedBarrier(
+      afterStages: afterStages, beforeStages: beforeStages, visibility: visibility)
+    return record(
+      kind: .barrier, destination: Self.emptyRange(), source: nil, value: 0,
+      barrier: ordering)
   }
 
   /// Record a fill of `bytes` at `offset` of `buffer` with `value`. The
@@ -1363,7 +1453,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
       return true
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
-      .videoDecode, .videoEncode:
+      .videoDecode, .videoEncode, .barrier:
       return false
     }
   }
@@ -1593,6 +1683,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: borrowing KMetalBufferTable
   ) -> Bool {
+    if slot.kind == .barrier { return slot.barrier != nil }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
     if Self.isVideoWork(slot.kind) {
       guard let operation = slot.videoOperation else { return false }
@@ -1656,7 +1747,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       pipeline = slot.indirectIndexedDraw?.pipeline
       render = true
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
-      .videoDecode, .videoEncode:
+      .videoDecode, .videoEncode, .barrier:
       return true
     }
     guard let pipeline,
@@ -1677,6 +1768,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: inout KMetalBufferTable
   ) -> Bool {
+    if slot.kind == .barrier { return slot.barrier != nil }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return true }
     if Self.isVideoWork(slot.kind) {
       guard let operation = slot.videoOperation else { return false }
@@ -1720,6 +1812,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func endBufferUses(
     of slot: KMetalCommandSlot, buffers: inout KMetalBufferTable
   ) {
+    if slot.kind == .barrier { return }
     if slot.kind == .textureCopy || slot.kind == .mipmapGeneration { return }
     if Self.isVideoWork(slot.kind) {
       if let operation = slot.videoOperation { buffers.endUse(operation.bitstream.buffer) }
@@ -1774,7 +1867,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     case .indirectIndexedDraw:
       ticket = slot.indirectIndexedDraw?.pipeline.ticket
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
-      .videoDecode, .videoEncode:
+      .videoDecode, .videoEncode, .barrier:
       return true
     }
     guard let ticket else { return false }

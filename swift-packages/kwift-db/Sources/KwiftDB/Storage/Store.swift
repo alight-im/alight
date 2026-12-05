@@ -221,7 +221,9 @@ public actor Store {
   ///
   /// Versions from memory and all overlapping sorted tables are merged by key
   /// ascending and sequence descending. Only the newest version at the read's
-  /// captured sequence is returned; tombstones are omitted.
+  /// captured sequence is returned; tombstones are omitted. The merge streams
+  /// its sources, so the range's invisible old versions are never materialized
+  /// beside the result array this API inherently returns.
   ///
   /// - Parameters:
   ///   - start: The inclusive lower key bound.
@@ -229,29 +231,8 @@ public actor Store {
   /// - Returns: Visible values in key order.
   /// - Throws: `KwiftDBError` if a relevant table block is corrupt or unreadable.
   public func scan(from start: [UInt8], to end: [UInt8]) throws -> [KeyValue] {
-    try ensureOpen()
-    guard start.lexicographicallyPrecedes(end) else { return [] }
-    let snapshot = manifest.lastSequence
-    var entries = memory.entries(from: start, to: end, at: snapshot)
-    for held in frozen { entries.append(contentsOf: held.memory.entries(from: start, to: end, at: snapshot)) }
-    for table in tables where table.record.overlaps(start, end) {
-      entries.append(contentsOf: try table.entries(from: start, to: end, cache: cache))
-    }
-    entries.sort(by: Self.entryPrecedes)
-
     var result: [KeyValue] = []
-    var index = 0
-    while index < entries.count {
-      let key = entries[index].key
-      var visible: Entry?
-      while index < entries.count && entries[index].key == key {
-        if visible == nil && entries[index].sequence <= snapshot { visible = entries[index] }
-        index += 1
-      }
-      if let visible, case .put(let value) = visible.version {
-        result.append(KeyValue(key: key, value: value))
-      }
-    }
+    try scanEach(from: start, to: end) { result.append($0) }
     return result
   }
 
@@ -262,7 +243,7 @@ public actor Store {
   ///   order is wrong.
   public func verify() throws {
     try ensureOpen()
-    for table in tables { _ = try table.allEntries(cache: cache) }
+    for table in tables { _ = try table.allEntries(cache: scanCache) }
   }
 
   /// Materializes every key in the byte keyspace, used when installing a snapshot.
@@ -380,10 +361,6 @@ public actor Store {
         try FileManager.default.removeItem(at: url)
       }
     } catch { throw KwiftDBError.io("could not remove \(url.path): \(error)") }
-  }
-
-  private static func entryPrecedes(_ lhs: Entry, _ rhs: Entry) -> Bool {
-    lhs.precedes(key: rhs.key, sequence: rhs.sequence)
   }
 
   private static func keyPrecedes(_ lhs: [UInt8], _ rhs: [UInt8]) -> Bool {

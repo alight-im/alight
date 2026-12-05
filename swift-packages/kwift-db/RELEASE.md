@@ -11,6 +11,8 @@
 
 ## Fixed
 
+- Range scans now stream through the same bounded merge as `scanEach` instead of materializing every version in the range before sorting it, and scan/verification block reads use the separate scan cache rather than evicting hot point-read blocks.
+
 - Point reads are no longer CPU-bound on stores of a few hundred MiB: the point-read cache keeps 2,048 blocks (64 MiB) instead of 256 (8 MiB). At 256, nearly every lookup missed and decoded a whole 32 KiB block, which took over half of Cairn's CPU and made its listings take minutes.
 
 ## Added

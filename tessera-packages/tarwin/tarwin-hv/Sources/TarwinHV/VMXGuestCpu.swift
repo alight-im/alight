@@ -95,7 +95,7 @@ public struct VMXGuestControls: Sendable {
   public let timerShift: UInt8
   /// CR0 and CR4 bits VMX operation needs set whatever the guest wrote.
   public let cr0Fixed, cr4Fixed: UInt64
-  public let rdtscp, invpcid: Bool
+  public let rdtscp, invpcid, tscScaling: Bool
 
   private static func adjusted(_ required: UInt64, _ optional: UInt64, _ msr: UInt64) -> UInt32? {
     let allowed = msr >> 32
@@ -116,8 +116,8 @@ public struct VMXGuestControls: Sendable {
       // The guest owns CR3 and INVLPG under EPT; the windows start closed.
       primary & (1 << 2 | 1 << 9 | 1 << 15 | 1 << 16 | 1 << 22) == 0,
       c.primary >> 32 & (1 << 2 | 1 << 22) == 1 << 2 | 1 << 22,
-      // EPT and unrestricted guest; RDTSCP and INVPCID where present.
-      let secondary = Self.adjusted(1 << 1 | 1 << 7, 1 << 3 | 1 << 12, c.secondary),
+      // EPT and unrestricted guest; RDTSCP, INVPCID and TSC scaling where present.
+      let secondary = Self.adjusted(1 << 1 | 1 << 7, 1 << 3 | 1 << 12 | 1 << 25, c.secondary),
       // Load EFER and PAT. The IA-32e bit follows the guest's mode.
       let entry = Self.adjusted(1 << 14 | 1 << 15, 0, c.entry), entry & (1 << 9) == 0,
       c.entry >> 32 & (1 << 9) != 0,
@@ -136,6 +136,7 @@ public struct VMXGuestControls: Sendable {
     cr4Fixed = c.cr4Fixed0
     rdtscp = secondary >> 3 & 1 != 0
     invpcid = secondary >> 12 & 1 != 0
+    tscScaling = secondary >> 25 & 1 != 0
   }
 }
 
@@ -148,9 +149,12 @@ public struct VMXGuestConfiguration: Sendable {
   /// EPT pointer and the physical address of this vCPU's MSR bitmap page.
   public var eptPointer: UInt64
   public var msrBitmap: UInt64
-  /// The TSC's frequency, and the guest TSC value at which the machine's
-  /// paravirtual clock reads zero. Guest TSC is host TSC plus `tscOffset`.
+  /// The guest TSC's frequency, and the guest TSC value at which the
+  /// machine's paravirtual clock reads zero. `hostTscHz` is the host TSC's
+  /// frequency; nil means the two are identical. Guest TSC is scaled host
+  /// TSC plus `tscOffset`.
   public var tscHz: UInt64
+  public var hostTscHz: UInt64?
   public var tscOffset: UInt64
   public var clockOrigin: UInt64
   /// Nanoseconds since 1970 at the clock's zero, for the wall-clock record.
@@ -160,7 +164,7 @@ public struct VMXGuestConfiguration: Sendable {
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, cr4Allowed: UInt64, eptPointer: UInt64,
     msrBitmap: UInt64, tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64,
-    features: X64GuestFeatures = .all
+    hostTscHz: UInt64? = nil, features: X64GuestFeatures = .all
   ) {
     self.features = features
     self.index = index
@@ -170,6 +174,7 @@ public struct VMXGuestConfiguration: Sendable {
     self.eptPointer = eptPointer
     self.msrBitmap = msrBitmap
     self.tscHz = tscHz
+    self.hostTscHz = hostTscHz
     self.tscOffset = tscOffset
     self.clockOrigin = clockOrigin
     self.wallClock = wallClock
@@ -198,6 +203,7 @@ public enum VMXRunOutcome {
 
 private enum Field {
   static let eptPointer: UInt32 = 0x201a, msrBitmap: UInt32 = 0x2004, tscOffset: UInt32 = 0x2010
+  static let tscMultiplier: UInt32 = 0x2032
   static let link: UInt32 = 0x2800, debugControl: UInt32 = 0x2802, pat: UInt32 = 0x2804
   static let efer: UInt32 = 0x2806, pdpte: UInt32 = 0x280a, guestPhysical: UInt32 = 0x2400
   static let pin: UInt32 = 0x4000, primary: UInt32 = 0x4002, exceptions: UInt32 = 0x4004
@@ -258,6 +264,10 @@ public struct VMXGuestCpu {
   private var primary: UInt32
   private var entry: UInt32
   private var efer: UInt64 = 0
+  /// The host-to-guest TSC ratio, nil where the frequencies are identical
+  /// and the processor's scaling control is not needed. Its own offset is
+  /// always zero; `tscOffset` below is the architectural additive offset.
+  private let tscScaling: X64TscScaling?
   private var tscOffset: UInt64
   private var lastTimer: UInt64 = 0
   private var timerStarted = false
@@ -286,10 +296,21 @@ public struct VMXGuestCpu {
     registers: UnsafeMutablePointer<UInt64>, system: UnsafeMutablePointer<UInt64>,
     bitmap: UnsafeMutableRawPointer
   ) {
+    let hostTscHz = configuration.hostTscHz ?? configuration.tscHz
     guard configuration.index >= 0, configuration.index < configuration.cpuCount,
-      configuration.tscHz != 0, configuration.msrBitmap & 0xfff == 0,
+      configuration.tscHz != 0, hostTscHz != 0,
+      configuration.msrBitmap & 0xfff == 0,
       configuration.cr4Allowed & controls.cr4Fixed == 0
     else { return nil }
+    if hostTscHz != configuration.tscHz {
+      guard controls.tscScaling,
+        let scaling = X64TscScaling(
+          hostHz: hostTscHz, guestHz: configuration.tscHz, encoding: .vmx)
+      else { return nil }
+      tscScaling = scaling
+    } else {
+      tscScaling = nil
+    }
     self.controls = controls
     self.configuration = configuration
     self.registers = registers
@@ -441,12 +462,17 @@ public struct VMXGuestCpu {
   public mutating func install<P: VMXProcessor>(_ p: inout P) {
     p.write(Field.pin, UInt64(controls.pin))
     p.write(Field.primary, UInt64(primary))
-    p.write(Field.secondary, UInt64(controls.secondary))
+    p.write(
+      Field.secondary,
+      UInt64(tscScaling == nil ? controls.secondary & ~(1 << 25) : controls.secondary))
     p.write(Field.exitControls, UInt64(controls.exit))
     p.write(Field.entryControls, UInt64(entry))
     p.write(Field.eptPointer, configuration.eptPointer)
     p.write(Field.msrBitmap, configuration.msrBitmap)
     p.write(Field.tscOffset, tscOffset)
+    if let tscScaling {
+      p.write(Field.tscMultiplier, tscScaling.ratio)
+    }
     p.write(Field.link, .max)
     p.write(Field.exceptions, 0)
     // Page-fault error-code mask and match, CR3 target count, and the
@@ -563,7 +589,7 @@ public struct VMXGuestCpu {
     volatile.xcr0 = words[R.xcr0]
     volatile.cr2 = words[R.cr2]
     p.write(Field.dr7, words[R.dr7])
-    tscOffset = words[R.tsc] &- p.timestamp()
+    tscOffset = words[R.tsc] &- scaledHostTsc(p.timestamp())
     p.write(Field.tscOffset, tscOffset)
     // The APIC timer counts from the next run.
     timerStarted = false
@@ -628,7 +654,14 @@ public struct VMXGuestCpu {
 
   // MARK: Time
 
-  private func guestTsc(_ host: UInt64) -> UInt64 { host &+ tscOffset }
+  /// Host TSC scaled into the guest's time base before the architectural
+  /// additive offset. With no scaling control this is exactly the host TSC.
+  private func scaledHostTsc(_ host: UInt64) -> UInt64 {
+    guard let tscScaling else { return host }
+    return tscScaling.guestTsc(atHost: host)
+  }
+
+  private func guestTsc(_ host: UInt64) -> UInt64 { scaledHostTsc(host) &+ tscOffset }
 
   private mutating func advanceTimer(_ now: UInt64, _ bus: inout X64ApicBus) {
     if !timerStarted {
@@ -643,11 +676,16 @@ public struct VMXGuestCpu {
 
   /// The host TSC value at which this vCPU's APIC timer next fires, nil
   /// when it is not counting. A blocked vCPU's thread sleeps until then.
-  public func timerDeadline(bus: X64ApicBus) -> UInt64? {
+  /// `now` is the host timestamp counter at the caller; TSC-deadline
+  /// conversion through a scaling ratio is exact relative to that point.
+  public func timerDeadline(bus: X64ApicBus, atHost now: UInt64) -> UInt64? {
     let timer = bus.apics[configuration.index].timer
     guard !timer.masked else { return nil }
     if timer.mode == .tscDeadline {
-      return timer.deadlineArmed ? timer.tscDeadline &- tscOffset : nil
+      guard timer.deadlineArmed else { return nil }
+      let scaledDeadline = timer.tscDeadline &- tscOffset
+      guard let tscScaling else { return scaledDeadline }
+      return tscScaling.hostDeadline(forGuest: scaledDeadline, now: now)
     }
     guard timer.currentCount != 0 else { return nil }
     return lastTimer &+ (UInt64(timer.currentCount) * timer.divisor) << Self.busShift
@@ -796,7 +834,7 @@ public struct VMXGuestCpu {
     let cpu = configuration.index
     switch index {
     case 0x10:
-      tscOffset = value &- p.timestamp()
+      tscOffset = value &- scaledHostTsc(p.timestamp())
       p.write(Field.tscOffset, tscOffset)
       return true
     case X64LocalApicRegisters.baseMsr: return bus.access(cpu: cpu) { $0.writeBase(value) }
@@ -1183,7 +1221,7 @@ public struct VMXGuestCpu {
       advanceTimer(now, &bus)
       deliver(&p, &bus)
       var ticks = slice - used
-      if let deadline = timerDeadline(bus: bus) {
+      if let deadline = timerDeadline(bus: bus, atHost: now) {
         ticks = min(ticks, deadline > now ? deadline - now : 1)
       }
       p.write(Field.timer, min(max(ticks >> UInt64(controls.timerShift), 1), 0xffff_ffff))

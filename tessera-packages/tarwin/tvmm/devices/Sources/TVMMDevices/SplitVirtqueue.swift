@@ -310,9 +310,11 @@ public struct SplitVirtqueue: Equatable, Sendable {
 
   /// Publish a batch of used-ring entries atomically at the ring's index:
   /// every entry is in memory before the used index moves, so a driver never
-  /// observes a proper prefix as completed work. This is required where one
-  /// device operation consumes several buffers, most visibly mergeable
-  /// virtio-net receive packets.
+  /// observes a proper prefix as completed work. A thrown error always means
+  /// the index never moved; once the batch is published the answer is at
+  /// worst a conservative interrupt, never a post-publication failure. This
+  /// is required where one device operation consumes several buffers, most
+  /// visibly mergeable virtio-net receive packets.
   @discardableResult
   public mutating func completeAll(
     _ completions: [(chain: VirtioDescriptorChain, bytesWritten: UInt64)],
@@ -326,17 +328,34 @@ public struct SplitVirtqueue: Equatable, Sendable {
     }
     let oldIndex = nextUsedIndex
     var newIndex = oldIndex
+    for _ in completions { newIndex &+= 1 }
+    // Interrupt evidence is fallible memory. Read it once before the first
+    // publication write so a permanently unreadable ring control byte fails
+    // while the batch is still unpublished and retryable. The answering read
+    // nevertheless happens after the used index moves, as virtio's event
+    // suppression race requires; if that read fails the publication has
+    // already happened, so the only ownership-exact answer is the conservative
+    // interrupt rather than an error a caller could mistake for unpublished
+    // work. Spurious interrupts are always permitted.
+    _ = try interruptNeeded(
+      newIndex: newIndex, oldIndex: oldIndex, layout: layout,
+      memory: memory, features: features)
+    var elementIndex = oldIndex
     for completion in completions {
       let element = bytesLE32(UInt32(completion.chain.head))
         + bytesLE32(UInt32(completion.bytesWritten))
-      try memory.writeBytes(at: layout.usedRingAddress(Int(newIndex)), bytes: element)
-      newIndex &+= 1
+      try memory.writeBytes(at: layout.usedRingAddress(Int(elementIndex)), bytes: element)
+      elementIndex &+= 1
     }
     try memory.writeUInt16(at: layout.usedIndexAddress, value: newIndex)
     nextUsedIndex = newIndex
-    return try interruptNeeded(
-      newIndex: newIndex, oldIndex: oldIndex, layout: layout,
-      memory: memory, features: features)
+    do {
+      return try interruptNeeded(
+        newIndex: newIndex, oldIndex: oldIndex, layout: layout,
+        memory: memory, features: features)
+    } catch {
+      return true
+    }
   }
 
   /// Publish a used-ring entry for a popped chain and answer whether the

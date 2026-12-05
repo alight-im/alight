@@ -21,6 +21,7 @@ public struct PS2HIDTransport: HIDTransport {
     case .mouse: return PS2MouseFormat.descriptor
     case .synapticsTouchpad(let info): return PS2TouchpadFormat.descriptor(info)
     case .elantechTouchpad(let info): return PS2ElantechFormat.descriptor(info)
+    case .cypressTouchpad(let info): return PS2CypressFormat.descriptor(info)
     }
   }
   public var reportDescriptorLength: Int { descriptor.count }
@@ -76,6 +77,7 @@ public struct PS2HIDDriver: ~Copyable {
   private var mouse: PS2MouseDecoder
   private var touchpad: PS2SynapticsDecoder?
   private var elantech: PS2ElantechDecoder?
+  private var cypress: PS2CypressDecoder?
 
   /// The ACPI identities of the controller's two device nodes.
   public static let keyboardHardwareIDs = ["PNP0303", "PNP030B"]
@@ -105,6 +107,9 @@ public struct PS2HIDDriver: ~Copyable {
     if case .elantechTouchpad(let info) = kind {
       elantech = PS2ElantechDecoder(info: info)
     }
+    if case .cypressTouchpad(let info) = kind {
+      cypress = PS2CypressDecoder(info: info)
+    }
     self.device = device
   }
 
@@ -118,6 +123,7 @@ public struct PS2HIDDriver: ~Copyable {
     case .mouse: event = mouse.accept(byte)
     case .synapticsTouchpad: event = touchpad?.accept(byte)
     case .elantechTouchpad: event = elantech?.accept(byte)
+    case .cypressTouchpad: event = cypress?.accept(byte)
     }
     switch event {
     case nil: return .success(.absorbed)
@@ -132,6 +138,9 @@ public struct PS2HIDDriver: ~Copyable {
         outcome = deliver(bytes, timestampNanoseconds)
       }
       if case .elantechTouchpad = kind, case .report(let bytes)? = elantech?.releaseAll() {
+        outcome = deliver(bytes, timestampNanoseconds)
+      }
+      if case .cypressTouchpad = kind, case .report(let bytes)? = cypress?.releaseAll() {
         outcome = deliver(bytes, timestampNanoseconds)
       }
       switch controller.replugged(port) {
@@ -153,6 +162,10 @@ public struct PS2HIDDriver: ~Copyable {
       return deliver(bytes, timestampNanoseconds)
     }
     elantech?.resynchronize()
+    if case .report(let bytes)? = cypress?.releaseAll() {
+      return deliver(bytes, timestampNanoseconds)
+    }
+    cypress?.resynchronize()
     guard case .report(let bytes)? = keyboard.releaseAll() else { return .absorbed }
     return deliver(bytes, timestampNanoseconds)
   }

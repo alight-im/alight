@@ -157,12 +157,27 @@ func targetFeatureClosureMatches(_ descriptor: UnsafeRawBufferPointer, machine: 
   }
   guard pos == modifierEnd, Int(reader.u16(countAt)) == expected else { return false }
 
+  // Copy into immutable bindings before capturing: a nested function's
+  // capture of an outer `var` boxes it on the heap, and the freestanding
+  // loader allocates nothing.
+  let modifierFeatures0 = extra0
+  let modifierFeatures1 = extra1
+  let modifierFeatures2 = extra2
+  let modifierFeatures3 = extra3
   func inBaseOrModifier(_ feature: Range<Int>) -> Bool {
     if featureListContains(base.features, feature, bytes: descriptor) { return true }
-    if let extra0, featureListContains(extra0, feature, bytes: descriptor) { return true }
-    if let extra1, featureListContains(extra1, feature, bytes: descriptor) { return true }
-    if let extra2, featureListContains(extra2, feature, bytes: descriptor) { return true }
-    if let extra3, featureListContains(extra3, feature, bytes: descriptor) { return true }
+    if let modifierFeatures0, featureListContains(modifierFeatures0, feature, bytes: descriptor) {
+      return true
+    }
+    if let modifierFeatures1, featureListContains(modifierFeatures1, feature, bytes: descriptor) {
+      return true
+    }
+    if let modifierFeatures2, featureListContains(modifierFeatures2, feature, bytes: descriptor) {
+      return true
+    }
+    if let modifierFeatures3, featureListContains(modifierFeatures3, feature, bytes: descriptor) {
+      return true
+    }
     return false
   }
   for _ in 0..<expected {

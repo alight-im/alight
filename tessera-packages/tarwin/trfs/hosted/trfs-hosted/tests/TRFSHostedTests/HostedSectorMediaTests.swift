@@ -1,5 +1,8 @@
+import TRFS
 import TarwinBlockHosted
 import TarwinDevice
+import TarwinFsWire
+import TarwinIPC
 import TarwinReadOnlyFS
 import XCTest
 
@@ -69,7 +72,8 @@ final class HostedSectorMediaTests: XCTestCase {
   /// that the independent format layout requires; every other root and data
   /// byte is the zero state of the fresh hosted image.
   private func writeEmptyFat12(
-    to media: inout SectorVolumeMedia<HostedBlockSectorMedia>, at: UInt64 = 0
+    to media: inout SectorVolumeMedia<HostedBlockSectorMedia>, at: UInt64 = 0,
+    totalSectors: Int = 100
   ) {
     func put(_ bytes: inout [UInt8], _ at: Int, _ value: Int, _ count: Int) {
       for index in 0..<count {
@@ -85,7 +89,7 @@ final class HostedSectorMediaTests: XCTestCase {
     put(&boot, 14, 1, 2)
     boot[16] = 1
     put(&boot, 17, 16, 2)
-    put(&boot, 19, 100, 2)
+    put(&boot, 19, totalSectors, 2)
     boot[21] = 0xf8
     put(&boot, 22, 1, 2)
     boot[510] = 0x55
@@ -138,6 +142,42 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertTrue(media.write(at: 0, bytes: sector))
   }
 
+  private func requestStatistics<H>(
+    server: inout FsRequestServer<H>, kernel: inout FsRingSession, shares: inout Shares
+  ) -> FsVolumeStatistics? {
+    let pending = kernel.submit(
+      .statFileSystem, node: VolumeNode(volume: 9, node: 1),
+      other: VolumeNode(volume: 0, node: 0), offset: 0,
+      input: 0, inputBytes: 0, output: 2, outputBytes: 64,
+      resolveShare: { id in
+        FsShare(volume: 9, id: id, backing: 10, offset: id * 100, length: 64, writable: true)
+      })
+    guard case .ring(.transferred) = pending else {
+      XCTFail("the statistics request did not reach the ring")
+      return nil
+    }
+    guard server.step(shares: &shares, signalSpace: {}, signalReply: {}) == .replied,
+      kernel.poll(signalSpace: {}, revoke: { _ in false }, deliver: { _, _ in }) == .retiring
+    else {
+      XCTFail("the removable server did not answer statistics")
+      return nil
+    }
+    var status: FsStatus?
+    var produced: UInt32 = 0
+    guard kernel.poll(
+      signalSpace: {}, revoke: { _ in true },
+      deliver: { _, reply in
+        status = reply.status
+        produced = reply.produced
+      }) == .completed,
+      status == .ok, produced == 64
+    else {
+      XCTFail("the statistics completion did not retire")
+      return nil
+    }
+    return FsVolumeStatistics(bytes: shares.output)
+  }
+
   func testAutomaticServerMountsTheFATPartitionOfAnMBRHostedImage() throws {
     let path = dir + "/partitioned-fat.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
@@ -162,6 +202,70 @@ final class HostedSectorMediaTests: XCTestCase {
       return
     }
     XCTAssertEqual(mounted.format, .fat)
+  }
+
+  func testExactVolumeMountSelectsTheSecondMBRPartition() throws {
+    let path = dir + "/two-partitions.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 32)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media, at: 4096, totalSectors: 100)
+    writeEmptyFat12(to: &media, at: 15 * 4096, totalSectors: 80)
+    writeMBR(to: &media, entries: [(0x0b, 1, 13), (0x0c, 15, 13)])
+
+    let probed = HostedRemovableProbe.volumes(device: device)
+    XCTAssertEqual(probed.map(\.format), [.fat, .fat])
+    XCTAssertEqual(probed.map(\.range.source), [.mbr(1), .mbr(2)])
+    let second = try XCTUnwrap(probed.last)
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 8)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var kernel = FsRingSession(
+      volume: 9, epoch: 17, slots: slots,
+      requests: mapping.endpoint(completion: false, producer: true)!,
+      replies: mapping.endpoint(completion: true, producer: false)!)!
+    var shares = Shares()
+    guard let mounted = HostedRemovableServer.mount(
+      device: device, volume: second, epoch: 17,
+      requests: mapping.endpoint(completion: false, producer: false)!,
+      replies: mapping.endpoint(completion: true, producer: true)!)
+    else {
+      XCTFail("an exact valid second partition did not mount")
+      return
+    }
+
+    var statistics: FsVolumeStatistics?
+    switch mounted {
+    case .fat(var server):
+      statistics = requestStatistics(server: &server, kernel: &kernel, shares: &shares)
+    case .exFat(var server):
+      statistics = requestStatistics(server: &server, kernel: &kernel, shares: &shares)
+    }
+    XCTAssertEqual(statistics?.totalBlocks, 77)
+  }
+
+  func testExactVolumeMountRefusesAChangedIdentity() throws {
+    let path = dir + "/identity-partition.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 16)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media, at: 4096)
+    writeMBR(to: &media, entries: [(0x0b, 1, 13)])
+    let probed = try XCTUnwrap(HostedRemovableProbe.volumes(device: device).first)
+    let wrongFormat = HostedRemovableVolume(range: probed.range, format: .exFat)
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    let requests = mapping.endpoint(completion: false, producer: false)!
+    let replies = mapping.endpoint(completion: true, producer: true)!
+    if case .some = HostedRemovableServer.mount(
+      device: device, volume: wrongFormat, epoch: 17, requests: requests, replies: replies)
+    {
+      XCTFail("a changed file-system identity mounted")
+    }
   }
 
   func testAutomaticServerDoesNotFallThroughAMalformedMBRToWholeMediaBytes() throws {

@@ -53,6 +53,26 @@ run_swiftq() {
     fi
 }
 
+# Some integration scripts invoke `swift` literally. Materialize one
+# temporary command of that name which makes every such invocation an
+# explicit machine-wide queue job without changing the script under test.
+# The queue must receive the host command's original path: naming merely
+# `swift` would resolve back to this shim through the prepended PATH.
+write_swift_queue_shim() {
+    shim_directory=$1
+    TARWIN_SWIFT_QUEUE_HOST=$(command -v swift 2>/dev/null) || return 1
+    export TARWIN_SWIFT_QUEUE_HOST
+    mkdir -p "$shim_directory"
+    printf '%s\n' \
+        '#!/bin/sh' \
+        'if [ -n "${TARWIN_SWIFTQ:-}" ]; then' \
+        '    exec "$TARWIN_SWIFTQ" run "$TARWIN_SWIFT_QUEUE_HOST" "$@"' \
+        'else' \
+        '    exec swiftq run "$TARWIN_SWIFT_QUEUE_HOST" "$@"' \
+        'fi' >"$shim_directory/swift"
+    chmod +x "$shim_directory/swift"
+}
+
 # LLVM's inspection and object tools are machine-local harness equipment.
 # Xcode keeps some of them out of PATH and Homebrew's LLVM formula does not
 # link every one into PATH either. Discover both forms without naming a
@@ -1185,7 +1205,7 @@ if have_swiftq; then
     # reference it prepares. run.sh invokes `swift test` literally, so a
     # shim routes that compile through the machine-wide queue exactly as
     # the direct invocations above do.
-    if have python3; then
+    if have python3 && have swift; then
         xref_pin=$(sed -n "s/.*pip.*-q install '\(cryptography[^']*\)'.*/\1/p" \
             "$root/trfs/external-reference/run.sh" | head -n 1)
         xref_venv=$out/xref-venv
@@ -1196,20 +1216,71 @@ if have_swiftq; then
         fi
         if [ -n "$xref_ready" ]; then
             xref_shim=$out/xref-swift-shim
-            mkdir -p "$xref_shim"
-            if [ -n "${TARWIN_SWIFTQ:-}" ]; then
-                printf '%s\n' '#!/bin/sh' "exec \"$TARWIN_SWIFTQ\" run swift \"\$@\"" >"$xref_shim/swift"
-            else
-                printf '%s\n' '#!/bin/sh' 'exec swiftq run swift "$@"' >"$xref_shim/swift"
-            fi
-            chmod +x "$xref_shim/swift"
+            write_swift_queue_shim "$xref_shim"
             ( export TRFS_XREF_VENV="$xref_venv" PATH="$xref_shim:$PATH"
               run_script "$root/trfs/external-reference/run.sh" )
         else
             echo "TRFS external-reference conformance: not run on this host (python3 cannot prepare the pinned cryptography reference of run.sh)" >&2
         fi
     else
-        echo "TRFS external-reference conformance: not run on this host (python3 is not on PATH)" >&2
+        echo "TRFS external-reference conformance: not run on this host (python3 or swift is not on PATH)" >&2
+    fi
+
+    # Hardware-validated Linux guest integration: the reference VMM boots a
+    # real Linux kernel through the host's KVM, exercises the KVM call gate
+    # and, where nested VMX is available, boots the same guest on Tarwin's
+    # own Intel run path. This is the hardware user-mode virtualization half
+    # beside the portable tvmm host suites above. The runner invokes
+    # `swift test` literally, so the same temporary command shim routes that
+    # compile and test through the machine-wide queue. Linux distribution
+    # kernels are often readable only by root, so mirror the runner's kernel
+    # discovery here and report missing harness evidence rather than turning
+    # an unreadable host boot image into a VMM failure.
+    kvm_guest_ready=
+    if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] &&
+        [ -r /dev/kvm ] && [ -w /dev/kvm ] && have swift && have nice; then
+        kvm_guest_ready=yes
+    fi
+    if [ -n "$kvm_guest_ready" ]; then
+        if [ -n "${TVMM_LINUX_INITRD:-}" ]; then
+            if [ ! -r "$TVMM_LINUX_INITRD" ]; then
+                kvm_guest_ready=
+            fi
+        else
+            for kvm_guest_tool in busybox cpio gzip; do
+                if ! have "$kvm_guest_tool"; then
+                    kvm_guest_ready=
+                fi
+            done
+        fi
+    fi
+    kvm_guest_kernel=
+    if [ -n "$kvm_guest_ready" ]; then
+        if [ -n "${TVMM_LINUX_KERNEL:-}" ]; then
+            if [ -r "$TVMM_LINUX_KERNEL" ]; then
+                kvm_guest_kernel=yes
+            fi
+        else
+            for kvm_guest_candidate in "/boot/vmlinuz-$(uname -r)" /boot/vmlinuz; do
+                if [ -r "$kvm_guest_candidate" ]; then
+                    kvm_guest_kernel=yes
+                    break
+                fi
+                if [ -f "$kvm_guest_candidate" ] && have sudo && sudo -n true 2>/dev/null; then
+                    kvm_guest_kernel=yes
+                    break
+                fi
+            done
+        fi
+    fi
+    if [ -n "$kvm_guest_ready" ] && [ -n "$kvm_guest_kernel" ]; then
+        kvm_guest_shim=$out/kvm-guest-swift-shim
+        write_swift_queue_shim "$kvm_guest_shim"
+        kvm_guest_work=${TVMM_KVM_WORK:-$out/tvmm-kvm-tests}
+        ( export TVMM_KVM_WORK="$kvm_guest_work" PATH="$kvm_guest_shim:$PATH"
+          run_script "$root/tvmm/tests/linux-guest/run-kvm-tests.sh" )
+    else
+        echo "hardware-validated Linux guest integration: not run on this host (requires Linux x86-64 with a writable /dev/kvm, a readable or TVMM_LINUX_KERNEL-named guest kernel, swift and nice, plus busybox, cpio and gzip unless TVMM_LINUX_INITRD is set)" >&2
     fi
 else
     echo "host SwiftPM and release packaging integration: not run on this host (the swiftq compile queue is not available)" >&2

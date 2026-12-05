@@ -252,14 +252,18 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// Kernel memory held by one occupied lifecycle process registration: its
   /// fixed record, the footprint-report and teardown-completion index nodes
   /// reserved for the same process, the memory-pressure record and victim
-  /// membership capacity admission reserves for it, and the fixed task-space
-  /// object registration lifecycle is admitting. The slabs are caller-pinned,
-  /// but an occupied registration is still kernel memory held on that
-  /// process's behalf and therefore consumes its job memory ceiling (Tarwin
-  /// §13.13). Victim capacity belongs to the registration even before the
-  /// process is jetsam-eligible: its band can narrow later, and the index is
-  /// constructed with one slot for every pressure record precisely so that
-  /// transition cannot exhaust membership storage.
+  /// membership capacity admission reserves for it, the policy-projection
+  /// capacity reserved for its scheduler/I/O publication, and the fixed
+  /// task-space object registration lifecycle is admitting. The slabs are
+  /// caller-pinned, but an occupied registration is still kernel memory held
+  /// on that process's behalf and therefore consumes its job memory ceiling
+  /// (Tarwin §13.13). Victim capacity belongs to the registration even before
+  /// the process is jetsam-eligible: its band can narrow later, and the index
+  /// is constructed with one slot for every pressure record precisely so that
+  /// transition cannot exhaust membership storage. Policy-projection capacity
+  /// is the same sort of reservation: the projection contract requires one
+  /// record of capacity for every lifecycle record, so admission reserves the
+  /// slot from which its first standing publication is made.
   public static var occupiedProcessMemory: UInt64 {
     @_semantics("tarwin.context.any")
     get {
@@ -267,7 +271,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
         MemoryLayout<LifecycleProcessRecord>.stride
           + 2 * MemoryLayout<LifecycleAddressNode>.stride
           + MemoryLayout<PressureProcessRecord>.stride
-          + MemoryLayout<PressureVictimSlot>.stride)
+          + MemoryLayout<PressureVictimSlot>.stride
+          + MemoryLayout<LifecyclePolicyProjectionRecord>.stride)
         + occupiedTaskProcessMemory
     }
   }

@@ -111,14 +111,20 @@ final class KMetalCaptureTests: XCTestCase {
           pipeline: renderPipeline, primitive: .triangle,
           indirectBuffer: arguments, indirectOffset: 0x20,
           context: context, buffers: buffers, pipelines: pipelines))
+      XCTAssertNil(
+        batch.barrier(
+          afterStages: KMetalStage.vertex, beforeStages: KMetalStage.fragment,
+          visibility: KMetalVisibility.device | KMetalVisibility.resourceAlias,
+          context: context))
       XCTAssertTrue(batch.commit(context: context, buffers: &buffers, pipelines: &pipelines))
 
       XCTAssertNil(capture.record(batch: batch, capture: session, context: context))
-      XCTAssertEqual(capture.recordCount(session), 3)
+      XCTAssertEqual(capture.recordCount(session), 4)
       guard
         let first = capture.record(session, at: 0),
         let second = capture.record(session, at: 1),
-        let third = capture.record(session, at: 2)
+        let third = capture.record(session, at: 2),
+        let fourth = capture.record(session, at: 3)
       else { return XCTFail("records missing") }
       XCTAssertEqual(first.kind, .command)
       XCTAssertEqual(first.batch, 1)
@@ -141,7 +147,15 @@ final class KMetalCaptureTests: XCTestCase {
       XCTAssertEqual(third.recordedCommand?.indirectDraw?.arguments.offset, 0x20)
       XCTAssertEqual(third.recordedCommand?.indirectDraw?.arguments.bytes, 16)
       XCTAssertEqual(third.recordedCommand?.indirectDraw?.pipeline.ticket, renderPipeline)
-      XCTAssertNil(capture.record(session, at: 3))
+      XCTAssertEqual(fourth.batch, 1)
+      XCTAssertEqual(fourth.command, 3)
+      XCTAssertEqual(fourth.recordedCommand?.kind, .barrier)
+      XCTAssertEqual(fourth.recordedCommand?.barrier?.afterStages, KMetalStage.vertex)
+      XCTAssertEqual(fourth.recordedCommand?.barrier?.beforeStages, KMetalStage.fragment)
+      XCTAssertEqual(
+        fourth.recordedCommand?.barrier?.visibility,
+        KMetalVisibility.device | KMetalVisibility.resourceAlias)
+      XCTAssertNil(capture.record(session, at: 4))
       XCTAssertEqual(capture.facts(of: session)?.batches, 1)
       XCTAssertEqual(capture.facts(of: session)?.saturated, false)
     }

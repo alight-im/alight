@@ -211,6 +211,10 @@ private var pressureRecordCharge: UInt64 {
   UInt64(MemoryLayout<PressureProcessRecord>.stride + MemoryLayout<PressureVictimSlot>.stride)
 }
 
+private var policyProjectionCharge: UInt64 {
+  UInt64(MemoryLayout<LifecyclePolicyProjectionRecord>.stride)
+}
+
 private var taskProcessCharge: UInt64 {
   UInt64(
     MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
@@ -218,7 +222,7 @@ private var taskProcessCharge: UInt64 {
 }
 
 private var processRegistrationCharge: UInt64 {
-  lifecycleRecordCharge + pressureRecordCharge + taskProcessCharge
+  lifecycleRecordCharge + pressureRecordCharge + policyProjectionCharge + taskProcessCharge
 }
 
 private func backingStorageCharge(threadCapacity: Int, handleCapacity: Int) -> UInt64 {

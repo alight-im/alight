@@ -43,9 +43,20 @@ hardware that is not HID is translated to HID).
   Firmware with jumpy one-finger starts has its first two noisy reports
   dropped, debounce packets are ignored, and the broken version-3 module
   whose sample query marks absolute mode unusable remains a plain mouse.
-  Embedded trackpoint packets are not contacts. A broken packet
-  resynchronizes the decoder, and sleep or a device reset first reports
-  every contact and button up.
+  Embedded trackpoint packets are not contacts. Cypress touchpads are
+  detected by the signature of their four-nibble extension-command
+  identity query. Their firmware version decides whether the metrics
+  answer can be trusted, geometry and pressure limits come from that
+  answer or the common surface's defaults, absolute mode with pressure is
+  selected and checked against the firmware's status answer, and the
+  variable-length one- or two-position packets become a two-contact
+  precision touchpad whose contact identities track nearest positions.
+  The firmware's finger count is reported even when the packet carries
+  fewer independent positions; a zero header is the one-byte release
+  packet, a multi-finger tap in a button zone is not a wired click, and a
+  header with the forbidden absolute-mode bit resynchronizes the decoder.
+  A broken packet resynchronizes the decoder, and sleep or a device reset
+  first reports every contact and button up.
 - A device that announces itself again (plugged in, or reset by a brown-out)
   is brought up again; held keys are released and lights put back. When it
   is no longer the same kind, `received` says `.replaced`.
@@ -71,9 +82,10 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: other vendor touchpad protocols (ALPS, Cypress and their
+Not implemented: other vendor touchpad protocols (ALPS and its
 pass-through devices; such touchpads work as plain mice), and the
-Synaptics or Elantech pass-through pointing stick as a second device.
+Synaptics, Cypress or Elantech pass-through pointing stick as a second
+device.
 
 ## Tests
 

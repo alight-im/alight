@@ -76,7 +76,7 @@ private final class Guest {
   let storage: UnsafeMutablePointer<UInt64>
   let bitmaps: UnsafeMutableRawPointer
 
-  init(cpuCount: Int = 1) throws {
+  init(cpuCount: Int = 1, hostTscHz: UInt64? = nil) throws {
     processor = Processor(replay: replay)
     let all: UInt64 = 0xffff_ffff_0000_0000
     let controls = try #require(
@@ -96,7 +96,8 @@ private final class Guest {
       let configuration = VMXGuestConfiguration(
         index: index, cpuCount: cpuCount, physicalBits: 40,
         cr4Allowed: 1 << 5 | 1 << 7 | 1 << 9 | 1 << 18, eptPointer: 0x8000 | 0x1e,
-        msrBitmap: 0x9000, tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0)
+        msrBitmap: 0x9000, tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0,
+        hostTscHz: hostTscHz)
       var cpu = try #require(
         VMXGuestCpu(
           controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
@@ -262,7 +263,7 @@ private final class Guest {
   #expect(armed.timer <= 100_000 >> 5 && armed.timer > 0)
   #expect(armed.event >> 31 & 1 == 0)
   #expect(fired.event == 1 << 31 | 0xec)
-  #expect(guest.cpus[0].timerDeadline(bus: guest.bus) == nil)
+  #expect(guest.cpus[0].timerDeadline(bus: guest.bus, atHost: guest.replay.tsc) == nil)
 }
 
 @Test func vmxEnablingPagingWithLongModeEnabledEntersLongMode() throws {
@@ -380,8 +381,83 @@ private final class Guest {
   #expect(controls(secondary: all & ~(1 << 39)) == nil)
   #expect(controls(secondary: all & ~(1 << 33)) == nil)
   #expect(controls(pin: all & ~(1 << 38)) == nil)
-  // Optional instructions are enabled only where the processor has them.
+  // Optional instructions and TSC scaling are enabled only where the processor has them.
   #expect(controls(secondary: all & ~(1 << 35))?.rdtscp == false)
+  #expect(controls()?.tscScaling == true)
+  #expect(controls(secondary: all & ~(1 << 57))?.tscScaling == false)
+}
+
+@Test func vmxTscScalingUsesTheMultiplierForReadsWritesAndDeadlines() throws {
+  // Identical frequencies do not spend the processor's scaling control.
+  let identity = try Guest()
+  #expect(identity.replay.fields[0x2032] == nil)
+  #expect((identity.replay.fields[0x401e] ?? 0) >> 25 & 1 == 0)
+
+  let guest = try Guest(hostTscHz: 4_000_000_000)
+  // host:guest 2:1 is the exact 16.48 fixed-point multiplier 0.5.
+  #expect(guest.replay.fields[0x2032] == UInt64(1) << 47)
+  #expect((guest.replay.fields[0x401e] ?? 0) >> 25 & 1 == 1)
+
+  // RDMSR TSC reads scaled host time. The replay processor advances the
+  // host counter by one hundred ticks on the entry that takes the exit.
+  guest.replay.script.append { replay, r in
+    r[2] = 0x10
+    replay.stop(31)
+  }
+  guest.replay.script.append { replay, _ in replay.stop(2) }
+  #expect(try guest.exit().reason == .shutdown)
+  #expect(guest.registers()[0] == 500_050)
+  #expect(guest.registers()[3] == 0)
+
+  // WRMSR TSC chooses the additive offset against scaled host time, so a
+  // later read continues from the guest value the write established.
+  guest.wrmsr(0x10, 2_000_000)
+  guest.replay.script.append { replay, r in
+    r[2] = 0x10
+    replay.stop(31)
+  }
+  guest.replay.script.append { replay, _ in replay.stop(2) }
+  #expect(try guest.exit().reason == .shutdown)
+  #expect(guest.replay.fields[0x2010] == 1_499_850)
+  #expect(guest.registers()[0] == 2_000_050)
+
+  // A TSC-deadline in guest time is inverted through the same ratio for
+  // the host preemption timer: twice the host frequency means twice the
+  // host ticks for the same guest distance.
+  let programmed = guest.bus.access(cpu: 0) { apic in
+    apic.writeBase(X64LocalApicRegisters.defaultBase | 1 << 8 | 1 << 10 | 1 << 11)
+      && apic.writeMsr(0x80f, value: 0x1ff) == .done
+      && apic.writeMsr(0x832, value: 0xec | 2 << 17) == .done
+  }
+  #expect(programmed)
+  guest.bus.access(cpu: 0) { $0.writeTscDeadline(2_100_000) }
+  #expect(guest.cpus[0].timerDeadline(bus: guest.bus, atHost: 1_000_000) == 1_200_300)
+}
+
+@Test func vmxRejectsAScaledTscTheProcessorCannotScale() throws {
+  let all: UInt64 = 0xffff_ffff_0000_0000
+  let controls = try #require(
+    VMXGuestControls(
+      VMXCapabilities(
+        basic: 1 << 55 | 6 << 50 | 7, pin: all, primary: all,
+        secondary: all & ~(UInt64(1) << 57), entry: all, exit: all, misc: 5,
+        cr0Fixed0: 1 << 5, cr4Fixed0: 1 << 13)))
+  let storage = UnsafeMutablePointer<UInt64>.allocate(capacity: 40)
+  let bitmap = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer {
+    storage.deallocate()
+    bitmap.deallocate()
+  }
+  storage.initialize(repeating: 0, count: 40)
+  X64SystemRegisters.reset(into: UnsafeMutableBufferPointer(start: storage + 16, count: 24))
+  let configuration = VMXGuestConfiguration(
+    index: 0, cpuCount: 1, physicalBits: 40, cr4Allowed: 0, eptPointer: 0x8000,
+    msrBitmap: 0x9000, tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0,
+    wallClock: 0, hostTscHz: 4_000_000_000)
+  #expect(
+    VMXGuestCpu(
+      controls: controls, configuration: configuration, apicIdentifier: 0,
+      registers: storage, system: storage + 16, bitmap: bitmap) == nil)
 }
 
 @Test func x64GuestWalkFollowsFourLevelTablesAndLargePages() {
