@@ -31,7 +31,7 @@ private let known: Set<String> = []
   // Bit 1 of the identifier's high word flipped on the first of two reads:
   // both complete under the identifiers their records carry.
   let input = fuzzBytes(
-    hex: "0000000000000000000000000000000000000000004e30082301013008230107")!
+    hex: "000000000000000000000000000000000000000000004e30082301013008230107")!
   let evaluation = NvmeControllerFuzz.evaluate(input)
   #expect(evaluation.failures.isEmpty, "\(evaluation.failures.sorted())")
   #expect(evaluation.edges.contains("completion:ok"))

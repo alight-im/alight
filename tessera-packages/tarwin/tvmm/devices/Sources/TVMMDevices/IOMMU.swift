@@ -73,19 +73,49 @@ public struct VirtioIOMMUResvMem: Equatable, Sendable {
   }
 
   /// Property bytes including the 4-byte property header: type in bits
-  /// 0-11 of the first le16, length covering only the value.
+  /// 0-11 of the first le16, length covering only the 20 value bytes.
   public var propertyBytes: [UInt8] {
-    bytesLE16(VirtioIOMMUProbePropertyType.resvMem) + bytesLE16(16)
+    bytesLE16(VirtioIOMMUProbePropertyType.resvMem) + bytesLE16(20)
       + [subtype, 0, 0, 0] + bytesLE64(start) + bytesLE64(end)
   }
 
-  public static let propertyByteCount = 4 + 16
+  public static let propertyByteCount = 4 + 20
+}
+
+/// Canonical endpoint property lists are bounded by one probe window,
+/// sorted, non-overlapping and carry at most one MSI doorbell region.
+/// Canonicalization is device-visible: a guest can rely on the ordering
+/// and the device never publishes incoherent host facts as a successful
+/// probe or admits endpoints with incompatible facts into one domain.
+public func canonicalVirtioIOMMUReservedMemory(
+  _ input: [VirtioIOMMUResvMem], probeSize: UInt32
+) -> [VirtioIOMMUResvMem]? {
+  guard probeSize >= UInt32(VirtioIOMMUResvMem.propertyByteCount),
+    input.count <= Int(probeSize) / VirtioIOMMUResvMem.propertyByteCount
+  else { return nil }
+  for region in input where region.subtype > VirtioIOMMUResvMemSubtype.msi || region.start > region.end {
+    return nil
+  }
+  let sorted = input.sorted { ($0.start, $0.end, $0.subtype) < ($1.start, $1.end, $1.subtype) }
+  var sawMSI = false
+  var previous: VirtioIOMMUResvMem?
+  for region in sorted {
+    if region.subtype == VirtioIOMMUResvMemSubtype.msi {
+      guard !sawMSI else { return nil }
+      sawMSI = true
+    }
+    if let previous, region.start <= previous.end { return nil }
+    previous = region
+  }
+  return sorted
 }
 
 public enum VirtioIOMMUError: Error, Equatable, Sendable {
   case requestContainsMixedDirection
   case eventContainsReadableBuffer
   case lengthDoesNotFitHost
+  case bypassConfigurationNotNegotiated
+  case invalidBypassConfiguration
 }
 
 /// The platform knowledge behind an iommu device: which endpoints exist and
@@ -95,10 +125,19 @@ public enum VirtioIOMMUError: Error, Equatable, Sendable {
 public protocol VirtioIOMMUBackend: Sendable {
   func iommuEndpointExists(_ endpoint: UInt32) -> Bool
   func iommuReservedMemory(for endpoint: UInt32) -> [VirtioIOMMUResvMem]
+  /// Atomically install the complete attachment and translation snapshot
+  /// in the platform's nested-IOMMU state. A false answer is an I/O error:
+  /// the device model commits nothing and the request remains retryable.
+  func iommuInstallState(
+    domains: [UInt32: VirtioIOMMUDomain], attachment: [UInt32: UInt32]
+  ) -> Bool
 }
 
 extension VirtioIOMMUBackend {
   public func iommuReservedMemory(for endpoint: UInt32) -> [VirtioIOMMUResvMem] { [] }
+  public func iommuInstallState(
+    domains: [UInt32: VirtioIOMMUDomain], attachment: [UInt32: UInt32]
+  ) -> Bool { true }
 }
 
 /// One mapping created by a MAP request. Mappings are never split: the
@@ -129,12 +168,17 @@ public struct VirtioIOMMUDomain: Equatable, Sendable {
   public let id: UInt32
   public let bypass: Bool
   public var endpoints: Set<UInt32>
+  /// Canonical probe properties admitted with each endpoint. Every member
+  /// of one domain has the same set; attachment of a different set is
+  /// unsupported rather than silently weakening isolation.
+  public var endpointReservations: [UInt32: [VirtioIOMMUResvMem]]
   public var mappings: [VirtioIOMMUMapping]
 
   public init(id: UInt32, bypass: Bool) {
     self.id = id
     self.bypass = bypass
     endpoints = []
+    endpointReservations = [:]
     mappings = []
   }
 }
@@ -171,6 +215,10 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
 
   public private(set) var domains: [UInt32: VirtioIOMMUDomain]
   public private(set) var attachment: [UInt32: UInt32]
+  public let maximumDomains: Int
+  public let maximumEndpointsPerDomain: Int
+  public let maximumMappingsPerDomain: Int
+  public let maximumPendingFaults: Int
   private var pendingFaults: [[UInt8]]
 
   public init(
@@ -179,8 +227,14 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     domainRange: (start: UInt32, end: UInt32)? = (0, UInt32.max),
     probeSize: UInt32 = 512,
     initialBypass: Bool = false,
+    maximumDomains: Int = 64,
+    maximumEndpointsPerDomain: Int = 256,
+    maximumMappingsPerDomain: Int = 1024,
+    maximumPendingFaults: Int = 256,
     commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
   ) {
+    precondition(maximumDomains > 0 && maximumEndpointsPerDomain > 0)
+    precondition(maximumMappingsPerDomain > 0 && maximumPendingFaults >= 0)
     precondition(pageSizeMask != 0)
     var features = commonFeatures | VirtioIOMMUFeature.mapUnmap
       | VirtioIOMMUFeature.mmio | VirtioIOMMUFeature.bypassConfig
@@ -196,6 +250,10 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     domainRangeStart = domainRange?.start ?? 0
     domainRangeEnd = domainRange?.end ?? UInt32.max
     self.probeSize = probeSize
+    self.maximumDomains = maximumDomains
+    self.maximumEndpointsPerDomain = maximumEndpointsPerDomain
+    self.maximumMappingsPerDomain = maximumMappingsPerDomain
+    self.maximumPendingFaults = maximumPendingFaults
     bypassConfiguration = initialBypass ? 1 : 0
     domains = [:]
     attachment = [:]
@@ -226,11 +284,16 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
   }
 
   /// Write the driver-writable bypass configuration field. Only 0 and 1 are
-  /// valid device-visible values.
+  /// valid device-visible values, and the field exists only after the driver
+  /// negotiated BYPASS_CONFIG. A driver write is not a device-initiated
+  /// configuration change, so it does not advance the configuration
+  /// generation or generate a configuration interrupt.
   public mutating func writeBypassConfiguration(_ value: UInt8) throws {
-    precondition(value <= 1)
+    guard state.acceptedFeatures & VirtioIOMMUFeature.bypassConfig != 0 else {
+      throw VirtioIOMMUError.bypassConfigurationNotNegotiated
+    }
+    guard value <= 1 else { throw VirtioIOMMUError.invalidBypassConfiguration }
     bypassConfiguration = value
-    state.configurationChanged()
   }
 
   /// Device configuration bytes exactly as the transport exposes them.
@@ -364,9 +427,19 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     var status = VirtioIOMMUStatus.ok
     if reserved.contains(where: { $0 != 0 }) || flags & ~VirtioIOMMUAttachFlag.bypass != 0 {
       status = VirtioIOMMUStatus.inval
+    } else if state.offeredFeatures & VirtioIOMMUFeature.domainRange != 0,
+      domain < domainRangeStart || domain > domainRangeEnd
+    {
+      status = VirtioIOMMUStatus.range
     } else if !backend.iommuEndpointExists(endpoint) {
       status = VirtioIOMMUStatus.noent
+    } else if canonicalVirtioIOMMUReservedMemory(
+      backend.iommuReservedMemory(for: endpoint), probeSize: probeSize) == nil
+    {
+      status = VirtioIOMMUStatus.deverr
     } else {
+      let properties = canonicalVirtioIOMMUReservedMemory(
+        backend.iommuReservedMemory(for: endpoint), probeSize: probeSize) ?? []
       let wantsBypass = flags & VirtioIOMMUAttachFlag.bypass != 0
       if state.acceptedFeatures & VirtioIOMMUFeature.bypassConfig == 0, wantsBypass {
         status = VirtioIOMMUStatus.inval
@@ -374,18 +447,39 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
         !existing.endpoints.isEmpty
       {
         status = VirtioIOMMUStatus.inval
+      } else if let existing = domains[domain], !existing.endpoints.isEmpty,
+        let first = existing.endpoints.min(), existing.endpointReservations[first] != properties
+      {
+        status = VirtioIOMMUStatus.unsupp
+      } else if let existing = domains[domain], !existing.endpoints.contains(endpoint),
+        existing.endpoints.count >= maximumEndpointsPerDomain
+      {
+        status = VirtioIOMMUStatus.nomem
+      } else if domains[domain] == nil, domains.count >= maximumDomains {
+        status = VirtioIOMMUStatus.nomem
       } else {
-        // Re-attachment detaches first, exactly as if the driver had
-        // issued DETACH followed by ATTACH (§5.13.6.3.2).
-        if let oldDomainID = attachment[endpoint], var old = domains[oldDomainID] {
+        // Re-attachment detaches first, exactly as if the driver had issued
+        // DETACH followed by ATTACH. The whole resulting snapshot is given
+        // to the platform before any of it becomes device state.
+        var nextDomains = domains
+        var nextAttachment = attachment
+        if let oldDomainID = attachment[endpoint], var old = nextDomains[oldDomainID] {
           old.endpoints.remove(endpoint)
-          domains[oldDomainID] = old.endpoints.isEmpty ? nil : old
-          attachment[endpoint] = nil
+          old.endpointReservations[endpoint] = nil
+          nextDomains[oldDomainID] = old.endpoints.isEmpty ? nil : old
+          nextAttachment[endpoint] = nil
         }
-        var target = domains[domain] ?? VirtioIOMMUDomain(id: domain, bypass: wantsBypass)
+        var target = nextDomains[domain] ?? VirtioIOMMUDomain(id: domain, bypass: wantsBypass)
         target.endpoints.insert(endpoint)
-        domains[domain] = target
-        attachment[endpoint] = domain
+        target.endpointReservations[endpoint] = properties
+        nextDomains[domain] = target
+        nextAttachment[endpoint] = domain
+        if backend.iommuInstallState(domains: nextDomains, attachment: nextAttachment) {
+          domains = nextDomains
+          attachment = nextAttachment
+        } else {
+          status = VirtioIOMMUStatus.ioerr
+        }
       }
     }
     return try finishWithStatus(
@@ -411,10 +505,19 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     } else if attachment[endpoint] != domain {
       status = VirtioIOMMUStatus.inval
     } else {
-      var target = domains[domain]!
+      var nextDomains = domains
+      var nextAttachment = attachment
+      var target = nextDomains[domain]!
       target.endpoints.remove(endpoint)
-      domains[domain] = target.endpoints.isEmpty ? nil : target
-      attachment[endpoint] = nil
+      target.endpointReservations[endpoint] = nil
+      nextDomains[domain] = target.endpoints.isEmpty ? nil : target
+      nextAttachment[endpoint] = nil
+      if backend.iommuInstallState(domains: nextDomains, attachment: nextAttachment) {
+        domains = nextDomains
+        attachment = nextAttachment
+      } else {
+        status = VirtioIOMMUStatus.ioerr
+      }
     }
     return try finishWithStatus(
       chain, status: status, tailOffset: 0, propertiesBytes: 0,
@@ -445,7 +548,7 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     let knownFlags = VirtioIOMMUMapFlag.read | VirtioIOMMUMapFlag.write
       | VirtioIOMMUMapFlag.mmio
     var status = VirtioIOMMUStatus.ok
-    if flags & ~knownFlags != 0 {
+    if flags == 0 || flags & ~knownFlags != 0 {
       status = VirtioIOMMUStatus.inval
     } else if flags & VirtioIOMMUMapFlag.mmio != 0,
       state.acceptedFeatures & VirtioIOMMUFeature.mmio == 0
@@ -465,13 +568,19 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
       || !alignedToGranularity(virtualEnd &+ 1)
     {
       status = VirtioIOMMUStatus.range
+    } else if virtualStart == 0 && virtualEnd == UInt64.max {
+      // The inclusive-end representation cannot express this mapping's byte
+      // count without wrapping, so it is outside the supported input range.
+      status = VirtioIOMMUStatus.range
+    } else if !validSpan(physicalStart, virtualEnd - virtualStart + 1) {
+      status = VirtioIOMMUStatus.range
     } else if domains[domain] == nil {
       status = VirtioIOMMUStatus.noent
     } else if domains[domain]!.bypass {
       status = VirtioIOMMUStatus.inval
     } else {
-      // Overlap with an existing mapping, or with a reserved region of any
-      // endpoint attached to the domain, is a rejection.
+      // Overlap with an existing mapping, or with a reserved region admitted
+      // with the domain's endpoints, is a rejection before host installation.
       let existing = domains[domain]!
       var rejected = false
       for mapping in existing.mappings
@@ -481,8 +590,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
         break
       }
       if !rejected {
-        for endpoint in existing.endpoints {
-          for region in backend.iommuReservedMemory(for: endpoint)
+        for reservations in existing.endpointReservations.values {
+          for region in reservations
           where virtualStart <= region.end && virtualEnd >= region.start {
             status = VirtioIOMMUStatus.inval
             rejected = true
@@ -491,13 +600,23 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
           if rejected { break }
         }
       }
+      if !rejected, existing.mappings.count >= maximumMappingsPerDomain {
+        status = VirtioIOMMUStatus.nomem
+        rejected = true
+      }
       if !rejected {
+        var nextDomains = domains
         var target = existing
         target.mappings.append(
           VirtioIOMMUMapping(
             virtualStart: virtualStart, virtualEnd: virtualEnd,
             physicalStart: physicalStart, flags: flags))
-        domains[domain] = target
+        nextDomains[domain] = target
+        if backend.iommuInstallState(domains: nextDomains, attachment: attachment) {
+          domains = nextDomains
+        } else {
+          status = VirtioIOMMUStatus.ioerr
+        }
       }
     }
     return try finishWithStatus(
@@ -528,7 +647,11 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     let virtualEnd = le64(body[12..<20])
 
     var status = VirtioIOMMUStatus.ok
-    if domains[domain] == nil {
+    if state.offeredFeatures & VirtioIOMMUFeature.domainRange != 0,
+      domain < domainRangeStart || domain > domainRangeEnd
+    {
+      status = VirtioIOMMUStatus.range
+    } else if domains[domain] == nil {
       status = VirtioIOMMUStatus.noent
     } else if domains[domain]!.bypass {
       status = VirtioIOMMUStatus.inval
@@ -544,7 +667,13 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
         }
       }
       target.mappings.removeAll { $0.intersects(start: virtualStart, end: virtualEnd) }
-      domains[domain] = target
+      var nextDomains = domains
+      nextDomains[domain] = target
+      if backend.iommuInstallState(domains: nextDomains, attachment: attachment) {
+        domains = nextDomains
+      } else {
+        status = VirtioIOMMUStatus.ioerr
+      }
     }
     return try finishWithStatus(
       chain, status: status, tailOffset: 0, propertiesBytes: 0,
@@ -571,25 +700,34 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
       }
       return try finishWithStatus(
         chain, status: VirtioIOMMUStatus.noent, tailOffset: UInt64(probeSize),
-        propertiesBytes: 0, layout: layout, memory: memory)
+        propertiesBytes: Int(probeSize), layout: layout, memory: memory)
     }
-    // Serialize this endpoint's properties. If they do not fit probe_size,
-    // no property is written and the request fails with INVAL (§5.13.6.7.2).
-    var properties: [UInt8] = []
-    for region in backend.iommuReservedMemory(for: endpoint) {
-      properties += region.propertyBytes
-    }
-    guard properties.count <= Int(probeSize) else {
+    // Serialize this endpoint's canonical properties. Too many for the
+    // window are INVAL; incoherent host facts (overlap, bad ordering input
+    // that cannot canonicalize, or more than one MSI doorbell) are DEVERR,
+    // and neither publishes a partial property list.
+    let supplied = backend.iommuReservedMemory(for: endpoint)
+    if supplied.count > Int(probeSize) / VirtioIOMMUResvMem.propertyByteCount {
       guard chain.writableBytes >= UInt64(probeSize) + 4 else {
         return try finishUnparseable(chain, layout: layout, memory: memory)
       }
       return try finishWithStatus(
         chain, status: VirtioIOMMUStatus.inval, tailOffset: UInt64(probeSize),
-        propertiesBytes: 0, layout: layout, memory: memory)
+        propertiesBytes: Int(probeSize), layout: layout, memory: memory)
+    }
+    guard let canonical = canonicalVirtioIOMMUReservedMemory(supplied, probeSize: probeSize) else {
+      guard chain.writableBytes >= UInt64(probeSize) + 4 else {
+        return try finishUnparseable(chain, layout: layout, memory: memory)
+      }
+      return try finishWithStatus(
+        chain, status: VirtioIOMMUStatus.deverr, tailOffset: UInt64(probeSize),
+        propertiesBytes: Int(probeSize), layout: layout, memory: memory)
     }
     guard chain.writableBytes >= UInt64(probeSize) + 4 else {
       return try finishUnparseable(chain, layout: layout, memory: memory)
     }
+    var properties: [UInt8] = []
+    for region in canonical { properties += region.propertyBytes }
     // Property bytes, zero-filled to probe_size, then the tail.
     var padded = properties
     padded += [UInt8](repeating: 0, count: Int(probeSize) - properties.count)
@@ -640,14 +778,17 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
 
   /// Enqueue a fault report for the event queue, bytes exactly as
   /// struct virtio_iommu_fault serializes them.
+  @discardableResult
   public mutating func reportFault(
     endpoint: UInt32, address: UInt64, write: Bool, reason: UInt8
-  ) {
+  ) -> Bool {
+    guard pendingFaults.count < maximumPendingFaults else { return false }
     var flags = VirtioIOMMUFaultFlag.address
     flags |= write ? VirtioIOMMUFaultFlag.write : VirtioIOMMUFaultFlag.read
     let bytes = [reason, 0, 0, 0] + bytesLE32(flags) + bytesLE32(endpoint)
       + bytesLE32(0) + bytesLE64(address)
     pendingFaults.append(bytes)
+    return true
   }
 
   /// Fill one eventq buffer with a pending fault report. A buffer too small

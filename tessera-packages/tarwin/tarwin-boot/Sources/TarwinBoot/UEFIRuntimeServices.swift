@@ -304,20 +304,3 @@ public func admitUEFIRuntimeServices<S: ByteSource>(
   }
   return .success(table)
 }
-
-/// A byte source re-based at a physical address inside another source, so
-/// the checksum walk of one table reads offsets relative to that table
-/// rather than to the pinned window.
-private struct WindowedSource<S: ByteSource>: ByteSource {
-  let source: S
-  let base: UInt64
-
-  func byteCount() -> UInt64 {
-    let count = source.byteCount()
-    return count > base ? count - base : 0
-  }
-
-  func byteAt(_ offset: UInt64) -> UInt8 {
-    source.byteAt(base + offset)
-  }
-}

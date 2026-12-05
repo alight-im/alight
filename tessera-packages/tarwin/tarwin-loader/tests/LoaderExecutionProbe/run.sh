@@ -155,5 +155,5 @@ LAYOUT
   if [ -n "${CAPTURE_DIR:-}" ]; then
     grep -v '^LOADER-EXECUTION-PROBE ' "$log" >"$CAPTURE_DIR/loader-$isa.capture"
   fi
-  echo "$isa: signed image admitted; tampered, expired, revoked, wrong-train and wrong-target images refused; pages verified at page-in; both relocation kinds applied"
+  echo "$isa: signed image admitted; tampered, expired, revoked, wrong-train and wrong-target images refused; pages verified at page-in; signed records bound"
 done

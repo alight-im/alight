@@ -526,9 +526,20 @@ public struct JobTree: ~Copyable {
   /// not permission to reenter the tree or perform observer notification in
   /// this locking domain. Compositions deliver the object signal after their
   /// lock ordering permits it.
+  ///
+  /// `reporting` distinguishes an observer-carrying call from the
+  /// observerless compatibility forms. A Dead transition is consumed only
+  /// when a real observer receives it: an observerless kill or detach neither
+  /// publishes nor marks the transition made, so a later observer-carrying
+  /// call still reports it exactly once. Without this rule an observerless
+  /// call on an already-empty killed job ate the exactly-once publication and
+  /// the object's TERMINATED signal never fired (Tarwin §11.5 requires it
+  /// whenever a job can have no process ever again).
   @_semantics("tarwin.context.any")
-  private func publishTerminationIfDead(_ slot: Int, terminationReady: (UInt64) -> Void) {
-    guard !jobs[slot].terminationPublished, effectivelyKilled(slot),
+  private func publishTerminationIfDead(
+    _ slot: Int, reporting: Bool, terminationReady: (UInt64) -> Void
+  ) {
+    guard reporting, !jobs[slot].terminationPublished, effectivelyKilled(slot),
       jobs[slot].usage.processes == 0
     else { return }
     jobs[slot].terminationPublished = true
@@ -717,9 +728,14 @@ public struct JobTree: ~Copyable {
     members[process.slot].footprint = amount
     return true
   }
+  /// Observerless compatibility form. This detach never consumes a Dead
+  /// transition's exactly-once publication: a killed job it leaves empty
+  /// stays publishable, so a later observer-carrying kill or detach still
+  /// reports TERMINATED exactly once rather than finding the publication
+  /// silently eaten here.
   @_semantics("tarwin.context.any")
   public func detach(_ process: ProcessKey) -> Bool {
-    detach(process, terminationReady: { _ in })
+    detach(process, reporting: false, terminationReady: { _ in })
   }
 
   /// Detach a dead process and report every job whose Dead transition this
@@ -729,6 +745,13 @@ public struct JobTree: ~Copyable {
   /// locking domain.
   @_semantics("tarwin.context.any")
   public func detach(_ process: ProcessKey, terminationReady: (UInt64) -> Void) -> Bool {
+    detach(process, reporting: true, terminationReady: terminationReady)
+  }
+
+  @_semantics("tarwin.context.any")
+  private func detach(
+    _ process: ProcessKey, reporting: Bool, terminationReady: (UInt64) -> Void
+  ) -> Bool {
     guard valid(process) else { return false }
     let m = members[process.slot]
     _ = walk(m.job) {
@@ -752,7 +775,7 @@ public struct JobTree: ~Copyable {
     // was applied, so visiting this chain is both sufficient and proportional
     // to the ancestry rather than unrelated jobs.
     _ = walk(m.job) {
-      publishTerminationIfDead($0, terminationReady: terminationReady)
+      publishTerminationIfDead($0, reporting: reporting, terminationReady: terminationReady)
       return true
     }
     return true
@@ -800,9 +823,14 @@ public struct JobTree: ~Copyable {
   public func killed(_ job: JobKey) -> Bool {
     valid(job) && jobs[job.slot].killed
   }
+  /// Observerless compatibility form. Like the observerless detach, this
+  /// kill marks the subtree terminal but never consumes a Dead transition's
+  /// exactly-once publication: already-empty jobs stay publishable, and a
+  /// later observer-carrying kill of the same job still reports them exactly
+  /// once.
   @_semantics("tarwin.context.any")
   public func kill(_ job: JobKey) -> Bool {
-    kill(job, terminationReady: { _ in })
+    kill(job, reporting: false, terminationReady: { _ in })
   }
 
   /// Mark the job terminal and report every descendant job that is already
@@ -812,10 +840,17 @@ public struct JobTree: ~Copyable {
   /// transitions in the same tree state.
   @_semantics("tarwin.context.any")
   public func kill(_ job: JobKey, terminationReady: (UInt64) -> Void) -> Bool {
+    kill(job, reporting: true, terminationReady: terminationReady)
+  }
+
+  @_semantics("tarwin.context.any")
+  private func kill(
+    _ job: JobKey, reporting: Bool, terminationReady: (UInt64) -> Void
+  ) -> Bool {
     guard valid(job) else { return false }
     jobs[job.slot].killed = true
     visitSubtreeJobs(job.slot) {
-      publishTerminationIfDead($0, terminationReady: terminationReady)
+      publishTerminationIfDead($0, reporting: reporting, terminationReady: terminationReady)
     }
     return true
   }

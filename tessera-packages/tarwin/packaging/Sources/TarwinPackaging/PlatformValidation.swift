@@ -95,7 +95,7 @@ private func emptyRevocations(train: TarwinBoot.TarwinTrainVersion) -> [UInt8] {
   return bytes
 }
 
-private func preliminaryTrain(_ root: URL) -> TarwinBoot.TarwinTrainVersion? {
+func preliminaryTrain(_ root: URL) -> TarwinBoot.TarwinTrainVersion? {
   let path = root.appendingPathComponent("TRAIN-A.MAN").path
   guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
     let size = attributes[.size] as? NSNumber, size.uint64Value == UInt64(trainManifestBytes),
@@ -108,7 +108,7 @@ private func preliminaryTrain(_ root: URL) -> TarwinBoot.TarwinTrainVersion? {
   return data.withUnsafeBytes { TrainManifest(decoding: $0)?.train }
 }
 
-private func maximumSignatureBytes(_ root: URL) -> Int {
+func maximumSignatureBytes(_ root: URL) -> Int {
   var maximum = 0
   func include(_ url: URL) {
     guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -140,7 +140,7 @@ private func maximumSignatureBytes(_ root: URL) -> Int {
   return maximum
 }
 
-private func validatedOptions(_ options: TrainPublicationValidationOptions) throws {
+func validatedOptions(_ options: TrainPublicationValidationOptions) throws {
   guard !options.trustedRoots.isEmpty else {
     throw TrainPublicationValidationError.invalidOptions("at least one trusted root is required")
   }
@@ -152,7 +152,7 @@ private func validatedOptions(_ options: TrainPublicationValidationOptions) thro
   }
 }
 
-private func withPlatformAuthority<R>(
+func withPlatformAuthority<R>(
   options: TrainPublicationValidationOptions, train: TarwinBoot.TarwinTrainVersion, signatureBytes: Int,
   _ body: (TrainPackageAuthority) throws -> R
 ) throws -> R {

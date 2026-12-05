@@ -453,5 +453,54 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  /// Tarwin §11.5: a job with no process left that can have none again
+  /// signals TERMINATED exactly once. An observerless kill of an already
+  /// empty job must not eat that publication: the observer-carrying kill the
+  /// composition performs afterwards still reports the Dead transition.
+  func testObserverlessKillOfEmptyJobKeepsDeadTransitionPublishable() {
+    graph { tree, ids in
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      XCTAssertTrue(tree.kill(child), "the observerless compatibility form still kills")
+      var terminalJobs: [UInt64] = []
+      XCTAssertTrue(tree.kill(child, terminationReady: { terminalJobs.append($0) }))
+      XCTAssertEqual(terminalJobs, [child.id],
+        "the first observer-carrying call publishes what the observerless kill could not")
+      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)?.state, 2)
+      XCTAssertTrue(tree.kill(child, terminationReady: { terminalJobs.append($0) }))
+      XCTAssertEqual(terminalJobs, [child.id], "Dead publication stays exactly once")
+      XCTAssertTrue(tree.remove(child))
+    }
+  }
 
+  /// The same rule through population: an observerless detach that empties a
+  /// killed job leaves the transition publishable rather than consuming it.
+  func testObserverlessDetachOfKilledJobKeepsDeadTransitionPublishable() {
+    graph { tree, ids in
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let member = tree.attach(header(ids, child, TarwinKind.process), to: child)!
+      XCTAssertTrue(tree.kill(child))
+      XCTAssertTrue(tree.detach(member))
+      var terminalJobs: [UInt64] = []
+      XCTAssertTrue(tree.kill(child, terminationReady: { terminalJobs.append($0) }))
+      XCTAssertEqual(terminalJobs, [child.id])
+      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)?.state, 2)
+      XCTAssertTrue(tree.remove(child))
+    }
+  }
+
+  /// Publication order is irrelevant to the exactly-once rule: an
+  /// observer-carrying kill that publishes first leaves nothing for a later
+  /// observerless or observer-carrying call.
+  func testObserverCarryingKillPublishesEmptyJobExactlyOnce() {
+    graph { tree, ids in
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      var terminalJobs: [UInt64] = []
+      XCTAssertTrue(tree.kill(child, terminationReady: { terminalJobs.append($0) }))
+      XCTAssertEqual(terminalJobs, [child.id])
+      XCTAssertTrue(tree.kill(child), "observerless repeat is idempotent and reports nothing")
+      XCTAssertTrue(tree.kill(child, terminationReady: { terminalJobs.append($0) }))
+      XCTAssertEqual(terminalJobs, [child.id])
+      XCTAssertTrue(tree.remove(child))
+    }
+  }
 }

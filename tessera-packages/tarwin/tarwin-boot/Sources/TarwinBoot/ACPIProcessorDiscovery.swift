@@ -1,0 +1,224 @@
+import KCore
+
+/// ACPI table layout constants the kernel needs before it can trust the
+/// firmware processor inventory. Addresses in this file are physical
+/// addresses, and every byte source is indexed by the physical address it
+/// maps: validation never follows a table pointer into memory outside the
+/// caller's pinned window.
+public enum ACPIFirmwareTableLayout {
+  public static let rsdpBytes: UInt64 = 36
+  public static let rsdpSignature: UInt64 = 0x2052_5450_2044_5352
+  public static let sdtHeaderBytes: UInt64 = 36
+  public static let madtMinimumBytes: UInt64 = 44
+  public static let xsdtSignature: UInt32 = 0x5444_5358
+  public static let madtSignature: UInt32 = 0x4349_5041
+}
+
+/// The exact reason the ACPI root chain cannot name a trustworthy MADT.
+/// The failures are structural firmware evidence. Nothing here retries,
+/// guesses a table address or falls back to a device tree: on a handoff
+/// whose ACPI root is present, corrupt ACPI is the machine's exact boot
+/// refusal.
+public enum ACPIFirmwareDiscoveryFailure: Error, Equatable {
+  case nullRSDP
+  case misalignedRSDP(UInt64)
+  case rsdpOutsideWindow(pointer: UInt64, requiredBytes: UInt64, windowBytes: UInt64)
+  case invalidRSDPSignature(UInt64)
+  case unsupportedRSDPRevision(UInt8)
+  case rsdpChecksumMismatch
+  case invalidRSDPExtendedLength(UInt32)
+  case rsdpExtendedChecksumMismatch
+  case nonzeroRSDPReserved
+  case nullXSDTPointer
+  case xsdtOutsideWindow(pointer: UInt64, requiredBytes: UInt64, windowBytes: UInt64)
+  case invalidXSDTSignature(UInt32)
+  case xsdtHeaderTooSmall(length: UInt32)
+  case xsdtLengthNotEntryAligned(length: UInt32)
+  case xsdtTruncated(length: UInt32, availableBytes: UInt64)
+  case xsdtChecksumMismatch
+  case nullXSDTEntry(index: Int)
+  case xsdtEntryOutsideWindow(index: Int, pointer: UInt64, windowBytes: UInt64)
+  case missingMADT
+  case duplicateMADT(entryIndex: Int)
+  case madtOutsideWindow(pointer: UInt64, requiredBytes: UInt64, windowBytes: UInt64)
+  case madtTruncated(length: UInt32, availableBytes: UInt64)
+  case madtHeaderTooSmall(length: UInt32)
+  case madtChecksumMismatch
+}
+
+/// The checksum-valid MADT found through the checksum-valid RSDP and XSDT
+/// chain. `byteCount` is the length carried by the MADT header; the table's
+/// internal record and inventory validation remain the parser's proof.
+public struct ACPIMADTLocation: Equatable, Sendable {
+  public let physicalAddress: UInt64
+  public let byteCount: UInt64
+  public let xsdtEntryIndex: Int
+
+  init(physicalAddress: UInt64, byteCount: UInt64, xsdtEntryIndex: Int) {
+    self.physicalAddress = physicalAddress
+    self.byteCount = byteCount
+    self.xsdtEntryIndex = xsdtEntryIndex
+  }
+}
+
+private func acpiChecksumValid<S: ByteSource>(_ source: S, bytes: UInt64) -> Bool {
+  var sum: UInt8 = 0
+  for index in 0..<bytes { sum &+= source.byteAt(index) }
+  return sum == 0
+}
+
+private func acpiAvailable<S: ByteSource>(_ source: S, at address: UInt64, bytes: UInt64) -> Bool {
+  let count = source.byteCount()
+  return address <= count && count - address >= bytes
+}
+
+/// Locate the machine's multiple APIC description table through the ACPI
+/// root chain, validating every envelope before using it. The root checksum
+/// is checked in both its twenty-byte original form and its thirty-six-byte
+/// extended form; the XSDT checksum covers exactly its header length; every
+/// XSDT entry must either be inspectable inside the caller's pinned physical
+/// window or refuse discovery. Non-MADT child tables are not interpreted:
+/// their own consumers owe their own validation, while an uninspectable
+/// entry cannot be proven not to name a second MADT.
+///
+/// Exactly one MADT is required. ACPI permits a machine to publish no
+/// processor table only in the sense that bytes can say so; Tarwin cannot
+/// boot a machine with no firmware CPU inventory, so absence is exact boot
+/// failure evidence rather than an empty inventory.
+@_semantics("tarwin.context.any")
+public func locateACPIMADT<S: ByteSource>(
+  _ source: S, rsdp: UInt64
+) -> Result<ACPIMADTLocation, ACPIFirmwareDiscoveryFailure> {
+  let windowBytes = source.byteCount()
+  guard rsdp != 0 else { return .failure(.nullRSDP) }
+  guard alignedTo(rsdp, alignment: 16) else { return .failure(.misalignedRSDP(rsdp)) }
+  guard acpiAvailable(source, at: rsdp, bytes: ACPIFirmwareTableLayout.rsdpBytes) else {
+    return .failure(.rsdpOutsideWindow(
+      pointer: rsdp, requiredBytes: ACPIFirmwareTableLayout.rsdpBytes,
+      windowBytes: windowBytes))
+  }
+
+  let rsdpWindow = WindowedSource(source: source, base: rsdp)
+  let rsdpSignature = little(rsdpWindow, at: 0, bytes: 8)
+  guard rsdpSignature == ACPIFirmwareTableLayout.rsdpSignature else {
+    return .failure(.invalidRSDPSignature(rsdpSignature))
+  }
+  let revision = rsdpWindow.byteAt(15)
+  guard revision == 2 else { return .failure(.unsupportedRSDPRevision(revision)) }
+  guard acpiChecksumValid(rsdpWindow, bytes: 20) else {
+    return .failure(.rsdpChecksumMismatch)
+  }
+  let rsdpLength = UInt32(truncatingIfNeeded: little(rsdpWindow, at: 20, bytes: 4))
+  guard UInt64(rsdpLength) == ACPIFirmwareTableLayout.rsdpBytes else {
+    return .failure(.invalidRSDPExtendedLength(rsdpLength))
+  }
+  guard acpiChecksumValid(rsdpWindow, bytes: ACPIFirmwareTableLayout.rsdpBytes) else {
+    return .failure(.rsdpExtendedChecksumMismatch)
+  }
+  guard little(rsdpWindow, at: 33, bytes: 3) == 0 else {
+    return .failure(.nonzeroRSDPReserved)
+  }
+
+  let xsdtPointer = little(rsdpWindow, at: 24, bytes: 8)
+  guard xsdtPointer != 0 else { return .failure(.nullXSDTPointer) }
+  guard acpiAvailable(source, at: xsdtPointer, bytes: ACPIFirmwareTableLayout.sdtHeaderBytes)
+  else {
+    return .failure(.xsdtOutsideWindow(
+      pointer: xsdtPointer, requiredBytes: ACPIFirmwareTableLayout.sdtHeaderBytes,
+      windowBytes: windowBytes))
+  }
+
+  let xsdt = WindowedSource(source: source, base: xsdtPointer)
+  let xsdtSignature = UInt32(truncatingIfNeeded: little(xsdt, at: 0, bytes: 4))
+  guard xsdtSignature == ACPIFirmwareTableLayout.xsdtSignature else {
+    return .failure(.invalidXSDTSignature(xsdtSignature))
+  }
+  let xsdtLength = UInt32(truncatingIfNeeded: little(xsdt, at: 4, bytes: 4))
+  guard UInt64(xsdtLength) >= ACPIFirmwareTableLayout.sdtHeaderBytes else {
+    return .failure(.xsdtHeaderTooSmall(length: xsdtLength))
+  }
+  guard (UInt64(xsdtLength) - ACPIFirmwareTableLayout.sdtHeaderBytes) % 8 == 0 else {
+    return .failure(.xsdtLengthNotEntryAligned(length: xsdtLength))
+  }
+  let availableXSDTBytes = source.byteCount() - xsdtPointer
+  guard UInt64(xsdtLength) <= availableXSDTBytes else {
+    return .failure(.xsdtTruncated(length: xsdtLength, availableBytes: availableXSDTBytes))
+  }
+  guard acpiChecksumValid(xsdt, bytes: UInt64(xsdtLength)) else {
+    return .failure(.xsdtChecksumMismatch)
+  }
+
+  var location: ACPIMADTLocation?
+  var position: UInt64 = ACPIFirmwareTableLayout.sdtHeaderBytes
+  var entryIndex = 0
+  while position < UInt64(xsdtLength) {
+    let entry = little(xsdt, at: position, bytes: 8)
+    guard entry != 0 else { return .failure(.nullXSDTEntry(index: entryIndex)) }
+    guard acpiAvailable(source, at: entry, bytes: 4) else {
+      return .failure(.xsdtEntryOutsideWindow(
+        index: entryIndex, pointer: entry, windowBytes: windowBytes))
+    }
+    let child = WindowedSource(source: source, base: entry)
+    let signature = UInt32(truncatingIfNeeded: little(child, at: 0, bytes: 4))
+    if signature == ACPIFirmwareTableLayout.madtSignature {
+      guard location == nil else { return .failure(.duplicateMADT(entryIndex: entryIndex)) }
+      guard acpiAvailable(source, at: entry, bytes: ACPIFirmwareTableLayout.sdtHeaderBytes)
+      else {
+        return .failure(.madtOutsideWindow(
+          pointer: entry, requiredBytes: ACPIFirmwareTableLayout.sdtHeaderBytes,
+          windowBytes: windowBytes))
+      }
+      let length = UInt32(truncatingIfNeeded: little(child, at: 4, bytes: 4))
+      guard UInt64(length) >= ACPIFirmwareTableLayout.madtMinimumBytes else {
+        return .failure(.madtHeaderTooSmall(length: length))
+      }
+      let availableMADTBytes = source.byteCount() - entry
+      guard UInt64(length) <= availableMADTBytes else {
+        return .failure(.madtTruncated(length: length, availableBytes: availableMADTBytes))
+      }
+      guard acpiChecksumValid(child, bytes: UInt64(length)) else {
+        return .failure(.madtChecksumMismatch)
+      }
+      location = ACPIMADTLocation(
+        physicalAddress: entry, byteCount: UInt64(length), xsdtEntryIndex: entryIndex)
+    }
+    position += 8
+    entryIndex += 1
+  }
+
+  guard let location else { return .failure(.missingMADT) }
+  return .success(location)
+}
+
+/// The exact reason ACPI processor discovery cannot produce an inventory:
+/// either the root chain cannot locate a trustworthy MADT, or the located
+/// MADT's own records are malformed.
+public enum ACPIProcessorDiscoveryFailure: Error, Equatable {
+  case firmware(ACPIFirmwareDiscoveryFailure)
+  case inventory(MADTProcessorInventoryFailure)
+}
+
+/// Admit the complete firmware processor inventory named by the ACPI root
+/// chain. `source` is indexed by physical address and must pin every byte
+/// the root chain can name. Inventory scratch is caller-owned, private and
+/// exactly as temporary as the parser's output copy; a failure may have
+/// written prefix entries but returns no count, so the caller must discard
+/// the whole scratch population just as it does for `madtProcessors`.
+@_semantics("tarwin.context.any")
+public func admitACPIProcessors<S: ByteSource>(
+  _ source: S, rsdp: UInt64, family: ProcessorFamily,
+  into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+) -> Result<Int, ACPIProcessorDiscoveryFailure> {
+  let location: ACPIMADTLocation
+  switch locateACPIMADT(source, rsdp: rsdp) {
+  case .success(let found): location = found
+  case .failure(let failure): return .failure(.firmware(failure))
+  }
+  switch admitMADTProcessors(
+    WindowedSource(source: source, base: location.physicalAddress),
+    family: family, into: storage)
+  {
+  case .success(let count): return .success(count)
+  case .failure(let failure): return .failure(.inventory(failure))
+  }
+}

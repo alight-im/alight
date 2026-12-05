@@ -38,6 +38,10 @@ public struct LockClass: Equatable, Sendable {
   public static var seqLockWriter: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(6) }
   }
+  /// The target-list state of a `TranslationShootdown` coordinator.
+  public static var translationShootdown: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(7) }
+  }
 }
 
 /// The debug image's lock-order validation (Tarwin §15.1). An image compiled
