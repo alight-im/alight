@@ -31,6 +31,10 @@
 //   threads occupy every processor (section 12.2);
 // - with processors offline their threads share the rest, and periodic
 //   balancing spreads them once the processors are back (section 12.8);
+// - evacuating a processor for hot-plug moves every sleeping resident to
+//   the surviving processor and moves its armed sleep timer with it, so the
+//   deadline arrives neither early nor from the evacuated queue (sections
+//   12.8 and 17.2);
 // - on a vulnerable physical core, hardware threads never execute threads of
 //   different jobs at once, a foreign-job hold still receives whole-slice
 //   turns, and it receives the core once the conflicting thread is gone
@@ -125,6 +129,10 @@ nonisolated(unsafe) var foreignCoreJobEnabled: UInt64 = 0
 /// exact sibling-execution overlap evidence of the isolated-core scenario.
 nonisolated(unsafe) var coreRunningJobs = InlineArray<4, UInt64>(repeating: 0)
 nonisolated(unsafe) var coreOverlapViolations: UInt64 = 0
+/// Hot-plug evacuation scans every resident in one pass. Sixteen words are
+/// the coordinator's thread limit; narrower scans can report a transient
+/// timer-owner fault before that owner's thread slot has been visited.
+nonisolated(unsafe) var evacuationScanWords = InlineArray<16, UInt64>(repeating: 0)
 
 // The probe's synthetic frequency hardware (sections 12.7 rule 1 and 26.4
 // rule 1). Three operating points exist only once the controller installs
@@ -667,8 +675,15 @@ func worker(_ thread: UInt64) -> Never {
       word(thread, Field.counter).pointee &+= 1
       word(thread, Field.releasesLeft).pointee &-= 1
     case Mode.nap:
-      // Ten seconds is past the end of the probe: only a wake-up ends this.
-      let end = scheduler.sleep(until: monotonic() &+ 10_000 * millisecond, tolerance: .strict)
+      // No period is ten seconds, past the end of the probe: only a wake-up
+      // ends that sleep. A nonzero period is the evacuation scenario's exact
+      // deadline distance, with the absolute deadline published before the
+      // thread gives its processor up.
+      let period = word(thread, Field.period).pointee
+      let distance = period == 0 ? 10_000 * millisecond : period
+      let deadline = monotonic() &+ distance
+      word(thread, Field.work).pointee = deadline
+      let end = scheduler.sleep(until: deadline, tolerance: .strict)
       word(thread, Field.finished).pointee = end == .woken ? 1 : 2
       park()
     default:
@@ -1095,6 +1110,101 @@ func controller() -> Never {
       code: 0x4f)
     note("balance.share.least.percent", lowest)
     each { stop($0) }
+  }
+
+  // Evacuation for processor hot-plug (sections 12.8 and 17.2): force one
+  // sleeping thread onto a processor that is not the controller's, leave only
+  // one survivor in placement and evacuate the target. Every blocked spinner
+  // already resident there moves too, the sleeper's armed timer follows it
+  // rather than being cancelled and armed again, and the original deadline
+  // then arrives on the survivor: it does not fire early and it is not lost
+  // with the evacuated queue.
+  do {
+    let mask = platformMaskInterrupts()
+    let home = platformCurrentCPU()
+    platformRestoreInterrupts(mask)
+    let target = (home + 1) % cpuCount
+    let survivor = (home + 2) % cpuCount
+
+    var residentsOnTarget = 0
+    var counted = firstSpinner
+    while counted <= 7 {
+      if resident(counted) == target { residentsOnTarget += 1 }
+      counted &+= 1
+    }
+
+    // The controller never sleeps while only its own processor is offline,
+    // so forcing placement cannot make the controller itself a resident of
+    // the processor being evacuated. Thread 15 ran earlier in this probe:
+    // creation resets its scheduler record, not these private words.
+    for cpu in 0..<cpuCount { setOnline(cpu, cpu == target) }
+    word(15, Field.period).pointee = 120 * millisecond
+    word(15, Field.work).pointee = 0
+    word(15, Field.finished).pointee = 0
+    start(15, qos: SchedClass.normal, mode: Mode.nap)
+    guard resident(15) == target else { fail(0x96) }
+    let publishEnd = monotonic() &+ 50 * millisecond
+    while word(15, Field.work).pointee == 0 {
+      guard monotonic() < publishEnd else { fail(0x97) }
+      platformSpinHint()
+    }
+    let deadline = word(15, Field.work).pointee
+    guard deadline > monotonic() &+ 40 * millisecond else { fail(0x98) }
+    setOnline(survivor, true)
+
+    var evacuation = KernelSchedulerEvacuation()
+    var evacuationPasses = 0
+    withUnsafeMutablePointer(to: &evacuationScanWords) { scan in
+      let scanStart = unsafe UnsafeMutableRawPointer(scan).assumingMemoryBound(to: UInt64.self)
+      let threads = unsafe UnsafeMutableBufferPointer(start: scanStart, count: 16)
+      while evacuationPasses < 64 {
+        guard let pass = scheduler.evacuateOffline(target, threads: threads)
+        else { fail(0x99) }
+        evacuationPasses += 1
+        evacuation.migratedThreads += pass.migratedThreads
+        evacuation.migratedTimers += pass.migratedTimers
+        evacuation.remainingThreads = pass.remainingThreads
+        evacuation.remainingTimers = pass.remainingTimers
+        evacuation.scanIncomplete = pass.scanIncomplete
+        guard pass.firstFailure == nil, pass.firstTimerFailure == 0 else { fail(0x9a) }
+        if pass.migratedThreads == 0, pass.migratedTimers == 0 { break }
+      }
+    }
+    guard evacuationPasses < 64, !evacuation.scanIncomplete,
+      evacuation.migratedThreads == residentsOnTarget + 1,
+      evacuation.migratedTimers == 1,
+      evacuation.remainingThreads == 0, evacuation.remainingTimers == 0,
+      resident(15) == survivor
+    else { fail(0x9b) }
+    note("evacuation.migrated.threads", UInt64(evacuation.migratedThreads))
+    note("evacuation.migrated.timers", UInt64(evacuation.migratedTimers))
+    note("evacuation.passes", UInt64(evacuationPasses))
+    guard let survivorTimerInterrupts = scheduler.processorCounts(survivor)?.timerInterrupts
+    else { fail(0xa0) }
+
+    // Busy-wait on the controller's offline home processor: the survivor
+    // stays free to take the timer interrupt and run the sleeper exactly at
+    // its deadline. Finishing with value two is `.deadline`, never `.woken`.
+    // Nothing else arms a timer on the survivor in this scenario, so the one
+    // timer interrupt is direct evidence that the armed timer arrived there;
+    // a deadline delivered by the comparator still armed on the evacuated
+    // processor could not produce it.
+    while monotonic() < deadline {
+      guard word(15, Field.finished).pointee == 0 else { fail(0x9c) }
+      platformSpinHint()
+    }
+    let lateEnd = deadline &+ 20 * millisecond
+    while word(15, Field.finished).pointee == 0 {
+      guard monotonic() < lateEnd else { fail(0x9d) }
+      platformSpinHint()
+    }
+    guard word(15, Field.finished).pointee == 2 else { fail(0x9e) }
+    guard scheduler.processorCounts(survivor)?.timerInterrupts == survivorTimerInterrupts &+ 1
+    else { fail(0xa1) }
+    note("evacuation.survivor.timer-interrupts", 1)
+    note("evacuation.deadline.late.ns", monotonic() &- deadline)
+    for cpu in 0..<cpuCount { setOnline(cpu, true) }
+    guard case .removed = scheduler.remove(15) else { fail(0x9f) }
   }
 
   // Core scheduling on a vulnerable machine (section 25.8): confine the

@@ -49,9 +49,13 @@ accept, issue and completion behind 64 and behind 32,768 standing operations.
 ## Ordering rule
 
 An operation waits for every earlier scheduled operation whose blocks it
-overlaps, unless both are reads; a flush waits for everything accepted before
-it and holds back everything accepted after it. Among operations that may
-leave, the highest class goes first and the oldest within a class. One
+overlaps, unless both are reads. On zoned media every write, FUA write,
+write-zeroes or atomic write also waits for earlier ones in the same zone,
+however disjoint their blocks are, because they share the zone's one write
+pointer; writes in different zones remain independent. A flush waits for
+everything accepted before it and holds back everything accepted after it. Among
+operations that may leave, the highest class goes first and the oldest within
+a class. One
 Utility or Background operation at most is in flight on a hardware queue.
 Background is held to its share while foreground work exists (below), with two
 exceptions that keep ordering from turning the throttle into a stall:
