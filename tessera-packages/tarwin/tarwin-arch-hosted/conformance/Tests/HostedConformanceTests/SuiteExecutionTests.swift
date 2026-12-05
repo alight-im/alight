@@ -454,6 +454,20 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testTracePerCPUEventsHold() {
+    let result = run("trace.per-cpu-events")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "trace per-cpu events wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tnine-classes-published-and-decoded\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tinterrupted-emission-counted-lost\tcompleted-passed"
+      })
+  }
+
   func testTraceMonotonicOrderingHolds() {
     let result = run("trace.monotonic")
     XCTAssertEqual(

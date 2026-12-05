@@ -33,6 +33,13 @@ public struct WaitWake: Equatable, Sendable {
 
 /// FIFO blocking for a condition. The queue only changes a waiter from queued
 /// to ready; the scheduler performs the actual state transition after return.
+///
+/// The gate is a plain spinlock held for constant work in every operation.
+/// A composition whose admission, cancellation, wake or evidence read can run
+/// both in interrupt context and below it uses the `Interrupts` forms:
+/// masking only around the outer call is easy to miss, and entering the gate
+/// unmasked lets an interrupt on the same CPU spin on a lock its interrupted
+/// victim already holds.
 public struct KernelWaitQueue: ~Copyable {
   private let gate = KernelSpinLock(class: .waitQueueState)
   private let sleepers: PinnedSlab<WaitQueueSleeper>
@@ -106,6 +113,33 @@ public struct KernelWaitQueue: ~Copyable {
     return prepareLocked(thread: thread, context: context)
   }
 
+  /// Interrupt-safe admission. `mask` runs before the gate is taken and the
+  /// matching `restore` runs immediately after it is released; the queueing
+  /// itself is exactly `prepare`'s constant-time intrusive insertion. Use it
+  /// where an interrupt context on the same CPU can admit, cancel, wake or
+  /// inspect this queue.
+  @_semantics("tarwin.context.any")
+  public borrowing func prepareInterrupts(
+    thread: UInt64, context: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> WaitTicket? {
+    guard thread != 0 else { return nil }
+    let ticket = gate.lockInterrupts(mask: mask)
+    let prepared = prepareLocked(thread: thread, context: context)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return prepared
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func prepareUnlessLocked(
+    thread: UInt64, context: UInt64, exclude: () -> Bool
+  ) -> WaitPrepareResult {
+    if exclude() { return .excluded }
+    guard let ticket = prepareLocked(thread: thread, context: context) else { return .full }
+    return .queued(ticket)
+  }
+
   /// Queue exactly as `prepare`, but evaluate `exclude` while holding the
   /// queue lock. A completion-style producer that stores its predicate before
   /// waking the queue therefore cannot both wake this waiter and make the
@@ -117,9 +151,23 @@ public struct KernelWaitQueue: ~Copyable {
     guard thread != 0 else { return .invalid }
     gate.lock()
     defer { gate.unlock() }
-    if exclude() { return .excluded }
-    guard let ticket = prepareLocked(thread: thread, context: context) else { return .full }
-    return .queued(ticket)
+    return prepareUnlessLocked(thread: thread, context: context, exclude: exclude)
+  }
+
+  /// Interrupt-safe excluded admission. The exclusion predicate keeps its
+  /// exact position inside the queue lock, now inside the masked section, so
+  /// the predicate edge and the insertion stay one atomic edge exactly as
+  /// `prepareUnless` has it.
+  @_semantics("tarwin.context.any")
+  public borrowing func prepareUnlessInterrupts(
+    thread: UInt64, context: UInt64, exclude: () -> Bool,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> WaitPrepareResult {
+    guard thread != 0 else { return .invalid }
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = prepareUnlessLocked(thread: thread, context: context, exclude: exclude)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
   }
 
   /// Remove a queued slot directly. Callers validate the ticket generation
@@ -147,23 +195,40 @@ public struct KernelWaitQueue: ~Copyable {
     return found
   }
 
+  // Caller holds the gate.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: WaitTicket) -> Bool {
-    guard sleepers.indices.contains(ticket.slot) else { return false }
-    gate.lock()
-    defer { gate.unlock() }
+  private borrowing func cancelLocked(_ ticket: WaitTicket) -> Bool {
     guard sleepers[ticket.slot].queued, sleepers[ticket.slot].serial == ticket.serial else {
       return false
     }
     return unlink(ticket.slot) != nil
   }
 
-  /// Wake at most `count` waiters in FIFO order. `count` zero wakes nobody;
-  /// use `UInt32.max` for wake-all.
   @_semantics("tarwin.context.any")
-  public borrowing func wake(count: UInt32, ready: (WaitWake) -> Void) -> UInt32 {
+  public borrowing func cancel(_ ticket: WaitTicket) -> Bool {
+    guard sleepers.indices.contains(ticket.slot) else { return false }
     gate.lock()
     defer { gate.unlock() }
+    return cancelLocked(ticket)
+  }
+
+  /// Interrupt-safe cancellation. Generation validation and the exact list
+  /// surgery are `cancel`'s own, inside the masked section.
+  @_semantics("tarwin.context.any")
+  public borrowing func cancelInterrupts(
+    _ ticket: WaitTicket,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Bool {
+    guard sleepers.indices.contains(ticket.slot) else { return false }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let cancelled = cancelLocked(ticket)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    return cancelled
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func wakeLocked(count: UInt32, ready: (WaitWake) -> Void) -> UInt32 {
     var woken: UInt32 = 0
     while woken < count, head.pointee != -1 {
       let slot = head.pointee
@@ -176,11 +241,49 @@ public struct KernelWaitQueue: ~Copyable {
     return woken
   }
 
+  /// Wake at most `count` waiters in FIFO order. `count` zero wakes nobody;
+  /// use `UInt32.max` for wake-all.
+  @_semantics("tarwin.context.any")
+  public borrowing func wake(count: UInt32, ready: (WaitWake) -> Void) -> UInt32 {
+    gate.lock()
+    defer { gate.unlock() }
+    return wakeLocked(count: count, ready: ready)
+  }
+
+  /// Interrupt-safe wake. The mask covers the whole FIFO drain exactly as the
+  /// gate did, so each `ready` publication keeps its position inside the
+  /// atomic queue mutation: an interrupt-driven producer cannot observe or
+  /// publish a half-updated chain, and the exact interrupt state returns only
+  /// after every woken waiter's evidence is published.
+  @_semantics("tarwin.context.any")
+  public borrowing func wakeInterrupts(
+    count: UInt32, ready: (WaitWake) -> Void,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> UInt32 {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let woken = wakeLocked(count: count, ready: ready)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return woken
+  }
+
   @_semantics("tarwin.context.any")
   public borrowing func queuedCount() -> Int {
     gate.lock()
     defer { gate.unlock() }
     return queuedTotal.load(ordering: .relaxed)
+  }
+
+  /// Interrupt-safe queued-cardinality read. The counter is gate-protected
+  /// metadata, so the read takes the gate under the same mask discipline as
+  /// every other operation rather than racing an interrupted mutation.
+  @_semantics("tarwin.context.any")
+  public borrowing func queuedCountInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Int {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let count = queuedTotal.load(ordering: .relaxed)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return count
   }
 }
 
@@ -218,10 +321,44 @@ public struct KernelCompletion: ~Copyable {
     }
   }
 
+  /// Interrupt-safe wait admission. The completion predicate keeps its exact
+  /// position inside the queue gate, now inside the masked section, so an
+  /// interrupt-driven completion cannot both wake this waiter and make the
+  /// caller believe no waiter was queued.
+  @_semantics("tarwin.context.any")
+  public borrowing func waitInterrupts(
+    thread: UInt64, context: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> CompletionWaitResult {
+    switch queue.prepareUnlessInterrupts(
+      thread: thread, context: context,
+      exclude: { done.load(ordering: .acquiring) },
+      mask: mask, restore: restore
+    ) {
+    case .queued(let ticket): return .queued(CompletionTicket(ticket: ticket))
+    case .excluded: return .alreadyComplete
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
   @_semantics("tarwin.context.any")
   public borrowing func complete(ready: (WaitWake) -> Void) -> UInt32 {
     done.store(true, ordering: .releasing)
     return queue.wake(count: .max, ready: ready)
+  }
+
+  /// Interrupt-safe completion. The permanent done word is published before
+  /// the masked drain exactly as `complete` publishes it before the gate, so
+  /// a later admission on any CPU completes immediately while the woken
+  /// waiters keep their FIFO order inside the masked section.
+  @_semantics("tarwin.context.any")
+  public borrowing func completeInterrupts(
+    ready: (WaitWake) -> Void,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> UInt32 {
+    done.store(true, ordering: .releasing)
+    return queue.wakeInterrupts(count: .max, ready: ready, mask: mask, restore: restore)
   }
 
   @_semantics("tarwin.context.any")
@@ -232,5 +369,14 @@ public struct KernelCompletion: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func cancel(_ ticket: CompletionTicket) -> Bool {
     queue.cancel(ticket.ticket)
+  }
+
+  /// Interrupt-safe cancellation of one completion wait.
+  @_semantics("tarwin.context.any")
+  public borrowing func cancelInterrupts(
+    _ ticket: CompletionTicket,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Bool {
+    queue.cancelInterrupts(ticket.ticket, mask: mask, restore: restore)
   }
 }
