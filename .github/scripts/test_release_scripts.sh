@@ -352,6 +352,56 @@ check "runtime validation rejects an unknown platform" 2 \
 check "runtime validation refuses a missing file" 1 \
     bash "$scripts/validate_runtime_dependencies.sh" "$work/absent-runtime" linux-x86_64
 
+echo "== check_macos_toolchain.sh =="
+
+# The workflow runs this check only on macOS, but the behavior under test is
+# the active toolchain contract rather than the host platform. A fixture
+# xcodebuild supplies exact output, including failure, so the accepting and
+# refusing paths run in the Linux release container as well.
+cat > "$runtime_tools/xcodebuild" <<'EOF'
+#!/bin/bash
+case "${XCODEBUILD_FIXTURE:-good}" in
+    good)
+        printf '%s\n' 'Xcode 27.1' 'Build version 27A100'
+        ;;
+    exact)
+        printf '%s\n' 'Xcode 27' 'Build version 27A100'
+        ;;
+    wrong)
+        printf '%s\n' 'Xcode 26.4' 'Build version 26A100'
+        ;;
+    malformed)
+        printf '%s\n' 'not an Xcode version report'
+        ;;
+    broken)
+        printf '%s\n' 'xcodebuild: error: unable to resolve active developer directory' >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$runtime_tools/xcodebuild"
+
+toolchain_validate() {
+    mode=$1
+    env XCODEBUILD_FIXTURE="$mode" \
+        bash "$scripts/check_macos_toolchain.sh"
+}
+
+check "Xcode 27.x toolchain accepted" 0 \
+    toolchain_validate good
+check "exact Xcode 27 toolchain accepted" 0 \
+    toolchain_validate exact
+check "Xcode 26 toolchain refused" 1 \
+    toolchain_validate wrong
+expect_in "wrong toolchain refusal names Xcode 27" "not Xcode 27"
+check "malformed toolchain version refused" 1 \
+    toolchain_validate malformed
+check "unusable toolchain refused" 1 \
+    toolchain_validate broken
+expect_in "toolchain failure says xcodebuild failed" "xcodebuild -version failed"
+check "toolchain validation rejects arguments" 2 \
+    bash "$scripts/check_macos_toolchain.sh" unexpected
+
 echo "== check_release_tag.sh =="
 
 # A local bare remote plus a client clone: ls-remote resolves `origin`
@@ -2488,11 +2538,8 @@ for script in "$extracted_scripts"/script-*.sh; do
     if ! bash -n "$script" 2>"$work/bash-n-error"; then
         structural_error "$(basename "$script") does not parse: $(cat "$work/bash-n-error")"
     fi
-    if grep -Fq '${{ inputs' "$script"; then
-        structural_error "$(basename "$script") interpolates dispatch inputs into shell source"
-    fi
-    if grep -Fq '${{ matrix' "$script"; then
-        structural_error "$(basename "$script") interpolates matrix values into shell source"
+    if grep -Fq '${{' "$script"; then
+        structural_error "$(basename "$script") interpolates a GitHub expression into shell source"
     fi
 done
 
@@ -2508,6 +2555,8 @@ injobs && $0 ~ /^  [A-Za-z0-9_-]+:$/ {
     timeout[job] = 0
     condition[job] = ""
     contents[job] = ""
+    continue_error[job] = ""
+    failfast[job] = ""
     next
 }
 injobs && job != "" && $0 ~ /^    timeout-minutes:/ {
@@ -2526,11 +2575,24 @@ injobs && job != "" && $0 ~ /^      contents:/ {
     contents[job] = value
     next
 }
+injobs && job != "" && $0 ~ /^    continue-on-error:/ {
+    value = $0
+    sub(/^    continue-on-error:[[:space:]]*/, "", value)
+    continue_error[job] = value
+    next
+}
+injobs && job != "" && $0 ~ /^      fail-fast:/ {
+    value = $0
+    sub(/^      fail-fast:[[:space:]]*/, "", value)
+    failfast[job] = value
+    next
+}
 END {
     for (i = 1; i <= count; i++) {
         job = jobs[i]
-        printf "%s\001%d\001%s\001%s\n", \
-            job, timeout[job], condition[job], contents[job]
+        printf "%s\001%d\001%s\001%s\001%s\001%s\n", \
+            job, timeout[job], condition[job], contents[job], \
+            continue_error[job], failfast[job]
     }
 }
 ' "$release_workflow" > "$job_table"
@@ -2540,12 +2602,22 @@ if [ ! -s "$job_table" ]; then
 fi
 
 job_count=0
-while IFS=$'\001' read -r job_name has_timeout condition contents; do
+while IFS=$'\001' read -r job_name has_timeout condition contents continue_error fail_fast; do
     [ -n "$job_name" ] || continue
     job_count=$((job_count + 1))
     if [ "$has_timeout" != 1 ]; then
         structural_error "job $job_name has no timeout-minutes"
     fi
+    if [ -n "$continue_error" ]; then
+        structural_error "job $job_name carries job-level continue-on-error"
+    fi
+    case "$job_name" in
+        build-macos|build-linux)
+            if [ "$fail_fast" != false ]; then
+                structural_error "matrix job $job_name does not disable fail-fast cancellation"
+            fi
+            ;;
+    esac
     case "$job_name" in
         plan|validate-linux|validate-macos|build-macos|build-linux|release)
             case "$condition" in
@@ -2595,6 +2667,33 @@ fi
 # races are already rejected by the pre- and post-build tag checks.
 if grep -Eq '^concurrency:' "$release_workflow"; then
     structural_error "release.yml uses a workflow concurrency group that can cancel a pending dispatch"
+fi
+
+# Release automation is repository content too: it must not depend on one
+# machine's home, root or toolchain installation layout. The test harness is
+# excluded because its fixtures deliberately spell forbidden runtime paths as
+# attack data; every operative workflow and script is scanned. The pattern
+# pieces are concatenated so this harness's own scanner text is not a hit.
+machine_path_pattern='/''Users/|/''root/|/''Applications/|swiftly/toolchains|toolchains/[0-9]|(^|[^A-Za-z0-9])home/'
+machine_path_hits="$work/machine-path-hits"
+: > "$machine_path_hits"
+for scanned in "$release_workflow" "$scripts"/*.sh "$scripts"/*.swift; do
+    [ -e "$scanned" ] || continue
+    if [ "$(basename "$scanned")" = test_release_scripts.sh ]; then
+        continue
+    fi
+    grep -HnE "$machine_path_pattern" "$scanned" >> "$machine_path_hits" || true
+done
+if [ -s "$machine_path_hits" ]; then
+    sed 's/^/     | /' "$machine_path_hits" | head -10
+    structural_error "release automation carries a hard-coded machine or toolchain path"
+fi
+if [ "$(grep -Fc 'bash .github/scripts/check_macos_toolchain.sh' \
+        "$release_workflow")" -ne 2 ]; then
+    structural_error "macOS validation and build legs do not both validate the active Xcode 27 toolchain"
+fi
+if grep -Eq 'xcode-select[[:space:]]+(-s|--switch)([[:space:]]|$)' "$release_workflow"; then
+    structural_error "release.yml discovers a toolchain through a machine-specific installation path"
 fi
 
 regression_counts=$(awk '

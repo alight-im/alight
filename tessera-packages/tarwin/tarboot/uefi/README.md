@@ -137,16 +137,18 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   cold restarts tarboot asks firmware for, the anti-rollback counter, the
   recovery set (on a second disk, the recovery volume) and the stop when
   nothing is bootable. Needs what `boot.sh` needs.
-- `qemu/tarwin.sh <work directory> <directory holding tarwin-kernel-aarch64.elf>`:
+- `qemu/tarwin.sh <work directory> <directory holding tarwin-kernel-<arch>.elf>`:
   boots the composed Tarwin kernel (`tessera/build/tarwin-kernel`) as the
   kernel of a signed set through the unchanged application, behind the
   stand-in with Secure Boot enforcing, and reads the stage it reached from
   its boot record with `../soc/qemu/kernel_stage.py` through the QEMU
-  monitor (`TARBOOT_INSPECT` of `run.sh`; decision BO-084). Passes when two
-  boots report the measured and installed kernel before ExitBootServices and
+  monitor (`TARBOOT_INSPECT` of `run.sh`; decision BO-084). `TARBOOT_ARCH`
+  is aarch64, x64 or rv64; x64 needs a host processor under KVM and rv64
+  needs Secure-Boot-enforcing firmware, as above. Passes when two boots
+  report the measured and installed kernel before ExitBootServices and
   reach the established stage or a later one at different virtual bases.
-  aarch64 only, for the reasons above. Needs what `boot.sh` needs and QEMU
-  10.1 or later, which that kernel requires.
+  Needs what `boot.sh` needs and QEMU 10.1 or later, which that kernel
+  requires.
 
 The TPM's anti-rollback counter on a UEFI machine is written by its own
 index and write-locked by tarboot on every boot, because firmware closes the

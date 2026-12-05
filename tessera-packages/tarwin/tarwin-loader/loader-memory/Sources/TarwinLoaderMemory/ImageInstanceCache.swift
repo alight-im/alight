@@ -78,7 +78,9 @@ public struct ImageInstanceCache: ~Copyable {
     records: UnsafeMutableBufferPointer<ImageInstanceRecord>,
     attachments: UnsafeMutableBufferPointer<ImageAttachment>
   ) {
-    guard nodes.count == codes.count, nodes.count == datas.count, nodes.count == records.count
+    guard nodes.count == codes.count, nodes.count == datas.count, nodes.count == records.count,
+      imageCachePinnedMemoryOwnership(
+        nodes: nodes, codes: codes, datas: datas, records: records, attachments: attachments)
     else { return nil }
     index = ImageSharingCache(nodes: nodes)
     self.codes = codes

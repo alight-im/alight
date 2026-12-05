@@ -70,6 +70,15 @@ final class RestartTests: XCTestCase {
     XCTAssertEqual(syscallExecutionShape(of: TarwinCall.handleClose), .synchronousNonblocking)
   }
 
+  func testChannelCallShapeIsSelectedByThePortWord() {
+    // IP-056: a handle name is never zero, so the zero port word cannot be a
+    // completion port; it selects the blocking form, anything else the
+    // asynchronous submission.
+    XCTAssertEqual(syscallChannelCallShape(port: 0), .blocking)
+    XCTAssertEqual(syscallChannelCallShape(port: 1), .asynchronousSubmission)
+    XCTAssertEqual(syscallChannelCallShape(port: UInt64.max), .asynchronousSubmission)
+  }
+
   func testFreezeDoesNotCancelAndTerminationHasNoUserResult() {
     XCTAssertEqual(
       syscallRestartDisposition(shape: .blocking, event: .freeze), .remainParked)

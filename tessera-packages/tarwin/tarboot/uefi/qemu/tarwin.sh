@@ -1,13 +1,14 @@
 #!/bin/sh
 # Boot the composed Tarwin kernel through tarboot's PE32+ UEFI application on
-# QEMU `virt` under EDK II with Secure Boot enforcing: milestone W0's boot
-# path from firmware starting tarboot to the kernel running at its randomized
-# virtual base.
+# QEMU under EDK II with Secure Boot enforcing: milestone W0's boot path from
+# firmware starting tarboot to the kernel running at its randomized virtual
+# base.
 #
-#   tarwin.sh <work directory> <directory holding tarwin-kernel-aarch64.elf> [<seconds>]
+#   tarwin.sh <work directory> <directory holding tarwin-kernel-<arch>.elf> [<seconds>]
 #
+# TARBOOT_ARCH names the architecture, aarch64 (the default), x64 or rv64.
 # The kernel link is the one `tessera/build/tarwin-kernel/build-kernel.sh
-# aarch64 <directory>` writes. As in ../../soc/qemu/tarwin.sh it is converted
+# <arch> <directory>` writes. As in ../../soc/qemu/tarwin.sh it is converted
 # and signed as the kernel image of a section 6.3 boot set, whose other
 # members are the stand-ins of boot.sh; the application, behind the platform
 # stand-in (platform/), verifies, measures, places and enters it exactly as
@@ -19,22 +20,27 @@
 # kernel and reach `established` or a later stage at two different image
 # bases (section 7.6).
 #
-# aarch64 only: no emulated x64 processor is admitted (decision BO-069), and
-# the rv64 firmware QEMU ships is refused at Secure Boot (decision BO-071).
+# On x64 only a host processor can be admitted (decision BO-069): run.sh uses
+# KVM where the host offers it. The rv64 firmware QEMU ships is refused at
+# Secure Boot (decision BO-071); use firmware that enforces it.
 #
-# Needs what boot.sh needs, llvm-nm, and a QEMU whose `max` CPU has what the
-# kernel requires (10.1 or later).
+# Needs what boot.sh needs, llvm-nm, and a QEMU whose CPU has what the kernel
+# requires (10.1 or later).
 set -eu
-usage="usage: tarwin.sh <work directory> <directory holding tarwin-kernel-aarch64.elf> [<seconds>]"
+usage="usage: tarwin.sh <work directory> <directory holding tarwin-kernel-<arch>.elf> [<seconds>]"
 work=${1:?$usage}
 link_directory=${2:?$usage}
 seconds=${3:-300}
-[ "${TARBOOT_ARCH:-aarch64}" = aarch64 ] || {
-  echo "tarwin.sh: the UEFI application enters a kernel on aarch64 only under QEMU" >&2; exit 2; }
+arch=${TARBOOT_ARCH:-aarch64}
+case $arch in
+  aarch64) page=4000 ;;
+  x64|rv64) page=1000 ;;
+  *) echo "tarwin.sh: no UEFI kernel boot for $arch" >&2; exit 2 ;;
+esac
 uefi=$(cd "$(dirname "$0")" && pwd)
 here=$(cd "$uefi/../../soc/qemu" && pwd)
 : "${SECURE_BOOT_KEY:?set SECURE_BOOT_KEY and SECURE_BOOT_CERT: tarboot needs Secure Boot on}"
-elf=$(cd "$link_directory" && pwd)/tarwin-kernel-aarch64.elf
+elf=$(cd "$link_directory" && pwd)/tarwin-kernel-$arch.elf
 [ -f "$elf" ] || { echo "tarwin.sh: no $elf" >&2; exit 2; }
 . "$here/common.sh"
 prepare
@@ -51,7 +57,7 @@ bases=
 prebuilt=
 for round in 1 2; do
   TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=$prebuilt \
-    TARBOOT_INSPECT="python3 $here/kernel_stage.py $record $span 4000" \
+    TARBOOT_INSPECT="python3 $here/kernel_stage.py $record $span $page" \
     sh "$uefi/run.sh" "$work/root.der" "$work/uefi" \
     BOOT-A.TIR="$set/TARWIN.TIR" BOOT-A.SIG="$set/TARWIN.SIG" -- "$seconds" \
     > "$work/console.$round" 2> "$work/stage.$round" || true

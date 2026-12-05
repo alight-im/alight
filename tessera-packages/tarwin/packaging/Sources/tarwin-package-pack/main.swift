@@ -95,6 +95,16 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack macosimage --release <release-directory> --output <release.dmg>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack macosimagecheck --release-disk-image <release.dmg>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrorstage --package <archive> --output <mirror-root>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
@@ -195,7 +205,8 @@ guard let mode = arguments.first,
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
     "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
-    "macosarchivecheck", "mirrorstage", "mirrorlayoutcheck", "mirrorrelease",
+    "macosarchivecheck", "macosimage", "macosimagecheck", "mirrorstage",
+    "mirrorlayoutcheck", "mirrorrelease",
     "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "mirrorsitecheck",
     "catalog", "catalogcheck",
   ].contains(mode)
@@ -216,6 +227,7 @@ var mediaPath: String?
 var imagePath: String?
 var releasePath: String?
 var releaseArchivePath: String?
+var releaseDiskImagePath: String?
 var mirrorLayoutPath: String?
 var mirrorHost: String?
 var mirrorPort: UInt16 = 80
@@ -284,6 +296,7 @@ while !arguments.isEmpty {
   case "--image": imagePath = value
   case "--release": releasePath = value
   case "--release-archive": releaseArchivePath = value
+  case "--release-disk-image": releaseDiskImagePath = value
   case "--mirror": mirrorLayoutPath = value
   case "--host": mirrorHost = value
   case "--prefix": mirrorPrefix = value
@@ -443,6 +456,11 @@ func printMacOSArchiveReport(_ report: MacOSReleaseArchiveReport) {
   print("macos archive \(report.archiveBytes) bytes")
 }
 
+func printMacOSDiskImageReport(_ report: MacOSReleaseDiskImageReport) {
+  printReleaseReport(report.release)
+  print("macos disk image \(report.imageBytes) bytes")
+}
+
 func printCatalog(_ catalog: TrainReleaseCatalog) {
   print("catalog entries \(catalog.entries.count)")
   for entry in catalog.entries {
@@ -568,6 +586,16 @@ do {
     printReleaseReport(
       try validateMacOSTrainReleaseArchive(
         path: releaseArchivePath, options: validationOptions()))
+  case "macosimage":
+    guard let releasePath, let output else { usage() }
+    printMacOSDiskImageReport(
+      try stageMacOSTrainReleaseDiskImage(
+        release: releasePath, output: output, options: validationOptions()))
+  case "macosimagecheck":
+    guard let releaseDiskImagePath else { usage() }
+    printMacOSDiskImageReport(
+      try validateMacOSTrainReleaseDiskImage(
+        path: releaseDiskImagePath, options: validationOptions()))
   case "mirrorstage":
     guard let package, let output else { usage() }
     printMirrorLayoutReport(

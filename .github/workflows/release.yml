@@ -139,6 +139,11 @@ name: Release
 #   Symbolic links, submodules and other non-regular objects are refused
 #   before either export is extracted, so the build cannot read runner state
 #   or source bytes the tagged commit does not carry;
+# - macOS legs validate the runner's active Xcode 27 toolchain through
+#   xcodebuild rather than discovering a toolchain through machine-specific
+#   installation paths: the xcode-27 runner label is the environment
+#   contract, and a wrong active toolchain fails before validation or build
+#   evidence can be produced;
 # - checkout and artifact transfer use the current Node action generation,
 #   matching ci.yml, so GitHub's retirement of an older action runtime cannot
 #   fail publication before the first build or strand verified binaries at
@@ -327,8 +332,8 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
-      - name: Use the newest Xcode 27
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - name: Require the runner's active Xcode 27 toolchain
+        run: bash .github/scripts/check_macos_toolchain.sh
       - name: Run the registered validation suites
         env:
           PKG: ${{ inputs.package }}
@@ -367,8 +372,8 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
-      - name: Use the newest Xcode 27
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+      - name: Require the runner's active Xcode 27 toolchain
+        run: bash .github/scripts/check_macos_toolchain.sh
       - name: Build ${{ matrix.bin.product }} reproducibly
         env:
           RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}

@@ -101,8 +101,8 @@ public enum ImageProcessLoad: Equatable {
   /// attached to its code, which the record says is executable. No code page
   /// is mapped yet.
   case loaded(ImageProcessInstance)
-  /// The immutable file, final protection plan, staging reservation or page
-  /// frame overlap or wrap. Nothing was made.
+  /// The immutable file, final protection plan, staging reservation, page
+  /// frame or pinned instance/process state overlap or wrap. Nothing was made.
   case invalid
   /// The file is not the one the code was signed as, or there is no object
   /// or frame for the template.
@@ -143,10 +143,11 @@ extension KernelProtectedData {
   ) -> ImageProcessLoad {
     let pageSize = UInt64(objects.pointee.pageSize)
     // Memory ownership is proved before any object or mapping is made:
-    // otherwise staging or the page frame could rewrite the immutable file
-    // or protection plan that the load and its rollback still have to read.
-    guard imageProcessLoadMemoryOwnership(
-      file: file, protections: protections, staging: staging, frame: frame)
+    // otherwise staging or the page frame could rewrite the immutable file,
+    // the protection plan or the pinned state the load and its rollback read.
+    guard imageProcessLoadPinnedMemoryOwnership(
+      file: file, protections: protections, staging: staging, frame: frame,
+      storage: storage, target: target)
     else { return .invalid }
     // An invalidated instance is refused before anything is made for it.
     if let named = storage.record.pointee.image,
@@ -257,6 +258,9 @@ extension KernelProtectedData {
     storage: ImageInstanceStorage, target: ImageProcessTarget,
     frame: UnsafeMutableBufferPointer<UInt8>, machine: inout Machine
   ) -> Bool {
+    guard imageProcessUnloadPinnedMemoryOwnership(
+      protections: protections, frame: frame, storage: storage, target: target)
+    else { return false }
     guard
       var mapping = ImageInstanceMapping(
         code: code, objects: objects, state: storage.code, attachments: storage.attachments,

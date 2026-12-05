@@ -1,4 +1,131 @@
 # Tarwin specification audit
+Round 168, first increment, at 18264: fold the Tarwin-affecting landed
+changes of 18237 to 18264. They are 18238 (x64 user protection keys are
+implemented as exact architectural mechanism evidence, recorded centrally as
+AX-073: CPUID PKU instruction evidence and the PKRU XSAVE component are
+tracked independently and usable together only after machine-wide
+intersection, user base and large leaves carry keys 0 through 15 in bits
+62...59 while retagging is restricted to present user leaves, PKRU is a
+zero-extended 32-bit per-thread access/write-disable register outside the
+ordinary XSAVE image, XCR0 publication adds component 9 only to a complete
+ordinary baseline, and the QEMU probe executes the real user-entry,
+exception-return and machine-context objects to prove PKRU context
+preservation, keyed read/write/access-disable faults, WRPKRU reopening and
+execution of a key-disabled code page; sections 13 and 25),
+18239 (failed early-service bootstrap closes its channel-pair ownership
+exactly, recorded centrally as IP-102: installation failure closes both
+unpublished ends, resolution failure closes the peer end after nothing is
+written, a pre-publication startup-write refusal restores every consumed
+endpoint into discovery before closing the peer end, registration failure
+closes the written but never-wired peer end, and the installed child end
+remains the never-started process's property rather than being closed under
+it; sections 6 and 11),
+18240 (aarch64 exact data-cache range maintenance is implemented and booted,
+recorded centrally as AA-086: CTR_EL0.DminLine discovers the line stride,
+clean and flush accept arbitrary nonempty representable byte ranges and
+maintain every touched line in ascending order to the point of coherence,
+invalidate is restricted to whole-line ownership because it discards dirty
+bytes, malformed geometry is refused before maintenance, and the bare-metal
+QEMU probe executes production validation and the clean, flush and
+whole-line invalidate sequences over cacheable translated memory; sections
+5, 13 and 19),
+18246 (the root platform gate now wires the newest architecture probes:
+the aarch64 exact data-cache maintenance probe and the x64 user-protection
+keys probe run beside the existing instruction-cache and supervisor-key
+rows, so the integration gate rather than package-local knowledge carries
+that machine evidence; section 34),
+18247 (macOS system-defined subtype-8 media keys enter the hosted HID path
+as a Consumer-page device: power, brightness, keyboard illumination, mute,
+volume, transport and eject keys map to fifteen one-bit usages in a fixed
+report order, state `0x0a` is down, unchanged repeated events emit no
+report, focus loss emits an all-released consumer report, the driver exposes
+the matching descriptor as device 6 and incorrect payload sizes remain
+ignored; section 19),
+18248 (DICE attestation issuance is alias exact, copied centrally as SE-094
+from `tarwin-security/decisions.md`: public-key derivation, certificate
+issuance and evidence writing prove their CDI, certificate-chain, transcript
+and subject-key inputs disjoint from the whole output before the first
+output byte, adjacency remains valid, and overlap is a write-nothing refusal
+rather than an in-place operation, so output cannot destroy secret input or
+make copied evidence depend on addresses; sections 6 and 25),
+18252 (the LibTessera target probe's ring-channel validation is now embedded
+exact: the probe kernel's production ring submission interpreter parks
+channel writes and reads during the ring turn, drains them through the
+probe's synchronous channel providers after table and port locks drop,
+completes them as Io ring records with the event handle moved across the
+channel, and the harness kernel compiles under `-no-allocations` with every
+production module instead of carrying a checker exemption, while the
+freestanding link remains the emitted-allocation check; sections 10, 16 and
+34),
+18253 (SCMI pin-control device-tree states are resolved, recorded centrally
+as DV-159: the `protocol@19` node's direct `-pins` children carry string
+pin, group and function names, phandles and the generic bias, Schmitt,
+drive-strength, slew-rate and low-power configuration the family can
+represent; malformed trees, duplicate names, nested state shapes, unsupported
+electrical properties and contradictory boolean forms are refused rather
+than partially applied, resource names are indexed once at startup because
+the protocol has no reverse lookup, pin ownership is requested pin by pin
+even across group boundaries, scale evidence covers 60,000 resources, and
+18263 uses strict validating UTF-8 decoding for node, property and state
+strings throughout the same parser; sections 19 and 20),
+18254 (release-layout artifact production and checking parallelize only
+independent lanes: package/metadata emission runs beside recovery-image
+generation, reproduction checking uses the same two lanes, six whole-object
+inventory hashes use the host's processors, results are collected in the
+serial contract's order, the first failure identity is unchanged and a
+partial output still never becomes publishable; section 36),
+18257 (reclaim aging cadence adapts exactly across pressure transitions,
+recorded centrally as RC-026: the aging clock counts elapsed pressure-thread
+passes since the last epoch, critical memory ages every pass, warning memory
+every second pass and other memory every fourth, greater urgency can open an
+epoch immediately, relaxation preserves accrued silence instead of doubling
+or restarting aging, and epoch arithmetic saturates; section 13),
+18258 (the hosted section 32 limits suite proves the 65,536-handle
+per-process default through production job-width resolution, process backing
+admission and handle-table installation: exact boundary names resolve,
+one-more installation and one-deeper backing are refused whole, process-exit
+drain and last-handle accounting are exact, and simultaneous process owners
+on separate hosted processors exercise the boundary without overcommit;
+sections 32 and 34),
+18262 (terminal-standing job-kill attribution gains the object-space read
+epoch TA-019 gave memory-pressure jetsam, copied centrally as TA-020: the
+exact token generation is proved live inside the epoch, the fixed process
+slot cannot be recycled beneath the task-space termination attempt, and a
+process that exits first loses the first-claimant race rather than letting
+`jobKilled` hit a later occupant. Deferred lifecycle worker access uses the
+same exact-live gate for its constant task-space access, copied centrally
+as TA-021, so a queued standing drain or footprint-violation retry cannot
+read or charge the next process admitted into a recycled slot; sections 9,
+11 and 13),
+and 18264 (LD-138's per-train image instance cache gains direct ownership
+evidence: two loads of one image under one train share one instance, the
+same image under another train is another instance, eviction occurs only at
+the last hold with nothing loaded, an evicted slot is reusable, repeated or
+stale release is refused, instance and attachment saturation are exact,
+and cycling acquire/release in a populated cache does not grow with cache
+population; section 7).
+
+Sequences 18237, 18241, 18242, 18244, 18245, 18249, 18250, 18255, 18256,
+18259 and 18260 are KiOS or swift-packages implementation work with no
+Tarwin implementation change in their landed paths. Sequence 18243 is mirror
+audit metadata with no Tarwin implementation change. Sequence 18251 is
+release continuous-integration automation with no Tarwin implementation
+change. Sequence 18261 is the Tarwin documentation audit fold of 18175 to
+18236 itself. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the coverage supplement
+now records this evidence and the implementation-decision copy is recorded
+in its own file.
+
+Decision-log integrity in this increment: SE-094 is copied from
+`tarwin-security/decisions.md`, and TA-020 and TA-021 are copied from
+`tarwin-task/decisions.md`. TA-019 was already present in the central
+ledger from the preceding audit increment, so it is not copied twice.
+IP-102, AX-073, AA-086, DV-159 and RC-026 are recorded centrally from the
+implementation because no separate package decision row exists. No other
+landed Tarwin path of 18237 to 18264 changed a package decision ledger. The
+central ledger's remaining duplicate identifiers AR-045, RC-014 and SY-001
+still require implementer renumbering.
+
 Round 167, first increment, at 18236: fold the Tarwin-affecting landed
 changes of 18175 to 18236. They are 18177 (multipath TCP session receive
 memory is bounded by the endpoint receive buffer, recorded in the session's

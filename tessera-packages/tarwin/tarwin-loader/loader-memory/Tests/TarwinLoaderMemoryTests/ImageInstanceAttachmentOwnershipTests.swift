@@ -624,4 +624,111 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
     XCTAssertFalse(imageProcessLoadMemoryOwnership(
       file: file, protections: protections, staging: staging, frame: typed(320, 64)))
   }
+
+  // Instance loading also owns pinned state, not only byte buffers: the two
+  // instance states, protected record, process data and shared attachment
+  // table must be disjoint from one another and from file, plan, staging and
+  // frame memory for both the load and its rollback.
+  func testPinnedInstanceAndProcessStateOwnershipIsExact() throws {
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let code = UnsafeMutablePointer<ImageCodeState>.allocate(capacity: 1)
+    code.initialize(to: ImageCodeState())
+    let data = UnsafeMutablePointer<ImageDataState>.allocate(capacity: 1)
+    data.initialize(to: ImageDataState())
+    let record = UnsafeMutablePointer<ImageInstanceRecord>.allocate(capacity: 1)
+    record.initialize(to: ImageInstanceRecord())
+    let process = UnsafeMutablePointer<ImageProcessData>.allocate(capacity: 1)
+    process.initialize(to: ImageProcessData())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 2)
+    attachments.initialize(repeating: ImageAttachment())
+    defer {
+      attachments.deallocate()
+      process.deinitialize(count: 1)
+      process.deallocate()
+      record.deinitialize(count: 1)
+      record.deallocate()
+      data.deinitialize(count: 1)
+      data.deallocate()
+      code.deinitialize(count: 1)
+      code.deallocate()
+    }
+    let storage = ImageInstanceStorage(
+      code: code, data: data, attachments: attachments, record: record, reservedAttachment: 0)
+    let target = ImageProcessTarget(space: space, base: 0, data: process)
+
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 1024, alignment: 16)
+    backing.initializeMemory(as: UInt8.self, repeating: 0)
+    defer { backing.deallocate() }
+    let file = UnsafeRawBufferPointer(start: backing.baseAddress!, count: 256)
+    let staging = UnsafeMutableRawBufferPointer(start: backing.baseAddress! + 256, count: 256)
+    let frameStart = (backing.baseAddress! + 512).assumingMemoryBound(to: UInt8.self)
+    let frame = UnsafeMutableBufferPointer(start: frameStart, count: 128)
+    let planStart = (backing.baseAddress! + 768).assumingMemoryBound(to: UInt8.self)
+    let protections = UnsafeBufferPointer(start: planStart, count: 128)
+
+    XCTAssertTrue(imageInstancePinnedMemoryOwnership(storage: storage, target: target))
+    XCTAssertTrue(imageProcessLoadPinnedMemoryOwnership(
+      file: file, protections: protections, staging: staging, frame: frame,
+      storage: storage, target: target))
+    XCTAssertTrue(imageProcessUnloadPinnedMemoryOwnership(
+      protections: protections, frame: frame, storage: storage, target: target))
+
+    // Staging inside the protected instance record would let the binder's
+    // input memory rewrite the exact state rollback later reads.
+    let stagingOverRecord = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(record), count: 32)
+    XCTAssertFalse(imageProcessLoadPinnedMemoryOwnership(
+      file: file, protections: protections, staging: stagingOverRecord, frame: frame,
+      storage: storage, target: target))
+
+    // A page frame inside the attachment table would make page-in bookkeeping
+    // overwrite the generation-checked ownership token of another process.
+    let frameOverAttachments = UnsafeMutableBufferPointer<UInt8>(
+      start: UnsafeMutableRawPointer(attachments.baseAddress)?.assumingMemoryBound(to: UInt8.self),
+      count: 16)
+    XCTAssertFalse(imageProcessUnloadPinnedMemoryOwnership(
+      protections: protections, frame: frameOverAttachments,
+      storage: storage, target: target))
+  }
+
+  // The state extents themselves are pairwise exclusive: even with all byte
+  // inputs valid, instance state overlapping process state is not a load.
+  func testOverlappingPinnedInstanceStateIsRefused() {
+    func align(_ value: Int, _ alignment: Int) -> Int {
+      (value + alignment - 1) & ~(alignment - 1)
+    }
+    let codeAt = 0
+    let dataAt = align(
+      MemoryLayout<ImageCodeState>.stride, MemoryLayout<ImageDataState>.alignment)
+    // The process record starts inside the data state rather than after it.
+    let processAt = dataAt + 8
+    var end = dataAt + MemoryLayout<ImageDataState>.stride
+    end = max(end, processAt + MemoryLayout<ImageProcessData>.stride)
+    let recordAt = align(end, MemoryLayout<ImageInstanceRecord>.alignment)
+    end = recordAt + MemoryLayout<ImageInstanceRecord>.stride
+    let attachmentAt = align(end, MemoryLayout<ImageAttachment>.alignment)
+    end = attachmentAt + MemoryLayout<ImageAttachment>.stride
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: end, alignment: 64)
+    defer { raw.deallocate() }
+    func pointer<T>(_ type: T.Type, at offset: Int) -> UnsafeMutablePointer<T> {
+      (raw.baseAddress! + offset).assumingMemoryBound(to: T.self)
+    }
+    let code = pointer(ImageCodeState.self, at: codeAt)
+    let data = pointer(ImageDataState.self, at: dataAt)
+    let record = pointer(ImageInstanceRecord.self, at: recordAt)
+    let process = pointer(ImageProcessData.self, at: processAt)
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>(
+      start: pointer(ImageAttachment.self, at: attachmentAt), count: 1)
+
+    // Only address extents are inspected here; the space pointer itself is
+    // not dereferenced by the ownership proof.
+    let space = UnsafeRawPointer(raw.baseAddress!).assumingMemoryBound(to: UserAddressSpace.self)
+    let storage = ImageInstanceStorage(
+      code: code, data: data, attachments: attachments, record: record, reservedAttachment: 0)
+    let target = ImageProcessTarget(space: space, base: 0, data: process)
+    XCTAssertFalse(imageInstancePinnedMemoryOwnership(storage: storage, target: target))
+  }
+
 }

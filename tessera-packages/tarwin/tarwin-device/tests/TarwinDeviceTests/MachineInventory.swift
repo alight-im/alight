@@ -89,6 +89,23 @@ private struct SimFunction {
   }
   /// A PCI Express capability of the given device/port type.
   func express(_ type: UInt32) -> SimFunction { capability(0x10 | (2 | type << 4) << 16) }
+  /// An MSI capability advertising `1 << exponent` vectors, optional 64-bit
+  /// addressing and optional per-vector masking.
+  func msi(exponent: UInt32 = 0, wide: Bool = false, masking: Bool = false) -> SimFunction {
+    let control = exponent << 1 | (wide ? 0x80 : 0) | (masking ? 0x100 : 0)
+    return capability(0x05 | control << 16)
+  }
+  /// An MSI-X capability whose table and pending bits are in `bar` at the
+  /// supplied BAR-relative offsets.
+  func msix(
+    entries: UInt32 = 4, bar: UInt32 = 0, tableOffset: UInt32 = 0x100,
+    pendingOffset: UInt32 = 0x200
+  ) -> SimFunction {
+    var copy = capability(0x11 | ((entries - 1) << 16), tableOffset & 0xffff_fff8 | bar)
+    let at = copy.capabilityTail
+    copy.words[Int(at / 4) + 2] = pendingOffset & 0xffff_fff8 | bar
+    return copy
+  }
   /// An ACS capability advertising `implements`, of which the function
   /// accepts `accepts`.
   func acs(implements: UInt16, accepts: UInt16? = nil) -> SimFunction {
@@ -557,6 +574,69 @@ final class MachineInventoryTests: XCTestCase {
         pci(1, 0): PciResetRoutes(express: 0x40, advanced: 0, exclusiveBus: false),
         pci(1, 0, 1): PciResetRoutes(express: 0x40, advanced: 0, exclusiveBus: false),
       ])
+  }
+
+  /// MSI-X geometry is long-lived enumeration evidence: exact capability,
+  /// table size and BAR placement are published at the function's location.
+  func testInventoryPublishesMsiXFactsByLocation() throws {
+    var sim = SimMachine()
+    sim.add(
+      endpoint().bar32(0, base: 0x1000_0000, size: 0x1000).msix(
+        entries: 8, tableOffset: 0x100, pendingOffset: 0x200),
+      bus: 0, device: 8)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciMessageSignaledInterrupts[pci(0, 8)],
+      MessageSignaledInterruptInventory(
+        msi: nil,
+        msix: MsiXCapability(
+          offset: 0x50, tableSize: 8,
+          table: MsiXBarStructure(barIndex: 0, offset: 0x100, bytes: 128),
+          pendingBits: MsiXBarStructure(barIndex: 0, offset: 0x200, bytes: 8))))
+    XCTAssertNil(inventory.pciMessageSignaledInterruptRejections[pci(0, 8)])
+  }
+
+  /// MSI geometry keeps its exact multiple-message capability, width and
+  /// mask/pending register placement from the same enumeration transaction.
+  func testInventoryPublishesMsiFactsByLocation() throws {
+    var sim = SimMachine()
+    sim.add(endpoint().msi(exponent: 2, wide: true, masking: true), bus: 0, device: 9)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciMessageSignaledInterrupts[pci(0, 9)],
+      MessageSignaledInterruptInventory(
+        msi: MsiCapability(
+          offset: 0x50, capableVectorCount: 4, uses64BitAddress: true,
+          perVectorMasking: true, maskOffset: 0x60, pendingOffset: 0x64),
+        msix: nil))
+    XCTAssertNil(inventory.pciMessageSignaledInterruptRejections[pci(0, 9)])
+  }
+
+  /// A valid function with neither message-signaled capability is exact
+  /// negative evidence, not an absent dictionary entry.
+  func testInventoryPublishesEmptyMessageInterruptInventoryExactly() throws {
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 11)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciMessageSignaledInterrupts[pci(0, 11)],
+      MessageSignaledInterruptInventory(msi: nil, msix: nil))
+    XCTAssertNil(inventory.pciMessageSignaledInterruptRejections[pci(0, 11)])
+  }
+
+  /// Duplicate MSI evidence is not ambiguously usable: the exact rejection is
+  /// retained and no interrupt geometry is published for later allocation.
+  func testInventoryPublishesMessageInterruptRejectionExactly() throws {
+    var sim = SimMachine()
+    sim.add(endpoint().msi().msi(), bus: 0, device: 10)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertNil(inventory.pciMessageSignaledInterrupts[pci(0, 10)])
+    XCTAssertEqual(
+      inventory.pciMessageSignaledInterruptRejections[pci(0, 10)], .duplicateMsiCapability)
   }
 
   // MARK: Groups

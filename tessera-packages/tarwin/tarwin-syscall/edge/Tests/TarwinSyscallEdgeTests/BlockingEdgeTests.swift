@@ -74,6 +74,42 @@ final class BlockingEdgeTests: XCTestCase {
     }
   }
 
+  func testChannelCallPrimitiveIsOperandSelectedAndCancellable() {
+    XCTAssertEqual(syscallChannelCallPrimitive(port: 0), .channelCall)
+    XCTAssertNil(syscallChannelCallPrimitive(port: 1))
+    XCTAssertNil(syscallChannelCallPrimitive(port: UInt64.max))
+    // The number-only table cannot name it: the same number is the
+    // asynchronous form whenever the port word is nonzero.
+    XCTAssertNil(syscallBlockingPrimitive(of: TarwinCall.channelCall))
+
+    XCTAssertEqual(
+      syscallBlockingRestartDisposition(primitive: .channelCall, event: .freeze), .remainParked)
+    XCTAssertEqual(
+      syscallBlockingRestartDisposition(primitive: .channelCall, event: .terminateThread),
+      .terminateNoResult)
+    XCTAssertEqual(
+      syscallBlockingRestartDisposition(primitive: .channelCall, event: .terminateProcess),
+      .terminateNoResult)
+    // A reply or the peer's close is the operation's own result.
+    XCTAssertEqual(
+      syscallBlockingRestartDisposition(primitive: .channelCall, event: .objectCompletion),
+      .finishWithOperationResult)
+    // A passed deadline completes the call as Timeout, never as success.
+    XCTAssertEqual(
+      syscallBlockingRestartDisposition(primitive: .channelCall, event: .deadline),
+      .finishTimeout)
+    // A wake without a reason re-collects: the caller looks for its reply
+    // again at the head of its end.
+    XCTAssertEqual(
+      syscallBlockingRestartDisposition(primitive: .channelCall, event: .spuriousSchedulerWake),
+      .revalidateCondition)
+    // Cancellation is this primitive's own contract (IP-050, IP-056): the
+    // wait ends as Cancelled where no reply raced it.
+    XCTAssertEqual(
+      syscallBlockingRestartDisposition(primitive: .channelCall, event: .explicitCancel),
+      .finishCancelled)
+  }
+
   func testWaitOnAddressNaturalAlignmentAndUserRangeAreExact() {
     let user: Range<UInt64> = 0x2000..<0x2008
     XCTAssertEqual(
