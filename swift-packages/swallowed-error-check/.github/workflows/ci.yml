@@ -29,6 +29,35 @@ jobs:
           grep -q '^Xcode 27\.' <<<"$version"
       - name: Build
         run: swift build
+      - name: Verify packaged consumption
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "SwallowedErrorCheckDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                plugins: [.plugin(name: "SwallowedErrorCheck", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
+          print("SwallowedErrorCheck dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"
 
   linux:
     name: Linux (${{ matrix.runner }})
@@ -42,3 +71,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build
         run: swift build
+      - name: Verify packaged consumption
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "SwallowedErrorCheckDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                plugins: [.plugin(name: "SwallowedErrorCheck", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
+          print("SwallowedErrorCheck dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"

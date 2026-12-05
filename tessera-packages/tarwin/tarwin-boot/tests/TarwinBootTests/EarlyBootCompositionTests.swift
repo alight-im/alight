@@ -92,6 +92,17 @@ private func admitWritableCompositionACPIInventory(
   return nil
 }
 
+private func fixtureBootSet() -> [UInt8] {
+  // The pinned boot-set bytes are write evidence in the overlap proofs:
+  // hostile-overlap tests alias them with scratch a transition can write
+  // before the composition ever runs — a startup controller's admission
+  // write is caller evidence the composition cannot precede. The global
+  // verification boot set is shared copy-on-write storage, so every
+  // fixture pins its own copy: one test's caller-side writes can never
+  // destroy the measurement authority a parallel test is still verifying.
+  verificationBootSet.map { $0 }
+}
+
 private func compositionFixture(
   usableRegions: [PhysicalRegion], extraRegions: [PhysicalRegion] = []
 ) -> CompositionFixture {
@@ -133,7 +144,7 @@ private func compositionFixture(
   let usable = usableRegions.reduce(UInt64(0)) { $0 + $1.length }
   return CompositionFixture(
     info: info, block: (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) },
-    map: map, log: log, bootSet: verificationBootSet,
+    map: map, log: log, bootSet: fixtureBootSet(),
     blockAddress: 0x10000, mapAddress: 0x12000, usableBytes: usable,
     inventoryScratch: CompositionMemoryInventoryScratch(count: regions.count))
 }
@@ -1779,7 +1790,7 @@ private func splitACPIOwnershipFixture() -> CompositionFixture {
   }
   return CompositionFixture(
     info: info, block: (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) },
-    map: map, log: log, bootSet: verificationBootSet,
+    map: map, log: log, bootSet: fixtureBootSet(),
     blockAddress: 0x10000, mapAddress: 0x12000, usableBytes: 0x800780,
     inventoryScratch: CompositionMemoryInventoryScratch(count: regions.count))
 }

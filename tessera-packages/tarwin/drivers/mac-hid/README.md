@@ -221,3 +221,7 @@ indices publish complete records; full rings drop new records and increment
 `overruns`. The consumer should reset input state if it observes a gap/overrun.
 The frame codec, report builder and ring use no Foundation or steady-state heap
 allocation; AppKit/XPC adapters are regular Swift and may allocate.
+`HIDScaleBenchmarkTests` proves the ring push/pop round trip, overflow drops,
+pointer, keyboard, tablet, gesture and consumer-control translation, and
+malformed-frame rejection each cost the same after hundreds of thousands of
+operations: no scan, allocation or compaction may appear with input history.

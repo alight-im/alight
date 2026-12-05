@@ -2379,6 +2379,9 @@ jobs:
     if: needs.detect.result == 'success' && needs.detect.outputs.linux != '[]'
     runs-on: ${{ matrix.pkg.runner }}
     container: swift:6.4.2-noble
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -2646,6 +2649,9 @@ jobs:
     if: needs.detect.result == 'success' && needs.detect.outputs.binaries-linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 60
     strategy:
       fail-fast: false

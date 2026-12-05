@@ -37,6 +37,38 @@ jobs:
       - name: Test
         working-directory: swift-packages/model-board
         run: swift test
+      - name: Verify packaged consumption
+        shell: bash
+        working-directory: swift-packages/model-board
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "ModelBoardDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                dependencies: [.product(name: "ModelBoard", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
+          import ModelBoard
+
+          print("ModelBoard dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"
 
   ios:
     name: iOS simulator
@@ -116,3 +148,35 @@ jobs:
       - name: Test
         working-directory: swift-packages/model-board
         run: swift test
+      - name: Verify packaged consumption
+        shell: bash
+        working-directory: swift-packages/model-board
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "ModelBoardDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                dependencies: [.product(name: "ModelBoard", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
+          import ModelBoard
+
+          print("ModelBoard dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"

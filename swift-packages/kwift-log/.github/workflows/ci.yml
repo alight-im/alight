@@ -28,6 +28,37 @@ jobs:
           grep -q '^Xcode 27\.' <<<"$version"
       - name: Test
         run: swift test
+      - name: Verify packaged consumption
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "KwiftLogDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                dependencies: [.product(name: "KwiftLog", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
+          import KwiftLog
+
+          print("KwiftLog dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"
 
   ios:
     name: iOS simulator
@@ -93,3 +124,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test
         run: swift test
+      - name: Verify packaged consumption
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "KwiftLogDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                dependencies: [.product(name: "KwiftLog", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
+          import KwiftLog
+
+          print("KwiftLog dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"
