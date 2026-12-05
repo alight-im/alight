@@ -5,8 +5,14 @@ import XCTest
 private struct RendezvousTransitionHardware: DeepDeadlineTimerHardware {
   var counter: UInt64 = 0
   var programmed: UInt64? = nil
+  var counterReads = 0
+  var readHook: (() -> Void)?
 
-  mutating func readCounter() -> UInt64 { counter }
+  mutating func readCounter() -> UInt64 {
+    counterReads += 1
+    readHook?()
+    return counter
+  }
 
   mutating func programDeadline(_ counter: UInt64) -> Bool {
     programmed = counter
@@ -15,6 +21,24 @@ private struct RendezvousTransitionHardware: DeepDeadlineTimerHardware {
 
   mutating func cancelDeadline() {
     programmed = nil
+  }
+}
+
+/// Test control that can supersede a rendezvous generation reentrantly while
+/// a target CPU is in the middle of servicing the abandoned one.
+private final class RendezvousSuperseder {
+  var rendezvous: UnsafePointer<DeepClockRefreshRendezvous>?
+  var attempted = false
+
+  func supersede() {
+    guard !attempted, let rendezvous else { return }
+    attempted = true
+    let targets = [2]
+    _ = targets.withUnsafeBufferPointer { targetBuffer in
+      rendezvous.pointee.beginAfterPublication(
+        initiatingCpu: 0, targets: targetBuffer,
+        publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+    }
   }
 }
 
@@ -257,6 +281,30 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
     }
   }
 
+  private func withRemoteClockLane<Result>(
+    _ body: (inout DeepTimerLane) throws -> Result
+  ) throws -> Result {
+    var monotonicSlots = Array(repeating: TimerSlot(), count: 8)
+    var bootSlots = Array(repeating: TimerSlot(), count: 8)
+    var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 4)
+    return try monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
+      try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
+        try centerSlots.withUnsafeMutableBufferPointer { centerStorage in
+          guard let identities = DeepTimerLaneIdentities(
+            monotonicQueue: 111, bootQueue: 222, center: 333),
+            var lane = DeepTimerLane(
+              monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+              centerStorage: centerStorage, identities: identities, wakesSystem: true)
+          else {
+            XCTFail("remote lane refused valid storage")
+            throw XCTSkip("remote lane construction failed")
+          }
+          return try body(&lane)
+        }
+      }
+    }
+  }
+
   func testMachineUTCStepPublishesOnceRefreshesLocalAndWaitsForRemote() throws {
     try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
       let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
@@ -358,6 +406,132 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
       XCTAssertEqual(result, .rejected)
       XCTAssertEqual(events, ["mask", "restore(91)"])
       XCTAssertNil(clock.read(counter: { 0 })?.utc)
+    }
+  }
+
+  func testTargetClockRefreshServiceRefreshesRemoteLaneBeforeCompletion() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          remoteLane.arm(on: .boot, deadline: 160, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 45))
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepStepUTCAndRefreshMachine(
+            to: 10_000, clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 7, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in true })
+        }
+        guard case .pending(let ticket, _) = started else {
+          XCTFail("machine step did not leave the remote target pending: \(started)")
+          return
+        }
+        XCTAssertEqual(remoteHardware.counterReads, 0)
+
+        let outcome = deepServeClockRefresh(
+          on: 2, clock: clock, lane: &remoteLane, hardware: &remoteHardware,
+          rendezvous: rendezvous)
+        XCTAssertEqual(
+          outcome,
+          .acknowledged(
+            ticket: ticket,
+            refresh: DeepLaneClockRefresh(
+              publicationsCurrent: true,
+              comparator: .armed(counter: 160, changed: true, uncertain: false))))
+        XCTAssertEqual(remoteHardware.programmed, 160)
+        XCTAssertNil(rendezvous.requestedRefresh(on: 2))
+        XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+      }
+    }
+  }
+
+  func testTargetClockRefreshServiceWithoutARequestDoesNotTouchTheLaneOrComparator() throws {
+    try withClockLaneAndRendezvous { clock, _, _, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let outcome = deepServeClockRefresh(
+          on: 2, clock: clock, lane: &remoteLane, hardware: &remoteHardware,
+          rendezvous: rendezvous)
+        XCTAssertEqual(outcome, .none)
+        XCTAssertEqual(remoteHardware.counterReads, 0)
+        XCTAssertNil(remoteHardware.programmed)
+      }
+    }
+  }
+
+  func testTargetClockRefreshServiceInterruptsAcknowledgesBeforeRestoring() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepStepUTCAndRefreshMachine(
+            to: 10_000, clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 7, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in true })
+        }
+        guard case .pending(let ticket, _) = started else {
+          XCTFail("machine step did not leave the remote target pending: \(started)")
+          return
+        }
+        var events: [String] = []
+        let outcome = deepServeClockRefreshInterrupts(
+          on: 2, clock: clock, lane: &remoteLane, hardware: &remoteHardware,
+          rendezvous: rendezvous,
+          mask: {
+            events.append("mask")
+            return 91
+          },
+          restore: { interruptTicket in
+            events.append("restore(\(interruptTicket))")
+            XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+          })
+        guard case .acknowledged(let acknowledgedTicket, _) = outcome else {
+          XCTFail("target service did not acknowledge: \(outcome)")
+          return
+        }
+        XCTAssertEqual(acknowledgedTicket, ticket)
+        XCTAssertEqual(events, ["mask", "restore(91)"])
+      }
+    }
+  }
+
+  func testTargetClockRefreshServiceReportsASupersededTicketWithoutAcknowledgingIt() throws {
+    try withClockLaneAndRendezvous { clock, _, _, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let targets = [2]
+        let abandoned = targets.withUnsafeBufferPointer { targetBuffer in
+          rendezvous.beginAfterPublication(
+            initiatingCpu: 0, targets: targetBuffer,
+            publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in false })
+        }
+        XCTAssertEqual(abandoned, .failed)
+        XCTAssertEqual(rendezvous.requestedRefresh(on: 2), 1)
+
+        let superseder = RendezvousSuperseder()
+        withUnsafePointer(to: rendezvous) { rendezvousPointer in
+          superseder.rendezvous = rendezvousPointer
+          remoteHardware.readHook = superseder.supersede
+          let outcome = deepServeClockRefresh(
+            on: 2, clock: clock, lane: &remoteLane, hardware: &remoteHardware,
+            rendezvous: rendezvous)
+          guard case .superseded(let staleTicket, let refresh) = outcome else {
+            XCTFail("target service hid a superseded ticket: \(outcome)")
+            return
+          }
+          XCTAssertEqual(staleTicket, 1)
+          XCTAssertTrue(refresh.publicationsCurrent)
+          XCTAssertTrue(superseder.attempted)
+          XCTAssertEqual(rendezvous.requestedRefresh(on: 2), 3)
+          XCTAssertEqual(rendezvous.completion(), .pending(3))
+        }
+      }
     }
   }
 

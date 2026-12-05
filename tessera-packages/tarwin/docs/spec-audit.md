@@ -1,4 +1,136 @@
 # Tarwin specification audit
+Round 144, first increment, at 17332: fold the Tarwin-affecting landed
+changes of 17291 to 17332. They are 17294 (the TRFS namespace and volume
+core now compile with strict memory safety checking beside TRFSBlock,
+TRFSKeys, TRFSCpuAes and TRFSJournal: raw media, pager, walk-scratch,
+server-stage and client-buffer operations are explicitly `unsafe`, while
+fixed slabs and cells encapsulate caller-pinned storage as `@safe`; the
+kernel-profile invariant audit remains unwired over this core; sections 8
+and 21), 17295 (rv64 processor publication gained BO-125's exact SBI HSM
+`hart_start` transaction: hart identity and the nonzero four-byte-aligned
+56-bit physical entry validate before any machine-visible transition,
+already written startup fields are release-fenced, exactly one ECALL is
+issued with the architectural argument order, every SBI 2.0 error word is
+named terminal evidence and no refusal is retried because it cannot prove
+the doorbell never reached firmware; section 6), 17298
+(`platform-tests.sh` now runs the host unit suites of 26 driver packages
+and 17 further packages spanning kernel sub-packages, the TRFS external
+reference, the reference VMM and its device models, none previously
+reached by a root harness; drivers/rtc, drivers/usb and
+the kmetal-driver packages remain outside because their test graphs pull
+NativeDriverKit or LibTesseraTarwin products whose macOS 15 floor
+conflicts with the train's macOS 26 products; section 34), 17299 (KMetal
+video decode and encode are explicit recorded commands rather than ambient
+session operations: each command revalidates session, entitlement, exact
+bitstream direction and range, output format/dimensions/protected side and
+every reference frame in its context, freezes the session shape, bitstream
+range and texture facts, admits at most the sixteen references the served
+codec contracts can name, and commits or finishes only through
+session-aware forms so a session closed in flight drains beside its
+objects; section 22), 17300 (tarboot's panic-record UEFI variable is
+again exactly non-volatile plus boot-services access, attributes 3 rather
+than the erroneous 6: runtime access would let an operating system rewrite
+the address after boot services end, while absence of the non-volatile bit
+means the address does not survive reset; sections 6 and 28), 17302
+(usb-audio serves Type I signed PCM of one to four bytes a sample,
+unsigned PCM8 and 32-bit float across revision 1 and revision 2 format
+spellings, with the simulation exercising whole-frame 8-bit playback;
+section 19), 17303 (process memory accounting gained JT-009 and TA-011:
+the exact preallocated thread-slot and handle-cell backing arrays are an
+immutable fixed footprint supplied at process attachment, admitted
+atomically with population and the occupied member-registry charge,
+carried through every lifecycle footprint publication, never resizable
+away and released only at process detach, while failed lifecycle admission
+rolls back only image and registration terms rather than erasing backing
+the unpublished process still occupies; sections 9 and 13), 17309
+(translation shootdowns gained SY-044's interrupt-safe explicit-target,
+predicate-capture and completion forms: masking covers only coordinator
+scratch-gate critical sections, while residency predicates, architecture
+invalidation, IPI delivery and final atomic ticket transitions remain
+outside the mask; section 15), 17311 (zero-length rv64 user-word copies
+in both directions are architectural no-access operations exactly like the
+byte-copy contract, so invalid or out-of-range address operands are never
+evaluated and no load or store callback runs; section 11), 17313
+(`PlatformI2CRegistry` joins each consumer's firmware I2C connection to
+the controller's registry node in resource order, refuses absent,
+ambiguous, malformed or unbound controller evidence rather than dropping
+it, selects the one connection an undiscriminated family connection can
+mean and scopes the controller implementation to exactly the
+firmware-assigned address and speed; sections 19 and 20), 17314 (the
+hosted macOS Mach transport now carries complex port descriptors beside
+byte-exact inline payloads: sender forms are non-destructive copy-send or
+make-send/make-send-once, received rights are owned in descriptor order,
+dropping or closing releases exactly once, `adoptPort` moves the right
+into the matching port owner, memory-entry adoption validates the
+byte-count and maximum-access metadata the higher protocol supplied, and
+out-of-line or other descriptor flavours are destroyed as invalid rather
+than half-parsed; Linux remains fail-closed; sections 10, 34 and 36),
+17315 (panic evidence validation gained OB-118 and PN-071: the newest
+complete log-tail record must be the untruncated 56-byte panic-cause
+record, and the panic package decodes that payload and requires its panic
+code to name the same section 35 diagnostic as the fixed cause section
+before a consumer or recovery export accepts the record; sections 28 and
+35), 17318 (packet-wake routing gained PW-143's whole-registry dispatcher:
+`PacketWakeBindingSet.armForSleep` and `disarmForSleep` call the wake
+registry once, route table-owned network patterns through each device's
+counted binding, route interrupts, timers, hardware-matching network
+devices and unbound patterns to composition-supplied board operations and
+use the same routing for rollback and resume; section 26), 17321 (the
+hosted scheduler machine boundary composes the CPU-accounting machine over
+the target meter and hosted register machine: owner-owned ThreadCpu and
+ProcessCpu objects open and close exact runs at execution boundaries over
+the machine's invariant counter, and the charged scheduling subject rather
+than the donating executing architectural thread receives the time;
+section 12), 17322 (low-speed bus admission was corrected at the wire
+boundary: seven-bit I2C targets 0x78 through 0x7f are reserved rather
+than admissible, I3C private targets exclude the low reserved group,
+broadcast and every one-bit-away broadcast-collision address, and SDIO
+extended operations carry semantic bounded counts shaped by trusted
+function/host evidence: byte mode one to 512 bytes, block size one to
+2,048 bytes and block count one to 511, with zero and unrepresentable
+forms refused before the controller's wire encoding; sections 19 and 20),
+17323 (packaging can produce and validate physical recovery disk images:
+`bootdisk` wraps the authenticated deterministic recovery FAT volume in a
+reproducible protective-MBR/GPT disk with exactly one EFI System Partition
+on a 1 MiB boundary, derives disk and partition identifiers from the
+authenticated target system root, synchronizes the inner volume before
+the GPTs and publishes only a complete synchronized image, while
+`bootdiskcheck` requires exact size, both GPTs, zero padding, no foreign
+partition-table bytes and byte-identical recovery contents; section 36),
+17325 (boot-set composition and verification now report the complete
+archive's BLAKE3-256 artifact identity, streamed through exactly the
+digest composition the detached TSG1 transcript authenticates, so
+reproducibility comparison and signature transcript evidence name the
+same bytes; sections 7, 29 and 36), and 17330 (the x64/rv64 loader
+execution probe now uses a signed ProbeLib framework fixture and real
+dependency-closure loading: a missing library is refused as TIR-RT-0200
+with nothing installed, the framework is admitted, opened and installed
+before the executable, the executable import resolves through the
+framework's dynamic export index, the process main thread receives the
+framework initializer before the executable's canonical initializers and
+process unload removes and closes images newest first; aarch64 keeps its
+independently signed W1 image and has no ProbeLib closure case; sections 7
+and 34).
+
+Sequences 17291, 17292, 17293, 17297, 17301, 17304, 17307, 17308, 17310,
+17312, 17316, 17317, 17319, 17324, 17326, 17328, 17329, 17331 and 17332
+are KiOS work with no Tarwin implementation change in their landed paths.
+Sequences 17296, 17306 and 17327 are continuous-integration or release
+automation changes; sequence 17305 is repository inventory documentation;
+none changes Tarwin implementation. Sequence 17320 is this audit system's
+own previous landing. Sequences from 17333 remain unaudited. Run here:
+nothing; every fold is read-only source evidence. No status word changed.
+No specification text changed; the coverage evidence update and the
+implementation-decision repair are recorded in their own files.
+
+Decision-log integrity repaired in this increment: BO-125, JT-009,
+TA-011, SY-044, PN-071, OB-118 and PW-143 are copied or adapted from
+their package rows into central decisions. Sequence 17300 closes the
+tarboot panic-record variable-attribute regression identified in round
+141, so that caveat is no longer outstanding. The tarwin-time TS numbering
+collision recorded in round 122 and the distinct colliding identifiers
+AR-045, RC-014, SY-001 and SY-028 still require implementer renumbering.
+
 Round 143, first increment, at 17290: fold the Tarwin-affecting landed
 changes of 17236 to 17290. They are 17240 (compressed-pool candidate
 availability is exact cardinality rather than another history scan: the

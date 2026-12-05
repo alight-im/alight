@@ -41,3 +41,13 @@ process. A verified trap handler must authorize the captured call registers
 before the matching Mach request can enter `TarwindKernel`. The authorization
 is single-use. The event loop calls `completeReady()` to consume ready kernel
 continuations and reply without making a gate worker wait.
+
+A gate answer is owed exactly once for every request the kernel accepted, on
+the send-once right the request carried. A client whose receive fails after
+its request was sent — a timeout, an interruption or a malformed arrival —
+must never use that receive port again: the late answer is indistinguishable
+on the wire from the next call's reply. `GateReplyPort` (`TarwinGateTransport`)
+is the per-thread owner enforcing the rule: it retires such a port, turning
+the late answer into dead-name noise, and allocates lazily on the next call.
+A failure of the send phase owes no answer and keeps the port; the receive
+phase is bit 14 of the `mach_msg` return, the stable mach encoding.
