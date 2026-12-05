@@ -939,6 +939,7 @@ public final class NetPump {
     // before the session existed. Transfer that pending mapping now.
     let adopted = table.withConnection(id) { conn in
       if subflow == 1 {
+        box.pipe.adoptReceiveBufferLimit(conn.receiveBufferBytes)
         guard box.pipe.setInitialLocalAddress(conn.path.local) else { return false }
         if conn.multipathPeerProhibitsSourceJoins {
           box.pipe.restrictPeerSourceJoins(address: conn.path.remote, port: conn.path.remotePort)
@@ -998,11 +999,23 @@ public final class NetPump {
     return true
   }
 
-  /// Ordered connection-level bytes for the endpoint.
+  /// Ordered connection-level bytes for the endpoint. Space the read
+  /// releases is immediately offered back to every subflow: inbound mappings
+  /// that receive-memory admission held inside TCP windows retry in the same
+  /// serialized operation rather than waiting for unrelated wire input.
   public func readSession(_ session: UInt64, upTo limit: Int) -> [UInt8] {
     guard let box = sessions[session] else { return [] }
     let out = box.pipe.read(upTo: limit)
     box.bytesReceived += UInt64(out.count)
+    if !out.isEmpty {
+      for entry in box.subflows {
+        _ = table.withConnection(entry.connection) { connection in
+          box.pipe.input(subflow: entry.subflow, connection: &connection)
+        }
+        rearm(entry.connection)
+      }
+      signalObjects.insert(.session(session))
+    }
     return out
   }
 
@@ -1023,6 +1036,11 @@ public final class NetPump {
   }
   public func sessionReadable(_ session: UInt64) -> Int {
     sessions[session]?.pipe.readableBytes ?? 0
+  }
+  /// The endpoint receive-memory capacity adopted from the session's first
+  /// subflow. This is surface geometry, never a sum over joined paths.
+  public func sessionReceiveBufferLimit(_ session: UInt64) -> Int? {
+    sessions[session]?.pipe.receiveBufferLimit
   }
   /// Peer finished the connection-level stream (DATA_FIN fully
   /// reassembled). Endpoint close semantics build on this.

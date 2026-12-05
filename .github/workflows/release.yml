@@ -34,10 +34,12 @@ name: Release
 #   whole local dependency closure, so a private checkout that can resolve an
 #   unmirrored dependency still cannot publish its code in a public binary.
 #   Remote dependencies and remote binary targets, computed or
-#   package-escaping local paths, system-library/pkg-config inputs and
-#   unvetted unsafe build flags are refused outright: their bytes or meaning
-#   are not statically carried by the tagged export, so they can never be
-#   mirror-checked or rebuilt from the release commit alone;
+#   package-escaping local paths — including expressions that merely begin
+#   with a plausible literal before concatenating another path — system-
+#   library/pkg-config inputs and unvetted unsafe build flags are refused
+#   outright: their bytes or meaning are not statically carried by the
+#   tagged export, so they can never be mirror-checked or rebuilt from the
+#   release commit alone;
 # - release product classification is total and fail-closed: every executable
 #   product a registered package declares must either be registered for
 #   publication or explicitly excluded as internal tooling, so a newly added

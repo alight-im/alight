@@ -5,7 +5,12 @@ making the other Tarwin layers import Darwin. The manifest deploys at
 macOS 26, the hosted Tessera deployment floor per TarwinHosted.md, matching
 the floor kcore requires. No task ports are acquired from other processes.
 
-`HostPort` adopts exactly one right reference. Borrowed receive rights and
+`HostPort` adopts exactly one right reference. A receive right can be
+constructed with its Mach message-queue limit already installed
+(`receive(queueLimit:)`, including guarded construction), so no sender can
+observe the default limit first; `queueLimit` reads the kernel state and
+`setQueueLimit` changes it for subsequent sends while messages already
+queued remain queued. Borrowed receive rights and
 file descriptors must remain valid until their event registrations are
 cancelled; registering a receive right reserves its port-set membership.
 Readiness never consumes a Mach message or bytes from an fd. Tokens are

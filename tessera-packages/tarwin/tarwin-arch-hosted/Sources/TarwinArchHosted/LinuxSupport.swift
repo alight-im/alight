@@ -155,10 +155,20 @@ public struct HostPort: ~Copyable, Sendable {
   public static func receive() throws -> HostPort {
     throw HostError("mach_port_allocate unsupported", code: ENOSYS)
   }
+  public static func receive(queueLimit: UInt32) throws -> HostPort {
+    throw HostError("mach_port_construct unsupported", code: ENOSYS)
+  }
   public static func guardedReceive(
-    context: UInt64, strict: Bool = false, immovable: Bool = false
+    context: UInt64, strict: Bool = false, immovable: Bool = false,
+    queueLimit: UInt32? = nil
   ) throws -> HostPort {
     throw HostError("mach_port_construct unsupported", code: ENOSYS)
+  }
+  public borrowing func queueLimit() throws -> UInt32 {
+    throw HostError("mach_port_get_attributes unsupported", code: ENOSYS)
+  }
+  public borrowing func setQueueLimit(_ queueLimit: UInt32) throws {
+    throw HostError("mach_port_set_attributes unsupported", code: ENOSYS)
   }
   public borrowing func makeSend() throws -> HostPort {
     throw HostError("mach_port_insert_right unsupported", code: ENOSYS)

@@ -64,12 +64,14 @@ final class NetPumpSessionTests: XCTestCase {
 
   /// An established multipath-capable connection inside the pump, with
   /// its scheduler installed. Mirrors the wire() tuple direction.
-  private func multipathConnection(_ pump: NetPump, checksum: Bool = false) -> UInt64? {
+  private func multipathConnection(
+    _ pump: NetPump, checksum: Bool = false, receiveBytes: Int = 65536
+  ) -> UInt64? {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
       mtu: 1500)!
     guard let conn = TcpConnection(
-      path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+      path: path, initialSequence: 1000, receiveBytes: receiveBytes, retries: 3,
       multipathKey: clientKey)
     else { return nil }
     guard let id = pump.add(conn) else { return nil }
@@ -118,6 +120,20 @@ final class NetPumpSessionTests: XCTestCase {
       MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1))
     XCTAssertTrue(pump.attachSubflow(session: session, connection: id, subflow: 1, mss: 1000))
     return session
+  }
+
+  func testSessionReadRetriesReceiveBackpressuredMapping() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, receiveBytes: 64) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    XCTAssertEqual(pump.sessionReceiveBufferLimit(session), 64)
+    feedInbound(pump, seq: 71, dsn: serverIdsn, payload: [UInt8](repeating: 3, count: 40), at: 5)
+    XCTAssertEqual(pump.sessionReadable(session), 40)
+    feedInbound(pump, seq: 111, dsn: serverIdsn &+ 40, payload: [UInt8](repeating: 4, count: 40), at: 6)
+    XCTAssertEqual(pump.sessionReadable(session), 40)
+    XCTAssertEqual(pump.readSession(session, upTo: 20).count, 20)
+    XCTAssertEqual(pump.sessionReadable(session), 60)
+    XCTAssertEqual(pump.readSession(session, upTo: 100).count, 60)
   }
 
   func testSessionWriteServicesOntoWireWithDssMapping() {

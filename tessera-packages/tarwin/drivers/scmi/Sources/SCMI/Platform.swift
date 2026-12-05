@@ -695,7 +695,9 @@ struct SCMIPlatform: Sendable {
   ) throws(DriverError) {
     let selectsFunction = function != PinWire.noFunction
     guard selectsFunction || !configurations.isEmpty else { return }
-    let room = (channel.capacity - 3) / 2
+    // The count is eight bits in the attributes word, however large the
+    // channel's memory area is.
+    let room = min(255, (channel.capacity - 3) / 2)
     guard room > 0 else { throw .invalidRequest("the channel cannot hold one pin setting") }
     var offset = 0
     repeat {
@@ -794,6 +796,8 @@ struct SCMIPlatform: Sendable {
         }
         bias = value
       case PinWire.biasPullDefault:
+        // Zero is an inactive flag here as it is for the other bias types.
+        guard setting.value != 0 else { continue }
         throw .unsupported("the platform's default pin bias has no family representation")
       case PinWire.inputSchmitt:
         configuration.inputSchmitt = setting.value != 0
@@ -947,24 +951,23 @@ struct SCMIPlatform: Sendable {
       }
     }
     let directPins = layout.directPins
-    var replacedGroups = Set<Int>()
+    let newPins = Set(pins)
+    // Ownership is always of the pins themselves, even when the state names
+    // a group. A replacement can cross the boundary (a group of the old
+    // state against one pin of the new, or the other way around); only
+    // pin-granularity ownership lets the pins present in both states stay
+    // owned while the pins only in the new state are added. Groups are still
+    // used for the multiplexing and configuration commands they describe.
     var replacedPins = Set<Int>()
     if let replacing {
-      let oldLayout = try layoutOfPinState(replacing)
-      replacedGroups = Set(pinStates[replacing].groups)
-      replacedPins = oldLayout.directPins
+      replacedPins = Set(try pinsOfPinState(replacing))
     }
-    var requested: [(UInt32, UInt32)] = []
+    var requested: [UInt32] = []
     do throws(DriverError) {
-      for group in description.groups where !replacedGroups.contains(group) {
-        let id = try pinResource(group, PinWire.group, "pin group")
-        try requestOrReleasePinResource(id, PinWire.group, request: true)
-        requested.append((id, PinWire.group))
-      }
-      for pin in directPins.sorted() where !replacedPins.contains(pin) {
+      for pin in newPins.subtracting(replacedPins).sorted() {
         let id = try pinResource(pin, PinWire.pin, "pin")
         try requestOrReleasePinResource(id, PinWire.pin, request: true)
-        requested.append((id, PinWire.pin))
+        requested.append(id)
       }
       if let function = description.function {
         let functionID = try pinResource(function, PinWire.function, "pin function")
@@ -997,24 +1000,19 @@ struct SCMIPlatform: Sendable {
         }
       }
     } catch {
-      for (id, selector) in requested.reversed() {
-        try? requestOrReleasePinResource(id, selector, request: false)
+      for id in requested.reversed() {
+        try? requestOrReleasePinResource(id, PinWire.pin, request: false)
       }
       throw error
     }
     if let replacing {
-      let newGroups = Set(description.groups)
-      for group in replacedGroups where !newGroups.contains(group) {
-        let id = try pinResource(group, PinWire.group, "pin group")
-        try requestOrReleasePinResource(id, PinWire.group, request: false)
-      }
-      let newDirectPins = directPins
-      for pin in replacedPins where !newDirectPins.contains(pin) {
+      for pin in replacedPins.subtracting(newPins).sorted() {
         let id = try pinResource(pin, PinWire.pin, "pin")
         try requestOrReleasePinResource(id, PinWire.pin, request: false)
       }
-      let oldPins = try pinsOfPinState(replacing)
-      for pin in oldPins where pinHolders[pin] == replacing { pinHolders.removeValue(forKey: pin) }
+      for pin in replacedPins where pinHolders[pin] == replacing {
+        pinHolders.removeValue(forKey: pin)
+      }
       selectedPinStates.remove(replacing)
     }
     for pin in pins { pinHolders[pin] = state }
@@ -1028,15 +1026,9 @@ struct SCMIPlatform: Sendable {
     guard selectedPinStates.contains(state) else {
       throw .invalidRequest("the pin-control state is not selected")
     }
-    let description = pinStates[state]
     let layout = try layoutOfPinState(state)
     let pins = layout.pins
-    let directPins = layout.directPins
-    for group in description.groups {
-      let id = try pinResource(group, PinWire.group, "pin group")
-      try requestOrReleasePinResource(id, PinWire.group, request: false)
-    }
-    for pin in directPins.sorted() {
+    for pin in pins {
       let id = try pinResource(pin, PinWire.pin, "pin")
       try requestOrReleasePinResource(id, PinWire.pin, request: false)
     }

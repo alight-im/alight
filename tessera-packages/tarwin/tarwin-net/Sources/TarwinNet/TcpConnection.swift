@@ -561,6 +561,7 @@ private struct MpSubflowEventSlab: ~Copyable {
     _ = withEvents { $0.appendControl(subtype: subtype, body: body) }
   }
 
+  func peekInbound() -> MpInboundMapping? { withEvents { $0.peekInbound() } }
   func takeInbound() -> MpInboundMapping? { withEvents { $0.takeInbound() } }
   func takeReset() -> MpSubflowReset? { withEvents { $0.takeReset() } }
   func takeAcknowledgment() -> MpAcknowledgmentFact? {
@@ -2481,6 +2482,10 @@ public struct TcpConnection: ~Copyable {
     guard body.remaining >= MpSubflowEvents.controlBodyLimit else { return nil }
     return mpEvents.takeControl(into: &body)
   }
+  /// The oldest inbound mapping event (session mode only), still queued.
+  /// The session pipe uses it to make receive-memory admission atomic at
+  /// mapping granularity.
+  mutating func peekMultipathInbound() -> MpInboundMapping? { mpEvents.peekInbound() }
   /// The oldest inbound mapping event (session mode only). Composition
   /// feeds these — with the payload bytes the segment carried — into the
   /// session's receive plane.

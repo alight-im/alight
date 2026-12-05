@@ -1,4 +1,5 @@
 #if os(macOS)
+import CHostDarwin
 import Darwin
 
 /// A failed host operation, preserving its POSIX or Mach status.
@@ -41,24 +42,52 @@ public struct HostPort: ~Copyable, Sendable {
     return HostPort(adopting: name, kind: .receive)
   }
 
+  /// Allocates an empty receive right whose message-queue limit is installed
+  /// atomically with the right. Mach validates the limit as part of the same
+  /// construction, so no sender can observe the default limit first.
+  public static func receive(queueLimit: UInt32) throws -> HostPort {
+    var name: mach_port_t = 0
+    let result = th_mach_port_construct_receive(&name, 0, UInt32(MPO_QLIMIT), queueLimit)
+    guard result == KERN_SUCCESS else { throw HostError("mach_port_construct", code: result) }
+    return HostPort(adopting: name, kind: .receive)
+  }
+
   /// Allocates an empty receive right guarded by `context`. The same context
   /// is required to destroy the right or move it through a guarded port
   /// descriptor. Strict guarding hides the context from context-querying
   /// callers; immovable construction prevents the receive right from moving
   /// out of this task at all.
   public static func guardedReceive(
-    context: UInt64, strict: Bool = false, immovable: Bool = false
+    context: UInt64, strict: Bool = false, immovable: Bool = false,
+    queueLimit: UInt32? = nil
   ) throws -> HostPort {
-    var options = mach_port_options_t()
     var flags = UInt32(MPO_CONTEXT_AS_GUARD)
     if strict { flags |= UInt32(MPO_STRICT) }
     if immovable { flags |= UInt32(MPO_IMMOVABLE_RECEIVE) }
-    options.flags = flags
+    if queueLimit != nil { flags |= UInt32(MPO_QLIMIT) }
     var name: mach_port_t = 0
-    let result = mach_port_construct(mach_task_self_, &options,
-      mach_port_context_t(context), &name)
+    let result = th_mach_port_construct_receive(&name,
+      mach_port_context_t(context), flags, queueLimit ?? 0)
     guard result == KERN_SUCCESS else { throw HostError("mach_port_construct", code: result) }
     return HostPort(adopting: name, kind: .receive, guardContext: context)
+  }
+
+  /// Reads the message-queue limit of this receive right.
+  public borrowing func queueLimit() throws -> UInt32 {
+    guard kind == .receive else { throw HostError("mach port queue limit", code: KERN_INVALID_RIGHT) }
+    var limit: UInt32 = 0
+    let result = th_mach_port_queue_limit(rawName, &limit)
+    guard result == KERN_SUCCESS else { throw HostError("mach_port_get_attributes", code: result) }
+    return limit
+  }
+
+  /// Changes the message-queue limit of this receive right. The kernel keeps
+  /// messages already queued even when the new limit is lower; their count
+  /// still determines whether later sends may queue.
+  public borrowing func setQueueLimit(_ queueLimit: UInt32) throws {
+    guard kind == .receive else { throw HostError("mach port queue limit", code: KERN_INVALID_RIGHT) }
+    let result = th_mach_port_set_queue_limit(rawName, queueLimit)
+    guard result == KERN_SUCCESS else { throw HostError("mach_port_set_attributes", code: result) }
   }
 
   /// Moves the owned right name out of this owner without releasing it. Only
