@@ -1,4 +1,4 @@
-# What the Tessera monorepo's GitHub mirror may publish.
+# What the Alight monorepo's GitHub mirror may publish.
 #
 # One repository path per line: a folder (everything under it) or a single
 # file. Anything not listed stays private, and so does the history of
@@ -35,20 +35,19 @@
 README.md since 1654
 **/MAP.md since 1700
 AGENTS.md since 1700
-GITHUB_MIRROR_ALLOW_LIST.txt since 16500
+GITHUB_MIRROR_ALLOW_LIST.txt since 16133
 # Agent guides inside published folders go out with them; a private
 # folder's AGENTS.md, CLAUDE.md and MAP-INTERNAL.md stay private.
 # CI: the workflows and the script that picks what to build, so the
 # public mirror checks every push.
 .github since 1654
 
-# Tessera OS (public as tessera-os/tessera): the Tarwin kernel, boot
-# loader, architecture ports, drivers and conformance suite under
-# `tarwin/`, and the Linux-based system build with its services, tools
-# and apps.
+# Tessera OS: the Tarwin kernel, boot loader, architecture ports,
+# drivers and conformance suite under `tarwin/`, and the Linux-based
+# system build with its services, tools and apps.
 tessera-packages
 
-# Swift packages public under tessera-os
+# Swift packages published in this mirror
 swift-packages/kwift-db
 swift-packages/kten
 swift-packages/model-board
@@ -69,7 +68,7 @@ apps/kcode since 1654
 # Cairn's LZFSE codec on Linux and Windows (the only Kios package listed).
 kios/KCompression since 1654
 
-# Kira language and libraries public under kira-lang-com
+# Kira language and libraries published in this mirror
 languages/klf-kira
 languages/kira-language-framework
 languages/karc

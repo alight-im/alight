@@ -19,8 +19,9 @@ extension HostedProtectionKey: @retroactive ProtectionKeyHardware {}
 public struct HostedKeyedProtectedPort: ProtectedMemoryPort, @unchecked Sendable {
   public let key: HostedProtectionKey
   public let memory: HostedKeyedMemory
-  /// One more than the open page on each CPU; zero when closed. Pinned by
-  /// the owning `HostedKeyedProtectedData`.
+  /// One more than the open page on each CPU; zero when closed, and -1
+  /// when a failed open or close leaves the key in uncertain state. Pinned
+  /// by the owning `HostedKeyedProtectedData`.
   private let open: UnsafeMutableBufferPointer<Int>
 
   private var wordBytes: Int { MemoryLayout<UInt64>.size }
@@ -55,12 +56,19 @@ public struct HostedKeyedProtectedPort: ProtectedMemoryPort, @unchecked Sendable
 
   public func openAlias(forWord word: Int) -> Bool {
     guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == 0 else { return false }
-    guard key.openWrites() else {
-      if !key.closeWrites() { open[cpu] = word / pageWordCount + 1 }
-      return false
-    }
+    guard key.openWrites() else { return false }
     open[cpu] = word / pageWordCount + 1
     return true
+  }
+
+  public func settleOpenFailure(forWord word: Int) -> Bool {
+    guard word >= 0, word < wordCount, let cpu = cpu() else { return true }
+    // A positive page belongs to an outer write and must not be closed
+    // here; a negative marker is still the uncertain state.
+    guard open[cpu] == 0 else { return open[cpu] > 0 }
+    if key.closeWrites() { return true }
+    open[cpu] = -1
+    return false
   }
 
   public func store(_ word: Int, _ value: UInt64) -> Bool {

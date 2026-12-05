@@ -133,7 +133,7 @@ final class InfoTopicsTests: XCTestCase {
 
   func testInfoSerializationBenchmarkAtScale() {
     var storage = [UInt8](repeating: 0, count: 96)
-    measure {
+    measureKernelOperations {
       var sum: UInt64 = 0
       var failed = false
       storage.withUnsafeMutableBytes { out in

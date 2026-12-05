@@ -7,7 +7,7 @@ import PackageDescription
 // on it.
 let package = Package(
   name: "TarwinObjectRevoke",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinObjectRevoke", targets: ["TarwinObjectRevoke"])
   ],

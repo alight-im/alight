@@ -35,7 +35,7 @@ final class OperationCancellationPerformanceTests: XCTestCase {
     XCTAssertEqual(set.armedCount(), capacity - 1)
 
     var completions: UInt64 = 0
-    measure {
+    measureKernelOperations {
       for iteration in 0..<2048 {
         guard case .armed(let ticket) = set.begin(operation: UInt64(iteration), handleOwner: 77, handle: 7, key: UInt64(iteration), argument: 1, port: port)
         else { return XCTFail("benchmark registration failed") }
@@ -86,7 +86,7 @@ final class OperationCancellationPerformanceTests: XCTestCase {
     XCTAssertEqual(set.armedCount(), capacity - 1)
 
     var cancelled: UInt64 = 0
-    measure {
+    measureKernelOperations {
       for iteration in 0..<1024 {
         let handle = (UInt64(1) << 63) + UInt64(iteration)
         guard case .armed = set.begin(
@@ -129,7 +129,7 @@ final class OperationCancellationPerformanceTests: XCTestCase {
     }
 
     var drained: UInt64 = 0
-    measure {
+    measureKernelOperations {
       for i in 0..<capacity {
         guard case .armed = set.begin(operation: UInt64(i), handleOwner: 77, handle: 7, key: UInt64(i), argument: 0, port: port)
         else { return XCTFail("benchmark refill failed") }

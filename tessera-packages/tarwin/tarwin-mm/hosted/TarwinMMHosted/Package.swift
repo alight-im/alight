@@ -5,11 +5,13 @@ import PackageDescription
 let testDependencies: [Target.Dependency] = [
   "TarwinMMHosted",
   .product(name: "tarwin-task", package: "tarwin-task"),
+  .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
   .product(name: "TRFSHosted", package: "trfs-hosted"),
 ]
 #else
 let testDependencies: [Target.Dependency] = [
   "TarwinMMHosted",
+  .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
   .product(name: "TRFSHosted", package: "trfs-hosted"),
 ]
 #endif
@@ -29,6 +31,7 @@ let package = Package(
       .product(name: "TarwinTaskProtocol", package: "tarwin-task"),
       .product(name: "TarwinTaskTransport", package: "tarwin-task"),
       .product(name: "TarwinArchHosted", package: "tarwin-arch-hosted"),
+      .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
     ]),
     .testTarget(name: "TarwinMMHostedTests", dependencies: testDependencies),
   ]

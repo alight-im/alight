@@ -39,6 +39,13 @@ public struct HostedProtectedPort: ProtectedMemoryPort, Sendable {
     return memory.openAlias(containing: word * wordBytes) != nil
   }
 
+  public func settleOpenFailure(forWord word: Int) -> Bool {
+    // `HostedProtectedMemory.openAlias` either completes the host mapping
+    // and records it on this CPU, or leaves nothing recorded or mapped.
+    // Its false result is therefore certainly closed rather than unknown.
+    true
+  }
+
   public func store(_ word: Int, _ value: UInt64) -> Bool {
     guard word >= 0, word < wordCount else { return false }
     return memory.storeWord(value, at: word * wordBytes)
