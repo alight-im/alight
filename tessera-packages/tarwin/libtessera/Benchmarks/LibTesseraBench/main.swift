@@ -362,6 +362,32 @@ for count in [16, 1024] {
   precondition(decodedGrants != 0)
 }
 
+// Attaching the System channel is a fixed empty request and empty reply.
+var attachRequest = [UInt8](repeating: 0, count: 64)
+var attachResponse = [UInt8](repeating: 0, count: 64)
+let attachResponseLength = attachResponse.withUnsafeMutableBytes { raw -> Int in
+  var encoder = MessageEncoder(
+    bytes: raw,
+    header: MessageHeader(
+      transactionId: 11, ordinal: SystemProtocol.attach, flags: [.response],
+      version: SystemProtocol.version))
+  return (try? encoder.finish()) ?? 0
+}
+precondition(attachResponseLength == MessageHeader.byteCount)
+var attachRoundTrips = 0
+measure("System attach encode and reply", iterations: iterations) { _ in
+  let written = attachRequest.withUnsafeMutableBytes {
+    (try? SystemProtocol.encodeAttach(into: $0)) ?? 0
+  }
+  guard written == MessageHeader.byteCount else { return }
+  try? attachResponse.withUnsafeBytes { raw in
+    try SystemProtocol.attachReply(
+      bytes: UnsafeRawBufferPointer(rebasing: raw[..<attachResponseLength]), transactionId: 11)
+  }
+  attachRoundTrips &+= 1
+}
+precondition(attachRoundTrips != 0)
+
 // System service discovery is a wire-format vector of String fields. Its
 // strict text validation stays linear in the bytes the reply actually carries.
 for count in [16, 1024] {

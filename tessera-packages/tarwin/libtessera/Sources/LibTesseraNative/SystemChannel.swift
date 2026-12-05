@@ -12,6 +12,7 @@ public enum SystemProtocol {
   }
   public static let connectService = ordinal("connectService")
   public static let listServices = ordinal("listServices")
+  public static let attach = ordinal("attach")
   public static let ackLifecycle = ordinal("ackLifecycle")
   static let lifecycle = ordinal("lifecycle")
   static let memoryPressure = ordinal("memoryPressure")
@@ -52,6 +53,15 @@ public enum SystemProtocol {
     return try e.finish()
   }
 
+  /// Builds `attach`, the request that subscribes this channel to System
+  /// events. It carries no arguments; the answer is empty or an error.
+  public static func encodeAttach(into bytes: UnsafeMutableRawBufferPointer)
+    throws(TesseraError) -> Int
+  {
+    var e = request(attach, into: bytes)
+    return try e.finish()
+  }
+
   public static func encodeAckLifecycle(
     sequence: UInt64, into bytes: UnsafeMutableRawBufferPointer
   ) throws(TesseraError) -> Int {
@@ -80,6 +90,14 @@ public enum SystemProtocol {
     try openReply(&d, ordinal: connectService, id: transactionId)
     guard let channel = try d.getHandle() else { throw TesseraError(.invalidArgument) }
     return channel
+  }
+
+  /// Validates the empty answer to `attach`.
+  public static func attachReply(bytes: UnsafeRawBufferPointer, transactionId: UInt64)
+    throws(TesseraError)
+  {
+    var d = try MessageDecoder(bytes: bytes)
+    try openReply(&d, ordinal: attach, id: transactionId)
   }
 
   public static func ackLifecycleReply(bytes: UnsafeRawBufferPointer, transactionId: UInt64)

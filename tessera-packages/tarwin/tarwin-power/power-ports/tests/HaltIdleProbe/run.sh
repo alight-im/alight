@@ -8,8 +8,10 @@
 #
 # It runs on QEMU's own emulation and, where the host allows it, again under
 # hardware virtualization, where HLT stops the virtual CPU in the host
-# kernel. `X64_QEMU` names the QEMU to use. Without one the probe reports
-# that it did not run.
+# kernel. `X64_QEMU` names the QEMU to use; `EMBEDDED_SWIFTC` names the
+# swift.org toolchain compiler when the `swiftc` on PATH cannot build
+# freestanding Embedded Swift. Without QEMU the probe reports that it did
+# not run.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

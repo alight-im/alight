@@ -33,7 +33,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, `processArguments` and entitlement-set readback through their startup Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
-| `SystemChannel.swift` | The `tessera.system` protocol: requests and events, with strict UTF-8 String fields (LT-067) |
+| `SystemChannel.swift` | The `tessera.system` protocol: service discovery, event attachment, lifecycle acknowledgement and events, with strict UTF-8 String fields (LT-067) |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
 | `Grants.swift` | Grants, picker, authorization, settings; `GrantRecord` and its strict borrowing vector walk (LT-062) |
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
