@@ -1,6 +1,7 @@
 import KCore
 import Tarboot
 import TarwinImage
+import TarwinLoader
 import TarwinSecurity
 
 // Hosted composition of tarboot's detached boot-set signature proof
@@ -169,6 +170,114 @@ public func verifyBootSetDetachedSignature(
   try verifyBootSetDetachedSignature(
     archive: BootSetArrayBytes(bytes: archive), envelope: envelope, revocations: revocations,
     at: at, enrolledRoots: enrolledRoots)
+}
+
+/// The artifact report and enrolled boot signer established for one native
+/// image member other than the kernel. The kernel keeps tarboot's separate
+/// production admission boundary in `verifyBootKernelImageSignature`.
+public struct BootNativeImageSignatureAuthentication: Equatable {
+  public var artifact: ImageVerification
+  public var signerClass: BootSetNativeImageSignerClass
+
+  public init(artifact: ImageVerification, signerClass: BootSetNativeImageSignerClass) {
+    self.artifact = artifact
+    self.signerClass = signerClass
+  }
+}
+
+/// Why boot native-image member authentication cannot report a signer.
+public enum BootNativeImageSignatureVerificationRejection: Error, Equatable, Sendable {
+  /// The TIRA bytes do not carry one uncompressed member of this exact path
+  /// whose extent the archive itself bounds.
+  case memberUnavailable
+  /// The kernel is boot-installation evidence, not loader execution evidence;
+  /// BO-052's exact boundary is `verifyBootKernelImageSignature`.
+  case kernelMemberUsesBootBoundary
+  /// The member's embedded section 7.1 proof does not authenticate. The
+  /// associated refusal is the loader authentication boundary's exact evidence.
+  case image(NativeImageSignatureVerificationRejection)
+}
+
+func loaderSignerClass(forBoot signer: BootSignerClass) -> LoaderSignerClass {
+  switch signer {
+  case .tesseraRelease: return .tesseraRelease
+  case .device: return .device
+  case .developer: return .developer
+  case .userPlatform: return .userPlatform
+  }
+}
+
+func bootSetNativeImageSignerClass(forLoader signer: LoaderSignerClass)
+  -> BootSetNativeImageSignerClass
+{
+  switch signer {
+  case .tesseraRelease: return .tesseraRelease
+  case .device: return .device
+  case .developer: return .developer
+  case .userPlatform: return .userPlatform
+  }
+}
+
+/// Authenticate one non-kernel native-image member of a boot-set archive
+/// against independent trust-store evidence.
+///
+/// The member path is looked up through tarboot's archive reader, so a malformed
+/// later archive entry invalidates the match exactly as it does at boot. Only
+/// that bounded member extent is copied into the contiguous storage the loader's
+/// native-image authentication requires. The returned signer class is the
+/// enrolled class assigned to the same independent root; bytes in the image
+/// never enroll themselves. This is evidence about init, DeviceKit,
+/// LibTessera and driver members. It is not a replacement for tarboot's kernel
+/// boundary, which remains `verifyBootKernelImageSignature` because BO-052 makes
+/// the kernel image part of boot installation rather than loader execution. When
+/// every member is being verified, `verifyBootSetArtifact` with non-kernel
+/// authentication input is the one-inventory-pass composition rather than one
+/// archive scan per member.
+public func verifyBootNativeImageSignature<S: ByteSource>(
+  archive: S, architecture: KernelImageArchitecture, member memberName: String,
+  role: ImageRole, revocations: [UInt8], at: Int64,
+  enrolledRoots: [BootSetEnrolledRoot]
+) throws(BootNativeImageSignatureVerificationRejection)
+  -> BootNativeImageSignatureAuthentication
+{
+  guard role != .kernel else { throw .kernelMemberUsesBootBoundary }
+  let member = Array(memberName.utf8).withUnsafeBytes { name in
+    findBootMember(archive, name: BootSetBytes(bytes: name))
+  }
+  guard member.validArchive, member.found, member.compression == 0,
+    let imageBytes = bootSetSourceBytes(archive, offset: member.offset, size: member.size)
+  else { throw .memberUnavailable }
+
+  let loaderRoots = enrolledRoots.map {
+    NativeImageEnrolledRoot(
+      certificate: $0.certificate, signerClass: loaderSignerClass(forBoot: $0.signerClass))
+  }
+  do {
+    let authentication = try verifyNativeImageSignature(
+      image: imageBytes, architecture: architecture, role: role,
+      revocations: revocations, at: at, enrolledRoots: loaderRoots)
+    return BootNativeImageSignatureAuthentication(
+      artifact: authentication.artifact,
+      signerClass: bootSetNativeImageSignerClass(forLoader: authentication.signerClass))
+  } catch let rejection {
+    throw .image(rejection)
+  }
+}
+
+/// The in-memory convenience form of boot native-image member authentication.
+/// The byte-source form copies only the bounded member extent, never the whole
+/// archive.
+public func verifyBootNativeImageSignature(
+  archive: [UInt8], architecture: KernelImageArchitecture, member memberName: String,
+  role: ImageRole, revocations: [UInt8], at: Int64,
+  enrolledRoots: [BootSetEnrolledRoot]
+) throws(BootNativeImageSignatureVerificationRejection)
+  -> BootNativeImageSignatureAuthentication
+{
+  try verifyBootNativeImageSignature(
+    archive: BootSetArrayBytes(bytes: archive), architecture: architecture,
+    member: memberName, role: role, revocations: revocations, at: at,
+    enrolledRoots: enrolledRoots)
 }
 
 /// Why boot kernel-image authentication cannot report a signer.

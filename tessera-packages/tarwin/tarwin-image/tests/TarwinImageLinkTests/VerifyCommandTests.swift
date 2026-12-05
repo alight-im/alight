@@ -56,7 +56,9 @@ private func cliSignImage(_ bytes: [UInt8], role: ImageRole) throws -> [UInt8] {
     prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
 }
 
-private func cliSignedBootSet() throws -> (archive: [UInt8], envelope: [UInt8]) {
+private func cliSignedBootSet(
+  driver driverOverride: [UInt8]? = nil
+) throws -> (archive: [UInt8], envelope: [UInt8]) {
   let archive = try packCompleteBootSetArchive(
     [
       BootSetMember(path: "kernel", bytes: cliSignImage(bootSetImage(.kernel), role: .kernel)),
@@ -76,7 +78,8 @@ private func cliSignedBootSet() throws -> (archive: [UInt8], envelope: [UInt8]) 
         bytes: cliSignImage(bootSetImage(.systemFramework), role: .systemFramework)),
       BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
       BootSetMember(
-        path: bootDriverPath, bytes: cliSignImage(bootSetImage(.driver), role: .driver)),
+        path: bootDriverPath,
+        bytes: driverOverride ?? cliSignImage(bootSetImage(.driver), role: .driver)),
     ], driverNames: [bootDriverPath])
   let prepared = try prepareBootSetDetachedSignature(archive: archive, chain: testChain().chain)
   let proof = testSignatures(prepared.message)
@@ -197,7 +200,40 @@ private func makeCLIAuthenticationFixture(
         && lines.contains("archive-signer=release")
         && lines.contains("kernel-signature=native-image-authenticated")
         && lines.contains("kernel-signer=release")
+        && lines.contains("member-signatures=all-native-images-authenticated")
+        && lines.contains("init-signer=release")
+        && lines.contains("devicekit-manager-signer=release")
+        && lines.contains("libtessera-signer=release")
+        && lines.contains("driver.0-signer=release")
         && lines.contains("verification=inventory-and-native-image-proofs-valid"))
+  }
+
+  /// A detached archive signature authenticates even an unsigned member as
+  /// archive bytes, but production boot-set verification still refuses that
+  /// member as embedded native-image signature evidence. Bring-up archives
+  /// remain available through the same internal verifier without --signature.
+  @Test func signedBootSetRejectsAnUnsignedNativeImageMember() throws {
+    let directory = try cliFixtureDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let bootSet = try cliSignedBootSet(driver: bootSetImage(.driver))
+    let archive = try writeCLIFile(bootSet.archive, named: "boot.tira", in: directory)
+    let envelope = try writeCLIFile(bootSet.envelope, named: "boot.tsg1", in: directory)
+    let root = try writeCLIFile(cliSigningRoot(), named: "root.der", in: directory)
+    let revocations = try writeCLIFile(
+      cliEmptyRevocations(), named: "revocations.trv1", in: directory)
+    var failure: TarwinImageVerifyFailure?
+    do {
+      _ = try runTarwinImageVerify(arguments: [
+        "aarch64", "--boot-set", "--driver", bootDriverPath, "--signature", envelope,
+        "--enrolled-root", "release=\(root)", "--revocations", revocations,
+        "--at", String(testChainValidAt), archive,
+      ])
+    } catch let error {
+      failure = error
+    }
+    #expect(
+      failure?.message.contains("boot-set member \(bootDriverPath) signature") == true
+        && failure?.message.contains("unsignedImage") == true)
   }
 
   /// The release tools themselves, not only their library entries, compose a
@@ -333,7 +369,12 @@ private func makeCLIAuthenticationFixture(
         && bootLines.contains("archive-signature=detached-tsg1-authenticated")
         && bootLines.contains("archive-signer=release")
         && bootLines.contains("kernel-signature=native-image-authenticated")
-        && bootLines.contains("kernel-signer=release"))
+        && bootLines.contains("kernel-signer=release")
+        && bootLines.contains("member-signatures=all-native-images-authenticated")
+        && bootLines.contains("init-signer=release")
+        && bootLines.contains("devicekit-manager-signer=release")
+        && bootLines.contains("libtessera-signer=release")
+        && bootLines.contains("driver.0-signer=release"))
     let kernelLines = kernelVerification.stdout.split(separator: "\n").map(String.init)
     #expect(
       kernelVerification.stderr.isEmpty

@@ -225,6 +225,10 @@ public final class UsbAudioDriver {
     case volumeCurrent(stream: Int)
     case muteCurrent(stream: Int)
     case connector(stream: Int)
+    /// A selector unit or clock selector taking the stream's pin; the
+    /// answer does not matter: a device that cannot take its pin carries
+    /// nothing whatever the host does next.
+    case selectInput
     case setClock(stream: Int, rate: UInt32)
     case setEndpointRate(stream: Int)
     case setVolume(stream: Int, Int16, last: Bool)
@@ -375,6 +379,12 @@ public final class UsbAudioDriver {
                 purpose: .volumeRange(stream: stream.index)))
           }
         }
+      }
+      for selection in shape.selections {
+        enqueue(
+          Job(
+            setup: entitySet(selection.control, 0, selection.unit), output: [selection.pin],
+            purpose: .selectInput))
       }
       readControls(stream)
       if let connector = shape.connector {
@@ -625,6 +635,8 @@ public final class UsbAudioDriver {
       }
       stream.hasMute = true
       stream.muted = muted
+    case .selectInput:
+      break
     case .connector(let index):
       let stream = streams[index]
       // bNrChannels: none when nothing is plugged in.

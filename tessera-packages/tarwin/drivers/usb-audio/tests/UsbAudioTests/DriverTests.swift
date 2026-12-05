@@ -527,4 +527,45 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(rig.headset.rate, 44100)
     rig.assertClean()
   }
+
+  /// A headset whose playback path and clock stand behind selectors is
+  /// heard: bring-up switches each selector to the pin the stream's path
+  /// enters on, before the endpoints are published, and the stream runs
+  /// as it does without them.
+  func testBringUpSelectsTheInputsThePathsNeed() throws {
+    for two in [false, true] {
+      let rig = try Rig(options {
+        $0.revisionTwo = two
+        $0.selector = true
+        $0.clockSelector = two
+      })
+      let endpoints = try rig.start()
+      XCTAssertEqual(rig.driver.state, .running)
+      XCTAssertEqual(endpoints.map(\.kind), [.headphones, .microphone], "\(two)")
+      XCTAssertEqual(rig.headset.selections[7], 2, "\(two)")
+      if two { XCTAssertEqual(rig.headset.selections[10], 1) }
+      let bytes = pattern(4 * 4000, seed: two ? 31 : 32)
+      try play(rig, bytes, rate: 48000)
+      XCTAssertEqual(heard(rig), bytes, "\(two)")
+      XCTAssertEqual(try rig.ask(rig.playback) { .stop(tag: $0) }?.status, .done)
+      rig.assertClean()
+    }
+  }
+
+  /// A selection the device refuses leaves the function otherwise up:
+  /// the driver does not take back what the device cannot do.
+  func testASelectionStallDoesNotFailBringUp() throws {
+    for two in [false, true] {
+      let rig = try Rig(options {
+        $0.revisionTwo = two
+        $0.selector = true
+        $0.clockSelector = two
+        $0.refusesSelection = true
+      })
+      let endpoints = try rig.start()
+      XCTAssertEqual(rig.driver.state, .running)
+      XCTAssertEqual(endpoints.map(\.kind), [.headphones, .microphone], "\(two)")
+      rig.assertClean()
+    }
+  }
 }
