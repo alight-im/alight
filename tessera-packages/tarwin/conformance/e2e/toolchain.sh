@@ -77,3 +77,15 @@ compile() {
     fi
     return $code
 }
+# Run one compile-bearing foreign harness: a child script whose embedded
+# compilation happens inside it rather than in SwiftPM. The whole harness is
+# one machine-wide queue job so its compilation cannot bypass the shared
+# build host's compile limit; `run` remains for emulators and boot-only
+# children, which hold no queue slot while a machine executes.
+runharness() {
+    if [[ -n $nicecmd ]]; then
+        tarwin_conformance_swiftq "$nicecmd" -n 10 "$@"
+    else
+        tarwin_conformance_swiftq "$@"
+    fi
+}

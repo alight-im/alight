@@ -67,7 +67,7 @@ probe=$here/../../tarwin-update/tests/SoftRebootProbe/run.sh
 [[ -f $probe ]] || { echo "soft-reboot.sh: the tree has no SoftRebootProbe runner at $probe" >&2; exit 2; }
 echo "soft-reboot.sh: validating the probe composition; the production kernel image and services remain the boundary"
 code=0
-run env "PATH=$bin:$PATH" sh "$probe" "${architectures[@]}" || code=$?
+runharness env "PATH=$bin:$PATH" sh "$probe" "${architectures[@]}" || code=$?
 if ((code != 0)); then
     echo "soft-reboot.sh: the probe composition failed; this is still not evidence of the production soft-reboot chain" >&2
     exit "$code"

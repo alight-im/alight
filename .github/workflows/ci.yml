@@ -1060,10 +1060,11 @@ jobs:
           // newest checkpoint is not this head's ancestor. The comparison scan
           // stays bounded: each comparison is a network query, and the
           // fallback remains the safe outcome when no reachable checkpoint
-          // appears near the front of the evidence. Overwritten checkpoint
-          // artifacts collapse to the newest handful of uploaders, so the
-          // prefix bound cannot strand an older reachable checkpoint behind a
-          // pile of stale ones in practice.
+          // appears near the front of the evidence. The aggregate job prunes
+          // each evidence name down to its newest artifact once publishing
+          // settles — artifact overwrite is scoped to the uploading run and
+          // cannot do it — so the prefix bound cannot strand an older
+          // reachable checkpoint behind a pile of stale ones in practice.
           guard let checkpointHeads = validationCheckpointHeads(
               repository: repository, branch: branch, token: token)
           else {
@@ -2669,6 +2670,12 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      # The evidence-prune step deletes superseded checkpoint artifacts
+      # through the REST API, which requires actions write access. Every
+      # other step in this job uploads artifacts through the actions runtime
+      # token and reads needs results, neither of which needs token scopes.
+      actions: write
     steps:
       - name: Aggregate the matrix verdicts
         env:
@@ -2752,12 +2759,14 @@ jobs:
           name: ci-validation-checkpoint
           path: validation-checkpoint
           retention-days: 30
-          # Overwrite keeps exactly one live artifact per name, so the
-          # checkpoint scan stays bounded no matter how many batches go
-          # green. Out-of-order completion can only move the evidence to a
-          # different genuinely validated head: never to a covered no-work
-          # run, and an older base widens a later range rather than
-          # narrowing it.
+          # Overwrite is scoped to the uploading workflow run, so it covers
+          # exactly the retried upload: a first attempt whose response was
+          # lost after the artifact finalized would otherwise collide with
+          # the retry inside this run. Across runs overwrite deletes nothing,
+          # so superseded evidence is the prune step's job below. Out-of-order
+          # completion can only move the evidence to a different genuinely
+          # validated head: never to a covered no-work run, and an older base
+          # widens a later range rather than narrowing it.
           overwrite: true
       - if: steps.validation-marker-first.outcome == 'failure'
         run: sleep 15
@@ -2802,3 +2811,58 @@ jobs:
           path: full-validation-checkpoint
           retention-days: 30
           overwrite: true
+      # Artifact overwrite is scoped to the workflow run that uploads, so the
+      # retried publishing above cannot keep exactly one live artifact per
+      # name across runs: every green batch leaves its own checkpoint
+      # artifacts behind, and inside the thirty-day retention window the
+      # exact-name scan queries fill with superseded evidence. Prune each
+      # stable evidence name down to its newest artifact once publishing is
+      # settled. This is hygiene, never verdict machinery: the checkpoint
+      # scan verifies trust, branch and reachability itself, the newest
+      # artifact is kept whatever its provenance so a prune can never widen
+      # a later validation range into a costlier one, and a failed or partial
+      # prune merely leaves older evidence for a later green run to delete.
+      # Concurrent pruners race harmlessly: deleting an artifact another run
+      # already removed is a tolerated 404, and either survivor set is a
+      # newest-first prefix the scan already walks. The event gate matches
+      # the publishing steps, so pull requests and non-default branches never
+      # exercise the deletion permission their evidenceless runs do not need.
+      - name: Prune superseded validation evidence artifacts
+        if: github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          prune() {
+            name=$1
+            artifacts=$(curl -fsS --max-time 30 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPOSITORY/actions/artifacts?name=$name&per_page=100") || return 0
+            # ISO 8601 creation timestamps sort lexicographically, so the
+            # newest artifact is first after the reverse. Everything behind
+            # it is superseded evidence; the newest is never deleted here
+            # because evidence ordering and trust are the scan's job, and a
+            # prune that removed the live checkpoint could widen every later
+            # validation range. A missing or malformed listing deletes
+            # nothing: leaving evidence in place is the safe direction.
+            # Deletion stays bounded well inside this job's timeout: the
+            # steady state prunes the one artifact the previous green run
+            # superseded, and a deeper backlog drains twenty at a time over
+            # the frequent green runs rather than risking a hygiene step
+            # consuming the verdict job's whole allowance.
+            ids=$(printf '%s' "$artifacts" | jq -r \
+              '.artifacts | sort_by(.created_at) | reverse | .[1:][] | .id' \
+              2>/dev/null | head -20) || return 0
+            for id in $ids; do
+              curl -fsS --max-time 30 -o /dev/null -X DELETE \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$REPOSITORY/actions/artifacts/$id" \
+                || true
+            done
+          }
+          prune ci-validation-checkpoint
+          prune ci-full-validation-checkpoint
+          prune ci-full-validation-attempt

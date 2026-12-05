@@ -96,7 +96,7 @@ for arch in "${architectures[@]}"; do
     mkdir -p "$step"
     echo "== CPU bring-up $arch"
     code=0
-    run env "PATH=$bin:$PATH" "EMBEDDED_SWIFTC=$swiftc" "TARWIN_E2E_CPU_WORK=$step" \
+    runharness env "PATH=$bin:$PATH" "EMBEDDED_SWIFTC=$swiftc" "TARWIN_E2E_CPU_WORK=$step" \
         sh "$probe" >"$log" 2>&1 || code=$?
     cat "$log"
     if ((code != 0)); then

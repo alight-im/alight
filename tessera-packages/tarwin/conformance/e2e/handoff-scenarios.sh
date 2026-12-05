@@ -146,5 +146,5 @@ else
 fi
 
 mkdir -p "$output/run"
-run env "${environment[@]}" "$script" "$output/run" "$seconds"
+runharness env "${environment[@]}" "$script" "$output/run" "$seconds"
 echo "handoff-scenarios.sh: section 6.6 handoff scenarios held"

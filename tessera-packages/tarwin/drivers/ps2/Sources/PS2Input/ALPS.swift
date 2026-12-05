@@ -1,6 +1,6 @@
-// ALPS PS/2 touchpads in protocol versions 1, 2, 3, 4 and 6, in their native
-// absolute modes: the model facts needed to bring one up, and the absolute
-// packets turned into precision-touchpad HID reports.
+// ALPS PS/2 touchpads in protocol versions 1, 2, 3, 4, 5 and 6, in their
+// native absolute modes: the model facts needed to bring one up, and the
+// absolute packets turned into precision-touchpad HID reports.
 
 /// Which form a model's extra front and back buttons use.
 public enum PS2ALPSFrontBackButtons: Equatable, Sendable {
@@ -35,7 +35,7 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
   /// base, bitmap widths and bitmap bit order differ from Pinnacle's.
   public let usesRushmore: Bool
   /// The number of bits in the semi-multi-touch X and Y bitmaps. They are
-  /// meaningful only in protocol versions 3 and 4.
+  /// meaningful only in protocol versions 3, 4 and 5.
   public let xBitmapBits: Int
   public let yBitmapBits: Int
 
@@ -72,15 +72,19 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
 
   var packetBytes: Int { protocolVersion == 4 ? 8 : 6 }
 
-  /// The number of positions the packet form can carry. Versions 3 and 4
-  /// are semi-multi-touch: one exact position plus one corner of the
+  /// The number of positions the packet form can carry. Versions 3, 4
+  /// and 5 are semi-multi-touch: one exact position plus one corner of the
   /// contact bitmap. Earlier and version-6 forms carry one exact position.
-  var contactCount: Int { protocolVersion == 3 || protocolVersion == 4 ? 2 : 1 }
+  var contactCount: Int {
+    protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 2 : 1
+  }
 
   /// The number of contacts the firmware counts. Semi-multi-touch bitmaps
   /// can name four contacts even though only two positions are derivable
   /// from them.
-  var firmwareContactCount: Int { protocolVersion == 3 || protocolVersion == 4 ? 4 : 1 }
+  var firmwareContactCount: Int {
+    protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 4 : 1
+  }
 
   /// The HID report's generic buttons are left, right and middle, then
   /// forward and back. A four-direction model has left and right followed
@@ -438,7 +442,8 @@ struct PS2ALPSDecoder {
   /// position; once chosen for a two-contact sequence, that corner does not
   /// jump when the exact position crosses the pad's middle.
   private mutating func bitmapSecondContact(_ fields: PS2ALPSV3Fields) -> (x: Int, y: Int, fingers: Int)? {
-    guard fields.xMap != 0, fields.yMap != 0 else { return nil }
+    guard fields.xMap != 0, fields.yMap != 0, info.xBitmapBits > 1, info.yBitmapBits > 1
+    else { return nil }
     var x = bitmapPoints(fields.xMap)
     var y = bitmapPoints(fields.yMap)
     if x.fingers == 1 {
@@ -467,9 +472,12 @@ struct PS2ALPSDecoder {
       (coordinate(info.xMaximum, x.low, bits: info.xBitmapBits),
        coordinate(info.yMaximum, y.high, bits: info.yBitmapBits)),
     ]
-    // Pinnacle's Y bitmap runs in the opposite direction from its sensor
-    // coordinates. Rushmore's already runs in sensor order.
-    if !info.usesRushmore {
+    // Version 5's X bitmap runs in the opposite direction from its sensor
+    // coordinates. Pinnacle version 3 and version 4 instead reverse Y;
+    // Rushmore already runs in sensor order.
+    if info.protocolVersion == 5 {
+      for index in corners.indices { corners[index].0 = info.xMaximum - corners[index].0 }
+    } else if !info.usesRushmore {
       for index in corners.indices { corners[index].1 = info.yMaximum - corners[index].1 }
     }
 
@@ -490,6 +498,42 @@ struct PS2ALPSDecoder {
     return (clampedX(point.0), clampedY(point.1), max(x.fingers, y.fingers))
   }
 
+  /// Decodes one version 5 packet. Its position packet has eleven-bit
+  /// coordinates in a different byte order from version 3, and bit 2 of the
+  /// header forces pressure to zero. A bitmap packet is one 35-bit palm
+  /// image: the low bits are the Y profile and the following bits the X
+  /// profile, with the profile widths read from the device at detection.
+  private func decodeV5(_ bytes: [UInt8]) -> PS2ALPSV3Fields {
+    var fields = PS2ALPSV3Fields()
+    fields.firstMultiPacket = bytes[0] & 0x02 != 0
+    fields.isMultiPacket = bytes[0] & 0x20 != 0
+    if fields.isMultiPacket {
+      fields.fingers = Int((bytes[0] & 0x06) >> 1) | Int((bytes[0] & 0x10) >> 2)
+      let palm = Int(bytes[1] & 0x7f)
+        | Int(bytes[2] & 0x7f) << 7
+        | Int(bytes[4] & 0x7f) << 14
+        | Int(bytes[5] & 0x7f) << 21
+        | Int(bytes[3] & 0x07) << 28
+        | Int(bytes[3] & 0x70) << 27
+        | Int(bytes[0] & 0x01) << 34
+      fields.yMap = palm & ((1 << info.yBitmapBits) - 1)
+      fields.xMap = (palm >> info.yBitmapBits) & ((1 << info.xBitmapBits) - 1)
+      return fields
+    }
+
+    fields.x = Int(bytes[1] & 0x7f) | Int(bytes[4] & 0x0f) << 7
+    fields.y = Int(bytes[2] & 0x7f) | Int(bytes[4] & 0xf0) << 3
+    fields.pressure = bytes[0] & 0x04 == 0 ? Int(bytes[5] & 0x7f) : 0
+    fields.left = bytes[3] & 0x01 != 0
+    fields.right = bytes[3] & 0x02 != 0
+    fields.middle = bytes[3] & 0x04 != 0
+    return fields
+  }
+
+  private func decodeV3V5(_ bytes: [UInt8]) -> PS2ALPSV3Fields {
+    info.protocolVersion == 5 ? decodeV5(bytes) : decodeV3(bytes)
+  }
+
   /// A version 3 trackstick packet. Movement belongs to the separate stick
   /// device that this driver does not have yet; its buttons are merged into
   /// the pad's button byte so they are not lost meanwhile.
@@ -506,14 +550,14 @@ struct PS2ALPSDecoder {
     return .report(report())
   }
 
-  /// Emits the next contact state from a version 3 position packet and
-  /// the bitmap packet that may follow it. A position packet whose
+  /// Emits the next contact state from a version 3 or 5 position packet
+  /// and the bitmap packet that may follow it. A position packet whose
   /// multi-touch bit is set produces no report until its bitmap arrives;
   /// a bitmap that never arrives does not invent positions.
   private mutating func processV3(_ bytes: [UInt8]) -> PS2DecoderEvent? {
-    if bytes[5] == 0x3f { return processV3Trackstick(bytes) }
+    if info.protocolVersion == 3, bytes[5] == 0x3f { return processV3Trackstick(bytes) }
 
-    var fields = decodeV3(bytes)
+    var fields = decodeV3V5(bytes)
     var encodedFingers = 0
     var second: (x: Int, y: Int)?
     if let stored = multiPacket {
@@ -521,7 +565,7 @@ struct PS2ALPSDecoder {
         encodedFingers = fields.fingers
         let xMap = fields.xMap
         let yMap = fields.yMap
-        fields = decodeV3(stored)
+        fields = decodeV3V5(stored)
         fields.xMap = xMap
         fields.yMap = yMap
         if let estimate = bitmapSecondContact(fields) {
@@ -690,7 +734,7 @@ struct PS2ALPSDecoder {
   /// DualPoint stick packet has pressure 127: its movement is not served as
   /// a touch, while its shared button bits still reach the touchpad.
   private mutating func process(_ bytes: [UInt8]) -> PS2DecoderEvent? {
-    if info.protocolVersion == 3 { return processV3(bytes) }
+    if info.protocolVersion == 3 || info.protocolVersion == 5 { return processV3(bytes) }
     if info.protocolVersion == 4 { return processV4(bytes) }
     if info.protocolVersion == 6 { return processV6(bytes) }
     let versionOne = info.protocolVersion == 1
