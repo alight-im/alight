@@ -354,6 +354,33 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
     }
   }
 
+  @Test func trainMetadataIsProducerCheckedAgainstLoaderAdmission() throws {
+    let input = StaticLink(architecture: .aarch64)
+    func links(_ metadata: KernelImageMetadata) -> Bool {
+      do {
+        _ = try linkKernelImage(input.bytes(), architecture: .aarch64, metadata: metadata)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    var invalidCalendar = metadata(.aarch64)
+    invalidCalendar.buildTrain = KernelImageVersion(year: 26, month: 13, week: 1)
+    #expect(!links(invalidCalendar))
+
+    var wrongKernelTIR = metadata(.aarch64)
+    wrongKernelTIR.tirVersion = KernelImageVersion(year: 26, month: 11, week: 2)
+    #expect(!links(wrongKernelTIR))
+
+    for role in [ImageRole.systemExecutable, .driver] {
+      var beyondWindow = metadata(.aarch64)
+      beyondWindow.role = role
+      beyondWindow.expiryTrain = KernelImageVersion(year: 99, month: 1, week: 1)
+      #expect(!links(beyondWindow))
+    }
+  }
+
   @Test func linkingScalesLinearlyWithRelocationCount() throws {
     // Benchmark: a kernel-sized relocation load (half a million slots).
     var input = StaticLink(architecture: .x64)

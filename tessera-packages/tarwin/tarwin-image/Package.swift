@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinImage",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinImage", targets: ["TarwinImage"]),
     .library(name: "TarwinImageLink", targets: ["TarwinImageLink"]),

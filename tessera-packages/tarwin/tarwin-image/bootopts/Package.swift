@@ -12,7 +12,7 @@ import PackageDescription
 // Tarwin section 8.1 rule 1: compiled with strict memory safety.
 let package = Package(
   name: "TarwinBootOpts",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinBootOpts", targets: ["TarwinBootOpts"])],
   dependencies: [
     .package(name: "TarwinImage", path: ".."),
