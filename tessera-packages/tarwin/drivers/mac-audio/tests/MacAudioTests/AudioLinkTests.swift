@@ -49,6 +49,37 @@ private final class AnonymousXPCPair {
   }
 }
 
+private final class PositionRecordingChannel: HostedDeviceChannel, @unchecked Sendable {
+  var onReceive: ((UnsafeRawBufferPointer) -> Void)?
+  private let underlying: XPCDeviceChannel
+  private let lock = NSLock()
+  private var positions: [AudioEndpoint: UInt64] = [:]
+
+  init(_ underlying: XPCDeviceChannel) {
+    self.underlying = underlying
+    underlying.onReceive = { [weak self] bytes in self?.receiveFromPeer(bytes) }
+  }
+
+  private func receiveFromPeer(_ bytes: UnsafeRawBufferPointer) {
+    if let frame = FrameView(bytes), frame.kind == AudioKind.position, frame.payload.count >= 12,
+      let endpoint = AudioEndpoint(rawValue: UInt32(Wire.read(frame.payload, 0, 4))) {
+      lock.lock()
+      positions[endpoint] = Wire.read(frame.payload, 4, 8)
+      lock.unlock()
+    }
+    onReceive?(bytes)
+  }
+
+  func position(_ endpoint: AudioEndpoint) -> UInt64? {
+    lock.lock()
+    defer { lock.unlock() }
+    return positions[endpoint]
+  }
+
+  func send(frame bytes: UnsafeRawBufferPointer) { underlying.send(frame: bytes) }
+  func close() { underlying.close() }
+}
+
 final class AudioLinkTests: XCTestCase {
   private let config = AudioConfiguration(sampleRate: 48000, channels: 2, format: .f32)!
 
@@ -65,7 +96,8 @@ final class AudioLinkTests: XCTestCase {
     defer { pair.close() }
     let clientChannel = XPCDeviceChannel(connection: pair.client)
     defer { clientChannel.close() }
-    let driver = MacAudioDriver(channel: clientChannel)
+    let driverChannel = PositionRecordingChannel(clientChannel)
+    let driver = MacAudioDriver(channel: driverChannel)
     pair.primeClient()
 
     var peer: xpc_connection_t?
@@ -80,20 +112,39 @@ final class AudioLinkTests: XCTestCase {
     defer { host.shutdown() }
 
     final class AttachBox: @unchecked Sendable {
-      var endpoint: AudioEndpoint?
-      var error: Error?
+      private let lock = NSLock()
+      private var attachedEndpoint: AudioEndpoint?
+      private var attachError: Error?
+
+      func finish(endpoint: AudioEndpoint?, error: Error?) {
+        lock.lock()
+        attachedEndpoint = endpoint
+        attachError = error
+        lock.unlock()
+      }
+
+      func result() -> (AudioEndpoint?, Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (attachedEndpoint, attachError)
+      }
     }
     let attachBox = AttachBox()
     serverChannel.onObject = { object in
-      do { attachBox.endpoint = try host.attach(object) }
-      catch { attachBox.error = error }
+      do { attachBox.finish(endpoint: try host.attach(object), error: nil) }
+      catch { attachBox.finish(endpoint: nil, error: error) }
     }
 
     let object = try driver.makeLink(.playback, configuration: config, capacity: 1024)
+    let local = try XCTUnwrap(driver.snapshot(.playback).ring)
     XCTAssertTrue(clientChannel.send(object: object))
-    await poll("typed XPC object did not attach in the host") { attachBox.endpoint != nil || attachBox.error != nil }
-    XCTAssertNil(attachBox.error)
-    XCTAssertEqual(attachBox.endpoint, .playback)
+    await poll("typed XPC object did not attach in the host") {
+      let (endpoint, error) = attachBox.result()
+      return endpoint != nil || error != nil
+    }
+    let (attachedEndpoint, attachError) = attachBox.result()
+    XCTAssertNil(attachError)
+    XCTAssertEqual(attachedEndpoint, .playback)
 
     try driver.open(.playback)
     try driver.configure(.playback)
@@ -102,7 +153,6 @@ final class AudioLinkTests: XCTestCase {
       host.playback?.running.load(ordering: .acquiring) == true
     }
 
-    let local = try XCTUnwrap(driver.snapshot(.playback).ring)
     let remote = try XCTUnwrap(host.playback)
     let input: [Float] = [0.25,-0.5,0.75,-1]
     input.withUnsafeBufferPointer { XCTAssertEqual(local.write($0, frames: 2), 2) }
@@ -110,7 +160,9 @@ final class AudioLinkTests: XCTestCase {
     output.withUnsafeMutableBufferPointer { XCTAssertEqual(remote.render(into: $0, frames: 2, timestampNs: 42), 2) }
     XCTAssertEqual(output, input)
     host.flushPositions()
-    await poll("position publication did not cross the same XPC channel") { driver.playbackPosition == 2 }
+    await poll("position publication did not cross the same XPC channel") {
+      driverChannel.position(.playback) == 2
+    }
   }
 
   func testMappedLinkAndLifecycle() throws {

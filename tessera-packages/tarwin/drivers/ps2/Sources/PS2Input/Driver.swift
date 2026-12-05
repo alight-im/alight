@@ -115,7 +115,7 @@ final class PS2Core: Sendable {
       let name = switch kind {
       case .keyboard: "keyboard"
       case .mouse: "mouse"
-      case .synapticsTouchpad: "touchpad"
+      case .synapticsTouchpad, .elantechTouchpad: "touchpad"
       }
       let node = try context.publish(
         child: NodeDescriptionInput(

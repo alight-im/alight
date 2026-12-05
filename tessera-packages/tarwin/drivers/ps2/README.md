@@ -29,8 +29,13 @@ hardware that is not HID is translated to HID).
   the sensor's Y axis inverted, the touch hysteresis the firmware expects,
   the clickpad and wired buttons, and the contact count. Advanced-gesture
   firmware's half-resolution packets supply the second contact; image
-  sensors use their firmware finger count. A broken packet resynchronizes
-  the decoder, and sleep or a device reset first reports every contact and
+  sensors use their firmware finger count. Hardware-version-4 Elantech
+  touchpads are detected by their magic knock and firmware signature,
+  their range, resolution and sensor-trace geometry are queried, register
+  7 selects absolute mode, and their head, weighted-motion and status
+  packets become a five-contact native HID precision touchpad. Embedded
+  trackpoint packets are not contacts. A broken packet resynchronizes the
+  decoder, and sleep or a device reset first reports every contact and
   button up.
 - A device that announces itself again (plugged in, or reset by a brown-out)
   is brought up again; held keys are released and lights put back. When it
@@ -57,9 +62,10 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: other vendor touchpad protocols (ALPS, Elantech, Cypress
-and their pass-through devices; such touchpads work as plain mice), and the
-Synaptics pass-through pointing stick as a second device.
+Not implemented: other vendor touchpad protocols (ALPS, Cypress and their
+pass-through devices, and Elantech hardware versions before 4; such
+touchpads work as plain mice), and the Synaptics or Elantech pass-through
+pointing stick as a second device.
 
 ## Tests
 
