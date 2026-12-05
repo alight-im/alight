@@ -19,11 +19,11 @@
 //    the production `x64MSR` and the harness's own independent MSR reader
 //    and must agree exactly; the production virtualization evidence
 //    (`X64HypervisorEvidence`) is compared against the independent model;
-// 4. the production machine-wide accumulator (`X64ProcessorSetFeatures`)
-//    folds live evidence: an empty machine never admits, live evidence
-//    folded twice reports two CPUs and the live machine's own verdict, one
-//    deficient CPU breaks machine-wide admission, and optional features
-//    intersect exactly rather than union;
+// 4. the production machine-wide accumulators fold live evidence:
+//    `X64ProcessorSetFeatures` proves empty, repeated, deficient and
+//    intersecting baseline evidence exactly, while
+//    `X64OptionalMachineFeatureSet` publishes exactly the optional evidence
+//    the direct live CPUID reader proves on the executing CPU;
 // 5. the production identity reader (`x64ReadProcessorIdentity`) agrees
 //    with an independent decode of the same leaves;
 // 6. fail-closed behavior: truncated evidence, a maximum leaf below the
@@ -95,6 +95,19 @@ func independentRow(
 ) {
   guard let base = out.baseAddress else { return }
   independentCPUID(UInt64(leaf), 0, UInt64(UInt(bitPattern: base)))
+}
+
+/// Independently capture one architecturally covered CPUID row. A row the
+/// caller decides is not covered remains zero, matching the production
+/// optional-evidence decoder's fail-closed treatment of absent leaves.
+func independentWords(_ leaf: UInt32, _ subleaf: UInt32) -> InlineArray<4, UInt32> {
+  var row = InlineArray<4, UInt32>(repeating: 0)
+  withUnsafeMutableBytes(of: &row) { raw in
+    let words = unsafe raw.bindMemory(to: UInt32.self)
+    guard let base = words.baseAddress else { return }
+    independentCPUID(UInt64(leaf), UInt64(subleaf), UInt64(UInt(bitPattern: base)))
+  }
+  return row
 }
 
 /// The probe installs no interrupt descriptor table entries and takes no
@@ -412,6 +425,64 @@ func main() -> UInt64 {
   var onlyOn = X64ProcessorSetFeatures()
   onlyOn.insert(onEvidence)
   if !onlyOn.commonOptionalFeatures.contains(.la57) { fail(0x5c) }
+
+  // The direct optional-feature reader runs on the executing CPU. Recreate
+  // its architectural inputs with the harness's independent CPUID assembly:
+  // leaf 7 subleafs 0/1, leaf 0xd subleafs 0/1, and leaf 0x24 only when both
+  // the maximum standard leaf and the AVX10 foundation bit cover it. Every
+  // absent row remains zero evidence, so this comparison is exact rather
+  // than a spot check of one feature bit.
+  guard let liveOptional = x64ReadOptionalMachineFeatureEvidence() else { fail(0x70) }
+  let leaf70 = independentWords(7, 0)
+  let zeroRow = InlineArray<4, UInt32>(repeating: 0)
+  let leaf71 = leaf70[0] >= 1 ? independentWords(7, 1) : zeroRow
+  let leafD0 = independentWords(0xd, 0)
+  let leafD1 = independentWords(0xd, 1)
+  let avx10Foundation = leaf71[3] & (UInt32(1) << 19) != 0
+  let leaf24 = rows[0] >= 0x24 && avx10Foundation ? independentWords(0x24, 0) : zeroRow
+  let witnessOptional = X64OptionalMachineFeatureEvidence(
+    cpuid7EBX: UInt64(leaf70[1]),
+    cpuid7EDX: UInt64(leaf70[3]),
+    cpuid7Subleaf1EAX: UInt64(leaf71[0]),
+    cpuid7Subleaf1EDX: UInt64(leaf71[3]),
+    xsaveSubleaf0EAX: UInt64(leafD0[0]),
+    xsaveSubleaf1EAX: UInt64(leafD1[0]),
+    avx10Subleaf0EBX: UInt64(leaf24[1]),
+    cpuid7ECX: UInt64(leaf70[2]))
+  if liveOptional != witnessOptional { fail(0x71) }
+
+  // Live optional evidence is machine-wide only after the enumerator folds
+  // it. An empty machine publishes nothing; the same CPU folded twice keeps
+  // exactly the live evidence and every machine-wide predicate agrees with
+  // that evidence rather than inventing or dropping an independent control.
+  var optionalMachine = X64OptionalMachineFeatureSet()
+  if optionalMachine.machineWideEvidence != nil { fail(0x72) }
+  optionalMachine.insert(liveOptional)
+  optionalMachine.insert(liveOptional)
+  if optionalMachine.cpuCount != 2 { fail(0x73) }
+  if optionalMachine.machineWideEvidence != liveOptional { fail(0x74) }
+  if optionalMachine.usableEagerZMMStateOnEveryCPU != liveOptional.usableEagerZMMState {
+    fail(0x75)
+  }
+  if optionalMachine.tesseraV4PublicationClosureOnEveryCPU
+    != liveOptional.avx512.tesseraV4PublicationClosure
+  {
+    fail(0x76)
+  }
+  if optionalMachine.tesseraAVX102PublicationClosureOnEveryCPU
+    != liveOptional.tesseraAVX102PublicationClosure
+  {
+    fail(0x77)
+  }
+  if optionalMachine.usableLazyAMXOnEveryCPU != liveOptional.amx.usableLazyAMX { fail(0x78) }
+  if optionalMachine.usableAPXEagerStateOnEveryCPU != liveOptional.apx.usableEagerState {
+    fail(0x79)
+  }
+  if optionalMachine.lassOnEveryCPU != liveOptional.lass { fail(0x7a) }
+  if optionalMachine.fredOnEveryCPU != liveOptional.fred { fail(0x7b) }
+  if optionalMachine.userProtectionKeyStateOnEveryCPU != liveOptional.userProtectionKeyState {
+    fail(0x7c)
+  }
 
   return 0
   }

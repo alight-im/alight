@@ -40,21 +40,32 @@ public struct VirtioNetProfile {
   public let tso4: Bool
   public let tso6: Bool
   /// Toward the guest (VM-057): frames whose transport checksum the guest
-  /// trusts or finishes, TCP/IPv4 packets larger than a segment, and a
-  /// packet spread over several receive buffers.
+  /// trusts or finishes, TCP packets larger than a segment, and a packet
+  /// spread over several receive buffers. ECN is its own bit: a marked
+  /// packet is delivered whole only when the driver took it, and otherwise
+  /// becomes ordinary segments whose headers keep the marks.
   public let receiveChecksum: Bool
   public let receiveTso4: Bool
+  public let receiveTso6: Bool
+  public let receiveEcn: Bool
   public let mergeable: Bool
   public let linkUp: Bool
+  /// From the guest: TCP segmentation descriptions whose ECN bit the link
+  /// can honor rather than rejecting as an unknown offload type.
+  public let hostEcn: Bool
 
   public init(
     mac: [UInt8], mtu: UInt64, pairs: Int, checksum: Bool, tso4: Bool, tso6: Bool,
-    receiveChecksum: Bool = false, receiveTso4: Bool = false, mergeable: Bool = false,
-    linkUp: Bool = true
+    receiveChecksum: Bool = false, receiveTso4: Bool = false, receiveTso6: Bool = false,
+    receiveEcn: Bool = false, mergeable: Bool = false, linkUp: Bool = true,
+    hostEcn: Bool = false
   ) {
     self.receiveChecksum = receiveChecksum
     self.receiveTso4 = receiveTso4
+    self.receiveTso6 = receiveTso6
+    self.receiveEcn = receiveEcn
     self.mergeable = mergeable
+    self.hostEcn = hostEcn
     self.mac = mac
     self.mtu = mtu
     self.pairs = pairs
@@ -215,9 +226,9 @@ struct NetSteering {
 /// receive modes and address tables, the station address and the number of
 /// pairs in use; frames from the link are steered to the pair their flow was
 /// last sent on. Toward the guest (VM-057) a profile may leave the
-/// transport checksum to the guest, give TCP/IPv4 packets larger than a
-/// segment whole and spread a packet over several receive buffers. UDP
-/// fragmentation offload, ECN marking, RSS/hash reporting and VLAN
+/// transport checksum to the guest, give TCP packets larger than a segment
+/// whole, preserve ECN marks exactly and spread a packet over several
+/// receive buffers. UDP fragmentation offload, RSS/hash reporting and VLAN
 /// filtering are outside tvmm's profile.
 public struct VirtioNet {
   public let function: VirtioPCIFunction
@@ -241,7 +252,10 @@ public struct VirtioNet {
     guard profile.mac.count == 6, (1...Self.pairLimit).contains(profile.pairs),
       profile.mtu >= 68, profile.mtu <= 65_535,
       (!profile.tso4 || profile.checksum), (!profile.tso6 || profile.checksum),
-      (!profile.receiveTso4 || profile.receiveChecksum)
+      (!profile.receiveTso4 || profile.receiveChecksum),
+      (!profile.receiveTso6 || profile.receiveChecksum),
+      (!profile.receiveEcn || profile.receiveTso4 || profile.receiveTso6),
+      (!profile.hostEcn || profile.tso4 || profile.tso6)
     else { return nil }
     let queueCount = profile.pairs * 2 + 1
     let backend = NetBackend(host, profile: profile)
@@ -251,9 +265,12 @@ public struct VirtioNet {
     if profile.checksum { features |= 1 << 0 }
     if profile.tso4 { features |= 1 << 11 }
     if profile.tso6 { features |= 1 << 12 }
+    if profile.hostEcn { features |= 1 << Self.hostEcnFeature }
     if profile.pairs > 1 { features |= 1 << Self.multiqueueFeature }
     if profile.receiveChecksum { features |= 1 << Self.receiveChecksumFeature }
     if profile.receiveTso4 { features |= 1 << Self.receiveTso4Feature }
+    if profile.receiveTso6 { features |= 1 << Self.receiveTso6Feature }
+    if profile.receiveEcn { features |= 1 << Self.receiveEcnFeature }
     if profile.mergeable { features |= 1 << Self.mergeableFeature }
     guard
       let function = VirtioPCIFunction(
@@ -294,6 +311,10 @@ public struct VirtioNet {
   static func feature(_ accepted: UInt64, _ bit: Int) -> Bool {
     accepted & (UInt64(1) << bit) != 0
   }
+
+  static let receiveTso6Feature = 8
+  static let receiveEcnFeature = 9
+  static let hostEcnFeature = 13
 
   private static func gather(_ segments: [Segment], _ host: any NetHost) -> [UInt8]? {
     var total = 0
@@ -396,15 +417,17 @@ public struct VirtioNet {
           && !checksumFields(decodedFrame, checksumStart, checksumOffset)
         { return .invalid }
 
-        switch gso {
-        case 0:
-          break
-        case 1:
-          guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 11) else { return .invalid }
-        case 4:
-          guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 12) else { return .invalid }
-        default:
-          return .invalid
+        if gso != 0 {
+          let ecn = gso & 0x80 != 0
+          switch gso & 0x7f {
+          case 1:
+            guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 11) else { return .invalid }
+          case 4:
+            guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 12) else { return .invalid }
+          default:
+            return .invalid
+          }
+          if ecn, !feature(acceptedFeatures, Self.hostEcnFeature) { return .invalid }
         }
         if gso != 0 {
           guard headerLength != 0, segmentSize != 0,
@@ -594,6 +617,26 @@ private final class NetBackend: VirtioPCIBackend {
     return true
   }
 
+  func validateFeatures(_ requested: UInt64) -> Bool {
+    func has(_ bit: Int) -> Bool { requested & (UInt64(1) << bit) != 0 }
+    if has(VirtioNet.receiveTso4Feature) || has(VirtioNet.receiveTso6Feature) {
+      guard has(VirtioNet.receiveChecksumFeature) else { return false }
+    }
+    if has(11) || has(12) {
+      guard has(0) else { return false }
+    }
+    if has(VirtioNet.receiveEcnFeature),
+      !has(VirtioNet.receiveTso4Feature), !has(VirtioNet.receiveTso6Feature)
+    { return false }
+    if has(VirtioNet.hostEcnFeature), !has(11), !has(12) { return false }
+    if has(VirtioNet.receiveModeFeature) || has(VirtioNet.multiqueueFeature)
+      || has(VirtioNet.stationAddressFeature)
+    {
+      guard has(VirtioNet.controlQueueFeature) else { return false }
+    }
+    return true
+  }
+
   func transportStateDidChange() {
     acceptedFeatures = function?.common.transport.accepted ?? 0
   }
@@ -725,7 +768,22 @@ private final class NetBackend: VirtioPCIBackend {
 
   private var guestChecksum: Bool { accepted(VirtioNet.receiveChecksumFeature) }
   /// A driver may take large packets only with the checksum left to it.
-  private var guestLarge: Bool { guestChecksum && accepted(VirtioNet.receiveTso4Feature) }
+  /// The offer covers either TCP family the driver negotiated; the packet
+  /// itself is checked below before it is given whole.
+  private var guestLarge: Bool {
+    guestChecksum
+      && (accepted(VirtioNet.receiveTso4Feature) || accepted(VirtioNet.receiveTso6Feature))
+  }
+
+  private func guestTakesWhole(_ packet: NetRxPacket) -> Bool {
+    guard guestChecksum, packet.large, let version = NetSegmenter.version(packet) else {
+      return false
+    }
+    let family = version == 6
+      ? accepted(VirtioNet.receiveTso6Feature) : accepted(VirtioNet.receiveTso4Feature)
+    return family
+      && (!NetSegmenter.ecnCapable(packet) || accepted(VirtioNet.receiveEcnFeature))
+  }
 
   /// Make plain frames of a large packet: the first is returned, the rest
   /// go before whatever the link has next. Nil for a packet no frame of
@@ -758,11 +816,10 @@ private final class NetBackend: VirtioPCIBackend {
           continue
         }
         // What the link left to a guest that did not take it is done here.
-        // The receive offload this device model negotiates is TCP/IPv4, so
-        // a large IPv6 packet is made into plain segments even for a driver
-        // that takes TCP/IPv4 packets whole.
-        let guestTakesWhole = guestLarge && NetSegmenter.version(packet) == 4
-        if packet.large, !guestTakesWhole {
+        // TCP/IPv4 or TCP/IPv6 is whole only with that family's own offload;
+        // ECN marks are whole only with the ECN bit, otherwise the marks are
+        // carried by every segment the packet becomes.
+        if packet.large, !guestTakesWhole(packet) {
           guard let first = split(packet) else { continue }
           packet = first
         } else if packet.partial, !guestChecksum {

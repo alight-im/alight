@@ -798,7 +798,7 @@ public enum HostMachTransport {
     try validatePayload(maximumReplyPayloadBytes)
     return try withPacket(
       payloadBytes: max(requestPayload.count, maximumReplyPayloadBytes),
-      trailerBytes: MemoryLayout<mach_msg_trailer_t>.size) { packet in
+      trailerBytes: MemoryLayout<mach_msg_security_trailer_t>.size) { packet in
       let size = prepareMessage(
         packet, id: id, payload: requestPayload, descriptors: [],
         destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
@@ -854,7 +854,7 @@ public enum HostMachTransport {
       outOfLineDescriptorCount: maximumReplyOutOfLineDescriptors)
     return try withPacket(
       payloadBytes: max(sendBodyBytes, receiveBodyBytes),
-      trailerBytes: MemoryLayout<mach_msg_trailer_t>.size) { packet in
+      trailerBytes: MemoryLayout<mach_msg_security_trailer_t>.size) { packet in
       let size = prepareMessage(
         packet, id: id, payload: requestPayload, descriptors: descriptors,
         destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
@@ -977,7 +977,7 @@ public enum HostMachTransport {
   ) throws -> HostMachMessage {
     try validatePayload(maximumPayloadBytes)
     let trailerBytes = auditSender
-      ? MemoryLayout<mach_msg_audit_trailer_t>.size : MemoryLayout<mach_msg_trailer_t>.size
+      ? MemoryLayout<mach_msg_audit_trailer_t>.size : MemoryLayout<mach_msg_security_trailer_t>.size
     return try withPacket(payloadBytes: maximumPayloadBytes, trailerBytes: trailerBytes) { packet in
       var options = MACH_RCV_MSG
       if timeoutMilliseconds != nil { options |= MACH_RCV_TIMEOUT }
@@ -1021,7 +1021,7 @@ public enum HostMachTransport {
       payloadBytes: maximumPayloadBytes, portDescriptorCount: maximumPortDescriptors,
       outOfLineDescriptorCount: maximumOutOfLineDescriptors)
     let trailerBytes = auditSender
-      ? MemoryLayout<mach_msg_audit_trailer_t>.size : MemoryLayout<mach_msg_trailer_t>.size
+      ? MemoryLayout<mach_msg_audit_trailer_t>.size : MemoryLayout<mach_msg_security_trailer_t>.size
     return try withPacket(payloadBytes: bodyBytes, trailerBytes: trailerBytes) { packet in
       var options = MACH_RCV_MSG
       if timeoutMilliseconds != nil { options |= MACH_RCV_TIMEOUT }

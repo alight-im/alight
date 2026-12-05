@@ -9,7 +9,7 @@ thermal devices firmware describes answer nothing.
 
 - `EmbeddedController` holds the driver.
   - `EmbeddedControllerPorts` is the controller's protocol on its data and
-    command ports (ACPI 6.4, 12.2 and 12.3): reading and writing its 256
+    command byte registers (ACPI 6.4, 12.2 and 12.3): reading and writing its 256
     byte address space, burst mode around a run of bytes, and the query
     that names an event. Every wait on the controller is bounded and backs
     off; a controller that refuses burst mode is not asked again.
@@ -22,7 +22,7 @@ thermal devices firmware describes answer nothing.
     interrupt and wakes whoever runs their methods
     (`ECDriverEnvironment.signalQueries`), and marks the node able to wake
     the system. `ECDriverEnvironment` is what it needs from its process:
-    the ports, the interrupt, a delay, and firmware's global lock when
+    the byte registers, the interrupt, a delay, and firmware's global lock when
     `_GLK` says the controller is shared with firmware.
 - `EmbeddedControllerFirmware` joins the driver to `drivers/platform`'s AML
   interpreter.
@@ -36,7 +36,13 @@ thermal devices firmware describes answer nothing.
     each one's `_Qxx`, returning what the methods notified (lid, battery,
     and so on) as `PlatformChange`s.
   - `ECBootResources` reads the `ECDT`, which says where the controller is
-    before the namespace exists.
+    before the namespace exists. `ECBootController` is the bounded early
+    owner those resources describe: the same byte protocol over system-I/O
+    ports or memory-mapped byte registers, events polled when they are
+    taken, and an explicit `finish()` before the real driver starts so the
+    two owners can never interleave a command. `ECRegionHost`
+    canonicalizes the table's unpadded namespace path when the boot owner
+    is attached.
 - `EmbeddedControllerSimulation` is a register-level Swift model of a
   controller, with virtual time, a latency between a byte arriving and the
   controller taking it, ways to misbehave, and an oracle (`findings`: a
@@ -102,6 +108,6 @@ the interface.
 
 - The SMBus host controller some embedded controllers carry (`ACPI0001`,
   `_EC` offsets): smart batteries behind it are not reached.
-- Using the controller before its driver starts. `ECBootResources` reads
-  the `ECDT`, but firmware that touches the region while tables load is
-  refused until the driver is attached.
+- Using the controller before its driver starts still requires the boot
+  process to map the ECDT registers and finish `ECBootController` before
+  driver startup; no driver runtime performs that handoff yet.

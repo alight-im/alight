@@ -12,6 +12,9 @@ if CommandLine.arguments.contains("--remote-terminate") {
   try runRemoteTerminationProbe()
   exit(0)
 }
+if CommandLine.arguments.contains("--hosted-launch-probe") {
+  exit(runHostedLaunchProbe())
+}
 if CommandLine.arguments.contains("--restore") {
   try runExceptionRestorationProbe()
   exit(0)
@@ -158,6 +161,37 @@ private func expectBadAccessHandler(target: mach_port_t, taskScope: Bool, expect
   let handler = copiedBadAccessHandler(target: target, taskScope: taskScope)
   if handler != MACH_PORT_NULL { mach_port_deallocate(mach_task_self_, handler) }
   guard handler == expected else { _exit(code) }
+}
+
+/// Validates the exact launch environment of `HostProcess` without relying on
+/// inherited output descriptors: every failure is a distinct process status,
+/// and success proves the bootstrap right by sending an empty Mach message.
+private func runHostedLaunchProbe() -> Int32 {
+  let arguments = CommandLine.arguments
+  guard arguments.count >= 4, let inheritedFD = Int32(arguments[2]),
+    let messageID = Int32(arguments[3])
+  else { return 30 }
+  var failure: Int32 = 0
+  for descriptor in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
+    if fcntl(descriptor, F_GETFD) != -1 || errno != EBADF { failure = 31 }
+  }
+  if failure == 0, fcntl(inheritedFD, F_GETFD) != -1 || errno != EBADF { failure = 32 }
+  if failure == 0 && environ.pointee != nil { failure = 33 }
+  if failure == 0 && th_signal_state_is_clean() == 0 { failure = 36 }
+
+  var bootstrap: mach_port_t = 0
+  guard task_get_special_port(mach_task_self_, TASK_BOOTSTRAP_PORT, &bootstrap) == KERN_SUCCESS,
+    bootstrap != 0
+  else { return 34 }
+  var message = mach_msg_header_t()
+  message.msgh_bits = UInt32(MACH_MSG_TYPE_COPY_SEND)
+  message.msgh_size = mach_msg_size_t(MemoryLayout<mach_msg_header_t>.size)
+  message.msgh_remote_port = bootstrap
+  message.msgh_local_port = 0
+  message.msgh_id = messageID
+  let sent = mach_msg(&message, MACH_SEND_MSG, message.msgh_size, 0, 0, 0, 0)
+  guard sent == KERN_SUCCESS else { return 35 }
+  return failure
 }
 
 private func runExceptionRestorationProbe() throws {

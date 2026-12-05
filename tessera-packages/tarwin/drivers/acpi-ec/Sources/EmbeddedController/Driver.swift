@@ -5,23 +5,34 @@
 import Synchronization
 import TarwinDeviceKit
 
-/// The controller's I/O ports as its slot grants them.
-public struct ECPortBlock: Sendable {
-  public let ports: any ECPortBackend
-  public let dataPort: UInt16
-  public let commandPort: UInt16
+/// The controller's data and status/command registers as its slot grants
+/// them. Firmware may describe system-I/O ports or memory-mapped bytes; both
+/// are the same byte register protocol from here upward.
+public struct ECRegisterBlock: Sendable {
+  public let data: any ECRegisterBackend
+  public let command: any ECRegisterBackend
   /// Firmware's own code talks to the controller too (`_GLK` is 1): every
   /// exchange is made holding the firmware lock.
   public let sharedWithFirmware: Bool
 
   public init(
+    data: any ECRegisterBackend, command: any ECRegisterBackend,
+    sharedWithFirmware: Bool = false
+  ) {
+    self.data = data
+    self.command = command
+    self.sharedWithFirmware = sharedWithFirmware
+  }
+
+  /// The system-I/O form of the grant.
+  public init(
     ports: any ECPortBackend, dataPort: UInt16, commandPort: UInt16,
     sharedWithFirmware: Bool = false
   ) {
-    self.ports = ports
-    self.dataPort = dataPort
-    self.commandPort = commandPort
-    self.sharedWithFirmware = sharedWithFirmware
+    self.init(
+      data: ECPortRegisterBackend(ports: ports, port: dataPort),
+      command: ECPortRegisterBackend(ports: ports, port: commandPort),
+      sharedWithFirmware: sharedWithFirmware)
   }
 }
 
@@ -29,7 +40,7 @@ public struct ECPortBlock: Sendable {
 /// (Tarwin.md section 19.2) and time. The driver runtime implements it;
 /// nothing here reaches hardware by itself.
 public protocol ECDriverEnvironment: Sendable {
-  func ports(_ slot: DeviceSlotHandle) -> Result<ECPortBlock, DriverError>
+  func registers(_ slot: DeviceSlotHandle) -> Result<ECRegisterBlock, DriverError>
   /// The controller's event line (its general-purpose event, or the
   /// interrupt of a hardware-reduced platform), unbound. Nil when the slot
   /// has none: the controller is then polled through `schedulePoll`.
@@ -337,8 +348,8 @@ public final class EmbeddedControllerDriver: Driver {
     guard let slot = context.slot(), let own = NodeHandle(rawValue: node.id) else {
       return .failure(.invalidRequest("controller node has no device slot"))
     }
-    let block: ECPortBlock
-    switch environment.ports(slot) {
+    let block: ECRegisterBlock
+    switch environment.registers(slot) {
     case .failure(let error): return .failure(error)
     case .success(let granted): block = granted
     }
@@ -360,8 +371,7 @@ public final class EmbeddedControllerDriver: Driver {
         shared: block.sharedWithFirmware, interrupt: interrupt,
         pollMilliseconds: pollMilliseconds,
         controller: try EmbeddedControllerPorts(
-          ports: block.ports, delay: environment.delay(), dataPort: block.dataPort,
-          commandPort: block.commandPort))
+          data: block.data, command: block.command, delay: environment.delay()))
     } catch { return .failure(error) }
     running.withLock { $0 = core }
     if case .failure(let error) = context.register(

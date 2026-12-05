@@ -23,6 +23,10 @@ public protocol VirtioPCIBackend: AnyObject {
   /// machine which maps the region's memory straight into the guest can
   /// follow it; accesses that still arrive here are served as before.
   func sharedMemoryPlaced(region: Int, at address: UInt64?)
+  /// Whether the device can honor the exact requested feature set with all
+  /// of its virtio-defined dependencies. Checked before FEATURES_OK is
+  /// accepted; false refuses the negotiation without changing the transport.
+  func validateFeatures(_ requested: UInt64) -> Bool
   /// Called after the common transport write completes, outside PCICommon's
   /// mutating access. Backends that gate optional virtqueues on negotiated
   /// features snapshot them here rather than reentering `common` during pin.
@@ -42,6 +46,7 @@ extension VirtioPCIBackend {
   public func writeSharedMemory(region: Int, offset: UInt64, width: Int, value: UInt64) -> Bool {
     false
   }
+  public func validateFeatures(_ requested: UInt64) -> Bool { true }
   public func transportStateDidChange() {}
   public func stoppedState() -> [UInt8]? { nil }
   public func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool { false }
@@ -424,7 +429,8 @@ public final class VirtioPCIFunction {
     if at < 56 {
       let ok = common.write(
         offset: at, width: width, value: value, ram: backend.ram,
-        pin: { [backend] in backend.pin(queue: $0, layout: $1) }, reset: backend.reset)
+        pin: { [backend] in backend.pin(queue: $0, layout: $1) }, reset: backend.reset,
+        validateFeatures: backend.validateFeatures)
       if ok && at == 20 && value == 0 {
         isr = 0
         updateLine()

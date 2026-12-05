@@ -16,12 +16,15 @@ import Testing
 
 private let checksumBit: UInt64 = 1 << 1
 private let largeBit: UInt64 = 1 << 7
+private let large6Bit: UInt64 = 1 << 8
+private let ecnBit: UInt64 = 1 << 9
 private let mergeBit: UInt64 = 1 << 15
 
 private func offloadProfile() -> VirtioNetProfile {
   VirtioNetProfile(
     mac: netStation, mtu: 1500, pairs: 1, checksum: true, tso4: true, tso6: true,
-    receiveChecksum: true, receiveTso4: true, mergeable: true)
+    receiveChecksum: true, receiveTso4: true, receiveTso6: true, receiveEcn: true,
+    mergeable: true)
 }
 
 private func onesSum(_ bytes: ArraySlice<UInt8>, _ initial: UInt32 = 0) -> UInt16 {
@@ -306,6 +309,47 @@ private func reassembled(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]?
   // driver took.
   #expect(packets.allSatisfy { $0.header[0] == 0 && $0.header[1] == 0 })
   #expect(reassembled6(packets.map(\.frame), from: 0xffff_fff0) == data)
+}
+
+@Test func virtioNetGivesLargeTcp6WholeOnlyWithThatOffload() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit | large6Bit | mergeBit)
+  let buffers = driver.postBuffers(8, bytes: 2048)
+  let large = stream6(payload: payload(5000), segment: 1400)
+  driver.host.incomingPackets = [large]
+  driver.device.linkReady()
+
+  let packets = driver.received(from: 0, buffers: buffers, merged: true)
+  try #require(packets.count == 1)
+  #expect(packets[0].frame == large.frame)
+  #expect(packets[0].header[0] & 1 == 1 && packets[0].header[1] == 4)
+  #expect((Int(packets[0].header[2]) | Int(packets[0].header[3]) << 8) == Int(large.headerLength))
+  #expect((Int(packets[0].header[4]) | Int(packets[0].header[5]) << 8) == 1400)
+}
+
+@Test func virtioNetPublishesReceiveEcnOnlyWhenTheDriverTookIt() throws {
+  func run(_ features: UInt64) throws -> (header: [UInt8], frames: [[UInt8]]) {
+    let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+    try driver.start(features: features)
+    let buffers = driver.postBuffers(8, bytes: 2048)
+    var large = stream(payload: payload(5000), segment: 1460)
+    // ECT(0): nonzero ECN bits in the IPv4 traffic-class field.
+    large.frame[15] = 2
+    driver.host.incomingPackets = [large]
+    driver.device.linkReady()
+    let packets = driver.received(from: 0, buffers: buffers, merged: true)
+    return (try #require(packets.first).header, packets.map(\.frame))
+  }
+
+  let base = NetDriver.everything | checksumBit | largeBit | mergeBit
+  let whole = try run(base | ecnBit)
+  try #require(whole.frames.count == 1)
+  #expect(whole.header[1] == 0x81)
+
+  let divided = try run(base)
+  try #require(divided.frames.count == 4)
+  #expect(divided.header[1] == 0)
+  #expect(divided.frames.allSatisfy { $0[15] == 2 })
 }
 
 @Test func virtioNetGivesALargePacketWholeAcrossMergeableBuffers() throws {

@@ -177,6 +177,47 @@ private func netHeader(
     VirtioNet.transfer(
       segments: chain, host: host, profile: netProfile(),
       acceptedFeatures: (1 << 0) | (1 << 11)) == .invalid)
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, host: host, profile: netProfile(),
+      acceptedFeatures: (1 << 0) | (1 << 11) | (1 << 13)) == .complete(0))
+  try #require(host.packets.count == 2)
+  #expect(host.packets[1].gsoType == 0x81)
+}
+
+@Test func virtioNetNegotiationRejectsFeatureSetsMissingTheirDependencies() throws {
+  let host = NetPort()
+  let profile = VirtioNetProfile(
+    mac: [2, 0, 0x54, 0x45, 0x53, 1], mtu: 1500, pairs: 1, checksum: true,
+    tso4: true, tso6: true, receiveChecksum: true, receiveTso4: true,
+    receiveTso6: true, receiveEcn: true, hostEcn: true)
+  let device = try #require(VirtioNet(queueSize: 4, vectors: 8, profile: profile, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0))
+
+  // Guest TSO6 without the guest checksum bit cannot be honored.
+  try #require(put(12, 4, 1 << 8))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  #expect(!put(20, 1, 11))
+
+  // Host ECN without either host TSO family cannot be honored either.
+  try #require(put(8, 4, 0) && put(12, 4, 1 << 13))
+  #expect(!put(20, 1, 11))
+
+  // The exact dependencies together negotiate.
+  try #require(
+    put(8, 4, 0)
+      && put(12, 4, (1 << 0) | (1 << 11) | (1 << 13) | (1 << 1) | (1 << 8) | (1 << 9)))
+  #expect(put(20, 1, 11))
+  #expect(device.function.common.transport.accepted & (1 << 13) != 0)
 }
 
 @Test func virtioNetQueueRetriesTheRetainedTransmitPacketExactly() throws {

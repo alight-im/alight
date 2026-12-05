@@ -222,3 +222,99 @@ import TarwinArchX64
     ).tesseraAVX102PublicationClosure)
   #expect(!complete.intersected(with: evidence(version: 1)).tesseraAVX102PublicationClosure)
 }
+
+@Test func optionalMachineFeatureSetAdmitsOnlyEvidenceEveryCPUShares() {
+  let v4EBX = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 28)
+    | (UInt64(1) << 30) | (UInt64(1) << 31)
+  let widths = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
+  let fullXSAVE = x64XSaveEagerAVX512Mask | x64XSaveAMXComponentMask
+    | x64XSaveAPXComponentMask | X64UserProtectionKeys.xsaveComponentMask
+
+  func evidence(
+    ebx: UInt64 = v4EBX | (UInt64(1) << 21),
+    ecx: UInt64 = (UInt64(1) << 1) | (UInt64(1) << 3) | (UInt64(1) << 6)
+      | (UInt64(1) << 11) | (UInt64(1) << 12) | (UInt64(1) << 14),
+    edx: UInt64 = (UInt64(1) << 22) | (UInt64(1) << 23) | (UInt64(1) << 24)
+      | (UInt64(1) << 25),
+    subleaf1EAX: UInt64 = (UInt64(1) << 5) | (UInt64(1) << 6) | (UInt64(1) << 17),
+    subleaf1EDX: UInt64 = (UInt64(1) << 19) | (UInt64(1) << 21),
+    xsave0: UInt64 = fullXSAVE,
+    xsave1: UInt64 = UInt64(1) << 4,
+    avx10: UInt64 = widths | 3
+  ) -> X64OptionalMachineFeatureEvidence {
+    X64OptionalMachineFeatureEvidence(
+      cpuid7EBX: ebx,
+      cpuid7EDX: edx,
+      cpuid7Subleaf1EAX: subleaf1EAX,
+      cpuid7Subleaf1EDX: subleaf1EDX,
+      xsaveSubleaf0EAX: xsave0,
+      xsaveSubleaf1EAX: xsave1,
+      avx10Subleaf0EBX: avx10,
+      cpuid7ECX: ecx)
+  }
+
+  let empty = X64OptionalMachineFeatureSet()
+  #expect(empty.cpuCount == 0)
+  #expect(empty.machineWideEvidence == nil)
+  #expect(!empty.usableEagerZMMStateOnEveryCPU)
+  #expect(!empty.tesseraV4PublicationClosureOnEveryCPU)
+  #expect(!empty.tesseraAVX102PublicationClosureOnEveryCPU)
+  #expect(!empty.usableLazyAMXOnEveryCPU)
+  #expect(!empty.usableAPXEagerStateOnEveryCPU)
+  #expect(!empty.lassOnEveryCPU)
+  #expect(!empty.fredOnEveryCPU)
+  #expect(!empty.userProtectionKeyStateOnEveryCPU)
+
+  let complete = evidence()
+  var one = X64OptionalMachineFeatureSet()
+  one.insert(complete)
+  #expect(one.cpuCount == 1)
+  #expect(one.machineWideEvidence == complete)
+  #expect(one.usableEagerZMMStateOnEveryCPU)
+  #expect(one.tesseraV4PublicationClosureOnEveryCPU)
+  #expect(one.tesseraAVX102PublicationClosureOnEveryCPU)
+  #expect(one.usableLazyAMXOnEveryCPU)
+  #expect(one.usableAPXEagerStateOnEveryCPU)
+  #expect(one.lassOnEveryCPU)
+  #expect(one.fredOnEveryCPU)
+  #expect(one.userProtectionKeyStateOnEveryCPU)
+
+  // Folding identical live evidence twice is exact machine-wide evidence;
+  // folding a CPU missing independent controls removes only those controls.
+  var twice = X64OptionalMachineFeatureSet()
+  twice.insert(complete)
+  twice.insert(complete)
+  #expect(twice.cpuCount == 2)
+  #expect(twice.machineWideEvidence == complete)
+
+  let narrower = evidence(
+    subleaf1EAX: (UInt64(1) << 5) | (UInt64(1) << 17),
+    subleaf1EDX: UInt64(1) << 19,
+    xsave0: fullXSAVE & ~x64XSaveAPXComponentMask,
+    xsave1: 0,
+    avx10: (UInt64(1) << 17) | 2)
+  var heterogeneous = X64OptionalMachineFeatureSet()
+  heterogeneous.insert(complete)
+  heterogeneous.insert(narrower)
+  guard let common = heterogeneous.machineWideEvidence else {
+    Issue.record("machine-wide optional evidence missing")
+    return
+  }
+  #expect(heterogeneous.cpuCount == 2)
+  #expect(common.avx10.version == 2)
+  #expect(common.avx10.vector256 && !common.avx10.vector512)
+  #expect(common.tesseraAVX102PublicationClosure)
+  #expect(!common.lass && common.fred)
+  #expect(!common.apx.usableEagerState)
+  #expect(!common.amx.usableLazyAMX)
+  #expect(!heterogeneous.lassOnEveryCPU)
+  #expect(heterogeneous.fredOnEveryCPU)
+  #expect(!heterogeneous.usableAPXEagerStateOnEveryCPU)
+  #expect(!heterogeneous.usableLazyAMXOnEveryCPU)
+
+  // Insertion order cannot change intersection evidence.
+  var reversed = X64OptionalMachineFeatureSet()
+  reversed.insert(narrower)
+  reversed.insert(complete)
+  #expect(reversed.machineWideEvidence == common)
+}

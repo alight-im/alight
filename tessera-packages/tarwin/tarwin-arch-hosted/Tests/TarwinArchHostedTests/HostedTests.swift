@@ -165,6 +165,64 @@ final class HostedTests: XCTestCase {
     XCTAssertThrowsError(try queue.registerProcessExit(-1))
   }
 
+  /// A hosted task launch is exact before user code runs: no inherited file
+  /// descriptors, an empty environment, a bootstrap send right installed as
+  /// the child's special port, and an exit edge registered before resumption.
+  func testHostProcessLaunchBootstrapAndExit() throws {
+    var descriptors: [Int32] = [0, 0]
+    XCTAssertEqual(pipe(&descriptors), 0)
+    defer { close(descriptors[0]); close(descriptors[1]) }
+    let inheritedFD = fcntl(descriptors[0], F_DUPFD, 200)
+    guard inheritedFD >= 0 else { XCTFail("could not duplicate a descriptor"); return }
+    defer { close(inheritedFD) }
+    XCTAssertEqual(fcntl(inheritedFD, F_SETFD, 0), 0)
+
+    let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent()
+      .appendingPathComponent("HostedExceptionProbe")
+    let bootstrap = try HostPort.receive()
+    let bootstrapSend = try bootstrap.makeSend()
+    let process = try HostProcess.spawn(
+      executable: binary.path,
+      arguments: ["--hosted-launch-probe", String(inheritedFD), "941"],
+      bootstrapPort: bootstrapSend)
+    let queue = try HostEventQueue()
+    let exitToken = try process.registerExit(on: queue)
+    try process.resume()
+
+    let message = try HostMachTransport.receiveSimple(
+      on: bootstrap, maximumPayloadBytes: 0, timeoutMilliseconds: 2_000)
+    XCTAssertEqual(message.id, 941)
+    XCTAssertTrue(message.payload.isEmpty)
+    let events = try queue.wait(timeoutNanos: 2_000_000_000)
+    XCTAssertEqual(events.first?.token, exitToken)
+    XCTAssertEqual(events.first?.kind, .processExit)
+    let exit = try XCTUnwrap(process.reap())
+    XCTAssertEqual(exit.exitCode, 0)
+    XCTAssertNil(exit.terminatingSignal)
+    XCTAssertEqual(try process.reap()?.exitCode, 0)
+  }
+
+  func testHostProcessTerminationAndValidation() throws {
+    let bootstrap = try HostPort.receive()
+    let bootstrapSend = try bootstrap.makeSend()
+    let process = try HostProcess.spawn(executable: "/usr/bin/true", bootstrapPort: bootstrapSend)
+    let queue = try HostEventQueue()
+    let exitToken = try process.registerExit(on: queue)
+    try process.terminate()
+    let events = try queue.wait(timeoutNanos: 2_000_000_000)
+    XCTAssertEqual(events.first?.token, exitToken)
+    let exit = try XCTUnwrap(process.reap())
+    XCTAssertEqual(exit.terminatingSignal, SIGKILL)
+    XCTAssertNil(exit.exitCode)
+    try process.terminate()
+
+    let receive = try HostPort.receive()
+    XCTAssertThrowsError(try HostProcess.spawn(
+      executable: "/usr/bin/true", bootstrapPort: receive))
+    XCTAssertThrowsError(try HostProcess.spawn(
+      executable: "/usr/bin/true", arguments: ["BAD\u{0}ARGUMENT"], bootstrapPort: bootstrapSend))
+  }
+
   func testWorkerPolicy() throws {
     let cpu = HostCPU()
     XCTAssertGreaterThan(cpu.logicalCount, 0)

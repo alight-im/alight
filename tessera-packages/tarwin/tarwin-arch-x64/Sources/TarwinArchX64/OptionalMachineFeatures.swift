@@ -197,6 +197,102 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
   }
 }
 
+/// Cross-CPU admission evidence for the optional x64 machine features above.
+/// Tarwin §5.1 publishes optional acceleration only when every online CPU can
+/// execute it; the enumerator owns CPU identity and membership, while this
+/// fixed-storage accumulator owns the exact intersection. An empty machine has
+/// no evidence, and count overflow poisons the whole set rather than letting
+/// one uncounted CPU look machine-wide.
+public struct X64OptionalMachineFeatureSet: Sendable {
+  public private(set) var cpuCount: UInt32 = 0
+  private var valid = true
+  private var common = X64OptionalMachineFeatureEvidence(
+    cpuid7EBX: 0,
+    cpuid7EDX: 0,
+    cpuid7Subleaf1EAX: 0,
+    cpuid7Subleaf1EDX: 0,
+    xsaveSubleaf0EAX: x64XSaveOrdinaryComponentMask,
+    xsaveSubleaf1EAX: 0,
+    avx10Subleaf0EBX: 0)
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Fold one online CPU into the machine-wide evidence. Every insertion is
+  /// treated as one distinct CPU; duplicate exclusion belongs to the
+  /// enumerator because this value cannot know CPU identity.
+  @_semantics("tarwin.context.any")
+  public mutating func insert(_ cpu: X64OptionalMachineFeatureEvidence) {
+    guard valid, cpuCount != UInt32.max else {
+      valid = false
+      return
+    }
+    if cpuCount == 0 {
+      common = cpu
+    } else {
+      common = common.intersected(with: cpu)
+    }
+    cpuCount += 1
+  }
+
+  /// The exact evidence every inserted CPU agrees on, or nil for an empty or
+  /// poisoned machine. Control enablement and per-CPU confinement remain
+  /// composition obligations; this is hardware evidence only.
+  @_semantics("tarwin.context.any")
+  public var machineWideEvidence: X64OptionalMachineFeatureEvidence? {
+    guard valid, cpuCount != 0 else { return nil }
+    return common
+  }
+
+  @_semantics("tarwin.context.any")
+  public var usableEagerZMMStateOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.usableEagerZMMState
+  }
+
+  @_semantics("tarwin.context.any")
+  public var tesseraV4PublicationClosureOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.avx512.tesseraV4PublicationClosure
+  }
+
+  @_semantics("tarwin.context.any")
+  public var tesseraAVX102PublicationClosureOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.tesseraAVX102PublicationClosure
+  }
+
+  @_semantics("tarwin.context.any")
+  public var usableLazyAMXOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.amx.usableLazyAMX
+  }
+
+  @_semantics("tarwin.context.any")
+  public var usableAPXEagerStateOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.apx.usableEagerState
+  }
+
+  @_semantics("tarwin.context.any")
+  public var lassOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.lass
+  }
+
+  @_semantics("tarwin.context.any")
+  public var fredOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.fred
+  }
+
+  @_semantics("tarwin.context.any")
+  public var userProtectionKeyStateOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.userProtectionKeyState
+  }
+}
+
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   /// Read the executing CPU's optional-feature CPUID evidence. The read is a
   /// sequence of independent architectural leaf queries; boot composition

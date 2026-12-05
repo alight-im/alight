@@ -84,11 +84,15 @@ extension NetTxPacket {
 }
 
 enum NetSegmenter {
-  /// The largest TCP/IPv4 large-packet description a link may give whole:
-  /// an IPv4 datagram of the greatest length behind an Ethernet header with
-  /// as many as two VLAN tags. The segmentation parser enforces the exact
-  /// per-version limit against the parsed header's own position.
-  static let largeLimit = 14 + 8 + 65_535
+  /// The largest large-packet description a link may give whole. IPv4 may
+  /// use the whole sixteen-bit datagram length behind an Ethernet header
+  /// with as many as two VLAN tags; IPv6 has its fixed forty-byte header in
+  /// addition. The segmentation parser enforces the exact per-version limit
+  /// against the parsed header's own position.
+  static let largeLimit4 = 14 + 8 + 65_535
+  static let largeLimit = 14 + 8 + 40 + 65_535
+  /// The exact limit of the untagged TCP/IPv4 packets the NAT composes.
+  static let untaggedLargeLimit4 = 14 + 65_535
 
   /// The exact Ethernet/IP/TCP header shape of a large packet. `network` is
   /// where the IP header starts after every VLAN or provider tag;
@@ -198,6 +202,20 @@ enum NetSegmenter {
   /// The IP version of a valid large packet: 4 or 6.
   static func version(_ packet: NetRxPacket) -> UInt8? { layout(packet)?.version }
 
+  /// Whether the packet's IP header carries ECT or CE marks. A guest that
+  /// did not negotiate the ECN receive offload may not receive such a large
+  /// packet whole; the device segments it so the marks survive in every
+  /// segment's own IP header.
+  static func ecnCapable(_ packet: NetRxPacket) -> Bool {
+    guard let parsed = layout(packet) else { return false }
+    let frame = packet.frame
+    if parsed.version == 6 {
+      let trafficClass = (frame[parsed.network] & 0x0f) << 4 | frame[parsed.network + 1] >> 4
+      return trafficClass & 3 != 0
+    }
+    return frame[parsed.network + 1] & 3 != 0
+  }
+
   /// Whether a partial checksum's field lies inside the frame.
   static func checksumInside(_ packet: NetRxPacket) -> Bool {
     let start = Int(packet.checksumStart)
@@ -292,7 +310,7 @@ enum NetSegmenter {
       put(8, packet.checksumOffset)
     }
     if packet.large {
-      bytes[1] = version(packet) == 6 ? 4 : 1
+      bytes[1] = (version(packet) == 6 ? 4 : 1) | (ecnCapable(packet) ? 0x80 : 0)
       put(2, packet.headerLength)
       put(4, packet.segmentSize)
     }

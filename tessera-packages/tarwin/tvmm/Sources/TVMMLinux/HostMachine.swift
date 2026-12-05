@@ -731,7 +731,10 @@ enum HostMachine {
           profile: VirtioNetProfile(
             mac: network.mac, mtu: mtu, pairs: pairs, checksum: true,
             tso4: true, tso6: hostTso6, receiveChecksum: receivesOffloads,
-            receiveTso4: receivesOffloads, mergeable: true),
+            receiveTso4: receivesOffloads, receiveTso6: receivesOffloads, mergeable: true,
+            // The TAP path segments ECN-marked large sends byte-exactly;
+            // NAT cannot carry the IPv6 family or prove ECN propagation.
+            hostEcn: hostTso6),
           host: made)
       else { return .failure(.network) }
       made.device = device
