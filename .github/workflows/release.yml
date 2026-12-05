@@ -126,11 +126,15 @@ name: Release
 #   promised (stale assets from a superseded attempt are deleted) and every
 #   published asset is downloaded back and compared byte-for-byte with the
 #   artifact whose bytes were already bound to the builder's digest, so a
-#   partial or corrupted upload can never pass for a release.
-#   Publication, reconciliation and round-trip verification are scripts the
-#   automation regression suite exercises against a fake release backend —
-#   including dropped responses after applied mutations — rather than shell
-#   embedded in this workflow, which only a parse check could ever cover;
+#   partial or corrupted upload can never pass for a release. Both post-
+#   publication steps first revalidate the tag ref, target commit, prerelease
+#   shape and automation marker: a moved tag or replaced release is foreign
+#   state, never something reconciliation may mutate or a byte stream that can
+#   prove what this run published. Publication, reconciliation and round-trip
+#   verification are scripts the automation regression suite exercises against
+#   a fake release backend — including dropped responses after applied
+#   mutations — rather than shell embedded in this workflow, which only a
+#   parse check could ever cover;
 # - every release binary is built from scratch in two independent exports of
 #   the tagged commit and the hashes must match, so a release artifact is
 #   always reproducible from its tag rather than depending on checkout paths,
@@ -513,9 +517,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          RELEASE_RUN_ID: ${{ github.run_id }}
+          RELEASE_TAG_STATE: ${{ needs.plan.outputs.tag_state }}
         run: |
-          bash .github/scripts/reconcile_release_assets.sh "$TAG" dist
+          bash .github/scripts/reconcile_release_assets.sh \
+            "$TAG" dist "$GITHUB_SHA"
       - name: Verify the published assets round-trip
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.t
+          TAG: ${{ inputs.tag }}
+          RELEASE_RUN_ID: ${{ github.run_id }}
+          RELEASE_TAG_STATE: ${{ needs.plan.outputs.tag_state }}
+        run: |
+          bash .github/scripts/verify_release_assets.sh \
+            "$TAG" dist "$RUNNER_TEMP/release-verify" "$GITHUB_SHA"

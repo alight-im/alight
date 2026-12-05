@@ -6,25 +6,35 @@
 # in for what GitHub serves now. A failed or partial upload that gh did not
 # flag surfaces here instead of in a user's broken download.
 #
-# Usage: verify_release_assets.sh <tag> <dist-dir> <verify-dir>
-# Requires gh on PATH authenticated through GH_TOKEN. The retry backoff in
-# seconds is RELEASE_RETRY_BACKOFF (default 15). The verify directory is
-# scratch space this script may empty.
+# Before any byte is accepted as evidence the release itself must still be
+# the automation-owned release at this commit, validated through
+# validate_release_state.sh. A moved tag or replaced release cannot prove
+# what this run published merely because it happens to serve matching bytes.
+#
+# Usage: verify_release_assets.sh <tag> <dist-dir> <verify-dir> <target-sha>
+# Requires gh on PATH authenticated through GH_TOKEN. RELEASE_RUN_ID and
+# RELEASE_TAG_STATE are required by the release-state validation. The retry
+# backoff in seconds is RELEASE_RETRY_BACKOFF (default 15). The verify
+# directory is scratch space this script may empty.
 set -euo pipefail
 
-if [ "$#" -ne 3 ]; then
-    echo "usage: verify_release_assets.sh <tag> <dist-dir> <verify-dir>" >&2
+if [ "$#" -ne 4 ]; then
+    echo "usage: verify_release_assets.sh <tag> <dist-dir> <verify-dir> <target-sha>" >&2
     exit 2
 fi
 
 tag=$1
 dist=$2
 verify=$3
+target=$4
+scripts=$(cd "$(dirname "$0")" && pwd)
 
 if [ ! -d "$dist" ]; then
     echo "dist directory $dist does not exist" >&2
     exit 2
 fi
+
+bash "$scripts/validate_release_state.sh" "$tag" "$target"
 
 # The scratch directory is part of the evidence, not a cache. Empty it before
 # the first download as well as before a retry: no stale correct copy from an

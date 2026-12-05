@@ -1,5 +1,161 @@
 # Tarwin specification audit
 
+Documentation fold at 18715: fold the Tarwin-affecting landed changes of
+18649 to 18715. They are 18652 (TVISA hosted/nested parity now distinguishes
+two pending-wait cases: with delivery unmasked the pending interrupt vectors
+before the wait, while with delivery masked the wait itself completes as a
+no-op and the interrupt remains pending in its list register rather than
+stopping the vCPU; instruction parity evidence only, sections 23 and 34),
+18653 (the macOS power host observes the root power domain lifecycle rather
+than only workspace sleep notifications. Root registration supplies the
+vetoable idle-sleep question, non-abortable will-sleep, early power-on,
+completed power-on and idle-sleep cancellation; exact `.sleep`,
+`.willPowerOn`, `.wake` and `.sleepCancelled` frames cross the power wire,
+completed wake refreshes sources and environment, host policy answers the
+idle question synchronously and non-abortable sleep is acknowledged after
+publication rather than left to time out. Message handling is a fixed
+decision plus at most one acknowledgement, measured without growth from
+notification history; hosted macOS power evidence, sections 26, 31 and 34),
+18656 (CI action-pin enforcement is repaired so mutable major-version action
+references cannot slip through the validation supply-chain check introduced
+earlier; validation infrastructure, section 34), 18657 (the rv64 compile
+queue shims are hardened and machine-checked for direct compile-pipeline
+admission, reuse of the driver's selected tool in build children, no nested
+admission inside an already queued gate and no unqueued fallback when the
+queue is absent; validation infrastructure, sections 5 and 34), 18658
+(SY-049, copied centrally: `AddressQueue` bucket gates share the
+wrapping-ticket FIFO mechanism of `KernelSpinLock`, so arrival claims one
+ticket, waiting reads only the owner ticket and release advances it once;
+wake, timeout, cancellation and requeue traffic cannot starve an earlier
+bucket waiter while requeue nesting and lock-order discipline remain
+unchanged; sections 15, 32 and 34), 18659 (the LibTessera target probe's
+memory-mapping coverage is corrected and expanded to exercise W^X refusal,
+partial unmaps that split mappings, floor-hint placement of mappings and
+reservations in the ordinary region, fixed-mapping object query truth,
+reservation query shape and commit/decommit accounting; probe evidence for
+section 13 rather than a new user-mode surface; sections 13, 31 and 34),
+18662 (boot-set verification copies authenticated native-image member
+extents into contiguous ELF-verification storage through bounded bulk file
+reads instead of one host read per byte. The archive remains a buffered
+byte source for digest and inventory work, only the exact member extent is
+copied, and truncation or read failure refuses the artifact rather than
+producing substitute-byte evidence; sections 6, 25, 34 and 36), 18665 (the
+hosted I/O preflight requires a concurrent boot of the same data image to
+be refused while the first kernel holds it before proceeding to warm
+remount persistence and damaged-anchor refusal; macOS media-exclusion
+development evidence, sections 20, 31 and 34), 18666 (syscall and IPC
+embedded compile gates route their compiler invocations through the
+machine-wide Swift queue and surface missing queue evidence rather than
+silently compiling unqueued; validation infrastructure, sections 8, 9 and
+34), 18673 (NET-125, copied centrally: the multipath pipe receive plane no
+longer uses the growing wrapper. A creation-sized out-of-order byte ring
+and 32 run words hold reassembly state, first-subflow adoption narrows the
+position-indexed window inside that fixed memory before input, ordered and
+held bytes are charged against the session ReceiveBuffer, growth or live
+resizing is refused and mappings outside the adopted window drop whole for
+retransmission; sections 21, 32 and 34), 18675 (JT-011, copied centrally:
+realtime-cap tightening compares a replacement with the job's own stored cap
+once one exists, even when an ancestor tightening currently masks it. Only
+a first cap compares with the ancestry-effective ceiling, and reset to
+inheritance remains refused, so masking cannot freeze the job's monotonic
+policy axis; sections 12, 31 and 34), 18679 (the panic inspector hex
+renderer compile repair restores the existing `tarwin-panic-inspect`
+evidence without changing the evidence contract; harness repair for sections
+28 and 34), 18680 (KVM repeated string port I/O is split into scalar tvmm
+port transactions. KVM reports the repetition once with packed elements;
+the gate validates the packed buffer, services each element in order, keeps
+KVM's architectural memory/register iteration pending until the last
+completion and treats malformed widths, counts or data extents as bad-state
+evidence; sections 23 and 34), 18682 (the process image installer proves
+memory ownership before mutation. Overlapping pinned slots, TLS layout or
+page-frame memory disables mutation until exact ownership is restored,
+image resources aliasing the installer frame are refused before slot or
+hold consumption, and closure-batch input overlapping rollback scratch is
+malformed before the first placement; sections 7, 13, 31 and 34), 18683
+(the aarch64 instruction meter gains a QEMU probe and host model: counter
+discovery below the watchdog reservation, exact kernel-only event
+programming, free-running kernel measurement, exclusion of a longer user
+loop and the stopped-counter guarantee execute on the virt machine through
+the production architecture-private mechanism; missing spare architected
+counter machinery is explicit missing evidence, sections 12, 28 and 34),
+18685 (mirror CI checkouts are pinned to immutable commits, extending the
+supply-chain rule that validation behavior may not depend on a retargetable
+action reference; validation infrastructure, section 34), 18690 (TRFS
+lookup-walk tests now cut grant admission in the middle of a multi-request
+walk: input refusal publishes nothing, and output refusal after an input
+grant withdraws that stage before completion, closing coverage of the walk
+rather than changing the server contract; sections 20 and 34), 18691
+(OB-128, copied centrally: `tarwin-dump-inspect` inspects a copied committed
+kernel memory dump only after the canonical writer-side readers validate
+the whole image at the committed block size. It renders architecture, boot
+context and exact physical extents in one canonical report and copies or
+hex-renders memory only within one extent; corrupt or truncated bytes yield
+no partial diagnosis; sections 28, 30 and 34), 18692 (DV-164, copied
+centrally: the DeviceKit manager runtime keeps exact nonzero outstanding
+request counts indexed by live node, emits exactly one typed DK-0050
+removal-with-outstanding-requests diagnostic with exact node and stable
+identity attribution, forgets the count with removal, treats unknown or
+post-removal reports as inert and binds every diagnostic payload to its
+normative section 21 code; sections 19, 32 and 34), 18696 (the loader
+embedded probes now specialize the process code-fault entry point as well
+as installation: address validation against the exact code extent and
+page-in memory ownership are compile-proved allocation-free, with no runtime
+claim because the probes are never executed; sections 7, 13, 31 and 34),
+18698 (the root integration gate explicitly wires the lifecycle embedded
+compile gate and the rv64 compile-queue boundary gate, turning both into
+integration evidence rather than package-local entry points; validation
+infrastructure, section 34), 18699 (the x64 system-reset probe now compiles
+only its measured production dependency closure. Canonical-address
+predicates are split out of page composition, firmware reads use explicit
+unaligned little-endian forms, a toolchain-required SSE fallback is confined
+to dead runtime support and then prevented from weakening evidence by a
+linked-image scan for vector or x87 registers, and the probe discovers
+checksum-valid RSDP/root/FADT evidence before executing the validated q35
+reset-register write in QEMU. It remains package-level evidence not yet
+wired into the root or host-suite gates; sections 5, 26 and 34), 18701
+(`pinctrl-single` decodes `pinctrl-single,gpio-range` tuples in the same
+flattened-device-tree pass as the controller and pin descriptions, preserving
+range-node phandle and name, first pin, count and GPIO function in firmware
+order and refusing malformed ranges rather than guessing. GPIO-request use
+and interrupt-controller behavior remain outside; sections 19 and 34),
+18704 (CI object-cache probes and restore/save behavior are explicitly
+non-normative: toolchain fingerprint failure disables caching, a corrupted
+restore discards partial objects and retries cold once, cache-service or
+partial-tree failure cannot red-mark a sound revision, and full-matrix
+backstops do not restore incremental object caches. The cache is an
+optimisation, never revision evidence; validation infrastructure, section
+34), 18708 (USB CCID now drives readers of the character exchange level:
+the driver implements T=0 procedure bytes, T=1 framing and protocol/speed/
+block-size negotiation character by character, including GET RESPONSE and
+length correction, NULL-byte waiting, piecewise answers, chaining both ways,
+waiting-time extensions, resends and suspend/resume. Readers of this level
+are not asked GetParameters or SetParameters, PIN entry is refused, and
+out-of-turn procedure bytes or uncountable frames end the exchange rather
+than being guessed; simulation evidence, not physical smart-card acceptance,
+sections 19 and 34), 18709 (BO-145, copied centrally: processor publication
+with secondary processors requires the composition's own secondary-startup
+drive. Missing consumption is exact pre-write `secondaryStartupNotDriven`
+evidence, raw drives that merely leave kernel-entered scratch cannot bypass
+mechanism/trampoline/entry proofs, a consumed but incomplete drive reaches
+the controller's all-or-nothing refusal and a boot-processor-only machine
+remains exempt; sections 6, 12 and 34), 18711 (the aarch64 instruction-meter
+probe enables QEMU's precise icount mode because the architected
+instruction-retirement event is absent under adaptive icount. This sharpens
+the probe's machine evidence without changing the meter contract; sections
+28 and 34), and 18715 (writing a redirected KVM CPU program state now
+abandons pending scalar elements of split string I/O as well as ordinary
+pending loads, so a completion belonging to the pre-redirection instruction
+stream cannot be applied after redirection; sections 23 and 34).
+
+None of these changes moves the release state. The range strengthens boot
+publication authority, loader memory ownership, synchronization fairness,
+job-policy monotonicity, fixed-memory networking, hosted media exclusion,
+device diagnostics, smart-card and pin-control behavior, machine-boundary
+reset/instruction evidence, kernel-dump inspection and validation supply
+chain discipline, but it is not native hardware acceptance, not completion
+of the section 34 suites or performance gates and not a W0-W12 milestone
+exit.
+
 Documentation fold at 18648: fold the Tarwin-affecting landed changes of
 18573 to 18648. They are 18577 (PW-158, copied centrally: devicetree
 operating points preserve an optional one-cell `opp-level`, and

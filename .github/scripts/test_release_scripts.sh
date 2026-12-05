@@ -2192,11 +2192,13 @@ echo "== publish_release.sh / reconcile_release_assets.sh / verify_release_asset
 # A fake gh release backend exercises the publication scripts end to end:
 # state is one directory per tag holding the asset files, so fixtures can
 # seed, inspect and corrupt the backend directly. Failure injection uses
-# GH_STUB_FAIL, a comma-separated list of once-only failures — tag-create,
+# GH_STUB_FAIL, a comma-separated list of failures: tag-create,
 # tag-create-applied, upload, upload-applied, create-applied, delete,
-# delete-applied, download-partial, compare — where the *-applied variants
-# apply the mutation and then drop the response, the failure mode idempotent
-# retry exists for.
+# delete-applied, download-partial and compare fail once, with the
+# *-applied variants applying the mutation and then dropping the response —
+# the failure mode idempotent retry exists for. asset-list instead fails
+# persistently, because the unlistable-release fixture must exhaust the
+# reconciliation read retry rather than succeeding on the second read.
 export RELEASE_RETRY_BACKOFF=0
 export RELEASE_RUN_ID=424242
 export RELEASE_TAG_STATE=absent
@@ -2327,6 +2329,12 @@ case $op in
             esac
         done
         if [ "$json_fields" = assets ]; then
+            # Unlike the once-only applied-mutation failures above, an
+            # unlistable release fixture fails both read attempts: the script
+            # must report that evidence as unavailable rather than reconcile.
+            case ",${GH_STUB_FAIL:-}," in
+                *,asset-list,*) exit 1 ;;
+            esac
             ls "$state/$tag"
             exit 0
         fi
@@ -2461,6 +2469,14 @@ new_pub_fixture() {
     echo "macos-binary-bytes" > "$pub_dist/tool-macos-arm64"
     printf 'stored notes\n' > "$work/pub-notes.md"
     GH_STUB_FAIL=
+}
+
+seed_pub_release() {
+    # Post-publication fixtures begin from a valid automation-owned release.
+    # Individual publication-race fixtures above deliberately seed malformed
+    # or missing marker state instead of using this helper.
+    mkdir -p "$pub_state/$pub_tag"
+    printf '%s\n' "$pub_marker" > "$pub_state/$pub_tag/.body"
 }
 
 new_pub_fixture
@@ -2649,74 +2665,130 @@ check "create applied then response dropped resumes" 0 \
 check "resumed create carries both assets" 0 \
     bash -c "cmp '$pub_state/$pub_tag/tool-linux-arm64' '$pub_dist/tool-linux-arm64' && cmp '$pub_state/$pub_tag/tool-macos-arm64' '$pub_dist/tool-macos-arm64'"
 
+# Reconciliation is a mutation and round-trip download is publication
+# evidence. Neither may merely trust that the release publish step validated
+# moments earlier: a moved tag, a re-targeted release or a body without the
+# automation marker is foreign state and must stop before assets are deleted
+# or bytes are accepted.
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo superseded > "$pub_state/$pub_tag/old-asset"
+mkdir -p "$pub_state/.refs"
+echo cafebabe > "$pub_state/.refs/$pub_tag"
+check "moved tag refuses reconciliation" 1 \
+    bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "reconciliation moved-tag refusal names the foreign commit" \
+    "exists at cafebabe"
+check "moved-tag reconciliation deleted nothing" 0 \
+    test -e "$pub_state/$pub_tag/old-asset"
+
+new_pub_fixture
+seed_pub_release
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo superseded > "$pub_state/$pub_tag/old-asset"
+printf 'hand-written release notes\n' > "$pub_state/$pub_tag/.body"
+check "foreign release marker refuses reconciliation" 1 \
+    bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "reconciliation marker refusal says why" \
+    "does not carry a resumable automation marker"
+check "foreign-marker reconciliation deleted nothing" 0 \
+    test -e "$pub_state/$pub_tag/old-asset"
+
+new_pub_fixture
+seed_pub_release
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+mkdir -p "$pub_state/.refs"
+echo cafebabe > "$pub_state/.refs/$pub_tag"
+check "moved tag refuses round-trip verification" 1 \
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
+expect_in "verification moved-tag refusal names the foreign commit" \
+    "exists at cafebabe"
+check "moved-tag verification did not create download evidence" 1 \
+    test -e "$work/verify"
+
+new_pub_fixture
+seed_pub_release
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo cafebabe > "$pub_state/$pub_tag/.target"
+check "re-targeted release refuses round-trip verification" 1 \
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
+expect_in "verification target refusal names the foreign target" \
+    "targets cafebabe"
+check "re-targeted verification did not create download evidence" 1 \
+    test -e "$work/verify"
+
+new_pub_fixture
+seed_pub_release
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 echo superseded > "$pub_state/$pub_tag/old-asset"
 check "stale asset reconciled away" 0 \
-    bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+    bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist" deadbeef
 check "stale asset is gone" 1 \
     test -e "$pub_state/$pub_tag/old-asset"
 check "planned asset survives reconciliation" 0 \
     cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
 
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 echo superseded > "$pub_state/$pub_tag/old-asset"
 check "dropped delete response retried" 0 \
-    env GH_STUB_FAIL=delete bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+    env GH_STUB_FAIL=delete bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist" deadbeef
 check "retried delete removed the asset" 1 \
     test -e "$pub_state/$pub_tag/old-asset"
 
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 echo superseded > "$pub_state/$pub_tag/old-asset"
 check "delete applied despite dropped response is success" 0 \
-    env GH_STUB_FAIL=delete-applied bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+    env GH_STUB_FAIL=delete-applied bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist" deadbeef
 
 new_pub_fixture
+seed_pub_release
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
 check "unlistable release refused" 1 \
-    bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+    env GH_STUB_FAIL=asset-list bash "$scripts/reconcile_release_assets.sh" \
+        "$pub_tag" "$pub_dist" deadbeef
 expect_in "unlistable refusal names the cause" "could not list published assets"
 
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 check "round-trip verification passes" 0 \
-    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
 expect_in "verification announces byte-identity" "byte-identical"
 
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
 cp "$pub_dist/tool-linux-arm64" "$pub_state/$pub_tag/"
 check "missing published asset refused" 1 \
-    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
 expect_in "missing refusal names the asset" "missing asset tool-macos-arm64"
 
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 echo corrupted > "$pub_state/$pub_tag/tool-linux-arm64"
 check "differing published asset refused" 1 \
-    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
 expect_in "differing refusal names the asset" "differs from the built binary"
 
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 echo unplanned > "$pub_state/$pub_tag/extra-asset"
 check "unplanned published asset refused" 1 \
-    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
 expect_in "unplanned refusal names the asset" "unplanned asset extra-asset"
 
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag"
+seed_pub_release
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 check "truncated partial download discarded and retried" 0 \
     env GH_STUB_FAIL=download-partial bash "$scripts/verify_release_assets.sh" \
-        "$pub_tag" "$pub_dist" "$work/verify"
+        "$pub_tag" "$pub_dist" "$work/verify" deadbeef
 expect_in "partial retry still proves byte-identity" "byte-identical"
 
 # Verification scratch is evidence, not a cache. Seed it with the correct
@@ -2724,12 +2796,13 @@ expect_in "partial retry still proves byte-identity" "byte-identical"
 # files would accept that stale copy without ever proving what the release
 # serves now unless the script empties scratch before the first download.
 new_pub_fixture
-mkdir -p "$pub_state/$pub_tag" "$work/verify"
+seed_pub_release
+mkdir -p "$work/verify"
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
 cp "$pub_dist/tool-linux-arm64" "$work/verify/"
 echo corrupted > "$pub_state/$pub_tag/tool-linux-arm64"
 check "stale scratch bytes cannot mask published corruption" 1 \
-    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
 expect_in "scratch-masked corruption is still named" \
     "differs from the built binary"
 
@@ -3089,10 +3162,14 @@ if [ "$(grep -Fc 'bash .github/scripts/validate_runtime_dependencies.sh' \
         "$release_workflow")" -ne 1 ]; then
     structural_error "the Linux build leg does not inspect runtime dependencies"
 fi
-grep -Fq 'RELEASE_RUN_ID: ${{ github.run_id }}' "$release_workflow" || \
-    structural_error "publication is not scoped to the workflow run id"
-grep -Fq 'RELEASE_TAG_STATE: ${{ needs.plan.outputs.tag_state }}' "$release_workflow" || \
-    structural_error "publication does not receive the plan-time tag state"
+if [ "$(grep -Fc 'RELEASE_RUN_ID: ${{ github.run_id }}' \
+        "$release_workflow")" -ne 3 ]; then
+    structural_error "publication, reconciliation and verification are not all scoped to the workflow run id"
+fi
+if [ "$(grep -Fc 'RELEASE_TAG_STATE: ${{ needs.plan.outputs.tag_state }}' \
+        "$release_workflow")" -ne 3 ]; then
+    structural_error "publication, reconciliation and verification do not all receive the plan-time tag state"
+fi
 grep -Fq 'tag_state: ${{ steps.tag-state.outputs.state }}' "$release_workflow" || \
     structural_error "plan does not output the pre-build tag state"
 grep -Fq 'EMIT_TAG_STATE: "1"' "$release_workflow" || \

@@ -78,6 +78,18 @@ where Machine.MemoryLock == Lock {
     report.memoryReleaseRetries = unsafe registry.pointee.drainMemoryReleaseRetries(maximum: maximum)
     unsafe KernelMemorySpace<Lock>.settle(memory, machine: machine)
     report.memorySettlePasses = 1
+    // Each drain's `remaining` is the state of its own chain at the moment
+    // that drain finished. Later work in the same round can enqueue onto a
+    // chain whose drain already ran: a footprint violation that still cannot
+    // enter job accounting terminates its process, and the termination edge
+    // links the death publication only after the termination drain's flag was
+    // taken. The round report is the caller's rerun evidence, so it states
+    // the end-of-round chains exactly; each predicate is one constant-time
+    // chain-head read under the gate.
+    report.standing.remaining = unsafe registry.pointee.hasStandingKicks()
+    report.terminations.remaining = unsafe registry.pointee.hasTerminations()
+    report.footprintViolations.remaining = unsafe registry.pointee.hasFootprintViolations()
+    report.memoryReleaseRetries.remaining = unsafe registry.pointee.hasMemoryReleaseRetries()
     return report
   }
 
@@ -127,10 +139,6 @@ where Machine.MemoryLock == Lock {
       if !(round.standing.remaining || round.terminations.remaining
         || round.footprintViolations.remaining || round.memoryReleaseRetries.remaining)
       {
-        total.standing.remaining = false
-        total.terminations.remaining = false
-        total.footprintViolations.remaining = false
-        total.memoryReleaseRetries.remaining = false
         return total
       }
     }

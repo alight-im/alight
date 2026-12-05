@@ -165,8 +165,11 @@ public func diceLayerPublicKey(
 /// `first` (boot set 0, boot configuration 1, early processes 2, system
 /// snapshot 3, soft-reboot boot set 4). `layer` is this certificate's
 /// position in the chain, from zero. Writes exactly
-/// `diceLayerCertificateBytes`; false, with nothing meaningful written, for
-/// any malformed argument.
+/// `diceLayerCertificateBytes`; false, with nothing written, for any
+/// malformed argument. The signature is the fallible operation and occupies
+/// its canonical trailing position first; the subject key and count copies
+/// that follow cannot fail, so a refused or unusable issuer CDI leaves every
+/// output byte unchanged.
 public func issueDiceLayerCertificate(
   issuerCDI: UnsafeRawBufferPointer, layer: Int, first: Int, count: Int,
   measurements: BootMeasurements, subjectPublicKey: UnsafeRawBufferPointer,
@@ -181,21 +184,26 @@ public func issueDiceLayerCertificate(
   let messageBytes = layerMessage(
     layer: layer, first: first, count: count, measurements: measurements,
     subjectKey: subjectPublicKey, into: &message)
-  for index in 0..<32 { certificate[index] = subjectPublicKey[index] }
-  certificate[32] = UInt8(truncatingIfNeeded: count)
   let signature = UnsafeMutableRawBufferPointer(rebasing: certificate[33..<97])
-  return withUnsafeBytes(of: &message) { bytes in
+  let signed = withUnsafeBytes(of: &message) { bytes in
     withLayerKey(cdi: issuerCDI) { key in
       key.sign(UnsafeRawBufferPointer(rebasing: bytes[0..<messageBytes]), into: signature)
     }
   } ?? false
+  guard signed else { return false }
+  for index in 0..<32 { certificate[index] = subjectPublicKey[index] }
+  certificate[32] = UInt8(truncatingIfNeeded: count)
+  return true
 }
 
 /// As the running layer holding `cdi`, assemble complete evidence over
 /// `transcript`: the header, the `certificates` earlier layers handed down
 /// (a whole number of certificates, in chain order) and this layer's quote
-/// signature. Returns the evidence length, or nil when the inputs are
-/// malformed or `evidence` is too small.
+/// signature. Returns the evidence length, or nil, with nothing written,
+/// when the inputs are malformed or `evidence` is too small. The quote
+/// signature is the fallible operation and occupies its canonical trailing
+/// position first; the header and certificate copies that follow cannot
+/// fail, so a refused or unusable CDI leaves every output byte unchanged.
 public func writeDiceEvidence(
   cdi: UnsafeRawBufferPointer, certificates: UnsafeRawBufferPointer,
   transcript: UnsafeRawBufferPointer, into evidence: UnsafeMutableRawBufferPointer
@@ -209,19 +217,20 @@ public func writeDiceEvidence(
   else { return nil }
   var message = InlineArray<256, UInt8>(repeating: 0)
   let messageBytes = quoteMessage(transcript: transcript, into: &message)
-  evidence[0] = 0x54
-  evidence[1] = 0x44
-  evidence[2] = 0x43
-  evidence[3] = 0x31
-  evidence[4] = UInt8(truncatingIfNeeded: certificates.count / diceLayerCertificateBytes)
-  for index in 0..<certificates.count { evidence[5 + index] = certificates[index] }
   let signature = UnsafeMutableRawBufferPointer(rebasing: evidence[(total - 64)..<total])
   let signed = withUnsafeBytes(of: &message) { bytes in
     withLayerKey(cdi: cdi) { key in
       key.sign(UnsafeRawBufferPointer(rebasing: bytes[0..<messageBytes]), into: signature)
     }
   }
-  return signed == true ? total : nil
+  guard signed == true else { return nil }
+  evidence[0] = 0x54
+  evidence[1] = 0x44
+  evidence[2] = 0x43
+  evidence[3] = 0x31
+  evidence[4] = UInt8(truncatingIfNeeded: certificates.count / diceLayerCertificateBytes)
+  for index in 0..<certificates.count { evidence[5 + index] = certificates[index] }
+  return total
 }
 
 /// Verify complete DICE evidence. `rootPublicKey` is the device identity key

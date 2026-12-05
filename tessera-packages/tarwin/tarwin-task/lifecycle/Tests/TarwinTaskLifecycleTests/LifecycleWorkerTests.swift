@@ -1,0 +1,124 @@
+import KCore
+import TarwinCallKernel
+import TarwinMemoryKernel
+import TarwinMM
+import TarwinObject
+import TarwinSync
+import TarwinSyscall
+import XCTest
+
+@testable import TarwinTaskLifecycle
+
+/// The machine beneath the lifecycle wrapper in worker tests. Every edge is
+/// an empty proof obligation except the ones the composition never reaches:
+/// the processes here own no threads, no handles and no address space, so the
+/// base scheduler, memory and architecture halves have no work to forward.
+private struct WorkerBaseMachine: MemoryCallMachine {
+  typealias MemoryLock = AdmissionLock
+
+  var copy: AdmissionCopy { AdmissionCopy() }
+  var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
+  var cpuSlot: Int { 0 }
+  var threadSlot: Int { 0 }
+
+  func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (AdmissionWaitWord) -> R) -> R? {
+    nil
+  }
+  func critical<R>(_ body: () -> R) -> R { body() }
+  func monotonic() -> UInt64 { 0 }
+  func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
+  func schedule(_ event: AddressChange, deadline: UInt64) {}
+  func park(_ ticket: SleepTicket) -> WaitEnd { .cancelled }
+  func destroy(_ header: UnsafePointer<ObjectHeader>) {}
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+    bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome { .unsupported }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {}
+  func invalidated(process: UInt64, name: UInt64) {}
+  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
+  func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func exitCurrentThread(code: Int64) {}
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func prepareThread(
+    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadPreparation { .invalidArgument }
+  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func apply(
+    _ policy: ThreadPolicy, toThread thread: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadApplyResult { .unsupported }
+  func entitlements(of process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 { 0 }
+  func placementEntropy() -> UInt64? { 0 }
+  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
+  func releaseFileBacking(_ backing: MemoryFileBacking) {}
+  var translations: NoAddressTranslations { NoAddressTranslations() }
+  func addressSpaceReleased(_ storage: AddressSpaceStorage, slot: Int) {}
+  func invalidateDeviceTranslations(device: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
+    false
+  }
+}
+
+private struct WorkerRemovalProbe: LifecyclePolicyConsumer {
+  var removed: [UInt64] = []
+  mutating func apply(_ policy: LifecycleProcessPolicy, process: UInt64) {}
+  mutating func remove(process: UInt64) { removed.append(process) }
+}
+
+final class LifecycleWorkerTests: XCTestCase {
+  /// A footprint violation that still cannot enter job accounting terminates
+  /// its process in the violation drain, which runs after the round's
+  /// termination drain. The death publication that termination links must
+  /// still reach the policy consumer before the worker reports idle: the
+  /// end-of-round queue state, not the moment each drain finished, decides
+  /// whether another round is needed.
+  func testFootprintTerminationPublicationDrainsBeforeIdle() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      withUnsafeMutablePointer(to: &registry) { registryPointer in
+        let process = fixture.makeProcess()
+        var admitted: LifecycleProcessToken?
+        switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+        case .success(let token): admitted = token
+        case .failure(let failure): XCTFail("admission failed: \(failure)")
+        }
+        guard let token = admitted else { return }
+
+        let machine = LifecycleMachine(
+          base: WorkerBaseMachine(), registry: registryPointer, tasks: fixture.tasks)
+
+        // No process in this composition ever owns an address space, so a
+        // real memory manager could never have pending teardown here. Zeroed
+        // storage is exactly that state: `settle` reads the two pending
+        // counters, finds both zero and returns without touching anything
+        // else. The worker's queue composition under test never reaches the
+        // memory manager at all.
+        memset(
+          UnsafeMutableRawPointer(fixture.memory), 0,
+          MemoryLayout<KernelMemorySpace<AdmissionLock>>.size)
+
+        // Publish an external footprint the job ceiling cannot admit. The
+        // refusal queues the violation through the real accounting edge.
+        let publication = registry.setExternalFootprint(
+          of: token, to: 1 << 30, tasks: fixture.tasks, machine: machine)
+        XCTAssertEqual(publication?.jobAccountingApplied, false)
+
+        var worker = LifecycleWorker(
+          registry: registryPointer, tasks: fixture.tasks,
+          memory: UnsafePointer(fixture.memory), machine: machine)
+        var probe = WorkerRemovalProbe()
+        let report = worker.runUntilIdle(maximum: 8, maximumRounds: 8, consumer: &probe)
+
+        // The footprint drain terminates the process after the round's
+        // termination drain has already run; the death publication it links
+        // is exact remaining work and a later round must drain it rather
+        // than leaving the dead process's policy published.
+        XCTAssertEqual(probe.removed, [process.pointee.koid])
+        XCTAssertFalse(report.hasRemainingWork)
+      }
+    }
+  }
+}
