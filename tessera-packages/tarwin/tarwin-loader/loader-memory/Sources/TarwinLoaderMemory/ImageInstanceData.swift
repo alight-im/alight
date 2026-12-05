@@ -94,6 +94,57 @@ private func buildIdentity(_ file: UnsafeRawBufferPointer, _ note: Range<Int>) -
 private let executableFlag: UInt32 = 1
 private let writableFlag: UInt32 = 2
 
+private func imageDataExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<UInt>? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0..<0 }
+  guard let base else { return nil }
+  let start = UInt(bitPattern: base)
+  guard UInt(bytes) <= UInt.max - start else { return nil }
+  return start..<(start + UInt(bytes))
+}
+
+private func imageDataSeparate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> Bool {
+  guard let left, let right else { return false }
+  return !left.overlaps(right)
+}
+
+/// Whether the staging output of `write` is exactly separate from the
+/// immutable image it copies and compares. The copy is not merely able to
+/// lose bytes when the extents overlap: writing staging can rewrite the
+/// authenticated input before the same pass consumes it as evidence.
+func imageDataWriteMemoryOwnership(
+  file: UnsafeRawBufferPointer, staging: UnsafeMutableRawBufferPointer
+) -> Bool {
+  imageDataSeparate(
+    imageDataExtent(file.baseAddress, file.count),
+    imageDataExtent(staging.baseAddress, staging.count))
+}
+
+/// Whether the two writable extents of `loadProcess` are exactly separate
+/// from one another and from every input that must remain stable across the
+/// load and its rollback. Staging receives the loader writes; the page frame
+/// later receives verified code bytes. Neither may rewrite the immutable
+/// file or the protection plan that sealing, detachment and unload read.
+func imageProcessLoadMemoryOwnership(
+  file: UnsafeRawBufferPointer, protections: UnsafeBufferPointer<UInt8>,
+  staging: UnsafeMutableRawBufferPointer, frame: UnsafeMutableBufferPointer<UInt8>
+) -> Bool {
+  guard protections.count <= Int.max / MemoryLayout<UInt8>.stride,
+    imageDataWriteMemoryOwnership(file: file, staging: staging),
+    let fileExtent = imageDataExtent(file.baseAddress, file.count),
+    let protectionsExtent = imageDataExtent(
+      UnsafeRawPointer(protections.baseAddress),
+      protections.count * MemoryLayout<UInt8>.stride),
+    let stagingExtent = imageDataExtent(staging.baseAddress, staging.count),
+    let frameExtent = imageDataExtent(
+      UnsafeRawPointer(frame.baseAddress), frame.count * MemoryLayout<UInt8>.stride)
+  else { return false }
+  return imageDataSeparate(protectionsExtent, stagingExtent)
+    && imageDataSeparate(fileExtent, frameExtent)
+    && imageDataSeparate(protectionsExtent, frameExtent)
+    && imageDataSeparate(stagingExtent, frameExtent)
+}
+
 /// The runs of data pages in a plan: present, and not executable.
 private func forEachDataRun(
   _ protections: UnsafeBufferPointer<UInt8>, _ body: (Int, Int) -> Bool
@@ -228,7 +279,8 @@ public enum ImageInstanceData {
     body: (UnsafeMutableRawBufferPointer, UInt64) -> Bool
   ) -> ImageDataWrites {
     let pageSize = objects.pointee.pageSize
-    guard let clone = process.pointee.object, !process.pointee.written,
+    guard imageDataWriteMemoryOwnership(file: file, staging: staging),
+      let clone = process.pointee.object, !process.pointee.written,
       state.pointee.template != nil, process.pointee.pages == state.pointee.pages,
       process.pointee.pages <= Int.max / pageSize,
       staging.count == process.pointee.pages * pageSize,

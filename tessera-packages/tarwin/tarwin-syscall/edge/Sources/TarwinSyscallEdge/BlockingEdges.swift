@@ -1,5 +1,6 @@
 import TarwinABI
 import TarwinSyscall
+import TarwinSyscallExact
 
 /// The admission decision before a thread is put on a wait queue. Poll and
 /// already-expired finite deadlines finish without publishing a waiter;

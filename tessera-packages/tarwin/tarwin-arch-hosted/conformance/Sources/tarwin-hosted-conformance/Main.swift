@@ -10,8 +10,9 @@ import HostedConformance
 // `--list` emits the machine-readable wiring: one row per case with its
 // acceptance-catalog key, suite, title and virtual CPU count. A run executes
 // the selected cases sequentially, each on its own freshly booted hosted
-// machine inside a child process, and writes the hosted evidence envelope
-// into the output directory, which must not already exist. Isolation keeps a
+// machine inside a child process. The output directory, which must not
+// already exist, is created before the first case; each case's capture lands
+// as it completes and the index finishes the run. Isolation keeps a
 // crashing or hanging case from taking the rest of the validation run with
 // it; `--in-process` remains for a debugger that deliberately wants the
 // direct in-process runner. `--timeout` is the per-case wall-clock bound in
@@ -79,6 +80,9 @@ private func runChildReport(arguments: [String]) throws -> Bool {
     var arguments = Array(CommandLine.arguments.dropFirst())
     if try runChildReport(arguments: arguments) { return }
     if arguments.contains("--list") {
+      guard arguments == ["--list"] else {
+        throw InvocationError("--list takes no other arguments")
+      }
       for suite in hostedSuites() {
         for kase in suite.cases {
           print("case\t\(kase.key)\t\(suite.name)\tcpus-\(kase.cpuCount)\t\(kase.title)")
@@ -136,16 +140,18 @@ private func runChildReport(arguments: [String]) throws -> Bool {
       isolated = HostedIsolatedRunner(
         executableURL: try currentExecutableURL(), timeoutSeconds: timeoutSeconds)
     }
+    var evidence = try HostedEvidenceWriter(directory: output)
     var results: [HostedCaseResult] = []
     for kase in selected {
       let result = isolated?.run(kase) ?? runner.run(kase)
       results.append(result)
+      try evidence.writeCapture(identity: identity, result: result)
       FileHandle.standardOutput.write(
         Data(
           "\(result.kase.key)\t\(result.outcome.status.rawValue)\t\(result.outcome.summary)\n"
             .utf8))
     }
-    let index = try writeEvidence(results: results, identity: identity, directory: output)
+    let index = try evidence.finish(identity: identity)
     FileHandle.standardOutput.write(Data("index\t\(index)\n".utf8))
     let failed = results.contains { $0.outcome.status != .pass }
     exit(failed ? 1 : 0)

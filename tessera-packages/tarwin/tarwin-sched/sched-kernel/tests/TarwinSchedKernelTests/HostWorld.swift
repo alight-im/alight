@@ -100,6 +100,7 @@ final class HostWorld: @unchecked Sendable {
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
   private var ceiling = UInt64.max
+  private var intervalDemand = UInt32(0)
   private var intervalExits: [UInt64] = []
   private var vectorEnables: [(unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8)] = []
   private var measures: [SchedulerMeasure] = []
@@ -187,6 +188,21 @@ final class HostWorld: @unchecked Sendable {
     set {
       power.lock()
       ceiling = newValue
+      power.unlock()
+    }
+  }
+
+  /// The frequency demand the work-interval object owner composed into this
+  /// platform reports for the cluster now.
+  var workIntervalDemandPpb: UInt32 {
+    get {
+      power.lock()
+      defer { power.unlock() }
+      return intervalDemand
+    }
+    set {
+      power.lock()
+      intervalDemand = newValue
       power.unlock()
     }
   }
@@ -513,6 +529,10 @@ enum HostPlatform: KernelSchedulerPlatform {
 
   static func thermalCeilingHz(cluster: UInt32) -> UInt64 {
     HostContext.current.world.thermalCeilingHz
+  }
+
+  static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 {
+    HostContext.current.world.workIntervalDemandPpb
   }
 
   static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {

@@ -12,7 +12,7 @@ import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
-import TarwinSyscallEdge
+import TarwinSyscallExact
 import TarwinUserCopy
 
 @_extern(c, "probe_finish") func finishStub(_ line: UnsafePointer<UInt8>, _ failed: UInt64)

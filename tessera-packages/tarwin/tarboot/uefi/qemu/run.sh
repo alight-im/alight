@@ -28,9 +28,11 @@
 # stand-in is for a host-processor machine: QEMU's emulated x64 processors
 # still lack section 5.1 features and are refused first (decision BO-069).
 # The rv64 stand-in uses the same flat PE32+ form as tarboot's rv64
-# application (decision BO-071). The rv64 machine has no IOMMU: the EDK II build
-# QEMU ships does not program one, and behind an unprogrammed IOMMU its NVMe
-# driver cannot read the disk tarboot is on.
+# application (decision BO-071). The rv64 machine ordinarily has no IOMMU:
+# QEMU's platform RISC-V IOMMU comes out of reset with DMA off and the EDK II
+# build QEMU ships does not program one, so behind it firmware cannot read the
+# disk tarboot is on. With firmware that does program one, TARBOOT_RV64_IOMMU=1
+# adds it; QEMU 11 or later is required for a RIMT covering every requester ID.
 # TARBOOT_PREBUILT=1 uses the tarboot.efi already in <work directory>/build.
 # TARBOOT_ROOT=platform builds tarboot with the root given enrolled as the
 # root the machine's owner enrolled instead of the Tessera release root.
@@ -95,7 +97,23 @@ case $arch in
       -device intel-iommu,intremap=on -device tpm-tis,tpmdev=tpm0" ;;
   rv64)
     qemu=${QEMU:-qemu-system-riscv64} removable=BOOTRISCV64.EFI
-    machine="-machine virt,aia=aplic-imsic,acpi=on -device tpm-tis-device,tpmdev=tpm0
+    # QEMU's platform RISC-V IOMMU is the only virtual rv64 IOMMU whose
+    # RIMT can cover every requester ID. It comes out of reset with DMA off,
+    # so it is enabled only on explicit request: the firmware named by
+    # EDK2_CODE must have a RISC-V IOMMU driver, or it cannot read the disk
+    # even to load tarboot. QEMU 11 writes the complete 0..0xffff mapping;
+    # older RIMTs leave the top requester ID uncovered and tarboot rightly
+    # refuses them (decision BO-071).
+    iommu=
+    if [ "${TARBOOT_RV64_IOMMU:-}" = 1 ]; then
+      qemu_version=$("$qemu" --version | sed -n 's/^QEMU emulator version \([0-9][0-9]*\).*$/\1/p')
+      [ -n "$qemu_version" ] && [ "$qemu_version" -ge 11 ] || {
+        echo "run.sh: TARBOOT_RV64_IOMMU=1 needs QEMU 11 or later" >&2
+        exit 2
+      }
+      iommu=",iommu-sys=on"
+    fi
+    machine="-machine virt,aia=aplic-imsic,acpi=on$iommu -device tpm-tis-device,tpmdev=tpm0
       ${TARBOOT_SBI:+-bios $TARBOOT_SBI}" ;;
   *) echo "run.sh: no UEFI application for $arch" >&2; exit 2 ;;
 esac

@@ -113,7 +113,7 @@ final class FrozenSDKTests: XCTestCase {
             library.withUnsafeBytes { framework in
               hashes.withUnsafeMutableBufferPointer { scratch in
                 let result = earlyRIDLBinding(
-                  executable: executable, framework: framework, machine: ElfMachine.aarch64,
+                  executable: executable, framework: framework, machine: TarwinLoader.ElfMachine.aarch64,
                   addressLimit: 1 << 32, scratch: scratch, contract: contract)
                 guard case .bound(let binding) = result else {
                   XCTFail("expected a bound RIDL import, got \(result)")
@@ -125,12 +125,12 @@ final class FrozenSDKTests: XCTestCase {
                   typeTag: contract.typeTag ^ 1)
                 XCTAssertEqual(
                   earlyRIDLBinding(
-                    executable: executable, framework: framework, machine: ElfMachine.aarch64,
+                    executable: executable, framework: framework, machine: TarwinLoader.ElfMachine.aarch64,
                     addressLimit: 1 << 32, scratch: scratch, contract: wrong), .linkFailure)
                 Data().withUnsafeBytes { empty in
                   XCTAssertEqual(
                     earlyRIDLBinding(
-                      executable: empty, framework: framework, machine: ElfMachine.aarch64,
+                      executable: empty, framework: framework, machine: TarwinLoader.ElfMachine.aarch64,
                       addressLimit: 1 << 32, scratch: scratch, contract: contract), .invalid)
                 }
               }
@@ -155,7 +155,7 @@ final class FrozenSDKTests: XCTestCase {
       try caller.withUnsafeBytes { p in
         try library.withUnsafeBytes { l in
           try stack.withUnsafeMutableBufferPointer { scratch in
-            let arm = ElfMachine.aarch64
+            let arm = TarwinLoader.ElfMachine.aarch64
             let (exe, directory, section, _) = try XCTUnwrap(
               parsedUnsignedArtifact(
                 p,

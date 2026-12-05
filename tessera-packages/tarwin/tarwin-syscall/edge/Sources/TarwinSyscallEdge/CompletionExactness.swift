@@ -1,4 +1,5 @@
 import TarwinABI
+import TarwinSyscallExact
 
 /// Completion kinds carried by LibTessera's 64-byte completion record in this
 /// train. The values are the wire values used by the native completion port.

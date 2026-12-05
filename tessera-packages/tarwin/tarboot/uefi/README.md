@@ -55,7 +55,11 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   On rv64 the EDK II build
   QEMU ships has no Secure Boot and no TPM driver, and tarboot refuses it at
   the first of those facts; the hart survey and the section 6.6 transfer
-  are run by `../tests/RV64TransferProbe`.
+  are run by `../tests/RV64TransferProbe`. With firmware that programs the
+  RISC-V IOMMU before boot-device access, `TARBOOT_RV64_IOMMU=1` adds QEMU's
+  platform IOMMU to the machine; QEMU 11 or later is required so its RIMT
+  covers every requester ID, while the stock machine remains without one
+  because an unprogrammed IOMMU would keep firmware from reading the disk.
 - `qemu/platform`: a stand-in for firmware that meets section 5.2's version
   rows, for QEMU only and not part of tarboot. Firmware starts it; it reports
   UEFI 2.10 and ACPI 6.5 and has firmware load and start tarboot

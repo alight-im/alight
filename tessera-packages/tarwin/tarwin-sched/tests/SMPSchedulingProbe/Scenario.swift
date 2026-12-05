@@ -47,10 +47,11 @@
 //   so, and a thread removed from the scheduler is gone from its run queue
 //   (section 17.2);
 // - the cluster's frequency pass asks its synthetic hardware for the exact
-//   operating point the saturated demand selects, a thermal ceiling moves
-//   the request to the fastest point it keeps or to the slowest one with
-//   the cap unmet, and a refused request is retried by the re-armed
-//   periodic pass (sections 12.7 rule 1 and 26.4 rule 1).
+//   operating point the saturated demand selects, an active work interval's
+//   completion history reaches the pass as an independent demand floor, a
+//   thermal ceiling moves the request to the fastest point it keeps or to
+//   the slowest one with the cap unmet, and a refused request is retried by
+//   the re-armed periodic pass (sections 12.4, 12.7 rule 1 and 26.4 rule 1).
 //
 // The longest time a processor spent with interrupts masked for the
 // scheduler lock is reported through `PreemptionBudgetMonitor`
@@ -140,6 +141,7 @@ nonisolated(unsafe) var frequencyRequests: UInt64 = 0
 nonisolated(unsafe) var frequencyRefusals: UInt64 = 0
 nonisolated(unsafe) var frequencyLastHz: UInt64 = 0
 nonisolated(unsafe) var frequencyRefuseNext: UInt64 = 0
+nonisolated(unsafe) var frequencyWorkIntervalPpb: UInt64 = 0
 
 // One pinned periodic work group for the boost scenario. Its member storage
 // holds the boosted thread; the object itself is initialized in place in the
@@ -497,6 +499,20 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// The ceiling the scenario last installed; zero means none.
   static func thermalCeilingHz(cluster: UInt32) -> UInt64 {
     frequencyCeilingHz == 0 ? .max : frequencyCeilingHz
+  }
+
+  /// The probe's one interval object as the work-interval frequency input
+  /// of its one cluster. This hook runs under the scheduler lock from the
+  /// frequency pass itself, so it reads residency through the coordinator
+  /// rather than taking the lock again.
+  static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 {
+    guard cluster == 0, workIntervalAddress != 0 else { return 0 }
+    let demand = scheduler.withCoordinator { coordinator, _ in
+      unsafe coordinator.workIntervalFrequencyDemand(
+        cluster: cluster, interval: probeWorkInterval().pointee, now: now) ?? 0
+    }
+    frequencyWorkIntervalPpb = UInt64(demand)
+    return demand
   }
 
   /// The synthetic frequency hardware: it accepts every request at once and
@@ -1234,12 +1250,32 @@ func controller() -> Never {
   // unmet, so thermal policy restricts work next. A hardware refusal
   // records nothing, and the periodic pass the reaction re-arms asks again.
   do {
+    // The interval's EWMA estimate is three milliseconds after the boost
+    // scenario above. A six-millimetre window therefore places a demand of
+    // half the reference processor on the cluster even before any work is
+    // charged to this interval.
+    let interval = probeWorkInterval()
+    let intervalMask = scheduler.enter()
+    let intervalStart = monotonic()
+    guard let frequencyEpoch = unsafe interval.pointee.begin(
+      by: 1, start: intervalStart, deadline: intervalStart &+ 6 * millisecond)
+    else { fail(0x78) }
+    scheduler.leave(intervalMask)
+
     frequencyDomainEnabled = 1
     guard let uncapped = scheduler.applyThermalReaction(cluster: 0, policy: nil),
       let first = uncapped.frequency, first.selected,
-      case .requested = first.outcome, frequencyLastHz == frequencyHighHz
+      case .requested = first.outcome, frequencyLastHz == frequencyHighHz,
+      frequencyWorkIntervalPpb != 0
     else { fail(0x7a) }
     note("frequency.uncapped.requested.hz", frequencyLastHz)
+    note("frequency.workinterval.demand.ppb", frequencyWorkIntervalPpb)
+
+    let completeFrequencyMask = scheduler.enter()
+    guard unsafe interval.pointee.complete(
+      by: 1, epoch: frequencyEpoch, now: monotonic())
+    else { fail(0x79) }
+    scheduler.leave(completeFrequencyMask)
 
     frequencyCeilingHz = frequencyMidHz
     guard let capped = scheduler.applyThermalReaction(cluster: 0, policy: nil),
