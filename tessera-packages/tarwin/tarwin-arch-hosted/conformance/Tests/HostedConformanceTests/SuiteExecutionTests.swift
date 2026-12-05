@@ -463,6 +463,24 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testDeviceRestartUnderLoadHolds() {
+    let result = run("device.restart-under-load")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "driver restart under load wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-behavior\trestart-under-load\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-restart\tblock-replay-order-and-epoch\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "device-restart\tnetwork-loss-and-resume\tcompleted-passed"
+      })
+  }
+
   func testTraceLogFilterRingHolds() {
     let result = run("trace.log-filter-ring")
     XCTAssertEqual(

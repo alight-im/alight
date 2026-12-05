@@ -760,6 +760,7 @@ func deviceCases() -> [HostedCase] {
   [
     makeDmaIsolationCase(),
     makeInterruptDeliveryCase(),
+    makeDeviceRestartUnderLoadCase(),
     makeHotplugRemovalCase(),
   ]
 }

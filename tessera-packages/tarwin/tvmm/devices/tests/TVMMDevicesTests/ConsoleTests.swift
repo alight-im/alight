@@ -7,8 +7,15 @@ private final class ConsoleBackend: VirtioConsoleBackend, @unchecked Sendable {
   var deviceReady: [Bool] = []
   var portReady: [(UInt32, Bool)] = []
   var open: [(UInt32, Bool)] = []
+  var acceptsOutput = true
+  var outputAttempts = 0
 
-  func writeConsolePort(_ port: UInt32, bytes: [UInt8]) { writes.append((port, bytes)) }
+  func acceptConsolePortBytes(_ port: UInt32, bytes: [UInt8]) -> Bool {
+    outputAttempts += 1
+    guard acceptsOutput else { return false }
+    writes.append((port, bytes))
+    return true
+  }
   func emergencyConsoleWrite(_ byte: UInt8) { emergency.append(byte) }
   func consoleDeviceReady(success: Bool) { deviceReady.append(success) }
   func consolePortReady(_ port: UInt32, success: Bool) { portReady.append((port, success)) }
@@ -32,8 +39,12 @@ final class ConsoleTests: XCTestCase {
       bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(flags) + bytesLE16(next))
   }
 
-  private func device() throws -> VirtioConsoleDevice {
-    var device = VirtioConsoleDevice(maximumPortCount: 2)
+  private func device(
+    inputLimit: Int = 65_536, controlLimit: Int = 256
+  ) throws -> VirtioConsoleDevice {
+    var device = VirtioConsoleDevice(
+      maximumPortCount: 2, maximumBufferedInputBytes: inputLimit,
+      maximumBufferedControlMessages: controlLimit)
     try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
@@ -72,11 +83,124 @@ final class ConsoleTests: XCTestCase {
     let backend = ConsoleBackend()
     var device = try device()
     try publishReadable(memory, layout: layout, bytes: [65, 66, 67])
-    _ = try XCTUnwrap(
-      device.processTransmit(port: 0, layout: layout, memory: memory, backend: backend))
+    guard case .completed = try device.processTransmit(
+      port: 0, layout: layout, memory: memory, backend: backend)
+    else { return XCTFail("one accepted transmit chain completes") }
     XCTAssertEqual(backend.writes.map(\.0), [0])
     XCTAssertEqual(backend.writes.map(\.1), [[65, 66, 67]])
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
+  }
+
+
+  func testTransmitBackpressureRetainsHeadAndRetriesItFirst() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = ConsoleBackend()
+    var device = try device()
+    backend.acceptsOutput = false
+
+    try memory.writeBytes(at: 0x4000, bytes: [65])
+    try descriptor(memory, index: 0, address: 0x4000, length: 1, flags: 0)
+    try memory.writeBytes(at: 0x4100, bytes: [66])
+    try descriptor(memory, index: 1, address: 0x4100, length: 1, flags: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 1)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
+
+    XCTAssertEqual(
+      try device.processTransmit(port: 0, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.outputAttempts, 1)
+    XCTAssertEqual(backend.writes.count, 0)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    backend.acceptsOutput = true
+    guard case .completed = try device.processTransmit(
+      port: 0, layout: layout, memory: memory, backend: backend)
+    else { return XCTFail("the retained chain is retried") }
+    guard case .completed = try device.processTransmit(
+      port: 0, layout: layout, memory: memory, backend: backend)
+    else { return XCTFail("the younger chain follows the retained head") }
+    XCTAssertEqual(backend.writes.map(\.1), [[65], [66]])
+    XCTAssertEqual(backend.outputAttempts, 3)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 2)
+  }
+
+  func testRemovalRefusesDeviceOwnedOutput() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = ConsoleBackend()
+    var device = try device()
+    XCTAssertTrue(try device.addPort(1))
+    backend.acceptsOutput = false
+    try publishReadable(memory, layout: layout, bytes: [65])
+    XCTAssertEqual(
+      try device.processTransmit(port: 1, layout: layout, memory: memory, backend: backend),
+      .waiting)
+
+    XCTAssertThrowsError(try device.removePort(1)) { error in
+      XCTAssertEqual(error as? VirtioConsoleDeviceError, .portBusy)
+    }
+    backend.acceptsOutput = true
+    guard case .completed = try device.processTransmit(
+      port: 1, layout: layout, memory: memory, backend: backend)
+    else { return XCTFail("release completes the retained chain") }
+    XCTAssertTrue(try device.removePort(1))
+  }
+
+  func testHostInputBufferOverflowIsWholeRunBackpressure() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    var device = try device(inputLimit: 3)
+    XCTAssertTrue(try device.enqueueInput(port: 0, bytes: [1, 2, 3]))
+    XCTAssertFalse(try device.enqueueInput(port: 0, bytes: [4]))
+
+    try publishWritable(memory, layout: layout, capacity: 1)
+    _ = try XCTUnwrap(device.processReceive(port: 0, layout: layout, memory: memory))
+    XCTAssertEqual(try memory.readBytes(at: 0x5000, count: 1), [1])
+    XCTAssertTrue(try device.enqueueInput(port: 0, bytes: [4]))
+  }
+
+  func testControlEventBackpressureLeavesHostOperationUncommitted() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    var device = try device(controlLimit: 1)
+    XCTAssertTrue(try device.addPort(1))
+    let columns = device.columns
+    let rows = device.rows
+    let generation = device.state.configurationGeneration
+
+    XCTAssertFalse(try device.resizePort(0, columns: 132, rows: 43))
+    XCTAssertFalse(try device.setHostPortOpen(1, open: true))
+    XCTAssertEqual(device.columns, columns)
+    XCTAssertEqual(device.rows, rows)
+    XCTAssertFalse(device.ports[1].hostOpen)
+    XCTAssertEqual(device.state.configurationGeneration, generation)
+
+    try publishWritable(memory, layout: layout, capacity: 8)
+    _ = try XCTUnwrap(device.processControlReceive(layout: layout, memory: memory))
+    XCTAssertTrue(try device.resizePort(0, columns: 132, rows: 43))
+    XCTAssertEqual(device.state.configurationGeneration, generation &+ 1)
+  }
+
+  func testShortControlBufferDoesNotLoseTheDeviceMessage() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    var device = try device()
+    XCTAssertTrue(try device.addPort(1))
+
+    try publishWritable(memory, layout: layout, capacity: 4)
+    XCTAssertThrowsError(try device.processControlReceive(layout: layout, memory: memory))
+    XCTAssertTrue(device.hasControlMessageForDriver)
+
+    try descriptor(memory, index: 1, address: 0x5100, length: 8, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 1)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
+    _ = try XCTUnwrap(device.processControlReceive(layout: layout, memory: memory))
+    XCTAssertEqual(
+      try memory.readBytes(at: 0x5100, count: 8),
+      bytesLE32(1) + bytesLE16(VirtioConsoleControlEvent.deviceAdd.rawValue) + bytesLE16(0))
+    XCTAssertFalse(device.hasControlMessageForDriver)
   }
 
   func testReceiveFillsOnlyAvailableInputAndLeavesEmptyBufferQueued() throws {
