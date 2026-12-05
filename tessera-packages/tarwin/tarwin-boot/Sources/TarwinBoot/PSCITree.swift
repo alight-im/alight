@@ -46,15 +46,13 @@ public enum AArch64PSCITreeFailure: Error, Equatable {
   case psciNodeNotOkay
 }
 
-/// Admit the flattened device tree's `/psci` description as EL2-usable
-/// PSCI evidence: exactly one node, the standardized 0.2+ compatible
-/// interface, the SMC conduit and no explicit disabled status.
-/// `tree` is immutable pinned memory indexed by blob offset. Validation
-/// is total and writes nothing: success is the artifact itself, because
-/// the conduit and version floor the transaction relies on are fixed
-/// properties of the interface rather than values the tree carries.
+/// Scan the flattened device tree's `/psci` description as EL2-usable
+/// PSCI evidence, returning the exact consumed tree byte count of the
+/// one-pass parse so memory-ownership binding never has to re-read mutable
+/// tree memory to learn how long the blob was. This is the checked form
+/// the early-boot composition uses before ownership binding.
 @_semantics("tarwin.context.any")
-public func admitTreePSCI<S: ByteSource>(_ tree: S) -> Result<Void, AArch64PSCITreeFailure> {
+func scanTreePSCI<S: ByteSource>(_ tree: S) -> Result<UInt64, AArch64PSCITreeFailure> {
   var c = openTree(tree)
   var node = false, found = false, compatible = false, smc = false
   var compatibleSeen = false, methodSeen = false, statusSeen = false
@@ -109,7 +107,22 @@ public func admitTreePSCI<S: ByteSource>(_ tree: S) -> Result<Void, AArch64PSCIT
   guard compatible else { return .failure(.unsupportedCompatibleProperty) }
   guard methodSeen else { return .failure(.absentMethodProperty) }
   guard smc else { return .failure(.nonSMCConduit) }
-  return .success(())
+  return .success(c.total)
+}
+
+/// Admit the flattened device tree's `/psci` description as EL2-usable
+/// PSCI evidence: exactly one node, the standardized 0.2+ compatible
+/// interface, the SMC conduit and no explicit disabled status.
+/// `tree` is immutable pinned memory indexed by blob offset. Validation
+/// is total and writes nothing: success is the artifact itself, because
+/// the conduit and version floor the transaction relies on are fixed
+/// properties of the interface rather than values the tree carries.
+@_semantics("tarwin.context.any")
+public func admitTreePSCI<S: ByteSource>(_ tree: S) -> Result<Void, AArch64PSCITreeFailure> {
+  switch scanTreePSCI(tree) {
+  case .success: return .success(())
+  case .failure(let failure): return .failure(failure)
+  }
 }
 
 /// A firmware tree for an EL2 PSCI caller must describe the SMC conduit.

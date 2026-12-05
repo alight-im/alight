@@ -398,3 +398,66 @@ private func withVictimDirectory(
     #expect(swapVictimPassWorkRemains(pass, budget: 8) == false)
   }
 }
+
+/// A coordination-blocked victim has already spent its bounded revocation
+/// work. Even though swap counts that selected candidate inside `attempted`,
+/// the pass must stop rather than rotate to another victim and spend a second
+/// revocation quantum inside the same serialized maintenance pass.
+@Test func swapVictimPassStopsAtCoordinationBlockedVictim() {
+  withVictimDirectory { directory, indexA, indexB in
+    directory.noteStored(indexA, liveBytes: 1000, pageCount: 2)
+    directory.noteColdestAge(indexA, age: 1)
+    directory.noteStored(indexB, liveBytes: 1000, pageCount: 2)
+    directory.noteColdestAge(indexB, age: 2)
+    var batch = ObjectSwapBatchReport()
+    batch.attempted = 1
+    var victims: [Int] = []
+    let pass = executeSwapVictimPass(
+      directory: &directory, thresholds: machineColdnessThresholds(), blocks: 8
+    ) { victim, _, _ in
+      victims.append(victim)
+      return SwapVictimBatchEvidence(
+        report: batch, liveBytes: 1000, pageCount: 2, coldestAge: victim == indexA ? 1 : 2,
+        blocked: 1)
+    }
+
+    #expect(victims == [indexA])
+    #expect(pass.victimsAttempted == 1)
+    #expect(pass.attempted == 1)
+    #expect(pass.swapped == 0)
+    #expect(pass.blocked == 1)
+    #expect(!pass.victimRepeated)
+    #expect(swapVictimPassWorkRemains(pass, budget: 8) == false)
+  }
+}
+
+/// A backing-transfer edge refusal is coordination-invariant evidence even
+/// when the object conversion itself succeeded. The pass stops at that victim
+/// rather than letting later conversions run beside ownership state it can no
+/// longer trust.
+@Test func swapVictimPassStopsAtTransferFinishRefusal() {
+  withVictimDirectory { directory, indexA, indexB in
+    directory.noteStored(indexA, liveBytes: 1000, pageCount: 2)
+    directory.noteColdestAge(indexA, age: 1)
+    directory.noteStored(indexB, liveBytes: 1000, pageCount: 2)
+    directory.noteColdestAge(indexB, age: 2)
+    var batch = ObjectSwapBatchReport()
+    batch.attempted = 1
+    batch.swapped = 1
+    var victims: [Int] = []
+    let pass = executeSwapVictimPass(
+      directory: &directory, thresholds: machineColdnessThresholds(), blocks: 8
+    ) { victim, _, _ in
+      victims.append(victim)
+      return SwapVictimBatchEvidence(
+        report: batch, liveBytes: 800, pageCount: 1, coldestAge: 2,
+        transferFinishRefusals: 1)
+    }
+
+    #expect(victims == [indexA])
+    #expect(pass.swapped == 1)
+    #expect(pass.failed == 0)
+    #expect(pass.transferFinishRefusals == 1)
+    #expect(swapVictimPassWorkRemains(pass, budget: 8) == false)
+  }
+}

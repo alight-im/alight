@@ -308,7 +308,9 @@ public func executeVirtSwapVictimRung(
             report: batch.base,
             liveBytes: used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max))),
             pageCount: compressedSegmentPageCount(segment),
-            coldestAge: coldest)
+            coldestAge: coldest,
+            blocked: batch.blocked,
+            transferFinishRefusals: batch.transferFinishRefusals)
         }
         guard accessed else { return nil }
         return evidence

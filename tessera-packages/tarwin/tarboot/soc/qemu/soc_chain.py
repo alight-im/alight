@@ -156,6 +156,55 @@ def name_profile(root):
             hart.set("riscv,isa-extensions", extensions + b"ss1p13\0")
 
 
+def fragment_memory(root):
+    """Describe the same RAM as more than 64 contiguous banks. QEMU supplies
+    one large reg entry, where real firmware inventories are shaped by the
+    platform rather than by a small fixed node count."""
+    def cell_count(name, default):
+        value = root.prop(name)
+        if value is None:
+            return default
+        if len(value) != 4:
+            sys.exit("soc_chain.py: malformed memory cell count")
+        return struct.unpack(">I", value)[0]
+
+    address_cells, size_cells = cell_count("#address-cells", 2), cell_count("#size-cells", 1)
+    if not 1 <= address_cells <= 2 or not 1 <= size_cells <= 2:
+        sys.exit("soc_chain.py: unsupported memory reg cell counts")
+    stride = 4 * (address_cells + size_cells)
+    banks = 0
+    for node in root.children:
+        if node.prop("device_type") != b"memory\0":
+            continue
+        status = node.prop("status")
+        if status is not None and status != b"okay\0":
+            continue
+        reg = node.prop("reg")
+        if reg is None or len(reg) % stride:
+            sys.exit("soc_chain.py: malformed memory reg")
+        fragmented = bytearray()
+        at = 0
+        while at < len(reg):
+            base = int.from_bytes(reg[at:at + 4 * address_cells], "big")
+            at += 4 * address_cells
+            size = int.from_bytes(reg[at:at + 4 * size_cells], "big")
+            at += 4 * size_cells
+            if size == 0:
+                sys.exit("soc_chain.py: empty memory reg entry")
+            piece = max(1, size // 65)
+            remaining = size
+            while remaining:
+                length = min(piece, remaining)
+                fragmented.extend(base.to_bytes(4 * address_cells, "big"))
+                fragmented.extend(length.to_bytes(4 * size_cells, "big"))
+                base += length
+                remaining -= length
+                banks += 1
+        node.set("reg", bytes(fragmented))
+    if banks <= 64:
+        sys.exit("soc_chain.py: the memory inventory was not fragmented")
+
+
 def reserved_memory(root):
     parent = root.child("reserved-memory")
     if parent is None:
@@ -170,6 +219,7 @@ def reserved_memory(root):
 def tree(source, destination, arch, assignments):
     root, reserved, cpu = parse_tree(open(source, "rb").read())
     lift_tpm(root)
+    fragment_memory(root)
     if arch == "rv64":
         lift_serial(root)
         name_profile(root)

@@ -98,6 +98,20 @@ func memoryMapAdvertisedOnlyForValidRegionEvidence() {
 }
 
 @Test
+func memoryMapAcceptsARegionEndingAtTheTopOfTheAddressSpace() {
+  let exactTop: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (0xffff_ffff_ffff_f000, 0x1000, .ram)
+  ]
+  let beyondTop: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (0xffff_ffff_ffff_f001, 0x1000, .ram)
+  ]
+  // The end of the first region is UInt64.max exactly. That valid boundary
+  // must not overflow validation; one byte further is not a region.
+  #expect(runMapPacket("qSupported", regions: exactTop)?.contains("memory-map") == true)
+  #expect(runMapPacket("qSupported", regions: beyondTop)?.contains("memory-map") == false)
+}
+
+@Test
 func memoryMapDocumentRoundTripsTheCompositionRegions() {
   let regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
     (0x0, 0x4000_0000, .ram),

@@ -172,3 +172,64 @@ private func makeSwapRungDirectory(
     #expect(!report.complete)
   }
 }
+
+/// Coordination-blocked revocation is real bounded work but not swap
+/// production. The rung must preserve that evidence and stop rather than
+/// treating the pass boundary as a reason to spend another revocation quantum
+/// immediately.
+@Test func swapVictimRungStopsAtCoordinationBlockedVictim() {
+  var records = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+  records.withUnsafeMutableBufferPointer { buffer in
+    guard var directory = makeSwapRungDirectory(records: buffer, coldPages: 40)
+    else { Issue.record("directory"); return }
+    var calls = 0
+    let report = executeSwapVictimRung(
+      directory: &directory, thresholds: machineColdnessThresholds(), pages: 40,
+      step: { _, _, _ in
+        calls += 1
+        var batch = ObjectSwapBatchReport()
+        batch.attempted = 1
+        return SwapVictimBatchEvidence(
+          report: batch, liveBytes: 40 * 128, pageCount: 40, coldestAge: 0,
+          blocked: 1)
+      })
+
+    #expect(calls == 1)
+    #expect(report.passes == 1)
+    #expect(report.attempted == 1)
+    #expect(report.swapped == 0)
+    #expect(report.blocked == 1)
+    #expect(report.transferFinishRefusals == 0)
+    #expect(!report.complete)
+  }
+}
+
+/// Transfer-edge refusal evidence survives aggregation into the ladder rung
+/// even when the object conversion produced a swapped page, and it stops any
+/// further pass beside untrusted backing ownership.
+@Test func swapVictimRungStopsAtTransferFinishRefusal() {
+  var records = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+  records.withUnsafeMutableBufferPointer { buffer in
+    guard var directory = makeSwapRungDirectory(records: buffer, coldPages: 40)
+    else { Issue.record("directory"); return }
+    var calls = 0
+    let report = executeSwapVictimRung(
+      directory: &directory, thresholds: machineColdnessThresholds(), pages: 40,
+      step: { _, _, _ in
+        calls += 1
+        var batch = ObjectSwapBatchReport()
+        batch.attempted = 1
+        batch.swapped = 1
+        return SwapVictimBatchEvidence(
+          report: batch, liveBytes: 39 * 128, pageCount: 39, coldestAge: 0,
+          transferFinishRefusals: 1)
+      })
+
+    #expect(calls == 1)
+    #expect(report.passes == 1)
+    #expect(report.swapped == 1)
+    #expect(report.failed == 0)
+    #expect(report.transferFinishRefusals == 1)
+    #expect(!report.complete)
+  }
+}

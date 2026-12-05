@@ -35,8 +35,10 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   10.1 or later; `TARBOOT_SBI` names the firmware image, which has to grant
   landing pads and shadow stacks to supervisor mode, as OpenSBI does from
   1.7, or tarboot refuses the machine, decision BO-076), with `qemu/soc_chain.py` playing the SoC chain and the
-  factory (decisions BO-051, BO-053, BO-054, BO-068). `boot.sh`,
-  `slots.sh` and `tarwin.sh` follow `TARBOOT_ARCH`.
+  factory (decisions BO-051, BO-053, BO-054, BO-068). The chain describes
+  RAM as more than 64 contiguous banks rather than QEMU's one large reg
+  entry, so every boot exercises a platform-shaped memory inventory.
+  `boot.sh`, `slots.sh` and `tarwin.sh` follow `TARBOOT_ARCH`.
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the image to `qemu/kernel`, a test kernel
   that reports the state it was entered in (decision BO-061). Passes when two

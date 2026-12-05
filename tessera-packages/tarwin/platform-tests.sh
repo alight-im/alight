@@ -1110,6 +1110,17 @@ if have_swiftq; then
         --scratch-path "$out/host-kernel-firmware" --filter TarwinKernelFirmwareTests
     run_swiftq swift test --package-path "$root/../tessera/build/tarwin-stage0" \
         --scratch-path "$out/host-stage0" --filter Stage0ImageTests
+    # The kernel-profile preflight checker is the compile-gate integration
+    # the composition builds are admitted under: its suite proves the
+    # checker accepts exactly kernel/tessera modules with nounwind native
+    # bodies, non-empty instructions and the feature-free base bodies of
+    # assembly variant sets, refusing wrong profiles, platforms, module
+    # names and degenerate bodies. Portable host evidence of the boot
+    # chain's compiler contract beside the firmware and stage-0 suites,
+    # not macOS-only evidence; the package's single small test target is
+    # the whole suite, so it runs unfiltered.
+    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-profile" \
+        --scratch-path "$out/host-tarwin-profile"
 
     # Release packaging validation: the independent check release automation runs
     # before a publication directory is served, the reproducible train package
