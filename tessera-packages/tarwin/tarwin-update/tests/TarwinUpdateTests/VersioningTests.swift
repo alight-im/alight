@@ -321,6 +321,37 @@ import Testing
       check(entry("26.11.1") + "## Unreleased\n", required: train(26, 11, 1))
         == .malformedEntry(line: entry("26.11.1").split(separator: "\n", omittingEmptySubsequences: false).count))
   }
+
+  @Test func bytesThatAreNotTextRefuseTheLogWhereverTheyStand() {
+    func checkBytes(_ bytes: [UInt8], required: TarwinTrainVersion) -> ChangeLogFinding {
+      bytes.withUnsafeBytes { checkChangeLog($0, required: required) }
+    }
+    let log = Array((entry("26.11.2") + entry("26.11.1")).utf8)
+    // Zero bytes in a paragraph, the damage the log once carried, refuse it
+    // even inside an entry whose headings are whole.
+    var zeroed = log
+    if let newline = zeroed.firstIndex(of: 0x0a) {
+      zeroed.insert(contentsOf: [UInt8](repeating: 0, count: 4), at: newline + 1)
+    }
+    let required = train(26, 11, 2)
+    #expect(checkBytes(zeroed, required: required) == .nonTextBytes(line: 2))
+    // The delete byte and control bytes other than the tab are damage; a
+    // carriage return is a line ending only at the end of its line.
+    var deleted = log
+    deleted.insert(0x7f, at: 2)
+    #expect(checkBytes(deleted, required: required) == .nonTextBytes(line: 1))
+    var bell = log
+    bell.insert(0x07, at: 2)
+    #expect(checkBytes(bell, required: required) == .nonTextBytes(line: 1))
+    var midReturn = log
+    midReturn.insert(0x0d, at: 2)
+    #expect(checkBytes(midReturn, required: required) == .nonTextBytes(line: 1))
+    // Tabs, carriage-return line endings and non-ASCII text are text.
+    #expect(checkBytes(log + [0x09, 0x0a], required: required) == .conforming(entries: 2))
+    #expect(
+      check(entry("26.11.2") + entry("26.11.1") + "café — naïve\n", required: required)
+        == .conforming(entries: 2))
+  }
 }
 
 @Suite struct TrainChangeLogConformance {

@@ -71,6 +71,7 @@ public enum HIDConsumerControl {
   private var buttons: UInt8 = 0
   private var sequence: UInt64 = 0
   private var tabletInRange = false
+  private var tabletInverted = false
   private var consumer: UInt16 = 0
   public init(channel: any HostedDeviceChannel) {
     self.channel = channel
@@ -91,6 +92,7 @@ public enum HIDConsumerControl {
       keyboard(timestampNs ?? Self.nowNs())
       emit(HIDKind.pointer, size: 17, time: timestampNs ?? Self.nowNs()) { _ in }
       tabletInRange = false
+      tabletInverted = false
       emit(HIDKind.tablet, size: 13, time: timestampNs ?? Self.nowNs()) { _ in }
       emit(HIDKind.consumer, size: 2, time: timestampNs ?? Self.nowNs()) { _ in }
     }
@@ -137,11 +139,58 @@ public enum HIDConsumerControl {
     UInt64(UInt32(bitPattern: Int32(value.isFinite
       ? max(Double(Int32.min), min(Double(Int32.max), (value * 65536).rounded())) : 0)))
   }
+  /// Switch bits of the version-1 tablet report. Bit 1 remains In Range for
+  /// compatibility with the original hosted wire; the other digitizer switch
+  /// usages follow in the bits declared by the report descriptor.
+  static func tabletFlags(
+    isPoint: Bool, inRange: Bool, pressure: Float, buttonMask: NSEvent.ButtonMask,
+    inverted: Bool
+  ) -> UInt8 {
+    var flags: UInt8 = inRange ? 2 : 0
+    if isPoint {
+      if buttonMask.contains(.penTip) || pressure > 0 { flags |= 1 }
+      if buttonMask.contains(.penLowerSide) { flags |= 4 }
+      if buttonMask.contains(.penUpperSide) { flags |= 8 }
+    }
+    if inverted { flags |= 0x30 }
+    return flags
+  }
   private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
     for (flag, left, right) in [(NSEvent.ModifierFlags.control, UInt8(1), UInt8(16)),
       (.shift, 2, 32), (.option, 4, 64), (.command, 8, 128)] {
       if !flags.contains(flag) { modifiers &= ~(left | right) }
       else if modifiers & (left | right) == 0 { modifiers |= left }
+    }
+  }
+  /// Emit one tablet frame after proximity state has been applied. macOS
+  /// reports the eraser end only as proximity's pointing-device type; points
+  /// that follow it therefore use the inversion retained here.
+  func tabletReport(
+    isPoint: Bool, x: UInt64, y: UInt64, pressure: Float, tiltX: Double, tiltY: Double,
+    rotation: Float, buttonMask: NSEvent.ButtonMask,
+    proximityType: NSEvent.PointingDeviceType, enteringProximity: Bool, time: UInt64
+  ) {
+    let inverted: Bool
+    if isPoint {
+      tabletInRange = true
+      inverted = tabletInverted
+    } else {
+      tabletInRange = enteringProximity
+      inverted = proximityType == .eraser
+      tabletInverted = enteringProximity && inverted
+    }
+    emit(HIDKind.tablet, size: 13, time: time) { p in
+      p[0] = Self.tabletFlags(
+        isPoint: isPoint, inRange: tabletInRange, pressure: pressure,
+        buttonMask: buttonMask, inverted: inverted)
+      Wire.write(x, to: p, at: 1, width: 2); Wire.write(y, to: p, at: 3, width: 2)
+      if isPoint {
+        Wire.write(normalized(Double(pressure)), to: p, at: 5, width: 2)
+        Wire.write(signed(tiltX), to: p, at: 7, width: 2)
+        Wire.write(signed(tiltY), to: p, at: 9, width: 2)
+        let twist = rotation.isFinite ? max(0, min(360, rotation)) : 0
+        Wire.write(UInt64(twist), to: p, at: 11, width: 2)
+      }
     }
   }
   /// Translate one host event. `location` is the event position in the same
@@ -234,20 +283,14 @@ public enum HIDConsumerControl {
       if press.pressed { consumer |= bit } else { consumer &= ~bit }
       if consumer != before { consumerReport(time) }
     case .tabletPoint, .tabletProximity:
-      if event.type == .tabletProximity { tabletInRange = event.isEnteringProximity }
-      else { tabletInRange = true }
-      emit(HIDKind.tablet, size: 13, time: time) { p in
-        let isPoint = event.type == .tabletPoint
-        p[0] = (isPoint && event.pressure > 0 ? 1 : 0) | (tabletInRange ? 2 : 0)
-        Wire.write(x, to: p, at: 1, width: 2); Wire.write(y, to: p, at: 3, width: 2)
-        if isPoint {
-          Wire.write(normalized(Double(event.pressure)), to: p, at: 5, width: 2)
-          Wire.write(signed(event.tilt.x * 90), to: p, at: 7, width: 2)
-          Wire.write(signed(event.tilt.y * 90), to: p, at: 9, width: 2)
-          let rotation = event.rotation.isFinite ? max(0, min(360, event.rotation)) : 0
-          Wire.write(UInt64(rotation), to: p, at: 11, width: 2)
-        }
-      }
+      let isPoint = event.type == .tabletPoint
+      tabletReport(
+        isPoint: isPoint, x: x, y: y, pressure: isPoint ? event.pressure : 0,
+        tiltX: isPoint ? event.tilt.x * 90 : 0, tiltY: isPoint ? event.tilt.y * 90 : 0,
+        rotation: isPoint ? event.rotation : 0,
+        buttonMask: isPoint ? event.buttonMask : [],
+        proximityType: isPoint ? .unknown : event.pointingDeviceType,
+        enteringProximity: isPoint || event.isEnteringProximity, time: time)
     default: break
     }
   }

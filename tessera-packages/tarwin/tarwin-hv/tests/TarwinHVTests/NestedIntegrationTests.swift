@@ -241,6 +241,10 @@ final class NestedIntegrationTests: XCTestCase {
       return
     }
     XCTAssertEqual(missing, 0x2_0000)
+    XCTAssertEqual(
+      machine.readWord(ram + 0x1000 + NestedRegisterLayout.exitQualification * 8),
+      (8 << 8) | (6 << 16) | (8 << 25),
+      "the exit record carries the access shape and the stage-two-missing fault kind")
     XCTAssertEqual(state.pc, 0, "the unintercepted fault belongs to the outer VMM; enterGuest is not completed")
   }
 
@@ -559,9 +563,11 @@ final class NestedIntegrationTests: XCTestCase {
     let page = ram + 0x1000
     XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.memoryFault)
     XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitAddress * 8), 0x20_0000)
-    // Qualification: write operation, width eight, transfer register seven.
+    // Qualification: write operation, width eight, transfer register seven,
+    // permission fault, stage-one-permission fault kind.
     XCTAssertEqual(
-      machine.readWord(page + NestedRegisterLayout.exitQualification * 8), 1 | 8 << 8 | 7 << 16)
+      machine.readWord(page + NestedRegisterLayout.exitQualification * 8),
+      1 | (8 << 8) | (7 << 16) | (1 << 24) | (5 << 25))
     XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitInstructionRegister * 8), 7)
     // A faulting store writes nothing, and the denied leaf gains accessed
     // but never dirty state.

@@ -592,8 +592,8 @@ public struct DeepTimerLane: ~Copyable {
 
   /// Arm a one-shot timer and reprogram this CPU's comparator in the one
   /// serialized operation. Use this form on the CPU that owns the lane; use
-  /// the remote-kick evidence of `deepRemoteComparatorNeed` when the mutation
-  /// was made from another CPU. A `.fireNow` comparator result means the new
+  /// the matching `AndRemoteNeed` form when the mutation is made from
+  /// another CPU. A `.fireNow` comparator result means the new
   /// or existing window is already closed and the owner drains bounded
   /// batches rather than programming a compare in the past.
   @_semantics("tarwin.context.any")
@@ -679,7 +679,7 @@ public struct DeepTimerLane: ~Copyable {
   /// Publish another subsystem's already coalesced window and reprogram the
   /// owning CPU's comparator in the same serialized operation. The source
   /// owner must use this form whenever it is executing on the lane's CPU;
-  /// a foreign CPU instead uses the remote-kick evidence after publishing.
+  /// a foreign CPU instead uses `publishDeadlineSourceAndRemoteNeed`.
   @_semantics("tarwin.context.any")
   public mutating func publishDeadlineSourceAndReplan<Hardware: DeepDeadlineTimerHardware>(
     _ key: DeepDeadlineKey, publication: DeepDeadlinePublication,
@@ -891,8 +891,8 @@ public struct DeepTimerLane: ~Copyable {
   // fired instead would otherwise drain, republish and reprogram the same
   // lane underneath the interrupted mutation, after which the mutation
   // resumed with stale queue, center and comparator state. Remote-CPU
-  // publishers still use the remote-kick evidence of
-  // `deepRemoteComparatorNeed`; masking never serializes two CPUs. The
+  // publishers still use the matching `AndRemoteNeed` form; masking never
+  // serializes two CPUs. The
   // unmasked forms remain for callers that already hold outer interrupt
   // exclusion, and the interrupt-service passes themselves need no mask
   // because interrupt entry is already the masked context.

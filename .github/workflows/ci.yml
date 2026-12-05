@@ -282,9 +282,22 @@ jobs:
       # actions/checkout writes its safe-directory entry through a temporary
       # host-side HOME. Inside the job container git reads the container HOME
       # instead, so direct repository queries would fail as dubious ownership
-      # unless the workspace is marked safe there as well.
+      # unless the workspace is marked safe there as well. The trust goes
+      # through GITHUB_ENV rather than only the container user's global
+      # config: GIT_CONFIG_* is part of every later step's environment no
+      # matter which HOME that step's shell or the container image resolves,
+      # so a HOME mismatch cannot leave one git invocation reading a config
+      # the trust step never wrote. The global write stays as the second
+      # mechanism because it also covers anything in the step environment
+      # that scrubs exported variables.
       - name: Trust the checkout inside the container
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        run: |
+          {
+            echo 'GIT_CONFIG_COUNT=1'
+            echo 'GIT_CONFIG_KEY_0=safe.directory'
+            echo "GIT_CONFIG_VALUE_0=$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Enforce the uncancelled workflow contract
         run: |
           workflow=.github/workflows/ci.yml

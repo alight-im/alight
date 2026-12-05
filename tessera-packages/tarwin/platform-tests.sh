@@ -1,9 +1,54 @@
 #!/bin/sh
 # Machine-code gates, freestanding probes, boot integration and hosted user-mode checks.
-set -eu
+#
+# The harness deliberately does not run under `set -e`: it is the root
+# integration gate, and the verdict of every gate is independent evidence.
+# Failing fast on the first broken gate would mean the boot matrix, the
+# hosted user-mode suites and the macOS integration paths behind it never
+# execute at all on exactly the runs where their evidence matters most.
+# Instead every gate invocation records its verdict — the file-of-record
+# accounting the summary at the end of the run reports — and a failing
+# gate never prevents the remaining ones. `set -u` stays: an unset harness
+# variable is harness breakage, not evidence.
+set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+
+# Gate verdict accounting. Every executed gate appends its name to
+# gate-executed exactly once, and a gate whose verdict is a failure
+# appends its name to gate-failures. Both are files rather than shell
+# variables because most gates execute inside subshells whose variable
+# assignments never propagate back. note_gate_failure is the explicit
+# recording path for gates whose exit status carries more than pass/fail
+# — boot-tests.sh exits 2 for missing machine-local harness evidence —
+# and for direct host tool invocations. tarwin_gate_no_record exempts one
+# invocation of run_script from the automatic recording, for the caller
+# that reads the real exit status itself and records the distinction.
+note_gate_failure() {
+    printf '%s\n' "$1" >> "$out/gate-failures"
+}
+
+# The host SwiftPM suites are gates exactly like the scripts below: a
+# failing test target is the failure of that package's evidence, never a
+# reason the remaining packages lose theirs. The failure record names the
+# package path the invocation ran so the summary identifies the suite
+# rather than a command line.
+run_swift_gate() {
+    gate_package=
+    gate_previous=
+    for gate_argument in "$@"; do
+        if [ "$gate_previous" = --package-path ]; then
+            gate_package=$gate_argument
+        fi
+        gate_previous=$gate_argument
+    done
+    printf '%s\n' "swift suite $gate_package" >> "$out/gate-executed"
+    if ! run_swiftq "$@"; then
+        note_gate_failure "swift suite $gate_package"
+    fi
+    return 0
+}
 
 # The checked-in diagnostics are deliberately not executable files. Run each
 # through the shell its first line names rather than depending on file modes.
@@ -15,19 +60,21 @@ run_script() {
         *bash*) interpreter=bash ;;
         *) interpreter=sh ;;
     esac
-    set +e
+    printf '%s\n' "$script" >> "$out/gate-executed"
     if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ]; then
         run_swiftq "$interpreter" "$script" "$@"
     else
         "$interpreter" "$script" "$@"
     fi
     status=$?
-    set -e
     # 77 is the probes' own skip verdict: the host cannot execute the probe
     # (no KVM, a missing accelerator), so it is reported rather than failed.
     if [ "$status" -eq 77 ]; then
         echo "$script: not run on this host (exit 77)" >&2
         return 0
+    fi
+    if [ "$status" -ne 0 ] && [ "${tarwin_gate_no_record:-}" != yes ]; then
+        note_gate_failure "$script"
     fi
     return "$status"
 }
@@ -1394,19 +1441,19 @@ native_driverkit_suite_blocked() {
 if have_swiftq; then
     # The hosted architecture is host-only support rather than a kernel
     # package; the kernel sweep below runs each kernel package exactly once.
-    run_swiftq swift test --package-path "$root/tarwin-arch-hosted" \
+    run_swift_gate swift test --package-path "$root/tarwin-arch-hosted" \
         --scratch-path "$out/host-tarwin-arch-hosted"
     # The loader split suites are portable host boot-chain integration rather
     # than macOS-only evidence: they resolve image closures, place their
     # memory and verify the W0 root and install chain on every host the
     # platform gate runs on.
-    run_swiftq swift test --package-path "$root/tarwin-loader/linking" \
+    run_swift_gate swift test --package-path "$root/tarwin-loader/linking" \
         --scratch-path "$out/host-boot-loader-linking"
-    run_swiftq swift test --package-path "$root/tarwin-loader/loader-memory" \
+    run_swift_gate swift test --package-path "$root/tarwin-loader/loader-memory" \
         --scratch-path "$out/host-boot-loader-memory"
-    run_swiftq swift test --package-path "$root/tarwin-loader/w0" \
+    run_swift_gate swift test --package-path "$root/tarwin-loader/w0" \
         --scratch-path "$out/host-boot-w0"
-    run_swiftq swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
+    run_swift_gate swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
 
     # Boot-composition host suites: the kernel composition's own firmware
     # package walks the static ACPI tables of x64's section 6.7 processor
@@ -1416,9 +1463,9 @@ if have_swiftq; then
     # composition builds nor the QEMU boots substitute for these packages'
     # own host evidence; like the bootstrap suite above they are portable
     # host integration of the boot chain rather than macOS-only paths.
-    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-kernel/firmware" \
+    run_swift_gate swift test --package-path "$root/../tessera/build/tarwin-kernel/firmware" \
         --scratch-path "$out/host-kernel-firmware" --filter TarwinKernelFirmwareTests
-    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-stage0" \
+    run_swift_gate swift test --package-path "$root/../tessera/build/tarwin-stage0" \
         --scratch-path "$out/host-stage0" --filter Stage0ImageTests
     # The kernel-profile preflight checker is the compile-gate integration
     # the composition builds are admitted under: its suite proves the
@@ -1429,7 +1476,7 @@ if have_swiftq; then
     # chain's compiler contract beside the firmware and stage-0 suites,
     # not macOS-only evidence; the package's single small test target is
     # the whole suite, so it runs unfiltered.
-    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-profile" \
+    run_swift_gate swift test --package-path "$root/../tessera/build/tarwin-profile" \
         --scratch-path "$out/host-tarwin-profile"
 
     # Release packaging validation: the independent check release automation runs
@@ -1437,7 +1484,7 @@ if have_swiftq; then
     # archive format and the release metadata contract. Host artifact evidence
     # beside the composition builds above; its benchmark is the operation-level
     # performance signal of the validation pass.
-    run_swiftq swift test --package-path "$root/packaging" --scratch-path "$out/host-packaging"
+    run_swift_gate swift test --package-path "$root/packaging" --scratch-path "$out/host-packaging"
 
     # Boot-update host integration: the conformance boot target composes the
     # kernel handoff and tarboot admission rules on the host, the end-to-end
@@ -1447,13 +1494,13 @@ if have_swiftq; then
     # recovery host cable through their production implementations. These are
     # filtered host integration targets, not the section 6 QEMU boots they
     # prepare and score.
-    run_swiftq swift test --package-path "$root/conformance" \
+    run_swift_gate swift test --package-path "$root/conformance" \
         --scratch-path "$out/host-conformance-boot" --filter BootConformanceTests
-    run_swiftq swift test --package-path "$root/conformance/e2e" \
+    run_swift_gate swift test --package-path "$root/conformance/e2e" \
         --scratch-path "$out/host-boot-chain-evidence" --filter BootChainEvidenceTests
-    run_swiftq swift test --package-path "$root/tarwin-update" \
+    run_swift_gate swift test --package-path "$root/tarwin-update" \
         --scratch-path "$out/host-boot-update" --filter TarwinUpdateTests
-    run_swiftq swift test --package-path "$root/tarwin-panic/recovery" \
+    run_swift_gate swift test --package-path "$root/tarwin-panic/recovery" \
         --scratch-path "$out/host-panic-recovery" --filter TarwinPanicRecoveryTests
 
     # NativeDriverKit is the user-mode driver boundary underneath the native
@@ -1466,7 +1513,7 @@ if have_swiftq; then
     if native_driverkit_suite_blocked ../devicekit; then
         echo "NativeDriverKit host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
     else
-        run_swiftq swift test --package-path "$root/../devicekit" \
+        run_swift_gate swift test --package-path "$root/../devicekit" \
             --scratch-path "$out/host-native-driverkit" --filter NativeDriverKitTests
     fi
 
@@ -1520,7 +1567,7 @@ if have_swiftq; then
             continue
         fi
         driver_scratch=$(echo "$driver_package" | tr / -)
-        run_swiftq swift test --package-path "$root/$driver_package" \
+        run_swift_gate swift test --package-path "$root/$driver_package" \
             --scratch-path "$out/host-driver-$driver_scratch"
     done
 
@@ -1605,7 +1652,7 @@ if have_swiftq; then
         trfs/kernel
     do
         kernel_scratch=$(echo "$kernel_package" | tr / -)
-        run_swiftq swift test --package-path "$root/$kernel_package" \
+        run_swift_gate swift test --package-path "$root/$kernel_package" \
             --scratch-path "$out/host-kernel-$kernel_scratch"
     done
 
@@ -1651,7 +1698,7 @@ if have_swiftq; then
             continue
         fi
         unit_scratch=$(echo "$unit_package" | tr / -)
-        run_swiftq swift test --package-path "$root/$unit_package" \
+        run_swift_gate swift test --package-path "$root/$unit_package" \
             --scratch-path "$out/host-unit-$unit_scratch"
     done
 
@@ -2029,9 +2076,15 @@ if [ -n "$guest_archs" ]; then
     mkdir "$boot_work"
     boot_status=0
     if [ -n "$boot_embedded_archs" ]; then
-        # The architecture list is a deliberate word split: one argument per ISA.
+        # The matrix's exit status carries more than pass/fail — 2 is
+        # missing machine-local harness evidence rather than a boot
+        # contradiction — so this invocation reads the real status itself
+        # and records the distinction below instead of the automatic
+        # recording in run_script. The architecture list is a deliberate
+        # word split: one argument per ISA.
         # shellcheck disable=SC2086
-        ( export TARWIN_BOOT_TESTS_WORK="$boot_work"; run_script_embedded "$root/boot-tests.sh" $boot_embedded_archs ) || boot_status=$?
+        ( export TARWIN_BOOT_TESTS_WORK="$boot_work"; tarwin_gate_no_record=yes
+          run_script_embedded "$root/boot-tests.sh" $boot_embedded_archs ) || boot_status=$?
     else
         echo "boot-tests.sh: not run on this host (swiftc cannot compile Embedded Swift for any boot architecture)" >&2
     fi
@@ -2076,11 +2129,12 @@ if [ -n "$guest_archs" ]; then
             missing=$((expected_core_no_verdict + extended_no_verdict))
             if [ "$core_rows" -eq 0 ] || [ "$core_no_verdict" -ne 0 ] || [ "$missing" -eq 0 ]; then
                 echo "boot-tests.sh: composition or an available boot chain produced no verdict" >&2
-                exit 1
+                note_gate_failure "$root/boot-tests.sh (composition or an available boot chain produced no verdict)"
+            else
+                echo "boot-tests.sh: $missing section 6 row(s) not run on this host (missing emulator, firmware or boot harness tools)" >&2
             fi
-            echo "boot-tests.sh: $missing section 6 row(s) not run on this host (missing emulator, firmware or boot harness tools)" >&2
             ;;
-        *) exit "$boot_status" ;;
+        *) note_gate_failure "$root/boot-tests.sh" ;;
     esac
 else
     echo "boot-tests.sh boot matrix: not run on this host (no QEMU system emulator is on PATH)" >&2
@@ -2103,7 +2157,7 @@ fi
 if [ "$(uname -s)" = Darwin ] && ! have_swiftq; then
     echo "hosted user-mode Tarwin and macOS integration: not run on this host (the swiftq compile queue is not available)" >&2
 elif [ "$(uname -s)" = Darwin ]; then
-    run_swiftq swift test --package-path "$root/conformance/tarwind-hosted" \
+    run_swift_gate swift test --package-path "$root/conformance/tarwind-hosted" \
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
     # The sibling tarwin-hosted package is the production user-mode kernel,
     # not a conformance composition: its target boots Tarwind and drives the
@@ -2111,7 +2165,7 @@ elif [ "$(uname -s)" = Darwin ]; then
     # signing and diagnostics paths through the hosted machine and real
     # providers. Run it beside the composition checks so this root gate
     # exercises the user-mode kernel itself rather than only its wiring.
-    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-hosted" \
+    run_swift_gate swift test --package-path "$root/../tessera/build/tarwin-hosted" \
         --scratch-path "$out/hosted-tarwind-kernel" --filter TarwindKernelTests
     run_script "$root/conformance/hosted-e2e/check.sh"
     # User-mode client integration: LibTessera's native surface runs every
@@ -2123,9 +2177,9 @@ elif [ "$(uname -s)" = Darwin ]; then
     # teardown. These are host user-mode integration points of the same kernel
     # the hosted preflight boots; the executable's macOS-only transport tests
     # belong inside this Darwin gate.
-    run_swiftq swift test --package-path "$root/libtessera" \
+    run_swift_gate swift test --package-path "$root/libtessera" \
         --scratch-path "$out/hosted-libtessera"
-    run_swiftq swift test --package-path "$root/libtessera/namespace-tests" \
+    run_swift_gate swift test --package-path "$root/libtessera/namespace-tests" \
         --scratch-path "$out/hosted-libtessera-namespace"
     # The native backend underneath LibTessera is a user-mode integration
     # boundary of its own: the word transport and call tables, object,
@@ -2136,17 +2190,17 @@ elif [ "$(uname -s)" = Darwin ]; then
     # task image and binds each enrolled trap to the process, thread and
     # veneer the hosted kernel gate later decodes. Dependency builds of these
     # packages never run their tests, so wire the direct suites here.
-    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin" \
+    run_swift_gate swift test --package-path "$root/../libtessera/app/Backend/Tarwin" \
         --scratch-path "$out/hosted-libtessera-tarwin-backend" --filter NativeEntryTests
-    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin/ring-backend" \
+    run_swift_gate swift test --package-path "$root/../libtessera/app/Backend/Tarwin/ring-backend" \
         --scratch-path "$out/hosted-libtessera-ring-backend" --filter NativeRingTests
-    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin/random-backend" \
+    run_swift_gate swift test --package-path "$root/../libtessera/app/Backend/Tarwin/random-backend" \
         --scratch-path "$out/hosted-libtessera-random-backend" --filter NativeRandomTests
-    run_swiftq swift test --package-path "$root/../libtessera/app/Backend/Tarwin/hosted/TarwinHostedImage" \
+    run_swift_gate swift test --package-path "$root/../libtessera/app/Backend/Tarwin/hosted/TarwinHostedImage" \
         --scratch-path "$out/hosted-tarwin-hosted-image" --filter TarwinHostedImageTests
-    run_swiftq swift test --package-path "$root/tarwin-task" \
+    run_swift_gate swift test --package-path "$root/tarwin-task" \
         --scratch-path "$out/hosted-tarwin-task"
-    run_swiftq swift test --package-path "$root/tarwin-task/lifecycle" \
+    run_swift_gate swift test --package-path "$root/tarwin-task/lifecycle" \
         --scratch-path "$out/hosted-tarwin-task-lifecycle"
     # Hosted user-mode package integration: exercise the production hosted
     # machine, secure-element root, pager, loader, syscall gate, scheduler,
@@ -2182,7 +2236,7 @@ elif [ "$(uname -s)" = Darwin ]; then
     do
         package=${hosted_package%%:*}
         scratch=${hosted_package#*:}
-        run_swiftq swift test --package-path "$root/$package" \
+        run_swift_gate swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-package-$scratch"
     done
     # Hosted driver and kernel-subpackage conformance suites: every driver
@@ -2245,7 +2299,7 @@ elif [ "$(uname -s)" = Darwin ]; then
     do
         package=${conformance_package%%:*}
         scratch=${conformance_package#*:}
-        run_swiftq swift test --package-path "$root/$package" \
+        run_swift_gate swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-conformance-$scratch"
     done
     # Boot image and handoff integration: the tarwin-image suites link, sign,
@@ -2256,9 +2310,9 @@ elif [ "$(uname -s)" = Darwin ]; then
     # of the boot chain the section 6 matrix boots; both packages build only
     # for macOS hosts, so they stand inside the Darwin gate beside the
     # user-mode composition rather than in the cross-platform host loop.
-    run_swiftq swift test --package-path "$root/tarwin-image" \
+    run_swift_gate swift test --package-path "$root/tarwin-image" \
         --scratch-path "$out/host-boot-image"
-    run_swiftq swift test --package-path "$root/tarwin-image/bootopts" \
+    run_swift_gate swift test --package-path "$root/tarwin-image/bootopts" \
         --scratch-path "$out/host-bootopts"
     # macOS platform integration: the host device wire, capture and driver
     # packages and the Metal-backed display and GPU paths run against this
@@ -2274,7 +2328,7 @@ elif [ "$(uname -s)" = Darwin ]; then
     do
         package=${macos_package%%:*}
         scratch=${macos_package#*:}
-        run_swiftq swift test --package-path "$root/$package" \
+        run_swift_gate swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-macos-$scratch"
     done
     # Hosted user-mode conformance execution: the kernel conformance suites of
@@ -2287,9 +2341,9 @@ elif [ "$(uname -s)" = Darwin ]; then
     # (boot, devices, scheduling, security, syscall, time and trace); the
     # conformance package's runner boots one machine per case and its suite
     # execution tests score the kernel behavior those boots observe.
-    run_swiftq swift test --package-path "$root/tarwin-arch-hosted/kernel-ports" \
+    run_swift_gate swift test --package-path "$root/tarwin-arch-hosted/kernel-ports" \
         --scratch-path "$out/host-kernel-ports"
-    run_swiftq swift test --package-path "$root/tarwin-arch-hosted/conformance" \
+    run_swift_gate swift test --package-path "$root/tarwin-arch-hosted/conformance" \
         --scratch-path "$out/hosted-conformance"
     # Malformed-input and massive-scale host conformance. The fuzz harnesses
     # feed valid, tampered and arbitrary bytes to the kernel's input surfaces
@@ -2304,9 +2358,9 @@ elif [ "$(uname -s)" = Darwin ]; then
     # that the boundaries the limits suite admits stay correct at full
     # population. Both are host component evidence over the same production
     # packages the guests boot, never on-target acceptance.
-    run_swiftq swift test --package-path "$root/conformance/fuzz" \
+    run_swift_gate swift test --package-path "$root/conformance/fuzz" \
         --scratch-path "$out/host-fuzz"
-    run_swiftq swift test --package-path "$root/conformance/scale" \
+    run_swift_gate swift test --package-path "$root/conformance/scale" \
         --scratch-path "$out/host-scale"
     # Hosted Metal presentation validation: the guest-driver presentation
     # encoder, TVMM and MosaicMetal run against this Mac's actual Metal queue
@@ -2333,25 +2387,31 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
         # higher-level device registries allocate; the checked roots below cannot.
         set -- --package-path "$composition" --scratch-path "$dest/build" \
             --triple "$target" --toolchain "$bin/.." -c release
-        run_swiftq "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
+        printf '%s\n' "W1 embedded composition ($target)" >> "$out/gate-executed"
+        if run_swiftq "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
             -Xswiftc -enable-experimental-feature -Xswiftc Embedded \
             -Xswiftc -enable-experimental-feature -Xswiftc Extern \
-            -Xswiftc -enable-experimental-feature -Xswiftc Volatile
-        modules=$(run_swiftq "$bin/swift" build "$@" --show-bin-path)/Modules
-        for src in "$root/kcore/Sources/KCore" "$root/tarwin-boot/Sources/TarwinBoot" \
-            "$root/tarboot/Sources/Tarboot" "$root/tarwin-arch-aarch64/Sources/TarwinArchAarch64" \
-            "$root/tarwin-arch-x64/Sources/TarwinArchX64" "$root/tarwin-arch-rv64/Sources/TarwinArchRv64" \
-            "$root/tarwin-mm/Sources/TarwinMM" "$root/tarwin-time/Sources/TarwinTime" \
-            "$root/tarwin-sched/Sources/TarwinSched" "$root/tarwin-loader/Sources/TarwinLoader" \
-            "$composition"/Sources/*; do
-            module=$(basename "$src")
-            run_swiftq "$bin/swiftc" -target "$target" -enable-experimental-feature Embedded \
-                -enable-experimental-feature Extern -enable-experimental-feature Volatile \
-                -enable-experimental-feature RawLayout \
-                -no-allocations -wmo -Osize -parse-as-library -module-name "$module" \
-                -I "$modules" -emit-object -o "$dest/$module.o" "$src"/*.swift
-        done
-        echo "$target: built W1 in Embedded mode; separately compiled platform and composition source roots without allocations"
+            -Xswiftc -enable-experimental-feature -Xswiftc Volatile; then
+            modules=$(run_swiftq "$bin/swift" build "$@" --show-bin-path)/Modules
+            for src in "$root/kcore/Sources/KCore" "$root/tarwin-boot/Sources/TarwinBoot" \
+                "$root/tarboot/Sources/Tarboot" "$root/tarwin-arch-aarch64/Sources/TarwinArchAarch64" \
+                "$root/tarwin-arch-x64/Sources/TarwinArchX64" "$root/tarwin-arch-rv64/Sources/TarwinArchRv64" \
+                "$root/tarwin-mm/Sources/TarwinMM" "$root/tarwin-time/Sources/TarwinTime" \
+                "$root/tarwin-sched/Sources/TarwinSched" "$root/tarwin-loader/Sources/TarwinLoader" \
+                "$composition"/Sources/*; do
+                module=$(basename "$src")
+                if ! run_swiftq "$bin/swiftc" -target "$target" -enable-experimental-feature Embedded \
+                    -enable-experimental-feature Extern -enable-experimental-feature Volatile \
+                    -enable-experimental-feature RawLayout \
+                    -no-allocations -wmo -Osize -parse-as-library -module-name "$module" \
+                    -I "$modules" -emit-object -o "$dest/$module.o" "$src"/*.swift; then
+                    note_gate_failure "W1 embedded composition module $module ($target)"
+                fi
+            done
+            echo "$target: built W1 in Embedded mode; separately compiled platform and composition source roots without allocations"
+        else
+            note_gate_failure "W1 embedded composition build ($target)"
+        fi
     done
     run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh" aarch64-none-none-elf
     run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh" aarch64-none-none-elf
@@ -2444,14 +2504,17 @@ fi
 # is reported rather than failed, exactly as a missing emulator is.
 if [ "$(uname -s)" = Darwin ] && have_swiftq && have swift && have qemu-system-x86_64 && have swtpm; then
     qtest_scratch=$out/block-qtest
-    run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
-        --scratch-path "$qtest_scratch" -c release
-    qtest_bin=$(run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
-        --scratch-path "$qtest_scratch" -c release --show-bin-path)/BlockQTest
-    qtest_qemu=$(command -v qemu-system-x86_64)
-    run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu"
-    ( export TARWIN_QTEST_SIGNED_SET=1
-      run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu" )
+    if run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
+        --scratch-path "$qtest_scratch" -c release; then
+        qtest_bin=$(run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
+            --scratch-path "$qtest_scratch" -c release --show-bin-path)/BlockQTest
+        qtest_qemu=$(command -v qemu-system-x86_64)
+        run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu"
+        ( export TARWIN_QTEST_SIGNED_SET=1
+          run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu" )
+    else
+        note_gate_failure "BlockQTest host tool build"
+    fi
 else
     echo "measured-boot cold-remount qtest: not run on this host (requires macOS with the swiftq compile queue, swift, qemu-system-x86_64 and swtpm)" >&2
 fi
@@ -2595,3 +2658,24 @@ else
     echo "metal guest: not run on this host (requires macOS with a Metal queue, all three QEMU system emulators, timeout and nice)" >&2
 fi
 
+
+# Verdict summary. The gates above are independent evidence: a failing one
+# never prevented the rest, so the run ends with the accounting rather than
+# at the first failure. Executed gates are those the host's emulators,
+# toolchains and machine-local equipment actually ran; the "not run on this
+# host" lines interleaved above are machine-local absence, never failures.
+# Any recorded failure is a failing verdict of the tree under test: list
+# every one and exit nonzero so the root integration gate fails as a whole.
+gates_executed=0
+if [ -f "$out/gate-executed" ]; then
+    gates_executed=$(wc -l < "$out/gate-executed" | tr -d ' ')
+fi
+if [ -s "$out/gate-failures" ]; then
+    gates_failed=$(wc -l < "$out/gate-failures" | tr -d ' ')
+    echo "platform-tests.sh: $gates_failed of $gates_executed executed gate(s) failed:" >&2
+    while IFS= read -r gate_failure; do
+        echo "  $gate_failure" >&2
+    done < "$out/gate-failures"
+    exit 1
+fi
+echo "platform-tests.sh: $gates_executed gate(s) executed, none failed"

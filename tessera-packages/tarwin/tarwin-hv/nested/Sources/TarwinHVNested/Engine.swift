@@ -40,24 +40,58 @@ public func nestedTVISAExitCause(_ exit: TVISAExit) -> UInt64 {
 
 /// Packs exit detail into the architecture-neutral qualification word used
 /// when reflecting an exit. Memory faults carry operation in bits 0...7,
-/// width in bits 8...15 and the transfer register in bits 16...23. Port I/O
-/// carries width in bits 0...7, direction in bit 8 and the port in bits
-/// 16...31. System-register exits carry direction in bit 0. Other exits have
-/// no qualification here; architectural adapters add machine-specific facts.
+/// width in bits 8...15, the transfer register in bits 16...23, the
+/// permission-fault bit in bit 24 and the translation fault kind in bits
+/// 25...28. Fault kinds are 1 unaligned, 2 non-canonical, 3 stage-one
+/// missing, 4 stage-one reserved, 5 stage-one permission, 6 stage-one access
+/// state, 7 stage-one malformed, 8 stage-two missing, 9 stage-two permission,
+/// 10 backing-memory missing, 11 invalid state, 12 unsupported and 13 limit.
+/// Port I/O carries width in bits 0...7, direction in bit 8 and the
+/// port in bits 16...31. System-register exits carry direction in bit 0.
+/// Hypercalls carry their immediate in bits 0...15 and exceptions carry
+/// their kind in bits 0...1 (1 undefined instruction, 2 misaligned program
+/// counter, 3 unprotected access). These fields are the handling facts the
+/// hypervisor cannot reconstruct reliably after the vCPU has advanced;
+/// transfer values remain in the architectural register they use.
 public func nestedTVISAExitQualification(_ exit: TVISAExit) -> UInt64 {
   switch exit {
   case .memoryFault(let fault):
-    var operation: UInt64
+    let operation: UInt64
     switch fault.operation {
     case .read: operation = 0
     case .write: operation = 1
     case .execute: operation = 2
     }
-    return operation | UInt64(fault.width) << 8 | UInt64(fault.register) << 16
+    let faultKind: UInt64
+    switch fault.cause {
+    case .unalignedAddress(_): faultKind = 1
+    case .nonCanonical(_): faultKind = 2
+    case .stage1Missing(_): faultKind = 3
+    case .stage1Reserved(_): faultKind = 4
+    case .stage1Permission(_, _): faultKind = 5
+    case .stage1AccessState(_, _): faultKind = 6
+    case .stage1Malformed(_): faultKind = 7
+    case .stage2Missing(_): faultKind = 8
+    case .stage2Permission(_, _): faultKind = 9
+    case .memoryMissing(_): faultKind = 10
+    case .invalidState: faultKind = 11
+    case .unsupported: faultKind = 12
+    case .limit: faultKind = 13
+    }
+    return operation | (UInt64(fault.width) << 8) | (UInt64(fault.register) << 16)
+      | (fault.isPermission ? 1 << 24 : 0) | (faultKind << 25)
   case .portIO(let access):
     return UInt64(access.width) | (access.isWrite ? 1 << 8 : 0) | UInt64(access.port) << 16
   case .systemRegister(_, let isWrite, _):
     return isWrite ? 1 : 0
+  case .hypercall(let immediate):
+    return UInt64(immediate)
+  case .exception(let exception):
+    switch exception {
+    case .undefinedInstruction: return 1
+    case .misalignedProgramCounter: return 2
+    case .unprotectedAccess: return 3
+    }
   default:
     return 0
   }
