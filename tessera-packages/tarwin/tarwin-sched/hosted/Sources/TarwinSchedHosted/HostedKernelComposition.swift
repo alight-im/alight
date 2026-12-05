@@ -18,6 +18,24 @@ private final class PinnedKernelSchedulerStorage: @unchecked Sendable {
   }
 }
 
+/// The pinned scan memory of the composition's bounded evacuation passes.
+/// One object is enough for the machine because `KernelScheduler.evacuateOffline`
+/// holds the scheduler lock for the whole pass; its width is the pass budget,
+/// never a machine-wide allocation.
+private final class PinnedEvacuationScanStorage: @unchecked Sendable {
+  let threads: UnsafeMutableBufferPointer<UInt64>
+
+  init(count: Int) {
+    threads = .allocate(capacity: count)
+    threads.initialize(repeating: 0)
+  }
+
+  deinit {
+    threads.baseAddress?.deinitialize(count: threads.count)
+    threads.deallocate()
+  }
+}
+
 /// The owner fault endpoint as a sendable object a CPU-entry closure can
 /// carry. The endpoint itself remains the owner's exact kernel fault path.
 private final class HostedKernelEntryFaultHandler<Owner: HostedKernelSchedulerOwner>:
@@ -71,11 +89,15 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   public let threadsPerCPU: Int
   public let timerSlotsPerCPU: Int
   public let waitEdges: Int
+  /// The bounded hotplug evacuation pass budget this composition carries.
+  public let evacuationThreadsPerPass: Int
 
   /// The pinned storage `scheduler` was composed in. It is never exposed:
   /// exposing it would let a caller invalidate the composition's lifetime
   /// rule while virtual CPUs are running.
   private let storage: PinnedKernelSchedulerStorage
+  /// The pinned scan memory backing `evacuateOffline`.
+  private let evacuationScanStorage: PinnedEvacuationScanStorage
 
   /// The entry address secondary CPUs are started at. It names the
   /// composition's pinned kernel memory, as the trampoline's physical
@@ -104,14 +126,18 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// hosted frequency and core tables do not carry instruction requirements
   /// or the section 12.6 efficiency class. The clock pointer must remain
   /// pinned and owned by the kernel for the scheduler's lifetime.
+  /// `evacuationThreadsPerPass` is the bounded hotplug scan budget: one pass
+  /// may inspect at most that many resident threads and migrate at most that
+  /// many sleep timers, however large the machine or the leaving queue is.
   public init?(
     threadsPerCPU: Int, timerSlotsPerCPU: Int, waitEdges: Int = 0,
+    evacuationThreadsPerPass: Int = 8,
     features: [UInt64], efficiency: [Bool], clocks: UnsafePointer<SystemClocks>,
     policy: KernelSchedulerPolicy = KernelSchedulerPolicy()
   ) {
     let machine = Owner.machine
     let counter = machine.counter()
-    guard machine.cpuCount > 0,
+    guard machine.cpuCount > 0, evacuationThreadsPerPass > 0,
       let cpus = Owner.schedulerTables.kernelSchedulerCPUs(
         features: features, efficiency: efficiency),
       cpus.count == machine.cpuCount,
@@ -165,7 +191,9 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     self.threadsPerCPU = threadsPerCPU
     self.timerSlotsPerCPU = timerSlotsPerCPU
     self.waitEdges = waitEdges
+    self.evacuationThreadsPerPass = evacuationThreadsPerPass
     self.storage = storage
+    self.evacuationScanStorage = PinnedEvacuationScanStorage(count: evacuationThreadsPerPass)
     self.secondaryEntryAddress = entry
     self.rendezvous = rendezvous
     self.perCPUBlocks = perCPUBlocks
@@ -196,6 +224,18 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// The logical processor number in one CPU's pinned block.
   func perCPUProcessorNumber(forCPU cpu: Int) -> UInt64? {
     perCPUBlocks.processorNumber(forCPU: cpu)
+  }
+
+  /// Run one bounded evacuation pass for a processor being taken offline,
+  /// using the scan memory the composition pinned at boot. The width of that
+  /// memory is the pass budget, so the interrupt-masked cost stays bounded by
+  /// composition policy rather than by how populated the machine or run queue
+  /// is. Hotplug calls this operation repeatedly until zero remaining threads
+  /// and timers exactly prove the processor empty, or until the failure
+  /// evidence names the state it must wait for. Nil only for a CPU the
+  /// machine does not have.
+  public func evacuateOffline(_ cpu: Int) -> KernelSchedulerEvacuation? {
+    scheduler.evacuateOffline(cpu, threads: evacuationScanStorage.threads)
   }
 
   /// Start every secondary processor through the machine's start firmware

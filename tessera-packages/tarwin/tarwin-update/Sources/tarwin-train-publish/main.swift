@@ -133,7 +133,7 @@ let outputPath = required("--output")
 let publication: TrainPublication
 if flags.contains("--fat-volume") {
   guard let medium = MutableVolumeImageFile(path: outputPath) else {
-    stop(1, "\(outputPath) is not a writable volume image or device")
+    stop(1, "\(outputPath) is not an available writable volume image or device")
   }
   guard var sink = makeFatTrainPublishSink(media: medium) else {
     stop(1, "\(outputPath) is not a writable FAT volume whose train directory can be prepared")

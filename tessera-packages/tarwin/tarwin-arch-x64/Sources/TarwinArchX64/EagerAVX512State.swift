@@ -47,6 +47,23 @@ public struct X64AVX512MachineEvidence: Equatable, Sendable {
   public let byteWord: Bool
   /// CPUID.7.0:EBX[31], the vector-length subset needed by x64.v4.
   public let vectorLength: Bool
+  /// CPUID.7.0:EBX[21], the integer fused-multiply-add subset.
+  public let ifma: Bool
+  /// CPUID.7.0:ECX[1], the byte-vector permutation subset.
+  public let vbmi: Bool
+  /// CPUID.7.0:ECX[6], the second byte-vector permutation subset.
+  public let vbmi2: Bool
+  /// CPUID.7.0:ECX[11], the vector neural-network instruction subset.
+  public let vnni: Bool
+  /// CPUID.7.0:ECX[12], the bit-algebra subset.
+  public let bitalg: Bool
+  /// CPUID.7.0:ECX[14], the vector population-count subset.
+  public let vpopcntdq: Bool
+  /// CPUID.7.0:EDX[23], the half-precision floating-point subset.
+  public let fp16: Bool
+  /// CPUID.7.1:EAX[5], the brain floating-point subset. This AVX-512 BF16
+  /// evidence is distinct from AMX-BF16 in leaf 7.0 EDX.
+  public let bf16: Bool
   /// CPUID.D.0:XCR0-valid bits contain every eager component.
   public let xsaveComponents: Bool
   /// CPUID.7.1:EDX[19] with coherent leaf-24 evidence: AVX10 instructions
@@ -56,6 +73,15 @@ public struct X64AVX512MachineEvidence: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public var tesseraV4Instructions: Bool {
     foundation && doubleQuadword && conflictDetection && byteWord && vectorLength
+  }
+  /// The complete extended AVX-512 publication closure carried by
+  /// `x64.avx10_2`: the x64.v4 subsets, IFMA, VBMI, VBMI2, VNNI, BITALG,
+  /// VPOPCNTDQ, FP16 and BF16 together with the wide-vector XSAVE state.
+  /// Nothing less may be widened into that target's feature set.
+  @_semantics("tarwin.context.any")
+  public var tesseraAVX512PublicationClosure: Bool {
+    tesseraV4Instructions && xsaveComponents
+      && ifma && vbmi && vbmi2 && vnni && bitalg && vpopcntdq && fp16 && bf16
   }
   /// Whether exposing any AVX-512/AVX10 vector arithmetic requires this
   /// switch image. Instruction subsets beyond either foundation do not change
@@ -67,12 +93,27 @@ public struct X64AVX512MachineEvidence: Equatable, Sendable {
   public var usableEagerState: Bool { requiresEagerState && xsaveComponents }
 
   @_semantics("tarwin.context.any")
-  public init(cpuid7EBX: UInt64, xcr0ValidLow32: UInt64, avx10Foundation: Bool = false) {
+  public init(
+    cpuid7EBX: UInt64,
+    cpuid7ECX: UInt64 = 0,
+    cpuid7EDX: UInt64 = 0,
+    cpuid7Subleaf1EAX: UInt64 = 0,
+    xcr0ValidLow32: UInt64,
+    avx10Foundation: Bool = false
+  ) {
     foundation = cpuid7EBX & (UInt64(1) << 16) != 0
     doubleQuadword = cpuid7EBX & (UInt64(1) << 17) != 0
     conflictDetection = cpuid7EBX & (UInt64(1) << 28) != 0
     byteWord = cpuid7EBX & (UInt64(1) << 30) != 0
     vectorLength = cpuid7EBX & (UInt64(1) << 31) != 0
+    ifma = cpuid7EBX & (UInt64(1) << 21) != 0
+    vbmi = cpuid7ECX & (UInt64(1) << 1) != 0
+    vbmi2 = cpuid7ECX & (UInt64(1) << 6) != 0
+    vnni = cpuid7ECX & (UInt64(1) << 11) != 0
+    bitalg = cpuid7ECX & (UInt64(1) << 12) != 0
+    vpopcntdq = cpuid7ECX & (UInt64(1) << 14) != 0
+    fp16 = cpuid7EDX & (UInt64(1) << 23) != 0
+    bf16 = cpuid7Subleaf1EAX & (UInt64(1) << 5) != 0
     xsaveComponents = xcr0ValidLow32 & x64XSaveEagerAVX512Mask == x64XSaveEagerAVX512Mask
     self.avx10Foundation = avx10Foundation
   }

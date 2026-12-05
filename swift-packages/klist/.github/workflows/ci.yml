@@ -43,6 +43,7 @@ jobs:
 
           let package = Package(
             name: "KlistDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
@@ -139,6 +140,7 @@ jobs:
 
           let package = Package(
             name: "KlistDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
