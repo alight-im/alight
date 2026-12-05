@@ -23,6 +23,11 @@ private final class FileKernelGate: NativeGate {
   private(set) var writes: [(offset: Int, count: Int)] = []
   private(set) var syncs: [UInt64] = []
   private(set) var closedHandles: [UInt64] = []
+  private(set) var opens: [(node: UInt64, mode: UInt64)] = []
+  private(set) var resizes: [UInt64] = []
+  private(set) var locks: [(offset: UInt64, length: UInt64, mode: UInt64)] = []
+  private(set) var unlocks: [(offset: UInt64, length: UInt64)] = []
+  var resizeError = false
 
   init(bytes: Int) { self.bytes = [UInt8](repeating: 0, count: bytes) }
 
@@ -30,10 +35,13 @@ private final class FileKernelGate: NativeGate {
     CallResult(status: TesseraError(code, subsystem: .kernel).status)
   }
 
-  private func complete(key: UInt64, result0: UInt64 = 0, error: ErrorCode? = nil) {
+  private func complete(
+    key: UInt64, result0: UInt64 = 0, error: ErrorCode? = nil,
+    kind: CompletionKind = .io
+  ) {
     var completion = Completion(key: key)
     completion.result0 = result0
-    completion.words.3 = UInt64(CompletionKind.io.rawValue).littleEndian
+    completion.words.3 = UInt64(kind.rawValue).littleEndian
     if let error {
       let failure = TesseraError(error, subsystem: .kernel)
       completion.words.1 = failure.status.littleEndian
@@ -53,6 +61,53 @@ private final class FileKernelGate: NativeGate {
       nextHandle += 1
       ports.insert(nextHandle)
       return CallResult(first: nextHandle)
+
+    case TarwinSyscall.TarwinCall.fileOpen:
+      guard r.a0 == 55, ports.contains(r.a2) else { return error(.invalidArgument) }
+      opens.append((r.a0, r.a1))
+      complete(key: r.a3, result0: 77, kind: .namespace)
+      return CallResult()
+
+    case TarwinSyscall.TarwinCall.fileResize:
+      guard r.a0 == 77, ports.contains(r.a2) else { return error(.invalidArgument) }
+      if resizeError {
+        complete(key: r.a3, error: .noSpace)
+      } else {
+        let size = Int(r.a1)
+        if bytes.count < size { bytes += [UInt8](repeating: 0, count: size - bytes.count) }
+        resizes.append(r.a1)
+        complete(key: r.a3)
+      }
+      return CallResult()
+
+    case TarwinSyscall.TarwinCall.fileLock:
+      guard r.a0 == 77, ports.contains(r.a4), r.a2 != 0 else {
+        return error(.invalidArgument)
+      }
+      locks.append((r.a1, r.a2, r.a3))
+      complete(key: r.a5)
+      return CallResult()
+
+    case TarwinSyscall.TarwinCall.fileUnlock:
+      guard r.a0 == 77 else { return error(.invalidArgument) }
+      unlocks.append((r.a1, r.a2))
+      return CallResult()
+
+    case TarwinSyscall.TarwinCall.fileInfo:
+      guard r.a0 == 77, r.a1 != 0, let output = UnsafeMutableRawPointer(bitPattern: UInt(r.a1))
+      else { return error(.invalidArgument) }
+      var info = [UInt8](repeating: 0, count: 48)
+      func put(_ value: UInt64, at offset: Int, count: Int) {
+        for index in 0..<count { info[offset + index] = UInt8((value >> UInt64(index * 8)) & 0xff) }
+      }
+      put(UInt64(bytes.count), at: 0, count: 8)
+      put(UInt64(bytes.count), at: 8, count: 8)
+      put(4096, at: 24, count: 4)
+      put(3, at: 28, count: 4)
+      info.withUnsafeBytes { wire in
+        output.copyMemory(from: wire.baseAddress!, byteCount: wire.count)
+      }
+      return CallResult()
 
     case TarwinSyscall.TarwinCall.fileRead:
       guard r.a0 == 77, ports.contains(r.a4), r.a3 == 1, let first = buffer(r.a2),
@@ -194,4 +249,61 @@ private final class FileKernelGate: NativeGate {
     backing.close()
     #expect(!backing.flush())
   }
+  @Test func preparingANodeLocksItBeforeGrowingItAndNeverTruncatesIt() throws {
+    let stagingBytes = 5000
+    let required = UInt64(trainDownloadBackingBytes(stagedBytes: stagingBytes))
+    let gate = FileKernelGate(bytes: 1024)
+    let backing = try #require(
+      FileTrainDownloadBacking(
+        tessera: LibTessera(gate: gate), node: Handle(raw: 55), stagingBytes: stagingBytes))
+
+    #expect(gate.opens.count == 1)
+    #expect(gate.opens[0].node == 55)
+    #expect(gate.opens[0].mode == UInt64(OpenMode.read.union(.write).rawValue))
+    #expect(gate.locks.count == 1)
+    #expect(gate.locks[0].offset == 0)
+    #expect(gate.locks[0].length == required)
+    #expect(gate.locks[0].mode == UInt64(LockMode.exclusive.rawValue))
+    #expect(gate.resizes == [required])
+    #expect(gate.syncs == [UInt64(SyncOptions.all.rawValue)])
+    #expect(backing.lockedBytes == required)
+    backing.close()
+    #expect(gate.unlocks.count == 1)
+    #expect(gate.unlocks[0].offset == 0)
+    #expect(gate.unlocks[0].length == required)
+
+    gate.bytes += [UInt8](repeating: 0, count: 128)
+    gate.resizes.removeAll()
+    gate.syncs.removeAll()
+    gate.locks.removeAll()
+    gate.unlocks.removeAll()
+    let larger = try #require(
+      FileTrainDownloadBacking(
+        tessera: LibTessera(gate: gate), node: Handle(raw: 55), stagingBytes: stagingBytes))
+    #expect(larger.lockedBytes == required)
+    #expect(gate.resizes.isEmpty)
+    #expect(gate.syncs.isEmpty)
+    larger.close()
+  }
+
+  @Test func aFailedPreparationReleasesTheLockAndEveryHandle() throws {
+    let gate = FileKernelGate(bytes: 1)
+    gate.resizeError = true
+    let backing = FileTrainDownloadBacking(
+      tessera: LibTessera(gate: gate), node: Handle(raw: 55), stagingBytes: 5000)
+    #expect(backing == nil)
+    let required = UInt64(trainDownloadBackingBytes(stagedBytes: 5000))
+    #expect(gate.locks.count == 1)
+    #expect(gate.locks[0].length == required)
+    #expect(gate.unlocks.count == 1)
+    #expect(gate.unlocks[0].length == required)
+    #expect(gate.closedHandles.count == 2)
+
+    let openBacking = try #require(FileTrainDownloadBacking(
+      tessera: LibTessera(gate: gate), file: Handle(raw: 77)))
+    #expect(openBacking.lockedBytes == 0)
+    openBacking.close()
+    #expect(gate.unlocks.count == 1, "an unprepared backing invented no unlock")
+  }
+
 }

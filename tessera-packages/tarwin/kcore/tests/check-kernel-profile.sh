@@ -105,8 +105,16 @@ refused float "'breaksFloatingPoint(_:)'" "uses a floating-point or vector type 
 fixture recursion -DRECURSION
 refused recursion TARWIN-K0002 "'unbounded(_:)' is recursive without a stated depth bound"
 
+fixture recursionone -DRECURSION_LIMIT_ONE
+refused recursionone TARWIN-K0002 "'limitedToOne(_:)' is directly recursive with a stated depth bound of one; direct recursion needs a bound above one"
+
+# A cycle through several functions is valid when every member states a
+# bound, including a stated bound of one (KC-026).
 fixture mutual -DMUTUAL_RECURSION
-count=2 refused mutual TARWIN-K0002 "is on a call cycle through 2 functions"
+check mutual
+fixture mutualunbounded -DMUTUAL_RECURSION -DMUTUAL_UNBOUNDED
+refused mutualunbounded TARWIN-K0002 \
+  "'ping(_:)' is on a call cycle through 2 functions without a stated depth bound"
 
 refused clean TARWIN-K0003 "Unstated.swift:6:3: error: TARWIN-K0003: \`unsafe\` without a comment stating its invariant" \
   --source "$here/KernelProfileFixture/Unstated.swift"

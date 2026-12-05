@@ -161,6 +161,17 @@ private final class Guest {
   func halt() {
     replay.script.append { replay, _ in replay.stop(SVMExitCode.hlt, step: 1) }
   }
+  /// The guest's ICR store completed and AVIC then reported why it could
+  /// not finish the message. As a trap the entry's RIP already names the
+  /// successor, so next-RIP does as well.
+  func avicIncompleteIPI(_ icr: UInt64, failure: UInt64, index: UInt64 = 1, length: UInt64 = 3) {
+    replay.script.append { replay, _ in
+      replay.write(VMCB.rip, replay.read(VMCB.rip) &+ length)
+      replay.stop(
+        SVMExitCode.avicIncompleteIPI, info1: icr,
+        info2: failure << 32 | index, step: 0)
+    }
+  }
 }
 
 @Test func svmCpuidIsAnsweredInKernelWithNoVirtualizationLeaves() throws {
@@ -369,6 +380,76 @@ private final class Guest {
   }
   let record = try guest.exit()
   #expect(record.reason == .hypercall && record.hypercall?.kind == .vmmcall)
+}
+
+@Test func svmAvicIncompleteFixedIpiReachesATarget() throws {
+  let guest = try Guest(cpuCount: 2)
+  // CPU1 is an xAPIC target with the spurious vector enabled.
+  guest.bus.access(cpu: 1) { _ = $0.writePage(offset: 0xf0, value: 0x1ff) }
+  // xAPIC ICR: destination 1 in the high half, fixed vector 0x51 low.
+  guest.avicIncompleteIPI(UInt64(1) << 56 | 0x51, failure: 2)
+  guard case .preempted = guest.run() else {
+    Issue.record("an incomplete AVIC IPI was not consumed in the kernel")
+    return
+  }
+  #expect(guest.effects.contains(.ipi(.interrupt(cpu: 1))))
+  #expect(guest.bus.apics[1].deliverable == 0x51)
+}
+
+@Test func svmAvicInvalidTypeStartupIpiStartsTheWaitingCpu() throws {
+  let guest = try Guest(cpuCount: 2)
+  #expect(guest.bus.waitingForStartup[1])
+  // AVIC accelerates fixed edge-triggered interrupts only. A startup IPI
+  // therefore reports the invalid-type failure, and software completes it.
+  guest.avicIncompleteIPI(UInt64(1) << 56 | 6 << 8 | 0x42, failure: 0)
+  guard case .preempted = guest.run() else {
+    Issue.record("an incomplete AVIC startup IPI was not consumed in the kernel")
+    return
+  }
+  #expect(guest.effects.contains(.ipi(.started(cpu: 1, vector: 0x42))))
+  #expect(!guest.bus.waitingForStartup[1])
+}
+
+@Test func svmAvicIncompleteX2IpiClearsBusyAndUsesTheWideDestination() throws {
+  let guest = try Guest(cpuCount: 2)
+  let targetEnabled = guest.bus.access(cpu: 1) { apic in
+    apic.writeBase(X64LocalApicRegisters.defaultBase | 1 << 10 | 1 << 11)
+      && apic.writeMsr(0x80f, value: 0x1ff) == .done
+  }
+  #expect(targetEnabled)
+  guest.wrmsr(
+    0x1b, X64LocalApicRegisters.defaultBase | 1 << 8 | 1 << 10 | 1 << 11)
+  guest.wrmsr(0x80f, 0x1ff)
+  // Hardware can report the delivery-status bit still set in the command
+  // it trapped. It is read-only in the architectural register: completing
+  // the write clears it while sending the one message.
+  guest.avicIncompleteIPI(UInt64(1) << 32 | 1 << 12 | 0x51, failure: 2)
+  guard case .preempted = guest.run() else {
+    Issue.record("an incomplete x2AVIC IPI was not consumed in the kernel")
+    return
+  }
+  #expect(guest.effects.contains(.ipi(.interrupt(cpu: 1))))
+  #expect(guest.bus.apics[1].deliverable == 0x51)
+  #expect((guest.bus.apics[0].readMsr(0x830) ?? 0) & 1 << 12 == 0)
+}
+
+@Test func svmAvicTargetNotRunningFailsClosedUntilBackingIsComposed() throws {
+  let guest = try Guest(cpuCount: 2)
+  guest.avicIncompleteIPI(UInt64(1) << 56 | 0x51, failure: 1)
+  guard case .failed = guest.run() else {
+    Issue.record("a target-not-running AVIC exit was not fail-closed")
+    return
+  }
+  #expect(!guest.effects.contains(.ipi(.interrupt(cpu: 1))))
+}
+
+@Test func svmAvicInvalidBackingPageFailsTheVCpu() throws {
+  let guest = try Guest(cpuCount: 2)
+  guest.avicIncompleteIPI(UInt64(1) << 56 | 0x51, failure: 3)
+  guard case .failed = guest.run() else {
+    Issue.record("an invalid AVIC backing page did not fail the vCPU")
+    return
+  }
 }
 
 @Test func svmInterruptedDeliveryIsRedeliveredAtTheNextEntry() throws {

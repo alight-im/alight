@@ -127,11 +127,22 @@ public func scaled(_ value: Int) -> Double { Double(value) * 0.5 }
   public func unbounded(_ depth: Int) -> Int { depth == 0 ? 0 : unbounded(depth &- 1) }
 #endif
 
+#if RECURSION_LIMIT_ONE
+  @_semantics("tarwin.recursion.bound.1")
+  public func limitedToOne(_ depth: Int) -> Int { depth == 0 ? 0 : limitedToOne(depth &- 1) }
+#endif
+
 #if MUTUAL_RECURSION
-  @_semantics("tarwin.recursion.bound.4")
-  public func ping(_ depth: Int) -> Int { depth == 0 ? 0 : pong(depth &- 1) }
-  @_semantics("tarwin.recursion.bound.4")
-  public func pong(_ depth: Int) -> Int { depth == 0 ? 0 : ping(depth &- 1) }
+  #if MUTUAL_UNBOUNDED
+    public func ping(_ depth: Int) -> Int { depth == 0 ? 0 : pong(depth &- 1) }
+    @_semantics("tarwin.recursion.bound.4")
+    public func pong(_ depth: Int) -> Int { depth == 0 ? 0 : ping(depth &- 1) }
+  #else
+    @_semantics("tarwin.recursion.bound.4")
+    public func ping(_ depth: Int) -> Int { depth == 0 ? 0 : pong(depth &- 1) }
+    @_semantics("tarwin.recursion.bound.1")
+    public func pong(_ depth: Int) -> Int { depth == 0 ? 0 : ping(depth &- 1) }
+  #endif
 #endif
 
 // What the entry assembly calls by C name. The vector's handler declares

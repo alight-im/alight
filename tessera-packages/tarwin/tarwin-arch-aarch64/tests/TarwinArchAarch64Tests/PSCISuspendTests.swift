@@ -74,11 +74,13 @@ import Testing
   #expect(ArmSuspendRegisterBanks(ArmOptionalProcessorFeatures(rawValue: 0)).isEmpty)
   let features: ArmOptionalProcessorFeatures = [
     .translationControl2, .stage1PermissionIndirection, .gcs, .mte2, .sve2, .sme2,
+    .stage1PermissionOverlay,
   ]
   #expect(ArmSuspendRegisterBanks(features) == ArmSuspendRegisterBanks.all)
   // Features with no register of their own in the block name no bank.
   #expect(ArmSuspendRegisterBanks([.fpac, .epan, .tlbiRange, .lpa2Stage1]).isEmpty)
   #expect(ArmSuspendRegisterBanks(.gcs) == .guardedControlStack)
+  #expect(ArmSuspendRegisterBanks(.stage1PermissionOverlay) == .permissionOverlay)
 }
 
 @Test func suspendBlockAddressesAreChecked() {
@@ -153,6 +155,8 @@ import Testing
   #expect(stated("HAS_MTE", ArmSuspendRegisterBanks.memoryTagging.rawValue.trailingZeroBitCount))
   #expect(stated("HAS_SVE", ArmSuspendRegisterBanks.scalableVector.rawValue.trailingZeroBitCount))
   #expect(stated("HAS_SME", ArmSuspendRegisterBanks.scalableMatrix.rawValue.trailingZeroBitCount))
+  #expect(
+    stated("HAS_POE", ArmSuspendRegisterBanks.permissionOverlay.rawValue.trailingZeroBitCount))
   // Every register word the assembly names lies inside the block.
   var offsets: [Int] = []
   for line in layout.split(separator: "\n") where line.hasPrefix(".equ TARWIN_SUSPEND_") {

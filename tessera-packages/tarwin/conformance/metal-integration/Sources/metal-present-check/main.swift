@@ -17,10 +17,15 @@ final class Offscreen: PresentHost {
   let binding: PresentBinding, driver: MetalSurfaceDevice, image: any MTLTexture
   var pinned = false, allowRead = false, failIndeterminate = false, forceNotSubmitted = false
   var aliasSource = false, drainOK = true
+  /// The trusted execution clock handed to the device, in the frame
+  /// deadline's domain. The failure-recovery cases replace it with a
+  /// scripted clock to control exactly what the pre-commit resample sees.
+  var clock: () -> UInt64
   init(_ b: PresentBinding, _ driver: MetalSurfaceDevice, _ source: any MTLTexture) {
     binding = b
     self.driver = driver
     image = source
+    clock = { DispatchTime.now().uptimeNanoseconds }
   }
   func monotonicNow() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
   func resolve(_ b: PresentBinding, local: UInt64, surface: Bool) -> PresentResource? {
@@ -39,7 +44,7 @@ final class Offscreen: PresentHost {
     guard pinned && lease == 1 else { return .notSubmitted }
     if failIndeterminate { return .indeterminate }
     if forceNotSubmitted { return .notSubmitted }
-    let result = driver.submit(bytes: command.bytes, by: 5) {
+    let result = driver.submit(bytes: command.bytes, by: 5, executionClock: clock) {
       guard self.allowRead && $0 == 73 else { return nil }
       return MosaicMetalSourceGrant(image: 73, client: 5, context: 44, epoch: 7, texture: self.image)
     }
@@ -200,6 +205,45 @@ func failureRecovery(queue: MTLCommandQueue, target: any MTLTexture, console: Gu
     try check(vmm.receive(live) == .submitted && host.pinned, "live deadline must be accepted")
     try check(vmm.close(), "deadline: drain")
     console.note("Deadline refusal passed: expired command pinned nothing, live command accepted.")
+  }
+
+  // Execution-deadline enforcement end to end: a command whose wire deadline
+  // is live when the channel admits it can still reach the device after the
+  // deadline has arrived. The trusted execution clock is sampled before
+  // encoder creation and again immediately before commit; a clock that is
+  // inside the deadline at the first sample and exactly at the deadline at
+  // the pre-commit resample makes the submission a definite non-execution:
+  // nothing is committed, no command stays in flight, the surface pixels are
+  // untouched and the pin is released atomically with the refusal.
+  do {
+    let (host, vmm) = try channel()
+    let now = host.monotonicNow()
+    let deadline = now + 5_000_000_000
+    var sample = 0
+    host.clock = {
+      sample += 1
+      return sample == 1 ? now : deadline
+    }
+    let wire = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: deadline, color: 0xff80_4020)
+    let region = MTLRegionMake2D(0, 0, 64, 48)
+    var before = [UInt8](repeating: 0, count: 12_288)
+    before.withUnsafeMutableBytes {
+      target.getBytes($0.baseAddress!, bytesPerRow: 256, from: region, mipmapLevel: 0)
+    }
+    try check(
+      vmm.receive(wire) == .rejected && !host.pinned,
+      "execution at the deadline must not be admitted")
+    try check(sample >= 2, "the execution clock must be resampled before commit")
+    try check(host.driver.poll() == nil, "refused execution must leave no command in flight")
+    var after = [UInt8](repeating: 1, count: 12_288)
+    after.withUnsafeMutableBytes {
+      target.getBytes($0.baseAddress!, bytesPerRow: 256, from: region, mipmapLevel: 0)
+    }
+    try check(after == before, "refused execution must not touch the surface")
+    try check(vmm.close(), "execution-deadline: drain")
+    console.note(
+      "Execution-deadline enforcement passed: pre-commit resample at the deadline committed nothing, surface untouched.")
   }
 
   // A trusted GPU failure event fails the channel once, in order, with the
