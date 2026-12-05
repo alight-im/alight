@@ -155,7 +155,7 @@ final class Rig {
     function = try XCTUnwrap(
       UsbBluetoothFunction.first(device: info.descriptor, configuration: info.configuration))
     host = UsbDeviceRingHost(controller: controller)
-    regionBytes = .allocate(byteCount: configuration.regionBytes, alignment: 4096)
+    regionBytes = .allocate(byteCount: configuration.regionBytes(function: function), alignment: 4096)
     regionBytes.initializeMemory(as: UInt8.self, repeating: 0)
     let region = UsbTransferRegion(regionBytes)
     // As the USB driver gives it: the whole device on the device's node,

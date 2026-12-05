@@ -515,6 +515,9 @@ private func runBlockMqPhase(
     } else {
       _ = q.send("memset \(fixture.data) 512 0")
     }
+    q.write("q", fixture.list, fixture.data)
+    q.write("l", fixture.list + 8, 512)
+    q.write("l", fixture.list + 12, 0)
     let id = try channel.submit(
       BlockCommand(op: op, lba: fixture.lba, blocks: 1, qos: .interactive, queue: lane),
       key: key, payload: BlockPayload(list: fixture.list, vectors: 1))

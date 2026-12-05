@@ -56,19 +56,36 @@ specifications leave open.
 
 `tests/UsbBluetoothTests`: the wire, descriptor parsing, the driver against
 the simulated controller on a simulated xHCI controller, the node driver,
-and `ScaleTests`, the benchmarks: a data packet through the controller and
+`VoiceTests` (the settings, selection and refusal, voice both ways and
+across a suspend, whole-packet frames, loss past what the pipe holds) and
+`ScaleTests`, the benchmarks: a data packet through the controller and
 back and a command with its answer cost the same after tens of thousands
 as at the start.
 
     nice -n 10 swift test -j 2 --filter UsbBluetoothTests.DriverTests
 
-## Not written
+## Voice
 
-- Voice over the second interface's isochronous endpoints (SCO and eSCO
-  carried by HCI): synchronous data packets are not a kind of the stream,
-  and the interface stays in its default setting, which has no bandwidth.
-  Voice the controller routes to a codec of its own (PCM, I2S) needs
-  nothing of the transport.
+Synchronous voice (SCO and eSCO) is a kind of the stream
+(`BluetoothPacketKind.synchronous`, the UART transport's indicator 3, in
+the HCI synchronous data packet's 3-byte header form of Part E) and the
+second interface's isochronous endpoints carry it. HCI says nothing about
+bandwidth, so the service chooses it: `selectVoice(setting:)` indexes the
+settings the description names, smallest bandwidth first, and setting
+zero gives the pipe back. The driver switches the interface with
+SET_INTERFACE and keeps isochronous transfers of either direction on the
+bus while a setting is active. The pipe is a byte stream like the bulk
+one, but a frame carries whole packets only — one that does not fit waits
+whole for a later frame — and a lane with nothing to send carries empty
+frames, so the controller never hears a gap. Synchronous data has no
+flow control: what arrives beyond what the pipe holds is lost as it
+arrives and reported, and what a failure or a suspend took off the bus is
+lost rather than sent after the gap. Voice the controller routes to a
+codec of its own (PCM, I2S) needs nothing of the transport, and a
+controller inside a composite device whose node does not reach the voice
+interface is driven without voice, as one that has none.
+
+## Not written
 - Vendor bring-up: controllers that need firmware or a patch loaded before
   they answer HCI (most combined Wi-Fi and Bluetooth radios) need a
   vendor's driver, which outranks this one by its match score.

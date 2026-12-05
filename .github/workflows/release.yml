@@ -89,7 +89,9 @@ name: Release
 #   making the artifact irreproducible elsewhere. Linker-generated
 #   nondeterminism is removed at its source: debug symbols carrying object
 #   paths are stripped at link time, and macOS links omit the otherwise
-#   random LC_UUID;
+#   random LC_UUID. Symbolic links, submodules and other non-regular objects
+#   are refused before either export is extracted, so the build cannot read
+#   runner state or source bytes the tagged commit does not carry;
 # - checkout and artifact transfer use the current Node action generation,
 #   matching ci.yml, so GitHub's retirement of an older action runtime cannot
 #   fail publication before the first build or strand verified binaries at

@@ -398,6 +398,15 @@ process_thread:
 fail_mismatch:
     lea mismatch_message(%rip), %rsi
     call write_serial
+    mov phase(%rip), %eax
+    cmp $9, %eax
+    ja 1f
+    add $'0', %al
+    jmp 2f
+1:  mov $'?', %al
+2:  mov %al, phase_digit(%rip)
+    lea phase_message(%rip), %rsi
+    call write_serial
     mov $0x11, %eax                 /* isa-debug-exit, status 35 */
     mov $0xf4, %dx
     out %eax, (%dx)
@@ -497,6 +506,10 @@ mismatch_message: .asciz "X64-CONTEXT-SWITCH-MISMATCH\n"
 harness_message: .asciz "X64-CONTEXT-SWITCH-HARNESS-FAILED\n"
 
 .section .data,"aw",@progbits
+.balign 8
+phase_message: .ascii "X64-CONTEXT-SWITCH-PHASE-"
+phase_digit: .byte '0'
+    .byte 10, 0
 .balign 8
 gdt:
     .quad 0

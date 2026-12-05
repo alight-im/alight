@@ -12,6 +12,10 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
     /// The controller is one function of a composite device, behind
     /// another interface; commands are then addressed to its interface.
     public var composite = false
+    /// An Interface Association Descriptor collects the controller and
+    /// its voice interface, as composite devices that carry them
+    /// together describe them.
+    public var association = false
     /// Whether the voice interface follows, with its isochronous settings.
     public var voice = true
     /// Whether the configuration advertises remote wakeup.
@@ -83,6 +87,15 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
   private var events = Pipe()
   private var data = Pipe()
   private var partial: [UInt8] = []
+  /// The voice pipe, a byte stream either way like the bulk one.
+  private var voice = Pipe()
+  private var voiceOutPartial: [UInt8] = []
+  /// Synchronous packets the host sent, whole, in order.
+  public private(set) var voiceTaken: [[UInt8]] = []
+  /// Voice bytes the host sent that were no whole packet yet when the
+  /// pipe was looked at; a controller hears sound, not packets, so it
+  /// only records what the transport's rules say of the stream.
+  public private(set) var voiceOutBytes = 0
 
   public init(_ options: Options = Options()) {
     self.options = options
@@ -97,6 +110,10 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
       number = 1
     }
     interface = number
+    // The association covers the controller and the voice interface.
+    let association: [UInt8] =
+      options.association && options.voice
+      ? [8, 0x0b, number, 2, 0xe0, 1, 1, 0] : []
     interfaces.append(
       SimulatedInterface(
         number: number, alternate: 0, classCode: 0xe0, subclass: 1, interfaceProtocol: 1,
@@ -104,20 +121,25 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
           SimulatedEndpoint(address: 0x81, attributes: 3, maxPacket: options.eventPacket, interval: 1),
           SimulatedEndpoint(address: 0x82, attributes: 2, maxPacket: options.dataPacket, interval: 0),
           SimulatedEndpoint(address: 0x02, attributes: 2, maxPacket: options.dataPacket, interval: 0),
-        ], extra: []))
+        ], extra: association))
     if options.voice {
-      // The second interface, without bandwidth in its default setting.
+      // The second interface, without bandwidth in its default setting,
+      // then the specification's settings: one, two or three channels of
+      // the voice encodings, 9 to 63 bytes an interval either way.
       interfaces.append(
         SimulatedInterface(
           number: number + 1, alternate: 0, classCode: 0xe0, subclass: 1, interfaceProtocol: 1,
           endpoints: [], extra: []))
-      interfaces.append(
-        SimulatedInterface(
-          number: number + 1, alternate: 1, classCode: 0xe0, subclass: 1, interfaceProtocol: 1,
-          endpoints: [
-            SimulatedEndpoint(address: 0x83, attributes: 1, maxPacket: 9, interval: 1),
-            SimulatedEndpoint(address: 0x03, attributes: 1, maxPacket: 9, interval: 1),
-          ], extra: []))
+      for (alternate, size) in [(UInt8(1), UInt16(9)), (2, 17), (3, 25), (4, 33), (5, 49), (6, 63)] {
+        interfaces.append(
+          SimulatedInterface(
+            number: number + 1, alternate: alternate, classCode: 0xe0, subclass: 1,
+            interfaceProtocol: 1,
+            endpoints: [
+              SimulatedEndpoint(address: 0x83, attributes: 1, maxPacket: size, interval: 1),
+              SimulatedEndpoint(address: 0x03, attributes: 1, maxPacket: size, interval: 1),
+            ], extra: []))
+      }
     }
     super.init(speed: .full, configurations: [
       SimulatedConfiguration(
@@ -159,8 +181,21 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
     events.clear()
     data.clear()
     partial = []
+    voice.clear()
+    voiceOutPartial = []
     loopback = false
   }
+
+  /// The voice interface's setting changed: bytes in flight belong to the
+  /// old bandwidth and are gone with it.
+  public override func interfaceChanged(_ interface: UInt8, alternate: UInt8) {
+    voiceOutPartial = []
+  }
+
+  /// The controller has a synchronous packet for the host, header included.
+  public func deliver(synchronous packet: [UInt8]) { voice.add(packet) }
+  public var voiceBytesWaiting: Int { voice.waiting }
+
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
     guard setup.requestType & 0x60 == 0x20 else { return nil }
@@ -248,6 +283,45 @@ public final class SimulatedBluetoothController: SimulatedUsbDevice {
       }
     }
     return .ack
+  }
+
+  public override func isochronousInput(endpoint: UInt8, length: Int) -> [UInt8]? {
+    guard endpoint == 0x83 else {
+      noteProtocolError("isochronous input asked of an endpoint that is not the voice pipe")
+      return nil
+    }
+    // An interval carries what the pipe has, up to what the host asked:
+    // the stream's bytes, a packet perhaps cut where the frame ends.
+    let count = min(length, voice.waiting)
+    guard count > 0 else { return [] }
+    let bytes = Array(voice.bytes[voice.head..<voice.head + count])
+    voice.head += count
+    voice.compact()
+    return bytes
+  }
+
+  public override func isochronousOutput(endpoint: UInt8, data bytes: [UInt8]) {
+    guard endpoint == 0x03 else {
+      if !bytes.isEmpty {
+        noteProtocolError("isochronous output sent to an endpoint that is not the voice pipe")
+      }
+      return
+    }
+    voiceOutBytes += bytes.count
+    voiceOutPartial += bytes
+    // The pipe is a stream: packets end where their headers say.
+    while voiceOutPartial.count >= 3 {
+      let length = 3 + Int(voiceOutPartial[2])
+      guard voiceOutPartial.count >= length else { break }
+      let packet = Array(voiceOutPartial[..<length])
+      voiceOutPartial.removeFirst(length)
+      voiceTaken.append(packet)
+      if loopback {
+        deliver(synchronous: packet)
+        // Number Of Completed Packets, as for the data pipe.
+        deliver(event: [0x13, 5, 1, packet[0], packet[1] & 0x0f, 1, 0])
+      }
+    }
   }
 
   public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {

@@ -88,6 +88,7 @@ final class BlockMultiChannel {
   private let bindings: UnsafeMutableBufferPointer<BlockPortSlot>
   private var scheduler: PortBlockQueue, user: TestClient
   private var payloads: [UInt64: BlockPayload] = [:]
+  private var outstanding = 0
   var epoch: UInt64 { scheduler.epoch }
   var notifications: Int { user.notifications }
 
@@ -111,6 +112,7 @@ final class BlockMultiChannel {
     let id = scheduler.submit(command, object: 2, key: key, port: 1, ports: &user)
     guard id != 0 else { throw Failure("Multi-queue block request was not accepted") }
     payloads[id] = payload
+    outstanding += 1
     return id
   }
 
@@ -136,14 +138,31 @@ final class BlockMultiChannel {
     guard done.queue < UInt32(lanes.count) else { throw Failure("Completion names no ring lane") }
     let lane = lanes[Int(done.queue)]
     var record = RingRecord()
-    guard case .transferred = lane.replies.push(done.record()),
-      case .transferred = lane.client.pop(into: &record),
-      scheduler.receive(queue: done.queue, record: record) == id,
-      scheduler.release(id: id, at: 77, ports: &user, retireBuffers: retire),
-      let packet = user.port.take(), packet.kind == 3, packet.key == key, packet.error == 0,
-      packet.result0 == bytes,
-      user.references == 0
-    else { throw Failure("Multi-queue block completion did not reach client port") }
+    guard case .transferred = lane.replies.push(done.record()) else {
+      throw Failure("Completion ring refused queue \(done.queue) operation \(id)")
+    }
+    guard case .transferred = lane.client.pop(into: &record) else {
+      throw Failure("Completion ring consumer missed queue \(done.queue) operation \(id)")
+    }
+    guard scheduler.receive(queue: done.queue, record: record) == id else {
+      throw Failure(
+        "Scheduler rejected queue \(done.queue) completion \(id) status \(done.status)")
+    }
+    guard scheduler.release(id: id, at: 77, ports: &user, retireBuffers: retire) else {
+      throw Failure("Scheduler did not release queue \(done.queue) operation \(id)")
+    }
+    outstanding -= 1
+    guard let packet = user.port.take() else {
+      throw Failure("Completion port has no packet for queue \(done.queue) operation \(id)")
+    }
+    guard packet.kind == 3, packet.key == key, packet.error == 0, packet.result0 == bytes else {
+      throw Failure(
+        "Completion packet mismatch for \(id): kind \(packet.kind) key \(packet.key) error \(packet.error) bytes \(packet.result0)")
+    }
+    guard user.references == outstanding else {
+      throw Failure(
+        "Completion port references for operation \(id): \(user.references), expected \(outstanding)")
+    }
     payloads.removeValue(forKey: id)
   }
 

@@ -234,12 +234,14 @@ public func x64XSaveStorageDisjoint(
   }
 
   /// Switch every eager x87/SSE/AVX/AVX-512 component in one privileged
-  /// transition. Both save images must be zero-initialized before their first
-  /// use: a zero XSTATE_BV makes XRSTOR produce architectural initial state.
-  /// The composition chooses this primitive machine-wide when it exposes AVX
-  /// state wider than AVX2; choosing the baseline primitive for one thread and
-  /// this primitive for another would split the register file. AMX remains
-  /// lazy and is deliberately outside the mask.
+  /// transition. Before an image is first restored it must be zero except for
+  /// the architectural reset MXCSR value `0x1f80` at legacy-image byte 24: a
+  /// zero XSTATE_BV initializes x87, XMM, AVX and AVX-512 component state, but
+  /// standard-form XRSTOR still loads MXCSR from the legacy image. The
+  /// composition chooses this primitive machine-wide when it exposes AVX state
+  /// wider than AVX2; choosing the baseline primitive for one thread and this
+  /// primitive for another would split the register file. AMX remains lazy and
+  /// is deliberately outside the mask.
   @_semantics("tarwin.context.any")
   @unsafe public func switchX64MachineContextAVX512(
     save: UInt64, restore: UInt64,

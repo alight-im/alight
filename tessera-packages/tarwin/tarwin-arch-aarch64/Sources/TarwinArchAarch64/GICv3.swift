@@ -101,6 +101,7 @@ public enum ArmGICDistributorOffset: UInt64, Sendable {
   case extendedActiveClear = 0x1c00
   case extendedPriority = 0x2000
   case extendedConfiguration = 0x3000
+  case extendedGroupModifier = 0x3400
   case router = 0x6000
   case extendedRouter = 0x8000
   case peripheralID2 = 0xffe8

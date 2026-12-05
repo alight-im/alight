@@ -14,7 +14,7 @@ final class FunctionTests: XCTestCase {
     XCTAssertTrue(rig.function.dataIn.isInput)
     XCTAssertEqual(rig.function.dataOut.transferType, .bulk)
     XCTAssertFalse(rig.function.dataOut.isInput)
-    XCTAssertEqual(rig.function.interfaces, [rig.adapter.interface])
+    XCTAssertEqual(rig.function.interfaces, [rig.adapter.interface, rig.adapter.interface + 1])
   }
 
   func testAControllerInsideACompositeDeviceTakesCommandsOnItsInterface() throws {

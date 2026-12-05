@@ -131,6 +131,54 @@ final class HostedSchedulingTests: XCTestCase {
     XCTAssertEqual(machine.schedulerIdleStates(cpu: 4, power: [9])?.count, 1, "a CPU with no table")
   }
 
+  /// The scheduler machine conformance carries section 12.10's lazy-unit
+  /// mask into the hosted frame machine: first use is admitted once, a switch
+  /// saves exactly that unit, and switching back restores its state without a
+  /// second trap.
+  func testSchedulerMachineBoundaryCarriesLazyExtendedUnits() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: start)))
+    let queues = HostedRunQueues(machine: machine)
+    XCTAssertTrue(machine.createThreadFrame(1))
+    XCTAssertTrue(machine.createThreadFrame(2))
+
+    machine.run(cpu: 0) {
+      XCTAssertTrue(queues.hearts[0].create(id: 1, qos: SchedClass.normal))
+      XCTAssertEqual(queues.hearts[0].wake(1, now: machine.counter()), .leftIdle(to: 1))
+      XCTAssertTrue(queues.hearts[0].create(id: 2, qos: SchedClass.normal))
+      var trap: SchedulerExtendedVectorTrap?
+      machine.useExtendedUnit(.sve, firstUse: { _, thread in
+        trap = queues.hearts[0].extendedVectorFirstUse(
+          .sve, thread: thread, now: machine.counter())
+      }) { words in
+        words[3] = 0xABCD
+      }
+      XCTAssertEqual(trap, .enabled)
+      XCTAssertEqual(queues.hearts[0].extendedVectorSaveMask(of: 1), ExtendedVectorUnit.sve.bit)
+      XCTAssertEqual(machine.enabledExtendedUnits, HostedExtendedUnit.sve.bit)
+
+      // The same boundary protects user vector state around kernel
+      // floating-point work: the kernel may use the live unit inside the
+      // bracket, but the user's exact contents return at the outermost leave.
+      XCTAssertTrue(queues.hearts[0].enterKernelFloatingPoint())
+      _ = machine.useExtendedUnit(.sve) { words in words[3] = 0xDEAD }
+      XCTAssertNotNil(queues.hearts[0].leaveKernelFloatingPoint(now: machine.counter()))
+      XCTAssertEqual(machine.useExtendedUnit(.sve) { $0[3] }, 0xABCD)
+
+      XCTAssertEqual(queues.hearts[0].wake(2, now: machine.counter()), .unchanged(thread: 1))
+      XCTAssertEqual(
+        queues.hearts[0].blockRunning(now: machine.counter()), .switched(from: 1, to: 2))
+      XCTAssertEqual(machine.savedExtendedState(.sve, ofThread: 1)?[3], 0xABCD)
+      XCTAssertEqual(machine.enabledExtendedUnits, 0, "thread 2 never used the unit")
+
+      XCTAssertEqual(
+        queues.hearts[0].wake(1, now: machine.counter()), .switched(from: 2, to: 1))
+      XCTAssertEqual(machine.enabledExtendedUnits, HostedExtendedUnit.sve.bit)
+      XCTAssertEqual(machine.useExtendedUnit(.sve) { $0[3] }, 0xABCD)
+      XCTAssertEqual(machine.extendedUnitTrapCount, 1, "restoration is not another first use")
+      XCTAssertEqual(machine.frameFaultCount, 0)
+    }
+  }
+
   func testTheGovernorsChoiceChangesTheClustersFrequency() throws {
     let machine = try clusteredMachine()
     let queues = HostedRunQueues(machine: machine)

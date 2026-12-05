@@ -4,9 +4,16 @@ import XCTest
 private final class NetworkBackend: VirtioNetworkBackend, @unchecked Sendable {
   var packets: [(Int, VirtioNetworkTxPacket)] = []
   var frames: [(Int, [UInt8])] { packets.map { ($0.0, $0.1.frame) } }
+  var attempts: [(Int, VirtioNetworkTxPacket)] = []
+  var answers: [VirtioNetworkTransmitAnswer] = []
   var link: [Bool] = []
-  func transmitNetworkPacket(_ packet: VirtioNetworkTxPacket, queuePair: Int) {
-    packets.append((queuePair, packet))
+  func transmitNetworkPacket(_ packet: VirtioNetworkTxPacket, queuePair: Int)
+    -> VirtioNetworkTransmitAnswer
+  {
+    attempts.append((queuePair, packet))
+    let answer = answers.isEmpty ? .completed : answers.removeFirst()
+    if answer == .completed { packets.append((queuePair, packet)) }
+    return answer
   }
   func networkLinkStatusDidChange(up: Bool) { link.append(up) }
 }
@@ -239,11 +246,99 @@ final class NetworkTests: XCTestCase {
     header[0] = 1
     header[6] = 14; header[8] = 10
     try publish(memory, layout: layout, readable: header + frame)
-    _ = try XCTUnwrap(device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend))
+    _ = try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
     XCTAssertEqual(backend.frames.count, 1)
     XCTAssertEqual(backend.frames[0].0, 0)
     XCTAssertNotEqual(backend.frames[0].1[24...25], ArraySlice([0, 0]))
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
+  }
+
+  func testTransmitWaitRetainsExactPacketAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device()
+    let firstFrame = frame()
+    var secondFrame = frame()
+    secondFrame[14] = 0xa5
+    let header = [UInt8](repeating: 0, count: 12)
+    let first = header + firstFrame
+    let second = header + secondFrame
+    try memory.writeBytes(at: 0x4000, bytes: first)
+    try memory.writeBytes(at: 0x4100, bytes: second)
+    try descriptor(memory, index: 0, address: 0x4000, length: UInt32(first.count), flags: 0)
+    try descriptor(memory, index: 1, address: 0x4100, length: UInt32(second.count), flags: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 1)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
+
+    backend.answers = [.wait]
+    let initial = try device.processTransmit(
+      queuePair: 0, layout: layout, memory: memory, backend: backend)
+    XCTAssertEqual(initial, .waiting)
+    XCTAssertEqual(backend.attempts.count, 1)
+    XCTAssertTrue(backend.packets.isEmpty)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    // Even if the driver wrongly mutates the still-uncompleted memory, the
+    // retry is the exact packet snapshot the link already refused.
+    try memory.writeBytes(
+      at: 0x4000 + 12, bytes: [UInt8](repeating: 0xff, count: firstFrame.count))
+    let retried = try device.processTransmit(
+      queuePair: 0, layout: layout, memory: memory, backend: backend)
+    XCTAssertEqual(retried, .completed(interrupt: true))
+    XCTAssertEqual(backend.attempts.count, 2)
+    XCTAssertEqual(backend.attempts[0].1, backend.attempts[1].1)
+    XCTAssertEqual(backend.packets.count, 1)
+    XCTAssertEqual(backend.packets[0].1.frame, firstFrame)
+
+    // Only after the retained head completes may the younger chain move.
+    let younger = try device.processTransmit(
+      queuePair: 0, layout: layout, memory: memory, backend: backend)
+    XCTAssertEqual(younger, .completed(interrupt: true))
+    XCTAssertEqual(backend.frames.map { $0.1 }, [firstFrame, secondFrame])
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 2)
+  }
+
+  func testTransmitResetCancelsRetainedHostWait() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device()
+    try publish(memory, layout: layout, readable: [UInt8](repeating: 0, count: 12) + frame())
+    backend.answers = [.wait]
+
+    let initial = try device.processTransmit(
+      queuePair: 0, layout: layout, memory: memory, backend: backend)
+    XCTAssertEqual(initial, .waiting)
+    try device.writeStatus(0)
+
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+    XCTAssertEqual(backend.attempts.count, 1)
+    XCTAssertTrue(backend.packets.isEmpty)
+    XCTAssertEqual(device.transmitQueues[0].nextAvailableIndex, 0)
+  }
+
+  func testMalformedTransmitBreaksQueueUntilReset() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device()
+    try publish(memory, layout: layout, readable: [UInt8](repeating: 0, count: 12), writable: 1)
+
+    XCTAssertThrowsError(
+      try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .transmitContainsWritableBuffer)
+    }
+    XCTAssertTrue(device.transmitQueues[0].broken)
+    XCTAssertThrowsError(
+      try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? SplitVirtqueueError, .descriptorLoop)
+    }
+    try device.writeStatus(0)
+    XCTAssertFalse(device.transmitQueues[0].broken)
   }
 
   func testHostTso4PublishesWholeSuperframeAndParsedHeaderLength() throws {
@@ -258,8 +353,7 @@ final class NetworkTests: XCTestCase {
       gso: 1, headerLength: 40, segmentSize: 100, checksumStart: 34)
     try publish(memory, layout: layout, readable: header + frame)
 
-    _ = try XCTUnwrap(
-      device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend))
+    _ = try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
 
     let packet = try XCTUnwrap(backend.packets.first?.1)
     XCTAssertEqual(packet.frame, frame)
@@ -300,8 +394,7 @@ final class NetworkTests: XCTestCase {
       gso: 0x84, headerLength: 82, segmentSize: 120, checksumStart: 62)
     try publish(memory, layout: layout, readable: header + frame)
 
-    _ = try XCTUnwrap(
-      device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend))
+    _ = try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
 
     let packet = try XCTUnwrap(backend.packets.first?.1)
     XCTAssertEqual(packet.gsoType, 0x84)
