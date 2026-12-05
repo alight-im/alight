@@ -275,6 +275,23 @@ final class Blake3Tests: XCTestCase {
     XCTAssertNil(outside)
   }
 
+  func testHugeMalformedChunkGeometryIsRefusedInBoundedWork() {
+    // A caller-supplied chunk count with the high bit set is malformed shape.
+    // It must take the same bounded refusal path as any other wrong geometry,
+    // never send the tree-split calculation into an overflowing power probe.
+    let bytes = patternBytes(1024)
+    var identifier = InlineArray<32, UInt8>(repeating: 0)
+    let proof = Blake3ChunkProof()
+    bytes.withUnsafeBytes { chunk in
+      withUnsafeBytes(of: &identifier) { id in
+        XCTAssertFalse(
+          blake3VerifyChunk(
+            chunkBytes: chunk, chunkIndex: 0, chunkCount: UInt64.max,
+            proof: proof, buildIdentifier: id))
+      }
+    }
+  }
+
   // MARK: - Page-in composition
 
   func testPageVerificationComposesWithCodeImagePager() {
@@ -380,6 +397,141 @@ final class Blake3Tests: XCTestCase {
             chunkIndex: 1, chunkCount: chunkCount,
             proof: proofs[1], buildIdentifier: id))
       }
+    }
+  }
+
+  // MARK: - Loader-kept chaining-value tables
+
+  private func zeroCV() -> Blake3CV {
+    Blake3CV(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
+  }
+
+  private func fillChainTable(backing: inout [Blake3CV], bytes: [UInt8]) -> Bool {
+    backing.withUnsafeMutableBufferPointer { output in
+      bytes.withUnsafeBytes { image in
+        blake3FillChainTable(
+          into: output, imageLength: UInt64(bytes.count), byteAt: { image[Int($0)] })
+      }
+    }
+  }
+
+  func testChainTableGeometryIsExact() {
+    XCTAssertEqual(blake3ChainTableNodeCount(forChunkCount: 1), 1)
+    XCTAssertEqual(blake3ChainTableNodeCount(forChunkCount: 2), 3)
+    XCTAssertEqual(blake3ChainTableNodeCount(forChunkCount: 3), 5)
+    XCTAssertEqual(blake3ChainTableNodeCount(forChunkCount: 1 << 54), (UInt64(1) << 55) - 1)
+    XCTAssertNil(blake3ChainTableNodeCount(forChunkCount: 0))
+    XCTAssertNil(blake3ChainTableNodeCount(forChunkCount: (UInt64(1) << 54) + 1))
+
+    var one = [zeroCV()]
+    let emptyTable = one.withUnsafeBufferPointer { Blake3ChainTable(nodes: $0, imageChunkCount: 0) }
+    XCTAssertNil(emptyTable)
+    let wrongCount = one.withUnsafeBufferPointer { Blake3ChainTable(nodes: $0, imageChunkCount: 2) }
+    XCTAssertNil(wrongCount)
+    let oneChunk = one.withUnsafeBufferPointer { Blake3ChainTable(nodes: $0, imageChunkCount: 1) }
+    XCTAssertNotNil(oneChunk)
+  }
+
+  func testChainTableProofsMatchReferenceExtractionWithoutImageBytes() {
+    for length in [0, 1, 1024, 1025, 2048, 3073, 4096, 5120, 10240] {
+      let bytes = patternBytes(length)
+      let chunkCount = blake3ChunkCount(forImageLength: UInt64(length))
+      guard let nodeCount = blake3ChainTableNodeCount(forChunkCount: chunkCount)
+      else { return XCTFail("chain-table geometry missing") }
+      var backing = [Blake3CV](repeating: zeroCV(), count: Int(nodeCount))
+      let filled = fillChainTable(backing: &backing, bytes: bytes)
+      XCTAssertTrue(filled, "length \(length)")
+      let reference = proveAll(bytes, chunkCount: chunkCount)
+      backing.withUnsafeBufferPointer { nodes in
+        guard let table = Blake3ChainTable(nodes: nodes, imageChunkCount: chunkCount)
+        else {
+          XCTFail("filled table rejected for length \(length)")
+          return
+        }
+        for index in 0..<chunkCount {
+          XCTAssertEqual(
+            table.proof(forChunk: index), reference[Int(index)],
+            "length \(length) chunk \(index)")
+        }
+        XCTAssertNil(table.proof(forChunk: chunkCount))
+        XCTAssertNil(table.chainingValue(firstChunk: chunkCount, chunkCount: 1))
+        XCTAssertNil(table.chainingValue(firstChunk: 0, chunkCount: 0))
+        XCTAssertNotNil(table.chainingValue(firstChunk: 0, chunkCount: chunkCount))
+      }
+    }
+  }
+
+  func testChainTableProofsVerifyAndTrackStorageTampering() {
+    let length = 4097
+    let bytes = patternBytes(length)
+    let chunkCount = blake3ChunkCount(forImageLength: UInt64(length))
+    guard let nodeCount = blake3ChainTableNodeCount(forChunkCount: chunkCount),
+      let identifier = bytes.withUnsafeBytes({ blake3Digest(of: $0) })
+    else { return XCTFail("chain-table setup missing") }
+    var backing = [Blake3CV](repeating: zeroCV(), count: Int(nodeCount))
+    XCTAssertTrue(fillChainTable(backing: &backing, bytes: bytes))
+    backing.withUnsafeBufferPointer { nodes in
+      guard let table = Blake3ChainTable(nodes: nodes, imageChunkCount: chunkCount)
+      else { return XCTFail("filled table rejected") }
+      identifier.withUnsafeBytes { id in
+        var intact = Array(chunkBytes(bytes, 2))
+        XCTAssertTrue(
+          intact.withUnsafeMutableBytes { chunk in
+            blake3VerifyChunk(
+              chunkBytes: .init(start: chunk.baseAddress, count: chunk.count),
+              chunkIndex: 2, chunkCount: chunkCount,
+              proof: table.proof(forChunk: 2)!, buildIdentifier: id)
+          })
+        intact[0] ^= 1
+        XCTAssertFalse(
+          intact.withUnsafeMutableBytes { chunk in
+            blake3VerifyChunk(
+              chunkBytes: .init(start: chunk.baseAddress, count: chunk.count),
+              chunkIndex: 2, chunkCount: chunkCount,
+              proof: table.proof(forChunk: 2)!, buildIdentifier: id)
+          })
+      }
+    }
+  }
+
+  func testChainTableRefusesWrongBackingBeforeWriting() {
+    let bytes = patternBytes(2048)
+    var short = [Blake3CV](repeating: zeroCV(), count: 2)
+    let accepted = fillChainTable(backing: &short, bytes: bytes)
+    XCTAssertFalse(accepted)
+    XCTAssertEqual(short, [zeroCV(), zeroCV()])
+  }
+
+  func testChainTableProofExtractionAtScale() {
+    // A 16 MiB image has 16,384 chunks and a 32,767-node table. Proofs are
+    // extracted across the whole image; cost must stay the fixed depth walk
+    // and chaining-value copies, never a rehash proportional to image size.
+    let chunkCount = UInt64(16_384)
+    let length = Int(chunkCount) * 1024
+    let bytes = patternBytes(length)
+    guard let nodeCount = blake3ChainTableNodeCount(forChunkCount: chunkCount)
+    else { return XCTFail("chain-table geometry missing") }
+    var backing = [Blake3CV](repeating: zeroCV(), count: Int(nodeCount))
+    XCTAssertTrue(fillChainTable(backing: &backing, bytes: bytes))
+    backing.withUnsafeBufferPointer { nodes in
+      guard let table = Blake3ChainTable(nodes: nodes, imageChunkCount: chunkCount)
+      else { return XCTFail("filled table rejected") }
+      var best = UInt64.max
+      for _ in 0..<3 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var depthTotal = 0
+        for probe in 0..<20_000 {
+          let index = UInt64((probe * 977) % Int(chunkCount))
+          guard let proof = table.proof(forChunk: index) else {
+            XCTFail("proof missing at scale")
+            return
+          }
+          depthTotal += proof.depth
+        }
+        XCTAssertGreaterThan(depthTotal, 0)
+        best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+      }
+      XCTAssertLessThan(best, 1_000_000_000, "20,000 table proof extractions")
     }
   }
 }

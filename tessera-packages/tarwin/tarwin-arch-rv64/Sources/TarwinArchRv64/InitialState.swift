@@ -23,13 +23,21 @@ public struct RvInitialState {
     return leaf & 1 != 0 && leaf & 2 != 0 && leaf & 4 != 0 && leaf & 8 == 0 && leaf & 16 != 0
   }
 
+  /// The leaf that translates one user page whether the memory composition
+  /// published it as a base page, a replicated Svnapot translation or a
+  /// transparent 2 MiB/1 GiB leaf. RISC-V uses the same R/W/X/U permission
+  /// positions at every leaf level, so the caller validates rights after this
+  /// lookup rather than accidentally requiring base-page backing.
+  @_semantics("tarwin.context.any")
+  private static func userLeaf(tables: borrowing RvUserTranslation, _ va: UInt64) -> UInt64? {
+    if let leaf = tables.leaf(va) { return leaf }
+    if let leaf = tables.largeLeaf(va, level: .page2MiB) { return leaf }
+    return tables.largeLeaf(va, level: .page1GiB)
+  }
+
   @_semantics("tarwin.context.any")
   private static func unmappedUserPage(tables: borrowing RvUserTranslation, _ va: UInt64) -> Bool {
-    let base2MiB = va & ~(RvLargePageLevel.page2MiB.bytes - 1)
-    let base1GiB = va & ~(RvLargePageLevel.page1GiB.bytes - 1)
-    return tables.leaf(va) == nil
-      && tables.largeLeaf(base2MiB, level: .page2MiB) == nil
-      && tables.largeLeaf(base1GiB, level: .page1GiB) == nil
+    userLeaf(tables: tables, va) == nil
   }
 
   /// Supply the verified process entry/RX, installed bootstrap channel name,
@@ -50,12 +58,12 @@ public struct RvInitialState {
     func lowUser(_ address: UInt64) -> Bool { address >= ordinary && address < limit }
     guard bootstrapChannel != 0, entry & 1 == 0, lowUser(entry), imageRX.contains(entry),
       imageRX.lowerBound >= ordinary, imageRX.upperBound <= limit,
-      Self.executableLeaf(tables.leaf(entry & ~(page - 1))),
+      Self.executableLeaf(Self.userLeaf(tables: tables, entry & ~(page - 1))),
       !stack.isEmpty, (stack.lowerBound | stack.upperBound) & (page - 1) == 0,
       stack.lowerBound >= ordinary + guardBytes, stack.upperBound <= limit,
       lowUser(tcb), tcb & 63 == 0, tcb <= limit - 64,
       tcb + 64 <= stack.lowerBound - guardBytes || tcb >= stack.upperBound,
-      Self.writableDataLeaf(tables.leaf(tcb & ~(page - 1))),
+      Self.writableDataLeaf(Self.userLeaf(tables: tables, tcb & ~(page - 1))),
       controlStack.root == tables.physicalRoot,
       controlStack.threadStackBytes == stack.upperBound - stack.lowerBound,
       controlStack.pointer == controlStack.shadow.upperBound
@@ -67,7 +75,7 @@ public struct RvInitialState {
     }
     var va = stack.lowerBound
     while va < stack.upperBound {
-      guard Self.writableDataLeaf(tables.leaf(va)) else { return nil }
+      guard Self.writableDataLeaf(Self.userLeaf(tables: tables, va)) else { return nil }
       va += page
     }
     sepc = entry

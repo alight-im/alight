@@ -274,8 +274,17 @@ final class VirtFaultDirectorTests: XCTestCase {
       }
       XCTAssertEqual(exception.kind, .backingFailure)
       XCTAssertNil(advanced.handoff)
-      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.state, .open)
+      // The dishonest copy never mutated backing, revocation already took the
+      // epoch's one consumer, and cancellation withdraws the mutation: the
+      // epoch is empty, so the ledger closes it exactly as the withdrawal
+      // rule requires rather than stranding a record nothing can complete.
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
       XCTAssertEqual(director.activeTransactions(), 0)
+      // Closing the empty epoch never poisons the backing key: a later fault
+      // on the same backing opens fresh coordination state.
+      guard case .transaction = director.begin(
+        request(access: .write), lookup: mapping(kind: .copyOnWrite))
+      else { return XCTFail("a closed empty epoch must reopen on the next fault") }
     }
   }
 

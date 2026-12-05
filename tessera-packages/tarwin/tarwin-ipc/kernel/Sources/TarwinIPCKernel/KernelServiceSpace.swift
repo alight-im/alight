@@ -53,7 +53,7 @@ public struct KernelServiceWork {
 /// The machine-wide tables of synchronous calls, under the space's lock.
 public struct KernelServiceTables: ~Copyable {
   @_semantics("tarwin.context.any")
-  init(bindings: ServiceBindingTable, parking: ServiceParking, serving: ServiceParking, queued: QueuedServiceWaits) {
+  init(bindings: consuming ServiceBindingTable, parking: consuming ServiceParking, serving: consuming ServiceParking, queued: consuming QueuedServiceWaits) {
     self.bindings = bindings
     self.parking = parking
     self.serving = serving
@@ -76,7 +76,7 @@ public struct KernelServiceLocal<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   var active: ActiveServiceCalls<CPU>
 
   @_semantics("tarwin.context.any")
-  init(waiters: ServiceWaiters<CPU>, active: ActiveServiceCalls<CPU>) {
+  init(waiters: consuming ServiceWaiters<CPU>, active: consuming ActiveServiceCalls<CPU>) {
     self.waiters = waiters
     self.active = active
   }

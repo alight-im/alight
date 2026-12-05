@@ -42,6 +42,7 @@ let package = Package(
         "TarwinMMVirtReclaim",
         .product(name: "TarwinMM", package: "tarwin-mm"),
         .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
+        .product(name: "KCore", package: "kcore"),
       ],
       path: "Tests/TarwinMMVirtTests"),
   ],

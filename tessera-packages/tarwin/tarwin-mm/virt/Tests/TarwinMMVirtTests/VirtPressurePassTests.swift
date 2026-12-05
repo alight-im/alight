@@ -23,6 +23,7 @@ private final class PressurePassHarness {
   static let pageSize = 4096
   static let swapSlotCount = 8
   static let swapStride = 4096
+  static let maximumPoolShards = 3
 
   let objectRecords = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: objectCount)
   let entryRecords = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(
@@ -32,13 +33,19 @@ private final class PressurePassHarness {
     byteCount: frameCount * pageSize, alignment: pageSize)
   let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
 
-  // A compressed segment is exactly one wired base page of storage, and its
-  // frame granularity is the shard size itself: a 4096-byte memory owner
-  // composes with 4096-byte segments exactly as the kernel's pool does,
-  // because the segment's store contract measures logical frames in units
-  // of its own shard storage.
-  let poolBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
-  let compressedSlots = UnsafeMutableBufferPointer<CompressedSlot>.allocate(capacity: 64)
+  // A compressed segment's frame granularity is the shard size itself: a
+  // 4096-byte memory owner composes with 4096-byte shards exactly as the
+  // kernel's pool does, because the segment's store contract measures logical
+  // frames in units of its own shard storage. The normal fixture keeps one
+  // shard, while evacuation tests provision the same production segment as
+  // fixed multi-shard geometry.
+  let poolBytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: maximumPoolShards * pageSize, alignment: 16)
+  let compressedSlots = UnsafeMutableBufferPointer<CompressedSlot>.allocate(
+    capacity: maximumPoolShards * 64)
+  let shardRecords = UnsafeMutableBufferPointer<CompressedSegmentShard>.allocate(
+    capacity: maximumPoolShards)
+  let shardPositions = UnsafeMutableBufferPointer<Int>.allocate(capacity: maximumPoolShards)
   let directoryRecords = UnsafeMutableBufferPointer<SegmentRecord>.allocate(capacity: 1)
   let swapSlots = UnsafeMutableBufferPointer<SwapSlot>.allocate(capacity: swapSlotCount)
   let swapImage = UnsafeMutableRawBufferPointer.allocate(
@@ -77,7 +84,9 @@ private final class PressurePassHarness {
     _read { yield compositionPointer.pointee.objects }
   }
 
-  init?() {
+  init?(poolShardCount: Int = 1) {
+    guard poolShardCount > 0, poolShardCount <= PressurePassHarness.maximumPoolShards
+    else { return nil }
     objectRecords.initialize(repeating: MemoryObjectRecord())
     entryRecords.initialize(repeating: MemoryObjectPage())
     pageRecords.initialize(repeating: MemoryPageSlot())
@@ -85,6 +94,8 @@ private final class PressurePassHarness {
     memoryIndex.initialize(to: MemoryObjectSpaceIndex())
     poolBytes.initializeMemory(as: UInt8.self, repeating: 0)
     compressedSlots.initialize(repeating: CompressedSlot())
+    shardRecords.initialize(repeating: CompressedSegmentShard())
+    shardPositions.initialize(repeating: 0)
     directoryRecords.initialize(repeating: SegmentRecord())
     swapSlots.initialize(repeating: SwapSlot())
     swapImage.initializeMemory(as: UInt8.self, repeating: 0)
@@ -104,22 +115,41 @@ private final class PressurePassHarness {
     internalObjects.initialize(repeating: MemoryComposition.InternalObject())
 
     let poolStorage = UnsafeMutableBufferPointer(
-      start: poolBytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: poolBytes.count)
+      start: poolBytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
+      count: poolShardCount * PressurePassHarness.pageSize)
+    let poolSlotStorage = UnsafeMutableBufferPointer(
+      start: compressedSlots.baseAddress, count: poolShardCount * 64)
+    let poolShardRecords = UnsafeMutableBufferPointer(
+      start: shardRecords.baseAddress, count: poolShardCount)
+    let poolShardPositions = UnsafeMutableBufferPointer(
+      start: shardPositions.baseAddress, count: poolShardCount)
     guard let space = MemoryObjectSpace(
       objects: objectRecords, entries: entryRecords, pages: pageRecords,
       bytes: memoryBytes, index: memoryIndex,
       pageCapacity: PressurePassHarness.pageCapacity, pageSize: PressurePassHarness.pageSize),
-      let pool = CompressedSegment(identity: 3101, storage: poolStorage, slots: compressedSlots),
       let key = BootSwapKey(key: keyBytes),
       let table = PageMatchTable(tableEntries)
     else { return nil }
-    poolPointer.initialize(to: consume pool)
+    if poolShardCount == 1 {
+      guard let pool = CompressedSegment(
+        identity: 3101, storage: poolStorage, slots: poolSlotStorage)
+      else { return nil }
+      poolPointer.initialize(to: consume pool)
+    } else {
+      guard let pool = CompressedSegment(
+        identity: 3101, storage: poolStorage, slots: poolSlotStorage,
+        shards: poolShardRecords, shardPositions: poolShardPositions)
+      else { return nil }
+      poolPointer.initialize(to: consume pool)
+    }
     ledgerPointer.initialize(to: SwapLedger(slots: swapSlots))
     keyPointer.initialize(to: consume key)
     tablePointer.initialize(to: table)
     workspacePointer.initialize(to: ZstdWorkspace())
     var directory = CompressedPoolDirectory(records: directoryRecords)
-    guard let segment = directory.register(capacity: UInt32(poolBytes.count)) else { return nil }
+    guard let segment = directory.register(
+      capacity: UInt32(poolShardCount * PressurePassHarness.pageSize))
+    else { return nil }
     poolSegment = segment
     directoryPointer.initialize(to: consume directory)
 
@@ -198,6 +228,10 @@ private final class PressurePassHarness {
     swapSlots.deallocate()
     directoryRecords.deinitialize()
     directoryRecords.deallocate()
+    shardPositions.deinitialize()
+    shardPositions.deallocate()
+    shardRecords.deinitialize()
+    shardRecords.deallocate()
     compressedSlots.deinitialize()
     compressedSlots.deallocate()
     poolBytes.deallocate()
@@ -568,6 +602,78 @@ final class VirtPressurePassTests: XCTestCase {
     let expectedAge = ageBefore0 / 2
     XCTAssertEqual(harness.poolPointer.pointee.accessAge(replacement0), expectedAge)
     XCTAssertEqual(harness.poolPointer.pointee.accessAge(replacement1), expectedAge)
+  }
+
+  /// Background shard evacuation shares the unified maintenance turn: one
+  /// aging epoch leaves the hot noise blocks below the recompression threshold,
+  /// so recompression proves its victim class empty and the unused fixed
+  /// quantum begins packing the fragmented victim shard. A one-block quantum
+  /// continues on the next non-aging turn against exactly the same victim, and
+  /// compressed identities remain valid without any backing retargeting.
+  func testPressureMaintenanceEvacuatesFragmentedShardInSharedQuantum() {
+    guard let harness = PressurePassHarness(poolShardCount: 3), let marks = passWatermarks()
+    else { return XCTFail("fixture") }
+
+    let frame = makeEvacuationNoiseFrame(seed: 41)
+    var references: [CompressedPage] = []
+    for _ in 0..<12 {
+      guard let stored = harness.poolPointer.pointee.store(
+        frame, tagged: false, table: &harness.tablePointer.pointee)
+      else { return XCTFail("store compressed noise") }
+      references.append(stored)
+    }
+    let victimOccupants = references.filter {
+      harness.poolPointer.pointee.storageShard(of: $0) == 0
+    }
+    guard victimOccupants.count >= 2 else {
+      return XCTFail("fixed geometry did not populate victim shard")
+    }
+    let keptVictimOccupants = Array(victimOccupants.prefix(2))
+    for reference in victimOccupants.dropFirst(2) {
+      XCTAssertTrue(harness.poolPointer.pointee.discard(reference))
+    }
+    XCTAssertTrue(
+      noteCompressedSegmentAccounting(
+        directory: &harness.directoryPointer.pointee,
+        segmentIndex: harness.poolSegment,
+        segment: harness.poolPointer.pointee))
+
+    var state = VirtPressureMaintenanceState()
+    let first = harness.runMaintenancePass(
+      state: &state, freePages: 10, watermarks: marks,
+      freePagesAfter: 10, recompressionBlocks: 1)
+
+    XCTAssertTrue(first.reclaim.ranAgingEpoch)
+    XCTAssertEqual(first.reclaim.plan.goal, 0)
+    XCTAssertEqual(first.recompression?.cause, .agingEpoch)
+    XCTAssertEqual(first.recompression?.pass.attempted, 0)
+    XCTAssertEqual(first.evacuation?.segment, harness.poolSegment)
+    XCTAssertEqual(first.evacuation?.pass.victim, 0)
+    XCTAssertEqual(first.evacuation?.pass.movement.failed, 0)
+    XCTAssertEqual(first.evacuation?.pass.movement.moved, 1)
+    XCTAssertEqual(first.evacuation?.pass.movement.exhaustedVictim, false)
+    XCTAssertEqual(first.evacuation?.continuationPending, true)
+    XCTAssertTrue(state.evacuationContinuationPending)
+    XCTAssertNotEqual(harness.poolPointer.pointee.shardUsedBytes(0), 0)
+
+    let second = harness.runMaintenancePass(
+      state: &state, freePages: 10, watermarks: marks,
+      freePagesAfter: 10, recompressionBlocks: 1)
+
+    XCTAssertFalse(second.reclaim.ranAgingEpoch)
+    XCTAssertNil(second.recompression)
+    XCTAssertEqual(second.evacuation?.continued, true)
+    XCTAssertEqual(second.evacuation?.segment, harness.poolSegment)
+    XCTAssertEqual(second.evacuation?.pass.victim, 0)
+    XCTAssertEqual(second.evacuation?.pass.movement.moved, 1)
+    XCTAssertEqual(second.evacuation?.pass.movement.exhaustedVictim, true)
+    XCTAssertEqual(second.evacuation?.continuationPending, false)
+    XCTAssertFalse(state.evacuationContinuationPending)
+    XCTAssertEqual(harness.poolPointer.pointee.shardUsedBytes(0), 0)
+    for reference in keptVictimOccupants {
+      XCTAssertNotNil(harness.poolPointer.pointee.references(reference))
+      XCTAssertNotEqual(harness.poolPointer.pointee.storageShard(of: reference), 0)
+    }
   }
 
   /// An idle pass above the target owes nothing: no aging-independent work,
