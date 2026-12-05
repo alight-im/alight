@@ -236,6 +236,11 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     return count
   }
 
+  private enum PreparedStart {
+    case finished(TranslationShootdownStart)
+    case published(UInt64)
+  }
+
   /// Run a prepared generation whose first `targetCount` scratch entries are
   /// the target CPUs. The ticket is already reserved. No completion poller can
   /// observe the generation until every mailbox request and architecture
@@ -248,7 +253,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     broadcastInvalidate: (UInt64) -> Bool,
     localInvalidate: (UInt64) -> Bool,
     sendIpi: (Int, UInt64) -> Bool
-  ) -> TranslationShootdownStart {
+  ) -> PreparedStart {
     var initiatingTarget = false
     var remoteTargets = 0
     for position in 0..<targetCount {
@@ -263,24 +268,24 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
 
     if targetCount == 0 {
       abandonUnpublished(ticket)
-      return .complete(ticket)
+      return .finished(.complete(ticket))
     }
 
     if remoteTargets != 0 && broadcastAvailable {
       guard broadcastInvalidate(ticket) else {
         abandonUnpublished(ticket)
-        return .failed
+        return .finished(.failed)
       }
       // The broadcast contract is synchronous completion evidence for every
       // target. No per-CPU acknowledgment remains to publish or poll.
       abandonUnpublished(ticket)
-      return .complete(ticket)
+      return .finished(.complete(ticket))
     }
 
     if initiatingTarget {
       guard localInvalidate(ticket) else {
         abandonUnpublished(ticket)
-        return .failed
+        return .finished(.failed)
       }
       // The mailbox was already published, so this acknowledgment cannot be
       // mistaken for a stray or future one.
@@ -293,17 +298,49 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
         guard cpu != initiatingCpu else { continue }
         guard sendIpi(cpu, ticket) else {
           abandonUnpublished(ticket)
-          return .failed
+          return .finished(.failed)
         }
       }
     }
 
     publishActive(ticket: ticket, targetCount: targetCount)
-    switch completion() {
-    case .complete: return .complete(ticket)
-    case .pending: return .pending(ticket)
-    case .idle: return .failed
+    return .published(ticket)
+  }
+
+  /// Finish a published generation through the caller-selected completion
+  /// operation. Keeping this poll outside `beginPrepared` lets the ordinary
+  /// and interrupt-safe forms use the same publication path without masking
+  /// architecture invalidation or IPI delivery operations.
+  @_semantics("tarwin.context.any")
+  private borrowing func finishPrepared(
+    _ prepared: PreparedStart,
+    completionPoll: () -> TranslationShootdownCompletion
+  ) -> TranslationShootdownStart {
+    switch prepared {
+    case .finished(let result): return result
+    case .published(let ticket):
+      switch completionPoll() {
+      case .complete: return .complete(ticket)
+      case .pending: return .pending(ticket)
+      case .idle: return .failed
+      }
     }
+  }
+
+  /// Serialize one scratch critical section for a caller running without
+  /// outer interrupt exclusion. Architecture invalidation and IPI delivery
+  /// deliberately remain outside this helper: masking is needed only while
+  /// the coordinator gate or captured target list is owned.
+  @_semantics("tarwin.context.any")
+  private borrowing func withGateInterrupts<R>(
+    mask: () -> UInt64, restore: (UInt64) -> Void, _ body: () -> R
+  ) -> R {
+    let token = mask()
+    gate.lock()
+    let result = body()
+    gate.unlock()
+    restore(token)
+    return result
   }
 
   /// Start one shootdown for an already materialized target list. This is
@@ -333,12 +370,51 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     gate.lock()
     let targetCount = unsafe copyExplicitTargets(targets)
     gate.unlock()
-    return beginPrepared(
+    let prepared = beginPrepared(
       ticket: ticket, targetCount: targetCount, initiatingCpu: initiatingCpu,
       broadcastAvailable: broadcastAvailable,
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
+    return finishPrepared(prepared) { completion() }
+  }
+
+  /// Interrupt-safe form of the explicit-target start. The mask covers every
+  /// coordinator-gate critical section, including the final completion scan;
+  /// target validation, architecture invalidation and IPI delivery stay
+  /// unmasked because they do not own the scratch gate.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func beginInterrupts(
+    initiatingCpu: Int,
+    targets: UnsafeBufferPointer<Int>,
+    broadcastAvailable: Bool,
+    broadcastInvalidate: (UInt64) -> Bool,
+    localInvalidate: (UInt64) -> Bool,
+    sendIpi: (Int, UInt64) -> Bool,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> TranslationShootdownStart {
+    guard initiatingCpu >= 0, initiatingCpu < cpus.count, unsafe explicitTargetsValid(targets)
+    else { return .invalid }
+    let ticket: UInt64
+    switch reserveTicket() {
+    case .reserved(let reserved): ticket = reserved
+    case .busy: return .busy
+    case .exhausted: return .failed
+    }
+
+    let targetCount = withGateInterrupts(mask: mask, restore: restore) {
+      unsafe copyExplicitTargets(targets)
+    }
+    let prepared = beginPrepared(
+      ticket: ticket, targetCount: targetCount, initiatingCpu: initiatingCpu,
+      broadcastAvailable: broadcastAvailable,
+      broadcastInvalidate: broadcastInvalidate,
+      localInvalidate: localInvalidate,
+      sendIpi: sendIpi)
+    return finishPrepared(prepared) {
+      completionInterrupts(mask: mask, restore: restore)
+    }
   }
 
   /// Start one shootdown by evaluating the residency predicate for every CPU.
@@ -383,12 +459,91 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       gate.unlock()
       targetCount += 1
     }
-    return beginPrepared(
+    let prepared = beginPrepared(
       ticket: ticket, targetCount: targetCount, initiatingCpu: initiatingCpu,
       broadcastAvailable: broadcastAvailable,
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
+    return finishPrepared(prepared) { completion() }
+  }
+
+  /// Interrupt-safe form of predicate target capture. Each scratch write is
+  /// masked independently so the memory-management residency predicate itself
+  /// never runs with interrupts masked or with this coordinator's gate held.
+  /// Architecture invalidation and IPI delivery remain outside the mask for
+  /// the same reason; the final evidence scan is masked as one gate section.
+  @_semantics("tarwin.context.any")
+  public borrowing func beginInterrupts(
+    initiatingCpu: Int,
+    broadcastAvailable: Bool,
+    isTarget: (Int) -> Bool,
+    broadcastInvalidate: (UInt64) -> Bool,
+    localInvalidate: (UInt64) -> Bool,
+    sendIpi: (Int, UInt64) -> Bool,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> TranslationShootdownStart {
+    guard initiatingCpu >= 0, initiatingCpu < cpus.count else { return .invalid }
+    let ticket: UInt64
+    switch reserveTicket() {
+    case .reserved(let reserved): ticket = reserved
+    case .busy: return .busy
+    case .exhausted: return .failed
+    }
+
+    var targetCount = 0
+    for cpu in cpus.indices {
+      // The residency predicate belongs to memory management and may consult
+      // its own state, so it is never evaluated while this coordinator's
+      // gate is held. Each capture write is still serialized against stale
+      // completion scans, which may otherwise outlive their generation.
+      guard isTarget(cpu) else { continue }
+      withGateInterrupts(mask: mask, restore: restore) {
+        targetScratch[targetCount] = cpu
+      }
+      targetCount += 1
+    }
+    let prepared = beginPrepared(
+      ticket: ticket, targetCount: targetCount, initiatingCpu: initiatingCpu,
+      broadcastAvailable: broadcastAvailable,
+      broadcastInvalidate: broadcastInvalidate,
+      localInvalidate: localInvalidate,
+      sendIpi: sendIpi)
+    return finishPrepared(prepared) {
+      completionInterrupts(mask: mask, restore: restore)
+    }
+  }
+
+  /// Scan the captured target list for `ticket`. The caller owns `gate`, which
+  /// is what keeps this scan coherent if it outlives the generation that
+  /// admitted it and overlaps capture for a later one.
+  @_semantics("tarwin.context.any")
+  private borrowing func incompleteLocked(ticket: UInt64) -> Bool {
+    let count = publishedTargetCount.load(ordering: .acquiring)
+    for position in 0..<count {
+      let cpu = targetScratch[position]
+      if cpus[cpu].mailbox.requestedTicket() == ticket
+        && cpus[cpu].mailbox.completedTicket() < ticket
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Complete the evidence half of a scan after its captured-target critical
+  /// section. The finishing ticket transition is atomic and therefore outside
+  /// the scratch gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func finishCompletion(
+    ticket: UInt64, incomplete: Bool
+  ) -> TranslationShootdownCompletion {
+    guard !incomplete else { return .pending(ticket) }
+    if finishActive(ticket) { return .complete(ticket) }
+    // A concurrent poller may have won the single completion transition; the
+    // shootdown itself is complete either way.
+    return .complete(ticket)
   }
 
   /// Poll the active shootdown. Completion becomes true exactly once every
@@ -401,22 +556,25 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
     gate.lock()
-    let count = publishedTargetCount.load(ordering: .acquiring)
-    var incomplete = false
-    for position in 0..<count {
-      let cpu = targetScratch[position]
-      if cpus[cpu].mailbox.requestedTicket() == ticket
-        && cpus[cpu].mailbox.completedTicket() < ticket
-      {
-        incomplete = true
-        break
-      }
-    }
+    let incomplete = incompleteLocked(ticket: ticket)
     gate.unlock()
-    guard !incomplete else { return .pending(ticket) }
-    if finishActive(ticket) { return .complete(ticket) }
-    // A concurrent poller may have won the single completion transition; the
-    // shootdown itself is complete either way.
-    return .complete(ticket)
+    return finishCompletion(ticket: ticket, incomplete: incomplete)
+  }
+
+  /// Interrupt-safe completion poll. The mask is taken only once the caller
+  /// has an active ticket to scan, covers exactly the gate-protected captured
+  /// target scan, and is restored after the gate is released. The final
+  /// atomic ticket transition and all target-mailbox acknowledgments need no
+  /// interrupt mask because they never own the coordinator gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func completionInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> TranslationShootdownCompletion {
+    let ticket = state.load(ordering: .sequentiallyConsistent)
+    guard ticket & 1 == 1 else { return .idle }
+    let incomplete = withGateInterrupts(mask: mask, restore: restore) {
+      incompleteLocked(ticket: ticket)
+    }
+    return finishCompletion(ticket: ticket, incomplete: incomplete)
   }
 }

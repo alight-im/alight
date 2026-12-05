@@ -14,17 +14,21 @@ public enum AudioDirection: UInt8, Sendable {
   case capture = 1
 }
 
-/// How one sample is stored: linear PCM, little-endian, a signed integer
-/// left-justified in its bytes or an IEEE float.
+/// How one sample is stored: linear PCM, little-endian, a signed or
+/// unsigned integer left-justified in its bytes, or an IEEE float.
 public enum AudioSampleFormat: UInt8, Sendable {
   case signed16 = 1
   /// Three bytes a sample.
   case signed24 = 2
   case signed32 = 3
   case float32 = 4
+  case signed8 = 5
+  /// The unsigned 8-bit PCM of the class's PCM8 format.
+  case unsigned8 = 6
 
   public var bytes: Int {
     switch self {
+    case .signed8, .unsigned8: return 1
     case .signed16: return 2
     case .signed24: return 3
     case .signed32, .float32: return 4

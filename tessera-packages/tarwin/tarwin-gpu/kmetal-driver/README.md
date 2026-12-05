@@ -296,6 +296,32 @@ references are gone, so session memory is not reused while the device may
 still read it. Tests: `KMetalVideoSessionTests`; scale evidence:
 `KMetalVideoSessionScaleBenchmarkTests`.
 
+Sessions do their work through the command buffer's explicit video commands
+(Tarwin.md section 22.11 rule 1). `decodeVideo` and `encodeVideo` resolve
+the session again against the live context and epoch, require the session's
+own operation class in the context's current entitlement word before any
+session fact is read, and validate every explicit object of the operation:
+the bitstream is an exact device-read (decode) or device-write (encode)
+range of one buffer of the same context, disjoint from the binding of the
+output and of every reference frame; the output image resolves in the same
+context with exact video-reference usage, the session's output format,
+dimensions inside the session's resolution range and memory on the
+session's side of the protected boundary; each reference frame resolves
+with video-reference usage on the same side, never the output image itself,
+and their count exceeds neither the session's admitted reference capacity
+nor the record's limit of sixteen, the most one frame's reference picture
+lists of the codecs this contract serves can name. The record freezes the
+session shape, the bitstream range and the texture facts, so execution
+never depends on a client reference that may close in flight; bitstream
+contents, headers, reference-list construction, reconstruction and entropy
+state are execution-time data and the family backend's validation, never
+copied or trusted at encode time. A batch containing video work commits and
+finishes only through the session-aware forms — every other commit and
+finish refuses it — which revalidate the session's exact frozen shape
+against live admission and count the session beside the bitstream and every
+texture, so a session closed in flight drains behind the device exactly as
+its objects do. Tests: `KMetalVideoCommandTests`.
+
 ## Performance counters
 
 `KMetalCounterTable` is the performance counters of one adapter (Tarwin.md

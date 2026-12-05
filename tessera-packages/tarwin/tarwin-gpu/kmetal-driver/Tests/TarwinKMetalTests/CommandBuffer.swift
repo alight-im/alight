@@ -69,7 +69,7 @@ private struct MemoryExecutor {
           memory[command.destination.address + UInt64(offset)] = value
         }
       case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw,
-        .textureCopy, .bufferTextureCopy, .mipmapGeneration:
+        .textureCopy, .bufferTextureCopy, .mipmapGeneration, .videoDecode, .videoEncode:
         return false
       }
     }

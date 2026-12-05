@@ -686,25 +686,27 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
 
 @Test func uefiPanicRecordRegionIsRememberedOrPlacedInTheLargestFreeExtent() {
   let mib: UInt64 = 1 << 20
-  // Only an exact boot-services-only, non-volatile, page-aligned address is
-  // a remembered region.
-  let remembered = rememberedPanicRecordBase(status: 0, attributes: 6, size: 8, value: 64 * mib)
+  // Only an exact non-volatile plus boot-services, page-aligned address is
+  // a remembered region: UEFI's attribute bits are NON_VOLATILE=1,
+  // BOOTSERVICE_ACCESS=2 and RUNTIME_ACCESS=4.
+  let remembered = rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 64 * mib)
   #expect(remembered == 64 * mib)
   #expect(
     rememberedPanicRecordBase(
-      status: 0x8000_0000_0000_000e, attributes: 6, size: 8, value: 64 * mib) == nil)
-  // Runtime-reachable: an operating system could have rewritten it.
+      status: 0x8000_0000_0000_000e, attributes: 3, size: 8, value: 64 * mib) == nil)
+  // Runtime-reachable: an operating system could have rewritten it. Without
+  // the non-volatile bit the address does not survive the reset at all.
   #expect(rememberedPanicRecordBase(status: 0, attributes: 7, size: 8, value: 64 * mib) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 6, size: 8, value: 64 * mib) == nil)
   #expect(rememberedPanicRecordBase(status: 0, attributes: 2, size: 8, value: 64 * mib) == nil)
   // Runtime access without boot-services access is not a variable firmware
   // can even expose to the boot loader.
-  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 64 * mib) == nil)
   #expect(rememberedPanicRecordBase(status: 0, attributes: 4, size: 8, value: 64 * mib) == nil)
-  #expect(rememberedPanicRecordBase(status: 0, attributes: 6, size: 4, value: 64 * mib) == nil)
-  #expect(rememberedPanicRecordBase(status: 0, attributes: 6, size: 8, value: 64 * mib + 1) == nil)
-  #expect(rememberedPanicRecordBase(status: 0, attributes: 6, size: 8, value: 0) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 4, value: 64 * mib) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 64 * mib + 1) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 0) == nil)
   #expect(
-    rememberedPanicRecordBase(status: 0, attributes: 6, size: 8, value: UInt64.max - 4095) == nil)
+    rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: UInt64.max - 4095) == nil)
 
   func place(_ regions: [FirmwareRegion]) -> UInt64? {
     regions.withUnsafeBufferPointer { freshPanicRecordBase($0) }

@@ -43,12 +43,14 @@ name: Release
 #   generated notes that omit the release record;
 # - Tarwin packages registered in detect_dirty.swift run their release
 #   validation suites on Linux and macOS before the build matrix starts.
-#   The plan first resolves every registered filter to a declared test target
-#   or suite type in the tagged checkout, then zero-match, skipped and
-#   known-issue runs are rejected, so image and train package tooling is
-#   never published merely because it compiled on one host platform — or
-#   because a renamed validation suite silently vanished from the release
-#   gate;
+#   Packaging validates its complete test target, including the large-object
+#   throughput benchmark, so a newly added contract suite cannot be forgotten
+#   by a hand-maintained list. The plan first resolves every registered
+#   filter to a declared test target or suite type in the tagged checkout,
+#   then zero-match, skipped and known-issue runs are rejected, so image and
+#   train package tooling is never published merely because it compiled on
+#   one host platform — or because a renamed validation target or suite
+#   silently vanished from the release gate;
 # - binaries are staged from SwiftPM's own `--show-bin-path`, never by
 #   searching `.build`, so a stale or wrong-architecture artifact can never
 #   be picked up;

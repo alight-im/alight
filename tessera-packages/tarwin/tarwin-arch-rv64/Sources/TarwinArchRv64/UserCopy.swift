@@ -163,6 +163,10 @@ private func rvUserWordSpan(
   into words: UnsafeMutableBufferPointer<UInt64>,
   load: (UInt64, UnsafeMutablePointer<UInt64>) -> Bool
 ) -> Bool {
+  // A zero-length copy performs no access and therefore cannot fault,
+  // exactly like the byte-copy contract, even when its address operand is
+  // invalid or outside the user range.
+  if words.isEmpty { return true }
   guard let out = words.baseAddress, rvUserWordSpan(address, range, words.count, sv57: sv57)
   else { return false }
   for index in words.indices {
@@ -185,6 +189,9 @@ private func rvUserWordSpan(
   from words: UnsafeBufferPointer<UInt64>,
   store: (UInt64, UInt64) -> Bool
 ) -> Bool {
+  // No word is written for an empty input, so the user address is never
+  // evaluated. This is the same architectural no-access case as copyin.
+  if words.isEmpty { return true }
   guard unsafe words.baseAddress != nil, rvUserWordSpan(address, range, words.count, sv57: sv57)
   else { return false }
   for index in words.indices {

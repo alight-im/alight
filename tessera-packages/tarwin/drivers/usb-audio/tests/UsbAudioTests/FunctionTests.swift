@@ -60,6 +60,25 @@ final class FunctionTests: XCTestCase {
     XCTAssertEqual(function.streams[1].control?.volumeChannels, [1])
   }
 
+  func testEightBitSettingsAreReadInBothRevisions() throws {
+    for two in [false, true] {
+      for signed in [false, true] {
+        var options = SimulatedHeadset.Options()
+        options.revisionTwo = two
+        options.wideSetting = false
+        options.eightBitSetting = true
+        options.signedEightBit = signed
+        let (_, function) = try function(options)
+        let settings = function.streams[0].settings
+        let eight: AudioSampleFormat = signed ? .signed8 : .unsigned8
+        XCTAssertEqual(settings.map(\.sample), [.signed16, eight], "\(two) \(signed)")
+        XCTAssertEqual(settings.map(\.frameBytes), [4, 2], "\(two) \(signed)")
+        XCTAssertEqual(settings[1].validBits, 8)
+        XCTAssertEqual(settings[1].alternate, 3)
+      }
+    }
+  }
+
   /// Descriptors cut short or corrupted anywhere give a function or
   /// none, never a trap, and never a setting without an endpoint.
   func testMalformedDescriptorsAreRefusedOrReadSoundly() throws {

@@ -45,6 +45,21 @@ import Testing
   }
 }
 
+@Test func zeroLengthRvUserWordCopiesPerformNoAccess() {
+  var accesses = 0
+  let emptyMutable = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
+  let copied = copyRvUserWords(from: 0, range: 0..<0, into: emptyMutable) { _, _ in
+    accesses += 1
+    return false
+  }
+  let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+  let written = writeRvUserWords(to: UInt64.max, range: 0..<0, from: empty) { _, _ in
+    accesses += 1
+    return false
+  }
+  #expect(copied && written && accesses == 0)
+}
+
 @Test func rvUserWordWriteReportsFailureWithoutRewritingCompletedStores() {
   let base: UInt64 = 1 << 32
   let range = base..<(base + 4096)

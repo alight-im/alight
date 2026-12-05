@@ -985,9 +985,10 @@ EOF
 
     # Tarwin release validation registrations are part of the plan's
     # contract. Build a checkout-shaped fixture whose test target uses a
-    # custom lowercase path, exactly as the real packages do: class suites
-    # must resolve for packaging, while image validation may name whole test
-    # targets even though no suite type carries the target's name.
+    # custom lowercase path, exactly as the real packages do. Packaging
+    # validates its whole target, every present and future suite including
+    # the publication throughput benchmark, while image validation also
+    # names whole targets even though no suite type carries a target's name.
     printf 'infrastructure\nlanguages/kmir\ntessera-packages/tarwin\n' \
         > "$mirror/GITHUB_MIRROR_ALLOW_LIST.txt"
     mkdir -p "$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests" \
@@ -1068,8 +1069,16 @@ EOF
         echo "FAIL packaging release validation filters resolve (status $status)"
         sed 's/^/     | /' "$work/last-out" | head -5
     fi
-    check "packaging validation emits the mirror suite" 0 \
-        grep -Fq 'MirrorValidationTests' "$output_file"
+    check "packaging validation emits its complete test target" 0 \
+        grep -Fq 'TarwinPackagingTests' "$output_file"
+    if grep -Eq 'MirrorValidationTests|PublicationValidationTests' \
+            "$output_file"; then
+        failures=$((failures + 1))
+        echo "FAIL packaging validation does not enumerate a forgettable suite list"
+    else
+        passes=$((passes + 1))
+        echo "ok   packaging validation does not enumerate a forgettable suite list"
+    fi
 
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-image" \
@@ -1087,12 +1096,13 @@ EOF
         sed 's/^/     | /' "$work/last-out" | head -5
     fi
 
-    # Rename one registered packaging suite away. The plan must refuse before
-    # validation jobs start rather than rediscover the phantom filter there.
-    suites="$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests/ReleaseSuites.swift"
-    sed 's/MirrorValidationTests/RenamedMirrorValidationTests/' "$suites" \
-        > "$work/ReleaseSuites.swift"
-    mv "$work/ReleaseSuites.swift" "$suites"
+    # Rename the registered packaging test target away. The plan must refuse
+    # before validation jobs start rather than rediscover the phantom filter
+    # there.
+    manifest="$mirror/tessera-packages/tarwin/packaging/Package.swift"
+    sed 's/name: "TarwinPackagingTests"/name: "RenamedPackagingTests"/' \
+        "$manifest" > "$work/Package.swift"
+    mv "$work/Package.swift" "$manifest"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-missing-validation" \
         swift "$scripts/detect_dirty.swift" \
@@ -1102,13 +1112,13 @@ EOF
     set -e
     if [ "$status" -eq 1 ]; then
         passes=$((passes + 1))
-        echo "ok   missing validation suite refused during planning"
+        echo "ok   missing validation target refused during planning"
     else
         failures=$((failures + 1))
-        echo "FAIL missing validation suite refused during planning (status $status)"
+        echo "FAIL missing validation target refused during planning (status $status)"
     fi
     expect_in "missing validation names the phantom filter" \
-        "MirrorValidationTests"
+        "TarwinPackagingTests"
     expect_in "missing validation explains the resolution failure" \
         "name no test target or suite type"
 else
