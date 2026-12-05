@@ -161,3 +161,33 @@ private struct Accounting: Equatable {
   let beyond = try #require(beyondDeclared)
   #expect(section.slot(beyond, forCPU: 0, firstBlock: first) == nil)
 }
+
+@Test func userGCSPublicationPreservesEveryOtherOptionalStateBit() throws {
+  let current = ArmPerCPUExceptionLayout.kernelGCSActive
+    | ArmPerCPUExceptionLayout.userPermissionOverlayActive
+  let published = try #require(
+    ArmPerCPUControl.userGCSPublicationWord(
+      current: current, machineWideFeatures: [.gcs], exceptionNesting: 0))
+  #expect(published == current | ArmPerCPUExceptionLayout.userGCSActive)
+}
+
+@Test func userGCSPublicationIsIdempotentBeforeTheFirstException() throws {
+  let current = ArmPerCPUExceptionLayout.userGCSActive
+    | ArmPerCPUExceptionLayout.kernelGCSActive
+  let published = try #require(
+    ArmPerCPUControl.userGCSPublicationWord(
+      current: current, machineWideFeatures: [.gcs], exceptionNesting: 0))
+  #expect(published == current)
+}
+
+@Test func userGCSPublicationRefusesMissingMachineWideEvidence() {
+  #expect(
+    ArmPerCPUControl.userGCSPublicationWord(
+      current: 0, machineWideFeatures: [], exceptionNesting: 0) == nil)
+}
+
+@Test func userGCSPublicationRefusesAFrameCapturedBeforeTheGate() {
+  #expect(
+    ArmPerCPUControl.userGCSPublicationWord(
+      current: 0, machineWideFeatures: [.gcs], exceptionNesting: 1) == nil)
+}

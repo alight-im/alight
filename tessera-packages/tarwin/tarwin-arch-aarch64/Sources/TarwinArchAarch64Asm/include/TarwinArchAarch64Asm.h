@@ -164,6 +164,8 @@ void tarwin_aarch64_set_pan(void);
 /* Optional FEAT_GCS control state, used only after machine-wide feature proof. */
 uint64_t tarwin_aarch64_read_gcscr(void);
 void tarwin_aarch64_write_gcscr(uint64_t value);
+uint64_t tarwin_aarch64_read_gcscre0(void);
+void tarwin_aarch64_write_gcscre0(uint64_t value);
 uint64_t tarwin_aarch64_read_gcspr(void);
 void tarwin_aarch64_write_gcspr(uint64_t value);
 void tarwin_aarch64_gcsb_dsync(void);

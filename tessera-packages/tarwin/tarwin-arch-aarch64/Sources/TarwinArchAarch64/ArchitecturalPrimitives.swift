@@ -111,6 +111,10 @@ import KCore
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_gcscr") private func writeGCSCR(_ value: UInt64)
   @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_read_gcscre0") private func readGCSCRE0() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_write_gcscre0") private func writeGCSCRE0(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_gcspr") private func readGCSPR() -> UInt64
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_gcspr") private func writeGCSPR(_ value: UInt64)
@@ -416,6 +420,14 @@ import KCore
   public func armReadGCSControl() -> UInt64 { readGCSCR() }
   @_semantics("tarwin.context.any")
   public func armWriteGCSControl(_ value: UInt64) { writeGCSCR(value) }
+
+  /// Raw EL0 guarded-control-stack control access. These entry points are
+  /// valid only after FEAT_GCS has been proven machine-wide; the production
+  /// publication boundary writes exactly `ArmInitialControlStack.control`.
+  @_semantics("tarwin.context.any")
+  public func armReadUserGCSControl() -> UInt64 { readGCSCRE0() }
+  @_semantics("tarwin.context.any")
+  public func armWriteUserGCSControl(_ value: UInt64) { writeGCSCRE0(value) }
   @_semantics("tarwin.context.any")
   public func armReadGCSPointer() -> UInt64 { readGCSPR() }
   @_semantics("tarwin.context.any")

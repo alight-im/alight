@@ -45,6 +45,8 @@ for symbol in \
   tarwin_aarch64_gic_cpu_init \
   tarwin_aarch64_read_gcscr \
   tarwin_aarch64_write_gcscr \
+  tarwin_aarch64_read_gcscre0 \
+  tarwin_aarch64_write_gcscre0 \
   tarwin_aarch64_read_gcspr \
   tarwin_aarch64_write_gcspr \
   tarwin_aarch64_gcsb_dsync \
@@ -181,8 +183,12 @@ llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x12,[[:space:]]*\[(x9|
 test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcspr_el2')" -ge 4
 # GCSCR_EL2 has its two accessors, in the suspend path one save and one
 # restore behind the block's guarded-control-stack bank bit, and the one
-# write that turns the kernel's guarded control stack on.
+# write that turns the kernel's guarded control stack on. GCSCRE0_EL1 has
+# its two accessors and one save/restore pair in the suspend path; exception
+# entry and exit do not rewrite user control policy.
 llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcscr_el2' | grep -qx 5
+llvm-objdump -d "$out/Entry.o" \
+  | grep -cEi '(mrs|msr).*(gcscre0_el1|s3_0_c2_c5_2)' | grep -qx 4
 gcs_enter=$(llvm-objdump -d "$out/Entry.o" \
   | sed -n '/<tarwin_aarch64_gcs_enter>:/,/^$/p')
 test "$(printf '%s\n' "$gcs_enter" | grep -cEi 'msr.*gcscr_el2')" -eq 1

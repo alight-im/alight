@@ -8,19 +8,26 @@ public enum RawEndpointKind {
   case icmp
 }
 
-public struct RawEndpointMessage {
-  public let bytes: [UInt8]
-  public let source: [UInt8]
-  public let sourcePort: UInt16
-  public let receivedAt: UInt64
-}
+/// The allocation-free receive mechanism of one raw or ICMP endpoint. The
+/// message ring is owner memory fixed before the mailbox exists; the
+/// receive-byte budget may move inside that memory but never past it. A
+/// budget larger than the memory is refused when set, never stored for a
+/// later admission failure to misreport. Copies are forbidden because one
+/// endpoint has one admission state and, when storage is owned, one owner
+/// that releases it.
+public struct RawMailboxCore: ~Copyable {
+  deinit {
+    if storageOwned {
+      byteStorage.deallocate()
+      wordStorage.deallocate()
+    }
+  }
 
-public final class RawMailbox: EndpointPayload {
   public let koid: UInt64
   public let process: UInt64
   public let kind: RawEndpointKind
   public let family: IpFamily
-  public let local: [UInt8]
+  public let local: NetAddress
   /// Raw protocol selector; zero is wildcard. ICMP is always family-fixed
   /// protocol 1 or 58 and does not use this selector.
   public let protocolNumber: UInt8
@@ -28,20 +35,37 @@ public final class RawMailbox: EndpointPayload {
   public let epoch: UInt64
   private var byteLimit: Int
   public private(set) var closed = false
-  private var queue: MessageQueue
-  public var count: Int { queue.count }
-  public var bytesQueued: Int { queue.bytesQueued }
   public private(set) var bytesSent: UInt64 = 0
   public private(set) var bytesReceived: UInt64 = 0
 
+  private let wordStorage: UnsafeMutableBufferPointer<UInt64>
+  private let byteStorage: UnsafeMutableRawBufferPointer
+  private let storageOwned: Bool
+  private let ring: MessageRing
+
+  /// Words of message-ring storage for `packets` units; nil outside the
+  /// ring's own capacity range.
+  public static func storageWords(packets: Int) -> Int? {
+    MessageRing.storageWords(packets: packets)
+  }
+
+  /// Format a mailbox over owner storage. `words` must have at least
+  /// `storageWords(packets:)` words and `bytes` is the fixed receive memory.
+  /// `byteBudget` is the initial admission budget and may later move anywhere
+  /// inside `bytes.count`. When `ownsStorage` is true the mailbox releases
+  /// both buffers at destruction; when false they remain composition memory.
+  /// Nil creation leaves both buffers in the caller's hands either way.
   public init?(
     koid: UInt64, process: UInt64, kind: RawEndpointKind, family: IpFamily,
-    local: [UInt8], protocolNumber: UInt8, interface: UInt32, epoch: UInt64,
-    packets: Int, bytes: Int
+    local: NetAddress, protocolNumber: UInt8, interface: UInt32, epoch: UInt64,
+    packets: Int, byteBudget: Int,
+    words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer,
+    ownsStorage: Bool
   ) {
-    let width = family == .v4 ? 4 : 16
-    guard koid != 0, process != 0, local.count == width, interface != 0, epoch != 0,
-      (1...4096).contains(packets), (0...16 * 1024 * 1024).contains(bytes)
+    guard koid != 0, process != 0, local.family == family, interface != 0, epoch != 0,
+      (1...4096).contains(packets), (0...16 * 1024 * 1024).contains(byteBudget),
+      byteBudget <= bytes.count,
+      let ring = MessageRing(formatting: words, bytes: bytes, packets: packets)
     else { return nil }
     self.koid = koid
     self.process = process
@@ -51,47 +75,64 @@ public final class RawMailbox: EndpointPayload {
     self.protocolNumber = protocolNumber
     self.interface = interface
     self.epoch = epoch
-    byteLimit = bytes
-    queue = MessageQueue(packets: packets)
+    byteLimit = byteBudget
+    wordStorage = words
+    byteStorage = bytes
+    storageOwned = ownsStorage
+    self.ring = ring
   }
+
+  public var count: Int { ring.count }
+  public var bytesQueued: Int { ring.bytesQueued }
+  /// Fixed memory the receive-byte budget can occupy. This is composition
+  /// geometry, not the currently configured budget.
+  public var receiveMemoryBytes: Int { ring.byteCapacity }
+  public var receiveBufferBytes: Int { byteLimit }
 
   func acceptsIo(object: UInt64) -> Bool { object == koid && !closed }
 
-  public func close() {
+  /// Move the admission budget inside the fixed receive memory. Shrinking
+  /// never drops queued units; it only refuses later admission until the
+  /// older queue drains. False, changing nothing, when the budget exceeds
+  /// either the endpoint surface limit or the owner memory.
+  @discardableResult
+  public mutating func setReceiveBufferBytes(_ bytes: Int) -> Bool {
+    guard bytes >= 0, bytes <= 16 * 1024 * 1024, bytes <= ring.byteCapacity else { return false }
+    byteLimit = bytes
+    return true
+  }
+
+  public mutating func close() {
     closed = true
-    queue.removeAll()
+    ring.removeAll()
   }
 
-  public func noteSent(bytes: Int) { bytesSent += UInt64(bytes) }
-  public func noteReceived(bytes: Int) { bytesReceived += UInt64(bytes) }
+  public mutating func noteSent(bytes: Int) { bytesSent += UInt64(bytes) }
+  public mutating func noteReceived(bytes: Int) { bytesReceived += UInt64(bytes) }
 
-  /// Live receive-byte budget mutation. Shrinking never drops queued units;
-  /// it only refuses later admission until the older queue drains.
-  func setReceiveBufferBytes(_ bytes: Int) { byteLimit = bytes }
-
-  public func message(at offset: Int) -> RawEndpointMessage {
-    precondition(offset >= 0 && offset < count)
-    let held = queue.message(at: offset)
-    return RawEndpointMessage(
-      bytes: held.bytes, source: held.origin.source.bytes, sourcePort: held.origin.sourcePort,
-      receivedAt: held.origin.receivedAt)
+  /// The message `offset` units after the oldest one held. Its byte views
+  /// are of the mailbox's fixed ring and stand until the ring changes.
+  public func message(at offset: Int) -> HeldMessage {
+    ring.message(at: offset)
   }
 
-  public func dequeue(deliveredBytes: Int? = nil) {
+  public mutating func dequeue(deliveredBytes: Int? = nil) {
     precondition(count > 0)
     if let deliveredBytes { bytesReceived += UInt64(deliveredBytes) }
-    queue.removeFirst()
+    ring.removeFirst()
   }
 
-  /// Admit one already validated input unit. A zero-length payload still
-  /// costs a packet slot; byte admission follows the datagram budget rule.
+  /// Admit one already validated input unit read where it lies. A zero-
+  /// length payload still costs a packet slot; byte admission follows the
+  /// datagram budget rule.
   @discardableResult
-  func enqueue(_ bytes: [UInt8], source: [UInt8], sourcePort: UInt16, at now: UInt64) -> Bool {
-    guard !closed, let source = NetAddress(source) else { return false }
+  public mutating func enqueue(
+    _ payload: PacketBytes, source: NetAddress, sourcePort: UInt16, at now: UInt64
+  ) -> Bool {
+    guard !closed else { return false }
     let origin = MessageOrigin(source: source, sourcePort: sourcePort, receivedAt: now)
-    return bytes.withPacketBytes {
-      queue.admit($0, origin: origin, budget: byteLimit, direct: nil) { _, _ in false }
+    return admitMessage(payload, origin: origin, budget: byteLimit, ring: ring, direct: nil) {
+      _, _ in false
     } == .queued
   }
 }
-

@@ -569,6 +569,16 @@ returned buffer pointer could not express, while the hosted array surface
 adapts to it without changing worker-visible backpressure or completion
 behavior.
 
+NET-119 converts the raw/ICMP mailbox mechanism. `RawMailboxCore` formats
+its `MessageRing` in owner-supplied word and byte memory fixed before the
+mailbox exists, with the array endpoint object and its allocation moved
+to `RawEndpointHosted.swift`. ReceiveBuffer is therefore memory geometry
+as well as admission policy: a pre-bind value sizes the mailbox before
+binding, later mutation may shrink and grow inside that fixed memory, and
+a live increase beyond it is refused when the option is set rather than
+stored for admission to misreport. The checker compiles `RawEndpoint`
+allocation-free for all three targets.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

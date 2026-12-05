@@ -51,6 +51,36 @@ final class RawEndpointTests: XCTestCase {
     XCTAssertEqual(mailbox.bytesQueued, 0)
   }
 
+  func testRawMailboxBudgetMovesInsideFixedMemory() {
+    guard let mailbox = RawMailbox(
+      koid: 1, process: 2, kind: .raw, family: .v4, local: [127, 0, 0, 1],
+      protocolNumber: 99, interface: 1, epoch: 1, packets: 2, bytes: 4)
+    else { return XCTFail("mailbox init") }
+    XCTAssertTrue(mailbox.setReceiveBufferBytes(2))
+    XCTAssertFalse(mailbox.enqueue([1, 2, 3], source: [127, 0, 0, 1], sourcePort: 99, at: 10))
+    XCTAssertTrue(mailbox.enqueue([1, 2], source: [127, 0, 0, 1], sourcePort: 99, at: 11))
+    XCTAssertTrue(mailbox.setReceiveBufferBytes(4))
+    mailbox.dequeue(deliveredBytes: 2)
+    XCTAssertTrue(mailbox.enqueue([3, 4, 5, 6], source: [127, 0, 0, 1], sourcePort: 99, at: 12))
+    XCTAssertFalse(mailbox.setReceiveBufferBytes(5))
+    XCTAssertFalse(mailbox.enqueue([7], source: [127, 0, 0, 1], sourcePort: 99, at: 13))
+    XCTAssertEqual(mailbox.bytesQueued, 4)
+  }
+
+  func testRawPreBindBufferSizesFixedMemoryBeforeBinding() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (7, nil) })
+    XCTAssertTrue(worker.createEndpoint(koid: 30, family: 0, proto: 2))
+    XCTAssertTrue(worker.setRawReceiveBuffer(30, bytes: 8))
+    XCTAssertNil(
+      worker.bindRawEndpoint(
+        30, process: 30, local: [0, 0, 0, 0], port: 17, packets: 2, bytes: 4,
+        entitlements: NetWorker.networkRaw))
+    guard let mailbox = worker.rawMailbox(30) else { return XCTFail("raw mailbox missing") }
+    XCTAssertTrue(mailbox.enqueue([1, 2, 3, 4, 5], source: [127, 0, 0, 1], sourcePort: 17, at: 1))
+    XCTAssertFalse(worker.setRawReceiveBuffer(30, bytes: 9))
+    XCTAssertEqual(worker.rawReceiveBuffer(30), 8)
+  }
+
   func testRawIcmpTapKeepsWireChecksumWhileIcmpEndpointOwnsIt() {
     let pump = NetPump(capacity: 4)
     guard
