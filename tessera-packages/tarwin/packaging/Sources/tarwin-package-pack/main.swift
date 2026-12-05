@@ -95,12 +95,22 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack macosarchivematerialize --release-archive <zip> --output <release-directory>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack macosimage --release <release-directory> --output <release.dmg>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack macosimagecheck --release-disk-image <release.dmg>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack macosimagematerialize --release-disk-image <release.dmg> --output <release-directory>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
@@ -222,7 +232,8 @@ guard let mode = arguments.first,
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
     "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
-    "macosarchivecheck", "macosimage", "macosimagecheck", "releasebundle",
+    "macosarchivecheck", "macosarchivematerialize", "macosimage", "macosimagecheck",
+    "macosimagematerialize", "releasebundle",
     "releasebundlecheck", "mirrorstage",
     "mirrorlayoutcheck", "mirrorrelease",
     "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "mirrorsitecheck",
@@ -621,6 +632,11 @@ do {
     printReleaseReport(
       try validateMacOSTrainReleaseArchive(
         path: releaseArchivePath, options: validationOptions()))
+  case "macosarchivematerialize":
+    guard let releaseArchivePath, let output else { usage() }
+    printReleaseReport(
+      try materializeMacOSTrainReleaseArchive(
+        path: releaseArchivePath, output: output, options: validationOptions()))
   case "macosimage":
     guard let releasePath, let output else { usage() }
     printMacOSDiskImageReport(
@@ -631,6 +647,11 @@ do {
     printMacOSDiskImageReport(
       try validateMacOSTrainReleaseDiskImage(
         path: releaseDiskImagePath, options: validationOptions()))
+  case "macosimagematerialize":
+    guard let releaseDiskImagePath, let output else { usage() }
+    printReleaseReport(
+      try materializeMacOSTrainReleaseDiskImage(
+        path: releaseDiskImagePath, output: output, options: validationOptions()))
   case "releasebundle":
     guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
     else { usage() }
