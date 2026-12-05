@@ -49,9 +49,9 @@ esac
 . "$here/toolchain.sh"
 mkdir -p "$output" "$tools"
 
-run swift build -j 2 -c release --package-path "$packages/tarwin/tarwin-image" \
+tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$packages/tarwin/tarwin-image" \
     --scratch-path "$tools/tarwin-image" --product tarwin-image-link >&2
-linker=$(run swift build -j 2 -c release --package-path "$packages/tarwin/tarwin-image" \
+linker=$(tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$packages/tarwin/tarwin-image" \
     --scratch-path "$tools/tarwin-image" --show-bin-path)/tarwin-image-link
 
 # One composition, allowed to leave out what does not compile: the list of

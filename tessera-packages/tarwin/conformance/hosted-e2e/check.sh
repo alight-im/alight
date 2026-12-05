@@ -3,18 +3,14 @@
 set -eu
 cd "$(dirname "$0")"
 task=../../tarwin-task
-nicecmd=$(command -v nice 2>/dev/null || true)
-if [ -z "$nicecmd" ]; then
-  echo "nice is required for shared build machines" >&2
-  exit 2
-fi
-"$nicecmd" -n 10 swift test -j 2 --filter HostedIOChecksTests
-"$nicecmd" -n 10 swift build -j 2 --package-path "$task" --product tarwin-task
-host="$("$nicecmd" -n 10 swift build --package-path "$task" --show-bin-path)/tarwin-task"
-runner="$("$nicecmd" -n 10 swift build --show-bin-path)/hosted-io-e2e"
+. ../swiftq.sh
+tarwin_conformance_swiftq swift test -j 2 --filter HostedIOChecksTests
+tarwin_conformance_swiftq swift build -j 2 --package-path "$task" --product tarwin-task
+host="$(tarwin_conformance_swiftq swift build --package-path "$task" --show-bin-path)/tarwin-task"
+runner="$(tarwin_conformance_swiftq swift build --show-bin-path)/hosted-io-e2e"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"$nicecmd" -n 10 swift ../../trfs/tests/fixtures/make-system-image.swift "$tmp"
+tarwin_conformance_swiftq swift ../../trfs/tests/fixtures/make-system-image.swift "$tmp"
 "$runner" preflight "$host" "$tmp/system.trfs"
 # H1 permits data-only boot with an absent system volume. This check does not.
 if "$runner" preflight "$host" "$tmp/absent.trfs" >"$tmp/missing" 2>&1; then

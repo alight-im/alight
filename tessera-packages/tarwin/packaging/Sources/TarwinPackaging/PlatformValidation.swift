@@ -1,4 +1,5 @@
 import Foundation
+import KCore
 import Tarboot
 import TarwinBoot
 import TarwinSecurity
@@ -204,5 +205,111 @@ public func validateTrainPublication(
   ) { authority in
     try validateTrainPublication(
       directory: root, authority: authority, securityFloor: options.securityFloor)
+  }
+}
+
+private struct ContiguousByteSource: ByteSource {
+  var bytes: UnsafeRawBufferPointer
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+}
+
+/// Authenticate a recovery boot-set pair exactly as tarboot authenticates
+/// the object protected state selects, then admit it only when its signed
+/// configuration names the recovery path and satisfies the installation's
+/// floor. `PlatformTrainAuthority` deliberately answers train boot-set claims
+/// through `BootSlot`, whose type has no recovery case; recovery therefore
+/// composes the same public tarboot verification primitives here rather than
+/// weakening that train-only interface.
+func authenticateRecoveryBootSet(
+  archive archiveBytes: [UInt8], signature signatureBytes: [UInt8],
+  options: TrainPublicationValidationOptions, train: TarwinBoot.TarwinTrainVersion
+) throws -> RecoveryBootSetReport {
+  try validatedOptions(options)
+  guard let sizes = signatureBytes.withUnsafeBytes({
+    bootSignatureAuthenticationBufferSizes(envelope: $0)
+  }) else { throw TrainRecoveryMediaError.invalidRecoveryBootSet("signature envelope") }
+
+  var allocations: [UnsafeMutableRawBufferPointer] = []
+  func take(_ count: Int, alignment: Int = 1) -> UnsafeMutableRawBufferPointer? {
+    guard count > 0 else { return nil }
+    let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: alignment)
+    allocations.append(buffer)
+    return buffer
+  }
+  defer { for allocation in allocations { allocation.deallocate() } }
+  guard let edCertificate = take(sizes.ed25519LeafCertificateBytes),
+    let mlCertificate = take(sizes.mldsa65LeafCertificateBytes),
+    let rootCertificate = take(sizes.rootCertificateBytes),
+    let edSubject = take(sizes.ed25519LeafSubjectBytes),
+    let mlSubject = take(sizes.mldsa65LeafSubjectBytes),
+    let chainWorkA = take(sizes.chainWorkBytes),
+    let chainWorkB = take(sizes.chainWorkBytes),
+    let mldsaStorage = take(
+      2048 * MemoryLayout<Int32>.stride, alignment: MemoryLayout<Int32>.alignment),
+    let configurationScratch = take(4096, alignment: 8),
+    let transcriptScratch = take(bootSetSigningTranscriptBytes, alignment: 8),
+    let mldsaBase = mldsaStorage.baseAddress
+  else { throw TrainRecoveryMediaError.invalidRecoveryBootSet("verification memory") }
+  let workspace = BootSignatureAuthenticationWorkspace(
+    ed25519LeafCertificate: edCertificate, mldsa65LeafCertificate: mlCertificate,
+    rootCertificate: rootCertificate, ed25519LeafSubject: edSubject,
+    mldsa65LeafSubject: mlSubject, chainWorkA: chainWorkA, chainWorkB: chainWorkB,
+    mldsaWork: UnsafeMutableBufferPointer(
+      start: mldsaBase.assumingMemoryBound(to: Int32.self), count: 2048))
+
+  var driverAllocations: [UnsafeMutableRawBufferPointer] = []
+  var driverPointers: [UnsafeRawBufferPointer] = []
+  for driver in options.bootDrivers {
+    let count = driver.utf8.count
+    let copy = UnsafeMutableRawBufferPointer.allocate(byteCount: max(count, 1), alignment: 1)
+    if count != 0 { copy.copyBytes(from: driver.utf8) }
+    driverAllocations.append(copy)
+    driverPointers.append(UnsafeRawBufferPointer(rebasing: copy[0..<count]))
+  }
+  defer { for allocation in driverAllocations { allocation.deallocate() } }
+
+  let revocations = options.revocations ?? emptyRevocations(train: train)
+  return try revocations.withUnsafeBytes { revocationBytes in
+    guard let revocationList = RevocationWireList(revocationBytes) else {
+      throw TrainPublicationValidationError.invalidOptions("revocations are not a canonical revocation member")
+    }
+    return try archiveBytes.withUnsafeBytes { archive in
+      try signatureBytes.withUnsafeBytes { signature in
+        try driverPointers.withUnsafeBufferPointer { drivers in
+          var signer: BootSignerClass?
+          var memberScratch = BootBlake3Scratch()
+          let roots = ExactSigningRoots(roots: options.trustedRoots)
+          let authentication = authenticateBootSetWithBlake3(
+            archive: ContiguousByteSource(bytes: archive), driverNames: drivers,
+            scratch: configurationScratch, digestScratch: &memberScratch,
+            allowedKernelOptions: { allowedBootKernelOptions(signer: nil) },
+            flagBit: { bootFlagBit($0, signer: signer) },
+            archiveSignature: { source in
+              var verificationScratch = BootBlake3Scratch()
+              let authenticatedSigner = verifyBootSetArchiveSignature(
+                archive: source, envelope: signature, revocations: revocationList,
+                at: options.now, transcriptScratch: transcriptScratch,
+                digestScratch: &verificationScratch, workspace: workspace,
+                trustStore: { roots.signerClass(ofRoot: $0) })
+              signer = authenticatedSigner
+              guard let authenticatedSigner else { return false }
+              return trainSignerAdmitted(authenticatedSigner, trust: options.trust)
+            })
+          guard case .authenticated(let bootSet) = authentication,
+            bootSet.configuration.slot == 2,
+            bootSet.configuration.securityVersion >= options.securityFloor,
+            let kernel = kernelImageDigest(ofBootSet: archive)
+          else { throw TrainRecoveryMediaError.invalidRecoveryBootSet("authentication") }
+          var root = bootSet.inventory.systemImageRootHash
+          let systemRoot = withUnsafeBytes(of: &root) { Digest256($0, at: 0) }
+          return RecoveryBootSetReport(
+            securityVersion: bootSet.configuration.securityVersion, systemRoot: systemRoot,
+            kernelDigest: kernel, kernelOptions: bootSet.configuration.kernelOptions,
+            debugImage: bootSet.configuration.flags & debugImageBootFlag != 0)
+        }
+      }
+    }
   }
 }

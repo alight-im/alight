@@ -21,6 +21,7 @@
 # compiler on PATH.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/swiftq.sh"
 archs=${TARWIN_GUEST_ARCHS:-aarch64 x64 rv64}
 lldb=${TARWIN_LLDB:-}
 if [ -z "$lldb" ]; then
@@ -124,7 +125,10 @@ for arch in $archs; do
     fi
 done
 
-TARWIN_STOP_EVIDENCE="$work" nice -n 10 swift test \
-    --package-path "$here/../tarwin-trace/debug-image" -j 2 \
-    --filter guestProcessorsStoppedForLldbAreTheOnesLldbSaw
+(
+    export TARWIN_STOP_EVIDENCE="$work"
+    tarwin_conformance_swiftq swift test \
+        --package-path "$here/../tarwin-trace/debug-image" -j 2 \
+        --filter guestProcessorsStoppedForLldbAreTheOnesLldbSaw
+)
 echo "stop guest: LLDB saw every processor stopped where the guest stopped it"

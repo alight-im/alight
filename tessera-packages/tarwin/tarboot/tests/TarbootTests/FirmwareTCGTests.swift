@@ -222,6 +222,73 @@ import Testing
                     #expect(readHandoff(block: block, at: handoffBase, map: handoffMap,
                       at: handoffBase + 4096) == nil)
                   }
+                  // Panic evidence through the public composition (BO-081): the
+                  // region publishes with the map's panic-record type, offset
+                  // 208 names exactly its base or zero, and every refusal is
+                  // atomic.
+                  let panicMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+                  defer { panicMemory.deallocate() }
+                  let panicBase = UInt64(UInt(bitPattern: panicMemory.baseAddress!))
+                  var withPanic = owned
+                  withPanic.append(FirmwareRegion(base: panicBase, length: 4096, type: 2, attributes: 8))
+                  withPanic.sort { $0.base < $1.base }
+                  withPanic.withUnsafeBufferPointer { regions in
+                    info.security = 1
+                    var committed = info
+                    committed.panicRecord = panicBase
+                    let published = writeHandoff(committed, regions: regions, storage: handoff,
+                      archive: archivePages, archiveBytes: 1, kernel: kernelPages,
+                      panicRecord: KernelPhysicalAllocation(base: panicBase, length: 4096))
+                    #expect(published)
+                    let publishedMap = UnsafeRawBufferPointer(start: storage.advanced(by: 4096), count: 4096)
+                    var typed = false
+                    for index in 0..<128 {
+                      let at = index * 32
+                      guard at + 32 <= publishedMap.count else { break }
+                      let base = publishedMap.loadUnaligned(fromByteOffset: at, as: UInt64.self)
+                      let length = publishedMap.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self)
+                      if base == panicBase, length == 4096 {
+                        #expect(publishedMap[at + 16] == 9)
+                        typed = true
+                      }
+                      if base <= panicBase, panicBase + 4096 <= base + length, length > 4096 {
+                        #expect(publishedMap[at + 16] != 0)
+                      }
+                    }
+                    #expect(typed)
+                    let readBack = readHandoff(block: UnsafeRawBufferPointer(start: storage, count: 4096),
+                      at: handoffBase, map: publishedMap, at: handoffBase + 4096)
+                    #expect(readBack?.panicRecord == panicBase)
+
+                    for index in 0..<8192 { storage.storeBytes(of: UInt8(0xa5), toByteOffset: index, as: UInt8.self) }
+                    let pristine = Array(UnsafeRawBufferPointer(start: storage, count: 8192))
+                    func refused(_ bootInfo: BootInfo, _ panic: KernelPhysicalAllocation?) -> Bool {
+                      for index in 0..<8192 { storage.storeBytes(of: UInt8(0xa5), toByteOffset: index, as: UInt8.self) }
+                      let result = writeHandoff(bootInfo, regions: regions, storage: handoff,
+                        archive: archivePages, archiveBytes: 1, kernel: kernelPages,
+                        panicRecord: panic)
+                      return !result && Array(UnsafeRawBufferPointer(start: storage, count: 8192)) == pristine
+                    }
+                    // Offset 208 without the region, or naming memory outside
+                    // it, is not panic evidence.
+                    #expect(refused(committed, nil))
+                    var foreign = info
+                    foreign.panicRecord = panicBase + 4096
+                    #expect(refused(foreign, KernelPhysicalAllocation(base: panicBase, length: 4096)))
+                    // The region never shares a byte with another published object.
+                    #expect(refused(committed, KernelPhysicalAllocation(base: kernelBase, length: 4096)))
+                    #expect(refused(committed, KernelPhysicalAllocation(base: panicBase - 2048, length: 4096)))
+                  }
+                  // A region firmware memory does not owe this loader is no
+                  // region at all.
+                  owned.withUnsafeBufferPointer { regions in
+                    var committed = info
+                    committed.panicRecord = panicBase
+                    let unpublished = writeHandoff(committed, regions: regions, storage: handoff,
+                      archive: archivePages, archiveBytes: 1, kernel: kernelPages,
+                      panicRecord: KernelPhysicalAllocation(base: panicBase, length: 4096))
+                    #expect(!unpublished)
+                  }
                   var archive: UInt8 = 1
                   let measured = withUnsafeBytes(of: &archive) { input in
                     fw.measureBootSet(input, configuration: input)

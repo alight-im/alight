@@ -52,6 +52,8 @@ public struct KMetalTextureSlot {
   internal var generation: UInt64 = 0
   internal var nextFree: Int32 = 0
   internal var live = false
+  /// The client's reference is closed; the memory waits for its drains.
+  internal var closed = false
   internal var context: UInt64 = 0
   internal var epoch: UInt64 = 0
   internal var binding: UInt64 = 0
@@ -150,6 +152,7 @@ public struct KMetalTextureTable: ~Copyable {
     guard slots[index].generation < Self.maximumGeneration else { return nil }
     freeHead = slots[index].nextFree
     slots[index].live = true
+    slots[index].closed = false
     slots[index].context = context.id
     slots[index].epoch = context.epoch
     slots[index].binding = binding
@@ -173,7 +176,7 @@ public struct KMetalTextureTable: ~Copyable {
   public func resolve(
     _ texture: KMetalTexture, context: borrowing KMetalContext
   ) -> KMetalTextureDescription? {
-    guard context.acceptsWork, let index = unpack(texture),
+    guard context.acceptsWork, let index = unpack(texture), !slots[index].closed,
       slots[index].context == context.id, slots[index].epoch == context.epoch
     else { return nil }
     return KMetalTextureDescription(
@@ -186,7 +189,8 @@ public struct KMetalTextureTable: ~Copyable {
   }
 
   internal mutating func retain(_ texture: KMetalTexture) -> Bool {
-    guard let index = unpack(texture), slots[index].uses != .max else { return false }
+    guard let index = unpack(texture), !slots[index].closed, slots[index].uses != .max
+    else { return false }
     slots[index].uses += 1
     return true
   }
@@ -202,11 +206,17 @@ public struct KMetalTextureTable: ~Copyable {
     return slots[index].uses != 0
   }
 
-  /// Destroy a texture. It is refused while a presentation that copies from
-  /// it has not completed on the GPU, and until the caller's evidence that
-  /// CPU mappings and compositor sampling drained (Tarwin.md section 22).
+  /// Destroy the client's reference to a texture. From the first call it
+  /// resolves to nothing in new work, whatever the answer. The memory and
+  /// this table slot stay until submitted GPU work that already names the
+  /// texture completed and the caller's evidence says CPU mappings and
+  /// compositor sampling drained; call again to finish a drain that was not
+  /// complete (Tarwin.md section 22.6 rule 1). True means the memory is
+  /// released and the slot can be reused.
   public mutating func destroy(_ texture: KMetalTexture, drained: () -> Bool) -> Bool {
-    guard let index = unpack(texture), slots[index].uses == 0, drained() else { return false }
+    guard let index = unpack(texture) else { return false }
+    slots[index].closed = true
+    guard slots[index].uses == 0, drained() else { return false }
     let generation = slots[index].generation
     slots[index] = KMetalTextureSlot()
     slots[index].generation = generation

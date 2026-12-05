@@ -78,7 +78,10 @@ public func sealedStorageByteCount(payloadBytes: Int, contextBytes: Int) -> Int?
 /// key. `context` is the binding the caller proves when opening: a purpose
 /// string, the canonical digest of the boot measurements the data belongs
 /// to, or both. False when the key is not a usable sealing key, the nonce
-/// or output is the wrong length or the lengths do not fit the format.
+/// or output is the wrong length, the lengths do not fit the format or any
+/// input byte interval overlaps the output. Overlap is refused before the
+/// first header byte is written, because partial input cannot be evidence
+/// for a canonical blob.
 public func sealStorage(
   keyring: borrowing KernelKeyring, key: UInt64,
   context: UnsafeRawBufferPointer, plaintext: UnsafeRawBufferPointer,
@@ -86,7 +89,10 @@ public func sealStorage(
 ) -> Bool {
   guard nonce.count == 16,
     let total = sealedStorageByteCount(payloadBytes: plaintext.count, contextBytes: context.count),
-    output.count == total
+    output.count == total,
+    outputDisjoint(from: plaintext, into: output),
+    outputDisjoint(from: nonce, into: output),
+    outputDisjoint(from: context, into: output)
   else { return false }
   output[0] = sealedStorageMagic0
   output[1] = sealedStorageMagic1
@@ -112,8 +118,8 @@ public func sealStorage(
 ///
 /// Every refusal — a truncated or overlong blob, wrong magic, nonzero
 /// flags, length arithmetic that does not close, a context mismatch, an
-/// unusable key or a tag that does not prove — writes no plaintext byte and
-/// answers false.
+/// unusable key, overlapping input and output or a tag that does not prove —
+/// writes no plaintext byte and answers false.
 public func unsealStorage(
   keyring: borrowing KernelKeyring, key: UInt64,
   context: UnsafeRawBufferPointer, sealed: UnsafeRawBufferPointer,
@@ -122,7 +128,9 @@ public func unsealStorage(
   guard sealed.count >= sealedStorageHeaderBytes + sealedStorageTagBytes,
     sealed[0] == sealedStorageMagic0, sealed[1] == sealedStorageMagic1,
     sealed[2] == sealedStorageMagic2, sealed[3] == sealedStorageMagic3,
-    readLe32(sealed, at: 16) == 0
+    readLe32(sealed, at: 16) == 0,
+    outputDisjoint(from: sealed, into: output),
+    outputDisjoint(from: context, into: output)
   else { return false }
   let payloadBytes = readLe64(sealed, at: 4)
   let contextBytes = readLe32(sealed, at: 12)

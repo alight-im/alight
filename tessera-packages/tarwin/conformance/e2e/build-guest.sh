@@ -64,20 +64,20 @@ image=$work/$name
 if [[ $arch == rv64 ]]; then
     edk=${EDK_BASETOOLS:?set EDK_BASETOOLS to built EDK II BaseTools for rv64}
     [[ -x $edk/Source/C/bin/GenFw ]] || { echo "build-guest.sh: $edk has no built GenFw" >&2; exit 2; }
-    run "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -flto -O2 \
+    tarwin_conformance_swiftq "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -flto -O2 \
         -Wno-override-module -c "$work/guest.ll" -o "$work/guest.o"
-    run "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -O0 \
+    tarwin_conformance_swiftq "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -O0 \
         -Wno-override-module -c "$work/runtime.ll" -o "$work/runtime.o"
-    "$bin/ld.lld" -m elf64lriscv -pie --no-dynamic-linker --emit-relocs --no-relax --gc-sections \
+    tarwin_conformance_swiftq "$bin/ld.lld" -m elf64lriscv -pie --no-dynamic-linker --emit-relocs --no-relax --gc-sections \
         -e efi_main -T "$edk/Scripts/GccBase.lds" --defsym=PECOFF_HEADER_SIZE=0x240 \
         "$work/guest.o" "$work/runtime.o" -o "$work/guest.elf"
     "$edk/Source/C/bin/GenFw" -e UEFI_APPLICATION -o "$image" "$work/guest.elf"
 else
-    run "$bin/clang" -target "$pe" -mno-stack-arg-probe -flto -O2 -Wno-override-module \
+    tarwin_conformance_swiftq "$bin/clang" -target "$pe" -mno-stack-arg-probe -flto -O2 -Wno-override-module \
         -c "$work/guest.ll" -o "$work/guest.obj"
-    run "$bin/clang" -target "$pe" -mno-stack-arg-probe -O0 -Wno-override-module \
+    tarwin_conformance_swiftq "$bin/clang" -target "$pe" -mno-stack-arg-probe -O0 -Wno-override-module \
         -c "$work/runtime.ll" -o "$work/runtime.obj"
-    "$bin/lld-link" /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
+    tarwin_conformance_swiftq "$bin/lld-link" /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
         "/out:$image" "$work/guest.obj" "$work/runtime.obj"
 fi
 echo "$image"

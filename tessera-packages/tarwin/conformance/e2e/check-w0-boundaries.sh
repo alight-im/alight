@@ -42,10 +42,10 @@ tools=${TARWIN_E2E_TOOLS:-$output/tools}
 mkdir -p "$tools"
 
 echo "building the evaluator"
-run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" \
+tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" \
     --product tarwin-boot-e2e >"$output/host-build.log" 2>&1 \
     || { cat "$output/host-build.log" >&2; exit 2; }
-evaluator=$(run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" --show-bin-path)/tarwin-boot-e2e
+evaluator=$(tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" --show-bin-path)/tarwin-boot-e2e
 
 # A signer without ML-DSA-65 is a missing host requirement, not evidence that
 # the tree's image producer is broken. rv64 needs no signer because the tree

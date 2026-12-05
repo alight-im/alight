@@ -39,10 +39,10 @@ kernel=$tools/kernel
 mkdir -p "$kernel" "$tools"
 
 echo "building the evaluator"
-run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" \
+tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" \
     --product tarwin-boot-e2e >"$output/host-build.log" 2>&1 \
     || { cat "$output/host-build.log" >&2; exit 2; }
-evaluator=$(run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" --show-bin-path)/tarwin-boot-e2e
+evaluator=$(tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" --show-bin-path)/tarwin-boot-e2e
 
 # Configuration, compose-kernel.sh variant. `panic-probe` composes the
 # variant named `probe`; the empty variant is the base composition.

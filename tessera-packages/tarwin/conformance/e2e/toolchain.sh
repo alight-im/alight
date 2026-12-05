@@ -14,6 +14,10 @@ fi
 bin=$(dirname -- "$swiftc")
 nicecmd=$(command -v nice || true)
 run() { if [[ -n $nicecmd ]]; then "$nicecmd" -n 10 "$@"; else "$@"; fi; }
+# SwiftPM builds and direct compiler runs are machine-wide queue work. `run`
+# remains for emulators and already-built harness executables.
+e2e_here=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$e2e_here/../swiftq.sh"
 # A long-running scenario that needs only part of the tree sets this array to
 # the paths its build reads before calling `snapshot_scenario_exec`; empty is
 # the whole end-to-end boot tree.
@@ -65,11 +69,11 @@ snapshot_scenario_exec() {  # <script name> <output directory> <arguments for th
 # once more, and its second ending stands.
 compile() {
     local code=0
-    run "$swiftc" "$@" || code=$?
+    tarwin_conformance_swiftq "$swiftc" "$@" || code=$?
     if ((code >= 128)); then
         echo "the compiler was ended by signal $((code - 128)); compiling again" >&2
         code=0
-        run "$swiftc" "$@" || code=$?
+        tarwin_conformance_swiftq "$swiftc" "$@" || code=$?
     fi
     return $code
 }

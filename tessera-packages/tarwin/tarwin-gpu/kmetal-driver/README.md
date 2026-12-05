@@ -13,8 +13,11 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
 ## What is here
 
 - `TarwinKMetal`: contexts and epochs (Tarwin.md section 22.6), textures
-  with exact format, layout, compression and usage metadata plus drain-gated
-  destruction (sections 22.6 and 22.7), shared events as timelines that
+  with exact format, layout, compression and usage metadata. Destroying a
+  texture closes its client reference at once, so it admits no new work,
+  while its memory and table slot drain behind GPU uses, CPU mappings and
+  compositor sampling before reuse (sections 22.6 and 22.7). It also holds
+  shared events as timelines that
   advance only on exact completion or failure (section 22.9), serial
   presentation queues with work-interval deadlines and separate GPU
   completion and compositor release (sections 22.8 and 22.9), performance

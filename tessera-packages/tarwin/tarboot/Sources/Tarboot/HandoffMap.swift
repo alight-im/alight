@@ -358,12 +358,16 @@ func writeCompleteHandoff(
   /// executable mapping or signature claim is implied. The kernel reservation
   /// is published as reserved memory: Appendix A.1 has no kernel-specific type,
   /// and marking any of it usable would let the kernel allocator reuse the
-  /// image under execution.
+  /// image under execution. `panicRecord` is the region the machine keeps for
+  /// the kernel's panic record (decision BO-081); it is published with the
+  /// map's panic-record type, and offset 208 of the block must then be either
+  /// zero or exactly its base.
   @unsafe public func writeHandoff(
     _ initial: BootInfo, regions: UnsafeBufferPointer<FirmwareRegion>,
     storage: borrowing FirmwareBootServices.LoaderPages,
     archive: borrowing FirmwareBootServices.LoaderPages, archiveBytes: UInt64,
     kernel: borrowing FirmwareBootServices.LoaderPages,
+    panicRecord: KernelPhysicalAllocation? = nil,
     debugFixedGeneration: DebugQEMUFixedGeneration? = nil, mapCapacity: Int? = nil
   ) -> Bool {
     guard storage.length <= UInt64(Int.max),
@@ -378,6 +382,7 @@ func writeCompleteHandoff(
       archive: LoaderExtent(base: archive.base, length: archive.length, kind: 7),
       archiveBytes: archiveBytes,
       kernel: LoaderExtent(base: kernel.base, length: kernel.length, kind: 1),
+      panicRecord: panicRecord.map { LoaderExtent(base: $0.base, length: $0.length, kind: 9) },
       debugFixedGeneration: debugFixedGeneration,
       mapCapacity: mapCapacity) != nil
   }

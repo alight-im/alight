@@ -446,15 +446,18 @@ public struct KernelKeyring: ~Copyable {
   /// context never opens under another. `output` is exactly the plaintext
   /// length plus 32 and receives the ciphertext followed by the tag; it
   /// carries no key material and may be stored anywhere. False when the key
-  /// is not a usable sealing key, the nonce is not 16 bytes or the output
-  /// is the wrong length.
+  /// is not a usable sealing key, the nonce is not 16 bytes, the output is
+  /// the wrong length or any input byte interval overlaps the output.
   public func seal(
     _ plaintext: UnsafeRawBufferPointer, with key: UInt64,
     nonce: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
     into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
     guard let index = readyIndex(of: key, .sealing), nonce.count == 16,
-      output.count >= 32, output.count - 32 == plaintext.count
+      output.count >= 32, output.count - 32 == plaintext.count,
+      outputDisjoint(from: plaintext, into: output),
+      outputDisjoint(from: nonce, into: output),
+      outputDisjoint(from: context, into: output)
     else { return false }
     var subkeys = InlineArray<64, UInt8>(repeating: 0)
     let derived = withUnsafeMutableBytes(of: &subkeys) { subkeys in
@@ -489,15 +492,18 @@ public struct KernelKeyring: ~Copyable {
   /// same 16 bytes and binding the blob was sealed with. The tag is proved
   /// in constant time before one plaintext byte is written: on any refusal —
   /// an unusable key, a wrong length, a changed byte of the ciphertext or
-  /// tag, or a different nonce or context — `output` is never touched.
-  /// False on every refusal.
+  /// tag, a different nonce or context, or an input byte interval overlapping
+  /// the output — `output` is never touched. False on every refusal.
   public func open(
     _ sealed: UnsafeRawBufferPointer, with key: UInt64,
     nonce: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
     into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
     guard let index = readyIndex(of: key, .sealing), nonce.count == 16, sealed.count >= 32,
-      output.count == sealed.count - 32
+      output.count == sealed.count - 32,
+      outputDisjoint(from: sealed, into: output),
+      outputDisjoint(from: nonce, into: output),
+      outputDisjoint(from: context, into: output)
     else { return false }
     let payloadBytes = sealed.count - 32
     var subkeys = InlineArray<64, UInt8>(repeating: 0)

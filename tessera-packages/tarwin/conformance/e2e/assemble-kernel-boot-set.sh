@@ -49,9 +49,9 @@ trap 'rm -rf "$identity"' EXIT
 
 product() {  # <package directory> <scratch name> <product> -> path of the built executable
     local directory
-    run swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --product "$3" >&2 || exit 1
+    tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --product "$3" >&2 || exit 1
     # A product that built and cannot be found says nothing about the tree.
-    directory=$(run swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --show-bin-path) \
+    directory=$(tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$1" --scratch-path "$tools/$2" --show-bin-path) \
         && [[ -x $directory/$3 ]] \
         || { echo "assemble-kernel-boot-set.sh: $3 built and cannot be located" >&2; exit 2; }
     echo "$directory/$3"
@@ -61,8 +61,8 @@ sign=$(product "$tarwin/tarwin-image" tarwin-image tarwin-image-sign)
 pack=$(product "$tarwin/tarboot" tarboot-set tarboot-set)
 fixture=$(product "$tarwin/tarwin-loader" sign-fixture sign-fixture)
 
-"$bin/clang" "${assemble[@]}" -c "$here/guest/EarlyImage.S" -o "$output/early.o"
-"$bin/ld.lld" -pie -z norelro -z max-page-size=16384 --no-dynamic-linker \
+tarwin_conformance_swiftq "$bin/clang" "${assemble[@]}" -c "$here/guest/EarlyImage.S" -o "$output/early.o"
+tarwin_conformance_swiftq "$bin/ld.lld" -pie -z norelro -z max-page-size=16384 --no-dynamic-linker \
     -T "$tarwin/tarboot/soc/qemu/kernel/early.ld" \
     -o "$output/early.pie" "$output/early.o"
 

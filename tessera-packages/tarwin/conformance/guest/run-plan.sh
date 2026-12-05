@@ -26,6 +26,7 @@
 # boundary); the machines must still execute the whole plan.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../swiftq.sh"
 [ $# -ge 2 ] || { echo "usage: run-plan.sh <label> <case-key>..." >&2; exit 2; }
 label=$1
 shift
@@ -122,8 +123,11 @@ done
 # The same bytes through the adapter's parser and the controller's checkers.
 printf 'check\n' > "$work/build.txt"
 printf '%s\n' "$archs" > "$work/archs.txt"
-TARWIN_GUEST_EVIDENCE="$work" nice -n 10 swift test --package-path "$here/.." -j 2 \
-    --filter "${TARWIN_GUEST_SCORING:-guestCapturesPassTheAdapterParserAndTheControllerCheckers}"
+(
+    export TARWIN_GUEST_EVIDENCE="$work"
+    tarwin_conformance_swiftq swift test --package-path "$here/.." -j 2 \
+        --filter "${TARWIN_GUEST_SCORING:-guestCapturesPassTheAdapterParserAndTheControllerCheckers}"
+)
 if [ -n "${TARWIN_GUEST_SCORING:-}" ]; then
     echo "$label: the captures passed $TARWIN_GUEST_SCORING"
 else

@@ -31,6 +31,18 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack bootmedia --package <archive> --output <media-root>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack bootmediacheck --package <archive> --media <media-root>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -75,7 +87,7 @@ var arguments = Array(CommandLine.arguments.dropFirst())
 guard let mode = arguments.first,
   [
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
-    "mediacheck",
+    "mediacheck", "bootmedia", "bootmediacheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -86,6 +98,8 @@ var package: String?
 var directory: String?
 var metadataPath: String?
 var mediaPath: String?
+var recoveryBootSetPath: String?
+var recoverySignaturePath: String?
 var drivers: [String] = []
 var roots: [TrustedSigningRoot] = []
 var revocations: [UInt8]?
@@ -103,6 +117,8 @@ while !arguments.isEmpty {
   case "--directory": directory = value
   case "--metadata": metadataPath = value
   case "--media": mediaPath = value
+  case "--recovery-boot-set": recoveryBootSetPath = value
+  case "--recovery-signature": recoverySignaturePath = value
   case "--boot-driver": drivers.append(value)
   case "--release-root":
     roots.append(TrustedSigningRoot(der: objectBytes(value), signerClass: .tesseraRelease))
@@ -149,6 +165,15 @@ func printReport(_ report: TrainPublicationReport) {
   print("delta editions \(report.deltaBases.count)")
 }
 
+func printBootableReport(_ report: BootableRecoveryMediaReport) {
+  printReport(report.train)
+  print("recovery security version \(report.bootSet.securityVersion)")
+  print("recovery system root \(hex(report.bootSet.systemRoot))")
+  print("recovery kernel digest \(hex(report.bootSet.kernelDigest))")
+  print("recovery kernel options \(report.bootSet.kernelOptions)")
+  print("recovery debug image \(report.bootSet.debugImage)")
+}
+
 do {
   switch mode {
   case "pack":
@@ -184,6 +209,22 @@ do {
     guard let package, let mediaPath else { usage() }
     printReport(
       try validateTrainRecoveryMedia(package: package, media: mediaPath, options: validationOptions()))
+  case "bootmedia":
+    guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printBootableReport(
+      try stageBootableRecoveryMedia(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, output: output,
+        options: validationOptions()))
+  case "bootmediacheck":
+    guard let package, let mediaPath, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printBootableReport(
+      try validateBootableRecoveryMedia(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, media: mediaPath,
+        options: validationOptions()))
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {

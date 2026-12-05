@@ -10,7 +10,7 @@ import TarwinSecurityKernel
 // still names the `tarwin-hosted` system in its index, so it remains
 // development evidence rather than native acceptance.
 
-private struct HostedSecurityChecks {
+struct HostedSecurityChecks {
   var failureCount = 0
   var failures: [String] = []
 
@@ -22,7 +22,7 @@ private struct HostedSecurityChecks {
   }
 }
 
-private func hostedAcceptanceSecurityMachineCase(
+func hostedAcceptanceSecurityMachineCase(
   key: String, behavior: String, title: String,
   body: @escaping @Sendable (HostedMachine, inout HostedSecurityChecks) -> Bool
 ) -> HostedCase {
@@ -702,5 +702,5 @@ func securityAcceptanceCases() -> [HostedCase] {
       key: "security.key-isolation", behavior: "key-isolation",
       title: "sealed, locked, ready and retired kernel key isolation",
       body: keyIsolation),
-  ]
+  ] + attestationAcceptanceCases()
 }

@@ -147,6 +147,47 @@ final class KMetalPresentationQueueTests: XCTestCase {
     }
   }
 
+  func testDestroyingATextureClosesItBeforeItsMemoryDrains() {
+    scripted(textureCapacity: 1) { queue, context, textures in
+      guard
+        let texture = textures.create(
+          context: context, binding: 9, width: 4, height: 4, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.presentSource),
+        case .submitted(let frame) = queue.present(
+          .texture(texture), deadline: 9, now: 1, context: context, textures: &textures)
+      else { return XCTFail() }
+
+      XCTAssertFalse(textures.destroy(texture, drained: { true }))
+      XCTAssertNil(
+        textures.resolve(texture, context: context),
+        "a texture whose client reference was destroyed still admitted new work")
+      XCTAssertEqual(textures.count, 1, "memory in use by the GPU was released")
+      XCTAssertNil(
+        textures.create(
+          context: context, binding: 10, width: 4, height: 4, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.presentSource),
+        "an undrained texture's storage was reused")
+
+      queue.withBackend { $0.events = [.rendered(serial: frame.serial)] }
+      XCTAssertEqual(queue.poll(now: 2, textures: &textures), .gpuCompleted(frame, late: false))
+      XCTAssertFalse(textures.inUse(texture))
+      XCTAssertFalse(
+        textures.destroy(texture, drained: { false }),
+        "memory was released before CPU mappings and compositor sampling drained")
+      XCTAssertEqual(textures.count, 1)
+      XCTAssertTrue(textures.destroy(texture, drained: { true }))
+      XCTAssertEqual(textures.count, 0)
+      XCTAssertNotNil(
+        textures.create(
+          context: context, binding: 10, width: 4, height: 4, depth: 1, layers: 1,
+          mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
+          usage: KMetalTextureUsage.presentSource),
+        "a fully drained texture's storage was not reusable")
+    }
+  }
+
   func testAPresentationSourceMustMatchTheFamilyProfileExactly() {
     var backend = ScriptedBackend()
     backend.sourceRequirement = KMetalTextureRequirement(
@@ -308,11 +349,6 @@ final class KMetalPresentationQueueTests: XCTestCase {
       else { return XCTFail() }
       XCTAssertNotEqual(reused, small)
       XCTAssertNil(textures.resolve(small, context: context), "a stale reference resolved")
-      XCTAssertFalse(textures.destroy(good, drained: { false }))
-      guard
-        case .submitted = queue.present(
-          .texture(good), deadline: 9, now: 1, context: context, textures: &textures)
-      else { return XCTFail() }
       XCTAssertEqual(textures.resolve(good, context: context)?.binding, 12)
     }
   }
@@ -384,6 +420,9 @@ final class KMetalPresentationQueueTests: XCTestCase {
       XCTAssertEqual(queue.event.value, queue.event.reserved, "a point was left pending")
       XCTAssertTrue(textures.inUse(texture), "memory the device may be reading was freed")
       XCTAssertFalse(textures.destroy(texture, drained: { true }))
+      XCTAssertNil(
+        textures.resolve(texture, context: context),
+        "a destroyed in-flight texture still admitted new work")
       XCTAssertTrue(queue.retire(textures: &textures, drained: { true }))
       XCTAssertTrue(textures.destroy(texture, drained: { true }))
     }
