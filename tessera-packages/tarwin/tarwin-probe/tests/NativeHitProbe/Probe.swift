@@ -20,6 +20,8 @@ func harnessImage(_ index: UInt, _ bytes: UnsafeMutablePointer<UInt>) -> UnsafeR
 @_extern(c, "harness_write") func harnessWrite(_ text: UnsafePointer<UInt8>)
 @_extern(c, "harness_sync_text") func harnessSyncText(_ start: UnsafeMutableRawPointer, _ bytes: UInt)
 @_extern(c, "harness_foreign_trap") func harnessForeignTrap() -> UInt64
+@_extern(c, "harness_shadow_stack") func harnessShadowStack() -> UInt64
+@_extern(c, "harness_ssp") func harnessSsp() -> UInt64
 
 nonisolated(unsafe) var arenaUsed: UInt = 0
 nonisolated(unsafe) var failures: UInt64 = 0
@@ -34,6 +36,11 @@ nonisolated(unsafe) var bindings = UnsafeBufferPointer<ProbeMapBinding>(start: n
 nonisolated(unsafe) var innerImage: UInt64 = 0
 nonisolated(unsafe) var innerWord: UInt64 = 0
 nonisolated(unsafe) var innerFaulted = false
+/// Whether this machine enters hits with a live shadow stack. False both
+/// where the extension is absent and on the ISAs this harness does not
+/// activate it, in which case the hits run exactly as before.
+nonisolated(unsafe) var shadowLive = false
+nonisolated(unsafe) var initialSsp: UInt64 = 0
 
 func carve(_ bytes: UInt, alignment: UInt = 16) -> UnsafeMutableRawBufferPointer {
   let start = (arenaUsed + alignment - 1) / alignment * alignment
@@ -108,7 +115,7 @@ func hit(
       hook: hook, cpu: 0,
       maps: maps ? bindings : UnsafeBufferPointer(start: nil, count: 0), packet: packet)
   else { return (0, true) }
-  let word = frames.pointee.run(&frame, entry: text, context: context)
+  let word = frames.pointee.run(&frame, entry: text, context: context, shadowStack: shadowLive)
   return (word, frame.faulted)
 }
 
@@ -126,6 +133,11 @@ func word(_ bytes: UnsafeMutableRawBufferPointer, _ index: Int) -> UInt64 {
 
 @_cdecl("probe_main")
 func probeMain() -> UInt64 {
+  shadowLive = harnessShadowStack() != 0
+  let shadowMark: StaticString =
+    shadowLive ? "NATIVE-HIT-SHADOW-LIVE\n" : "NATIVE-HIT-SHADOW-ABSENT\n"
+  if shadowLive { initialSsp = harnessSsp() }
+  harnessWrite(shadowMark.utf8Start)
   // The kernel's fixed storage: one CPU's frame slot, the image extents and
   // the fixture probes' maps (an array of 64 words, a ring of two-word
   // records, a hash table).
@@ -398,5 +410,12 @@ func probeMain() -> UInt64 {
   let after = hit(counter.text, hook: .tracepoint, context: UnsafeRawPointer(lanes))
   check(after.word == ProbeNativeVerdict.encode(.none) && !after.faulted, "a hit after the traps")
   check(word(elementBytes, 5) == before &+ 1, "its map store")
+
+  // 8. With a live shadow stack every hit, trapped or not, left the hart's
+  //    shadow pointer exactly where the run found it: no hit may leak or
+  //    consume a shadow word across the entry trampoline.
+  if shadowLive {
+    check(harnessSsp() == initialSsp, "shadow stack balanced across the run")
+  }
   return failures
 }

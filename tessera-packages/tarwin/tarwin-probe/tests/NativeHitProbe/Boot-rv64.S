@@ -1,6 +1,11 @@
 /*
  * Bare-metal harness for the native hit probe on rv64: one hart of QEMU's
- * virt machine in M-mode, entered at reset with no firmware.
+ * virt machine, entered at reset in M-mode with no firmware. The probe
+ * kernel itself runs in S-mode, entered through one mret after the harness
+ * opens the memory map to it: shadow-stack activation exists only below
+ * M-mode, so the trampoline's shadow-stack path cannot execute any other
+ * way. Traps stay with the M-mode vector, which answers them exactly as
+ * before; the machine report and exit paths are unchanged.
  *
  * Probe.swift is the kernel here. This file holds what Swift cannot say:
  * the reset code, the trap vector that plays the architecture port's trap
@@ -17,15 +22,63 @@
 _start:
     csrw mie, zero
     la sp, harness_stack_top
+    /* Detect the shadow-stack extension before trusting any use of it: the
+       enable bit is write-1-read in menvcfg, and a machine without the
+       extension either has no such bit or no such register. Any trap during
+       detection restarts at detect_done with the flag left zero. */
+    la t0, detect_trap
+    csrw mtvec, t0
+    li t0, 0x8                      /* menvcfg.SSE: shadow stack in S-mode */
+    csrs menvcfg, t0
+    csrr t0, menvcfg
+    andi t0, t0, 8
+    la t1, harness_zicfiss
+    sd t0, 0(t1)
+detect_done:
     la t0, trap
     csrw mtvec, t0
+    /* The machine executes the probe kernel in S-mode, as on a booted Tarwin:
+       shadow-stack activation exists only below M-mode, so a pure M-mode
+       harness could never exercise the trampoline's shadow-stack path. Open
+       one PMP range over everything, keep every exception in M-mode and
+       enter the kernel with MPP=S. */
+    li t0, -1
+    csrw pmpaddr0, t0
+    li t0, 0x1f                     /* NAPOT, read, write and execute */
+    csrw pmpcfg0, t0
+    csrw medeleg, zero
+    li t0, 0x1800
+    csrc mstatus, t0
+    li t0, 0x0800                   /* MPP = S */
+    csrs mstatus, t0
+    la t0, smode_entry
+    csrw mepc, t0
+    mret
+
+.balign 16
+detect_trap:
+    la t0, detect_done
+    csrw mepc, t0
+    mret
+
+.balign 16
+smode_entry:
+    /* With the extension live the hart needs its shadow stack pointer before
+       the first kernel call pushes a return address. */
+    la t0, harness_zicfiss
+    ld t0, 0(t0)
+    beqz t0, run_kernel
+    la t0, harness_shadow_top
+    csrw 0x011, t0                  /* ssp */
+run_kernel:
     call probe_main
-    bnez a0, 1f
+    bnez a0, kernel_failed
     la a0, pass_message
     call harness_write
     li t1, 0x5555
     j leave
-1:  la a0, fail_message
+kernel_failed:
+    la a0, fail_message
     call harness_write
     li t1, 0x13333
 leave:
@@ -54,6 +107,23 @@ harness_write:
 .globl harness_sync_text
 harness_sync_text:
     fence.i
+    ret
+
+/* uint64_t harness_shadow_stack(void): nonzero when the machine runs the
+   kernel with the shadow-stack extension active. */
+.balign 16
+.globl harness_shadow_stack
+harness_shadow_stack:
+    la t0, harness_zicfiss
+    ld a0, 0(t0)
+    ret
+
+/* uint64_t harness_ssp(void): the hart's shadow stack pointer. Reachable
+   only while the extension is active; the caller proves that first. */
+.balign 16
+.globl harness_ssp
+harness_ssp:
+    csrr a0, 0x011
     ret
 
 /* uint64_t harness_foreign_trap(void): kernel code that traps. The handler
@@ -206,7 +276,16 @@ pass_message: .asciz "NATIVE-HIT-PROBE rv64\n"
 fail_message: .asciz "FAIL native hit probe\n"
 trap_message: .asciz "FAIL unexpected exception\n"
 
+.section .data,"aw",@progbits
+.balign 8
+.globl harness_zicfiss
+harness_zicfiss:
+    .zero 8
+
 .section .bss,"aw",@nobits
 .balign 16
     .zero 262144
 harness_stack_top:
+.balign 16
+    .zero 4096
+harness_shadow_top:

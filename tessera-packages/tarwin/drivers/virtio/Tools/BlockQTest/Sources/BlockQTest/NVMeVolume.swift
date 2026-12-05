@@ -11,6 +11,7 @@ import TarwinIPC
 /// NVMe transfer gets one directional VT-d translation and a terminal drain.
 private final class NVMeCipherDisk: TrfsRetiredBlockIO {
   let blocks: UInt64, stage: SectorPin
+  let partition = TrfsPartitionIdentity(low: 0x4e56_4d45, high: 1)!
   let q: QTest, dma: TranslatedDisk, channel: BlockChannel,
     controller: UnsafeMutablePointer<NVMeController>
   var error: Error?, key: UInt64 = 0, transfers = 0
@@ -122,7 +123,13 @@ final class NVMeVolumeScenario {
     try withUnsafeMutablePointer(to: &controller) { dev in
       let disk = NVMeCipherDisk(q, dma, channel, dev, stage)
       try withUnsafeMutablePointer(to: &key) { k in
-        let media = TrfsEncryptedMedia(io: disk, cipher: k, privatePage: cache, ciphertext: stage)!
+        guard
+          let binding = TrfsVolumeCryptoBinding(
+            partition: disk.partition, keyEpoch: 1, keyObject: k.pointee.keyObject,
+            blocks: disk.blocks)
+        else { throw Failure("Invalid NVMe TRFS crypto binding") }
+        let media = TrfsEncryptedMedia(
+          io: disk, cipher: k, privatePage: cache, ciphertext: stage, binding: binding)!
         var v = TrfsVolume(media: media, scratch: pages[2])!
         if existingSignedDisk || written != nil {
           let mounted: Bool

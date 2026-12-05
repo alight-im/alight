@@ -16,8 +16,15 @@ each such hit ends as failed while the hit it interrupted, or that
 interrupted it, finishes. A trap outside every recorded image is left to
 the kernel.
 
-Not covered here: the trampoline's shadow-stack paths, which need a machine
-running with GCS, CET or Zicfiss on.
+On rv64 the probe kernel runs in S-mode with the hart's shadow stack active
+where the machine implements Zicfiss (QEMU's `max` cpu does): every hit,
+trapped or returning, then enters and leaves through the trampoline's real
+`sspush`/`sspopchk` path, and the run proves the shadow pointer balanced
+across nine hundred trapped hits. A machine without the extension prints
+the bounded absence marker instead and that evidence is not claimed.
+
+Not covered here: the trampoline's shadow-stack paths on aarch64 and x64,
+which need a machine running with GCS or CET on.
 
     sh run.sh            # all three
     sh run.sh rv64       # one

@@ -257,7 +257,21 @@ A release build never uses the workflow checkout's working tree or a
 pre-existing build directory. Every release product is built release-mode
 from scratch in two independent partial `git archive` exports of the tagged
 commit, limited to the package and its local dependency closure, and the two
-hashes must match before the second export's binary is staged. The release job
+hashes must match before the second export's binary is staged. Differing
+export paths alone cannot catch output that embeds a machine detail constant
+across both passes, so the two builds run in scrubbed environments under
+deliberately different user-facing state: each pass builds through `env -i`
+with only an explicit variable set, inheriting nothing from the runner, and
+the passes differ in `USER`/`LOGNAME`, locale, timezone, home, temporary
+directory and a `PATH` that gains an export-specific empty entry, so a tool
+that embeds even the inherited search list cannot hash identically in both
+passes. Identical homes, user names, locales or timezones in both passes —
+or uncontrolled CI variables inherited by both — would let an embedded host
+detail hash identically even though a rebuild elsewhere diverges.
+Timestamp-aware tools receive the commit time through `SOURCE_DATE_EPOCH`,
+so reproducibility means rebuilding the commit rather than freezing whenever
+CI happened to run, and `ZERO_AR_DATE` asks archivers to omit their own
+timestamps when a product links through an archive. The release job
 aggregates the explicit result of every dependency: planning and validation
 must succeed, a platform matrix may skip only when it planned no binaries, and
 publication never runs after a failed, cancelled or unexpectedly skipped leg.

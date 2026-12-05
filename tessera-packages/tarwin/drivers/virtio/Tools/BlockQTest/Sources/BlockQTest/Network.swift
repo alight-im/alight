@@ -189,7 +189,7 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
   var copied: [UInt8] = []
   var receivedIp: [UInt8] = []
   var done = false
-  let ok = inbound.deliver(id: id, sync: { $0 == 71 }) { pin, n in
+  let ok = inbound.deliver(id: id, sync: { $0 == 71 }) { pin, _, n, _, _ in
     guard pin == 71, n == count else { return }
     let bytes = (0..<Int(n)).map { UInt8(q.read("b", rxFrame + UInt64($0))) }
     guard bytes.prefix(14).elementsEqual(frame.prefix(14)) else { return }
