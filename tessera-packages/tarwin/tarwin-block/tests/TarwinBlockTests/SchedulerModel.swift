@@ -108,12 +108,14 @@ final class SchedulerModelTests: XCTestCase {
   }
 
   private func run(
-    seed: UInt64, depth: UInt32, queues: UInt32, slots: Int, steps: Int, mostlyBackground: Bool
+    seed: UInt64, depth: UInt32, queues: UInt32, slots: Int, steps: Int, mostlyBackground: Bool,
+    zoned: Bool = false
   ) {
     let slab = BlockTestSlotSlab(count: slots)
+    let zoneBlocks: UInt64 = zoned ? 10 : 0
     let limits = BlockLimits(
-      capacity: 96, blockBytes: 512, maxVectors: 8, flush: true, fua: true, discard: true,
-      zero: true, readOnly: false, atomicUnit: 1)!
+      capacity: 96, blockBytes: 512, maxVectors: 8, flush: true, fua: true,
+      discard: !zoned, zero: true, readOnly: false, atomicUnit: 1, zoneBlocks: zoneBlocks)!
     var queue = BlockQueue(
       limits: limits, queueCount: queues, pendingLimit: slots, depth: depth, slots: slab.slots)!
     var model = SchedulerModel(depth: depth, zoneBlocks: limits.zoneBlocks)
@@ -124,17 +126,43 @@ final class SchedulerModelTests: XCTestCase {
       mostlyBackground
       ? [.background, .background, .background, .background, .background, .interactive]
       : [.background, .utility, .standard, .initiated, .interactive, .deadline]
-    let operations: [BlockOp] = [.read, .read, .read, .write, .write, .discard, .fua]
+    let operations: [BlockOp] =
+      zoned
+      ? [.read, .read, .read, .write, .write, .fua, .zero, .atomic]
+      : [.read, .read, .read, .write, .write, .discard, .fua]
+    let zoneActions: [ZoneAction] = [.open, .close, .finish, .reset]
 
     for step in 0..<steps {
       let choice = random.next(100)
       if choice < 40 {
         let flush = random.next(12) == 0
-        let lba = UInt64(random.next(80))
+        var op: BlockOp = flush ? .flush : operations[random.next(operations.count)]
+        var lba: UInt64 = flush ? 0 : UInt64(random.next(80))
+        var blocks: UInt64 = flush ? 0 : UInt64(1 + random.next(8))
+        var zone = ZoneAction.none
+        if zoned, !flush {
+          // Ten-block zones over ninety-six blocks leave a short final zone.
+          // Generate only media-valid shapes so acceptance remains a test of
+          // fixed capacity, never accidental shape refusal.
+          let zoneCount = 10
+          let zoneIndex = UInt64(random.next(zoneCount))
+          let zoneStart = zoneIndex * zoneBlocks
+          let zoneLength = min(zoneBlocks, limits.capacity - zoneStart)
+          if random.next(12) == 0 {
+            op = .zone
+            lba = zoneStart
+            blocks = zoneLength
+            zone = zoneActions[random.next(zoneActions.count)]
+          } else if op != .read {
+            let offset = UInt64(random.next(Int(zoneLength)))
+            lba = zoneStart + offset
+            blocks = op == .atomic ? 1 : UInt64(1 + random.next(Int(zoneLength - offset)))
+          }
+        }
         let command = BlockCommand(
-          op: flush ? .flush : operations[random.next(operations.count)],
-          lba: flush ? 0 : lba, blocks: flush ? 0 : UInt64(1 + random.next(8)),
-          qos: classes[random.next(classes.count)], queue: UInt32(random.next(Int(queues))))
+          op: op, lba: lba, blocks: blocks,
+          qos: classes[random.next(classes.count)], queue: UInt32(random.next(Int(queues))),
+          zone: zone)
         let id = queue.enqueue(command)
         XCTAssertEqual(id != 0, model.entries.count < slots, "seed \(seed) step \(step)")
         if id != 0 { model.entries.append(.init(command: command, id: id)) }
@@ -210,6 +238,25 @@ final class SchedulerModelTests: XCTestCase {
           run(
             seed: seed, depth: depth, queues: queues, slots: 40, steps: 3_000,
             mostlyBackground: seed % 2 == 0)
+        }
+      }
+    }
+  }
+
+  /// The same conformance over zoned media. Disjoint write-like operations
+  /// in one zone are ordered through its write pointer while operations in
+  /// different zones stay independent; the index has to reproduce that rule
+  /// exactly through partial zones, zone-management operations, flush
+  /// barriers, cancellation and restart replay.
+  func testSchedulerIssuesWhatTheRuleIssuesOnRandomZonedWorkloads() {
+    var seed: UInt64 = 0x5eed_20ed_0000_0001
+    for depth: UInt32 in [1, 2, 4] {
+      for queues: UInt32 in [1, 3] {
+        for _ in 0..<8 {
+          seed &+= 0x9e37_79b9_7f4a_7c15
+          run(
+            seed: seed, depth: depth, queues: queues, slots: 40, steps: 3_000,
+            mostlyBackground: seed % 2 == 0, zoned: true)
         }
       }
     }

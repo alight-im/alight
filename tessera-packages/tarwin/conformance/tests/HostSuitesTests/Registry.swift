@@ -195,6 +195,34 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   }
 }
 
+// The freestanding stage-two diagnostics compile their guest before booting
+// it. Every wrapper that invokes one submits the whole diagnostic as one
+// machine-wide queue job; otherwise a conformance entry bypasses the shared
+// build host's compile limit merely because the compiler invocation happens
+// inside a child script rather than in SwiftPM.
+@Test func stageTwoHarnessGuestDiagnosticsAreQueued() throws {
+  let root = tarwinRoot()
+  var checked: Set<String> = []
+  for entry in hostSuiteEntries {
+    guard case .script(let path) = entry.execution, path.hasPrefix("conformance/")
+    else { continue }
+    let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    guard text.contains("StageTwoHarness") else { continue }
+    checked.insert(entry.id)
+    #expect(text.contains("swiftq.sh"), Comment(rawValue: entry.id))
+    for line in text.components(separatedBy: "\n") {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.hasPrefix("#"),
+        trimmed.contains("StageTwoHarness/run.sh") || trimmed.contains("sh \"$runner\"")
+      else { continue }
+      #expect(trimmed.contains("tarwin_conformance_swiftq"), Comment(rawValue: entry.id + ": " + trimmed))
+    }
+  }
+  #expect(checked.isSuperset(of: [
+    "integration.qemu-stage-two", "integration.qemu-storage", "integration.qemu-metal-guest",
+  ]))
+}
+
 // A guest script's traceability must name every catalogued case in the plan
 // it invokes. Otherwise a passing script can be mistaken for evidence of only
 // part of what it actually ran, and the omitted case disappears from manual

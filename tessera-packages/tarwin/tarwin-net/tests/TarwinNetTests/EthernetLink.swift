@@ -211,6 +211,12 @@ final class EthernetLinkTests: XCTestCase {
     var other = data.bytes
     other[5] = 9
     XCTAssertEqual(b.input(other, at: 2) { _ in true }, .dropped(.notForUs))
+    // Destination filtering still comes first when another station's
+    // frame is too short for the tag its bytes announce.
+    var otherTagged = Array(other.prefix(14))
+    otherTagged[12] = 0x81
+    otherTagged[13] = 0
+    XCTAssertEqual(b.input(otherTagged, at: 2) { _ in true }, .dropped(.notForUs))
     XCTAssertEqual(b.input([1, 2, 3], at: 2) { _ in true }, .dropped(.malformed))
   }
 

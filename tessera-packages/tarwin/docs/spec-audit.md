@@ -1,4 +1,82 @@
 # Tarwin specification audit
+Round 162, first increment, at 18014: fold the Tarwin-affecting landed
+changes of 17986 to 18014. They are 17986 (aarch64 PSCI mechanism admission
+now binds its complete firmware evidence to the immutable handoff memory
+ownership map before the mechanism artifact exists, recorded centrally as
+BO-135: on the device-tree path the complete tree extent is bound with the
+inventory binding's exact evidence, and on the fixed-ACPI-table path the
+binder rewalks every descriptor over the root, XSDT and fixed table because
+the BO-133 inventory chain covers the MADT and never the fixed table, so
+allocator overlap or missing non-allocator backing of the FADT is exact
+per-table evidence rather than a coverage question, while validation remains
+inert and one-shot so a refusal leaves the mechanism artifact absent for a
+corrected caller; sections 5 and 6),
+17989 (swap backing handoff composition in depth joins tarwin-mm's
+owner-aware compressed-to-swap conversion with the virt director's
+`.swapOut` backing-transfer machine: once the conversion begins no fault may
+newly publish a translation of the compressed block the write-out is about
+to retire, every already published consumer is proven gone in the director's
+fixed bounded revocation quanta, and the completion or cancellation edge
+finishes exactly the transfer whose mutation was attempted, so a swapped
+block can never escape the ownership edge that retires its compressed
+storage; section 13),
+17995 (an unanswered device-power request is observable in the kernel log at
+the exact supervision boundary, recorded centrally as PW-151:
+`DeviceSleepLogLink` wraps the composition's `DeviceManagerLink`, writes the
+§28.1 `deviceUnanswered` entry from the exact request before forwarding the
+same `unanswered` invocation to the DeviceKit supervisor link, samples the
+composition-provided Monotonic clock only after the log-list fast path says
+the entry is recorded while a filtered entry still forwards without reading
+that clock, and never lets a full or busy log delay supervision; sections 26
+and 28),
+17999 (the x64 supervisor protection-key probe's refused-write verification
+is corrected: access-disable also closes the verification read itself, so
+the probe returns the key to write-disable before proving that both refused
+writes stored nothing; sections 8 and 25),
+18001 (the hosted conformance registry gains exact IPC limit cases:
+`limits.ring-range-and-power-of-two` proves production ring attach admission
+of the inclusive power-of-two 64-to-65,536 entry range with exact boundary
+acceptance, a working full ring and below/above/non-power refusal leaving
+shared bytes untouched, `limits.channel-bytes` proves the 65,536-byte
+message maximum with exact boundary queueing, whole drain and one-beyond
+refusal before anything moves with the refusal consuming nothing, and
+`limits.channel-handles` proves the 64-handle maximum moving exactly once
+into the receiver with sixty-five refused as one batch and every name still
+in the sender, each with simultaneous boundary writers on separate hosted
+processors; sections 10, 16 and 34),
+18004 (the LibTessera target probe exercises ring-backed ports: a
+ring-backed port's rings live in the process's own memory-object frames,
+which the kernel pins so the process reads its completions without a kernel
+entry; sections 10 and 31),
+18008 (the root platform gate wires the x64 supervisor protection-key probe
+in beside the user-copy and control-flow probes: one keyed supervisor leaf,
+IA32_PKRS write/access-disable enforcement and the gated writer's exact
+key-opening preservation all execute through the real exception-entry and
+frame-return objects, and a processor model without PKS reports the probe's
+own bounded absence marker rather than failing; sections 25 and 34),
+18009 (the blocking large call's start is never wrapped in the memory
+manager's sleeping serialization because it may direct-switch:
+`KernelServiceContext` performs that preparation itself before the boundary,
+`PrecapturedLargeBlockingChannelCallCaller` is the adapter for another
+blocking context, reply collection and call cleanup remain serialized memory
+work, and the caller's park is never serialized; section 16).
+
+Sequences 17987, 17988, 17991, 17992, 17994, 17996, 17998, 18000, 18002,
+18003, 18005, 18006, 18010, 18011, 18012, 18013 and 18014 are KiOS
+implementation work with no Tarwin implementation change in their landed
+paths. Sequences 17990, 17993 and 17997 are mirror, replication and
+continuous-integration automation with no Tarwin implementation change.
+Sequence 18007 is the previous Tarwin documentation audit fold itself.
+Sequences after 18014 remain unaudited. Run here: nothing; every fold is
+read-only source evidence. No status word changed. No specification text
+changed; the coverage evidence update and the implementation-decision copies
+are recorded in their own files.
+
+Decision-log integrity in this increment: PW-151 is copied verbatim from
+`tarwin-power/decisions.md`; BO-135 is recast from the tarwin-boot bullet as
+a central table row. The central ledger's remaining duplicate identifiers
+AR-045, RC-014 and SY-001 still require implementer renumbering.
+
 Round 161, first increment, at 17985: fold the Tarwin-affecting landed changes
 of 17966 to 17985. They are 17967 (the tvgpu hosted Metal machine proves exact
 power-loss failure ownership: a ringed command the pump never consumed receives

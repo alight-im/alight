@@ -45,6 +45,11 @@ public struct CompressedSegmentShard {
   /// Position in the victim heap while this shard has live byte occupants;
   /// -1 while empty or when the caller did not supply victim-heap storage.
   fileprivate var victimHeapPosition = -1
+  /// Intrusive membership in the exact free-byte bucket used for best-fit
+  /// evacuation-target selection. -2 means detached; -1 is the head or end
+  /// marker of the doubly linked bucket chain.
+  fileprivate var targetPrevious = -2
+  fileprivate var targetNext = -2
   public init() {}
 }
 
@@ -71,6 +76,20 @@ public struct CompressedPage: Equatable, Sendable {
   public var mutationSerial: UInt64 { serial }
   /// Stable slot the segment issued the block into.
   public var slotIndex: Int { slot }
+}
+
+/// Exact evidence of one bounded victim-shard evacuation pass. Movement
+/// preserves every compressed-page identity; the counts describe cost,
+/// progress and whether capacity rather than the victim list stopped the
+/// pass.
+public struct CompressedShardEvacuationReport: Equatable, Sendable {
+  public var attempted: UInt32 = 0
+  public var moved: UInt32 = 0
+  public var failed: UInt32 = 0
+  public var bytesMoved: UInt64 = 0
+  public var exhaustedVictim = false
+  public var targetExhausted = false
+  public init() {}
 }
 
 @safe
@@ -117,11 +136,23 @@ public struct CompressedSegment: ~Copyable {
   private let shardPositions: RecordTable<Int>?
   private let victimPositions: RecordTable<Int>?
   private var victimHeapCount = 0
+  /// Caller-owned exact free-byte bucket heads, when target indexing was
+  /// supplied. The nonzero-bucket bitset is fixed by the architecture's
+  /// largest base page: 16,384 byte sizes plus zero need 257 words.
+  private let targetHeads: RecordTable<Int>?
+  private var targetFreeWords = InlineArray<257, UInt64>(repeating: 0)
+  /// Victim temporarily withheld from the target index by the evacuation
+  /// pass that is emptying it. -1 means no suppression.
+  private var targetSuppressedShard = -1
   private let shardCount: Int
   private let shardBytes: Int
   private let slotsPerShard: Int
   private var singleShard = CompressedSegmentShard()
   public private(set) var usedBytes = 0
+  /// Shard candidates inspected by the most recent evacuation-target choice.
+  /// Exact bucket-indexed selection inspects at most the one head it returns;
+  /// compatibility instances without index storage inspect shard geometry.
+  public private(set) var lastEvacuationTargetShardVisits = 0
   /// Key comparisons performed while repairing the shard free-space heap in
   /// the most recent store or final discard. This is diagnostic scale
   /// evidence; the reclaim path does not use it for ownership decisions.
@@ -151,6 +182,7 @@ public struct CompressedSegment: ~Copyable {
     shardStorage = nil
     shardPositions = nil
     victimPositions = nil
+    targetHeads = nil
     shardCount = 1
     shardBytes = storage.count
     slotsPerShard = slots.count
@@ -160,10 +192,12 @@ public struct CompressedSegment: ~Copyable {
 
   /// Multi-shard form. `storage` is a contiguous array of equal-sized wired
   /// base pages, `slots` supplies exactly 64 slots for each shard, `shards`
-  /// supplies one metadata record per shard, and `shardPositions` supplies the
-  /// same number of allocation-heap positions, and `victimPositions` may supply
-  /// the same number of occupied-shard evacuation-heap positions. All storage
-  /// is caller-pinned and fixed for the life of the pool; initialization is the
+  /// supplies one metadata record per shard, `shardPositions` supplies the
+  /// same number of allocation-heap positions, `victimPositions` may supply
+  /// the same number of occupied-shard evacuation-heap positions, and
+  /// `targetHeads` may supply one exact-free-byte bucket head for every byte
+  /// count from zero through one shard's capacity. All storage is
+  /// caller-pinned and fixed for the life of the pool; initialization is the
   /// only linear-time operation.
   // Invariant: the storage passed in is the caller's: initialized for its
   // whole count, kept allocated and reached through nothing else while this
@@ -173,14 +207,16 @@ public struct CompressedSegment: ~Copyable {
     slots: UnsafeMutableBufferPointer<CompressedSlot>,
     shards: UnsafeMutableBufferPointer<CompressedSegmentShard>,
     shardPositions: UnsafeMutableBufferPointer<Int>,
-    victimPositions: UnsafeMutableBufferPointer<Int>? = nil) {
+    victimPositions: UnsafeMutableBufferPointer<Int>? = nil,
+    targetHeads: UnsafeMutableBufferPointer<Int>? = nil) {
     guard identity != 0, shards.count > 0, shardPositions.count == shards.count,
       victimPositions == nil || victimPositions?.count == shards.count,
       storage.count % shards.count == 0
     else { return nil }
     let bytesPerShard = storage.count / shards.count
     guard bytesPerShard == 4096 || bytesPerShard == 16384,
-      slots.count == shards.count * 64
+      slots.count == shards.count * 64,
+      targetHeads == nil || targetHeads?.count == bytesPerShard + 1
     else { return nil }
     id = identity
     unsafe self.storage = storage
@@ -189,6 +225,12 @@ public struct CompressedSegment: ~Copyable {
     self.shardPositions = unsafe RecordTable(shardPositions)
     if let victimPositions { self.victimPositions = unsafe RecordTable(victimPositions) }
     else { self.victimPositions = nil }
+    if let targetHeads {
+      self.targetHeads = unsafe RecordTable(targetHeads)
+      for index in targetHeads.indices { unsafe targetHeads[index] = -1 }
+    } else {
+      self.targetHeads = nil
+    }
     shardCount = shards.count
     shardBytes = bytesPerShard
     slotsPerShard = 64
@@ -207,10 +249,22 @@ public struct CompressedSegment: ~Copyable {
   }
 
   private mutating func writeShard(_ index: Int, _ value: CompressedSegmentShard) {
+    let old = shardPayload(index)
     if let shardStorage {
       shardStorage[index] = value
     } else {
       singleShard = value
+    }
+    guard targetHeads != nil else { return }
+    let wasLinked = old.targetPrevious != -2
+    let oldFree = shardBytes - old.usedBytes
+    let free = shardBytes - value.usedBytes
+    let eligible = value.occupancyCount < slotsPerShard && index != targetSuppressedShard
+    if wasLinked && (!eligible || oldFree != free) {
+      unlinkEvacuationTarget(index, bucket: oldFree)
+    }
+    if eligible && shardPayload(index).targetPrevious == -2 {
+      linkEvacuationTarget(index)
     }
   }
 
@@ -467,6 +521,152 @@ public struct CompressedSegment: ~Copyable {
     positions[position] = lastShard
     setVictimHeapPosition(lastShard, position)
     repairVictimHeap(lastShard)
+  }
+
+  private func evacuationTargetFreeBytes(_ shard: Int) -> Int {
+    shardBytes - shardPayload(shard).usedBytes
+  }
+
+  private func evacuationTargetEligible(_ shard: Int) -> Bool {
+    shard != targetSuppressedShard && shardPayload(shard).occupancyCount < slotsPerShard
+  }
+
+  private mutating func setEvacuationTargetPrevious(_ shard: Int, _ value: Int) {
+    if let shardStorage {
+      shardStorage[shard].targetPrevious = value
+    } else {
+      singleShard.targetPrevious = value
+    }
+  }
+
+  private mutating func setEvacuationTargetNext(_ shard: Int, _ value: Int) {
+    if let shardStorage {
+      shardStorage[shard].targetNext = value
+    } else {
+      singleShard.targetNext = value
+    }
+  }
+
+  /// Insert one eligible shard into the exact free-byte bucket index. Every
+  /// bucket chain holds only one free-byte key, so order inside the chain is
+  /// insignificant and insertion is constant time.
+  private mutating func linkEvacuationTarget(_ shard: Int) {
+    guard let heads = targetHeads, evacuationTargetEligible(shard),
+      shardPayload(shard).targetPrevious == -2
+    else { return }
+    let bucket = evacuationTargetFreeBytes(shard)
+    guard bucket >= 0, bucket < heads.count else { return }
+    let old = heads[bucket]
+    setEvacuationTargetPrevious(shard, -1)
+    setEvacuationTargetNext(shard, old)
+    if old >= 0 { setEvacuationTargetPrevious(old, shard) }
+    heads[bucket] = shard
+    targetFreeWords[bucket / 64] |= UInt64(1) << (bucket & 63)
+  }
+
+  /// Remove one shard from its exact free-byte bucket. `bucket` is the key it
+  /// was inserted under; shard byte occupancy may already have advanced to
+  /// the new key that caused this removal.
+  private mutating func unlinkEvacuationTarget(_ shard: Int, bucket explicitBucket: Int? = nil) {
+    guard let heads = targetHeads else { return }
+    let shardState = shardPayload(shard)
+    guard shardState.targetPrevious != -2 else { return }
+    let bucket = explicitBucket ?? evacuationTargetFreeBytes(shard)
+    guard bucket >= 0, bucket < heads.count else { return }
+    let previous = shardState.targetPrevious
+    let next = shardState.targetNext
+    if previous >= 0 {
+      setEvacuationTargetNext(previous, next)
+    } else {
+      heads[bucket] = next
+    }
+    if next >= 0 { setEvacuationTargetPrevious(next, previous) }
+    if heads[bucket] < 0 {
+      targetFreeWords[bucket / 64] &= ~(UInt64(1) << (bucket & 63))
+    }
+    setEvacuationTargetPrevious(shard, -2)
+    setEvacuationTargetNext(shard, -2)
+  }
+
+  /// Withhold the shard being evacuated from target membership. The pass
+  /// itself moves bytes out of that shard, so without suppression every move
+  /// would reinsert the victim as its own best target whenever it became
+  /// fullest; suppressing it also keeps victim exclusion constant-time when
+  /// many shards share one free-byte key.
+  private mutating func suppressEvacuationTarget(_ shard: Int) {
+    guard targetHeads != nil else { return }
+    targetSuppressedShard = shard
+    unlinkEvacuationTarget(shard)
+  }
+
+  private mutating func restoreEvacuationTarget(_ shard: Int) {
+    guard targetHeads != nil else { return }
+    targetSuppressedShard = -1
+    if evacuationTargetEligible(shard), shardPayload(shard).targetPrevious == -2 {
+      linkEvacuationTarget(shard)
+    }
+  }
+
+  /// First exact free-byte bucket at or above `needed`. The bitset scan is
+  /// bounded by the architecture's fixed 16 KiB base-page domain, never by
+  /// the number of shards in the pool.
+  private func indexedEvacuationTarget(needed: Int) -> Int? {
+    guard let heads = targetHeads, needed >= 0, needed <= shardBytes else { return nil }
+    let firstWord = needed / 64
+    var word = firstWord
+    while word < targetFreeWords.count {
+      let wordBase = word * 64
+      guard wordBase <= shardBytes else { break }
+      var bits = targetFreeWords[word]
+      if word == firstWord { bits &= UInt64.max << (needed & 63) }
+      if bits != 0 {
+        let bucket = wordBase + bits.trailingZeroBitCount
+        guard bucket <= shardBytes else { return nil }
+        let shard = heads[bucket]
+        return shard >= 0 ? shard : nil
+      }
+      word += 1
+    }
+    return nil
+  }
+
+  /// Compatibility best-fit scan for pools built without target-index
+  /// storage. Production pools carry the exact bucket index above; this scan
+  /// remains bounded by fixed shard geometry rather than compressed-block
+  /// history.
+  private mutating func scannedEvacuationTarget(victim: Int, needed: Int) -> Int? {
+    var target = -1
+    var targetFree = Int.max
+    for shard in 0..<shardCount {
+      lastEvacuationTargetShardVisits += 1
+      let occupancy = shardPayload(shard).occupancyCount
+      let free = evacuationTargetFreeBytes(shard)
+      if shard != victim, occupancy < slotsPerShard, free >= needed, free < targetFree {
+        target = shard
+        targetFree = free
+      }
+    }
+    return target < 0 ? nil : target
+  }
+
+  private mutating func evacuationTarget(victim: Int, blockBytes: UInt64) -> Int? {
+    lastEvacuationTargetShardVisits = 0
+    guard blockBytes <= UInt64(Int.max), victim >= 0, victim < shardCount else { return nil }
+    let needed = Int(blockBytes)
+    guard needed <= shardBytes else { return nil }
+    if targetHeads != nil {
+      let target = indexedEvacuationTarget(needed: needed)
+      if target != nil { lastEvacuationTargetShardVisits = 1 }
+      return target
+    }
+    return scannedEvacuationTarget(victim: victim, needed: needed)
+  }
+
+  /// Whether this pool carries exact free-byte target buckets. With them a
+  /// best-fit evacuation target is selected in fixed architecture-domain
+  /// time rather than by scanning shard geometry.
+  public borrowing func hasEvacuationTargetIndex() -> Bool {
+    targetHeads != nil
   }
 
   /// Whether this pool carries the occupied-shard heap needed for constant-time
@@ -964,6 +1164,65 @@ public struct CompressedSegment: ~Copyable {
   public borrowing func storageShard(of ref: CompressedPage) -> Int? {
     guard let s = slot(ref), s.references != 0 else { return nil }
     return s.storageShard
+  }
+
+  /// Execute one bounded victim-emptying pass. Every candidate comes from
+  /// the victim byte shard's intrusive occupant list; each attempted block
+  /// receives the fullest other shard whose exact free-byte count still fits
+  /// it. With target-index storage supplied, that target choice inspects a
+  /// fixed architecture-sized free-byte bitset and one bucket head rather
+  /// than scanning shard geometry. The pass's fixed inline cursor records at
+  /// most 32 attempts, so failed blocks are never retried inside the pass and
+  /// no allocation occurs while the pool lock is held.
+  public mutating func evacuateShard(victim: Int, blocks: UInt32)
+    -> CompressedShardEvacuationReport
+  {
+    var report = CompressedShardEvacuationReport()
+    guard victim >= 0, victim < shardCount else {
+      report.exhaustedVictim = true
+      return report
+    }
+    suppressEvacuationTarget(victim)
+    defer { restoreEvacuationTarget(victim) }
+
+    var attemptedRefs = InlineArray<32, CompressedPage?>(repeating: nil)
+    let limit = min(blocks, UInt32(32))
+    while report.attempted < limit {
+      var scan = firstOccupant(ofShard: victim)
+      var candidate: CompressedPage? = nil
+      while let occupant = scan {
+        var attempted = false
+        for index in 0..<Int(report.attempted) where attemptedRefs[index] == occupant {
+          attempted = true
+          break
+        }
+        if !attempted {
+          candidate = occupant
+          break
+        }
+        scan = nextOccupant(after: occupant)
+      }
+      guard let occupant = candidate else {
+        report.exhaustedVictim = true
+        break
+      }
+
+      attemptedRefs[Int(report.attempted)] = occupant
+      report.attempted += 1
+      guard let target = evacuationTarget(victim: victim, blockBytes: occupant.storedBytes)
+      else {
+        report.failed += 1
+        report.targetExhausted = true
+        continue
+      }
+      if moveCompressedBlock(occupant, toShard: target) {
+        report.moved += 1
+        report.bytesMoved += occupant.storedBytes
+      } else {
+        report.failed += 1
+      }
+    }
+    return report
   }
 
   /// Move one immutable compressed block into another shard's packed free

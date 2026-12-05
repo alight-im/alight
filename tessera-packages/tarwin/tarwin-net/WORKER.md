@@ -596,6 +596,21 @@ binding facade, direct-write closures and hosted packet copies outside
 the profile. The checker compiles `UdpMailbox` allocation-free for all
 three targets.
 
+NET-121 converts the Ethernet link mechanism. `EthernetLinkCore` formats
+the keyed pending-next-hop index, per-hop packet queues, destination-
+unreachable ring, input tag-removal scratch and output framing scratch in
+owner-supplied word and byte memory fixed before the link exists. Each
+held packet has a slot of the owner's configured packet size (the hosted
+default covers the largest ordinary non-jumbogram IP packet), so packet-
+count admission is exact memory geometry rather than lazy allocation.
+Route state is the owner-supplied route table and
+neighbor runtimes remain composition-owned behind a synchronous access
+protocol, making interface attachment and detach explicit memory/lifetime
+policy rather than object growth in the mechanism. `EthernetLinkHosted.swift`
+keeps the class facade, runtime array, link allocations and packet copies
+outside the kernel profile. The checker compiles `EthernetLink`
+allocation-free for all three targets.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

@@ -857,6 +857,31 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(seen.unknownRefused)
   }
 
+  /// Compact cluster identifiers need not appear in numeric processor order:
+  /// composition still addresses each cluster by its identifier, so thermal
+  /// policy reaches the cluster it names rather than the order in which the
+  /// first processors happened to appear.
+  func testShuffledCompactClustersAddressThermalReactionsByIdentifier() {
+    let world = HostWorld(cpus: 4, clusters: [1, 0, 1, 0])
+    let seen = Mutex<(ids: Bool, reactions: Bool, unknownRefused: Bool)>((
+      false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      let ids = scheduler.clusterCounts(of: 0)?.id == 1
+        && scheduler.clusterCounts(of: 1)?.id == 0
+        && scheduler.clusterCounts(of: 2)?.id == 1
+        && scheduler.clusterCounts(of: 3)?.id == 0
+      let reactions = scheduler.applyThermalReaction(cluster: 1, policy: nil) != nil
+        && scheduler.applyThermalReaction(cluster: 0, policy: nil) != nil
+      let unknownRefused = scheduler.applyThermalReaction(cluster: 2, policy: nil) == nil
+      seen.withLock { $0 = (ids, reactions, unknownRefused) }
+      world.done.signal()
+    }
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(
+      world.finish() && result.ids && result.reactions && result.unknownRefused)
+  }
+
   /// Section 12.9: sleepers due together are woken a bounded number to an
   /// interrupt, and all of them are woken.
   func testSleepersDueTogetherAreAllWokenInBoundedInterrupts() {

@@ -8,9 +8,12 @@
 # identical homes, user names, locales and timezones — or uncontrolled CI and
 # runner variables inherited by both passes — would let an embedded host
 # detail hash identically in both passes even though a rebuild elsewhere
-# diverges. Timestamp-aware tools receive the commit time through
-# SOURCE_DATE_EPOCH, so reproducibility means rebuilding the commit, not
-# freezing whenever CI happened to run.
+# diverges. Source-file modification times are deliberately varied between
+# the exports as well: git archive materialises every byte at one commit time,
+# so without that perturbation a build that embeds file mtimes can pass CI
+# while diverging for anyone who checks the tag out normally. Timestamp-aware
+# tools receive the commit time through SOURCE_DATE_EPOCH, so reproducibility
+# means rebuilding the commit, not freezing whenever CI happened to run.
 #
 # A tagged release promises that anyone can rebuild the artifact from its
 # commit, and that promise is empty when the build embeds paths, host details,
@@ -157,6 +160,47 @@ build_in_export() {
         echo "$tree/$package has no Package.swift in the exported commit" >&2
         exit 1
     }
+
+    # Git archive gives every exported object the commit's timestamp, which
+    # makes the two passes accidentally identical in exactly the dimension a
+    # normal checkout varies: source-file mtimes. Assign each object a stable
+    # pseudorandom timestamp from a small ascending set, keyed by the variant
+    # and its checkout-relative path. The assignments differ between the two
+    # passes without depending on the temporary checkout's name or traversal
+    # order, so a compiler or build system that embeds an input's mtime —
+    # directly, through a newest-input calculation or through ordering — is
+    # measured as nondeterministic instead of being hidden by the export
+    # format. The two variants draw from disjoint years, so every input's
+    # mtime changes even when its pseudorandom bucket does not. The times are
+    # far in the past: reproducibility must not depend on whether the build
+    # happens before or after the bytes were checked out. `touch -t` uses the
+    # portable POSIX timestamp spelling shared by the Linux and macOS release
+    # builders.
+    case "$variant" in
+        first)
+            mtime_stamps=(
+                200001010000.00 200001020307.09 200001031519.23 200001042251.37
+                200001051113.41 200001061729.47 200001072335.53 200001080101.59
+            )
+            ;;
+        *)
+            mtime_stamps=(
+                200101010000.00 200101020307.09 200101031519.23 200101042251.37
+                200101051113.41 200101061729.47 200101072335.53 200101080101.59
+            )
+            ;;
+    esac
+    for release_path in "${release_paths[@]}"; do
+        [ -e "$tree/$release_path" ] || continue
+        find "$tree/$release_path" -depth -print0 |
+            while IFS= read -r -d '' object; do
+                relative=${object#"$tree"/}
+                checksum=$(printf '%s:%s' "$variant" "$relative" \
+                    | cksum | awk '{print $1}')
+                stamp_index=$((checksum % ${#mtime_stamps[@]}))
+                touch -t "${mtime_stamps[$stamp_index]}" "$object"
+            done
+    done
 
     # The export paths already differ, but that alone cannot catch output
     # that embeds a machine detail constant across both passes. Give each
