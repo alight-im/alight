@@ -47,12 +47,25 @@ typedef struct {
   uint8_t type;
 } th_mach_ool_descriptor;
 
+/// The user-ABI form of one guarded port descriptor, widened so Swift never
+/// depends on imported C bitfield layout.
+typedef struct {
+  uint64_t context;
+  uint32_t name;
+  uint16_t flags;
+  uint8_t disposition;
+  uint8_t type;
+} th_mach_guarded_port_descriptor;
+
 size_t th_mach_port_descriptor_bytes(void);
 size_t th_mach_ool_descriptor_bytes(void);
 size_t th_mach_guarded_port_descriptor_bytes(void);
 uint8_t th_mach_descriptor_type(const void *);
+int th_mach_receive_guarded_option(void);
 void th_mach_write_ool_descriptor(void *, const th_mach_ool_descriptor *);
 void th_mach_read_ool_descriptor(const void *, th_mach_ool_descriptor *);
+void th_mach_write_guarded_port_descriptor(void *, const th_mach_guarded_port_descriptor *);
+void th_mach_read_guarded_port_descriptor(const void *, th_mach_guarded_port_descriptor *);
 
 typedef struct { pthread_override_t override; int realtime; } th_scheduling_state;
 int th_initialize_worker(void);

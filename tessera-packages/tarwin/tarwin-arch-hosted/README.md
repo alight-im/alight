@@ -52,6 +52,22 @@ deallocates it exactly once. Ordered descriptors are exposed as such, while
 unsupported flavors are still destroyed as invalid rather than exposing bytes
 or rights without their ownership.
 
+Guarded receive rights use Mach's guarded port descriptor rather than an
+ordinary port descriptor. `HostPort.guardedReceive` constructs a receive
+right whose context is required for destruction or transfer; strict creation
+hides that context from context queries and immovable creation forbids moving
+it away. `sendMovingReceive` is the deliberately destructive move form: local
+validation happens first; once `mach_msg` is invoked the caller has lost the
+right whether Mach queues the message or the send fails, because Mach consumes
+moved rights atomically. A guarded right may move only into an immovable
+guarded receive right in the receiver; an unguarded right proves that it was
+unguarded before moving, whether or not the receiver becomes immovable.
+Receivers must opt in with `acceptGuardedPortDescriptors`,
+receive the right in descriptor order with its opaque context and flags, and
+then adopt or close it exactly once. Adoption carries an immovable right's
+context into `HostPort`, so its destruction uses the guarded destruction
+call rather than raising a guard exception.
+
 Mach port lifecycle notifications are primitive owned messages rather than
 side-channel polling. `requestNotification` arms no-senders for a receive
 right, or dead-name and send-possible for a send or send-once right, moving a
