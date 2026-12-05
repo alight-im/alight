@@ -177,6 +177,15 @@ import Testing
             Comment(rawValue: "external launcher before shell queue function in \(name): \(trimmed)"))
         }
       }
+      if trimmed.contains("StageTwoHarness/run.sh") || trimmed.contains("VMXStageTwoProbe/bochs.sh") {
+        // These owner harnesses compile their freestanding Swift probes inside
+        // the same script that boots them. A direct shell invocation would
+        // bypass the machine-wide compile queue, so the whole diagnostic is
+        // submitted as one queued job.
+        #expect(
+          trimmed.contains("tarwin_conformance_swiftq"),
+          Comment(rawValue: "unqueued compile-bearing harness in \(name): \(trimmed)"))
+      }
       if trimmed.contains("swift test") {
         #expect(trimmed.contains("--filter"), Comment(rawValue: "\(name): \(trimmed)"))
         #expect(trimmed.contains("-j 2"), Comment(rawValue: "\(name): \(trimmed)"))
@@ -190,8 +199,8 @@ import Testing
   // The helper is visible through the root scripts that compile directly and
   // through the end-to-end toolchain every boot-validation script sources.
   for name in [
-    "check-embedded.sh", "check-entry-assembly.sh", "check-metal-guest.sh", "check-metal-host.sh",
-    "guest/build.sh", "guest/run-plan.sh", "hosted-e2e/check.sh",
+    "check-embedded.sh", "check-entry-assembly.sh", "check-guest-entry.sh", "check-metal-guest.sh",
+    "check-metal-host.sh", "guest/build.sh", "guest/run-plan.sh", "hosted-e2e/check.sh",
   ] {
     let text = try String(
       contentsOf: conformance.appendingPathComponent(name), encoding: .utf8)

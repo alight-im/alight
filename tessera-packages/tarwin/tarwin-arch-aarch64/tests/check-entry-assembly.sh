@@ -58,6 +58,8 @@ for symbol in \
   tarwin_aarch64_rndr_checked \
   tarwin_aarch64_rndrrs_checked \
   tarwin_aarch64_smccc_call \
+  tarwin_aarch64_guest_run \
+  tarwin_aarch64_guest_vectors \
   tarwin_aarch64_cache_clean_poc \
   tarwin_aarch64_instruction_cache_sync \
   tarwin_aarch64_read_id_aa64dfr0 \
@@ -477,7 +479,7 @@ missing_bti="$out/missing-bti"
 : >"$missing_bti"
 for symbol in $(grep '^.globl' "$root/Sources/TarwinArchAarch64Asm/Entry.S" \
   | awk '{print $2}' \
-  | grep -vE '^tarwin_aarch64_(boot_stack_(bottom|top)|pac_key_storage|vectors)$' \
+  | grep -vE '^tarwin_aarch64_(boot_stack_(bottom|top)|pac_key_storage|vectors|guest_vectors)$' \
   | grep -vE '^tarwin_aarch64_.*_(access|fixup)$'); do
   first=$(llvm-objdump -d "$out/Entry.o" \
     | sed -n "/<$symbol>:/,/^\$/p" \

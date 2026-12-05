@@ -51,16 +51,30 @@ public struct DeviceDiagnostic: Equatable {
   public let code: DeviceDiagnosticCode
   public let group: UInt64
   public let epoch: UInt64
+  /// The registry node the event is about. A coverage refusal has no group
+  /// or epoch — the node is the event's whole identity — so both are zero
+  /// there and this carries the boot-local node identifier instead.
+  public let node: UInt64
   public let failure: DriverFailure?
 
   public init(
-    code: DeviceDiagnosticCode, group: UInt64, epoch: UInt64,
+    code: DeviceDiagnosticCode, group: UInt64, epoch: UInt64, node: UInt64 = 0,
     failure: DriverFailure? = nil
   ) {
     self.code = code
     self.group = group
     self.epoch = epoch
+    self.node = node
     self.failure = failure
+  }
+
+  /// The same event attributed to `node` (zero keeps the attribution it
+  /// already has). The restart coordinators key their events by group and
+  /// epoch; the table that knows the node attaches it where it reports.
+  public func withNode(_ node: UInt64) -> DeviceDiagnostic {
+    guard node != 0, self.node == 0 else { return self }
+    return DeviceDiagnostic(
+      code: code, group: group, epoch: epoch, node: node, failure: failure)
   }
 }
 

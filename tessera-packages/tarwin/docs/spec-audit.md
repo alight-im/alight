@@ -1,4 +1,111 @@
 # Tarwin specification audit
+Round 134, first increment, at 16950: fold the Tarwin-affecting landed
+changes of 16925 to 16950. They are 16926 (PS/2 active multiplexing now
+routes wake capability correctly: arming the physical auxiliary interrupt
+arms the multiplexed devices behind it, while an individual logical mux
+port can still be armed on its own; sections 19 and 26), 16929 (tvmm
+gained a transport-independent virtio 1.3 sound device model: control,
+event, transmit and receive queues carry the reference mono/stereo S16
+48 kHz message profile, query validation and stream lifecycle ownership
+are exact, a wait answer retains the chain head inside the device and its retry
+precedes younger work, making host starvation exact, while event queue
+buffers remain owned instead of completing as invented notifications,
+and nineteen conformance tests pin wire bytes, lifecycle, backpressure,
+direction and shape errors and reset behavior; sections 24
+and 34), 16932 (x64 lazy-vector admission now preserves exact trap
+evidence: `IA32_XFD_ERR` is captured into the user `#NM` trap frame before
+dispatch when CPUID reports XFD, the per-CPU MSR is cleared once so stale
+or later traps cannot overwrite the evidence, the frame exposes the word
+to the dispatcher instead of racing a second MSR read, and host plus
+assembly checks pin the layout, enable/refusal classification, capture
+ordering and single clear; sections 12 and 18), 16933 (consumer
+translation teardown became asymptotically exact: wholesale removal walks
+the selected consumer chain once, stores each next link before unlinking,
+unpublishes backing once per removed translation and never rescans a
+collision prefix for every target, while a diagnostic probe count proves
+the pass is target removals plus at most the bucket's foreign collision
+fan-out; sections 13 and 23), 16935 (the LibTessera target probe now
+composes memory-object ownership end to end: memory is created over the
+kernel memory manager, read and written across pages, resized, sliced as
+shared and copy-on-write objects, locked, unlocked and duplicated with
+narrowed rights; exact parent and slice `MemoryInfo` records are answered
+through generic `Object.info`, contiguous memory and cache-policy changes
+are refused without the driver entitlement, rollback publication and
+destruction accounting count only real bindings and objects, and teardown
+proves every minted memory object and binding was reclaimed; sections 13
+and 31), 16936 (hosted atomic-write journals became authenticated: the
+version-2 sidecar carries an immutable checksummed `TBJ2` identity
+trailer outside the deliberately rewriteable transaction header, foreign
+regular files of plausible size fail closed rather than posing as torn
+journals, valid version-1 journals are recovered before being extended in
+place, and an interrupted migration remains retryable because its intact
+legacy header is never overwritten or trusted as transaction data;
+section 20), 16938 (`tarwin-image-stage` now stages a real verified TIRA
+boot set rather than the historical empty page: complete archive
+structure, fixed-member digests, canonical configuration, ordered driver
+installation policy and native-image roles are verified before layout,
+the kernel member must be exactly the image being entered, archive byte
+count and page-backed memory are published as boot-set evidence, and the
+admitted configuration supplies the TBIB slot, kernel options and signed
+debug-image bit exactly as tarboot's measured handoff. Chain enrollment
+and detached-signature authentication remain platform boot-chain policy
+rather than a second verifier in the staging tool; sections 6 and 7),
+16939 (platform integration Swift compilations, builds and tests are
+invoked through the machine-wide swiftq queue, with absence of the queue
+reported as missing harness evidence rather than bypassing shared-machine
+limits; section 34), 16942 (boot memory composition now assigns the
+contiguous reserve as the highest-address suffix of buddy leaves under
+MM-237: the input arena table is proved ordered, disjoint and unassigned
+before the first assignment, ordinary leaves keep per-CPU round-robin
+ownership, and a refusal publishes no partial allocator ownership;
+section 14), 16944 (hosted observability conformance gained
+`trace.panic-warm-reset`: production `PanicState` orchestration runs on
+four hosted CPUs, maskable stops cover two CPUs and a forced non-maskable
+stop covers the CPU spinning with interrupts masked, the section 28.4
+record is written to reserved memory and mirrored into the hosted
+firmware error store, the machine really warm-resets, and the next boot
+of the same reset domain collects the byte-identical record from both
+sources exactly once with exact per-CPU stop sources, the cause ending
+the log tail and every CPU present in the trace tail. The case harness
+gained `reservedBytes` so a machine boots with the cross-reset evidence
+region it needs; sections 28, 30 and 34), 16947 (hosted TRFS images now
+publish durable anchors through the block layer's one-block crash-atomic
+unit: every anchor flip advances the journal generation rather than
+writing a bare sector whose torn prefix could reach the image, staging
+and final journal sidecars are published in an order that cannot attach
+them to the wrong image, an orphaned clean sidecar left between the two
+halves of first publication is replaced safely, and older images without
+the unit keep the format's write-and-flush publication rule; section 20),
+16948 (the hosted Mac display driver gained a trusted in-process GPU
+transport binding scanout to `HostedMetalGPU`: the nonzero compositor
+identity is injected by trusted host code, output generation state
+survives removal so a replacement object starts at the GPU's
+authoritative generation rather than replaying generation zero, host
+lifecycle callbacks configure and invalidate outputs, completed copies
+are offered only to the live output object with the same identity,
+refused or vanished frames are discarded at the GPU so backing storage,
+producer references and hit-map state drain, presentation
+acknowledgements are accepted exactly once with duplicates and stale
+acknowledgements rejected, and the authenticated cross-process
+XPC/IOSurface transport remains separate future work; section 22), and
+16949 (platform GPIO interrupt resolution now decodes standard two-cell
+device-tree GPIO interrupt specifiers into `gpioInterrupt` resources,
+joins controller firmware paths to registry nodes once in an indexed
+binding view, refuses missing, wrong-controller, unknown-controller,
+ambiguous or nonexistent-pin evidence rather than guessing, and scopes
+the controller implementation returned by a manager to exactly the
+firmware-assigned line without scanning unrelated devices; section 19).
+
+Sequences 16925, 16930, 16931, 16934, 16937, 16945, 16946 and 16950 are
+KiOS work with no Tarwin implementation change in their landed paths.
+Sequences 16927 and 16928 are continuous-integration and mirror
+documentation, 16940 is shared KwiftDB storage outside Tarwin, 16941 is
+release and mirror documentation, and 16943 is this audit's own previous
+landing; none changes Tarwin implementation. Sequences from 16951 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; no implementation-
+decision repair was required in this increment.
+
 Round 133, first increment, at 16924: fold the Tarwin-affecting landed
 changes of 16883 to 16924. They are 16883 (the aarch64 UEFI stand-in now
 publishes the machine it really runs on as a flattened device tree: RAM

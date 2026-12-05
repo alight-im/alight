@@ -148,6 +148,10 @@ enum Machine {
   static var walkerBits: UInt64 { 0 }
   /// The interrupt masks within the state `maskInterrupts` returns.
   static var interruptBits: UInt64 { 0x3c0 }
+  /// FEAT_S1POE: the CPU overlays stage-one leaf permissions per index.
+  static var hasPermissionOverlay: Bool { feature(4) != 0 }
+  /// The keyed run's overlay index. Zero stays ordinary memory's.
+  static var overlayIndex: UInt8 { 1 }
 
   static func present(_ word: UInt64) -> Bool { word & 1 != 0 }
   static func tableWord(_ table: UInt64) -> UInt64 { table | 3 }
@@ -988,6 +992,32 @@ func protectedData(_ report: inout Report) {
     suite, "key-after-stores", "closed",
     x64ReadSupervisorProtectionKeys() == closed && closed != 0)
   #endif
+
+  #if arch(arm64)
+  guard Machine.hasPermissionOverlay else {
+    report.notRun(suite, "permission-overlay", "the CPU has no permission overlay")
+    return
+  }
+  guard
+    let overlay = Aarch64PermissionOverlay(
+      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), index: Machine.overlayIndex),
+    overlay.install(),
+    let overlayOpen = pinned.take(Int.self, 1),
+    let overlaid = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.keyed)),
+    let overlayPort = KeyedProtectedMemoryPort(
+      hardware: overlay, words: overlaid, pageWordCount: pageWords, pageCount: 3,
+      open: overlayOpen)
+  else {
+    report.check(suite, "overlay-port", "built", false)
+    return
+  }
+  protectedLifetime(
+    &report, suite, port: overlayPort, run: Place.keyed, pinned: &pinned,
+    refused: { Machine.accessRefused(write: true, at: $0) },
+    direct: "overlay-direct-store", recorded: "overlay-image-record",
+    executable: "overlay-execution-mark", entitled: "overlay-other-pages",
+    after: "direct-store-after-overlay", removed: "overlay-removal")
+  #endif
 }
 
 /// Map the image with the permissions section 25.2 gives each part, and the
@@ -1024,6 +1054,16 @@ func buildTables() -> Tables? {
       word = x64KernelPageCached(
         page, paBits: 36, write: true, execute: false, cachePolicy: .writeBack,
         protectionKey: Machine.protectionKey)
+    }
+    #endif
+    #if arch(arm64)
+    // The overlay works the same way: the leaf is writable and names the
+    // run's index, and the closed overlay refuses the store.
+    if page >= Place.keyed, page < Place.portState, Machine.hasPermissionOverlay {
+      word =
+        ArmStage1PermissionOverlay.leaf(
+          Machine.leaf(page, user: false, writable: true, executable: false),
+          index: Machine.overlayIndex) ?? word
     }
     #endif
     guard tables.map(page, word) else { return nil }

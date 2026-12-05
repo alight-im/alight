@@ -277,7 +277,7 @@ public struct KernelDeviceRestarts: ~Copyable, @unchecked Sendable {
             reportDiagnostic: { diagnostic = $0 })
         }
         records[at].coordinator = coordinator
-        if let diagnostic { hardware.report(diagnostic) }
+        if let diagnostic { hardware.report(diagnostic.withNode(records[at].node)) }
         guard kept else { return .refused }
       default: break
       }
@@ -386,7 +386,7 @@ public struct KernelDeviceRestarts: ~Copyable, @unchecked Sendable {
       records[at].koid = 0
       if let diagnostic {
         if announce {
-          unsafe hardware.pointee.report(diagnostic)
+          unsafe hardware.pointee.report(diagnostic.withNode(records[at].node))
         } else {
           records[at].unannounced = true
           enqueue(at)
@@ -501,7 +501,7 @@ public struct KernelDeviceRestarts: ~Copyable, @unchecked Sendable {
         hardware.report(
           DeviceDiagnostic(
             code: .driverRestart, group: coordinator.group, epoch: coordinator.epoch,
-            failure: records[at].cause))
+            node: records[at].node, failure: records[at].cause))
       }
       if case .resuming = coordinator.phase {
         let report = withUnsafeMutablePointer(to: &hardware) {

@@ -262,10 +262,14 @@ the stop itself. `sh tests/Rv64IdleProbe/run.sh` boots a small rv64 kernel
 on QEMU that enters WFI and SBI `hart_suspend` through `RvIdlePort`; its
 firmware stand-in really discards the hart in a non-retentive state, so the
 probe proves admission, firmware-error rejection, context loss and register
-restoration on the port the kernel uses. The aarch64 PSCI port and the
-MWAIT entry under `X64IdlePort` have not been run on a machine through this
-package (the MWAIT instruction itself has its own probe in
-`tarwin-arch-x64`). The conformance guest's `power.10000-cycles` enters
+restoration on the port the kernel uses. `sh
+tests/Aarch64IdleProbe/run.sh` does the same for WFI and PSCI `CPU_SUSPEND`
+through `ArmIdlePort`: its EL3 stand-in really discards the CPU for a
+power-down state, proving admission, reserved-parameter rejection,
+firmware-error rejection, context loss and register restoration on the port
+the kernel uses. The MWAIT entry under `X64IdlePort` has not been run on a
+machine through this package (the MWAIT instruction itself has its own probe
+in `tarwin-arch-x64`). The conformance guest's `power.10000-cycles` enters
 the suspend idle state through the kernel's own entry path
 (`CPUIdleStateSet.enterIdle` over a machine `IdleEntryPort`, with the
 states the port cannot enter withdrawn before the first cycle, PW-126), so

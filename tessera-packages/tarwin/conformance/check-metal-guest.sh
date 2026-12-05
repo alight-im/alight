@@ -15,5 +15,5 @@ METAL_CHECK=$(tarwin_conformance_swiftq swift build --package-path "$here/metal-
 export METAL_CHECK
 for target in arm rv64 x64; do
   printf 'QEMU debug guest: %s\n' "$target"
-  "$nicecmd" -n 10 sh "$here/../tarwin-hv/tests/StageTwoHarness/run.sh" "$target" metal
+  tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$here/../tarwin-hv/tests/StageTwoHarness/run.sh" "$target" metal
 done

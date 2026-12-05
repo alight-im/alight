@@ -130,5 +130,28 @@
 .equ TARWIN_SUSPEND_RETURNED, 1
 .equ TARWIN_SUSPEND_RESTORED, 2
 
+/* Guest state block of tarwin_aarch64_guest_run: words 0 to 30 are the
+ * guest's x0 to x30 at offsets 0 to 240, the rest named below.  Every word
+ * is read on entry and written on exit except the syndrome words and the
+ * slot, which are exit-only. */
+.equ TARWIN_GUEST_SP_EL0, 248
+.equ TARWIN_GUEST_SP_EL1, 256
+.equ TARWIN_GUEST_ELR, 264
+.equ TARWIN_GUEST_SPSR, 272
+.equ TARWIN_GUEST_HCR, 280
+.equ TARWIN_GUEST_ESR, 288
+.equ TARWIN_GUEST_FAR, 296
+.equ TARWIN_GUEST_HPFAR, 304
+.equ TARWIN_GUEST_SLOT, 312
+.equ TARWIN_GUEST_SIZE, 320
+/* What tarwin_aarch64_guest_run returns. */
+.equ TARWIN_GUEST_REFUSED, 0
+.equ TARWIN_GUEST_EXIT, 1
+/* Vector slots of the private run table: the lower-EL AArch64 group. */
+.equ TARWIN_GUEST_SLOT_SYNC, 8
+.equ TARWIN_GUEST_SLOT_IRQ, 9
+.equ TARWIN_GUEST_SLOT_FIQ, 10
+.equ TARWIN_GUEST_SLOT_SERROR, 11
+
 #endif /* __ASSEMBLER__ */
 #endif /* TARWIN_ARCH_AARCH64_LAYOUT_H */

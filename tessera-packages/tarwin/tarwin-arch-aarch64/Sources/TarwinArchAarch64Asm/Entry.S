@@ -4097,4 +4097,330 @@ tarwin_aarch64_suspend_resume_entry_address:
     ret
 
 
+/* Section 25.8 host-to-guest and guest-to-host predictor overwrite, in the
+ * forms of the per-CPU entry speculation word.  The word is read from the
+ * frame copy the entry took while TPIDR_EL1 was still the host's: once the
+ * guest has run, that register is the guest's own and nothing the exit
+ * trusts may come through it.  Clobbers x13, x14 and, in the firmware
+ * form, x0 to x3.  Every path joins at one SB, so a mispredicted selection
+ * branch cannot carry guest-trained history past this point speculatively.
+ * The form is fail-closed: a word no form describes stops the CPU rather
+ * than entering or returning from the guest unmitigated.
+ */
+.macro TARWIN_AARCH64_PREDICTOR_OVERWRITE
+    ldr x13, [sp, #TARWIN_GUEST_FRAME_SPEC]
+    and x14, x13, #0xff
+    cmp x14, #TARWIN_SPECULATION_CLEAR_INSTRUCTION
+    b.eq 925f
+    cmp x14, #TARWIN_SPECULATION_BRANCH_LOOP
+    b.eq 926f
+    cmp x14, #TARWIN_SPECULATION_FIRMWARE
+    b.eq 928f
+    cbz x14, 929f
+    b 991f                      /* unknown form: stop, never run unmitigated */
+925:
+    hint #22                    /* CLRBHB */
+    isb
+    b 929f
+926:
+    ubfx x14, x13, #8, #16
+    cbz x14, 991f               /* a zero-length loop clears nothing */
+927:
+    b 9271f
+9271:
+    subs x14, x14, #1
+    b.ne 927b
+    b 929f
+928:
+    mov w0, #0x3fff             /* SMCCC_ARCH_WORKAROUND_3 = 0x80003fff */
+    movk w0, #0x8000, lsl #16
+    smc #0                      /* SMCCC 1.1: x4...x17 are preserved */
+929:
+    sb
+    b 992f
+991:
+    msr daifset, #0xf
+9910:
+    wfi
+    b 9910b
+992:
+.endm
+
+/* Hypervisor guest entry and exit (Tarwin section 23).
+ *
+ * uint64_t tarwin_aarch64_guest_run(uint64_t *state)
+ *
+ * state is the TARWIN_GUEST_SIZE block of TarwinArchAarch64Layout.h: guest
+ * x0 to x30 in words 0 to 30, then SP_EL0, SP_EL1, the entry program
+ * counter, the entry SPSR and the HCR_EL2 the guest runs with.  Every word
+ * is read on entry and written back on exit, so after the exit the block
+ * holds the exact interrupted guest state the hypervisor inspects or
+ * resumes.  The syndrome words receive ESR_EL2, FAR_EL2 and HPFAR_EL2 on a
+ * synchronous exit and zero on an asynchronous one; the slot word receives
+ * the private vector slot that ended the run (8 synchronous, 9 IRQ, 10 FIQ,
+ * 11 SError), which is what classifies the exit.
+ *
+ * The caller has every DAIF exception masked, runs at EL2h in the VHE host
+ * regime (HCR_EL2 E2H and TGE set: no guest context is loaded), and has
+ * written the stage-two translation, the virtual interrupt controller and
+ * the EL1 system registers the guest is admitted with.  TPIDR_EL1 is the
+ * per-CPU block whose speculation word names the section 25.8 overwrite,
+ * run before the entry's eret and again after the exit before any host
+ * state is reloaded.  The block's HCR must keep E2H set and RW set with TGE
+ * clear; the SPSR must name AArch64 EL1h, EL1t or EL0 with IL clear.
+ * Anything else returns TARWIN_GUEST_REFUSED with nothing changed.
+ *
+ * While the guest runs, VBAR_EL2 is the private table below whose lower-EL
+ * AArch64 slots are the exit path.  Once in the guest every enabled host
+ * interrupt the routing controls name and every trapped guest exception
+ * arrives there, which is what ends the run: SP_EL2 was never the guest's
+ * to touch, so the exit finds this routine's frame exactly where the entry
+ * left it.  TPIDR_EL1 is the host per-CPU pointer, which the kernel relies
+ * on invariantly, and the EL1 register file is the guest's while it runs:
+ * the entry copies the speculation word into the frame before the eret and
+ * the routine saves and restores TPIDR_EL1 itself.  The exit puts back the
+ * caller's HCR_EL2 and VBAR_EL2, restores every callee-saved register and
+ * returns TARWIN_GUEST_EXIT with the remaining caller-saved registers
+ * cleared, so no guest value is left in a register the host's caller can
+ * observe.  Every other EL1 system register the guest can reach — the
+ * translation, control, timer and thread-identity words of the EL1&0
+ * regime, SP_EL0 included — is the hypervisor's to switch around the call,
+ * as are floating-point, vector, scalable-vector, memory-tagging,
+ * pointer-authentication key and guarded-control-stack state.
+ *
+ * The frame on the host stack: callee-saved pairs at 0 to 95, host HCR at
+ * 96, host VBAR at 104, the state pointer at 112, the exit's first scratch
+ * at 120 and the vector slot at 128.
+ */
+.equ TARWIN_GUEST_FRAME_HCR, 96
+.equ TARWIN_GUEST_FRAME_VBAR, 104
+.equ TARWIN_GUEST_FRAME_STATE, 112
+.equ TARWIN_GUEST_FRAME_SCRATCH, 120
+.equ TARWIN_GUEST_FRAME_SLOT, 128
+.equ TARWIN_GUEST_FRAME_TPIDR, 136
+.equ TARWIN_GUEST_FRAME_SPEC, 144
+.equ TARWIN_GUEST_FRAME_SIZE, 160
+
+.balign 16
+.globl tarwin_aarch64_guest_run
+.type tarwin_aarch64_guest_run, %function
+tarwin_aarch64_guest_run:
+    bti c
+    mrs x9, daif
+    cmp x9, #0x3c0
+    b.ne 90f
+    mrs x9, hcr_el2
+    tbz x9, #34, 90f              /* E2H: the VHE host regime */
+    tbz x9, #27, 90f              /* TGE: no guest context is loaded */
+    tst x0, #7
+    b.ne 90f
+    ldr x10, [x0, #TARWIN_GUEST_HCR]
+    tbz x10, #34, 90f             /* the guest cannot drop the host regime */
+    tbnz x10, #27, 90f            /* TGE set would re-trap the host's own */
+    tbz x10, #31, 90f             /* RW: only AArch64 guests are implemented */
+    ldr x11, [x0, #TARWIN_GUEST_SPSR]
+    tbnz x11, #4, 90f             /* AArch32 is outside the implemented state */
+    tbnz x11, #20, 90f            /* IL */
+    and x12, x11, #0xf
+    cmp x12, #0x5                 /* EL1h */
+    b.eq 1f
+    cmp x12, #0x4                 /* EL1t */
+    b.eq 1f
+    cbnz x12, 90f                 /* only EL0 remains valid */
+1:  mrs x9, tpidr_el1
+    cbz x9, 90f                   /* the per-CPU block must exist */
+    sub sp, sp, #TARWIN_GUEST_FRAME_SIZE
+    stp x19, x20, [sp, #0]
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
+    stp x29, x30, [sp, #80]
+    mrs x9, hcr_el2
+    str x9, [sp, #TARWIN_GUEST_FRAME_HCR]
+    mrs x9, vbar_el2
+    str x9, [sp, #TARWIN_GUEST_FRAME_VBAR]
+    str x0, [sp, #TARWIN_GUEST_FRAME_STATE]
+    mrs x9, tpidr_el1
+    str x9, [sp, #TARWIN_GUEST_FRAME_TPIDR]
+    ldr x10, [x9, #TARWIN_PERCPU_SPECULATION]
+    str x10, [sp, #TARWIN_GUEST_FRAME_SPEC]
+
+    ldr x9, [x0, #TARWIN_GUEST_SP_EL0]
+    msr sp_el0, x9
+    ldr x9, [x0, #TARWIN_GUEST_SP_EL1]
+    msr sp_el1, x9
+    ldr x9, [x0, #TARWIN_GUEST_ELR]
+    msr elr_el2, x9
+    ldr x9, [x0, #TARWIN_GUEST_SPSR]
+    msr spsr_el2, x9
+    ldr x9, [x0, #TARWIN_GUEST_HCR]
+    msr hcr_el2, x9
+    adr x9, tarwin_aarch64_guest_vectors
+    msr vbar_el2, x9
+    isb
+
+    /* Host to guest: the guest must not predict through what the host's own
+     * branches left.  The state pointer is in the frame and every register
+     * the overwrite uses is loaded with the guest's value below. */
+    TARWIN_AARCH64_PREDICTOR_OVERWRITE
+
+    ldr x9, [sp, #TARWIN_GUEST_FRAME_STATE]
+    ldp x0, x1, [x9, #0]
+    ldp x2, x3, [x9, #16]
+    ldp x4, x5, [x9, #32]
+    ldp x6, x7, [x9, #48]
+    ldr x8, [x9, #64]
+    ldp x10, x11, [x9, #80]
+    ldp x12, x13, [x9, #96]
+    ldp x14, x15, [x9, #112]
+    ldp x16, x17, [x9, #128]
+    ldr x18, [x9, #144]
+    ldp x19, x20, [x9, #152]
+    ldp x21, x22, [x9, #168]
+    ldp x23, x24, [x9, #184]
+    ldp x25, x26, [x9, #200]
+    ldp x27, x28, [x9, #216]
+    ldp x29, x30, [x9, #232]
+    ldr x9, [x9, #72]
+    eret
+
+90: mov x0, #TARWIN_GUEST_REFUSED
+    ret
+
+/* The private vector table of the run: 2,048-byte aligned, sixteen slots.
+ * The same-EL and lower-AArch32 slots are unreachable by construction —
+ * DAIF is masked until the eret, the guest is AArch64 and no host code runs
+ * while the table is installed — and stop the CPU rather than returning
+ * into a host that lost its continuation.  The lower-EL AArch64 slots are
+ * the exit. */
+.balign 2048
+.globl tarwin_aarch64_guest_vectors
+tarwin_aarch64_guest_vectors:
+.irp slot,0,1,2,3,4,5,6,7
+    b tarwin_aarch64_guest_vector_dead
+    .balign 128
+.endr
+    str x9, [sp, #TARWIN_GUEST_FRAME_SCRATCH]
+    mov x9, #TARWIN_GUEST_SLOT_SYNC
+    str x9, [sp, #TARWIN_GUEST_FRAME_SLOT]
+    b tarwin_aarch64_guest_exit
+    .balign 128
+    str x9, [sp, #TARWIN_GUEST_FRAME_SCRATCH]
+    mov x9, #TARWIN_GUEST_SLOT_IRQ
+    str x9, [sp, #TARWIN_GUEST_FRAME_SLOT]
+    b tarwin_aarch64_guest_exit
+    .balign 128
+    str x9, [sp, #TARWIN_GUEST_FRAME_SCRATCH]
+    mov x9, #TARWIN_GUEST_SLOT_FIQ
+    str x9, [sp, #TARWIN_GUEST_FRAME_SLOT]
+    b tarwin_aarch64_guest_exit
+    .balign 128
+    str x9, [sp, #TARWIN_GUEST_FRAME_SCRATCH]
+    mov x9, #TARWIN_GUEST_SLOT_SERROR
+    str x9, [sp, #TARWIN_GUEST_FRAME_SLOT]
+    b tarwin_aarch64_guest_exit
+    .balign 128
+.irp slot,12,13,14,15
+    b tarwin_aarch64_guest_vector_dead
+    .balign 128
+.endr
+
+.balign 16
+tarwin_aarch64_guest_vector_dead:
+    msr daifset, #0xf
+0:  wfi
+    b 0b
+
+.balign 16
+.type tarwin_aarch64_guest_exit, %function
+tarwin_aarch64_guest_exit:
+    /* sp is the frame the entry left in SP_EL2: the guest never had access
+     * to it.  x9 is already in the scratch word; take the state pointer and
+     * store every guest register before any host use of the block. */
+    ldr x9, [sp, #TARWIN_GUEST_FRAME_STATE]
+    stp x0, x1, [x9, #0]
+    stp x2, x3, [x9, #16]
+    stp x4, x5, [x9, #32]
+    stp x6, x7, [x9, #48]
+    str x8, [x9, #64]
+    stp x10, x11, [x9, #80]
+    stp x12, x13, [x9, #96]
+    stp x14, x15, [x9, #112]
+    stp x16, x17, [x9, #128]
+    str x18, [x9, #144]
+    stp x19, x20, [x9, #152]
+    stp x21, x22, [x9, #168]
+    stp x23, x24, [x9, #184]
+    stp x25, x26, [x9, #200]
+    stp x27, x28, [x9, #216]
+    stp x29, x30, [x9, #232]
+    ldr x10, [sp, #TARWIN_GUEST_FRAME_SCRATCH]
+    str x10, [x9, #72]            /* the guest's x9 */
+    mrs x10, sp_el0
+    str x10, [x9, #TARWIN_GUEST_SP_EL0]
+    mrs x10, sp_el1
+    str x10, [x9, #TARWIN_GUEST_SP_EL1]
+    mrs x10, elr_el2
+    str x10, [x9, #TARWIN_GUEST_ELR]
+    mrs x10, spsr_el2
+    str x10, [x9, #TARWIN_GUEST_SPSR]
+    mrs x10, hcr_el2
+    str x10, [x9, #TARWIN_GUEST_HCR]
+    ldr x10, [sp, #TARWIN_GUEST_FRAME_SLOT]
+    str x10, [x9, #TARWIN_GUEST_SLOT]
+    cmp x10, #TARWIN_GUEST_SLOT_SYNC
+    b.ne 1f
+    mrs x11, esr_el2
+    str x11, [x9, #TARWIN_GUEST_ESR]
+    mrs x11, far_el2
+    str x11, [x9, #TARWIN_GUEST_FAR]
+    mrs x11, hpfar_el2
+    str x11, [x9, #TARWIN_GUEST_HPFAR]
+    b 2f
+1:  str xzr, [x9, #TARWIN_GUEST_ESR]
+    str xzr, [x9, #TARWIN_GUEST_FAR]
+    str xzr, [x9, #TARWIN_GUEST_HPFAR]
+2:
+    /* Guest to host: no host state may be reloaded where guest-trained
+     * history still reaches speculation.  The guest registers are already
+     * in the block, so the overwrite's clobber carries nothing. */
+    TARWIN_AARCH64_PREDICTOR_OVERWRITE
+
+    ldr x9, [sp, #TARWIN_GUEST_FRAME_HCR]
+    msr hcr_el2, x9
+    ldr x9, [sp, #TARWIN_GUEST_FRAME_VBAR]
+    msr vbar_el2, x9
+    ldr x9, [sp, #TARWIN_GUEST_FRAME_TPIDR]
+    msr tpidr_el1, x9               /* the host per-CPU pointer is its own */
+    isb
+    ldp x19, x20, [sp, #0]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x25, x26, [sp, #48]
+    ldp x27, x28, [sp, #64]
+    ldp x29, x30, [sp, #80]
+    add sp, sp, #TARWIN_GUEST_FRAME_SIZE
+    mov x0, #TARWIN_GUEST_EXIT
+    mov x1, xzr
+    mov x2, xzr
+    mov x3, xzr
+    mov x4, xzr
+    mov x5, xzr
+    mov x6, xzr
+    mov x7, xzr
+    mov x8, xzr
+    mov x9, xzr
+    mov x10, xzr
+    mov x11, xzr
+    mov x12, xzr
+    mov x13, xzr
+    mov x14, xzr
+    mov x15, xzr
+    mov x16, xzr
+    mov x17, xzr
+    mov x18, xzr
+    ret
+
+
 #endif /* __aarch64__ && __ELF__ */

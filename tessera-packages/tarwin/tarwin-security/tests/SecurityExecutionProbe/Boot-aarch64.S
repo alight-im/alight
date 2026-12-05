@@ -87,7 +87,8 @@ probe_symbol:
     ret
 
 /* uint64_t probe_feature(index): 0 pointer authentication, 1 branch target
- * identification, 2 privileged access never, 3 16 KiB granule. */
+ * identification, 2 privileged access never, 3 16 KiB granule,
+ * 4 FEAT_S1POE permission overlays. */
 .balign 16
 .globl probe_feature
 probe_feature:
@@ -98,6 +99,8 @@ probe_feature:
     b.eq 2f
     cmp x0, #3
     b.eq 3f
+    cmp x0, #4
+    b.eq 4f
     mrs x0, id_aa64isar1_el1
     ubfx x1, x0, #4, #4         /* APA */
     ubfx x2, x0, #8, #4         /* API */
@@ -114,6 +117,9 @@ probe_feature:
     ret
 3:  mrs x0, id_aa64mmfr0_el1
     ubfx x0, x0, #20, #4
+    ret
+4:  mrs x0, s3_0_c0_c7_3        /* ID_AA64MMFR3_EL1 */
+    ubfx x0, x0, #16, #4        /* S1POE */
     ret
 
 /* void probe_enable_protections(root): translation on through `root` with a

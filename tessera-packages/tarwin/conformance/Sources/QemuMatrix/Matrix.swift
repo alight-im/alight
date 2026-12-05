@@ -57,6 +57,26 @@ func executableInPath(_ name: String, path: String) -> String? {
   executableInSearchPath(name, path: path)
 }
 
+/// The machine-wide compile queue. `TARWIN_SWIFTQ` names the command or an
+/// executable path; without it the matrix discovers `swiftq` on PATH. The
+/// stage-two harness compiles its freestanding Swift probes inside the same
+/// owner script that boots them, so the whole harness invocation is submitted
+/// as one queued job rather than letting its compiler runs bypass the queue.
+func matrixSwiftQCommand(environment: [String: String]) -> String? {
+  let path = environment["PATH"] ?? ""
+  guard let configured = environment["TARWIN_SWIFTQ"], !configured.isEmpty else {
+    return executableInPath("swiftq", path: path)
+  }
+  if configured.contains("/") {
+    return FileManager.default.isExecutableFile(atPath: configured) ? configured : nil
+  }
+  return executableInPath(configured, path: path)
+}
+
+func matrixHarnessArguments(swiftq: String, shell: String, script: String, isa: String, profile: String) -> [String] {
+  ["-n", "10", swiftq, "run", shell, script, isa, profile]
+}
+
 func validToolchain(_ directory: String) -> Bool {
   ["swift", "swiftc", "clang", "ld.lld", "llvm-objcopy"].allSatisfy { name in
     FileManager.default.isExecutableFile(
@@ -92,7 +112,7 @@ struct ProfileOutcome {
 
 private func runProfile(
   tarwinRoot: String, output: String, arch: String, profile: String, fault: String?, toolchain: String,
-  nice: String, shell: String, environment: [String: String]
+  nice: String, shell: String, swiftq: String, environment: [String: String]
 ) -> ProfileOutcome {
   guard let isa = scriptISA(arch) else {
     return ProfileOutcome(passed: false, capture: "-", log: "-")
@@ -117,7 +137,7 @@ private func runProfile(
   let timeout = environment["TARWIN_QEMU_TIMEOUT_SECONDS"].flatMap(TimeInterval.init) ?? 600
   let run = runControlledProcess(
     executable: nice,
-    arguments: ["-n", "10", shell, script, isa, profile],
+    arguments: matrixHarnessArguments(swiftq: swiftq, shell: shell, script: script, isa: isa, profile: profile),
     environment: childEnvironment,
     nullInput: FileHandle.nullDevice,
     output: log,
@@ -166,6 +186,7 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
   let toolchain = findToolchain(environment)
   let nice = executableInPath("nice", path: environment["PATH"] ?? "")
   let shell = executableInPath("sh", path: environment["PATH"] ?? "")
+  let swiftq = matrixSwiftQCommand(environment: environment)
   var qemus: [String: String] = [:]
   for arch in Set(matrixCases().map(\.arch)) {
     if let name = qemuExecutable(arch), let path = executableInPath(name, path: environment["PATH"] ?? "") {
@@ -178,13 +199,13 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
     ProfileNeed(arch: $0.arch, profile: $0.profile, fault: $0.fault)
   })
   for need in profiles {
-    guard toolchain != nil, nice != nil, shell != nil, qemus[need.arch] != nil else {
+    guard toolchain != nil, nice != nil, shell != nil, swiftq != nil, qemus[need.arch] != nil else {
       outcomes[need] = ProfileOutcome(passed: false, capture: "-", log: "-")
       continue
     }
     outcomes[need] = runProfile(
       tarwinRoot: tarwinRoot, output: output, arch: need.arch, profile: need.profile,
-      fault: need.fault, toolchain: toolchain!, nice: nice!, shell: shell!, environment: environment)
+      fault: need.fault, toolchain: toolchain!, nice: nice!, shell: shell!, swiftq: swiftq!, environment: environment)
   }
 
   let rows = matrixCases().map { row in
@@ -203,9 +224,10 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
   if toolchain == nil { print("NOT VERIFIED\tall\tcomplete Swift Embedded toolchain discovery") }
   if nice == nil { print("NOT VERIFIED\tall\tnice discovery") }
   if shell == nil { print("NOT VERIFIED\tall\tsh discovery") }
+  if swiftq == nil { print("NOT VERIFIED\tall\tswiftq discovery") }
   for arch in Set(matrixCases().map(\.arch)).sorted() where qemus[arch] == nil {
     print("NOT VERIFIED\t\(arch)\t\(qemuExecutable(arch) ?? "qemu") discovery")
   }
-  return rows.allSatisfy { $0.1 } && toolchain != nil && nice != nil && shell != nil
+  return rows.allSatisfy { $0.1 } && toolchain != nil && nice != nil && shell != nil && swiftq != nil
     && qemus.count == 3 ? 0 : 1
 }

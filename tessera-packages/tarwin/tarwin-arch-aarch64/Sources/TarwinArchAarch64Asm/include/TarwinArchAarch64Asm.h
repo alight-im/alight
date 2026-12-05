@@ -296,4 +296,15 @@ uint64_t tarwin_aarch64_cpu_suspend(uint64_t powerState, uint64_t block);
 void tarwin_aarch64_suspend_resume_entry(uint64_t blockPhysical);
 uint64_t tarwin_aarch64_suspend_resume_entry_address(void);
 
+/* Hypervisor guest entry and exit (Tarwin section 23). state is the
+ * TARWIN_GUEST_SIZE block of TarwinArchAarch64Layout.h, read on entry and
+ * written back on exit with the exact interrupted guest state; the syndrome
+ * and slot words classify the exit. Returns TARWIN_GUEST_REFUSED with
+ * nothing changed when the run's preconditions do not hold and
+ * TARWIN_GUEST_EXIT after the run. Floating-point, vector, scalable-vector,
+ * memory-tagging, pointer-authentication key and guarded-control-stack
+ * state are the hypervisor's to switch around the call. */
+uint64_t tarwin_aarch64_guest_run(uint64_t state);
+void tarwin_aarch64_guest_vectors(void);
+
 #endif

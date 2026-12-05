@@ -76,7 +76,9 @@ let releaseProducts: [String: [String: [String]]] = [
 ]
 
 // Test-suite filters release.yml runs before building a package for
-// publication. Tarwin releases publish image and train-package tooling whose
+// publication. A filter names either a whole test target or one suite type;
+// release-info verifies that promise against the checkout before any build
+// starts. Tarwin releases publish image and train-package tooling whose
 // behavioral contracts are the release artifact's contract, so publication
 // does not start until those suites pass at the tagged commit.
 let releaseValidationFilters: [String: [String]] = [
@@ -84,9 +86,9 @@ let releaseValidationFilters: [String: [String]] = [
         "TarwinImageTests", "TarwinImageLinkTests",
     ],
     "tessera-packages/tarwin/packaging": [
-        "PackageValidationTests", "PublicationValidationTests",
+        "MirrorValidationTests", "PackageValidationTests",
+        "PublicationValidationTests", "RecoveryMediaTests",
         "TrainPackageArchiveTests", "TrainReleaseMetadataTests",
-        "RecoveryMediaTests", "LargePublicationBenchmarkTests",
     ],
 ]
 
@@ -274,6 +276,90 @@ func emitLines(_ name: String, _ values: [String]) {
     print("\(name)=\(values.joined(separator: " "))")
 }
 
+// Extract the parenthesised body of each `.testTarget` call. Manifests nest
+// arrays and product references inside those calls, so a regex that stops at
+// the first closing parenthesis cannot reliably find the target's custom
+// path. String contents do not count toward the nesting: interpolation in a
+// manifest string is data to this static scan, not a checkout path.
+func testTargetBlocks(in manifest: String) -> [String] {
+    let needle = ".testTarget"
+    var blocks: [String] = []
+    var searchStart = manifest.startIndex
+    while let needleRange = manifest.range(
+        of: needle, range: searchStart..<manifest.endIndex) {
+        var index = needleRange.upperBound
+        while index < manifest.endIndex && manifest[index].isWhitespace {
+            index = manifest.index(after: index)
+        }
+        guard index < manifest.endIndex && manifest[index] == "(" else {
+            searchStart = needleRange.upperBound
+            continue
+        }
+        let blockStart = index
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var blockEnd: String.Index?
+        while index < manifest.endIndex {
+            let character = manifest[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == "\"" {
+                    inString = false
+                }
+            } else if character == "\"" {
+                inString = true
+            } else if character == "(" {
+                depth += 1
+            } else if character == ")" {
+                depth -= 1
+                if depth == 0 {
+                    blockEnd = index
+                    break
+                }
+            }
+            index = manifest.index(after: index)
+        }
+        guard let end = blockEnd else { break }
+        blocks.append(String(manifest[blockStart...end]))
+        searchStart = manifest.index(after: end)
+    }
+    return blocks
+}
+
+// The test identifiers a release-validation filter may name: whole test
+// targets plus the suite types declared inside their source directories.
+// Validation filters deliberately do not name individual methods: a release
+// must run a complete suite rather than one convenient case from it.
+func releaseTestIdentifiers(package: String, checkoutRoot: String,
+                            manifest: String) -> Set<String> {
+    var identifiers: Set<String> = []
+    for block in testTargetBlocks(in: manifest) {
+        guard let target = groups("name:\\s*\"([^\"]+)\"", in: block).first
+        else { continue }
+        identifiers.insert(target)
+        let explicitPath = groups("path:\\s*\"([^\"]+)\"", in: block).first
+        let testPath = resolvePath(package, explicitPath ?? "Tests/\(target)")
+        let absolutePath = (checkoutRoot as NSString)
+            .appendingPathComponent(testPath)
+        guard let enumerator = FileManager.default.enumerator(atPath: absolutePath)
+        else { continue }
+        while let item = enumerator.nextObject() as? String {
+            guard item.hasSuffix(".swift") else { continue }
+            let filePath = (absolutePath as NSString).appendingPathComponent(item)
+            guard let source = try? String(contentsOfFile: filePath,
+                                           encoding: .utf8) else { continue }
+            identifiers.formUnion(groups(
+                "(?:class|struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+                in: source))
+        }
+    }
+    return identifiers
+}
+
 // --- main -------------------------------------------------------------------
 
 var arguments = ProcessInfo.processInfo.arguments
@@ -429,6 +515,22 @@ if let releaseInfo = releaseInfoPath {
             }
         }
     }
+    // Validation evidence is part of the release plan. A filter renamed away
+    // from its test target or suite cannot be left for the validation job to
+    // discover after the plan has succeeded: resolve every registration
+    // against the tagged checkout before any matrix starts.
+    let validationFilters = releaseValidationFilters[releaseInfo] ?? []
+    let testIdentifiers = releaseTestIdentifiers(
+        package: releaseInfo, checkoutRoot: root,
+        manifest: manifests[releaseInfo] ?? "")
+    let unknownValidationFilters = validationFilters.filter {
+        !testIdentifiers.contains($0)
+    }
+    if !unknownValidationFilters.isEmpty {
+        releaseError("\(releaseInfo) has release validation filters that " +
+            "name no test target or suite type: " +
+            unknownValidationFilters.joined(separator: ", "))
+    }
     let base: [String: Any] = [
         "name": names[releaseInfo] ?? releaseInfo,
         "path": releaseInfo,
@@ -463,7 +565,7 @@ if let releaseInfo = releaseInfoPath {
     emit("macos", macosEntries)
     emit("linux", linuxEntries)
     emit("artifacts", artifactNames)
-    emitLines("validations", releaseValidationFilters[releaseInfo] ?? [])
+    emitLines("validations", validationFilters)
     emitLines("release_paths", exportClosure)
     exit(0)
 }

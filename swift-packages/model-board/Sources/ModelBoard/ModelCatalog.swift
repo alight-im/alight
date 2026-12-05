@@ -38,6 +38,50 @@ public enum ModelCatalog {
     return declared.filter { seen.insert($0).inserted }
   }()
 
+  /// The service and exact identifier pair callers use to select an endpoint.
+  /// Protocol and region stay outside the key because the lookup contract does
+  /// not discriminate between two endpoint spellings that share them.
+  private struct EndpointKey: Hashable {
+    var service: Service
+    var id: String
+  }
+
+  /// Models grouped once in catalog order. Model lookup is part of request
+  /// routing, so a lookup cannot rescan a registry that grows with every
+  /// provider release.
+  private static let modelsByIdentity: [ModelIdentity: [Model]] = {
+    var index: [ModelIdentity: [Model]] = [:]
+    for model in all {
+      index[model.identity, default: []].append(model)
+    }
+    return index
+  }()
+
+  /// The first model declaring each endpoint key. Iterating models and their
+  /// endpoints in catalog order preserves the catalog's first-match contract
+  /// while making each request routing lookup constant-time.
+  private static let firstModelByEndpoint: [EndpointKey: Model] = {
+    var index: [EndpointKey: Model] = [:]
+    for model in all {
+      for remoteID in model.remoteIDs {
+        let key = EndpointKey(service: remoteID.service, id: remoteID.id)
+        if index[key] == nil { index[key] = model }
+      }
+    }
+    return index
+  }()
+
+  /// The first endpoint declaration for each lookup key, including standalone
+  /// endpoints that have no complete model capabilities declaration.
+  private static let firstRemoteIDByEndpoint: [EndpointKey: RemoteModelID] = {
+    var index: [EndpointKey: RemoteModelID] = [:]
+    for remoteID in remoteIDs {
+      let key = EndpointKey(service: remoteID.service, id: remoteID.id)
+      if index[key] == nil { index[key] = remoteID }
+    }
+    return index
+  }()
+
   /// Finds all catalog models that share the supplied canonical identity.
   ///
   /// Some provider catalogs use the same provider, family, variant, and release
@@ -47,7 +91,7 @@ public enum ModelCatalog {
   /// - Parameter identity: The provider, family, variant, and release to locate.
   /// - Returns: Every matching model, or an empty array when none are declared.
   public static func models(for identity: ModelIdentity) -> [Model] {
-    all.filter { $0.identity == identity }
+    modelsByIdentity[identity] ?? []
   }
 
   /// Finds the first catalog model whose canonical identity matches the supplied identity.
@@ -73,9 +117,7 @@ public enum ModelCatalog {
   ///   - id: The exact model identifier expected by that service.
   /// - Returns: The matching model, or nil when the endpoint is not in the catalog.
   public static func model(service: Service, id: String) -> Model? {
-    all.first { model in
-      model.remoteIDs.contains { $0.service == service && $0.id == id }
-    }
+    firstModelByEndpoint[EndpointKey(service: service, id: id)]
   }
 
   /// Finds a built-in endpoint by service and exact model identifier.
@@ -89,7 +131,7 @@ public enum ModelCatalog {
   ///   - id: The exact model identifier expected by that service.
   /// - Returns: The endpoint binding, or nil when it is not in the registry.
   public static func remoteID(service: Service, id: String) -> RemoteModelID? {
-    remoteIDs.first { $0.service == service && $0.id == id }
+    firstRemoteIDByEndpoint[EndpointKey(service: service, id: id)]
   }
 
   /// Creates one remote endpoint binding for a catalog declaration.

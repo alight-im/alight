@@ -49,6 +49,9 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.allocator,
       cases: allocatorCases()),
     HostedSuite(
+      name: HostedSuiteName.synchronization,
+      cases: synchronizationCases()),
+    HostedSuite(
       name: HostedSuiteName.security,
       cases: securityCases()),
     HostedSuite(
