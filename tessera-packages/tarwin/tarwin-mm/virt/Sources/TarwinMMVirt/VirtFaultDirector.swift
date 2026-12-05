@@ -40,6 +40,14 @@ public struct VirtFaultTransactionRecord {
   /// Backing-ledger capacity and lease ownership proved before publication.
   /// It does not count a consumer; the count moves only in finishPublication.
   fileprivate var admissionHandoff: VirtHandoffHandle? = nil
+  /// Intrusive in-flight-fault chain of this transaction's consumer. The
+  /// bucket-head word is fixed index storage rather than transaction payload,
+  /// exactly as in the share index, so it survives release and reuse of the
+  /// record whose slot happens to hold the head.
+  fileprivate var consumerLinked = false
+  fileprivate var consumerPrevious = -1
+  fileprivate var consumerNext = -1
+  fileprivate var consumerBucketHead = -1
   fileprivate var freeNext = -1
   public init() {}
 }
@@ -52,6 +60,10 @@ public struct VirtFaultTransactionHandle: Equatable, Sendable {
 public struct VirtFaultTransactionIndexState {
   public fileprivate(set) var freeHead = -1
   public fileprivate(set) var activeCount = 0
+  /// Consumer-chain nodes inspected by the most recent teardown
+  /// cancellation. This is scale evidence: cancellation cost follows the
+  /// target consumer's hash chain rather than the whole transaction table.
+  public fileprivate(set) var lastCancellationProbeCount = 0
   public init() {}
 }
 
@@ -137,8 +149,10 @@ public struct VirtFaultDirector: ~Copyable {
   ) {
     for slot in transactions.indices {
       let generation = unsafe transactions[slot].generation
+      let consumerHead = unsafe transactions[slot].consumerBucketHead
       unsafe transactions[slot] = VirtFaultTransactionRecord()
       unsafe transactions[slot].generation = generation
+      unsafe transactions[slot].consumerBucketHead = consumerHead
       unsafe transactions[slot].freeNext = slot + 1 == transactions.count ? -1 : slot + 1
     }
     unsafe transactionState.pointee = VirtFaultTransactionIndexState()
@@ -158,7 +172,43 @@ public struct VirtFaultDirector: ~Copyable {
     VirtFaultTransactionHandle(slot: slot, generation: transactions[slot].generation)
   }
 
+  private func consumerBucket(_ consumer: VirtConsumer) -> Int? {
+    guard !transactions.isEmpty, consumer.valid else { return nil }
+    return Int(virtAvalanche(virtConsumerChainHash(consumer)) % UInt64(transactions.count))
+  }
+
+  private func linkConsumer(_ slot: Int) {
+    guard let bucket = consumerBucket(transactions[slot].request.consumer) else { return }
+    let old = transactions[bucket].consumerBucketHead
+    transactions[slot].consumerPrevious = -1
+    transactions[slot].consumerNext = old
+    transactions[slot].consumerLinked = true
+    if old >= 0 { transactions[old].consumerPrevious = slot }
+    transactions[bucket].consumerBucketHead = slot
+  }
+
+  private func unlinkConsumer(_ slot: Int) {
+    guard transactions[slot].consumerLinked,
+      let bucket = consumerBucket(transactions[slot].request.consumer)
+    else { return }
+    let previous = transactions[slot].consumerPrevious
+    let next = transactions[slot].consumerNext
+    if previous >= 0 {
+      transactions[previous].consumerNext = next
+    } else {
+      transactions[bucket].consumerBucketHead = next
+    }
+    if next >= 0 { transactions[next].consumerPrevious = previous }
+    transactions[slot].consumerLinked = false
+    transactions[slot].consumerPrevious = -1
+    transactions[slot].consumerNext = -1
+  }
+
   private func releaseTransaction(_ slot: Int) {
+    // Removal from the consumer chain precedes overwriting the request that
+    // keys it. The bucket-head word is captured after unlinking because the
+    // released slot may itself hold the head whose value just changed.
+    unlinkConsumer(slot)
     // Every path that releases a transaction without a successful publish
     // still owes the ledger its begin-time admission. The success path clears
     // the field when publication converts the admission into a consumer, so
@@ -167,8 +217,10 @@ public struct VirtFaultDirector: ~Copyable {
       _ = handoffs.withdrawAdmission(admission)
     }
     let generation = transactions[slot].generation
+    let consumerHead = transactions[slot].consumerBucketHead
     transactions[slot] = VirtFaultTransactionRecord()
     transactions[slot].generation = generation
+    transactions[slot].consumerBucketHead = consumerHead
     transactions[slot].freeNext = transactionState.pointee.freeHead
     transactionState.pointee.freeHead = slot
     transactionState.pointee.activeCount -= 1
@@ -283,6 +335,7 @@ public struct VirtFaultDirector: ~Copyable {
       transactions[slot].admissionHandoff = admission
       transactions[slot].state = plan.revocation == .none ? .awaitingBacking : .awaitingRevocation
       transactionState.pointee.activeCount += 1
+      linkConsumer(slot)
       let first: VirtFaultStep = plan.revocation == .none
         ? .restoreBacking(plan.operation, plan.backing.identity)
         : .revokeTranslations(plan.backing.identity, plan.revocation)
@@ -693,23 +746,49 @@ public struct VirtFaultDirector: ~Copyable {
   /// caller uses this during address-space or device-binding teardown before
   /// dropping the consumer's live translations with `dropConsumer`.
   public borrowing func cancelFaults(consumer: VirtConsumer) -> Int {
-    var count = 0
-    for slot in transactions.indices {
-      guard transactions[slot].active, transactions[slot].request.consumer == consumer,
-        transactions[slot].state != .awaitingPublication
-      else { continue }
-      if transactions[slot].state == .awaitingBacking && !transactions[slot].backingStarted {
-        if let mutation = transactions[slot].mutation {
-          _ = handoffs.cancelTransfer(transactions[slot].backing.identity, mutation: mutation)
-        }
-        count += 1
-        releaseTransaction(slot)
-      } else {
-        if !transactions[slot].cancelRequested { count += 1 }
-        transactions[slot].cancelRequested = true
-      }
+    guard let bucket = consumerBucket(consumer) else {
+      transactionState.pointee.lastCancellationProbeCount = 0
+      return 0
     }
+    var count = 0
+    var probes = 0
+    var slot = transactions[bucket].consumerBucketHead
+    var seen = 0
+    while slot >= 0, seen < transactions.count {
+      seen += 1
+      probes += 1
+      let current = slot
+      // Releasing an unstarted transaction unlinks it. Capture the chain's
+      // next link first so one exact-chain pass still reaches every later
+      // in-flight fault of this consumer.
+      let next = transactions[current].consumerNext
+      if transactions[current].active, transactions[current].consumerLinked,
+        transactions[current].request.consumer == consumer,
+        transactions[current].state != .awaitingPublication
+      {
+        if transactions[current].state == .awaitingBacking && !transactions[current].backingStarted {
+          if let mutation = transactions[current].mutation {
+            _ = handoffs.cancelTransfer(transactions[current].backing.identity, mutation: mutation)
+          }
+          count += 1
+          releaseTransaction(current)
+        } else {
+          if !transactions[current].cancelRequested { count += 1 }
+          transactions[current].cancelRequested = true
+        }
+      }
+      slot = next
+    }
+    transactionState.pointee.lastCancellationProbeCount = probes
     return count
+  }
+
+  /// Number of consumer-chain nodes inspected by the most recent
+  /// `cancelFaults`. Diagnostic scale evidence for teardown: the walk is the
+  /// target consumer's fixed hash chain, never a scan of unrelated in-flight
+  /// fault history.
+  public borrowing func cancellationProbeCount() -> Int {
+    transactionState.pointee.lastCancellationProbeCount
   }
 
   /// Enumerate the exact translations the caller must invalidate for a

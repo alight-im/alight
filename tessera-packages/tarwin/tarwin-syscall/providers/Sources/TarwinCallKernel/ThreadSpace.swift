@@ -3,6 +3,7 @@ import TarwinABI
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
+import TarwinSyscall
 
 /// The thread space's bookkeeping for one thread object; its header and its
 /// record are in the parallel slabs at the same index.
@@ -196,6 +197,18 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
 }
 
 extension KernelTaskContext: ThreadCreationContext {
+  /// The initial control block is user input, copied once by the provider
+  /// before validation. The machine's fault-recoverable primitive is the
+  /// only access; a fault is the call's InvalidArgument through the provider.
+  // Invariant: `destination` is the provider's 64-byte kernel scratch.
+  public mutating func readThreadControlBlock(
+    at address: UInt64, into destination: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard destination.count == 64 else { return false }
+    return unsafe copyBytesFromUser(
+      from: address, into: destination, range: machine.userRange, primitive: machine.copy)
+  }
+
   /// The new thread runs at its creator's QoS, lowered to the job's ceiling
   /// and never realtime: a reservation is not inherited.
   // Invariant: `tasks` and `process` are the pinned storage the initializer

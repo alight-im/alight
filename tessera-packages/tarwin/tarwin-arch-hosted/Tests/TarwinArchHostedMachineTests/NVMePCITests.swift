@@ -19,7 +19,11 @@ private final class NVMePCIRig {
 
   var machine: HostedMachine { kernel.machine }
 
-  func iova(_ page: Int) -> UInt64 { UInt64(16 + page) * 4096 }
+  /// The first I/O virtual address of the contiguously mapped memory,
+  /// aligned to the unit's translation granule.
+  var iovaBase: UInt64 = 0
+
+  func iova(_ page: Int) -> UInt64 { iovaBase + UInt64(page) * 4096 }
 
   init?(line: Int? = nil) throws {
     kernel = try PCIKernel()
@@ -37,7 +41,10 @@ private final class NVMePCIRig {
     else { return nil }
     self.endpoint = endpoint
     controller.attach(to: endpoint)
-    memory = NVMeMemory(16)
+    // The unit's granule follows the host's page size: one aligned,
+    // granule-rounded allocation mapped contiguously, so the dense 4 KiB
+    // layout is identical on every host.
+    memory = NVMeMemory(16, alignment: unit.pageBytes)
     kernel.settle()
     let kernelRef = kernel
     kernel.machine.run(cpu: 0) {
@@ -53,11 +60,12 @@ private final class NVMePCIRig {
     else { return nil }
     self.domain = domain
     guard unit.attach(device: slot, to: domain) else { return nil }
-    for page in 0..<16 {
-      guard unit.map(domain, address: iova(page), host: memory.page(page), pageCount: 1,
-        access: [.deviceRead, .deviceWrite])
-      else { return nil }
-    }
+    let granule = UInt64(unit.pageBytes)
+    iovaBase = (UInt64(16 * 4096) + granule - 1) / granule * granule
+    guard unit.map(domain, address: iovaBase, host: memory.base,
+      pageCount: memory.byteCount / unit.pageBytes,
+      access: [.deviceRead, .deviceWrite])
+    else { return nil }
   }
 
   /// A register or doorbell access through the memory aperture.
@@ -383,15 +391,16 @@ final class NVMePCITests: XCTestCase {
     }
     // The DMA domain is attached under a different identity than the
     // function's requester slot: nothing the controller does reaches it.
-    let memory = NVMeMemory(4)
+    let memory = NVMeMemory(4, alignment: unit.pageBytes)
     let domain = try XCTUnwrap(unit.createDomain())
     XCTAssertTrue(unit.attach(device: 0xFFFF, to: domain))
-    for page in 0..<4 {
-      XCTAssertTrue(
-        unit.map(domain, address: UInt64(16 + page) * 4096, host: memory.page(page), pageCount: 1,
-          access: [.deviceRead, .deviceWrite]))
-    }
-    func iova(_ page: Int) -> UInt64 { UInt64(16 + page) * 4096 }
+    let granule = UInt64(unit.pageBytes)
+    let iovaBase = (UInt64(16 * 4096) + granule - 1) / granule * granule
+    XCTAssertTrue(
+      unit.map(domain, address: iovaBase, host: memory.base,
+        pageCount: memory.byteCount / unit.pageBytes,
+        access: [.deviceRead, .deviceWrite]))
+    func iova(_ page: Int) -> UInt64 { iovaBase + UInt64(page) * 4096 }
     func store(_ offset: UInt64, _ value: UInt64, width: Int = 4) {
       kernel.store(0x9000_0000 + offset, value, width: width)
     }

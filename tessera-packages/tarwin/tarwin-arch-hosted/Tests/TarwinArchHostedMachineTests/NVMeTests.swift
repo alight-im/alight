@@ -9,11 +9,17 @@ final class NVMeMemory {
   let base: UnsafeMutableRawPointer
   let pageBytes = 4096
   let count: Int
+  let byteCount: Int
 
-  init(_ count: Int) {
+  /// `alignment` is the translation granule of the IOMMU the memory is
+  /// mapped through: the base is aligned to it and the size rounded up to
+  /// a whole number of its pages, so one contiguous map covers every
+  /// 4 KiB page whatever the host's page size is.
+  init(_ count: Int, alignment: Int = 4096) {
     self.count = count
-    base = UnsafeMutableRawPointer.allocate(byteCount: count * pageBytes, alignment: pageBytes)
-    base.initializeMemory(as: UInt8.self, repeating: 0, count: count * pageBytes)
+    byteCount = (count * pageBytes + alignment - 1) / alignment * alignment
+    base = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: alignment)
+    base.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
   }
 
   deinit { base.deallocate() }
@@ -62,9 +68,13 @@ private final class NVMeRig {
   let memory: NVMeMemory
   let device: UInt64 = 42
 
+  /// The first I/O virtual address of the contiguously mapped memory,
+  /// aligned to the unit's translation granule.
+  let iovaBase: UInt64
+
   // Memory layout, one page each: 0 admin SQ, 1 admin CQ, 2 I/O SQ,
   // 3 I/O CQ, 4 identify/data, 5 data, 6 PRP list, 7 dataset ranges.
-  func iova(_ page: Int) -> UInt64 { UInt64(16 + page) * 4096 }
+  func iova(_ page: Int) -> UInt64 { iovaBase + UInt64(page) * 4096 }
 
   init?(
     blocks: UInt64 = 256, queueCapacity: Int = 4, executionTicks: UInt64 = 1_000,
@@ -83,13 +93,18 @@ private final class NVMeRig {
     self.unit = unit
     self.controller = controller
     self.domain = domain
-    memory = NVMeMemory(16)
+    // The unit's granule follows the host's page size, which is larger
+    // than the controller's 4 KiB pages on some hosts: the memory is one
+    // aligned, granule-rounded allocation mapped contiguously, so the
+    // dense 4 KiB layout is identical on every host.
+    memory = NVMeMemory(16, alignment: unit.pageBytes)
+    let granule = UInt64(unit.pageBytes)
+    iovaBase = (UInt64(16 * 4096) + granule - 1) / granule * granule
     guard unit.attach(device: device, to: domain) else { return nil }
-    for page in 0..<16 {
-      guard unit.map(domain, address: iova(page), host: memory.page(page), pageCount: 1,
-        access: [.deviceRead, .deviceWrite])
-      else { return nil }
-    }
+    guard unit.map(domain, address: iovaBase, host: memory.base,
+      pageCount: memory.byteCount / unit.pageBytes,
+      access: [.deviceRead, .deviceWrite])
+    else { return nil }
   }
 
   func load(_ offset: UInt64) -> UInt64 { controller.load(offset: offset, width: 4) }
@@ -467,8 +482,12 @@ final class NVMeTests: XCTestCase {
     let rig = try XCTUnwrap(NVMeRig())
     rig.enable()
     XCTAssertTrue(createIOQueues(rig))
-    // Page 15 is mapped; detach the device's right to it by unmapping.
-    XCTAssertNotNil(rig.unit.unmap(rig.domain, address: rig.iova(5), pageCount: 1))
+    // Detach the device's right to the data page by unmapping: the unit's
+    // granule is the smallest mapping that can be removed, which covers
+    // the page on every host.
+    let granule = UInt64(rig.unit.pageBytes)
+    let target = rig.iova(5) & ~(granule - 1)
+    XCTAssertNotNil(rig.unit.unmap(rig.domain, address: target, pageCount: 1))
     rig.submit(qid: 1, slot: 0, opcode: 0x01, cid: 1, nsid: 1, prp1: rig.iova(5),
       dwords: [10: 0, 11: 0, 12: 0])
     rig.ringSubmission(1, tail: 1)

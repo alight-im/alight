@@ -60,7 +60,7 @@ final class JobTablePerformanceTests: XCTestCase {
       }
       var random: UInt64 = 0x9E37_79B9_7F4A_7C15
       var failed = false
-      measure {
+      measureKernelOperations {
         for _ in 0..<4096 {
           random ^= random << 13
           random ^= random >> 7
@@ -87,7 +87,7 @@ final class JobTablePerformanceTests: XCTestCase {
       }
       var nextId: UInt64 = 1801
       var failed = false
-      measure {
+      measureKernelOperations {
         for _ in 0..<256 {
           let id = nextId
           nextId += 1
@@ -117,7 +117,7 @@ final class JobTablePerformanceTests: XCTestCase {
         }
         var random: UInt64 = 0x9E37_79B9_7F4A_7C15
         var failed = false
-        measure {
+        measureKernelOperations {
           for _ in 0..<4096 {
             random ^= random << 13
             random ^= random >> 7
@@ -146,7 +146,7 @@ final class JobTablePerformanceTests: XCTestCase {
           XCTAssertTrue(controller.addThread(thread, to: 1, in: table))
         }
         var failed = false
-        measure {
+        measureKernelOperations {
           if !controller.freeze(1, in: &table) {
             failed = true
             return

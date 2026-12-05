@@ -2,6 +2,8 @@ public enum ProcessTerminationReason: UInt8, Equatable, Sendable {
   case lastThreadExited
   case processExit
   case killedWithManage
+  case crashed
+  case jobKilled
   case jetsam
 }
 
@@ -120,6 +122,20 @@ public struct ProcessTerminationContract: Equatable, Sendable {
   public mutating func kill(authorizedWithManage: Bool, resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
     guard authorizedWithManage else { return nil }
     return finish(.killedWithManage, resources: resources)
+  }
+
+  /// An unhandled exception claims the process. As with every termination
+  /// cause there is no priority ordering: only the first claimant publishes
+  /// effects, and a later exit, kill, job kill or jetsam changes nothing.
+  public mutating func crash(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
+    finish(.crashed, resources: resources)
+  }
+
+  /// A job kill that reaches a still-live process claims it. Job membership
+  /// and kick delivery are outside this value; this is the once-only death
+  /// attribution edge those mechanisms use after winning the race.
+  public mutating func jobKilled(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {
+    finish(.jobKilled, resources: resources)
   }
 
   public mutating func jetsam(resources: ProcessResourceSummary) -> ProcessTerminationEffects? {

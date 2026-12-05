@@ -320,6 +320,14 @@ final class SuiteExecutionTests: XCTestCase {
       }, "key isolation wrong: \(result.outcome.summary)")
   }
 
+  func testSecurityUserMemoryHolds() {
+    let result = run("security.user-memory")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tuser-memory-access-from-kernel\tcompleted-passed"
+      }, "production user-memory copy-gate behavior wrong: \(result.outcome.summary)")
+  }
+
   func testHostedSecurityUserMemoryHolds() {
     let result = run("hosted.security.user-memory")
     XCTAssertTrue(
