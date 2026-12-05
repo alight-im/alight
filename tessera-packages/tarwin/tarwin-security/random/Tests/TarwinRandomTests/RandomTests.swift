@@ -8,6 +8,8 @@ import XCTest
 
 private func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
 
+private enum BootSeedUseProbe: Error { case refused }
+
 private func bootEntropySeed(bytes: [UInt8]) -> BootEntropySeed {
   func word(at offset: Int) -> UInt64 {
     var value: UInt64 = 0
@@ -229,6 +231,27 @@ final class RandomTests: XCTestCase {
       }
     }
     XCTAssertTrue(seed.isZero)
+  }
+
+  func testConsumedBootSeedUseThrowsAfterOwnerErasureAndZeroInvokesNothing() {
+    var seed = bootEntropySeed(bytes: [UInt8](0..<64))
+    XCTAssertThrowsError(
+      try KernelRandom.withConsumedBootSeedBytes(consuming: &seed) { bytes in
+        XCTAssertEqual(bytes.count, 64)
+        throw BootSeedUseProbe.refused
+      }
+    ) { error in
+      XCTAssertEqual(error as? BootSeedUseProbe, .refused)
+    }
+    XCTAssertTrue(seed.isZero)
+
+    var invoked = false
+    let result: Int? = KernelRandom.withConsumedBootSeedBytes(consuming: &seed) { _ in
+      invoked = true
+      return 1
+    }
+    XCTAssertNil(result)
+    XCTAssertFalse(invoked)
   }
 
   func testThreadDiscardsStreamUntilFreshKernelSeed() {

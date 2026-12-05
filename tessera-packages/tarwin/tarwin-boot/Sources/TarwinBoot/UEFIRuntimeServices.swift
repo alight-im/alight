@@ -83,6 +83,11 @@ public enum UEFIRuntimeServicesFailure: Error, Equatable {
   /// The runtime services pointer does not lie inside the caller's pinned
   /// window, or the window ends inside the table the header describes.
   case runtimeServicesOutsideWindow(pointer: UInt64, requiredBytes: UInt64, windowBytes: UInt64)
+  /// The checksum-valid system table and runtime-services table overlap.
+  /// They are separate firmware objects however well the shared bytes
+  /// checksum; overlapping them would make one mutable memory extent two
+  /// interface authorities.
+  case overlappingRuntimeServiceTables
   case invalidRuntimeServicesSignature(UInt64)
   case runtimeServicesHeaderTooSmall(UInt32)
   case nonzeroRuntimeServicesHeaderReserved
@@ -104,7 +109,12 @@ public struct UEFIRuntimeServiceTable: Equatable, Sendable {
   // InlineArray carries no synthesized Equatable in this toolchain, so the
   // comparison is the explicit element-wise evidence comparison.
   public static func == (a: Self, b: Self) -> Bool {
-    guard a.revision == b.revision else { return false }
+    guard a.revision == b.revision,
+      a.systemTableAddress == b.systemTableAddress,
+      a.systemTableBytes == b.systemTableBytes,
+      a.runtimeTableAddress == b.runtimeTableAddress,
+      a.runtimeTableBytes == b.runtimeTableBytes
+    else { return false }
     for index in 0..<14 {
       if a.entryPoints[index] != b.entryPoints[index] { return false }
     }
@@ -118,10 +128,27 @@ public struct UEFIRuntimeServiceTable: Equatable, Sendable {
   public let entryPoints: InlineArray<14, UInt64>
   /// The revision word of the runtime services header.
   public let revision: UInt32
+  /// The physical address and exact checksum-covered length of the system
+  /// table whose immutable handoff root named this runtime table.
+  public let systemTableAddress: UInt64
+  public let systemTableBytes: UInt64
+  /// The physical address and exact checksum-covered length of the runtime
+  /// services table itself. These extents are the ownership evidence the
+  /// early-boot composition binds against the immutable memory map.
+  public let runtimeTableAddress: UInt64
+  public let runtimeTableBytes: UInt64
 
-  init(entryPoints: InlineArray<14, UInt64>, revision: UInt32) {
+  init(
+    entryPoints: InlineArray<14, UInt64>, revision: UInt32,
+    systemTableAddress: UInt64, systemTableBytes: UInt64,
+    runtimeTableAddress: UInt64, runtimeTableBytes: UInt64
+  ) {
     self.entryPoints = entryPoints
     self.revision = revision
+    self.systemTableAddress = systemTableAddress
+    self.systemTableBytes = systemTableBytes
+    self.runtimeTableAddress = runtimeTableAddress
+    self.runtimeTableBytes = runtimeTableBytes
   }
 
 
@@ -284,6 +311,14 @@ public func admitUEFIRuntimeServices<S: ByteSource>(
   guard runtimeCRC == runtimeHeader.checksum else {
     return .failure(.runtimeServicesChecksumMismatch)
   }
+  // Both extents were proven inside the window above, so these additions
+  // cannot overflow. Equality of one end and the other base is adjacency,
+  // not overlap.
+  let systemEnd = systemTable + UInt64(systemHeader.headerBytes)
+  let runtimeEnd = runtimePointer + UInt64(runtimeHeader.headerBytes)
+  guard systemEnd <= runtimePointer || runtimeEnd <= systemTable else {
+    return .failure(.overlappingRuntimeServiceTables)
+  }
 
   var entryPoints = InlineArray<14, UInt64>(repeating: 0)
   var raw: UInt8 = 0
@@ -293,7 +328,10 @@ public func admitUEFIRuntimeServices<S: ByteSource>(
       source, at: runtimePointer + service.tableOffset, bytes: 8)
     raw += 1
   }
-  let table = UEFIRuntimeServiceTable(entryPoints: entryPoints, revision: runtimeHeader.revision)
+  let table = UEFIRuntimeServiceTable(
+    entryPoints: entryPoints, revision: runtimeHeader.revision,
+    systemTableAddress: systemTable, systemTableBytes: UInt64(systemHeader.headerBytes),
+    runtimeTableAddress: runtimePointer, runtimeTableBytes: UInt64(runtimeHeader.headerBytes))
   raw = 0
   while raw < serviceCount {
     guard let service = UEFIRuntimeService(rawValue: raw) else { break }

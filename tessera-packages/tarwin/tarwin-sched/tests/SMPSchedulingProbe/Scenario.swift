@@ -18,6 +18,10 @@
 // plays out, and then reads what happened:
 //
 // - every processor comes up and reaches its idle loop;
+// - the idle governor chooses the deepest synthetic state an empty
+//   processor can pay for, the medium state a sleeping Normal thread's
+//   wake-latency tolerance keeps, and only the zero-latency state while an
+//   interactive thread is resident (section 12.7 rule 2);
 // - threads woken while processors are idle land on different processors,
 //   each has a whole processor, and no timer interrupt arrives on a
 //   processor that runs one thread (sections 12.7, 12.8 and 17.2);
@@ -133,6 +137,26 @@ nonisolated(unsafe) var frequencyRequests: UInt64 = 0
 nonisolated(unsafe) var frequencyRefusals: UInt64 = 0
 nonisolated(unsafe) var frequencyLastHz: UInt64 = 0
 nonisolated(unsafe) var frequencyRefuseNext: UInt64 = 0
+
+// The probe's synthetic idle-state table and what each processor's idle
+// loop was last asked to enter (section 12.7 rule 2). The shallow state
+// costs no wake latency, the medium state two milliseconds and the deep
+// state twenty. The class tolerances put Normal between the medium and
+// deep totals and UserInteractive below the medium one, so a resident
+// sleeper's class alone decides the observable choice. `.max` in a state
+// word is no governed state. Each word has one writer, the processor it
+// names; the controller reads it only after giving that processor time to
+// publish it.
+let idleShallowState: UInt64 = 0
+let idleMediumState: UInt64 = 1
+let idleDeepState: UInt64 = 2
+let idleNormalTolerance: UInt64 = 10 * millisecond
+let idleInteractiveTolerance: UInt64 = millisecond
+nonisolated(unsafe) var idleStatesAddress: UInt = 0
+nonisolated(unsafe) var idlePlans = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var idleLastState = InlineArray<4, UInt64>(repeating: UInt64.max)
+nonisolated(unsafe) var idleLastPredictionNS = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var idleLastToleranceNS = InlineArray<4, UInt64>(repeating: 0)
 
 func corePlacementJob(_ thread: UInt64) -> UInt64 {
   thread == foreignCoreThread && foreignCoreJobEnabled != 0 ? job + 1 : job
@@ -313,6 +337,15 @@ nonisolated(unsafe) var recordsAddress: UInt = 0
 nonisolated(unsafe) var readyAddress: UInt = 0
 nonisolated(unsafe) var targetMetersAddress: UInt = 0
 
+// Invariant: `runProbe` reserves and initializes exactly three idle states
+// at `idleStatesAddress` before the scheduler exists, and nothing frees or
+// moves them.
+func probeIdleStates() -> UnsafeBufferPointer<IdleState> {
+  guard idleStatesAddress != 0 else { return unsafe UnsafeBufferPointer(start: nil, count: 0) }
+  let states = unsafe UnsafeMutablePointer<IdleState>(bitPattern: idleStatesAddress)!
+  return unsafe UnsafeBufferPointer(start: states, count: 3)
+}
+
 // Invariant: Boot.S reserves `probe_arena_bytes()` zeroed bytes at
 // `probe_arena_address()`. Each reservation is aligned for its type and
 // checked against the end of the arena, and nothing is ever returned to it,
@@ -363,6 +396,36 @@ enum ProbePlatform: KernelSchedulerPlatform {
   static func sendReschedule(to cpu: Int) -> Bool { platformSendReschedule(to: cpu) }
   static func spinHint() { platformSpinHint() }
   static func waitForInterrupt() { platformWaitForInterrupt() }
+
+  static func idleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> {
+    guard cpu >= 0, cpu < cpuCount else { return unsafe UnsafeBufferPointer(start: nil, count: 0) }
+    return probeIdleStates()
+  }
+
+  static var idleLatencyPolicy: IdleLatencyPolicy {
+    IdleLatencyPolicy(
+      background: 100 * millisecond, utility: 50 * millisecond,
+      normal: idleNormalTolerance, initiated: 5 * millisecond,
+      interactive: idleInteractiveTolerance, deadline: 500_000)
+  }
+
+  /// Record the governor's exact decision, then use the architecture's
+  /// wait. The probe has no lower-power register to program; what is under
+  /// test here is which state the scheduler chose and why.
+  static func waitForInterrupt(plan: IdleGovernorPlan) {
+    let cpu = platformCurrentCPU()
+    if cpu >= 0, cpu < cpuCount {
+      idlePlans[cpu] &+= 1
+      if let state = plan.state {
+        idleLastState[cpu] = UInt64(state)
+      } else {
+        idleLastState[cpu] = .max
+      }
+      idleLastPredictionNS[cpu] = plan.predictedIdleNS
+      idleLastToleranceNS[cpu] = plan.wakeLatencyToleranceNS
+    }
+    platformWaitForInterrupt()
+  }
 
   /// The scheduler switches registers only to the thread its run queue's
   /// machine boundary was last told to restore.
@@ -723,6 +786,68 @@ func controller() -> Never {
       cpu &+= 1
     }
     note("processors", UInt64(cpuCount))
+  }
+
+  // Idle-state selection (section 12.7 rule 2): an empty processor has no
+  // wake-latency constraint and no programmed wake, so it takes the deep
+  // state. A sleeping Normal resident rules the deep state's twenty
+  // milliseconds of entry plus exit latency out but keeps the medium one's
+  // two; a sleeping UserInteractive resident rules even that out. The
+  // sleeper's own far deadline is also the prediction evidence: it is
+  // finite and far beyond the deep state's target residency, so the class
+  // tolerance alone distinguishes the choices.
+  do {
+    rest(5 * millisecond)
+    let home = platformCurrentCPU()
+    var empty = -1
+    for cpu in 0..<cpuCount where cpu != home {
+      guard idlePlans[cpu] != 0, idleLastState[cpu] == idleDeepState,
+        idleLastPredictionNS[cpu] == .max, idleLastToleranceNS[cpu] == .max
+      else { fail(0x80) }
+      if empty < 0 { empty = cpu }
+    }
+    guard empty >= 0 else { fail(0x81) }
+    note("idle.empty.state", idleDeepState)
+    note("idle.empty.predicted.ns", .max)
+
+    start(2, qos: SchedClass.normal, mode: Mode.nap)
+    let normalCPU = resident(2)
+    rest(5 * millisecond)
+    guard normalCPU != home,
+      scheduler.processorCounts(normalCPU)?.onProcessor == 0,
+      idleLastState[normalCPU] == idleMediumState,
+      idleLastToleranceNS[normalCPU] == idleNormalTolerance,
+      idleLastPredictionNS[normalCPU] != .max,
+      idleLastPredictionNS[normalCPU] <= 10_000 * millisecond
+    else { fail(0x82) }
+    note("idle.normal.state", idleMediumState)
+    note("idle.normal.predicted.ns", idleLastPredictionNS[normalCPU])
+    guard case .removed = scheduler.remove(2) else { fail(0x83) }
+
+    start(3, qos: SchedClass.interactive, mode: Mode.nap)
+    let interactiveCPU = resident(3)
+    rest(5 * millisecond)
+    guard interactiveCPU != home,
+      scheduler.processorCounts(interactiveCPU)?.onProcessor == 0,
+      idleLastState[interactiveCPU] == idleShallowState,
+      idleLastToleranceNS[interactiveCPU] == idleInteractiveTolerance,
+      idleLastPredictionNS[interactiveCPU] != .max,
+      idleLastPredictionNS[interactiveCPU] <= 10_000 * millisecond
+    else { fail(0x84) }
+    // At least one processor never held the controller or either sleeper;
+    // it is still taking the deep state while the interactive resident
+    // holds its own processor to the shallow one.
+    var untouched = -1
+    for cpu in 0..<cpuCount
+      where cpu != home && cpu != normalCPU && cpu != interactiveCPU
+    {
+      untouched = cpu
+    }
+    guard untouched >= 0, idleLastState[untouched] == idleDeepState else { fail(0x85) }
+    note("idle.interactive.state", idleShallowState)
+    note("idle.interactive.predicted.ns", idleLastPredictionNS[interactiveCPU])
+    note("idle.plans", idlePlans[interactiveCPU])
+    guard case .removed = scheduler.remove(3) else { fail(0x86) }
   }
 
   // Wake placement and ticklessness (sections 12.8, 12.7 rule 2 and 17.2
@@ -1193,9 +1318,16 @@ func runProbe() -> UInt64 {
     guard let meter = unsafe SchedulerTargetMeter(storage: storage) else { return 0x0c }
     unsafe (meterHandles + cpu).initialize(to: meter)
   }
-  // The synthetic operating points the frequency scenario publishes. They
-  // are reserved before the scheduler exists so `frequencyDomain` can hand
-  // out the pinned buffer the moment the controller enables it.
+  // The synthetic idle states and operating points the governor scenarios
+  // publish. They are reserved before the scheduler exists so the platform
+  // can hand out pinned buffers as soon as it is asked.
+  let idleStates = reserve(IdleState.self, 3)
+  unsafe idleStates.initialize(to: IdleState(power: 100, entryLatency: 0, exitLatency: 0, targetResidency: 0))
+  unsafe (idleStates + 1).initialize(
+    to: IdleState(power: 40, entryLatency: millisecond, exitLatency: millisecond, targetResidency: 4 * millisecond))
+  unsafe (idleStates + 2).initialize(
+    to: IdleState(power: 5, entryLatency: 10 * millisecond, exitLatency: 10 * millisecond, targetResidency: 30 * millisecond))
+  idleStatesAddress = UInt(bitPattern: idleStates)
   let frequencyPoints = reserve(FrequencyPoint.self, 3)
   unsafe frequencyPoints.initialize(to: FrequencyPoint(hz: frequencyLowHz, capacity: 250_000_000, energy: 300))
   unsafe (frequencyPoints + 1).initialize(to: FrequencyPoint(hz: frequencyMidHz, capacity: 500_000_000, energy: 500))

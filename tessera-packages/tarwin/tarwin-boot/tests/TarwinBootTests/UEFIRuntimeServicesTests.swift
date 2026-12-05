@@ -105,6 +105,27 @@ private struct Fixture {
   #expect(table.entryPoint(.getTime) == 0x5000)
   #expect(table.entryPoint(.resetSystem) == 0x5000 + 10 * 16)
   #expect(table.entryPoint(.queryVariableInfo) == 0x5000 + 13 * 16)
+  #expect(
+    table.systemTableAddress == Fixture.systemBase && table.systemTableBytes == 120
+      && table.runtimeTableAddress == Fixture.runtimeBase
+      && table.runtimeTableBytes == UInt64(Fixture.runtimeBytes))
+}
+
+@Test func overlappingChecksummedTablesAreExactEvidence() {
+  var fixture = Fixture()
+  // Lengthen the checksum-valid system table until it covers the start of
+  // the runtime table. Both checksums are valid; the ownership shape is not.
+  fixture.memory.putLE(Fixture.systemBase + 12, 0x120, bytes: 4)
+  fixture.memory.putLE(Fixture.systemBase + 16, 0, bytes: 4)
+  let systemSlice = Array(
+    fixture.backing.bytes[Int(Fixture.systemBase)..<(Int(Fixture.systemBase) + 0x120)])
+  fixture.memory.putLE(
+    Fixture.systemBase + 16,
+    UInt64(fixtureCRC32(systemSlice, count: 0x120, zeroing: 16)),
+    bytes: 4)
+  #expect(
+    admitUEFIRuntimeServices(fixture.memory, systemTable: Fixture.systemBase)
+      == .failure(.overlappingRuntimeServiceTables))
 }
 
 @Test func systemTableSignatureMismatchIsExactEvidence() {

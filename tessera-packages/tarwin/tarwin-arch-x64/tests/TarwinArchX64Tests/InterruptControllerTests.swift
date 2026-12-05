@@ -71,6 +71,38 @@ import Testing
   #expect(directFormat.high == (1 << 16) | (0x23 << 17))
 }
 
+@Test func remappableMSIMessagesNameOnlyInterruptTableEntries() {
+  guard let single = X64MSIRemappableMessage(index: 0x23, tableEntries: 1024) else {
+    Issue.record("single message")
+    return
+  }
+  #expect(single.address == 0xfee0_0478)
+  #expect(single.data == 0)
+
+  guard let highIndex = X64MSIRemappableMessage(
+    index: 0x8123, messageCount: 32, tableEntries: 65_536)
+  else {
+    Issue.record("high-index message")
+    return
+  }
+  #expect(highIndex.address == 0xfee0_247c)
+  #expect(highIndex.data == 0)
+  #expect(highIndex == X64MSIRemappableMessage(
+    index: 0x8123, messageCount: 1, tableEntries: 65_536))
+
+  #expect(X64MSIRemappableMessage(index: 31, tableEntries: 32) != nil)
+  #expect(X64MSIRemappableMessage(index: 0, messageCount: 32, tableEntries: 32) != nil)
+  #expect(X64MSIRemappableMessage(index: 30, messageCount: 4, tableEntries: 32) == nil)
+  #expect(X64MSIRemappableMessage(index: 32, tableEntries: 32) == nil)
+  #expect(X64MSIRemappableMessage(index: 0, tableEntries: 0) == nil)
+  #expect(X64MSIRemappableMessage(index: 0, tableEntries: 1) == nil)
+  #expect(X64MSIRemappableMessage(index: 0, tableEntries: 3) == nil)
+  #expect(X64MSIRemappableMessage(index: 0, tableEntries: 65_537) == nil)
+  #expect(X64MSIRemappableMessage(index: 0, messageCount: 0, tableEntries: 32) == nil)
+  #expect(X64MSIRemappableMessage(index: 0, messageCount: 3, tableEntries: 32) == nil)
+  #expect(X64MSIRemappableMessage(index: 0, messageCount: 64, tableEntries: 65_536) == nil)
+}
+
 @Test func interruptRemappingEntriesAndSerialization() {
   guard let irte = X64InterruptRemappingEntry(
     vector: 64, destination: 9, sourceID: 0x1234,

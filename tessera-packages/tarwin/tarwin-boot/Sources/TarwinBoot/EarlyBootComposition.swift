@@ -65,6 +65,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   case runtimeServicesAlreadyAdmitted
   /// The unchanged failure evidence of total UEFI table validation.
   case runtimeServicesAdmission(UEFIRuntimeServicesFailure)
+  /// The checksum-valid runtime-service evidence is not owned the way the
+  /// immutable handoff memory map requires: table bytes overlap allocator
+  /// memory or lack non-allocator backing, or a callable entry point is not
+  /// firmware-runtime code. Invocation against unowned memory is never exact
+  /// machine evidence.
+  case runtimeServicesOwnership(UEFIRuntimeServicesOwnershipFailure)
   /// Processor publication requires the architecture firmware inventory as
   /// composition evidence. Discovery is one-shot and bound to the handoff's
   /// immutable root, never to a caller-supplied table address.
@@ -400,20 +406,35 @@ public struct EarlyBootComposition {
   /// address is never caller-supplied: it is the root the immutable boot
   /// information block carried, so a substituted table is validation failure
   /// rather than a second opinion. `source` is stable caller-pinned memory
-  /// indexed by physical address. Validation is total and changes no
+  /// indexed by physical address. `map` must be the same pinned memory-map
+  /// byte extent handoff admission validated: after checksum validation the
+  /// complete table extents and every callable entry point are bound against
+  /// that immutable ownership evidence, so allocator memory can never become
+  /// firmware table or instruction authority. Validation changes no
   /// composition state until it succeeds; because admission is one-shot, the
   /// returned noncopyable caller is the machine's only serialization domain.
   @_semantics("tarwin.context.any")
-  public mutating func admitUEFIRuntimeServices<S: ByteSource>(
-    _ source: S
+  @unsafe public mutating func admitUEFIRuntimeServices<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
   ) -> Result<UEFIRuntimeServiceCaller, EarlyBootCompositionFailure> {
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard info.uefiTable != 0 else { return .failure(.runtimeServicesAbsentInHandoff) }
     guard runtimeServices == nil else { return .failure(.runtimeServicesAlreadyAdmitted) }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    let table: UEFIRuntimeServiceTable
     switch TarwinBoot.admitUEFIRuntimeServices(source, systemTable: info.uefiTable) {
     case .failure(let failure):
       return .failure(.runtimeServicesAdmission(failure))
-    case .success(let table):
+    case .success(let admitted):
+      table = admitted
+    }
+    switch bindUEFIRuntimeServicesOwnership(table: table, map: map, mapCount: info.mapCount) {
+    case .failure(let failure):
+      return .failure(.runtimeServicesOwnership(failure))
+    case .success:
       runtimeServices = table
       return .success(UEFIRuntimeServiceCaller(table: table))
     }

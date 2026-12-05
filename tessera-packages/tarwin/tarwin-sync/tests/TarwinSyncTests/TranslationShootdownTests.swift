@@ -317,6 +317,156 @@ final class TranslationShootdownTests: XCTestCase {
     XCTAssertEqual(shootdown.completion(), .idle)
   }
 
+  /// Abandonment is the memory owner's bounded recovery from a target that
+  /// cannot finish service. It withdraws only the published ticket, keeps
+  /// stale invalidation work from satisfying a retry, and admits that retry.
+  func testAbandoningPublishedShootdownCancelsOnlyItsTicketAndAdmitsRepair() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [0, 2]
+    let result = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+
+    XCTAssertEqual(shootdown.abandon(), .abandoned(ticket: ticket, unacknowledged: 1))
+    XCTAssertEqual(fixture.requested(2), ticket + 1)
+    XCTAssertFalse(fixture.acknowledge(2, ticket: ticket))
+    XCTAssertEqual(shootdown.completion(), .idle)
+    XCTAssertEqual(shootdown.abandon(), .idle)
+    var spuriousInvalidations = 0
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in
+        spuriousInvalidations += 1
+        return true
+      }), .none)
+    XCTAssertEqual(spuriousInvalidations, 0)
+
+    let retry = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let retryTicket) = retry else {
+      XCTFail("retry \(retry)")
+      return
+    }
+    XCTAssertGreaterThan(retryTicket, ticket)
+    XCTAssertEqual(fixture.requested(2), retryTicket)
+    XCTAssertFalse(fixture.acknowledge(2, ticket: ticket))
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in true }),
+      .acknowledged(ticket: retryTicket))
+    XCTAssertEqual(shootdown.completion(), .complete(retryTicket))
+  }
+
+  /// If the last acknowledgment arrives before abandonment's evidence
+  /// snapshot, the generation really is complete and recovery must not throw
+  /// that evidence away.
+  func testAbandonmentAfterEveryAcknowledgmentCompletesInsteadOfDiscardingEvidence() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [0, 2]
+    let result = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+    XCTAssertTrue(fixture.acknowledge(2, ticket: ticket))
+    XCTAssertEqual(shootdown.abandon(), .complete(ticket))
+    XCTAssertEqual(shootdown.completion(), .idle)
+
+    let empty: [Int] = []
+    let next = empty.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .complete(let nextTicket) = next else {
+      XCTFail("next \(next)")
+      return
+    }
+    XCTAssertGreaterThan(nextTicket, ticket)
+  }
+
+  /// Interrupt-safe abandonment keeps cancellation inside the masked gate
+  /// edge: once interrupts are restored, no stale target service may still
+  /// find the abandoned ticket servable.
+  func testAbandonInterruptsCancelsBeforeRestoring() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [2]
+    let result = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+    var events: [String] = []
+    let outcome = shootdown.abandonInterrupts(
+      mask: {
+        events.append("mask")
+        return 37
+      },
+      restore: { token in
+        XCTAssertEqual(fixture.requested(2), ticket + 1)
+        events.append("restore\(token)")
+      })
+    XCTAssertEqual(outcome, .abandoned(ticket: ticket, unacknowledged: 1))
+    XCTAssertEqual(events, ["mask", "restore37"])
+    XCTAssertEqual(shootdown.completion(), .idle)
+  }
+
   /// The active ticket must not become visible while the residency snapshot is
   /// still being captured: a poller then could complete an empty generation.
   func testPollDuringTargetCaptureCannotCompleteUnpublishedGeneration() {
@@ -350,8 +500,9 @@ final class TranslationShootdownTests: XCTestCase {
   }
 
   /// The interrupt-safe explicit-target form masks exactly the scratch copy
-  /// and completion scan. Architecture invalidation, IPI delivery and the
-  /// final ticket transition are outside those gate sections.
+  /// and completion scan, including its terminal ticket transition.
+  /// Architecture invalidation and IPI delivery remain outside those gate
+  /// sections.
   func testExplicitInterruptFormMasksOnlyGateCriticalSections() {
     let fixture = ShootdownFixture(3)
     defer { fixture.deallocate() }
@@ -713,6 +864,30 @@ final class TranslationShootdownTests: XCTestCase {
       if case .complete = result { return true }
       return false
     }
+
+    func abandonAndRepairOne() -> Bool {
+      let first = unsafe coordinator.pointee.begin(
+        initiatingCpu: 0,
+        targets: UnsafeBufferPointer(target),
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+      guard case .pending = first else { return false }
+      guard case .abandoned = unsafe coordinator.pointee.abandon() else { return false }
+      let repair = unsafe coordinator.pointee.begin(
+        initiatingCpu: 0,
+        targets: UnsafeBufferPointer(target),
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { cpu, _ in
+          _ = self.coordinator.pointee.serveTarget(on: cpu, invalidate: { _ in true })
+          return true
+        })
+      if case .complete = repair { return true }
+      return false
+    }
   }
 
   /// At the 4,096-CPU scale of section 32, a shootdown with one remote target
@@ -730,6 +905,23 @@ final class TranslationShootdownTests: XCTestCase {
         if rig.completeOne() { completions += 1 }
       }
       XCTAssertEqual(completions, 128)
+    }
+  }
+
+  /// Abandoning a sparse shootdown has the same captured-target complexity
+  /// contract as completion. Each measured round abandons one remote ticket
+  /// and then completes its repair so the machine-scale rig can be reused.
+  func testSparseTargetAbandonmentBenchmarkAtPhysicalCPUScale() {
+    guard let rig = BenchmarkRig(cpuCount: 4_096, targetCPU: 2_048) else {
+      XCTFail("benchmark shootdown setup")
+      return
+    }
+    measure {
+      var repairs = 0
+      for _ in 0..<128 {
+        if rig.abandonAndRepairOne() { repairs += 1 }
+      }
+      XCTAssertEqual(repairs, 128)
     }
   }
 }

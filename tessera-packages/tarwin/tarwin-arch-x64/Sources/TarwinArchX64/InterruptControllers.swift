@@ -210,6 +210,43 @@ public struct X64IOAPICRemappableRedirectionEntry: Equatable, Sendable {
   }
 }
 
+/// The message-signalled interrupt write a device is programmed to perform
+/// for one run of VT-d interrupt-remapping entries. In remappable format the
+/// message names table entries, never a vector or CPU: those live only in the
+/// IRTEs. Data is zero so a multiple-message MSI capability can add its own
+/// message number as the subhandle; MSI-X programming uses the same message
+/// with a count of one because each MSI-X vector owns its table slot.
+public struct X64MSIRemappableMessage: Equatable, Sendable {
+  public let address: UInt64
+  public let data: UInt32
+
+  /// Encode the message whose first interrupt-remapping index is `index`.
+  /// `messageCount` is the consecutive entry run the device may raise through
+  /// the low data bits and is architectural evidence only for the run's
+  /// shape: it must be a nonzero power of two no wider than MSI's 32-message
+  /// capability and entirely inside the caller-proven table capacity, which
+  /// is the architectural power-of-two table size. The encoded address
+  /// carries index bits 14...0 at bits 19...5, index bit 15
+  /// at bit 2, the subhandle-valid bit at bit 3 and the remappable-format
+  /// bit at bit 4 beneath the architectural 0xfee message-signalling prefix.
+  @_semantics("tarwin.context.any")
+  public init?(index: UInt32, messageCount: UInt32 = 1, tableEntries: UInt32) {
+    guard tableEntries >= 2, tableEntries <= 65_536,
+      tableEntries & (tableEntries - 1) == 0,
+      messageCount != 0, messageCount <= 32,
+      messageCount & (messageCount - 1) == 0,
+      index < tableEntries,
+      messageCount <= tableEntries - index
+    else { return nil }
+    let wideIndex = UInt64(index)
+    address = 0xfee0_0000
+      | ((wideIndex & 0x7fff) << 5)
+      | (1 << 4) | (1 << 3)
+      | ((wideIndex >> 15) << 2)
+    data = 0
+  }
+}
+
 /// One remappable-format VT-d interrupt-remapping table entry. Posted
 /// interrupt descriptors and guest-mode IRTEs belong to the hypervisor
 /// composition and are deliberately outside this device-interrupt form.

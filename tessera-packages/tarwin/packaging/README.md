@@ -444,9 +444,10 @@ Release prefixes are URL paths, never host paths: they start and end with
 components and reject `.` and `..` components. Entries are independent of
 input order and canonicalize to kernel architecture ascending, then train
 version descending, then prefix bytes. One catalog is one linear channel:
-an architecture and train pair may appear once, one train carries the same
-security version on every architecture, and an older entry may not carry a
-higher security version than a newer entry for the same architecture. The
+a release prefix may appear once, an architecture and train pair may appear
+once, one train carries the same security version on every architecture,
+and an older entry may not carry a higher security version than a newer
+entry for the same architecture. The
 record's trailing SHA-256 makes substitution self-evident, while
 `catalogcheck` derives the catalog from the same metadata objects again and
 requires the complete bytes to reproduce. Catalog emission never replaces
