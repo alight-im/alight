@@ -450,4 +450,64 @@ final class LifecycleAdmissionTests: XCTestCase {
       XCTAssertEqual(probe.finishAfterTermination(), true)
     }
   }
+
+  func testDeferredProcessAccessRunsInsideObjectReadEpoch() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      let process = fixture.makeProcess()
+      var admitted: LifecycleProcessToken?
+      switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+      case .success(let token): admitted = token
+      case .failure(let failure): XCTFail("admission failed: \(failure)")
+      }
+      guard let token = admitted else { return }
+
+      let space = UnsafePointer(fixture.objectSpace)
+      var ticket: UInt64?
+      var finishInsideAccess: Bool?
+      var bodyRan = false
+      let accessed: Bool? = registry.withLiveProcessInEpoch(
+        token: token, process: process, tasks: fixture.tasks, machine: AdmissionMachine()
+      ) { processInEpoch in
+        bodyRan = true
+        guard processInEpoch == process, let started = space.pointee.reclaimer.domain.beginGracePeriod() else { return false }
+        ticket = started
+        finishInsideAccess = space.pointee.reclaimer.domain.finishGracePeriod(started)
+        return true
+      }
+
+      XCTAssertTrue(bodyRan)
+      XCTAssertEqual(accessed, true)
+      XCTAssertEqual(finishInsideAccess, false)
+      if let ticket {
+        XCTAssertTrue(space.pointee.reclaimer.domain.finishGracePeriod(ticket))
+      } else {
+        XCTFail("the epoch probe did not start a grace period")
+      }
+    }
+  }
+
+  func testDeferredProcessAccessRejectsARetiredGeneration() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      let process = fixture.makeProcess()
+      var admitted: LifecycleProcessToken?
+      switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+      case .success(let token): admitted = token
+      case .failure(let failure): XCTFail("admission failed: \(failure)")
+      }
+      guard let token = admitted else { return }
+      XCTAssertTrue(registry.retire(token))
+
+      var bodyRan = false
+      let accessed: Bool? = registry.withLiveProcessInEpoch(
+        token: token, process: process, tasks: fixture.tasks, machine: AdmissionMachine()
+      ) { _ in
+        bodyRan = true
+        return true
+      }
+      XCTAssertNil(accessed)
+      XCTAssertFalse(bodyRan)
+    }
+  }
 }

@@ -234,6 +234,25 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of the base-extension probe for the
   /// HSM extension identifier.
   case sbiHSMProbe(RV64SBIHSMProbeFailure)
+  /// x64 publication or the secondary-startup drive over either x64
+  /// transport requires the admitted trampoline artifact. Both x64
+  /// transactions release the secondary onto one copied real-mode page:
+  /// startup over a page whose ownership by the boot memory composition
+  /// was never proven is not exact evidence.
+  case x64TrampolineNotAdmitted
+  /// The complete trampoline artifact already exists. Re-validation
+  /// cannot replace it because the boot's authority is the first
+  /// validated page, not whichever address a later caller pins.
+  case x64TrampolineAlreadyAdmitted
+  /// The presented trampoline page is zero, not aligned to its one
+  /// 4 KiB page or outside the architectural below-1-MiB startup window.
+  case malformedX64Trampoline(address: UInt64)
+  /// The presented trampoline page is not wholly inside exactly one
+  /// admitted usable-memory-inventory region. The copy would either
+  /// destroy memory the boot allocator does not own — firmware tables,
+  /// the immutable handoff evidence itself or nothing backed at all —
+  /// or straddle a hole no single region backs.
+  case x64TrampolineOutsideUsableMemory(address: UInt64)
   /// The composition's one secondary-startup drive attempt is already
   /// consumed. Consumption happens before the first machine-visible
   /// doorbell and is never reset, whether the drive completed or failed:
@@ -422,6 +441,14 @@ public struct EarlyBootComposition {
   /// admission. The probe is read-only, so only a present answer is
   /// admitted state; machines of every other family never carry it.
   public private(set) var rv64SBIHSMAdmitted = false
+  /// The admitted x64 secondary-entry trampoline page: the one copied
+  /// real-mode page both x64 startup transactions release secondaries
+  /// onto, proven wholly inside one usable-memory-inventory region so
+  /// the copy can never destroy firmware or immutable handoff memory.
+  /// Machines of every other family carry no such artifact: their
+  /// startup entries are kernel-image or caller-proven addresses rather
+  /// than an architectural below-1-MiB real-mode page.
+  public private(set) var x64TrampolinePage: UInt64?
   /// Whether the seed words of the immutable admitted block have been
   /// proven nonzero. Validation is one-shot and changes no machine state,
   /// so it is not an IM-044 phase, but heap establishment cannot occur
@@ -777,6 +804,53 @@ public struct EarlyBootComposition {
       rv64SBIHSMAdmitted = true
       return .success(())
     }
+  }
+
+  /// Admit the x64 secondary-entry trampoline page as boot evidence
+  /// before the first doorbell that can release a processor onto it.
+  /// The shape proof is the architectural one both x64 transactions
+  /// apply: nonzero, aligned to its one 4 KiB page and inside the
+  /// below-1-MiB startup window. The ownership proof is containment in
+  /// exactly one admitted usable-memory-inventory region, which is
+  /// complete rather than a sample: the immutable handoff objects are
+  /// all covered by non-usable memory at admission, so a page wholly
+  /// inside usable memory cannot overlap the boot-information block,
+  /// the memory-map bytes, the boot set, the kernel image, the event
+  /// log or any firmware table — including the acpiNVS wakeup mailbox —
+  /// while a page outside every usable region is memory the boot
+  /// allocator never owned. Admission is one-shot and changes no
+  /// machine state and is therefore not an IM-044 phase, but x64
+  /// publication or the startup drive over either x64 transport cannot
+  /// occur without this artifact.
+  public mutating func admitX64TrampolinePage(
+    physical: UInt64
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard usableMemoryBytes != nil else {
+      return .failure(.ordering(.memoryInventoryNotEstablished))
+    }
+    guard x64TrampolinePage == nil else { return .failure(.x64TrampolineAlreadyAdmitted) }
+    guard physical != 0, physical & 4095 == 0, physical < 1 << 20 else {
+      return .failure(.malformedX64Trampoline(address: physical))
+    }
+    let pageEnd = physical + 4096
+    var backed = false
+    if let regions = usableMemoryRegions {
+      for index in regions.indices {
+        let region = regions[index]
+        let (regionEnd, overflow) = region.base.addingReportingOverflow(region.length)
+        guard !overflow else { continue }
+        if region.base <= physical && pageEnd <= regionEnd {
+          backed = true
+          break
+        }
+      }
+    }
+    guard backed else {
+      return .failure(.x64TrampolineOutsideUsableMemory(address: physical))
+    }
+    x64TrampolinePage = physical
+    return .success(())
   }
 
   /// Admit the boot entropy seed of the immutable handoff block as boot
@@ -1168,6 +1242,15 @@ public struct EarlyBootComposition {
       else {
         return .processorInventoryIdentityMismatch(inventoryIndex: index)
       }
+    }
+    // The controller now provably describes this machine's inventory, so
+    // the machine-reached memory artifacts are the remaining evidence. A
+    // substituted or mismatched controller outranks the trampoline
+    // question because its startup requests are not this machine's at
+    // all; only the exact controller's x64 doorbell can release a
+    // secondary onto the copied real-mode page.
+    if controller.family == .x64, x64TrampolinePage == nil {
+      return .x64TrampolineNotAdmitted
     }
     return nil
   }

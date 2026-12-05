@@ -739,8 +739,7 @@ public final class I8042Controller {
       ([0x73, 0x02, 0x50], 2, 0xcf, 0xcf, fourButtons),
     ]
     if let model = models.first(where: { $0.0 == e7 }),
-      model.version == 1 || model.version == 2 || model.version == 6,
-      model.flags & interleaved == 0
+      model.version == 1 || model.version == 2 || model.version == 6
     {
       let frontBack: PS2ALPSFrontBackButtons
       if model.flags & frontBack1 != 0 {

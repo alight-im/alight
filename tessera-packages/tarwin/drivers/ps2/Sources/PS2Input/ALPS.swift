@@ -26,8 +26,8 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
   public let hasWheel: Bool
   public let frontBackButtons: PS2ALPSFrontBackButtons
   public let hasFourButtons: Bool
-  /// Whether the model can insert a bare PS/2 packet into the middle of an
-  /// absolute packet. Such models are not selected by this driver yet.
+  /// Whether the model can insert a bare PS/2 packet into the middle of
+  /// an absolute packet when the stick and the pad are used together.
   public let usesInterleavedPackets: Bool
   public let xMaximum: Int
   public let yMaximum: Int
@@ -216,14 +216,20 @@ private struct PS2ALPSBitmapPoint {
 }
 
 /// The stateful decoder of one touchpad's absolute packet stream. Bare
-/// three-byte PS/2 packets from a pass-through pointing device are dropped
-/// whole so they cannot desynchronize the absolute stream; trackstick
+/// three-byte PS/2 packets from a pass-through pointing device carry no
+/// touch data: their movement is never a touch, while on a DualPoint
+/// their button bits merge into the pad's because the hardware means them
+/// as the combined state of the stick's and the pad's buttons. Models
+/// with interleaved packets can insert such a PS/2 packet into the middle
+/// of an absolute one; the decoder holds the ambiguous six bytes until
+/// the byte after them says which form the packet took. Trackstick
 /// movement packets inside the absolute stream update the shared buttons
 /// but are not touches.
 struct PS2ALPSDecoder {
   let info: PS2ALPSTouchpadInfo
   private var packet: [UInt8] = []
-  private var barePacketBytes = 0
+  private var bare: [UInt8] = []
+  private var heldInterleaved = false
   private var contacts: [PS2ALPSContact]
   private var buttonState: UInt8 = 0
   private var version3PadButtons: UInt8 = 0
@@ -251,7 +257,8 @@ struct PS2ALPSDecoder {
 
   mutating func resynchronize() {
     packet.removeAll(keepingCapacity: true)
-    barePacketBytes = 0
+    bare.removeAll(keepingCapacity: true)
+    heldInterleaved = false
     queued.removeAll(keepingCapacity: true)
   }
 
@@ -1020,9 +1027,64 @@ struct PS2ALPSDecoder {
     return ((Int(bytes[2]) << 1) & 0x08) - (Int(bytes[0]) >> 4 & 0x07)
   }
 
+  /// Turns one bare three-byte PS/2 packet into the report its buttons
+  /// make, or drops it whole. Movement is never served as a touch. On a
+  /// DualPoint of versions 1, 2 and 6 the button bits are the combined
+  /// state of the stick's and the pad's buttons, so they replace the
+  /// shared buttons' low bits; a pass-through device of a non-DualPoint
+  /// model is not translated at all, so nothing of its packet is served.
+  private mutating func processBare(_ bytes: [UInt8]) -> PS2DecoderEvent? {
+    guard info.hasDualPoint,
+      info.protocolVersion == 1 || info.protocolVersion == 2 || info.protocolVersion == 6
+    else { return nil }
+    var low = bytes[0] & 0x07
+    // Version 6 has no middle button: its bit is noise here.
+    if info.protocolVersion == 6 { low &= 0x03 }
+    let merged = (buttonState & ~0x07) | low
+    guard merged != buttonState else { return nil }
+    buttonState = merged
+    wheelDelta = 0
+    return .report(report())
+  }
+
   mutating func accept(_ byte: UInt8) -> PS2DecoderEvent? {
-    if barePacketBytes != 0 {
-      barePacketBytes -= 1
+    if !bare.isEmpty {
+      bare.append(byte)
+      guard bare.count == 3 else { return nil }
+      let whole = bare
+      bare.removeAll(keepingCapacity: true)
+      return processBare(whole)
+    }
+
+    // An interleaved-form candidate's six bytes are decided by the byte
+    // after them: one with the top bit set is the next packet's first and
+    // proves the six a complete absolute packet; a clear one is the
+    // touchpad's true byte 3 and proves bytes 3 through 5 were the
+    // stick's PS/2 packet, whose buttons the interleaved form leaves to
+    // the touchpad half. A complete packet followed by the stick's bare
+    // three bytes cannot be told apart from the interleaved form; the
+    // interleaved reading is the hardware's common case, and being wrong
+    // costs one jumped packet rather than the stream's framing. A stream
+    // that ends exactly at the ambiguous six bytes holds them until the
+    // next byte arrives: rare outside a benchmark and self-correcting,
+    // since the touchpads that interleave keep reporting while anything
+    // is held or moving.
+    if heldInterleaved {
+      heldInterleaved = false
+      if byte & 0x80 != 0 {
+        if validFirst(byte) {
+          let whole = packet
+          packet = [byte]
+          return process(whole)
+        }
+        packet.removeAll(keepingCapacity: true)
+        return nil
+      }
+      // Bit 3 of the true byte 3, fixed one on the wire, is cleared so
+      // the reconstructed packet cannot pass the interleaving test again
+      // when it completes with every button down. The bit carries no
+      // data: the buttons are bits 0 through 2.
+      packet = [packet[0], packet[1], packet[2], byte & 0xf7]
       return nil
     }
 
@@ -1037,7 +1099,7 @@ struct PS2ALPSDecoder {
       // three bytes long and carries no absolute touch data here.
       if byte & 0xc8 == 0x08 {
         packet.removeAll(keepingCapacity: true)
-        barePacketBytes = 2
+        bare = [byte]
         return nil
       }
       guard validFirst(byte) else {
@@ -1050,11 +1112,16 @@ struct PS2ALPSDecoder {
     // Bytes after the first of a version 5-or-earlier absolute packet
     // have their top bit clear. A set bit is the start of another packet,
     // not a valid continuation. Versions 6 and 7 do not have that framing
-    // rule.
-    if info.protocolVersion < 5, byte & 0x80 != 0 {
+    // rule. Once byte 3 of an interleaving model's packet can be the
+    // stick packet's first, the rule is suspended for the rest of the
+    // packet: the bytes of an inserted PS/2 packet are motion, whose top
+    // bits are the movement's own.
+    let possiblyInterleaved = info.usesInterleavedPackets && packet.count >= 4
+      && packet[3] & 0x0f == 0x0f
+    if info.protocolVersion < 5, byte & 0x80 != 0, !possiblyInterleaved {
       packet.removeAll(keepingCapacity: true)
       if byte & 0xc8 == 0x08 {
-        barePacketBytes = 2
+        bare = [byte]
       } else if validFirst(byte) {
         packet.append(byte)
       }
@@ -1075,6 +1142,15 @@ struct PS2ALPSDecoder {
     }
 
     guard packet.count == info.packetBytes else { return nil }
+    // Byte 3 of the interleaved form is the inserted PS/2 packet's first,
+    // whose low nibble is always set; a plain absolute packet's byte 3
+    // matches it only with every button down. Either way the packet
+    // cannot be processed until the byte after it decides which form it
+    // took.
+    if info.usesInterleavedPackets, packet[3] & 0x0f == 0x0f {
+      heldInterleaved = true
+      return nil
+    }
     let whole = packet
     packet.removeAll(keepingCapacity: true)
     return process(whole)

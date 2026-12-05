@@ -633,7 +633,14 @@ fi
 # of the per-ISA stage-two probes wired below, never a probe itself. The
 # block QoS duplicate inside the test-target directory is the wired embedded
 # compile gate of the same package copied one directory deeper, surfaced by
-# case-folding workspace materialization rather than a second gate.
+# case-folding workspace materialization rather than a second gate. The
+# rv64 conformance driver is the one inversion of the pattern: no wired
+# script drives it, yet it carries no evidence of its own either, because
+# it is the package-local parallel aggregate of exactly the rv64 compile,
+# assembly-link, kernel-profile and stack-depth gates and bare-metal probes
+# this harness already wires individually. Invoking it here would boot every
+# rv64 machine a second time for the same verdicts, so it is a developer's
+# package entry point rather than a root integration gate.
 coverage_indirect='
 tarboot/soc/qemu/run.sh
 tarboot/uefi/qemu/run.sh
@@ -647,6 +654,7 @@ conformance/check-entry-assembly.sh
 tarwin-arch-aarch64/tests/check-image-general-registers.sh
 tarwin-arch-rv64/tests/check-image-general-registers.sh
 tarwin-arch-x64/tests/check-image-general-registers.sh
+tarwin-arch-rv64/tests/check-conformance.sh
 tarwin-hv/tests/StageTwoHarness/run.sh
 tarwin-block/qos/tests/check-embedded.sh
 '
@@ -1077,6 +1085,13 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run
 # witnesses rather than a mocked frame.
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserGuardedControlProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserFaultProbe/run.sh"
+# The process counter grant is the aarch64 user-mode half of the architected
+# timer boundary: a closed CNTVCT_EL0 traps at EL0 through the real vector
+# entry, the exact CNTHCTL_EL2 grant admits the virtual counter and frequency
+# without opening the physical counter, and CNTVOFF_EL2 evidence proves the
+# fixed host regime keeps the process counter on the host time base. The
+# probe is assembly-only like the user-copy and guarded-control probes above.
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCounterProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh"
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/InstructionCacheProbe/run.sh" aarch64-none-none-elf
@@ -1098,6 +1113,12 @@ run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/CacheZeroProbe/run.s
 # and broadcast SBI RFENCE publication boot on QEMU/OpenSBI through the
 # production primitives.
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/InstructionCacheProbe/run.sh"
+# The rv64 Zicbom cache-block maintenance probe is the data-cache half
+# beside instruction-cache publication above: clean, flush and deterministic
+# clean-then-invalidate spans execute over exact architectural memory on a
+# hart with the extension enabled, and a QEMU without Zicbom reports the
+# probe's own NOT RUN boundary rather than failing.
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/CacheMaintenanceProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
@@ -1134,6 +1155,15 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run
 # model without them reports the probe's own bounded absence marker rather
 # than failing.
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/VectorContextProbe/run.sh"
+# The APX context probe is the extended-register half of the exact context
+# switch beside the vector probe above: R16...R31 state survives every
+# complete extended switch through architectural standard-format XSAVE
+# images, a first-entered thread sees the architectural all-zero initial
+# state and the process-boundary extended form executes where IBPB is
+# enumerated. A processor model without APX_F and XSAVE component 19
+# reports the probe's own bounded absence marker rather than failing. The
+# probe is assembly-only.
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/APXContextProbe/run.sh"
 # The x64 hard-lockup performance-counter source boots beside its rv64
 # analogue below: the production counter choice and MSR programming re-arm
 # each whole period through the local-APIC performance entry, and a
@@ -1150,6 +1180,13 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.s
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FredEntryProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserFaultProbe/run.sh"
+# User control-flow state is the x64 user-mode half of the control-flow
+# enforcement boundary: the real syscall-entry and IRET user-return objects
+# activate supervisor CET, publish IA32_U_CET/IA32_PL3_SSP for a user thread
+# and save and restore that state across ring-3 system calls. A processor
+# model without supervisor shadow stacks and IBT reports the probe's own
+# bounded absence marker rather than failing. The probe is assembly-only.
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserControlFlowProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SyscallEntryProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/APTrampolineProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
@@ -1163,6 +1200,13 @@ run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserFaultProbe/run.s
 # vector state survive every crossing. A QEMU without Zicfilp and Zicfiss
 # reports the probe's own NOT RUN boundary.
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SyscallEntryProbe/run.sh"
+# The rv64 timer-counter probe is the counter-grant and Sstc half of the
+# user boundary beside the system-call entry probe above: user rdtime
+# admission and revocation through scounteren, exact stimecmp state and
+# supervisor timer delivery, retirement and masking all execute through the
+# real user-entry and trap paths. A QEMU without Sstc, Zicfilp and Zicfiss
+# reports the probe's own NOT RUN boundary.
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/TimerCounterProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
 # Supervisor protection keys are the x64 supervisor-memory isolation half
 # beside the user-copy and control-flow probes: one keyed supervisor leaf,
@@ -1590,6 +1634,8 @@ if have_swiftq; then
         tarwin-block \
         tarwin-block/kernel-ports \
         tarwin-block/qos \
+        tarwin-block/qos/kernel \
+        tarwin-block/qos/lifecycle-consumer \
         tarwin-boot \
         tarwin-device \
         tarwin-device/device-memory \
@@ -2226,6 +2272,7 @@ elif [ "$(uname -s)" = Darwin ]; then
         tarwin-power/net-wake:power-net-wake \
         tarwin-sched/hosted:sched \
         tarwin-security/hosted:security \
+        tarwin-sync/hosted:sync \
         tarwin-syscall/hosted:syscall-gate \
         tarwin-syscall/hosted/kernel-gate:kernel-gate \
         tarwin-syscall/hosted/trap-decode:trap-decode \
@@ -2531,9 +2578,9 @@ else
     echo "platform stand-in device-tree check: not run on this host (swiftc or python3 is not on PATH)" >&2
 fi
 
-# tarboot's x64 and rv64 transfer probes boot tarboot's real UEFI application
-# under EDK II and prove the transfer into the stand-in kernel on every
-# processor. They read EDK2_CODE/EDK2_VARS as direct image paths; where a
+# tarboot's aarch64, x64 and rv64 transfer probes boot tarboot's real UEFI
+# application under EDK II and prove the transfer into the stand-in kernel
+# on every processor. They read EDK2_CODE/EDK2_VARS as direct image paths; where a
 # developer exports only the QEMU_FIRMWARE data directory, the harness
 # derives the per-ISA images from its edk2 layout. The probes need mtools,
 # openssl, python3, truncate and nice on PATH plus the complete embedded
@@ -2549,6 +2596,34 @@ for tool in mformat mcopy mmd openssl python3 truncate nice; do
     fi
 done
 if [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
+    if have qemu-system-aarch64 && [ -n "$embedded_toolchain_lld_link" ] &&
+        embedded_swift_capable aarch64-none-none-elf; then
+        aarch64_code=
+        aarch64_vars=
+        if [ -n "${QEMU_FIRMWARE:-}" ]; then
+            # The data directory's per-ISA layout is unambiguous, so it
+            # wins over EDK2_CODE/EDK2_VARS, which name one image pair for
+            # a single ISA at a time.
+            aarch64_code=$QEMU_FIRMWARE/edk2-aarch64-code.fd
+            aarch64_vars=$QEMU_FIRMWARE/edk2-arm-vars.fd
+        fi
+        if [ ! -f "$aarch64_code" ]; then
+            aarch64_code=${EDK2_CODE:-}
+        fi
+        if [ ! -f "$aarch64_vars" ]; then
+            aarch64_vars=${EDK2_VARS:-}
+        fi
+        if [ -f "$aarch64_code" ] && [ -f "$aarch64_vars" ]; then
+            aarch64_transfer_work=$out/aarch64-transfer
+            mkdir "$aarch64_transfer_work"
+            ( export EDK2_CODE="$aarch64_code" EDK2_VARS="$aarch64_vars" TARWIN_EMBEDDED_COMPILE_QUEUE=yes
+              run_script_embedded "$root/tarboot/tests/AArch64TransferProbe/run.sh" "$aarch64_transfer_work" )
+        else
+            echo "aarch64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 aarch64 images)" >&2
+        fi
+    else
+        echo "aarch64 transfer probe: not run on this host (qemu-system-aarch64 is missing, swiftc cannot compile Embedded Swift for aarch64-none-none-elf or the embedded toolchain has no lld-link)" >&2
+    fi
     if have qemu-system-x86_64 && [ -n "$embedded_toolchain_lld_link" ] &&
         embedded_swift_capable x86_64-unknown-none-elf; then
         x64_code=
@@ -2606,7 +2681,7 @@ if [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
         echo "rv64 transfer probe: not run on this host (qemu-system-riscv64 is missing, swiftc cannot compile Embedded Swift for riscv64-none-none-eabi or the embedded toolchain has no llvm-objcopy/llvm-objdump)" >&2
     fi
 else
-    echo "x64/rv64 transfer probes: not run on this host (mtools, openssl, python3, truncate or nice is not on PATH, or the swiftq compile queue and complete embedded toolchain are unavailable)" >&2
+    echo "aarch64/x64/rv64 transfer probes: not run on this host (mtools, openssl, python3, truncate or nice is not on PATH, or the swiftq compile queue and complete embedded toolchain are unavailable)" >&2
 fi
 
 # The stop guest boots the conformance guest under QEMU and drives the debug
