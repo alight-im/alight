@@ -469,6 +469,76 @@ import Testing
   }
 }
 
+@Test func compressedCandidateCountsTrackAgeCodecSharingAndDiscard() {
+  var workspace = ZstdWorkspace()
+  var backing = [UInt8](repeating: 0, count: 4096)
+  var slots = [CompressedSlot](repeating: .init(), count: 4)
+  backing.withUnsafeMutableBufferPointer { bytes in
+    slots.withUnsafeMutableBufferPointer { meta in
+      guard var pool = CompressedSegment(identity: 417, storage: bytes, slots: meta) else {
+        Issue.record("pool")
+        return
+      }
+      var frame = buffer(4096)
+      for i in frame.data.indices { frame.data[i] = 0x47 }
+      var table = TestTable()
+      guard let lz4 = pool.store(frame, tagged: false, table: &table),
+        let other = pool.store(frame, tagged: false, table: &table)
+      else {
+        Issue.record("stores")
+        return
+      }
+
+      // Fresh blocks are hot, so a cold rung has no candidates while the
+      // whole live all-block and LZ4 classes are visible at age 255.
+      #expect(pool.swapCandidateCount(coldThreshold: 0) == 0)
+      #expect(pool.recompressCandidateCount(coldThreshold: 0) == 0)
+      #expect(pool.swapCandidateCount(coldThreshold: 255) == 2)
+      #expect(pool.recompressCandidateCount(coldThreshold: 255) == 2)
+
+      pool.ageCompressedBlocks()
+      #expect(pool.swapCandidateCount(coldThreshold: 126) == 0)
+      #expect(pool.swapCandidateCount(coldThreshold: 127) == 2)
+      #expect(pool.recompressCandidateCount(coldThreshold: 127) == 2)
+
+      var scratch = buffer(4096)
+      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch, table: &table, workspace: &workspace)
+      else {
+        Issue.record("recompress")
+        return
+      }
+      // Recompression preserves the block's age but moves it out of the LZ4
+      // recompression class. It remains a swap candidate in the all-block class.
+      #expect(pool.swapCandidateCount(coldThreshold: 127) == 2)
+      #expect(pool.recompressCandidateCount(coldThreshold: 127) == 1)
+
+      // Fault restoration is use and warms only that block. The zstd block is
+      // still the single cold swap candidate, and no cold LZ4 candidate exists.
+      #expect(pool.restore(other, into: &scratch, tagged: false) == true)
+      #expect(pool.swapCandidateCount(coldThreshold: 127) == 1)
+      #expect(pool.recompressCandidateCount(coldThreshold: 127) == 0)
+
+      pool.ageCompressedBlocks()
+      #expect(pool.swapCandidateCount(coldThreshold: 63) == 1)
+      #expect(pool.swapCandidateCount(coldThreshold: 127) == 2)
+      #expect(pool.recompressCandidateCount(coldThreshold: 127) == 1)
+
+      // Sharing a compressed block does not make it two compressed-storage
+      // candidates. Only the final reference drop leaves the age index.
+      #expect(pool.retain(other) == true)
+      #expect(pool.discard(other) == true)
+      #expect(pool.swapCandidateCount(coldThreshold: 127) == 2)
+      #expect(pool.recompressCandidateCount(coldThreshold: 127) == 1)
+      #expect(pool.discard(other) == true)
+      #expect(pool.swapCandidateCount(coldThreshold: 127) == 1)
+      #expect(pool.recompressCandidateCount(coldThreshold: 127) == 0)
+      #expect(pool.discard(zstd) == true)
+      #expect(pool.swapCandidateCount(coldThreshold: 255) == 0)
+      #expect(pool.recompressCandidateCount(coldThreshold: 255) == 0)
+    }
+  }
+}
+
 @Test func crossShardCompactionMovesBytesWithoutChangingCompressedIdentity() {
   let shardCount = 3
   var backing = [UInt8](repeating: 0, count: shardCount * 4096)

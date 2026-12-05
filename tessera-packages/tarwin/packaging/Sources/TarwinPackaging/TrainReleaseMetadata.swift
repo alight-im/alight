@@ -272,23 +272,32 @@ private func readArchiveObject(
   return [UInt8](result)
 }
 
-/// One edition's manifest object inside the archive and the image object it
-/// must agree with.
+/// One slot's objects inside an edition of the archive.
+private struct ArchiveSlotEditionObjects {
+  var manifest: TrainPackageEntry
+  var signature: TrainPackageEntry
+  var image: TrainPackageEntry
+}
+
+/// One edition's slot pairs inside the archive. Metadata names one image
+/// digest for an edition, so both slots must prove they carry that same
+/// image rather than slot A speaking for an unchecked slot B.
 private struct ArchiveEdition {
   var prefix: String
   var baseRoot: Digest256
-  var manifestEntry: TrainPackageEntry
-  var imageEntry: TrainPackageEntry
+  var a: ArchiveSlotEditionObjects
+  var b: ArchiveSlotEditionObjects
 }
 
-/// The root slot objects every edition's slot-A manifest names. Slot B is
-/// read far enough to prove the train has one kernel architecture; release
-/// metadata itself names that architecture because an update decision is
-/// architecture-specific before any object is downloaded.
+/// The root boot-set objects every edition's slot manifests name. Both
+/// slots are complete input to emission: release metadata itself names the
+/// kernel architecture because an update decision is architecture-specific
+/// before any object is downloaded.
 private struct ArchiveBootObjects {
   var archiveA: TrainPackageEntry
   var signatureA: TrainPackageEntry
   var archiveB: TrainPackageEntry
+  var signatureB: TrainPackageEntry
 }
 
 private func entriesByPath(
@@ -304,9 +313,10 @@ private func findBootObjects(
 ) throws -> ArchiveBootObjects {
   let byPath = entriesByPath(contents)
   guard let archiveA = byPath["BOOT-A.TIR"], let signatureA = byPath["BOOT-A.SIG"],
-    let archiveB = byPath["BOOT-B.TIR"]
+    let archiveB = byPath["BOOT-B.TIR"], let signatureB = byPath["BOOT-B.SIG"]
   else { throw TrainReleaseMetadataError.bootSetInconsistent("root slot objects are missing") }
-  return ArchiveBootObjects(archiveA: archiveA, signatureA: signatureA, archiveB: archiveB)
+  return ArchiveBootObjects(
+    archiveA: archiveA, signatureA: signatureA, archiveB: archiveB, signatureB: signatureB)
 }
 
 private func findEditions(
@@ -314,11 +324,25 @@ private func findEditions(
 ) throws -> [ArchiveEdition] {
   let byPath = entriesByPath(contents)
 
-  guard let rootManifest = byPath["TRAIN-A.MAN"], let rootImage = byPath["IMAGE-A.TDL"] else {
-    throw TrainReleaseMetadataError.manifestInconsistent("root edition objects are missing")
+  func objects(prefix: String) throws -> (ArchiveSlotEditionObjects, ArchiveSlotEditionObjects) {
+    guard let manifestA = byPath[prefix + "TRAIN-A.MAN"],
+      let signatureA = byPath[prefix + "TRAIN-A.SIG"],
+      let imageA = byPath[prefix + "IMAGE-A.TDL"],
+      let manifestB = byPath[prefix + "TRAIN-B.MAN"],
+      let signatureB = byPath[prefix + "TRAIN-B.SIG"],
+      let imageB = byPath[prefix + "IMAGE-B.TDL"]
+    else {
+      throw TrainReleaseMetadataError.manifestInconsistent(prefix + "edition objects are missing")
+    }
+    return (
+      ArchiveSlotEditionObjects(manifest: manifestA, signature: signatureA, image: imageA),
+      ArchiveSlotEditionObjects(manifest: manifestB, signature: signatureB, image: imageB)
+    )
   }
+
+  let rootObjects = try objects(prefix: "")
   var editions = [
-    ArchiveEdition(prefix: "", baseRoot: .zero, manifestEntry: rootManifest, imageEntry: rootImage)
+    ArchiveEdition(prefix: "", baseRoot: .zero, a: rootObjects.0, b: rootObjects.1)
   ]
   var editionNames: [String] = []
   for entry in contents.entries {
@@ -333,20 +357,75 @@ private func findEditions(
     guard let base = digestFromHex(String(name.dropFirst(5))) else {
       throw TrainReleaseMetadataError.manifestInconsistent(name + " does not name a base root")
     }
-    guard let manifest = byPath[name + "/TRAIN-A.MAN"], let image = byPath[name + "/IMAGE-A.TDL"]
-    else { throw TrainReleaseMetadataError.manifestInconsistent(name + " objects are missing") }
+    let editionObjects = try objects(prefix: name + "/")
     editions.append(
-      ArchiveEdition(prefix: name + "/", baseRoot: base, manifestEntry: manifest, imageEntry: image))
+      ArchiveEdition(
+        prefix: name + "/", baseRoot: base, a: editionObjects.0, b: editionObjects.1))
   }
   return editions
 }
 
+/// Decode and cross-check one slot's manifest against the exact archived
+/// boot-set pair and image objects of that slot. Signer authentication is a
+/// separate trust operation; emission's contract here is structural and
+/// cryptographic binding to the bytes the verified archive carries.
+private func checkedSlotManifest(
+  editionPrefix: String, slot: BootSlot, objects: ArchiveSlotEditionObjects,
+  bootArchive: TrainPackageEntry, bootSignature: TrainPackageEntry,
+  kernelDigest: Digest256, objectBytes: (TrainPackageEntry) throws -> [UInt8]
+) throws -> TrainManifest {
+  let letter = slot == .a ? "A" : "B"
+  let manifestPath = editionPrefix + "TRAIN-\(letter).MAN"
+  let signaturePath = editionPrefix + "TRAIN-\(letter).SIG"
+  guard objects.signature.size > 0,
+    objects.signature.size <= UInt64(trainSignatureCapacity)
+  else { throw TrainReleaseMetadataError.manifestInconsistent(signaturePath) }
+  guard UInt64(trainManifestBytes) == objects.manifest.size,
+    let manifest = try objectBytes(objects.manifest).withUnsafeBytes({
+      TrainManifest(decoding: $0)
+    })
+  else { throw TrainReleaseMetadataError.manifestInconsistent(manifestPath) }
+  guard manifest.slot == slot else {
+    throw TrainReleaseMetadataError.manifestInconsistent(manifestPath + ": slot")
+  }
+  guard manifest.bootSetSize == bootArchive.size,
+    bootArchive.digest == manifest.bootSetDigest,
+    manifest.bootSetSignatureSize == bootSignature.size,
+    bootSignature.digest == manifest.bootSetSignatureDigest
+  else {
+    throw TrainReleaseMetadataError.bootSetInconsistent(editionPrefix + "BOOT-\(letter) objects")
+  }
+  guard manifest.kernelDigest == kernelDigest else {
+    throw TrainReleaseMetadataError.bootSetInconsistent(editionPrefix + "kernel digest")
+  }
+  guard manifest.deltaSize == objects.image.size,
+    manifest.deltaDigest == objects.image.digest
+  else {
+    throw TrainReleaseMetadataError.imageInconsistent(editionPrefix + "IMAGE-\(letter).TDL")
+  }
+  return manifest
+}
+
+private func manifestsDescribeOneTrain(_ a: TrainManifest, _ b: TrainManifest) -> Bool {
+  a.train == b.train && a.window == b.window
+    && a.securityVersion == b.securityVersion
+    && a.kernelDigest == b.kernelDigest
+    && a.systemCallTable == b.systemCallTable
+    && a.baseRoot == b.baseRoot
+    && a.targetRoot == b.targetRoot
+    && a.deltaSize == b.deltaSize
+    && a.deltaDigest == b.deltaDigest
+    && a.kernelChanged == b.kernelChanged
+    && a.firmwareChanged == b.firmwareChanged
+    && a.tarbootChanged == b.tarbootChanged
+}
+
 /// Derive the release metadata of a verified train package archive. Manifest
 /// fields come from the signed manifests inside the archive, cross-checked
-/// against the archived boot-set, signature and image objects they name; the
-/// kernel architecture comes from the kernel images whose member digests the
-/// manifests name, and every edition must carry one train. Anything less is
-/// not release metadata and emission refuses it.
+/// against the archived boot-set, signature and image objects they name in
+/// both slots; the kernel architecture comes from the kernel images whose
+/// member digests the manifests name, and every edition must carry one train.
+/// Anything less is not release metadata and emission refuses it.
 public func deriveTrainReleaseMetadata(
   contents: TrainPackageContents, objectBytes: (TrainPackageEntry) throws -> [UInt8]
 ) throws -> TrainReleaseMetadata {
@@ -360,52 +439,50 @@ public func deriveTrainReleaseMetadata(
   guard architectureA == architectureB else {
     throw TrainReleaseMetadataError.bootSetInconsistent("A and B kernel architectures differ")
   }
-  guard let kernelDigest = bootA.withUnsafeBytes({ kernelImageDigest(ofBootSet: $0) }) else {
-    throw TrainReleaseMetadataError.bootSetInconsistent("kernel member is unreadable")
+  guard let kernelDigestA = bootA.withUnsafeBytes({ kernelImageDigest(ofBootSet: $0) }),
+    let kernelDigestB = bootB.withUnsafeBytes({ kernelImageDigest(ofBootSet: $0) })
+  else { throw TrainReleaseMetadataError.bootSetInconsistent("kernel member is unreadable") }
+  guard kernelDigestA == kernelDigestB else {
+    throw TrainReleaseMetadataError.bootSetInconsistent("A and B kernel digests differ")
   }
   var releaseEditions: [TrainReleaseEdition] = []
   var header: TrainManifest?
   for edition in editions {
-    guard UInt64(trainManifestBytes) == edition.manifestEntry.size,
-      let manifest = try objectBytes(edition.manifestEntry).withUnsafeBytes({
-        TrainManifest(decoding: $0)
-      })
-    else { throw TrainReleaseMetadataError.manifestInconsistent(edition.prefix + "TRAIN-A.MAN") }
-    guard manifest.train == contents.train,
-      manifest.securityVersion == contents.securityVersion,
-      manifest.targetRoot == contents.systemRoot
+    let manifestA = try checkedSlotManifest(
+      editionPrefix: edition.prefix, slot: .a, objects: edition.a,
+      bootArchive: bootObjects.archiveA, bootSignature: bootObjects.signatureA,
+      kernelDigest: kernelDigestA, objectBytes: objectBytes)
+    let manifestB = try checkedSlotManifest(
+      editionPrefix: edition.prefix, slot: .b, objects: edition.b,
+      bootArchive: bootObjects.archiveB, bootSignature: bootObjects.signatureB,
+      kernelDigest: kernelDigestB, objectBytes: objectBytes)
+    guard manifestA.train == contents.train, manifestB.train == contents.train,
+      manifestA.securityVersion == contents.securityVersion,
+      manifestB.securityVersion == contents.securityVersion,
+      manifestA.targetRoot == contents.systemRoot,
+      manifestB.targetRoot == contents.systemRoot
     else {
       throw TrainReleaseMetadataError.manifestInconsistent(edition.prefix + "is not the archive's train")
     }
-    guard manifest.baseRoot == edition.baseRoot else {
+    guard manifestA.baseRoot == edition.baseRoot, manifestB.baseRoot == edition.baseRoot else {
       throw TrainReleaseMetadataError.manifestInconsistent(edition.prefix + "base root")
     }
-    guard manifest.bootSetSize == bootObjects.archiveA.size,
-      bootObjects.archiveA.digest == manifest.bootSetDigest,
-      manifest.bootSetSignatureSize == bootObjects.signatureA.size,
-      bootObjects.signatureA.digest == manifest.bootSetSignatureDigest
-    else {
-      throw TrainReleaseMetadataError.bootSetInconsistent(edition.prefix + "BOOT-A objects")
+    guard manifestsDescribeOneTrain(manifestA, manifestB) else {
+      throw TrainReleaseMetadataError.manifestInconsistent(edition.prefix + "TRAIN: slots differ")
     }
-    guard manifest.kernelDigest == kernelDigest else {
-      throw TrainReleaseMetadataError.bootSetInconsistent(edition.prefix + "kernel digest")
-    }
-    guard manifest.deltaSize == edition.imageEntry.size,
-      manifest.deltaDigest == edition.imageEntry.digest
-    else { throw TrainReleaseMetadataError.imageInconsistent(edition.prefix + "IMAGE-A.TDL") }
     if let established = header {
-      guard manifest.kernelDigest == established.kernelDigest,
-        manifest.systemCallTable == established.systemCallTable
+      guard manifestA.kernelDigest == established.kernelDigest,
+        manifestA.systemCallTable == established.systemCallTable
       else {
         throw TrainReleaseMetadataError.manifestInconsistent(edition.prefix + "kernel or calls differ")
       }
     } else {
-      header = manifest
+      header = manifestA
     }
     releaseEditions.append(
       TrainReleaseEdition(
-        baseRoot: edition.baseRoot, imageSize: edition.imageEntry.size,
-        imageDigest: edition.imageEntry.digest))
+        baseRoot: edition.baseRoot, imageSize: edition.a.image.size,
+        imageDigest: edition.a.image.digest))
   }
   guard let root = header else {
     throw TrainReleaseMetadataError.manifestInconsistent("no editions")

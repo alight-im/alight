@@ -35,7 +35,10 @@ let restored = try KtenDecoder().decode(SavedNote.self, from: bytes)
 storage adapter work with the typed tree directly. The binary form adds a
 versioned header, stable tags for every value kind, network-order fixed-width
 numbers, and sorted object keys. A decoder rejects trailing bytes, invalid
-UTF-8, duplicate object keys, unknown tags, and excessive nesting.
+UTF-8, duplicate object keys, unknown tags, and excessive nesting. Because one
+value has exactly one encoding, a decoder also rejects non-canonical input no
+conforming encoder produces: object keys out of sorted order and lengths
+spelled with more varint bytes than the value needs.
 
 ## Declare a typed schema
 

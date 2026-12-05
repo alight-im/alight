@@ -597,6 +597,20 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testBootRollbackProtectionHolds() {
+    let result = run("boot.rollback")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "rollback protection wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-update-behavior\trollback-protection\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-rollback\tmonotonic-floor-across-reset\tcompleted-passed"
+      })
+  }
+
   func testMutexInheritanceHolds() {
     let result = run("sync.mutex-inheritance")
     XCTAssertEqual(

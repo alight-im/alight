@@ -22,6 +22,10 @@ struct LinkRecords {
   var relativeSlots: [UInt64] = []
   var authenticatedSlots: [(slot: UInt64, tag: UInt32)] = []
   var imports: [(slot: UInt64, module: String, symbol: String)] = []
+  var tlsSymbols: [(slot: UInt64, symbol: UInt64)] = []
+  var dispatchSets:
+    [(slot: UInt64, tag: UInt32, candidates: [(entry: UInt64, features: [String])])] = []
+  var dispatchFields: [(field: UInt64, slot: UInt64)] = []
 
   func serialized() -> [UInt8] {
     var relative: [UInt8] = []
@@ -33,15 +37,33 @@ struct LinkRecords {
       imports += le(entry.slot, 8) + [1, 1] + [UInt8](repeating: 0, count: 16) + le(0, 4)
       imports += text(entry.module) + text(entry.symbol)
     }
-    let tables: [[UInt8]] = [
-      relative, authenticated, imports, [], [], [], le(0, 4), [],
+    var tls: [UInt8] = []
+    for entry in tlsSymbols { tls += le(entry.slot, 8) + le(entry.symbol, 8) }
+    var dispatch: [UInt8] = []
+    for set in dispatchSets {
+      dispatch += le(set.slot, 8) + le(UInt64(set.tag), 4) + le(UInt64(set.candidates.count), 2)
+      for candidate in set.candidates {
+        dispatch += le(candidate.entry, 8) + le(UInt64(candidate.features.count), 2)
+        for feature in candidate.features { dispatch += text(feature) }
+      }
+    }
+    var fields: [UInt8] = []
+    for entry in dispatchFields { fields += le(entry.field, 8) + le(entry.slot, 8) }
+    var tables: [[UInt8]] = [
+      relative, authenticated, imports, [], dispatch, tls, le(0, 4), [],
     ]
-    let counts: [UInt32] = [
+    var counts: [UInt32] = [
       UInt32(relativeSlots.count), UInt32(authenticatedSlots.count),
-      UInt32(self.imports.count), 0, 0, 0, 1, 0,
+      UInt32(self.imports.count), 0, UInt32(dispatchSets.count), UInt32(tlsSymbols.count), 1, 0,
     ]
+    if !fields.isEmpty {
+      tables.append(fields)
+      counts.append(UInt32(dispatchFields.count))
+    }
+    let version: UInt64 = fields.isEmpty ? 1 : 2
     var position = 16 + 16 * tables.count
-    var bytes: [UInt8] = [84, 76, 68, 49, 1, 0, 8, 0]
+    var bytes: [UInt8] = [84, 76, 68, 49]
+    bytes += le(version, 2) + le(UInt64(tables.count), 2)
     let total = position + tables.reduce(0) { $0 + $1.count }
     bytes += le(UInt64(total), 4) + [0, 0, 0, 0]
     for (index, table) in tables.enumerated() {
@@ -51,6 +73,15 @@ struct LinkRecords {
     }
     for table in tables { bytes += table }
     return bytes
+  }
+
+  func dispatchFallback(for slot: UInt64) -> UInt64? {
+    for set in dispatchSets where set.slot == slot {
+      for candidate in set.candidates where candidate.features.isEmpty {
+        return candidate.entry
+      }
+    }
+    return nil
   }
 }
 
@@ -66,6 +97,8 @@ struct LinkFixtureImage {
   static let roAt = 4096
   static let rwAt = 8192
   static let rwBytes = 256
+  static let tlsAt = rwAt + 240
+  static let tlsBytes = 16
   static let notesAt = 12288
 
   let bytes: [UInt8]
@@ -75,7 +108,10 @@ struct LinkFixtureImage {
     base + UInt64(rwAt) + index * 8
   }
 
-  init(records: LinkRecords, mutateHeader: ((inout [UInt8]) -> Void)? = nil) {
+  init(
+    records: LinkRecords, includeTLS: Bool = false,
+    mutateHeader: ((inout [UInt8]) -> Void)? = nil
+  ) {
     let section = records.serialized()
     var file = [UInt8](repeating: 0, count: Self.notesAt)
     func put(_ value: UInt64, _ at: Int, _ n: Int) {
@@ -89,7 +125,7 @@ struct LinkFixtureImage {
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
-    put(4, 56, 2)
+    put(UInt64(includeTLS ? 5 : 4), 56, 2)
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
       let at = 64 + index * 56
       put(type, at, 4)
@@ -115,6 +151,25 @@ struct LinkFixtureImage {
         let offset = Int(delta)
         if offset <= file.count - 8 { put(Self.validEntry, offset, 8) }
       }
+    }
+    for field in records.dispatchFields where field.field >= Self.base {
+      let delta = field.field - Self.base
+      if delta <= UInt64(Int.max), let fallback = records.dispatchFallback(for: field.slot) {
+        let offset = Int(delta)
+        if offset <= file.count - 8 { put(fallback, offset, 8) }
+      }
+    }
+    if includeTLS {
+      // The final sixteen bytes of the RW load are one aligned PT_TLS
+      // template. Relocation slots used by the tests stay below them.
+      let at = 64 + 4 * 56
+      put(7, at, 4)
+      put(4, at + 4, 4)
+      put(UInt64(Self.tlsAt), at + 8, 8)
+      put(Self.base + UInt64(Self.tlsAt), at + 16, 8)
+      put(UInt64(Self.tlsBytes), at + 32, 8)
+      put(UInt64(Self.tlsBytes), at + 40, 8)
+      put(16, at + 48, 8)
     }
     // `.tirload` is the whole RO segment, at its start.
     for (index, byte) in section.enumerated() { file[Self.roAt + index] = byte }
@@ -385,6 +440,118 @@ final class LinkageValidationTests: XCTestCase {
       XCTAssertEqual(module.section.count, validated.section.count)
       XCTAssertTrue(module.alreadyLoaded)
       XCTAssertNotNil(LoaderImportCursor(module.directory, section: module.section))
+    }
+  }
+
+  func testTLSSymbolWithinTheTemplateValidates() {
+    var records = LinkRecords()
+    records.tlsSymbols = [(LinkFixtureImage.rwSlot(8), UInt64(LinkFixtureImage.tlsBytes - 1))]
+    let image = LinkFixtureImage(records: records, includeTLS: true)
+    guard case .some(.some) = validate(image) else {
+      XCTFail("a TLS symbol inside the image's template was refused")
+      return
+    }
+  }
+
+  func testTLSSymbolAtTheTemplateEndIsRefused() {
+    var records = LinkRecords()
+    records.tlsSymbols = [(LinkFixtureImage.rwSlot(8), UInt64(LinkFixtureImage.tlsBytes))]
+    let image = LinkFixtureImage(records: records, includeTLS: true)
+    if case .some(.some) = validate(image) {
+      XCTFail("a TLS symbol outside the image's template validated")
+    }
+  }
+
+  func testTLSRecordsRequireATemplate() {
+    var records = LinkRecords()
+    records.tlsSymbols = [(LinkFixtureImage.rwSlot(8), 0)]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a TLS relocation in an image with no PT_TLS validated")
+    }
+  }
+
+  private func dispatchRecords(field: Bool = true) -> LinkRecords {
+    var records = LinkRecords()
+    records.dispatchSets = [(
+      slot: LinkFixtureImage.rwSlot(10), tag: LinkFixtureImage.validTag,
+      candidates: [
+        (entry: LinkFixtureImage.validEntry, features: ["sse4_2"]),
+        (entry: LinkFixtureImage.validEntry, features: []),
+      ])]
+    if field {
+      records.dispatchFields = [(
+        field: LinkFixtureImage.rwSlot(12), slot: LinkFixtureImage.rwSlot(10))]
+    }
+    return records
+  }
+
+  func testDispatchCandidatesAndFieldBindingValidate() {
+    let image = LinkFixtureImage(records: dispatchRecords())
+    guard case .some(.some) = validate(image) else {
+      XCTFail("valid dispatch targets and a fallback-matching field were refused")
+      return
+    }
+  }
+
+  func testDispatchCandidateMustBeAValidTaggedEntry() {
+    var records = dispatchRecords()
+    records.dispatchSets[0].candidates[1].entry = LinkFixtureImage.validEntry + 16
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a dispatch candidate outside every valid function entry validated")
+    }
+  }
+
+  func testDispatchCandidateTagMustMatchTheEntry() {
+    var records = dispatchRecords()
+    records.dispatchSets[0].tag = 0x5678
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a dispatch candidate whose record tag differs from its entry validated")
+    }
+  }
+
+  func testDispatchFieldMustReferenceADispatchSlot() {
+    var records = dispatchRecords()
+    records.dispatchFields[0].slot = LinkFixtureImage.rwSlot(14)
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a dispatch field naming no dispatch slot validated")
+    }
+  }
+
+  func testDispatchFieldOriginalWordMustBeTheFallback() {
+    let image = LinkFixtureImage(records: dispatchRecords()) { file in
+      let offset = LinkFixtureImage.rwAt + 12 * 8
+      for byte in 0..<8 { file[offset + byte] = 0 }
+    }
+    if case .some(.some) = validate(image) {
+      XCTFail("a dispatch field whose original word is not the fallback validated")
+    }
+  }
+
+  func testDispatchFieldInTLSIsRefused() {
+    var records = dispatchRecords()
+    records.dispatchFields[0].field = LinkFixtureImage.rwSlot(30)
+    let image = LinkFixtureImage(records: records, includeTLS: true)
+    if case .some(.some) = validate(image) {
+      XCTFail("a dispatch field inside the image's TLS template validated")
+    }
+  }
+
+  func testDispatchSlotsMustBeInAscendingRecordOrder() {
+    var records = LinkRecords()
+    let candidates: [(entry: UInt64, features: [String])] = [
+      (entry: LinkFixtureImage.validEntry, features: []),
+    ]
+    records.dispatchSets = [
+      (slot: LinkFixtureImage.rwSlot(12), tag: LinkFixtureImage.validTag, candidates: candidates),
+      (slot: LinkFixtureImage.rwSlot(10), tag: LinkFixtureImage.validTag, candidates: candidates),
+    ]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("dispatch records outside ascending slot order validated")
     }
   }
 

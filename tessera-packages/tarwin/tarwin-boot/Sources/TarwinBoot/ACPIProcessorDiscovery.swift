@@ -61,13 +61,13 @@ public struct ACPIMADTLocation: Equatable, Sendable {
   }
 }
 
-private func acpiChecksumValid<S: ByteSource>(_ source: S, bytes: UInt64) -> Bool {
+func acpiChecksumValid<S: ByteSource>(_ source: S, bytes: UInt64) -> Bool {
   var sum: UInt8 = 0
   for index in 0..<bytes { sum &+= source.byteAt(index) }
   return sum == 0
 }
 
-private func acpiAvailable<S: ByteSource>(_ source: S, at address: UInt64, bytes: UInt64) -> Bool {
+func acpiAvailable<S: ByteSource>(_ source: S, at address: UInt64, bytes: UInt64) -> Bool {
   let count = source.byteCount()
   return address <= count && count - address >= bytes
 }
