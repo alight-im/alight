@@ -1378,6 +1378,24 @@ final class NetPumpLoopbackTests: XCTestCase {
     XCTAssertEqual(count, 3)
   }
 
+  func testLoopbackDrainKeepsArrivalOrderAndEmptiesTheQueue() {
+    let pump = NetPump(capacity: 4)
+    XCTAssertTrue(pump.publishLoopback([1]))
+    XCTAssertTrue(pump.publishLoopback([2, 2]))
+    XCTAssertTrue(pump.publishLoopback([3, 3, 3]))
+    var seen: [[UInt8]] = []
+    _ = pump.drainLoopback(
+      interface: 0, epoch: 1, mtu: 1500, at: 5,
+      permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { _ in true }, inputFilter: { frame in
+        seen.append(frame)
+        return false
+      })
+    XCTAssertEqual(seen, [[1], [2, 2], [3, 3, 3]])
+    XCTAssertFalse(pump.loopbackPending)
+  }
+
   func testLoopbackDrainEmptyIsZero() {
     let pump = NetPump(capacity: 4)
     let sink = BoxSink()

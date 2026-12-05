@@ -82,7 +82,10 @@ final class VirtCompressionHandoffTests: XCTestCase {
   /// a failed compression cancels the drained backing epoch without charging
   /// a coordination refusal, then a thirty-three-consumer fan-out is revoked
   /// in fixed 32-consumer quanta before the frame is compressed and its old
-  /// backing epoch closed.
+  /// backing epoch closed. The incomplete first quantum reopens admission
+  /// rather than stranding users behind a compression the pressure thread may
+  /// never finish; a consumer that republishes before the next quantum is
+  /// revoked exactly once more.
   func testCompressionRungCancelsFailureAndCompletesAfterBoundedFanoutDrain() {
     var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
     var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 1)
@@ -202,8 +205,19 @@ final class VirtCompressionHandoffTests: XCTestCase {
                   XCTAssertEqual(director.handoffs.snapshot(of: currentIdentity)?.consumers, 1)
                   XCTAssertEqual(
                     director.handoffs.snapshot(of: currentIdentity)?.state,
-                    .transferRequested)
+                    .open)
+                  XCTAssertNil(director.handoffs.snapshot(of: currentIdentity)?.mutation)
                   XCTAssertNotEqual(space.pageCompressed(object, page: 0), true)
+
+                  // Cancellation reopened the backing epoch. A consumer that
+                  // touches the page before the next pressure quantum may
+                  // publish again; the next compression attempt owes its
+                  // revocation exactly as it owes the one consumer never
+                  // invalidated in the first quantum.
+                  XCTAssertTrue(
+                    admitCompressionTranslation(
+                      director, identity: currentIdentity, kind: currentKind,
+                      consumer: .cpu(addressSpace: 499), virtualAddress: 0x50_000))
 
                   let secondQuantum = executeVirtPoolCompressionRung(
                     space: space, directory: &directory,
@@ -219,7 +233,7 @@ final class VirtCompressionHandoffTests: XCTestCase {
                   XCTAssertEqual(secondQuantum.compressed, 1)
                   XCTAssertFalse(secondQuantum.failed)
                   XCTAssertEqual(secondQuantum.transferFinishRefusals, 0)
-                  XCTAssertEqual(invalidated - invalidationsBeforeFanout, 33)
+                  XCTAssertEqual(invalidated - invalidationsBeforeFanout, 34)
                   XCTAssertEqual(space.pageCompressed(object, page: 0), true)
                   XCTAssertEqual(director.shares.activeCount(), 0)
                   XCTAssertNil(director.handoffs.snapshot(of: currentIdentity))

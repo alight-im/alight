@@ -550,6 +550,15 @@ owner graph above the connection table. Endpoint syscall providers
 inherently span-based in the kernel (NET-096 direction), the hosted array
 adapters remain hosted.
 
+NET-117 fixes two queueing facts before that conversion reaches the
+worker: promotion memory is exact rather than lazily unbounded (the
+worker accept queue is sized once at connection-table capacity because
+every unaccepted promotion occupies one of those slots), and loopback
+reinjection drains through a head cursor so a burst costs the frames in
+it rather than shifting the remainder behind every frame. The hosted
+arrays remain hosted; their capacities and work order are now the shapes
+the owner-supplied forms must preserve.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

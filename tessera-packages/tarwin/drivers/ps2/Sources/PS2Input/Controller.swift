@@ -570,8 +570,8 @@ public final class I8042Controller {
   /// One Cypress extension command. The command byte travels four
   /// resolution-setting pairs at a time, least significant nibble first,
   /// followed by GET_INFO. Metrics answers are eight bytes; all others are
-  /// three. The whole conversation is retried with the firmware's delay
-  /// because a touchpad can reject it while it recalibrates.
+  /// three. The whole conversation is retried because a touchpad can
+  /// reject it while it recalibrates.
   private func cypressExtendedCommand(
     _ port: PS2Port, _ command: UInt8, responseBytes: Int = 3
   ) throws(DriverError) -> [UInt8] {
@@ -582,7 +582,7 @@ public final class I8042Controller {
       command >> 6 & 3,
     ]
     var lastError = DriverError.deviceNotResponding
-    for attempt in 0..<3 {
+    for _ in 0..<3 {
       do throws(DriverError) {
         for nibble in nibbles { try send(port, [0xe8, nibble]) }
         let answer = try send(port, [0xe9], expecting: responseBytes)
@@ -594,7 +594,6 @@ public final class I8042Controller {
       } catch {
         guard error != .deviceRemoved else { throw error }
         lastError = error
-        if attempt < 2 { delay.wait(microseconds: 500_000) }
       }
     }
     throw lastError

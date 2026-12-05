@@ -416,6 +416,47 @@ publishes the record by rename only after its complete bytes are synchronized.
 Metadata binds digests and the architecture only; authenticating the
 signatures against enrolled roots remains `tarwin-package-check`'s contract.
 
+## Train release catalogs
+
+One mirror normally offers more than one train and may offer the same train
+for several kernel architectures. `TRC1` is the small canonical discovery
+record at that mirror root: each entry names a release prefix, copies the
+train, security version, kernel architecture, target system root, package
+size and digest a client needs for first selection, and binds the exact
+size and SHA-256 of the canonical `TRM1` object at `<prefix>train.trm`.
+The train object tree `mirrorstage` produces is published at
+`<prefix>objects/`; that object-tree prefix is what a device's
+`HttpTrainSource` is configured with. Discovery therefore never requires
+downloading every train package before architecture and anti-rollback
+selection.
+
+```
+tarwin-package-pack catalog --output <catalog> \
+  --release-prefix <path> --metadata <trm> \
+  [--release-prefix <path> --metadata <trm>]...
+tarwin-package-pack catalogcheck --catalog <catalog> \
+  --release-prefix <path> --metadata <trm> \
+  [--release-prefix <path> --metadata <trm>]...
+```
+
+Release prefixes are URL paths, never host paths: they start and end with
+`/`, use ASCII letters, digits, `-`, `.`, `_` or `~` inside non-empty path
+components and reject `.` and `..` components. Entries are independent of
+input order and canonicalize to kernel architecture ascending, then train
+version descending, then prefix bytes. One catalog is one linear channel:
+an architecture and train pair may appear once, one train carries the same
+security version on every architecture, and an older entry may not carry a
+higher security version than a newer entry for the same architecture. The
+record's trailing SHA-256 makes substitution self-evident, while
+`catalogcheck` derives the catalog from the same metadata objects again and
+requires the complete bytes to reproduce. Catalog emission never replaces
+an existing output and publishes by rename only after its bytes are
+synchronized.
+
+A catalog is discovery evidence, not installation trust. Its metadata
+digests bind TRM1 bytes and TRM1 binds package bytes; authenticating the
+train signer against enrolled roots remains the package validation gate.
+
 ## Local mirror staging
 
 Before a mirror can serve a train, release automation has to produce the
@@ -508,10 +549,14 @@ canonical inventory codec,
 `stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for
 the macOS-native ZIP64 transport of that layout,
 plus `packTrainPublication`, `verifyTrainPackage` and
-`extractTrainPackage` for the reproducible artifact, and
+`extractTrainPackage` for the reproducible artifact,
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,
 `checkTrainReleaseMetadata` and the
 `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec for the
-release metadata record. The packaging
+release metadata record, and `makeTrainReleaseCatalog`,
+`emitTrainReleaseCatalog`, `verifyTrainReleaseCatalog`,
+`checkTrainReleaseCatalog` and the
+`encodeTrainReleaseCatalog`/`decodeTrainReleaseCatalog` codec for mirror
+release discovery. The packaging
 rules are implemented in the package rather than shell so the same validation
 runs on macOS, Linux and Windows-hosted release tooling.

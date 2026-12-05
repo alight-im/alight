@@ -12,7 +12,11 @@ import TarwinMMVirt
 // post-mutation port completes or cancels exactly the epoch whose mutation
 // was attempted. Large fan-out therefore costs bounded batches rather than
 // one unbounded revocation sweep, and a compressed frame can never escape
-// the ownership edge that makes its old resident frame reusable.
+// the ownership edge that makes its old resident frame reusable. A fan-out
+// that does not drain inside one quantum never leaves backing admission
+// closed after the quantum returns: the incomplete transfer is cancelled,
+// consumers already revoked fault back only if they are used again, and the
+// next pressure quantum starts from the consumers still honestly published.
 
 /// What one bounded compression-revocation step proved. A step executes at
 /// most one director revocation batch. `readyForMutation` is the only truth
@@ -32,6 +36,15 @@ public struct VirtCompressionRevocationReport {
   /// Every consumer of the backing epoch is revoked and compression may
   /// replace the frame. Anything else means the object mutation is forbidden.
   public var readyForMutation = false
+  /// An incomplete transfer was cancelled before the quantum returned. The
+  /// revocations themselves remain real progress: they removed translations,
+  /// while the backing epoch is open again for consumers that are still in
+  /// use instead of being stranded behind a mutation nobody is performing.
+  public var incompleteTransferCancelled = false
+  /// Cancellation of an incomplete transfer refused. Correct serialized use
+  /// cannot produce this after the transfer was accepted; it is coordination
+  /// invariant evidence and never permission to compress.
+  public var cancellationRefused = false
 
   public init() {}
 }
@@ -62,13 +75,24 @@ private func virtCompressionSource(
   return (identity, backing.exclusive ? .resident : .copyOnWrite)
 }
 
-/// Request or continue compression ownership transfer of one resident frame
-/// and execute at most one bounded revocation batch against it. The function
-/// never loops to fan-out size: if 32 consumers are drained and more remain,
+/// Request compression ownership transfer of one resident frame and execute
+/// at most one bounded revocation batch against it. The function never loops
+/// to fan-out size: if 32 consumers are drained and more remain,
 /// `readyForMutation` is false and the caller must refuse this memory
-/// mechanism invocation. Its cursor survives in caller-owned fixed state, so
-/// the next serialized quantum resumes exactly after the nodes this one had
-/// not examined instead of rescanning sharing history.
+/// mechanism invocation. Before returning, an incomplete transfer is
+/// cancelled again. That is the exact correctness edge of an out-of-fault
+/// mutation: compression may be delayed by pressure or by other rungs, so
+/// admission may not stay closed after the memory owner has stopped driving
+/// the mutation. Revocations already completed stay completed because their
+/// translations were removed; only a consumer that faults again republishes
+/// and must be revoked by a later attempt.
+///
+/// The caller-held cursor remains part of the signature for serialized
+/// composition state, but a cancelled incomplete transfer intentionally
+/// invalidates cursor continuity. Reopened admission can add consumers ahead
+/// of the old scan position, so correctness requires the next attempt to
+/// scan from the live chain head rather than trusting a cursor captured
+/// while admission was closed.
 ///
 /// `invalidate` is the translation owner's CPU or device invalidation port.
 /// It runs inside the caller's memory-owner serialization and must not mutate
@@ -103,6 +127,14 @@ public func executeVirtCompressionRevocation(
       == .readyForMutation
   case .invalid, .conflict:
     break
+  }
+  if report.transferAccepted && !report.readyForMutation {
+    if director.cancelBackingTransfer(source.identity, mutation: .compression) {
+      report.incompleteTransferCancelled = true
+      _ = director.closeUnpublishedBacking(source.identity)
+    } else {
+      report.cancellationRefused = true
+    }
   }
   return report
 }
@@ -147,10 +179,13 @@ public func finishVirtCompressionTransfer(
 ///
 /// A candidate whose fan-out is larger than one revocation quantum is not
 /// compressed in that quantum. The mechanism truthfully reports a blocked
-/// compression attempt, the transfer and cursor remain valid, and the next
-/// pressure quantum resumes rather than restarting or violating the bounded
-/// critical-section rule. Once the ledger is empty the same invocation chain
-/// compresses and closes the old backing epoch before production is counted.
+/// compression attempt; the incomplete transfer is cancelled before the
+/// quantum returns so the page's users are not stranded behind a mutation
+/// the pressure thread may never finish. Revocations already completed stay
+/// complete, and a later quantum revokes whatever consumers are still or
+/// newly published. Once the ledger is empty inside one quantum the same
+/// invocation chain compresses and closes the old backing epoch before
+/// production is counted.
 public func executeVirtPoolCompressionRung<H: MatchTable>(
   space: borrowing MemoryObjectSpace,
   directory: inout CompressedPoolDirectory,

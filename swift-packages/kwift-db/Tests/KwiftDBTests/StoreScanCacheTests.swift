@@ -23,7 +23,8 @@ struct StoreScanCacheTests {
     let pointKey = Array("point".utf8)
     let pointValue = Array("point-value".utf8)
     let pointURL = root.appending(path: "10.table")
-    let scanURL = root.appending(path: "43.table")
+    let scanTableNumber = 10 + Tuning.cachedBlocks
+    let scanURL = root.appending(path: "\(scanTableNumber).table")
     let sequence = DatabaseUInt(1)
     let pointArtifact = try SortedTable.write(
       entries: [Entry(key: pointKey, sequence: sequence, version: .put(pointValue))],
@@ -31,34 +32,25 @@ struct StoreScanCacheTests {
       number: DatabaseUInt(10),
       at: pointURL
     )
-    let scanEntries = (0...35).map { block in
-      Entry(
-        key: Array("scan-\(String(format: "%02d", block))".utf8),
-        sequence: sequence,
-        version: .put([UInt8](repeating: UInt8(block), count: Tuning.blockBytes))
-      )
-    }
+    let scanKey = Array("scan".utf8)
     let scanArtifact = try SortedTable.write(
-      entries: scanEntries,
+      entries: [Entry(key: scanKey, sequence: sequence, version: .put([2]))],
       level: 0,
-      number: DatabaseUInt(43),
+      number: DatabaseUInt(UInt64(scanTableNumber)),
       at: scanURL
     )
     let pointTable = try SortedTable.open(record: pointArtifact.record, at: pointURL)
     let scanTable = try SortedTable.open(record: scanArtifact.record, at: scanURL)
-    #expect(scanTable.blockCount == 36)
     await store.installTablesForScanCacheTest([pointTable, scanTable])
 
     #expect(try await store.get(pointKey) == pointValue)
 
-    // Block 0 of table 10 and block 35 of table 43 both map to slot 610 of
-    // the direct-mapped point-read cache. Reading exactly the second block
-    // therefore proves whether the scan shares the point-read cache: if it
-    // does, the point block is gone after this one-block scan.
-    let scanKey = Array("scan-35".utf8)
+    // The scan table's number is exactly one point-cache capacity above the
+    // point table's, so block zero of each maps to the same direct-mapped
+    // point-read slot. Reading the scan table therefore proves whether the
+    // scan shares that cache: if it does, the point block is gone afterwards.
     let scanned = try await store.scan(from: scanKey, to: scanKey + [0])
-    #expect(scanned.count == 1)
-    #expect(scanned.first?.key == scanKey)
+    #expect(scanned == [KeyValue(key: scanKey, value: [2])])
 
     let original = try Data(contentsOf: pointURL).prefix(64)
     let corrupted = Data(original.map { $0 ^ 0xff })

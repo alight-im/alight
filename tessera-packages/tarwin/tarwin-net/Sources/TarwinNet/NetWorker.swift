@@ -192,6 +192,11 @@ public final class NetWorker {
   ) {
     func word() -> UInt64 { UInt64(entropy().0) << 32 | UInt64(entropy().0) }
     pump = NetPump(capacity: capacity, demuxKey: (word(), word()))
+    // Every promoted stream occupies one connection-table slot until it is
+    // accepted or reset, so the table capacity is the exact worst-case accept
+    // queue size. Sizing it once makes the worker's promotion memory fixed
+    // rather than growing lazily with peer pressure.
+    acceptQueue = AcceptQueue(capacity: capacity, grows: false)
     // RFC 1122 requires delayed acknowledgments below a 500 ms ceiling and
     // at least every second full-sized segment. Twenty microseconds batches
     // same-pass peer traffic without sacrificing Tarwin's microsecond-scale
@@ -1098,7 +1103,7 @@ public final class NetWorker {
   /// Streams whose handshake completed and that no accept has taken — the
   /// accept queue of WORKER.md §3, filled by listener promotion inside
   /// inputWire/drainLoopback and keyed by canonical pump listener id.
-  private var acceptQueue = AcceptQueue()
+  private var acceptQueue: AcceptQueue
   /// Canonical pump listener id → the backlog its endpoint listened with.
   /// The same number bounds the streams waiting for accept: a handshake
   /// that would exceed it stays unfinished until an accept makes room.
@@ -1155,8 +1160,10 @@ public final class NetWorker {
   }
 
   private func queuePromotion(connection: UInt64, listener: UInt64) {
-    acceptQueue.append(
-      connection: connection, listener: canonicalListeners[listener] ?? listener)
+    precondition(
+      acceptQueue.append(
+        connection: connection, listener: canonicalListeners[listener] ?? listener),
+      "a promoted stream fits the connection-table-sized accept queue")
   }
 
   /// A listener that goes away takes the streams nobody accepted with it:

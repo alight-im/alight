@@ -51,6 +51,7 @@ private struct InputSection {
 /// A non-loaded metadata section the conversion carries into the signed
 /// image bytes rather than into a memory protection class.
 private struct InputMetadataSection {
+  var name: String
   var offset: UInt64
   var size: UInt64
 }
@@ -130,6 +131,13 @@ private func segmentClass(name: String, type: UInt32, flags: UInt64, role: Image
 /// this set because TVISA reuses those ELF containers for native exports.
 private let dynamicApparatus: Set<String> = [
   ".rela.dyn", ".dynamic", ".hash", ".gnu.hash",
+]
+
+/// Non-loaded native-image metadata whose bytes are signed image evidence but
+/// never memory of a protection class. The order is TVISA's section-inventory
+/// order; the consumer validates the formats that have one.
+private let nativePassThroughMetadata = [
+  ".tirgpu", ".ridlmeta", ".tirdeps", ".tirbridge", ".tirrt",
 ]
 
 public struct KernelImageLayout: Equatable, Sendable {
@@ -309,6 +317,7 @@ public func linkKernelImage(
   // kernel inventory or dynamic-loader apparatus that is dropped.
   var sections: [InputSection] = []
   var initializers: InputMetadataSection?
+  var passThroughMetadata: [String: InputMetadataSection] = [:]
   var dynamicSymbols: InputDynamicSymbolTable?
   var dynamicStrings: InputDynamicStringTable?
   var dropped: [Range<UInt64>] = []
@@ -383,7 +392,19 @@ public func linkKernelImage(
         throw .metadata(".tirinit is not one non-loaded initializer table")
       }
       guard r.has(offset, size) else { throw .layout(".tirinit outside the file") }
-      initializers = InputMetadataSection(offset: offset, size: size)
+      initializers = InputMetadataSection(name: sectionName, offset: offset, size: size)
+      continue
+    }
+    if nativePassThroughMetadata.contains(sectionName) {
+      // These sections travel inside the signed artifact exactly as metadata.
+      // The consumer proves their formats; copying them into memory or dropping
+      // them would make an exporting framework lose the contract its exports
+      // and imports are interpreted through.
+      guard type == 1, flags == 0, address == 0, size != 0,
+        passThroughMetadata[sectionName] == nil, r.has(offset, size)
+      else { throw .metadata("\(sectionName) is not one non-loaded metadata section") }
+      passThroughMetadata[sectionName] = InputMetadataSection(
+        name: sectionName, offset: offset, size: size)
       continue
     }
     guard flags & 2 != 0, size != 0 else { continue }
@@ -496,7 +517,7 @@ public func linkKernelImage(
   var exportedStrings: [UInt8]?
   // An empty input table is a linker implementation detail with no exports to
   // preserve. A nonempty one is meaningful only as the pair TVISA defines.
-  if dynamicSymbols != nil {
+  if dynamicSymbols != nil || dynamicStrings != nil {
     guard let symbolTable = dynamicSymbols, let stringTable = dynamicStrings,
       symbolTable.link == UInt32(stringTable.index), symbolTable.firstNonlocal == 1,
       symbolTable.size >= 24
@@ -776,6 +797,15 @@ public func linkKernelImage(
       codeStart: code.start, codeFileEnd: code.fileEnd)
     else { throw .metadata(".tirinit is not a canonical initializer table") }
   }
+  var passThroughOutput: [(section: InputMetadataSection, at: Int)] = []
+  for name in nativePassThroughMetadata {
+    guard let section = passThroughMetadata[name] else { continue }
+    let lower = Int(section.offset)
+    let upper = Int(section.offset + section.size)
+    let at = out.count
+    out += input[lower..<upper]
+    passThroughOutput.append((section, at))
+  }
   var dynamicExportOutput: (symbolsAt: Int, symbolsBytes: Int, stringsAt: Int, stringsBytes: Int)?
   if let exportedSymbols, let exportedStrings {
     while out.count % 8 != 0 { out.append(0) }
@@ -819,6 +849,12 @@ public func linkKernelImage(
         name: intern(section.name), type: section.type, flags: section.flags,
         address: section.address, offset: offset, size: section.size,
         alignment: section.alignment))
+  }
+  for copied in passThroughOutput {
+    headers.append(
+      Header(
+        name: intern(copied.section.name), type: 1, flags: 0, address: 0,
+        offset: UInt64(copied.at), size: copied.section.size, alignment: 1))
   }
   headers.append(
     Header(
