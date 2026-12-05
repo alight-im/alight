@@ -127,6 +127,12 @@ private func regularFile(_ url: URL) -> Bool {
   return values.isRegularFile == true && values.isSymbolicLink != true
 }
 
+private func regularDirectory(_ url: URL) -> Bool {
+  guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+  else { return false }
+  return values.isDirectory == true && values.isSymbolicLink != true
+}
+
 /// Read a full chunk unless the object ends first. `FileHandle` may answer a
 /// short read; copying and comparison are over exact byte positions rather
 /// than over however much one system call happened to return.
@@ -330,9 +336,7 @@ private func exactFileContents(_ file: URL, _ expected: [UInt8]) -> Bool {
 /// the package.
 private func checkMediaTree(_ media: URL, against publication: URL) throws {
   let train = mediaTrainURL(media)
-  var directory = ObjCBool(false)
-  guard FileManager.default.fileExists(atPath: train.path, isDirectory: &directory),
-    directory.boolValue,
+  guard regularDirectory(train),
     let names = try? FileManager.default.contentsOfDirectory(atPath: train.path)
   else { throw TrainRecoveryMediaError.unreadable(trainRecoveryMediaDirectory) }
 
@@ -376,9 +380,7 @@ private func checkBootableMediaTree(
   recoveryArchive: [UInt8], recoverySignature: [UInt8]
 ) throws {
   let tarwin = mediaTarwinURL(media)
-  var directory = ObjCBool(false)
-  guard FileManager.default.fileExists(atPath: tarwin.path, isDirectory: &directory),
-    directory.boolValue,
+  guard regularDirectory(tarwin),
     let names = try? FileManager.default.contentsOfDirectory(atPath: tarwin.path)
   else { throw TrainRecoveryMediaError.unreadable(recoveryMediaTarwinDirectory) }
 
@@ -392,10 +394,9 @@ private func checkBootableMediaTree(
     }
     let url = tarwin.appendingPathComponent(name)
     if name == "TRAIN" {
-      var isDirectory = ObjCBool(false)
-      guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-        isDirectory.boolValue
-      else { throw TrainRecoveryMediaError.nonRegularObject(path) }
+      guard regularDirectory(url) else {
+        throw TrainRecoveryMediaError.nonRegularObject(path)
+      }
     } else {
       guard regularFile(url) else {
         throw TrainRecoveryMediaError.nonRegularObject(path)

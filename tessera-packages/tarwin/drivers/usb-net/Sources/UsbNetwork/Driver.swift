@@ -121,8 +121,9 @@ public final class UsbNetworkDriver {
 
   /// The driver's entry for its package manifest (DeviceKit.md A.1): a
   /// generic class driver matching the communication interface, which a
-  /// vendor's driver outranks. It declares no wake event: nothing here arms
-  /// the function's remote wakeup.
+  /// vendor's driver outranks. The network wake event is the function
+  /// resuming itself: a suspended adapter whose network speaks is a wake
+  /// source where its configuration advertises remote wakeup.
   public static let manifestEntry = DriverManifestEntry(
     name: "UsbNetwork", executable: "UsbNetwork.Main",
     matchDictionaries: [0x06, 0x0d].map { subclass in
@@ -133,7 +134,7 @@ public final class UsbNetworkDriver {
         ], score: 400)!
     },
     familiesOffered: ["NetworkInterface"], familiesUsed: [UsbDeviceFamily.familyName],
-    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
+    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["network"]))
 
   public let function: UsbNetworkFunction
   public let configuration: UsbNetworkConfiguration
@@ -400,6 +401,14 @@ public final class UsbNetworkDriver {
   private func handle(_ completion: UsbRingCompletion, _ result: inout UsbNetworkService) {
     if completion.operation == UsbRingOperation.wokeUp.rawValue, completion.tag == 0 {
       result.events.append(.wokeUp)
+      // The USB core has already brought the device back: the transfers
+      // suspend took off the bus belong there again at once. Completions
+      // arrive ahead of it, so every cancellation the suspend caused has
+      // been accounted for when this event arrives.
+      if state == .suspended {
+        state = .running
+        submitIdle()
+      }
       return
     }
     if completion.status == .deviceRemoved { return fail(.deviceRemoved, &result) }

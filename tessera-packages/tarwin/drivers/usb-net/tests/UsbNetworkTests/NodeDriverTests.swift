@@ -77,6 +77,9 @@ final class NodeDriverTests: XCTestCase {
       for session in sessions.values { _ = host.pump(session) }
       if let serviced = try? controller.service().get() {
         _ = host.deliver(serviced.completions)
+        for event in serviced.events {
+          if case .wokeUp(let slot) = event { host.wokeUp(slot: slot) }
+        }
       }
       for session in sessions.values { _ = host.pump(session) }
       model.advance(microseconds: 125)
@@ -614,6 +617,44 @@ final class NodeDriverTests: XCTestCase {
     XCTAssertEqual(bench.bus.adapter.sent, [])
     guard case .success = await bench.driver.resume() else { return XCTFail("did not resume") }
     XCTAssertTrue(bench.run { bench.bus.adapter.sent == [waiting] })
+    bench.assertClean()
+  }
+
+  func testRemoteWakeCarriesFramesThroughTheRegisteredInterface() async throws {
+    var options = SimulatedNetworkAdapter.Options()
+    options.remoteWake = true
+    let bench = try Bench(options)
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    XCTAssertEqual(bench.manager.info.properties["power.wakeCapable"], .bool(true))
+    XCTAssertEqual(UsbNetworkNodeDriver.manifestEntry.power.wakeEvents, ["network"])
+    let session = try XCTUnwrap(bench.bus.sessions.values.first)
+    XCTAssertTrue(bench.run { session.outstanding > 0 })
+    guard case .success = await bench.driver.suspend(target: .standby) else {
+      return XCTFail("did not suspend")
+    }
+    XCTAssertTrue(bench.run { session.outstanding == 0 })
+    XCTAssertTrue(
+      try bench.bus.controller.suspend(slot: bench.bus.info.slot, remoteWakeup: true).get())
+    XCTAssertTrue(bench.bus.adapter.suspended && bench.bus.adapter.remoteWakeArmed)
+
+    // A frame in either direction waits while the adapter sleeps. Network
+    // input wakes it, and the registered interface carries both directions
+    // without waiting for a host resume of the node.
+    let outgoing = frame(280, seed: 31)
+    let incoming = frame(420, seed: 32)
+    _ = try bench.send(outgoing)
+    _ = try bench.post()
+    bench.run(turns: 20) { false }
+    XCTAssertEqual(bench.bus.adapter.sent, [])
+    bench.bus.adapter.receive(incoming)
+    XCTAssertTrue(
+      bench.run {
+        bench.bus.adapter.sent == [outgoing]
+          && bench.done.contains { $0.direction == .receive }
+      })
+    let received = try XCTUnwrap(bench.done.first { $0.direction == .receive })
+    XCTAssertEqual(bench.bytes(of: received), incoming)
+    XCTAssertFalse(bench.bus.adapter.remoteWakeArmed)
     bench.assertClean()
   }
 

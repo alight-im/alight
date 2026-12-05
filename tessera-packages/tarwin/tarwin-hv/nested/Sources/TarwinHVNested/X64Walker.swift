@@ -28,8 +28,11 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
 
 /// A long-mode x64 stage-one walker. It supports four- and five-level paging,
 /// 4 KiB, 2 MiB and 1 GiB leaves, NX, SMEP/SMAP, CR0.WP and hardware A/D
-/// updates. Bits the architecture leaves to software stay software bits; a
-/// reserved physical-address bit or NX with NXE clear is a walk fault.
+/// updates. Accessed state is published for every entry used to reach a leaf,
+/// including when the leaf then permission-faults; dirty state is published
+/// only for a write the walker permits. Bits the architecture leaves to
+/// software stay software bits; a reserved physical-address bit or NX with
+/// NXE clear is a walk fault.
 public struct X64StageOneWalker: Sendable {
   public let configuration: X64StageOneConfiguration
 
@@ -152,6 +155,27 @@ public struct X64StageOneWalker: Sendable {
     }
 
     guard leafLevel >= 0 else { return .fault(.stage1Malformed(virtualAddress)) }
+
+    // The processor has used every entry on the walk once a leaf is reached.
+    // Accessed state is therefore published even when the access then fails
+    // the leaf or hierarchical permission check. Dirty state is different:
+    // it means a write reached the page, so it is published only after the
+    // write permission decision below.
+    if configuration.accessAndDirtyBits {
+      var depth = Int(configuration.levels) - 1
+      while depth >= leafLevel {
+        if entries[depth] & Self.accessed == 0,
+          let fault = mark(
+            host: entryHosts[depth], intermediate: entryAddresses[depth], bits: Self.accessed,
+            stage2: stage2, memory: memory)
+        {
+          return .fault(fault)
+        }
+        if depth == 0 { break }
+        depth -= 1
+      }
+    }
+
     let userPage = userPermitted
     if privilege == .user {
       guard userPage else { return .fault(.stage1Permission(virtualAddress, operation)) }
@@ -176,21 +200,13 @@ public struct X64StageOneWalker: Sendable {
       break
     }
 
-    if configuration.accessAndDirtyBits {
-      var depth = Int(configuration.levels) - 1
-      while depth >= leafLevel {
-        let entry = entries[depth]
-        var bits = entry & Self.accessed == 0 ? Self.accessed : 0
-        if depth == leafLevel, operation == .write, entry & Self.dirty == 0 { bits |= Self.dirty }
-        if let fault = mark(
-          host: entryHosts[depth], intermediate: entryAddresses[depth], bits: bits,
-          stage2: stage2, memory: memory)
-        {
-          return .fault(fault)
-        }
-        if depth == 0 { break }
-        depth -= 1
-      }
+    if configuration.accessAndDirtyBits, operation == .write,
+      entries[leafLevel] & Self.dirty == 0,
+      let fault = mark(
+        host: entryHosts[leafLevel], intermediate: entryAddresses[leafLevel], bits: Self.dirty,
+        stage2: stage2, memory: memory)
+    {
+      return .fault(fault)
     }
 
     let shift = UInt64(12 + 9 * leafLevel)

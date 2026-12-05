@@ -27,7 +27,10 @@ open.
   ring has news; it never waits. Its result carries events (`ready` with
   the registration for the network stack, link and speed changes, failure,
   removal) and which peer to notify. `setFilter`, `suspend` and `resume`
-  are the stack's and the power manager's requests.
+  are the stack's and the power manager's requests. A function whose
+  configuration advertises remote wakeup is a wake source: network input
+  resumes a suspended adapter, and the driver's own restart of its
+  transfers follows the device's wake rather than a later host resume.
 - `NetworkInterface` (its own target) is the `NetworkInterface` family
   (DeviceKit.md 11.2) as a driver registers it: what the interface is
   (hardware address, transmission unit range, queues, offloads), its link
@@ -71,6 +74,4 @@ benchmark of a frame's cost through the interface.
 ## Not written
 
 A conformer of `UsbNetworkEnvironment` over the driver runtime, which does
-not exist yet. Frame check sequences in blocks and waking the host on
-network activity (nothing arms the function's remote wakeup, and the
-manifest declares no wake event) are not implemented.
+not exist yet. Frame check sequences in blocks are not implemented.

@@ -32,6 +32,9 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
     public var notifies = true
     /// Whether the data interface has a setting without endpoints.
     public var idleSetting = true
+    /// Whether the configuration advertises remote wakeup: a suspended
+    /// adapter whose network speaks wakes the bus.
+    public var remoteWake = false
     public init() {}
   }
 
@@ -101,7 +104,12 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
       SimulatedInterface(
         number: 1, alternate: options.idleSetting ? 1 : 0, classCode: 0x0a, subclass: 0,
         interfaceProtocol: dataProtocol, endpoints: pair, extra: []))
-    super.init(speed: .high, configurations: [SimulatedConfiguration(interfaces: interfaces)])
+    super.init(
+      speed: .high,
+      configurations: [
+        SimulatedConfiguration(
+          attributes: options.remoteWake ? 0xa0 : 0x80, interfaces: interfaces)
+      ])
     deviceClass = 2
     strings[4] = options.address
   }
@@ -111,13 +119,20 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
 
   // MARK: What a test does to the adapter
 
-  /// A frame arrives from the network.
-  public func receive(_ frame: [UInt8]) { incoming.append(frame) }
+  /// A frame arrives from the network; a suspended adapter armed for it
+  /// wakes the bus.
+  public func receive(_ frame: [UInt8]) {
+    incoming.append(frame)
+    signalWake()
+  }
   /// Frames waiting for the host to take.
   public var framesWaiting: Int { incoming.count - incomingHead }
 
   public func linkChanged(connected: Bool) {
     notifications.append([0xa1, 0x00, connected ? 1 : 0, 0, 0, 0, 0, 0])
+    // A link coming up or going down on a suspended network is a wakeup,
+    // as the adapter's power management sees it.
+    signalWake()
   }
 
   public func speedChanged(receive: UInt32, transmit: UInt32) {

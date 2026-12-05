@@ -96,15 +96,20 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   public enum Kind: Sendable, Equatable { case stream, listener, datagram }
   public let kind: Kind, app: String
   public let fd: Int32
+  public let family: NetAddress.Family
   private let network: HostedNetwork
   /// For streams: the peer. For datagrams: the connected peer, if any.
   public let remote: NetAddress?
   private let closed = Atomic(false)
 
-  init(kind: Kind, app: String, fd: Int32, remote: NetAddress?, network: HostedNetwork) {
+  init(
+    kind: Kind, app: String, fd: Int32, family: NetAddress.Family, remote: NetAddress?,
+    network: HostedNetwork
+  ) {
     self.kind = kind
     self.app = app
     self.fd = fd
+    self.family = family
     self.remote = remote
     self.network = network
   }
@@ -188,24 +193,29 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
         throw NetError.limit
       }
       HostedNetwork.configure(c)
-      return HostedSocketEndpoint(kind: .stream, app: app, fd: c, remote: peer, network: network)
+      return HostedSocketEndpoint(
+        kind: .stream, app: app, fd: c, family: peer.family, remote: peer, network: network)
     }
   }
 
   /// Datagram send; every destination is filtered before sendto().
   public func sendDatagram(_ bytes: UnsafeRawBufferPointer, to peer: NetAddress) throws -> NetIO {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
+    let wirePeer = peer.unmapped
     let verdict = network.policy.check(
-      NetFlow(app: app, proto: .udp, direction: .outbound, address: peer))
+      NetFlow(app: app, proto: .udp, direction: .outbound, address: wirePeer))
     guard verdict == .allow else {
       network.count(denied: true)
       if case .deny(let why) = verdict { throw NetError.denied(why) }
       throw NetError.denied("")
     }
-    network.remember(app, peer)
-    let n = peer.withSockaddr { sa, len in
+    guard wirePeer.family == family else { throw NetError.host(EAFNOSUPPORT) }
+    let n = wirePeer.withSockaddr { sa, len in
       sendto(fd, bytes.baseAddress, bytes.count, noSignalSendFlags, sa, len)
     }
+    // Only a datagram the host accepted creates reply authority; a blocked
+    // or failed emission must not admit a later stranger as a reply.
+    if n >= 0 { network.remember(app, wirePeer) }
     return n >= 0 ? .bytes(n) : Self.io(n)
   }
 
@@ -308,23 +318,37 @@ public final class HostedNetwork: @unchecked Sendable {
       throw NetError.host(errno)
     }
     Self.configure(fd)
+    if family == .v6 {
+      // Hosted endpoints have no dual-stack mode: family is a creation-time
+      // fact, not host-dependent socket defaults. An IPv4 peer reached
+      // through a mapped address uses the IPv4 socket the address names.
+      var one: Int32 = 1
+      guard setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &one, 4) == 0 else {
+        let e = errno
+        _ = systemClose(fd)
+        release(app)
+        throw NetError.host(e)
+      }
+    }
     return fd
   }
 
   /// Starts a non-blocking TCP connect; poll `connectResult()` on writability.
   public func connect(app: String, to peer: NetAddress) throws -> HostedSocketEndpoint {
-    try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: peer))
-    let fd = try socket(peer.family, streamSocketType, app)
+    let wirePeer = peer.unmapped
+    try gate(NetFlow(app: app, proto: .tcp, direction: .outbound, address: wirePeer))
+    let fd = try socket(wirePeer.family, streamSocketType, app)
     var one: Int32 = 1
     setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, 4)
-    let rc = peer.withSockaddr { systemConnect(fd, $0, $1) }
+    let rc = wirePeer.withSockaddr { systemConnect(fd, $0, $1) }
     guard rc == 0 || errno == EINPROGRESS else {
       let e = errno
       _ = systemClose(fd)
       release(app)
       throw NetError.host(e)
     }
-    return HostedSocketEndpoint(kind: .stream, app: app, fd: fd, remote: peer, network: self)
+    return HostedSocketEndpoint(
+      kind: .stream, app: app, fd: fd, family: wirePeer.family, remote: wirePeer, network: self)
   }
 
   public func listen(app: String, on local: NetAddress, backlog: Int32 = 128) throws
@@ -340,7 +364,8 @@ public final class HostedNetwork: @unchecked Sendable {
       release(app)
       throw NetError.host(e)
     }
-    return HostedSocketEndpoint(kind: .listener, app: app, fd: fd, remote: nil, network: self)
+    return HostedSocketEndpoint(
+      kind: .listener, app: app, fd: fd, family: local.family, remote: nil, network: self)
   }
 
   /// A UDP endpoint bound to `local` (port 0 picks one). Binding beyond
@@ -359,6 +384,7 @@ public final class HostedNetwork: @unchecked Sendable {
       release(app)
       throw NetError.host(e)
     }
-    return HostedSocketEndpoint(kind: .datagram, app: app, fd: fd, remote: nil, network: self)
+    return HostedSocketEndpoint(
+      kind: .datagram, app: app, fd: fd, family: local.family, remote: nil, network: self)
   }
 }

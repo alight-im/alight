@@ -68,9 +68,10 @@ public struct VirtFaultTransactionIndexState {
 }
 
 public enum VirtFaultStep: Equatable, Sendable {
-  /// Revoke the translations enumerated through `forEachRevocationTarget`.
-  /// The backing operation may start only after every one has been removed
-  /// and `finishRevocation` has proved the scoped reverse index empty.
+  /// Revoke the translations of this scope, normally through bounded
+  /// `executeTranslationRevocationBatch` quanta. The backing operation may
+  /// start only after every one has been removed and `finishRevocation` has
+  /// proved the scoped backing-consumer count empty.
   case revokeTranslations(VirtBackingIdentity, VirtRevocationScope)
   /// Run the backing operation under the memory object's backing ownership.
   case restoreBacking(VirtBackingOperation, VirtBackingIdentity)
@@ -345,8 +346,10 @@ public struct VirtFaultDirector: ~Copyable {
 
   /// The backing operation may proceed after the caller has invalidated every
   /// translation enumerated for the transaction's scope. Completion is proved
-  /// through the reverse index rather than trusted to a count passed back by
-  /// the translation owner.
+  /// through the handoff ledger's exact scoped consumer counts, which are
+  /// maintained in the same serialized operations as reverse-index publication
+  /// and removal; it is never a count trusted back from the translation owner
+  /// and never another walk of sharing fan-out.
   public borrowing func finishRevocation(
     _ handle: VirtFaultTransactionHandle, complete: Bool
   ) -> VirtFaultStep {
@@ -370,9 +373,16 @@ public struct VirtFaultDirector: ~Copyable {
       releaseTransaction(slot)
       return .terminal(.retry)
     }
-    var remaining = 0
-    _ = shares.forEachRevocationTarget(identity, scope: scope) { _ in remaining += 1 }
-    guard remaining == 0 else {
+    let drained: Bool
+    if let snapshot = handoffs.snapshot(of: identity),
+      let mutation = transactions[slot].mutation,
+      snapshot.mutation == mutation
+    {
+      drained = virtRevocationConsumerCount(snapshot, scope: scope) == 0
+    } else {
+      drained = false
+    }
+    guard drained else {
       if let mutation = transactions[slot].mutation {
         _ = handoffs.cancelTransfer(identity, mutation: mutation)
       }
@@ -791,9 +801,11 @@ public struct VirtFaultDirector: ~Copyable {
     transactionState.pointee.lastCancellationProbeCount
   }
 
-  /// Enumerate the exact translations the caller must invalidate for a
-  /// revocation step. Device and CPU consumers are both present; their
-  /// invalidation mechanisms differ, but their backing ownership rule does not.
+  /// Enumerate the exact translations of one revocation scope. Device and CPU
+  /// consumers are both present; their invalidation mechanisms differ, but
+  /// their backing ownership rule does not. Memory-owner revocation uses the
+  /// bounded batch executor; this whole-chain form remains for diagnostics and
+  /// callers that have already bounded the fan-out themselves.
   public borrowing func forEachRevocationTarget(
     _ identity: VirtBackingIdentity, scope: VirtRevocationScope,
     _ visit: (VirtShareEntry) -> Void
@@ -820,14 +832,7 @@ public struct VirtFaultDirector: ~Copyable {
       // whose access it does not withdraw, and a storage mutation is not
       // done while any consumer remains.
       let scope = snapshot.mutation.map(virtBackingMutationRevocationScope) ?? .allConsumers
-      let remaining =
-        switch scope {
-        case .none: 0
-        case .allConsumers: snapshot.consumers
-        case .writableConsumers: snapshot.writeConsumers
-        case .executeConsumers: snapshot.executeConsumers
-        case .writableOrExecuteConsumers: snapshot.writeConsumers + snapshot.executeConsumers
-        }
+      let remaining = virtRevocationConsumerCount(snapshot, scope: scope)
       return remaining == 0 ? .ready : .revokeRequired(remaining)
     }
     return .ready

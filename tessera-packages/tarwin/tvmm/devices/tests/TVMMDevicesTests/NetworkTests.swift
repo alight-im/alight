@@ -2,9 +2,12 @@ import XCTest
 @testable import TVMMDevices
 
 private final class NetworkBackend: VirtioNetworkBackend, @unchecked Sendable {
-  var frames: [(Int, [UInt8])] = []
+  var packets: [(Int, VirtioNetworkTxPacket)] = []
+  var frames: [(Int, [UInt8])] { packets.map { ($0.0, $0.1.frame) } }
   var link: [Bool] = []
-  func transmitNetworkFrame(_ frame: [UInt8], queuePair: Int) { frames.append((queuePair, frame)) }
+  func transmitNetworkPacket(_ packet: VirtioNetworkTxPacket, queuePair: Int) {
+    packets.append((queuePair, packet))
+  }
   func networkLinkStatusDidChange(up: Bool) { link.append(up) }
 }
 
@@ -27,7 +30,9 @@ final class NetworkTests: XCTestCase {
 
   private func device(
     pairs: Int = 2, mergeable: Bool = false,
-    guestChecksum: Bool = true, guestTso4: Bool = false
+    guestChecksum: Bool = true, guestTso4: Bool = false,
+    hostTso4: Bool = false, hostTso6: Bool = false, hostEcn: Bool = false,
+    guestHeaderLength: Bool = false
   ) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
       mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
@@ -43,6 +48,10 @@ final class NetworkTests: XCTestCase {
       | VirtioNetworkFeature.controlMACAddress
     if guestChecksum { accepted |= VirtioNetworkFeature.guestChecksum }
     if guestTso4 { accepted |= VirtioNetworkFeature.guestTso4 }
+    if hostTso4 { accepted |= VirtioNetworkFeature.hostTso4 }
+    if hostTso6 { accepted |= VirtioNetworkFeature.hostTso6 }
+    if hostEcn { accepted |= VirtioNetworkFeature.hostEcn }
+    if guestHeaderLength { accepted |= VirtioNetworkFeature.guestHeaderLength }
     if mergeable { accepted |= VirtioNetworkFeature.mergeableReceiveBuffers }
     try device.selectFeatures(accepted)
     try device.writeStatus(
@@ -139,6 +148,41 @@ final class NetworkTests: XCTestCase {
       headerLength: 54, segmentSize: segmentSize)
   }
 
+  /// Ethernet/IPv6/TCP with one eight-byte destination-options header. The
+  /// payload length is the ordinary unsegmented length; the device must use
+  /// the segmentation metadata rather than trusting or rejecting that field.
+  private func tcp6Frame(payloadBytes: Int = 250) -> [UInt8] {
+    var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x86, 0xdd]
+    let payload = 8 + 20 + payloadBytes
+    frame += [0x60, 0, 0, 0, UInt8(payload >> 8), UInt8(truncatingIfNeeded: payload), 60, 64]
+    frame += (0..<16).map { UInt8(truncatingIfNeeded: 0x20 + $0) }
+    frame += (0..<16).map { UInt8(truncatingIfNeeded: 0x50 + $0) }
+    frame += [6, 0, 0, 0, 0, 0, 0, 0]
+    frame += [0x30, 0x39, 0x00, 0x50]
+    frame += [0x01, 0x02, 0x03, 0x04, 0, 0, 0, 0]
+    frame += [0x50, 0x18, 0x20, 0x00, 0, 0, 0, 0]
+    frame += (0..<payloadBytes).map { UInt8(truncatingIfNeeded: $0 * 19 + 7) }
+    return frame
+  }
+
+  private func transmitHeader(
+    flags: UInt8 = 1, gso: UInt8, headerLength: UInt16,
+    segmentSize: UInt16, checksumStart: UInt16, checksumOffset: UInt16 = 16
+  ) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: 12)
+    bytes[0] = flags
+    bytes[1] = gso
+    bytes[2] = UInt8(truncatingIfNeeded: headerLength)
+    bytes[3] = UInt8(headerLength >> 8)
+    bytes[4] = UInt8(truncatingIfNeeded: segmentSize)
+    bytes[5] = UInt8(segmentSize >> 8)
+    bytes[6] = UInt8(truncatingIfNeeded: checksumStart)
+    bytes[7] = UInt8(checksumStart >> 8)
+    bytes[8] = UInt8(truncatingIfNeeded: checksumOffset)
+    bytes[9] = UInt8(checksumOffset >> 8)
+    return bytes
+  }
+
   func testTransmitConsumesFrameAndCompletesChecksum() throws {
     let memory = ByteMemory(size: 0x9000)
     let layout = layout()
@@ -156,6 +200,97 @@ final class NetworkTests: XCTestCase {
     XCTAssertEqual(backend.frames[0].0, 0)
     XCTAssertNotEqual(backend.frames[0].1[24...25], ArraySlice([0, 0]))
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
+  }
+
+  func testHostTso4PublishesWholeSuperframeAndParsedHeaderLength() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device(hostTso4: true)
+    let frame = largeTcpPacket(payloadBytes: 250).frame
+    // The supplied hdr_len is only a hint without GUEST_HDRLEN. The device
+    // parses Ethernet/IPv4/TCP itself and publishes the exact 54 bytes.
+    let header = transmitHeader(
+      gso: 1, headerLength: 40, segmentSize: 100, checksumStart: 34)
+    try publish(memory, layout: layout, readable: header + frame)
+
+    _ = try XCTUnwrap(
+      device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend))
+
+    let packet = try XCTUnwrap(backend.packets.first?.1)
+    XCTAssertEqual(packet.frame, frame)
+    XCTAssertEqual(packet.gsoType, 1)
+    XCTAssertEqual(packet.headerLength, 54)
+    XCTAssertEqual(packet.segmentSize, 100)
+    XCTAssertEqual(packet.checksumStart, 34)
+    XCTAssertEqual(packet.checksumOffset, 16)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
+  }
+
+  func testGuestHeaderLengthFeatureMakesHintContractual() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device(hostTso4: true, guestHeaderLength: true)
+    let frame = largeTcpPacket(payloadBytes: 250).frame
+    let header = transmitHeader(
+      gso: 1, headerLength: 40, segmentSize: 100, checksumStart: 34)
+    try publish(memory, layout: layout, readable: header + frame)
+
+    XCTAssertThrowsError(
+      try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .transmitFrameMalformed)
+    }
+    XCTAssertTrue(backend.packets.isEmpty)
+  }
+
+  func testHostTso6WalksIPv6ExtensionsAndPublishesEcn() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device(hostTso6: true, hostEcn: true)
+    let frame = tcp6Frame(payloadBytes: 250)
+    // Ethernet 14 + IPv6 40 + destination options 8 + TCP 20 = 82.
+    let header = transmitHeader(
+      gso: 0x84, headerLength: 82, segmentSize: 120, checksumStart: 62)
+    try publish(memory, layout: layout, readable: header + frame)
+
+    _ = try XCTUnwrap(
+      device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend))
+
+    let packet = try XCTUnwrap(backend.packets.first?.1)
+    XCTAssertEqual(packet.gsoType, 0x84)
+    XCTAssertEqual(packet.headerLength, 82)
+    XCTAssertEqual(packet.segmentSize, 120)
+    XCTAssertEqual(packet.checksumStart, 62)
+  }
+
+  func testTransmitGsoRejectsUnnegotiatedFamilyAndEcn() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device(hostTso4: true)
+    let frame = tcp6Frame(payloadBytes: 250)
+    let header = transmitHeader(
+      gso: 4, headerLength: 82, segmentSize: 120, checksumStart: 62)
+    try publish(memory, layout: layout, readable: header + frame)
+
+    XCTAssertThrowsError(
+      try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .transmitGsoUnsupported)
+    }
+    XCTAssertTrue(backend.packets.isEmpty)
+  }
+
+  func testHostSegmentationFeatureDependenciesAreEnforced() throws {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 1, mtu: 1500)
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.hostTso4))
+    XCTAssertThrowsError(
+      try device.selectFeatures(
+        VirtioFeature.version1 | VirtioNetworkFeature.checksum | VirtioNetworkFeature.hostEcn))
   }
 
   func testReceiveWritesModernHeaderPacketAndDataValidFlag() throws {

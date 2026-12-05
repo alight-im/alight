@@ -17,9 +17,11 @@ the deadline.
 The driver charges the actual IOSurface allocation before returning a grant.
 The kernel implements `HostedGPUAccounting` with its job/footprint and process
 handle state, preserving the supplied `GpuAllocation` through retirement.
-Render polling is indexed by surfaces with accepted work, and read-source
-retention is reference-counted as it is acquired and completed; neither frame
-path scans the table of idle registered surfaces. `HostedRenderFence` advances
+Render polling is indexed by surfaces with accepted work. Read-source
+retention, compositor copy/hit retention and duplicate imported-backing
+rejection are reference-counted or indexed as they are acquired and completed;
+none of those frame paths scans the tables of idle surfaces, outputs or host
+imports. `HostedRenderFence` advances
 its Metal shared event after the command buffer
 completes successfully, then signals the Tarwin timeline via `HostedFenceSink`.
 The sink can use `HostedRenderFence.signal` with the bound Signal handle,

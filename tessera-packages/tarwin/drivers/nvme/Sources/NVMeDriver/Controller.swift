@@ -103,6 +103,7 @@ public struct NVMeController: ~Copyable {
       try execute(cmd)
     }
     try identify(1, 0)
+    let controllerPowerFailBlocks = UInt64(io.load(pages.scratch + 528) & 0xffff) + 1
     let maxBytes = transferLimit(
       mdts: UInt8(truncatingIfNeeded: io.load(pages.scratch + 76) >> 8),
       lists: !pages.lists.isEmpty)
@@ -165,12 +166,49 @@ public struct NVMeController: ~Copyable {
     }
     let format = io.load(pages.scratch + 128 + UInt64(fmt) * 4)
     let shift = (format >> 16) & 255
+    // Controller AWUPF is the cross-namespace power-fail floor and remains
+    // valid even across namespace atomic boundaries. A namespace with
+    // NSABP and nonzero NAWUPF may offer a larger unit (both are zero
+    // based; zero NAWUPF means the controller baseline). Tarwin exposes one
+    // exact aligned unit. A larger namespace unit is used only when it can
+    // never straddle its power-fail boundary: the unit must divide both the
+    // boundary size and its offset phase. The controller baseline remains
+    // the answer when malformed or incompatible namespace parameters offer
+    // no larger exact unit.
+    var unit = min(controllerPowerFailBlocks, blocks)
+    if caps & 2 != 0 {
+      let namespaceField = UInt64(io.load(pages.scratch + 36) & 0xffff)
+      if namespaceField != 0 {
+        let namespaceBlocks = namespaceField + 1
+        let boundaryField = UInt64(io.load(pages.scratch + 44) & 0xffff)
+        let boundaryOffset = UInt64((io.load(pages.scratch + 40) >> 16) & 0xffff)
+        if namespaceBlocks >= controllerPowerFailBlocks {
+          var enhanced = min(namespaceBlocks, blocks)
+          if boundaryField != 0 {
+            let boundary = boundaryField + 1
+            if boundary >= namespaceBlocks, boundaryOffset <= boundary {
+              if boundary % enhanced != 0 || boundaryOffset % enhanced != 0 {
+                enhanced = min(enhanced, boundary)
+                while enhanced > 1,
+                  boundary % enhanced != 0 || boundaryOffset % enhanced != 0
+                { enhanced -= 1 }
+              }
+            } else {
+              enhanced = 0
+            }
+          }
+          unit = max(unit, enhanced)
+        }
+      }
+    }
+    let atomicUnit = UInt32(unit)
     guard (9...12).contains(shift), format & 65535 == 0,
       let limits = BlockLimits(
         capacity: blocks, blockBytes: 1 << shift, maxVectors: pages.lists.isEmpty ? 2 : 513,
         flush: true, fua: true,
         discard: maxDiscard != 0, zero: writeZeroes,
-        readOnly: (io.load(pages.scratch + 96) >> 24) & 1 != 0)
+        readOnly: (io.load(pages.scratch + 96) >> 24) & 1 != 0,
+        atomicUnit: atomicUnit)
     else { throw NVMeError.configuration }
     // One controller page holds 2^(12 - shift) logical blocks; NLB's
     // sixteen bits cap every command at 65536 blocks regardless of WZSL.
@@ -255,7 +293,7 @@ public struct NVMeController: ~Copyable {
     let opcode: UInt8
     switch r.op {
     case .read: opcode = 2
-    case .write, .fua: opcode = 1
+    case .write, .fua, .atomic: opcode = 1
     case .flush: opcode = 0
     case .zero: opcode = 8
     case .discard: opcode = 9
@@ -264,7 +302,7 @@ public struct NVMeController: ~Copyable {
     var cmd = Command(opcode)
     var payload = PrivatePayload.none
     cmd.ns = namespace
-    if r.op == .read || r.op == .write || r.op == .fua {
+    if r.op == .read || r.op == .write || r.op == .fua || r.op == .atomic {
       let listBytes = UInt64(r.payload.vectors) * 16
       guard r.blocks <= maxTransferBytes / UInt64(limits.blockBytes),
         pages.disjoint(r.payload.list, listBytes),

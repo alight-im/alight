@@ -13,11 +13,11 @@ public enum ChannelCallOutcome {
 
 /// Kernel boundary for Channel.call. The implementation resolves the channel
 /// and completion port, validates the transferred handles against the
-/// caller's table, enforces the queue's message and handle caps, writes the
+/// caller's table, enforces the queue's occupancy caps, writes the
 /// transaction into the channel and owns the reply matching: the completion
 /// fires when a reply with the request's transaction id arrives, the
 /// deadline passes, or the peer closes. The provider validates the wire
-/// shape and the user ranges only.
+/// shape, message dimensions, handle-array alignment and user ranges only.
 public protocol ChannelCallContext {
   var userRange: Range<UInt64> { get }
   /// §9.3.2 ordering: resolve the channel (Write) and the completion port
@@ -67,12 +67,21 @@ public struct ChannelCallCalls<C: ChannelCallContext>: CallProvider {
     let requestHandleCount = unsafe words[4]
     let responseCount = unsafe words[6]
     let responseHandleCapacity = unsafe words[8]
-    guard requestCount >= 24, requestHandleCount <= UInt64(UInt32.max),
-      responseHandleCapacity <= UInt64(UInt32.max),
+    let requestHandlesAddress = unsafe words[3]
+    let responseHandlesAddress = unsafe words[7]
+    // These are the same operand limits the ring parameter block and the
+    // IPC providers enforce: a request is one channel message, nonempty
+    // handle arrays are indexed as u64 words, and an output capacity must be
+    // kernel-indexable. Empty arrays perform no access, so their addresses
+    // are never examined.
+    guard (24...65_536).contains(requestCount), requestHandleCount <= 64,
+      responseCount <= UInt64(Int.max), responseHandleCapacity <= UInt64(UInt32.max),
+      requestHandleCount == 0 || requestHandlesAddress & 7 == 0,
+      responseHandleCapacity == 0 || responseHandlesAddress & 7 == 0,
       unsafe userBufferInRange(words[1], requestCount, context.userRange.lowerBound, context.userRange.upperBound),
-      unsafe userBufferInRange(words[3], requestHandleCount &* 8, context.userRange.lowerBound, context.userRange.upperBound),
+      userBufferInRange(requestHandlesAddress, requestHandleCount &* 8, context.userRange.lowerBound, context.userRange.upperBound),
       unsafe userBufferInRange(words[5], responseCount, context.userRange.lowerBound, context.userRange.upperBound),
-      unsafe userBufferInRange(words[7], responseHandleCapacity &* 8, context.userRange.lowerBound, context.userRange.upperBound)
+      userBufferInRange(responseHandlesAddress, responseHandleCapacity &* 8, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     switch unsafe context.call(
       channel: words[0], request: words[1], requestCount: requestCount,

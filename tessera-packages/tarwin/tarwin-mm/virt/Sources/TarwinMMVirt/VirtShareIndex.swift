@@ -46,6 +46,10 @@ public struct VirtShareEntry: Equatable, Sendable {
 public struct VirtShareIndexState {
   public fileprivate(set) var freeHead = -1
   public fileprivate(set) var activeCount = 0
+  /// Backing-chain nodes inspected by the most recent revocation-target
+  /// collection. This is diagnostic scale evidence for bounded collection;
+  /// completion proofs must not move this counter.
+  public fileprivate(set) var lastRevocationTargetProbeCount = 0
   public init() {}
 }
 
@@ -191,6 +195,13 @@ public struct VirtShareIndex: ~Copyable {
     var probes = 0
     _ = exactSlot(identity, consumer: consumer, virtualAddress: virtualAddress, probes: &probes)
     return probes
+  }
+
+  /// Backing-chain nodes inspected by the most recent revocation-target
+  /// collection. Completion proofs use the handoff ledger's exact scoped
+  /// counts and therefore leave this evidence untouched.
+  public borrowing func revocationTargetProbeCount() -> Int {
+    state.pointee.lastRevocationTargetProbeCount
   }
 
   /// Whether one exact relation can be represented without mutating the
@@ -364,28 +375,15 @@ public struct VirtShareIndex: ~Copyable {
     return count
   }
 
-  /// Visit the consumers revocation must cover for one backing page.
+  /// Visit the consumers revocation must cover for one backing page. This is
+  /// the unbounded diagnostic/enumeration form of the same exact-chain walk;
+  /// memory-owner revocation uses the bounded form below.
   public borrowing func forEachRevocationTarget(
     _ identity: VirtBackingIdentity, scope: VirtRevocationScope,
     _ visit: (VirtShareEntry) -> Void
   ) -> Int {
-    guard scope != .none else { return 0 }
-    var count = 0
-    _ = forEachBacking(identity) { entry in
-      let selected =
-        switch scope {
-        case .none: false
-        case .allConsumers: true
-        case .writableConsumers: entry.writePublished
-        case .executeConsumers: entry.executePublished
-        case .writableOrExecuteConsumers: entry.writePublished || entry.executePublished
-        }
-      if selected {
-        count += 1
-        visit(entry)
-      }
-    }
-    return count
+    forEachRevocationTargetBatch(
+      identity, scope: scope, maximum: Int.max, visit)
   }
 
   /// Visit at most `maximum` revocation targets of one backing page, stopping
@@ -398,6 +396,7 @@ public struct VirtShareIndex: ~Copyable {
     _ identity: VirtBackingIdentity, scope: VirtRevocationScope, maximum: Int,
     _ visit: (VirtShareEntry) -> Void
   ) -> Int {
+    state.pointee.lastRevocationTargetProbeCount = 0
     guard scope != .none, maximum > 0, let bucket = backingBucket(identity) else { return 0 }
     var count = 0
     var slot = records[bucket].backingBucketHead
@@ -421,6 +420,7 @@ public struct VirtShareIndex: ~Copyable {
       }
       slot = records[slot].backingNext
     }
+    state.pointee.lastRevocationTargetProbeCount = seen
     return count
   }
 

@@ -1,6 +1,7 @@
 #if canImport(Metal)
 import Darwin
 import HostedMetalGPU
+import IOSurface
 import Metal
 import TarwinGPU
 import TvGpuGuest
@@ -9,6 +10,7 @@ import XCTest
 @MainActor
 private final class ScaleAccounting: HostedGPUAccounting {
   private(set) var charged: UInt64 = 0
+  var releases = true
 
   func charge(_ allocation: inout GpuAllocation, client: UInt64) -> Bool {
     charged += allocation.bytes
@@ -16,7 +18,7 @@ private final class ScaleAccounting: HostedGPUAccounting {
   }
 
   func release(_ allocation: inout GpuAllocation, client: UInt64) -> Bool {
-    guard allocation.bytes <= charged else { return false }
+    guard releases, allocation.bytes <= charged else { return false }
     charged -= allocation.bytes
     return true
   }
@@ -209,6 +211,130 @@ final class HostedMetalGPUScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThanOrEqual(
       large, small * 3,
       "read-source rejection cost grew from \(small) to \(large) ns as idle surfaces increased")
+    XCTAssertLessThan(large, 2_000)
+  }
+
+  @MainActor
+  func testDuplicateImportRejectionCostDoesNotScanLiveImports() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = ScaleAccounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
+    var handles: [HostedImportedSurface] = []
+    var firstBacking: IOSurface?
+    defer {
+      for handle in handles { XCTAssertTrue(gpu.retireSurface(handle)) }
+    }
+
+    func measureDuplicateRejections(of backing: IOSurface) -> Double {
+      let iterations = 1_000
+      var best = UInt64.max
+      for _ in 0..<9 {
+        var rejections = 0
+        let start = Self.nanoseconds()
+        for _ in 0..<iterations {
+          if gpu.importSurface(
+            backing, client: 3, context: 4, compositor: 7, epoch: 1, surface: 10_000) == nil
+          {
+            rejections += 1
+          }
+        }
+        let end = Self.nanoseconds()
+        XCTAssertEqual(rejections, iterations)
+        best = min(best, end - start)
+      }
+      return Double(best) / Double(iterations)
+    }
+
+    let counts = [16, 64, 256]
+    var measurements: [Int: Double] = [:]
+    for count in counts {
+      while handles.count < count {
+        let surface = UInt64(handles.count + 1)
+        guard let backing = IOSurface(properties: [
+          .width: 1, .height: 1, .bytesPerElement: 4, .pixelFormat: 0x42475241,
+        ]), let handle = gpu.importSurface(
+          backing, client: 3, context: 4, compositor: 7, epoch: 1, surface: surface)
+        else {
+          XCTFail("could not import benchmark surface \(surface)")
+          return
+        }
+        if firstBacking == nil { firstBacking = backing }
+        handles.append(handle)
+      }
+      measurements[count] = measureDuplicateRejections(of: try XCTUnwrap(firstBacking))
+    }
+
+    let small = try XCTUnwrap(measurements[16])
+    let middle = try XCTUnwrap(measurements[64])
+    let large = try XCTUnwrap(measurements[256])
+    print(
+      "duplicate import rejection: \(small) ns at 16 live imports, "
+        + "\(middle) ns at 64, \(large) ns at 256")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "duplicate import rejection cost grew from \(small) to \(large) ns as live imports increased")
+    XCTAssertLessThan(large, 2_000)
+  }
+
+  @MainActor
+  func testRetirementRejectionCostDoesNotScanOutputs() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = ScaleAccounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
+    let fence = ScaleFence()
+    guard case .some = gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 1, surface: 1,
+      width: 1, height: 1, fence: fence)
+    else {
+      XCTFail("could not register retirement benchmark surface")
+      return
+    }
+    accounting.releases = false
+    XCTAssertFalse(gpu.retireSurface(client: 3, context: 4, surface: 1, epoch: 1))
+    var outputCount = 0
+
+    func measureRejectedRetirements() -> Double {
+      let iterations = 1_000
+      var best = UInt64.max
+      for _ in 0..<9 {
+        var rejections = 0
+        let start = Self.nanoseconds()
+        for _ in 0..<iterations {
+          if !gpu.retireSurface(client: 3, context: 4, surface: 1, epoch: 1) { rejections += 1 }
+        }
+        let end = Self.nanoseconds()
+        XCTAssertEqual(rejections, iterations)
+        best = min(best, end - start)
+      }
+      return Double(best) / Double(iterations)
+    }
+
+    let counts = [16, 64, 256]
+    var measurements: [Int: Double] = [:]
+    for count in counts {
+      while outputCount < count {
+        outputCount += 1
+        let mode = try XCTUnwrap(
+          HostedOutputMode(
+            output: UInt64(outputCount), generation: 1, width: 1, height: 1, scale: 1,
+            refreshHz: 60))
+        XCTAssertTrue(gpu.configure(mode, compositor: 7))
+      }
+      measurements[count] = measureRejectedRetirements()
+    }
+    accounting.releases = true
+    XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: 1, epoch: 1))
+    XCTAssertEqual(accounting.charged, 0)
+
+    let small = try XCTUnwrap(measurements[16])
+    let middle = try XCTUnwrap(measurements[64])
+    let large = try XCTUnwrap(measurements[256])
+    print(
+      "retirement rejection: \(small) ns at 16 outputs, "
+        + "\(middle) ns at 64, \(large) ns at 256")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "retirement rejection cost grew from \(small) to \(large) ns as outputs increased")
     XCTAssertLessThan(large, 2_000)
   }
 

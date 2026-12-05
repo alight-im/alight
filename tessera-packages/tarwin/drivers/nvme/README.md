@@ -24,8 +24,18 @@ refused. Terminal evidence in any queue (a malformed completion or a
 timeout) still ends the whole controller: the queues share one device epoch
 and one reset boundary.
 
-Submit snapshots of Tarwin A.4 block records. Read, write, FUA write and flush
-are supported; FUA sets the command bit and is never downgraded to a write.
+Submit snapshots of Tarwin A.4 block records. Read, write, FUA write, atomic
+write and flush are supported; FUA sets the command bit and is never downgraded
+to a write. NVMe has no distinct atomic-write opcode: an atomic request is a
+write whose exact aligned length the namespace guarantees to write atomically.
+Controller AWUPF is the cross-namespace power-fail floor and remains valid
+even across namespace atomic boundaries. When NSABP is set, nonzero zero-based
+NAWUPF may raise that floor; zero NAWUPF means the controller value. A larger
+namespace unit is exposed only when the exact aligned length can never straddle
+its power-fail boundary: it must divide both the boundary size and offset
+phase. Malformed or incompatible namespace values fall back to the controller
+floor, clamped to the media size. A request of any other length or alignment
+is refused before its vector grant is read.
 Write Zeroes is enabled by the Identify Controller ONCS Write Zeroes bit,
 or by a nonzero WZSL hard limit when that bit is clear. It takes no data grant
 and leaves Deallocate clear. Without NVM command-set-specific limits, one

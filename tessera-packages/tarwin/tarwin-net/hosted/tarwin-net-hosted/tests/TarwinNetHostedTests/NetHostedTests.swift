@@ -32,6 +32,75 @@ final class NetHostedTests: XCTestCase {
     XCTAssertTrue(mapped.unmapped.family == .v4)
   }
 
+  func testScopedIPv6AddressesAreNumericAndExact() {
+    let scoped = NetAddress("fe80::1%3", port: 443)!
+    XCTAssertEqual(scoped.zone, 3)
+    XCTAssertEqual(scoped.description, "[fe80::1%3]:443")
+    XCTAssertEqual(NetAddress("fe80::1%3", port: 443), scoped)
+    XCTAssertNil(NetAddress("fe80::1%lo0", port: 443), "interface names are lookups, not numeric addresses")
+    XCTAssertNil(NetAddress("fe80::1%4294967296", port: 443))
+    XCTAssertNil(NetAddress("127.0.0.1%1", port: 443))
+    XCTAssertNotEqual(scoped, NetAddress("fe80::1%4", port: 443))
+    XCTAssertTrue(NetPrefix("fe80::/10")!.contains(scoped))
+    XCTAssertTrue(NetPrefix("fe80::1%3/128")!.contains(scoped))
+    XCTAssertFalse(NetPrefix("fe80::1%4/128")!.contains(scoped))
+
+    var storage = sockaddr_storage()
+    withUnsafeMutableBytes(of: &storage) { destination in
+      scoped.withSockaddr { source, length in
+        destination.copyBytes(from: UnsafeRawBufferPointer(start: source, count: Int(length)))
+      }
+    }
+    XCTAssertEqual(withUnsafePointer(to: &storage) { NetAddress(storage: $0) }, scoped)
+  }
+
+  func testIPv6LoopbackTcpAndUdp() throws {
+    let n = net()
+    let listener = try n.listen(app: "app", on: .loopback(.v6))
+    let port = try XCTUnwrap(listener.local?.port)
+    let client = try n.connect(app: "app", to: .loopback(.v6, port: port))
+    wait(listener.fd)
+    let server = try listener.accept()
+    XCTAssertEqual(server.family, .v6)
+    XCTAssertTrue(server.remote?.isLoopback == true)
+    wait(client.fd, write: true)
+    XCTAssertEqual(client.connectResult(), .some(nil))
+    XCTAssertEqual(Array("v6".utf8).withUnsafeBytes { client.send($0) }, .bytes(2))
+    wait(server.fd)
+    var tcp = [UInt8](repeating: 0, count: 4)
+    XCTAssertEqual(tcp.withUnsafeMutableBytes { server.receive(into: $0) }, .bytes(2))
+
+    let a = try n.datagram(app: "app", on: .loopback(.v6))
+    let b = try n.datagram(app: "app", on: .loopback(.v6))
+    let bAddress = try XCTUnwrap(b.local)
+    XCTAssertEqual(try Array("u6".utf8).withUnsafeBytes { try a.sendDatagram($0, to: bAddress) }, .bytes(2))
+    wait(b.fd)
+    var udp = [UInt8](repeating: 0, count: 4)
+    let received = try udp.withUnsafeMutableBytes { try b.receiveDatagram(into: $0) }
+    XCTAssertEqual(received?.0, 2)
+    XCTAssertEqual(received?.1.family, .v6)
+  }
+
+  func testMappedIPv4UsesTheIPv4Transport() throws {
+    let n = net()
+    let listener = try n.listen(app: "app", on: .loopback(.v4))
+    let port = try XCTUnwrap(listener.local?.port)
+    let mapped = NetAddress("::ffff:127.0.0.1", port: port)!
+    let client = try n.connect(app: "app", to: mapped)
+    XCTAssertEqual(client.family, .v4)
+    XCTAssertEqual(client.remote?.family, .v4)
+    wait(listener.fd)
+    let server = try listener.accept()
+    XCTAssertEqual(server.family, .v4)
+    wait(client.fd, write: true)
+    XCTAssertEqual(client.connectResult(), .some(nil))
+
+    let v6 = try n.datagram(app: "app", on: .loopback(.v6))
+    XCTAssertThrowsError(
+      try Array("x".utf8).withUnsafeBytes { try v6.sendDatagram($0, to: mapped) }
+    ) { XCTAssertEqual($0 as? NetError, .host(EAFNOSUPPORT)) }
+  }
+
   func testPolicyOrderAndEntitlements() {
     let p = NetPolicy(rules: [
       NetRule(.deny, app: "app", prefix: NetPrefix("192.168.0.0/16")),

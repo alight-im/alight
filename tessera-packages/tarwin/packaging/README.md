@@ -153,9 +153,11 @@ The train payload alone is not bootable recovery media. tarboot also opens
 recovery volume; those are a separately signed recovery boot set, not objects
 copied from the A/B train. `bootmedia` authenticates that supplied pair under
 the same enrolled roots, revocation state, trust policy, driver inventory and
-security floor as the train package, admits it only when its signed boot
-configuration selects the recovery path (slot 2), and then stages it beside
-the authenticated whole-image train. `bootmediacheck` performs the same
+security floor as the train package, requires the kernel image's own
+signature to verify under the same signer class as the boot-set archive,
+admits the pair only when its signed boot configuration selects the recovery
+path (slot 2), and then stages it beside the authenticated whole-image train.
+`bootmediacheck` performs the same
 authentication and checks the complete medium byte for byte.
 
 ```

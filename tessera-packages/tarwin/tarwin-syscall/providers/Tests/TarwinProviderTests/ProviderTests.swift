@@ -1662,7 +1662,7 @@ final class ProviderTests: XCTestCase {
   }
   func testChannelCallWirePreflightAndOutcomeMapping() {
     final class Context: ChannelCallContext {
-      let userRange: Range<UInt64> = 0x1000..<0x10000
+      var userRange: Range<UInt64> = 0x1000..<0x10000
       var preflightOutcome: ChannelCallOutcome? = nil
       var outcome: ChannelCallOutcome = .submitted
       var preflights = 0
@@ -1705,13 +1705,30 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.context.preflights, 3)
     XCTAssertTrue(calls.context.calls.isEmpty)
 
-    // Wire validation: header minimum, count widths, buffer ranges.
+    // Wire validation: the exact channel-message dimensions, handle-array
+    // alignment, kernel-indexable capacities and buffer ranges. The wide
+    // range makes the dimension checks observable instead of letting every
+    // large input fail only because it does not fit the small test range.
     var bad = good; bad[2] = 23
     XCTAssertEqual(invoke(bad).code, 1)
-    bad = good; bad[4] = UInt64(UInt32.max) + 1
+    calls.context.userRange = 0..<UInt64.max
+    bad = good; bad[2] = 65_537
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[2] = 65_536
+    XCTAssertEqual(invoke(bad).status, 0)
+    calls.context.calls.removeAll()
+    bad = good; bad[4] = 65
     XCTAssertEqual(invoke(bad).code, 1)
     bad = good; bad[8] = UInt64(UInt32.max) + 1
     XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[6] = UInt64(Int.max) + 1
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[3] += 1
+    XCTAssertEqual(invoke(bad).code, 1)
+    bad = good; bad[7] += 1
+    XCTAssertEqual(invoke(bad).code, 1)
+    XCTAssertTrue(calls.context.calls.isEmpty)
+    calls.context.userRange = 0x1000..<0x10000
     bad = good; bad[1] = 0x800
     XCTAssertEqual(invoke(bad).code, 1)
     bad = good; bad[1] = 0xFFF0
@@ -1741,8 +1758,9 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(got.10, 22)
     XCTAssertEqual(got.11, 33)
 
-    // Zero handle arrays are valid at any pointer.
-    var bare = good; bare[3] = 0; bare[4] = 0; bare[7] = 0; bare[8] = 0
+    // Empty handle arrays perform no access, so even an otherwise misaligned
+    // address is never examined.
+    var bare = good; bare[3] = 1; bare[4] = 0; bare[7] = 1; bare[8] = 0
     XCTAssertEqual(invoke(bare).status, 0)
 
     // Boundary failure mapping.

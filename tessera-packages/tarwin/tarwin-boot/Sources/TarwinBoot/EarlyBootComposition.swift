@@ -26,6 +26,20 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// than the one whose processors were published.
   case capabilityPopulationMismatch(publishedProcessors: Int, capabilityPopulation: Int)
   case capabilityEvidence(ProcessorCapabilityReductionFailure)
+  /// A UEFI handoff must admit its runtime services before the memory
+  /// inventory transition. Raw firmware with no system-table root does not
+  /// use this phase at all.
+  case runtimeServicesNotAdmitted
+  /// Runtime-service admission was requested on a handoff whose UEFI
+  /// system-table root is absent. Absence is exact machine evidence, not a
+  /// service table to validate.
+  case runtimeServicesAbsentInHandoff
+  /// The complete runtime-services artifact already exists. Re-validation
+  /// cannot replace it because the boot's authority is the first validated
+  /// table, not whichever bytes a later caller pins.
+  case runtimeServicesAlreadyAdmitted
+  /// The unchanged failure evidence of total UEFI table validation.
+  case runtimeServicesAdmission(UEFIRuntimeServicesFailure)
 }
 
 /// The kernel's early-boot composition: the one machine-reaching sequence
@@ -33,11 +47,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
 ///
 /// Each transition both drives the IM-044 ordering evidence and threads the
 /// real artifacts of the boot through it: the admitted boot information
-/// block, the physical memory inventory's usable-memory total computed from
-/// the same pinned map bytes admission validated, the all-or-nothing CPU
-/// publication of the firmware inventory, the completed machine-wide
-/// capability reduction and finally the heap layout whose sizing derives
-/// from the admitted inventory rather than from any caller assertion.
+/// block, the checksum-valid UEFI runtime services of a UEFI boot, the
+/// physical memory inventory's usable-memory total computed from the same
+/// pinned map bytes admission validated, the all-or-nothing CPU publication
+/// of the firmware inventory, the completed machine-wide capability
+/// reduction and finally the heap layout whose sizing derives from the
+/// admitted inventory rather than from any caller assertion.
 ///
 /// Phase preconditions are gated on the composition's own artifact evidence
 /// before any work, so a refused transition changes no state; the ordering
@@ -50,6 +65,10 @@ public struct EarlyBootComposition {
   /// The admitted boot information block, present from the moment the
   /// structural handoff is admitted.
   public private(set) var bootInfo: BootInfo?
+  /// The validated UEFI runtime services of a UEFI boot, present only after
+  /// their complete table chain has been admitted inside pinned firmware
+  /// memory. Raw firmware boots carry no such object.
+  public private(set) var runtimeServices: UEFIRuntimeServiceTable?
   /// Total bytes of usable (kind 0) memory in the admitted inventory.
   public private(set) var usableMemoryBytes: UInt64?
   /// The number of processors publication wrote in immutable firmware order.
@@ -84,6 +103,28 @@ public struct EarlyBootComposition {
     }
   }
 
+  /// Admit the runtime services of a UEFI handoff before any post-handoff
+  /// machine transition. The system-table address is never caller-supplied:
+  /// it is the root the immutable boot information block carried, so a
+  /// substituted table is validation failure rather than a second opinion.
+  /// `source` is stable caller-pinned memory indexed by physical address.
+  /// Validation is total and changes no composition state until it succeeds.
+  @_semantics("tarwin.context.any")
+  public mutating func admitUEFIRuntimeServices<S: ByteSource>(
+    _ source: S
+  ) -> Result<UEFIRuntimeServiceTable, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.uefiTable != 0 else { return .failure(.runtimeServicesAbsentInHandoff) }
+    guard runtimeServices == nil else { return .failure(.runtimeServicesAlreadyAdmitted) }
+    switch TarwinBoot.admitUEFIRuntimeServices(source, systemTable: info.uefiTable) {
+    case .failure(let failure):
+      return .failure(.runtimeServicesAdmission(failure))
+    case .success(let table):
+      runtimeServices = table
+      return .success(table)
+    }
+  }
+
   /// Establish the physical memory inventory from the same pinned map bytes
   /// admission validated, computing the machine's usable-memory total from
   /// the kind-0 descriptors. The sum is checked arithmetic: an overflowing
@@ -96,6 +137,9 @@ public struct EarlyBootComposition {
       return .failure(.ordering(.memoryInventoryAlreadyEstablished))
     }
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    if info.uefiTable != 0 && runtimeServices == nil {
+      return .failure(.runtimeServicesNotAdmitted)
+    }
     guard info.mapAddress == mapAddress else {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))

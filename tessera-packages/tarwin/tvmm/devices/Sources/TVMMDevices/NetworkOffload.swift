@@ -7,6 +7,111 @@ enum VirtioNetworkOffload {
   /// greatest length behind its Ethernet header.
   static let largeLimit = 14 + 65_535
 
+  /// The exact Ethernet/IP/TCP header shape a transmit segmentation request
+  /// names. `headerBytes` ends at the first payload byte. Length fields are
+  /// deliberately not enforced for a superframe: segmentation metadata, not
+  /// the prototype packet's own IP length field, decides its wire meaning.
+  struct TransmitLayout: Equatable, Sendable {
+    var networkStart: Int
+    var transportStart: Int
+    var transportHeaderBytes: Int
+    var ipVersion: UInt8
+    var headerBytes: Int { transportStart + transportHeaderBytes }
+  }
+
+  private static func optionalWord16(_ frame: [UInt8], _ at: Int) -> UInt16? {
+    guard at >= 0, at + 1 < frame.count else { return nil }
+    return UInt16(frame[at]) << 8 | UInt16(frame[at + 1])
+  }
+
+  /// Locate TCP in one Ethernet/IPv4/IPv6 frame. VLAN and provider tags move
+  /// the network header by their own bytes; length-encoded IPv6 extension
+  /// headers are walked. Fragmented, encrypted or indeterminate shapes have
+  /// no one transport header the device may segment around.
+  static func transmitLayout(_ frame: [UInt8]) -> TransmitLayout? {
+    guard frame.count >= 14, var type = optionalWord16(frame, 12) else { return nil }
+    var network = 14
+    while type == 0x8100 || type == 0x88a8 || type == 0x9100 {
+      guard let encapsulated = optionalWord16(frame, network + 2) else { return nil }
+      type = encapsulated
+      network += 4
+    }
+
+    let transport: Int
+    let version: UInt8
+    if type == 0x0800 {
+      guard network + 20 <= frame.count, frame[network] >> 4 == 4,
+        let fragment = optionalWord16(frame, network + 6), frame[network + 9] == 6
+      else { return nil }
+      let internet = Int(frame[network] & 15) * 4
+      guard internet >= 20, network + internet <= frame.count,
+        fragment & 0x3fff == 0
+      else { return nil }
+      transport = network + internet
+      version = 4
+    } else if type == 0x86dd {
+      guard network + 40 <= frame.count, frame[network] >> 4 == 6 else { return nil }
+      var next = frame[network + 6]
+      var cursor = network + 40
+      // Hop-by-hop, routing, destination options, mobility, HIP and Shim6
+      // encode length in eight-byte units after the first eight. AH uses
+      // 32-bit words minus two. A fragment header ends the exact-transport
+      // shape; ESP and unknown headers hide what follows.
+      while next == 0 || next == 43 || next == 44 || next == 51 || next == 60
+        || next == 135 || next == 139 || next == 140
+      {
+        if next == 44 { return nil }
+        guard cursor + 2 <= frame.count else { return nil }
+        let following = frame[cursor]
+        let encodedLength = frame[cursor + 1]
+        let length = next == 51
+          ? (Int(encodedLength) + 2) * 4
+          : (Int(encodedLength) + 1) * 8
+        guard length >= 8, cursor + length <= frame.count else { return nil }
+        next = following
+        cursor += length
+      }
+      guard next == 6 else { return nil }
+      transport = cursor
+      version = 6
+    } else {
+      return nil
+    }
+
+    guard transport + 20 <= frame.count else { return nil }
+    let tcpHeader = Int(frame[transport + 12] >> 4) * 4
+    guard tcpHeader >= 20, transport + tcpHeader <= frame.count else { return nil }
+    return TransmitLayout(
+      networkStart: network, transportStart: transport,
+      transportHeaderBytes: tcpHeader, ipVersion: version)
+  }
+
+  /// Validate a TCP segmentation request against the packet's own parsed
+  /// layout and the negotiated host offload features. The result is the exact
+  /// replicated header length; the supplied hdr_len field is only a hint
+  /// unless VIRTIO_NET_F_GUEST_HDRLEN was negotiated, so correct operation
+  /// never relies on it.
+  static func transmitSegmentationHeaderLength(
+    frame: [UInt8], gsoType: UInt8, checksumStart: UInt16, checksumOffset: UInt16,
+    acceptedFeatures: UInt64
+  ) -> UInt16? {
+    let base = gsoType & 0x7f
+    guard base == 1 || base == 4 else { return nil }  // TCPV4/TCPV6
+    if gsoType & 0x80 != 0,
+      acceptedFeatures & VirtioNetworkFeature.hostEcn == 0
+    { return nil }
+    guard acceptedFeatures & VirtioNetworkFeature.checksum != 0 else { return nil }
+    let needed = base == 1
+      ? VirtioNetworkFeature.hostTso4 : VirtioNetworkFeature.hostTso6
+    guard acceptedFeatures & needed != 0,
+      let layout = transmitLayout(frame),
+      layout.ipVersion == (base == 1 ? 4 : 6),
+      Int(checksumStart) == layout.transportStart, checksumOffset == 16,
+      frame.count > layout.headerBytes, layout.headerBytes <= Int(UInt16.max)
+    else { return nil }
+    return UInt16(layout.headerBytes)
+  }
+
   private static func sum(_ bytes: ArraySlice<UInt8>, _ initial: UInt32 = 0) -> UInt32 {
     var sum = UInt64(initial)
     var index = bytes.startIndex
