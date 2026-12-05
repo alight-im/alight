@@ -32,9 +32,10 @@ public enum RvMemoryFaultCause: UInt8, Equatable, Sendable {
 }
 
 public struct RvMemoryFault: Equatable, Sendable {
-  /// The faulting virtual address, stval as the hart wrote it. The port
-  /// never turns pointer masking on (senvcfg.PMM stays zero), so no bit of
-  /// it was ignored by translation.
+  /// The faulting virtual address, stval as the hart wrote it. Every hart
+  /// entry force-clears and proves senvcfg.PMM zero before user execution can
+  /// be published, so it is the architectural effective address with no bit
+  /// removed by pointer masking.
   public let address: UInt64
   public let access: RvMemoryFaultAccess
   public let origin: RvMemoryFaultOrigin

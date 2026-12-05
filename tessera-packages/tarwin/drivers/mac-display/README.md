@@ -28,9 +28,13 @@ The view returned by `makeView()` accepts first responder and first mouse. When
 it enters a window it enables mouse-moved events there and claims first
 responder unless an embedded host control already owns it. The view forwards
 keyboard (including key equivalents), button, motion, wheel, gesture,
-Force Touch pressure, tablet and mouse-cancellation events through
-`MacDisplayOutput.inputHandler`, with each location converted into the output
-view's own coordinate system and paired with that view's extent. Focus is true
+Force Touch pressure, tablet, mouse-cancellation and indirect touch lifecycle
+events through `MacDisplayOutput.inputHandler`, with each location converted
+into the output view's own coordinate system and paired with that view's
+extent. The scanout view explicitly allows indirect touch types and requests
+resting touches, since AppKit otherwise defaults modern views away from this
+delivery. Raw `NSTouch` positions remain touch-surface-relative inside the HID
+translator rather than being reinterpreted as direct scanout positions. Focus is true
 only while the output view is first responder of a key window; stopping the
 output always resigns input focus. These are trusted host hooks, not client
 authority.

@@ -354,7 +354,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
               archive: KernelPhysicalAllocation(base: 8 * page, length: archiveLength),
               kernel: KernelPhysicalAllocation(base: kernelBase, length: 0x3000))
           else {
-            Issue.record("expected measured handoff publication")
+            Issue.record("expected measured handoff publication; events=\(events)")
             return
           }
 
@@ -561,7 +561,7 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
             archive: KernelPhysicalAllocation(base: 8 * page, length: archiveLength),
             kernel: KernelPhysicalAllocation(base: kernelBase, length: 0x3000))
           else {
-            Issue.record("expected measured handoff publication")
+            Issue.record("expected measured handoff publication; events=\(events)")
             return
           }
 

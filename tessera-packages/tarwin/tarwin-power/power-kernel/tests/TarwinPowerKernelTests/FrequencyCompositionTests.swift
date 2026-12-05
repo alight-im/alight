@@ -264,6 +264,60 @@ final class FrequencyCompositionTests: XCTestCase {
     XCTAssertEqual(fixture.access.enforcements[0], decision)
   }
 
+  func testAcceptedFrequencyWritesReachTheEnergyBoundaryOnTheirOwnCPU() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture())
+    var boundaries: [Int] = []
+
+    let application = fixture.composition.programThermalFrequency(
+      cluster: 0, evaluation: evaluation(.nominal), now: 80,
+      frequencyChanged: { boundaries.append($0) }
+    ) { governor, programMaximum in
+      ThermalClusterPressure.program(
+        evaluation: evaluation(.nominal), governor: &governor, programMaximum: programMaximum)
+    }
+
+    XCTAssertNotNil(application)
+    XCTAssertEqual(boundaries, [0], "the synchronous write is CPU 0's frequency boundary")
+    XCTAssertEqual(
+      fixture.composition.applyPendingFrequency(cpu: 1) { boundaries.append($0) }, .applied)
+    XCTAssertEqual(boundaries, [0, 1], "the remote CPU crosses the boundary only when its register accepts")
+    XCTAssertEqual(
+      fixture.composition.applyPendingFrequency(cpu: 1) { boundaries.append($0) }, .current)
+    XCTAssertEqual(boundaries, [0, 1], "already-current hardware is not a frequency change")
+  }
+
+  func testRefusedAndRemoteOnlyRequestsDoNotCrossTheCallingCPUsEnergyBoundary() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture(cpuCount: 3))
+    var boundaries: [Int] = []
+
+    fixture.port.refusing = [0]
+    let refused = fixture.composition.frequencyCeiling(
+      cluster: 0, hertz: 1_700_000_000, now: 90,
+      frequencyChanged: { boundaries.append($0) }
+    ) { governor, ceiling, programMaximum in
+      governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(refused, .actuatorRefused)
+    XCTAssertEqual(boundaries, [], "a refused register write is not a frequency change")
+
+    fixture.port.refusing = []
+    fixture.cpus.current = 2
+    let result = fixture.composition.frequencyCeiling(
+      cluster: 0, hertz: 1_700_000_000, now: 100,
+      frequencyChanged: { boundaries.append($0) }
+    ) { governor, ceiling, programMaximum in
+      governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
+    }
+    XCTAssertEqual(result, .applied)
+    XCTAssertEqual(boundaries, [], "an undriven calling CPU only publishes the request")
+
+    XCTAssertEqual(
+      fixture.composition.applyPendingFrequency(cpu: 0) { boundaries.append($0) }, .applied)
+    XCTAssertEqual(
+      fixture.composition.applyPendingFrequency(cpu: 1) { boundaries.append($0) }, .applied)
+    XCTAssertEqual(boundaries, [0, 1])
+  }
+
   private func measurePolicyCeiling(cpuCount: Int) -> Double {
     guard let fixture = FrequencyFixture(cpuCount: cpuCount) else {
       XCTFail("the frequency fixture could not be built")

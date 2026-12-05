@@ -400,14 +400,44 @@ test "$(grep -c 'vmv[.]v[.]i v24, 0' "$root/Sources/TarwinArchRv64Asm/Entry.S")"
 # before eager state access; user enablement remains the frame's sstatus.
 test "$(grep -c 'li t5, 0x6600' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
 # The boot-hart entry, the secondary-hart entry and the entry of a hart that
-# firmware restarts after a non-retentive idle state all turn control-flow
-# integrity on (the firmware request for supervisor mode, senvcfg LPE|SSE
-# for user mode) before any kernel code runs on the hart, per Tarwin §6.7:
-# the one sequence is expanded in each. tests/ControlFlowProbe executes it,
+# firmware restarts after a non-retentive idle state all establish Tarwin's
+# user environment (pointer masking off) and turn control-flow integrity on
+# (the firmware request for supervisor mode, senvcfg LPE|SSE for user mode)
+# before any kernel code runs on the hart, per Tarwin §6.7: the one sequence
+# is expanded in each. tests/ControlFlowProbe executes it,
 # and tests/FirmwareIdleProbe the resume entry's.
+test "$(grep -cx '    TARWIN_RV64_DISABLE_USER_POINTER_MASKING' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
 test "$(grep -cx '    TARWIN_RV64_ENABLE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
 test "$(grep -cx '    TARWIN_RV64_REQUIRE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
 test "$(grep -Ec 'csrs[[:space:]]+senvcfg' "$out/disassembly")" -ge 4
+# Pointer masking is not inherited firmware state: each of the three hart
+# entries clears both senvcfg.PMM bits and proves the WARL field accepted the
+# architecturally disabled value before control-flow admission or user entry.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+macro = text[text.index('.macro TARWIN_RV64_DISABLE_USER_POINTER_MASKING'):]
+macro = macro[:macro.index('.endm')]
+for line in (
+    'li t0, 0x300000000',
+    'csrc senvcfg, t0',
+    'csrr t1, senvcfg',
+    'and t1, t1, t0',
+    'bnez t1, tarwin_rv64_bad_boot',
+):
+    if line not in macro:
+        raise SystemExit('rv64 user pointer-mask disablement is incomplete: ' + line)
+for entry in (
+    'tarwin_rv64_kernel_entry:',
+    'tarwin_rv64_secondary_entry:',
+    'tarwin_rv64_suspend_resume_entry:',
+):
+    body = text[text.index(entry):]
+    disable = body.index('TARWIN_RV64_DISABLE_USER_POINTER_MASKING')
+    enable = body.index('TARWIN_RV64_ENABLE_SUPERVISOR_CFI')
+    if not disable < enable:
+        raise SystemExit(entry + ' does not disable user pointer masking before CFI admission')
+PY
 # Every entry proves both supervisor CFI mechanisms after requesting them,
 # and the trap observer is state-transparent even though its proof
 # deliberately raises a software-check exception.

@@ -299,6 +299,12 @@ final class OutputView: NSView {
     self.output = output
     super.init(frame: .zero)
     wantsLayer = true
+    // macOS otherwise defaults linked applications to direct-touch delivery;
+    // a scanout surface must opt in to indirect trackpad contacts. Resting
+    // contacts are deliberately delivered so the HID translator can preserve
+    // identity and slot continuity while a thumb is parked on the pad.
+    allowedTouchTypes = [.indirect]
+    wantsRestingTouches = true
   }
 
   required init?(coder: NSCoder) { nil }
@@ -479,6 +485,22 @@ final class OutputView: NSView {
 
   override func tabletProximity(with event: NSEvent) {
     if !forward(event) { super.tabletProximity(with: event) }
+  }
+
+  override func touchesBegan(with event: NSEvent) {
+    if !forward(event) { super.touchesBegan(with: event) }
+  }
+
+  override func touchesMoved(with event: NSEvent) {
+    if !forward(event) { super.touchesMoved(with: event) }
+  }
+
+  override func touchesEnded(with event: NSEvent) {
+    if !forward(event) { super.touchesEnded(with: event) }
+  }
+
+  override func touchesCancelled(with event: NSEvent) {
+    if !forward(event) { super.touchesCancelled(with: event) }
   }
 
   override func viewDidChangeBackingProperties() {

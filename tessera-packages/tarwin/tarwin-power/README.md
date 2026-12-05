@@ -83,7 +83,9 @@ serialized book. It makes an `EnergyRunBook` over pinned, cache-line aligned
 memory and a ledger with `EnergyLedger(id:accounts:runs:counters:)`. Each CPU
 then accounts its own runs: `switchCPU` at dispatch and idle,
 `frequencyChanged` when its performance request is written, `settle` on its
-scheduler tick. A switch touches the CPU's own slot and the cells of the two
+scheduler tick. The frequency composition supplies that hook at the exact
+accepted register write, never at request publication or after a refusal.
+A switch touches the CPU's own slot and the cells of the two
 processes involved, with atomic additions and no lock. The ledger takes what
 the cells hold when an account is sampled or closed, so a sample holds
 everything up to each CPU's last boundary, and a closed process's summary is
@@ -95,7 +97,8 @@ closed account charges nothing. Driver reports still go through the ledger.
 in `beginCPUAccounting`, for the process of the charging thread. The
 composition supplies an `EnergyDispatchBinding` (Monotonic time, the thread's
 account, the CPU's frequency), calls `settleEnergy()` from the tick and
-`frequencyChanged()` after `ClusterFrequencyActuator.applyPending`.
+passes `frequencyChanged()` as the observer when `KernelFrequencyComposition`
+programs or applies a performance request.
 
 ### CPU energy model from firmware (§26.5, §12.7)
 
@@ -389,11 +392,16 @@ the actuator's certified control points, a thermal or policy maximum no
 point can satisfy refuses before a write, enforcement evidence is positive
 only when the exact rounded request has converged on every CPU that must
 write it without a current refusal, and scheduler enforcement enters through
-the same access boundary. `swift test --filter FrequencyCompositionTests`
-runs that behavior against the real actuator over a register model and
-measures the ceiling operation at 16 and 4,096 machine CPUs. No platform
-kernel composition pins this frequency composition with an x64 or rv64
-actuator yet. The rv64 port has written SBI CPPC registers through the probe
+the same access boundary. Its write-observing overloads are the
+energy-accounting boundary of §26.5: a synchronous request reports the
+calling CPU only after its register accepts, `applyPendingFrequency`
+reports each remote CPU only after its own register accepts, and neither a
+refusal nor an already-current register produces a boundary. `swift test
+--filter FrequencyCompositionTests` runs that behavior against the real
+actuator over a register model and measures the ceiling operation at 16 and
+4,096 machine CPUs. No platform kernel composition pins this frequency
+composition with an x64 or rv64 actuator yet. The rv64 port has written SBI
+CPPC registers through the probe
 above, whose firmware stand-in supplies the extension QEMU's firmware does
 not; the x64 port still has no machine register evidence because QEMU's CPUs
 have none of its request registers.

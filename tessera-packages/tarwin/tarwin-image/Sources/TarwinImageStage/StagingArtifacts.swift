@@ -75,7 +75,7 @@ private func stagedRequiredMember<S: ByteSource>(
     expectedBytes[index] = archive.byteAt(member.digestAt + UInt64(index))
   }
   let digestMatches = expectedBytes.withUnsafeBytes { expected in
-    bootMemberDigestMatches(
+    bootSetMemberDigestMatches(
       archive, offset: member.offset, length: member.size,
       expected: expected, scratch: &scratch)
   }

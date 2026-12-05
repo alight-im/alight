@@ -105,16 +105,17 @@ func verificationBootSet(
     #expect(streamed == buffered)
   }
 
-  /// A source with bulk extents uses them for every native-image member,
-  /// while the proof remains the same inventory and signature evidence.
-  @Test func bulkByteSourcesSupplyEveryNativeImageExtent() throws {
+  /// A source with bulk extents uses them for every member digest and every
+  /// native-image member, while the proof remains the same inventory and
+  /// signature evidence.
+  @Test func bulkByteSourcesSupplyMemberDigestsAndNativeImageExtents() throws {
     let fixture = try verificationBootSet()
     let source = BulkCountingArchiveBytes(bytes: fixture.archive)
     let streamed = try verifyBootSetArtifact(
       source, architecture: .aarch64, driverNames: [bootDriverPath])
     let buffered = try verifyBootSetArtifact(
       fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
-    #expect(streamed == buffered && source.extentCopies == 5)
+    #expect(streamed == buffered && source.extentCopies == 12)
   }
 
   /// Changing a member after packing is the exact member-digest refusal of

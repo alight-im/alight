@@ -131,6 +131,36 @@ final class InputBridgeTests: XCTestCase {
   }
 
   @MainActor
+  func testTouchResponderEventsReachScanoutInputHandler() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let output = try XCTUnwrap(
+      MacDisplayOutput(id: 23, device: device, transport: InputTransportProbe()))
+    let view = try XCTUnwrap(output.makeView() as? OutputView)
+    XCTAssertTrue(view.allowedTouchTypes.contains(.indirect))
+    XCTAssertFalse(view.allowedTouchTypes.contains(.direct))
+    XCTAssertTrue(view.wantsRestingTouches)
+    var forwarded: [NSEvent] = []
+    output.inputHandler = { input in forwarded.append(input.event) }
+    defer {
+      output.inputHandler = nil
+      output.stop()
+    }
+    // AppKit refuses public construction of type-29 touch events (and NSTouch
+    // itself has no public initializer), so a constructible event object is the
+    // test double here. The responder plumbing under test forwards the object
+    // before any type-specific translation occurs.
+    let event = try XCTUnwrap(NSEvent.mouseEvent(
+      with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0,
+      windowNumber: 0, context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+    view.touchesBegan(with: event)
+    view.touchesMoved(with: event)
+    view.touchesEnded(with: event)
+    view.touchesCancelled(with: event)
+    XCTAssertEqual(forwarded.count, 4)
+    XCTAssertTrue(forwarded.allSatisfy { $0 === event })
+  }
+
+  @MainActor
   private func pump(timeout: TimeInterval, until condition: () -> Bool) -> Bool {
     let deadline = Date(timeIntervalSinceNow: timeout)
     let app = NSApplication.shared
