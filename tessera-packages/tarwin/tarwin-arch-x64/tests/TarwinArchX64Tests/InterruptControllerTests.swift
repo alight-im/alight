@@ -95,3 +95,66 @@ import Testing
   #expect(storage.load(fromByteOffset: 16, as: UInt64.self) == irte.low)
   #expect(storage.load(fromByteOffset: 24, as: UInt64.self) == irte.high)
 }
+
+@Test func ioapicWiredAdmissionAndRoutesCarryFirmwarePinFacts() {
+  guard let levelLow = X64IOAPICWiredInterrupt(
+    pin: 4, maximumPins: 24, polarity: .low, trigger: .level)
+  else {
+    Issue.record("wired interrupt")
+    return
+  }
+  #expect(X64IOAPICWiredInterrupt(pin: 24, maximumPins: 24, polarity: .low, trigger: .level) == nil)
+  guard let direct = X64IOAPICRoute.compatibilityDirect(
+    wired: levelLow, vector: 0x40, masked: true, destination: 3)
+  else {
+    Issue.record("direct route")
+    return
+  }
+  #expect(direct.low & 0xff == 0x40)
+  #expect(direct.low & (1 << 13) != 0)
+  #expect(direct.low & (1 << 15) != 0)
+  #expect(direct.low & (1 << 16) != 0)
+  #expect(direct.high == 3 << 24)
+
+  let unmasked = direct.replacingMask(false)
+  #expect(!x64IOAPICRedirectionMasked(unmasked.low))
+  #expect(unmasked.low & ~(UInt32(1) << 16) == direct.low & ~(UInt32(1) << 16))
+  #expect(unmasked.high == direct.high)
+
+  let remapped = X64IOAPICRoute.remapped(
+    wired: levelLow, subhandle: 2, interruptRemappingIndex: 0x123, masked: false)
+  #expect(remapped.low & 0xff == 2)
+  #expect(remapped.low & (1 << 13) != 0)
+  #expect(remapped.low & (1 << 15) != 0)
+  #expect(!x64IOAPICRedirectionMasked(remapped.low))
+  #expect(remapped.high & (1 << 16) != 0)
+}
+
+@Test func ioapicRedirectionReadbackDistinguishesLiveStateFromProgrammedBits() {
+  let writtenLow = UInt32(0x0001_8040)
+  let writtenHigh = UInt32(0x0700_0000)
+  let liveOnly = writtenLow | (1 << 12) | (1 << 14)
+  #expect(x64IOAPICRedirectionProgrammed(
+    writtenLow: writtenLow, writtenHigh: writtenHigh,
+    readLow: liveOnly, readHigh: writtenHigh))
+  #expect(!x64IOAPICRedirectionProgrammed(
+    writtenLow: writtenLow, writtenHigh: writtenHigh,
+    readLow: writtenLow & ~UInt32(1 << 15), readHigh: writtenHigh))
+  #expect(!x64IOAPICRedirectionProgrammed(
+    writtenLow: writtenLow, writtenHigh: writtenHigh,
+    readLow: writtenLow ^ (1 << 16), readHigh: writtenHigh))
+  #expect(!x64IOAPICRedirectionProgrammed(
+    writtenLow: writtenLow, writtenHigh: writtenHigh,
+    readLow: writtenLow, readHigh: writtenHigh ^ 1))
+
+  let observed = X64IOAPICObservedRedirection(low: liveOnly, high: writtenHigh)
+  #expect(observed.masked)
+  #expect(observed.deliveryInProgress)
+  #expect(observed.remoteIRR)
+}
+
+@Test func ioapicEOIRegisterPresenceFollowsControllerVersionEvidence() {
+  #expect(x64IOAPICEOIRegisterImplemented(X64IOAPICVersion(rawValue: 0x20)))
+  #expect(x64IOAPICEOIRegisterImplemented(X64IOAPICVersion(rawValue: 0x21)))
+  #expect(!x64IOAPICEOIRegisterImplemented(X64IOAPICVersion(rawValue: 0x11)))
+}

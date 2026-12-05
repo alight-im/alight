@@ -161,15 +161,14 @@ private let machNullPort: mach_port_t = 0
 
 /// A Mach message received through `HostMachTransport`.
 ///
-/// The payload has been copied out of the receive buffer. A send-once reply
-/// right carried by the message is owned by `reply`; dropping the message
-/// without using it releases that right exactly once. Descriptor-bearing
-/// messages are outside this simple transport and are rejected before their
-/// payload is trusted.
+/// The inline payload has been copied out of the receive buffer. A send-once
+/// reply right carried by the message is owned by `reply`; dropping the
+/// message without using it releases that right exactly once. Port rights
+/// carried by a complex message are owned in descriptor order by `ports`.
 public struct HostMachMessage: Sendable {
   /// The sender-supplied message identifier.
   public let id: Int32
-  /// Bytes following the Mach header.
+  /// Inline bytes following any descriptors in the Mach message body.
   public let payload: [UInt8]
   /// The receive right through which the message arrived.
   public let destination: UInt32

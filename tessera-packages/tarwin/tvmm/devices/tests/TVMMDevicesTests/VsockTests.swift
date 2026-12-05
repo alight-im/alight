@@ -3,34 +3,48 @@ import XCTest
 
 private final class VsockBackend: VirtioVsockBackend, @unchecked Sendable {
   var packets: [VirtioVsockPacket] = []
-  func vsockDidReceiveFromGuest(_ packet: VirtioVsockPacket) { packets.append(packet) }
+  var attempts = 0
+  var answer: VirtioVsockTransmitAnswer = .completed
+
+  func vsockDidReceiveFromGuest(_ packet: VirtioVsockPacket) -> VirtioVsockTransmitAnswer {
+    attempts += 1
+    if answer == .completed { packets.append(packet) }
+    return answer
+  }
 }
 
 final class VsockTests: XCTestCase {
-  private func layout() -> SplitVirtqueueLayout {
+  private func layout(
+    descriptorTable: UInt64 = 0x1000, driverArea: UInt64 = 0x2000,
+    deviceArea: UInt64 = 0x3000
+  ) -> SplitVirtqueueLayout {
     guard let layout = SplitVirtqueueLayout(
-      queueSize: 4, descriptorTable: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+      queueSize: 4, descriptorTable: descriptorTable, driverArea: driverArea,
+      deviceArea: deviceArea)
     else { fatalError("test layout is architectural") }
     return layout
   }
 
   private func descriptor(
     _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
-    flags: UInt16, next: UInt16 = 0
+    flags: UInt16, next: UInt16 = 0, table: UInt64 = 0x1000
   ) throws {
     try memory.writeBytes(
-      at: 0x1000 + UInt64(index) * 16,
+      at: table + UInt64(index) * 16,
       bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(flags) + bytesLE16(next))
   }
 
-  private func device() throws -> VirtioVsockDevice {
-    var device = VirtioVsockDevice(guestCID: 3)
+  private func device(
+    features: UInt64 = VirtioVsockFeature.stream | VirtioVsockFeature.seqpacket
+      | VirtioVsockFeature.noImpliedStream,
+    maximumPendingReceiveBytes: Int = 1 << 20
+  ) throws -> VirtioVsockDevice {
+    var device = VirtioVsockDevice(
+      guestCID: 3, maximumPendingReceiveBytes: maximumPendingReceiveBytes)
     try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
-    try device.selectFeatures(
-      VirtioFeature.version1 | VirtioVsockFeature.stream | VirtioVsockFeature.seqpacket
-        | VirtioVsockFeature.noImpliedStream)
+    try device.selectFeatures(VirtioFeature.version1 | features)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
         | VirtioDeviceStatus.featuresOK.rawValue)
@@ -49,12 +63,18 @@ final class VsockTests: XCTestCase {
       type: type, op: op, bufferAllocation: 4096, forwardCount: 7, payload: payload)
   }
 
-  /// Post a tx chain holding `bytes` readable at 0x4000 and ring one entry.
-  private func postTx(_ memory: ByteMemory, layout: SplitVirtqueueLayout, bytes: [UInt8]) throws {
-    try memory.writeBytes(at: 0x4000, bytes: bytes)
-    try descriptor(memory, index: 0, address: 0x4000, length: UInt32(bytes.count), flags: 0)
-    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
-    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+  /// Post a tx chain holding `bytes` readable at `address` and ring one entry.
+  private func postTx(
+    _ memory: ByteMemory, layout: SplitVirtqueueLayout, bytes: [UInt8],
+    address: UInt64 = 0x4000, head: UInt16 = 0, ringSlot: Int = 0,
+    availableIndex: UInt16 = 1
+  ) throws {
+    try memory.writeBytes(at: address, bytes: bytes)
+    try descriptor(
+      memory, index: Int(head), address: address, length: UInt32(bytes.count), flags: 0,
+      table: layout.descriptorTable)
+    try memory.writeUInt16(at: layout.availableRingAddress(ringSlot), value: head)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: availableIndex)
   }
 
   /// Post one writable rx/event buffer of `count` bytes at 0x5000.
@@ -62,7 +82,9 @@ final class VsockTests: XCTestCase {
     _ memory: ByteMemory, layout: SplitVirtqueueLayout, count: Int, head: UInt16 = 0,
     ringSlot: Int = 0, availableIndex: UInt16 = 1
   ) throws {
-    try descriptor(memory, index: Int(head), address: 0x5000, length: UInt32(count), flags: 2)
+    try descriptor(
+      memory, index: Int(head), address: 0x5000, length: UInt32(count), flags: 2,
+      table: layout.descriptorTable)
     try memory.writeUInt16(at: layout.availableRingAddress(ringSlot), value: head)
     try memory.writeUInt16(at: layout.availableIndexAddress, value: availableIndex)
   }
@@ -74,8 +96,7 @@ final class VsockTests: XCTestCase {
     var device = try device()
     let packet = streamPacket()
     try postTx(memory, layout: layout, bytes: packet.serialized)
-    _ = try XCTUnwrap(
-      device.processTransmitOne(layout: layout, memory: memory, backend: backend))
+    _ = try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
     XCTAssertEqual(backend.packets, [packet])
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
   }
@@ -88,8 +109,7 @@ final class VsockTests: XCTestCase {
     let packet = streamPacket(payload: [9, 8])
     // Slack beyond the header's length is buffer capacity, not payload.
     try postTx(memory, layout: layout, bytes: packet.serialized + [0xaa, 0xbb, 0xcc])
-    _ = try XCTUnwrap(
-      device.processTransmitOne(layout: layout, memory: memory, backend: backend))
+    _ = try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
     XCTAssertEqual(backend.packets.first?.payload, [9, 8])
   }
 
@@ -100,8 +120,7 @@ final class VsockTests: XCTestCase {
     var device = try device()
     let packet = streamPacket(type: 77)
     try postTx(memory, layout: layout, bytes: packet.serialized)
-    _ = try XCTUnwrap(
-      device.processTransmitOne(layout: layout, memory: memory, backend: backend))
+    _ = try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
     XCTAssertTrue(backend.packets.isEmpty)
     XCTAssertTrue(device.hasPendingReceiveWork)
 
@@ -242,6 +261,164 @@ final class VsockTests: XCTestCase {
     XCTAssertEqual(device.guestCID, 42)
   }
 
+  func testTransmitWaitRetainsImmutablePacketAndQueueOrder() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = VsockBackend()
+    var device = try device()
+    backend.answer = .wait
+    let first = streamPacket(payload: [1, 2, 3, 4])
+    try postTx(memory, layout: layout, bytes: first.serialized)
+
+    XCTAssertEqual(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.attempts, 1)
+    XCTAssertTrue(backend.packets.isEmpty)
+    XCTAssertTrue(device.hasPendingTransmitWork)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    // The device owns the chain while it waits. Even if a hostile guest writes
+    // the memory anyway, the retry must use the packet snapshot already taken.
+    try memory.writeBytes(at: 0x4000 + UInt64(VirtioVsockPacket.headerByteCount), bytes: [9, 9, 9, 9])
+    let second = streamPacket(payload: [5, 6])
+    try postTx(
+      memory, layout: layout, bytes: second.serialized,
+      address: 0x6000, head: 1, ringSlot: 1, availableIndex: 2)
+
+    backend.answer = .completed
+    XCTAssertEqual(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.packets, [first])
+    XCTAssertFalse(device.hasPendingTransmitWork)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0)), 0)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 1)
+
+    _ = try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
+    XCTAssertEqual(backend.packets, [first, second])
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(1)), 1)
+  }
+
+  func testTransmitResetCancelsRetainedPacketBeforeBackendOwnership() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = VsockBackend()
+    var device = try device()
+    backend.answer = .wait
+    try postTx(memory, layout: layout, bytes: streamPacket().serialized)
+    XCTAssertEqual(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend),
+      .waiting)
+
+    device.reset()
+    XCTAssertFalse(device.hasPendingTransmitWork)
+    XCTAssertTrue(backend.packets.isEmpty)
+    XCTAssertEqual(backend.attempts, 1)
+  }
+
+  func testTransmitRejectsSourceCIDSpoofAndBreaksQueue() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = VsockBackend()
+    var device = try device()
+    var packet = streamPacket()
+    packet.sourceCID = 4
+    try postTx(memory, layout: layout, bytes: packet.serialized)
+
+    XCTAssertThrowsError(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
+    ) { XCTAssertEqual($0 as? VirtioVsockError, .transmitSourceCIDInvalid) }
+    XCTAssertTrue(device.transmitQueue.broken)
+    XCTAssertTrue(backend.packets.isEmpty)
+  }
+
+  func testTransmitRejectsReservedDestinationCID() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = VsockBackend()
+    var device = try device()
+    var packet = streamPacket()
+    packet.destinationCID = 0xffff_ffff
+    try postTx(memory, layout: layout, bytes: packet.serialized)
+
+    XCTAssertThrowsError(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
+    ) { XCTAssertEqual($0 as? VirtioVsockError, .transmitDestinationCIDInvalid) }
+    XCTAssertTrue(backend.packets.isEmpty)
+  }
+
+  func testTransmitRejectsInvalidOperationAndBadControlShape() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = VsockBackend()
+    var device = try device()
+    try postTx(memory, layout: layout, bytes: streamPacket(op: 0).serialized)
+    XCTAssertThrowsError(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
+    ) { XCTAssertEqual($0 as? VirtioVsockError, .transmitOperationInvalid) }
+
+    device = try self.device()
+    try postTx(
+      memory, layout: layout, bytes: streamPacket(op: VirtioVsockOp.request, payload: [1]).serialized)
+    XCTAssertThrowsError(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
+    ) { XCTAssertEqual($0 as? VirtioVsockError, .transmitOperationShapeInvalid) }
+  }
+
+  func testTransmitRejectsSeqpacketWhenFeatureWasNotAccepted() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = VsockBackend()
+    var device = try device(
+      features: VirtioVsockFeature.stream | VirtioVsockFeature.noImpliedStream)
+    let packet = streamPacket(type: VirtioVsockType.seqpacket)
+    try postTx(memory, layout: layout, bytes: packet.serialized)
+
+    XCTAssertThrowsError(
+      try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
+    ) { XCTAssertEqual($0 as? VirtioVsockError, .transmitTypeNotNegotiated) }
+    XCTAssertTrue(backend.packets.isEmpty)
+  }
+
+  func testUnknownTypeRstWaitsForReceiveBudgetBeforeTxCompletion() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let txLayout = layout()
+    let rxLayout = layout(descriptorTable: 0x6000, driverArea: 0x7000, deviceArea: 0x8000)
+    let backend = VsockBackend()
+    var device = try device(maximumPendingReceiveBytes: 48)
+    var incoming = streamPacket()
+    incoming.sourceCID = 2
+    incoming.destinationCID = 3
+    incoming.sourcePort = 80
+    incoming.destinationPort = 1024
+    XCTAssertTrue(device.enqueueForReceive(incoming))
+
+    try postTx(memory, layout: txLayout, bytes: streamPacket(type: 77).serialized)
+    XCTAssertEqual(
+      try device.processTransmitOne(layout: txLayout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertTrue(device.hasPendingTransmitWork)
+    XCTAssertEqual(try memory.readUInt16(at: txLayout.usedIndexAddress), 0)
+
+    // Draining the earlier rx packet frees the bounded additional resources;
+    // the retained tx head can then enqueue its mandatory RST and complete.
+    try postWritable(memory, layout: rxLayout, count: 512)
+    _ = try device.processReceiveOne(layout: rxLayout, memory: memory)
+    XCTAssertEqual(
+      try device.processTransmitOne(layout: txLayout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertFalse(device.hasPendingTransmitWork)
+    XCTAssertTrue(device.hasPendingReceiveWork)
+
+    try postWritable(memory, layout: rxLayout, count: 512, ringSlot: 1, availableIndex: 2)
+    _ = try device.processReceiveOne(layout: rxLayout, memory: memory)
+    let written = try memory.readBytes(at: 0x5000, count: VirtioVsockPacket.headerByteCount)
+    let rst = try XCTUnwrap(VirtioVsockPacket(headerBytes: written, payload: []))
+    XCTAssertEqual(rst.op, VirtioVsockOp.rst)
+    XCTAssertEqual(rst.destinationCID, 3)
+  }
+
   func testPeerFreeBufferSpaceUsesWrappingCreditArithmetic() throws {
     // transmitCount below the peer's forward count wraps rather than
     // trapping: the accounting is modulo 2^32 as the wire defines it.
@@ -264,8 +441,7 @@ final class VsockTests: XCTestCase {
     var device = try device()
     XCTAssertTrue(device.enqueueForReceive(streamPacket()))
     try postTx(memory, layout: layout, bytes: streamPacket().serialized)
-    _ = try XCTUnwrap(
-      device.processTransmitOne(layout: layout, memory: memory, backend: backend))
+    _ = try device.processTransmitOne(layout: layout, memory: memory, backend: backend)
     XCTAssertEqual(backend.packets.count, 1)
     XCTAssertTrue(device.hasPendingReceiveWork)
   }

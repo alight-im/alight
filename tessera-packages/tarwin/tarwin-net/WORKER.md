@@ -500,14 +500,33 @@ those two rewrites the full set including `TcpConnection` compiles
 allocation-free for all three targets and the shaped-list machinery is
 retired from the check.
 
+Step 2 opens with the listener converted (NET-114). Promotion memory is
+owner business, so `TcpListener.inputPromoting` takes the connection
+factory as a nonescaping composition argument rather than allocating a
+connection itself. The primitive listener therefore stays in the kernel
+profile: its half-opens and join resets were already fixed-table forms,
+while the factory is where a converted connection table will place the
+promoted stream's slab. Fast Open authority is the same kind of owner
+policy: `TcpFastOpenAuthority` is just the issue/valid operations over
+key material composition owns, while the array-keyed cookie authority and
+its adapter stay hosted. `TcpListenerHosted.swift` keeps the old hosted
+surface by making one slab per connection through the hosted
+`TcpConnection` initializers. A factory that cannot supply memory answers
+nil before anything commits: an ordinary handshake remains half-open and
+the completing ACK can be retried, while Fast Open promotion memory is
+committed before the SYN/ACK so the peer is never answered into a
+half-established connection. The checker compiles `TcpListener` allocation-free for all three targets.
+
 ### Step 2: the pump and worker object graph
 
-NetPump (2846 lines), NetWorker (3440), TcpListener/UdpMailbox/
-TcpService/MpPipe hosted forms: same treatment, table forms first
-(most already exist: AcceptQueue, MessageRing, DatagramEgress,
-MpMappingRing…). Endpoint syscall providers (EndpointCalls 1778 lines)
-convert last: their copyIn/copyOut surface is inherently span-based in
-the kernel (NET-096 direction), the hosted array adapters remain hosted.
+NetPump (2846 lines), NetWorker (3440), UdpMailbox/TcpService/MpPipe
+hosted forms: same treatment, table forms first (most already exist:
+AcceptQueue, MessageRing, DatagramEgress, MpMappingRing…). The listener
+is converted; what remains is the owner graph that must supply its
+factory from connection-table slot memory. Endpoint syscall providers
+(EndpointCalls 1778 lines) convert last: their copyIn/copyOut surface is
+inherently span-based in the kernel (NET-096 direction), the hosted array
+adapters remain hosted.
 
 ### Step 3: retire LegacyArrayForms
 
