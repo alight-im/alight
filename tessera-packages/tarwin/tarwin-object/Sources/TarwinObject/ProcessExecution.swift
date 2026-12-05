@@ -699,7 +699,11 @@ public struct ProcessExecution: ~Copyable {
     _ cause: TaskExit, tree: borrowing JobTree, stop: (UInt64) -> Void
   ) -> Bool {
     guard exit == nil else { return false }
-    exit = tree.returnGate(member) == .terminate ? TaskExit(.jobKilled, code: 0) : cause
+    // The cause presented here is the claimant. A terminal job gate still
+    // stops every thread and prevents further user dispatch, but it does not
+    // rewrite a racing exit, kill, crash or jetsam claim into `.jobKilled`:
+    // section 11.5 has no priority order beyond the first accepted claimant.
+    exit = cause
     visitActiveThreads(stop)
     return true
   }

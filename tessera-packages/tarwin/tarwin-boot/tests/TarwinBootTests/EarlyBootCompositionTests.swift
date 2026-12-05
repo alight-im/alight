@@ -20,6 +20,7 @@ private func compositionFixture(
     PhysicalRegion(base: 0x30000, length: 0x800, kind: 1, attributes: 0),
     PhysicalRegion(base: 0x30800, length: 0x800, kind: 5, attributes: 0),
     PhysicalRegion(base: 0x40000, length: 0x1000, kind: 1, attributes: 0),
+    PhysicalRegion(base: 0x50000, length: 0x1000, kind: 1, attributes: 0),
   ]
   regions.append(contentsOf: usableRegions)
   regions.sort { $0.base < $1.base }
@@ -331,4 +332,16 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
     allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
   { failure = exact }
   #expect(failure == .ordering(.machineSecurityNotActivated))
+}
+
+@Test func compositionHandoffAdmissionCarriesFirmwareBackingEvidence() {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  // The device-tree backing entry is the seventh sorted descriptor in this
+  // fixture. Making it unusable must surface through the composition rather
+  // than collapsing into an ordering or generic handoff refusal.
+  fixture.map[6 * 32 + 16] = 10
+  var composition = EarlyBootComposition()
+  #expect(
+    admitComposition(fixture, into: &composition)
+      == .handoffAdmission(.uncoveredFirmwareTable))
 }

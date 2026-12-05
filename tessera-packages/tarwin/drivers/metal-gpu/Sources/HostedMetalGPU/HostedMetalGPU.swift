@@ -88,6 +88,7 @@ public final class HostedMetalGPU {
   private var outputs: [UInt64: Output] = [:]
   private var rendering: Set<SurfaceKey> = []
   private var readSourceUses: [SurfaceKey: Int] = [:]
+  private var outputBackings: [IOSurfaceID: WeakOutputBacking] = [:]
 
   public init?(
     device: any MTLDevice, accounting: any HostedGPUAccounting,
@@ -141,6 +142,7 @@ public final class HostedMetalGPU {
       backing.bytesPerElement == 4, backing.bytesPerRow >= backing.width * 4,
       backing.bytesPerRow <= backing.allocationSize / backing.height,
       !imports.values.contains(where: { $0.backing.surfaceID == backing.surfaceID }),
+      !isOutputBacking(backing.surfaceID),
       let texture = MetalBacking.texture(device: device, surface: backing)
     else { return nil }
     let handle = HostedImportedSurface(client: client, context: context, surface: surface, epoch: epoch)
@@ -263,6 +265,7 @@ public final class HostedMetalGPU {
     output.mode = nil
     output.generation = generation
     output.backings.removeAll()
+    pruneOutputBackings()
   }
 
   private func backing(for output: Output, mode: HostedOutputMode) -> OutputBacking? {
@@ -276,8 +279,31 @@ public final class HostedMetalGPU {
       let (surface, texture) = MetalBacking.make(device: device, width: mode.width, height: mode.height)
     else { return nil }
     let backing = OutputBacking(surface: surface, texture: texture)
+    rememberOutputBacking(backing)
     output.backings.append(backing)
     return backing
+  }
+
+  /// Host imports are trusted, but the disjoint-backing rule is not: a
+  /// scanout backing handed to the display transport must never come back as
+  /// a copy source that can alias a later output target. Weak registration
+  /// tracks only live backings, so a fully drained one does not pin memory or
+  /// monotonically grow this table.
+  private func rememberOutputBacking(_ backing: OutputBacking) {
+    pruneOutputBackings()
+    outputBackings[backing.surface.surfaceID] = WeakOutputBacking(backing)
+  }
+
+  private func pruneOutputBackings() {
+    let stale = outputBackings.compactMap { id, box in box.backing == nil ? id : nil }
+    for id in stale { outputBackings.removeValue(forKey: id) }
+  }
+
+  private func isOutputBacking(_ id: IOSurfaceID) -> Bool {
+    guard let box = outputBackings[id] else { return false }
+    if box.backing != nil { return true }
+    outputBackings.removeValue(forKey: id)
+    return false
   }
 
   public func compose(
@@ -311,7 +337,7 @@ public final class HostedMetalGPU {
     importedPlacements: [HostedImportedPlacement]
   ) -> Bool {
     guard let (output, mode) = compositionOutput(id, generation: generation, compositor: compositor),
-      (1...256).contains(importedPlacements.count)
+      importedPlacements.count <= 256
     else { return false }
     var sources: [HostImport] = []
     var keys: Set<SurfaceKey> = []
@@ -470,6 +496,12 @@ public final class HostedMetalGPU {
       self.fence = fence
       self.allocation = allocation
     }
+  }
+
+  private final class WeakOutputBacking {
+    weak var backing: OutputBacking?
+
+    init(_ backing: OutputBacking) { self.backing = backing }
   }
 
   private final class OutputBacking {

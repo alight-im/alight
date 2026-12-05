@@ -447,6 +447,9 @@ final class HostedMetalGPUTests: XCTestCase {
     fill(0xff00_0000)
     let frame = try XCTUnwrap(copy.frame)
     XCTAssertNotEqual(frame.surface.surfaceID, backing.surfaceID)
+    XCTAssertNil(gpu.importSurface(
+      frame.surface, client: 3, context: 4, compositor: 7, epoch: 1, surface: 6),
+      "a live scanout backing became an importable copy source")
     let descriptor = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm, width: mode.width, height: mode.height, mipmapped: false)
     descriptor.storageMode = .shared
@@ -461,6 +464,20 @@ final class HostedMetalGPUTests: XCTestCase {
     XCTAssertEqual(pixel(13, 18), 0xff38_ba52)
     XCTAssertEqual(pixel(14, 18), 0xff00_0000)
     XCTAssertFalse(gpu.finishPresentation(.presented(frame.id, time: 0)))
+
+    XCTAssertTrue(gpu.compose(output: 1, generation: 1, compositor: 7, importedPlacements: []))
+    let emptyCopy = try await poll { gpu.collect(output: 1) }
+    XCTAssertTrue(emptyCopy.receipts.isEmpty)
+    XCTAssertTrue(emptyCopy.importedReceipts.isEmpty)
+    let emptyFrame = try XCTUnwrap(emptyCopy.frame)
+    XCTAssertTrue(emptyFrame.surface === frame.surface)
+    let emptyTexture = try XCTUnwrap(device.makeTexture(
+      descriptor: descriptor, iosurface: emptyFrame.surface, plane: 0))
+    var emptyPixel: UInt32 = 0
+    emptyTexture.getBytes(
+      &emptyPixel, bytesPerRow: 4, from: MTLRegionMake2D(0, 3, 1, 1), mipmapLevel: 0)
+    XCTAssertEqual(emptyPixel, 0xff00_0000)
+    XCTAssertTrue(gpu.finishPresentation(.presented(emptyFrame.id, time: 1)))
 
     let next = HostedImportedPlacement(surface: replacement, x: 0, y: 0)
     XCTAssertTrue(gpu.compose(output: 1, generation: 1, compositor: 7, importedPlacements: [next]))

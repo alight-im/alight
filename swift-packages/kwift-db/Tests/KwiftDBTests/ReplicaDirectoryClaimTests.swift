@@ -31,4 +31,36 @@ struct ReplicaDirectoryClaimTests {
     }
     #expect(await order.steps == ["first closing", "second opened"])
   }
+
+  @Test("cancelling a waiting open abandons the wait", .timeLimit(.minutes(1)))
+  func cancelledWaitingOpenAbandonsWait() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "replica-claim-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let functions = try Functions(queries: [], mutations: [])
+    let first = try await Replica.open(directory: root, functions: functions)
+    let outcome = Order()
+    let waiting = Task {
+      do {
+        let replica = try await Replica.open(directory: root, functions: functions)
+        try await replica.close()
+        await outcome.record("opened")
+      } catch is CancellationError {
+        await outcome.record("cancelled")
+      }
+    }
+    try await Task.sleep(for: .milliseconds(50))
+    waiting.cancel()
+    for _ in 0..<100 {
+      let steps = await outcome.steps
+      if !steps.isEmpty { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await outcome.steps == ["cancelled"])
+    try await first.close()
+    _ = try? await waiting.value
+
+    let reopened = try await Replica.open(directory: root, functions: functions)
+    try await reopened.close()
+  }
+
 }

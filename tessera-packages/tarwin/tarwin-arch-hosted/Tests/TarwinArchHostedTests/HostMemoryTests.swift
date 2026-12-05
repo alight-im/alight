@@ -31,6 +31,28 @@ final class HostMemoryTests: XCTestCase {
     XCTAssertEqual(shared.buffer[0], 10)
   }
 
+  func testPurgeableMemoryDiscardsItsContentsWhenEmptied() throws {
+    let memory = try HostMemory.anonymous(bytes: page, purgeable: true)
+    let mapping = try memory.map()
+    let observer = try memory.map(access: [.read])
+    mapping.buffer[0] = 0x5a
+    XCTAssertEqual(try mapping.purgeState(), .nonvolatile)
+    XCTAssertEqual(try mapping.setPurgeState(.volatile), .nonvolatile)
+    XCTAssertEqual(try observer.purgeState(), .volatile)
+    XCTAssertThrowsError(try observer.setPurgeState(.empty))
+    XCTAssertEqual(try mapping.purgeState(), .volatile)
+    XCTAssertEqual(try mapping.setPurgeState(.empty), .volatile)
+    XCTAssertEqual(mapping.buffer[0], 0)
+    XCTAssertEqual(try mapping.purgeState(), .empty)
+    XCTAssertEqual(try mapping.setPurgeState(.nonvolatile), .empty)
+  }
+
+  func testNonPurgeableMemoryRefusesPurgeControl() throws {
+    let memory = try HostMemory.anonymous(bytes: page)
+    let mapping = try memory.map()
+    XCTAssertThrowsError(try mapping.purgeState())
+  }
+
   func testMaximumAccessRefusesAWritableMappingOfReadOnlyMemory() throws {
     let memory = try HostMemory.anonymous(bytes: page, maximumAccess: [.read])
     _ = try memory.map(access: [.read])

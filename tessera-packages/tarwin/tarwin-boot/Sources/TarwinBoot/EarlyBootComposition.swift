@@ -64,14 +64,15 @@ public struct EarlyBootComposition {
   public var heapEstablished: Bool { ordering.heapEstablished }
 
   /// Admit the structural handoff as the composition's first transition.
-  /// The admission proof runs exactly as it does standalone; the composition
-  /// adds only the ordering evidence that nothing else happened before it.
+  /// The deep ownership admission proof runs exactly as it does standalone;
+  /// the composition adds only the ordering evidence that nothing else
+  /// happened before it.
   @unsafe public mutating func admitHandoff(
     block: UnsafeRawBufferPointer, at address: UInt64,
     map: UnsafeRawBufferPointer, at mapAddress: UInt64
   ) -> Result<Void, EarlyBootCompositionFailure> {
     guard bootInfo == nil else { return .failure(.ordering(.handoffAlreadyAdmitted)) }
-    switch TarwinBoot.admitHandoff(block: block, at: address, map: map, at: mapAddress) {
+    switch TarwinBoot.admitHandoffOwnership(block: block, at: address, map: map, at: mapAddress) {
     case .failure(let failure):
       return .failure(.handoffAdmission(failure))
     case .success(let info):

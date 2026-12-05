@@ -388,6 +388,42 @@ public struct VirtShareIndex: ~Copyable {
     return count
   }
 
+  /// Visit at most `maximum` revocation targets of one backing page, stopping
+  /// the backing-chain walk as soon as the bounded batch is full. This is the
+  /// revocation executor's collection primitive: unlike the whole-chain form
+  /// it never turns one memory-owner quantum into a walk of unbounded sharing
+  /// history. The entries remain live throughout collection, so the caller can
+  /// invalidate and remove them only after this walk has ended.
+  borrowing func forEachRevocationTargetBatch(
+    _ identity: VirtBackingIdentity, scope: VirtRevocationScope, maximum: Int,
+    _ visit: (VirtShareEntry) -> Void
+  ) -> Int {
+    guard scope != .none, maximum > 0, let bucket = backingBucket(identity) else { return 0 }
+    var count = 0
+    var slot = records[bucket].backingBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count, count < maximum {
+      seen += 1
+      if records[slot].active && records[slot].live && records[slot].identity == identity {
+        let selected =
+          switch scope {
+          case .none: false
+          case .allConsumers: true
+          case .writableConsumers: records[slot].writePublished
+          case .executeConsumers: records[slot].executePublished
+          case .writableOrExecuteConsumers:
+            records[slot].writePublished || records[slot].executePublished
+          }
+        if selected {
+          count += 1
+          visit(entry(slot))
+        }
+      }
+      slot = records[slot].backingNext
+    }
+    return count
+  }
+
   /// Visit every backing relation of one consumer, across objects. Process
   /// teardown and device unbind use this chain rather than scanning backing
   /// history.

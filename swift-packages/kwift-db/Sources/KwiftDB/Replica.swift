@@ -106,14 +106,17 @@ public actor Replica {
   /// Two stores open on one directory corrupt it, so an app that may open an
   /// account's replica again before the previous one is gone opens it here
   /// and closes it when done. A replica already open in another process makes
-  /// this call throw instead of waiting.
+  /// this call throw instead of waiting. Cancelling the task while it waits
+  /// abandons that wait rather than taking a turn the caller is no longer
+  /// there to use.
   ///
-  /// - Throws: When another process has the directory open or its storage
-  ///   cannot be opened.
+  /// - Throws: `CancellationError` when cancelled while waiting; an opening
+  ///   error when another process has the directory open or its storage cannot
+  ///   be opened.
   public static func open(
     directory: URL, functions: Functions, retention: ReplicaRetention = .exact
   ) async throws -> Replica {
-    await DirectoryClaims.shared.claim(directory)
+    try await DirectoryClaims.shared.claim(directory)
     do {
       return try Replica(claimed: directory, functions: functions, retention: retention)
     } catch {

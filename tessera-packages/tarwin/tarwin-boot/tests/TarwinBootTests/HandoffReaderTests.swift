@@ -14,13 +14,14 @@ private func splitHandoffRegions(bootSetSecondLength: UInt64 = 0x1000) -> [Physi
     PhysicalRegion(base: 0x10000, length: 0x800, kind: 8, attributes: 0),
     PhysicalRegion(base: 0x10800, length: 0x800, kind: 8, attributes: 0),
     PhysicalRegion(base: 0x12000, length: 0x40, kind: 8, attributes: 0),
-    PhysicalRegion(base: 0x12040, length: 0x100, kind: 8, attributes: 0),
+    PhysicalRegion(base: 0x12040, length: 0x200, kind: 8, attributes: 0),
     PhysicalRegion(base: 0x20000, length: 0x1000, kind: 7, attributes: 0),
     PhysicalRegion(base: 0x21000, length: bootSetSecondLength, kind: 7, attributes: 0),
     PhysicalRegion(base: 0x30000, length: 0x800, kind: 1, attributes: 0),
     PhysicalRegion(base: 0x30800, length: 0x800, kind: 5, attributes: 0),
     PhysicalRegion(base: 0x40000, length: 0x800, kind: 1, attributes: 0),
     PhysicalRegion(base: 0x40800, length: 0x800, kind: 1, attributes: 0),
+    PhysicalRegion(base: 0x50000, length: 0x1000, kind: 1, attributes: 0),
   ]
 }
 
@@ -63,7 +64,7 @@ private func admitFixture(
 ) -> Result<BootInfo, HandoffAdmissionFailure> {
   fixture.block.withUnsafeBytes { block in
     fixture.map.withUnsafeBytes { map in
-      admitHandoff(block: block, at: fixture.blockAddress, map: map, at: fixture.mapAddress)
+      admitHandoffOwnership(block: block, at: fixture.blockAddress, map: map, at: fixture.mapAddress)
     }
   }
 }
@@ -121,4 +122,115 @@ private func admissionFailure(_ fixture: HandoffFixture) -> HandoffAdmissionFail
     info.mapAddress = 0x10800
   }
   #expect(admissionFailure(fixture) == .bootInformationOverlapsMemoryMap)
+}
+
+@Test func firmwareTableAlignmentIsStructuralEvidence() {
+  let fixture = handoffFixture(regions: splitHandoffRegions()) { info in
+    info.deviceTree += 1
+  }
+  #expect(admissionFailure(fixture) == .malformedFirmwareTable)
+}
+
+@Test func firmwareTableStructuralPrefixNeedsCompleteReadableBacking() {
+  let truncated = handoffFixture(regions: splitHandoffRegions()) { info in
+    info.deviceTree = 0x50ff8
+  }
+  #expect(admissionFailure(truncated) == .uncoveredFirmwareTable)
+
+  var unusable = splitHandoffRegions()
+  unusable[10] = PhysicalRegion(base: 0x50000, length: 0x1000, kind: 10, attributes: 0)
+  #expect(admissionFailure(handoffFixture(regions: unusable)) == .uncoveredFirmwareTable)
+
+  var runtimeCode = splitHandoffRegions()
+  runtimeCode[10] = PhysicalRegion(base: 0x50000, length: 0x1000, kind: 2, attributes: 0)
+  #expect(admissionFailure(handoffFixture(regions: runtimeCode)) == .uncoveredFirmwareTable)
+
+  var readProtected = splitHandoffRegions()
+  readProtected[10] = PhysicalRegion(base: 0x50000, length: 0x1000, kind: 3, attributes: 0x2000)
+  #expect(admissionFailure(handoffFixture(regions: readProtected)) == .uncoveredFirmwareTable)
+
+  var runtimeData = splitHandoffRegions()
+  runtimeData[10] = PhysicalRegion(base: 0x50000, length: 0x1000, kind: 3, attributes: 0)
+  #expect(admissionFailure(handoffFixture(regions: runtimeData)) == nil)
+}
+
+@Test func firmwareTableBackingMayBeSplitAtMemoryMapBoundaries() {
+  var regions = splitHandoffRegions()
+  regions.remove(at: 10)
+  regions.append(PhysicalRegion(base: 0x50000, length: 0x20, kind: 1, attributes: 0))
+  regions.append(PhysicalRegion(base: 0x50020, length: 0x20, kind: 4, attributes: 0))
+  #expect(admissionFailure(handoffFixture(regions: regions)) == nil)
+}
+
+@Test func firmwareTableInUsableMemoryIsExactEvidence() {
+  var regions = splitHandoffRegions()
+  regions[10] = PhysicalRegion(base: 0x50000, length: 0x1000, kind: 0, attributes: 0)
+  #expect(admissionFailure(handoffFixture(regions: regions)) == .firmwareTableInUsableMemory)
+}
+
+@Test func firmwareTableAndEventLogObjectsCannotOverlap() {
+  let fixture = handoffFixture(regions: splitHandoffRegions()) { info in
+    info.deviceTree = 0x30008
+  }
+  #expect(admissionFailure(fixture) == .overlappingHandoffExtents)
+}
+
+@Test func panicRecordNamesTheExactRegionBase() {
+  var regions = splitHandoffRegions()
+  regions.append(PhysicalRegion(base: 0x60000, length: 0x1000, kind: 9, attributes: 0))
+  let valid = handoffFixture(regions: regions) { info in
+    info.panicRecord = 0x60000
+  }
+  #expect(admissionFailure(valid) == nil)
+
+  let interior = handoffFixture(regions: regions) { info in
+    info.panicRecord = 0x60008
+  }
+  #expect(admissionFailure(interior) == .uncoveredPanicRecord)
+}
+
+@Test func theWholePanicRecordExtentCannotOverlapAnotherObject() {
+  var regions = splitHandoffRegions()
+  regions.append(PhysicalRegion(base: 0x60000, length: 0x1000, kind: 9, attributes: 0))
+  let fixture = handoffFixture(regions: regions) { info in
+    info.panicRecord = 0x60000
+    info.framebuffer = 0x60008
+    info.width = 2
+    info.height = 2
+    info.stride = 2
+    info.format = 0
+  }
+  #expect(admissionFailure(fixture) == .overlappingHandoffExtents)
+}
+
+@Test func malformedFramebufferDescriptionIsExactEvidence() {
+  let fixture = handoffFixture(regions: splitHandoffRegions()) { info in
+    info.width = 2
+  }
+  #expect(admissionFailure(fixture) == .malformedFramebuffer)
+}
+
+@Test func byteLevelAdmissionLeavesDeepOwnershipEvidenceToItsCheckedForm() {
+  let fixture = handoffFixture(regions: splitHandoffRegions()) { info in
+    info.width = 2
+  }
+  let admitted = fixture.block.withUnsafeBytes { block in
+    fixture.map.withUnsafeBytes { map in
+      readHandoff(block: block, at: fixture.blockAddress, map: map, at: fixture.mapAddress)
+    }
+  }
+  #expect(admitted != nil && admissionFailure(fixture) == .malformedFramebuffer)
+}
+
+@Test func framebufferInUsableMemoryIsExactEvidence() {
+  var regions = splitHandoffRegions()
+  regions.append(PhysicalRegion(base: 0x60000, length: 0x1000, kind: 0, attributes: 0))
+  let fixture = handoffFixture(regions: regions) { info in
+    info.framebuffer = 0x60000
+    info.width = 2
+    info.height = 2
+    info.stride = 2
+    info.format = 0
+  }
+  #expect(admissionFailure(fixture) == .framebufferInUsableMemory)
 }
