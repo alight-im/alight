@@ -21,12 +21,7 @@ struct ReplicationPositionTests {
 
     // Remove the position record through the storage database, producing the
     // state of a log written before positions were durable.
-    let positionKey = KeyEncoder.encodeTextTuple(["r", "position"])
-    let storage = try Database(directory: directory)
-    var removal = WriteBatch()
-    removal.delete(positionKey)
-    try await storage.writeBatch(removal)
-    try await storage.close()
+    try await Self.removePosition(in: directory)
 
     let migrated = try ReplicationLog(directory: directory)
     let position = try await migrated.position()
@@ -34,6 +29,45 @@ struct ReplicationPositionTests {
     #expect(position.index == Number(3))
     #expect(position.membershipIndex == Number(3))
     #expect(position.members == changed)
+    try await migrated.close()
+  }
+
+  @Test func firstAppendToLegacyLogMigratesBeforeMovingTip() async throws {
+    let directory = try Self.makeDirectory(named: "legacy-append")
+    defer { Self.remove(directory) }
+
+    let original = [Member(id: "one", address: "one")]
+    let log = try ReplicationLog(directory: directory)
+    try await log.append(Self.entry(index: 1, members: original))
+    try await log.append(Self.entry(index: 2))
+    try await log.close()
+    try await Self.removePosition(in: directory)
+
+    let migrated = try ReplicationLog(directory: directory)
+    try await migrated.append(Self.entry(index: 3))
+    let position = try await migrated.position()
+
+    #expect(position == ReplicationLogPosition(index: Number(3), term: Number(1), membershipIndex: Number(1), members: original))
+    try await migrated.close()
+  }
+
+  @Test func legacySnapshotCompactionKeepsLiveTailPosition() async throws {
+    let directory = try Self.makeDirectory(named: "legacy-compaction")
+    defer { Self.remove(directory) }
+
+    let original = [Member(id: "one", address: "one")]
+    let log = try ReplicationLog(directory: directory)
+    try await log.append(Self.entry(index: 1, members: original))
+    try await log.append(Self.entry(index: 2))
+    try await log.append(Self.entry(index: 3))
+    try await log.close()
+    try await Self.removePosition(in: directory)
+
+    let migrated = try ReplicationLog(directory: directory)
+    try await migrated.store(snapshot: ReplicationSnapshot(index: Number(2), term: Number(1), members: original))
+    let position = try await migrated.position()
+
+    #expect(position == ReplicationLogPosition(index: Number(3), term: Number(1), membershipIndex: nil, members: nil))
     try await migrated.close()
   }
 
@@ -120,6 +154,15 @@ struct ReplicationPositionTests {
     let byte = UInt8(index % 251)
     batch.put([byte], for: [byte])
     return ReplicationEntry(index: Number(index), term: Number(1), batch: batch, members: members)
+  }
+
+  private static func removePosition(in directory: URL) async throws {
+    let positionKey = KeyEncoder.encodeTextTuple(["r", "position"])
+    let storage = try Database(directory: directory)
+    var removal = WriteBatch()
+    removal.delete(positionKey)
+    try await storage.writeBatch(removal)
+    try await storage.close()
   }
 
   private static func makeDirectory(named name: String) throws -> URL {

@@ -55,6 +55,8 @@ public struct RemovableVolumeMap: Equatable {
       let boot = media.read(at: 0, count: 512), boot.count == 512,
       boot[510] == 0x55, boot[511] == 0xaa
     else { return nil }
+    let totalSectors = media.byteCount / UInt64(sectorBytes)
+    let protectiveCount = min(totalSectors - 1, UInt64(UInt32.max))
 
     var protective = false
     var sawType = false
@@ -72,7 +74,7 @@ public struct RemovableVolumeMap: Equatable {
         continue
       }
       if type == 0xee {
-        if first != 1 || protective { malformed = true }
+        if first != 1 || UInt64(count) != protectiveCount || protective { malformed = true }
         protective = true
         continue
       }
@@ -120,7 +122,12 @@ public struct RemovableVolumeMap: Equatable {
       little32(header, at: 8) == 0x0001_0000
     else { return nil }
     let headerBytes = little32(header, at: 12)
-    guard headerBytes >= 92, Int(headerBytes) <= sectorBytes else { return nil }
+    // GPT permits a larger checksummed header size for future extension, but
+    // the rest of this logical block after the fixed 92-byte form is reserved
+    // zero rather than extension data the scanner may ignore.
+    guard headerBytes >= 92, Int(headerBytes) <= sectorBytes,
+      header[92..<sectorBytes].allSatisfy({ $0 == 0 })
+    else { return nil }
     var crcInput = Array(header[0..<Int(headerBytes)])
     crcInput[16] = 0
     crcInput[17] = 0
@@ -136,16 +143,32 @@ public struct RemovableVolumeMap: Equatable {
     let entryCount = little32(header, at: 80)
     let entryBytes = little32(header, at: 84)
     let entriesCRC = little32(header, at: 88)
-    guard backup > 1, backup < totalSectors, firstUsable <= lastUsable,
-      lastUsable < backup, entryCount <= 1024, entryBytes >= 128, entryBytes <= 1024,
-      entryBytes % 8 == 0
+    guard backup > 1, backup == totalSectors - 1, firstUsable <= lastUsable,
+      lastUsable < backup, entryCount != 0, entryCount <= 1024, entryBytes >= 128,
+      entryBytes <= 1024, entryBytes.nonzeroBitCount == 1
     else { return nil }
     let (arrayBytes, byteOverflow) = UInt64(entryCount).multipliedReportingOverflow(
       by: UInt64(entryBytes))
     let (arrayOffset, offsetOverflow) = entriesLBA.multipliedReportingOverflow(by: width)
     guard !byteOverflow, !offsetOverflow, arrayBytes <= media.byteCount,
-      arrayOffset <= media.byteCount - arrayBytes,
-      firstUsable * width >= arrayOffset + arrayBytes
+      arrayOffset <= media.byteCount - arrayBytes
+    else { return nil }
+    // The primary entry array may not cover the MBR or header, the usable
+    // range may not cover either entry array, and the backup array occupies
+    // the matching whole-sector extent immediately before the backup header.
+    // These products cannot overflow: every LBA used here is below the
+    // medium's sector count, whose exact byte product is the medium size.
+    let arraySectors = arrayBytes / width + (arrayBytes % width == 0 ? 0 : 1)
+    let (arrayFootprint, footprintOverflow) = arraySectors.multipliedReportingOverflow(by: width)
+    guard !footprintOverflow, arrayFootprint >= 16 * 1024, arrayFootprint <= media.byteCount,
+      arrayOffset <= media.byteCount - arrayFootprint
+    else { return nil }
+    let arrayEnd = arrayOffset + arrayFootprint
+    let backupHeaderByte = backup * width
+    guard arrayOffset >= 2 * width, arrayFootprint <= backupHeaderByte else { return nil }
+    let backupArrayByte = backupHeaderByte - arrayFootprint
+    guard firstUsable * width >= arrayEnd,
+      (lastUsable + 1) * width <= backupArrayByte
     else { return nil }
     guard let entries = media.read(at: arrayOffset, count: Int(arrayBytes)),
       entries.count == Int(arrayBytes), removableCRC32(entries) == entriesCRC
@@ -154,6 +177,9 @@ public struct RemovableVolumeMap: Equatable {
     var ranges: [RemovableVolumeRange] = []
     for index in 0..<Int(entryCount) {
       let at = index * Int(entryBytes)
+      if entryBytes > 128,
+        !entries[(at + 128)..<(at + Int(entryBytes))].allSatisfy({ $0 == 0 })
+      { return nil }
       if entries[at..<(at + 16)].allSatisfy({ $0 == 0 }) { continue }
       let first = little64(entries, at: at + 32)
       let last = little64(entries, at: at + 40)

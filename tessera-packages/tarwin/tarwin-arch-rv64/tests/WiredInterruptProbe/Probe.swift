@@ -13,8 +13,11 @@
 // injection order. Before enabling external interrupts the probe uses genmsi
 // exactly as the architecture's ordering evidence: Busy clears after the
 // extempore MSI leaves the APLIC, and its dedicated identity then becomes pending in this
-// file. The probe then holds identity 66 behind the file's priority threshold
-// and finally takes the clock's delegated level interrupt.
+// file. A contiguous four-vector device MSI run then proves the package's
+// exact IMSIC address/data serialization on the real interrupt file: writes of
+// vector three before vector one are claimed in architectural identity order.
+// The probe finally holds identity 66 behind the file's priority threshold and
+// takes the clock's delegated level interrupt.
 //
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number printed by Boot.S as two letters ('a' is 0): the high and
@@ -47,6 +50,9 @@ let lowEdgeIdentity: UInt32 = 65
 let highEdgeIdentity: UInt32 = 66
 let rtcIdentity: UInt32 = 67
 let synchronizationIdentity: UInt32 = 68
+let deviceMSIFirstIdentity: UInt32 = 72
+let deviceMSIVectorCount: UInt32 = 4
+let supervisorInterruptFile: UInt64 = 0x2800_0000
 
 nonisolated(unsafe) var externalTraps: UInt64 = 0
 nonisolated(unsafe) var claimCount: UInt64 = 0
@@ -88,6 +94,11 @@ func aplicRead(_ offset: UInt32) -> UInt32 {
 func aplicWrite(_ offset: UInt32, _ value: UInt32) {
   guard rv64MMIOWrite32(address: deviceAddress(supervisorAPLIC + UInt64(offset)), value: value)
   else { fail(0x11) }
+}
+
+func writeDeviceMSI(_ message: RvIMSICMessage) {
+  guard rv64MMIOWrite32(address: deviceAddress(message.address), value: message.data)
+  else { fail(0x18) }
 }
 
 func rtcWrite(_ offset: UInt64, _ value: UInt32) {
@@ -413,6 +424,82 @@ func checkGenerateMSISynchronization() -> UInt64 {
   return 0
 }
 
+/// The contiguous device-MSI run this probe owns. QEMU's one-hart machine has
+/// no guest or group index and only hart index zero, so the layout's widths are
+/// the empty architectural form and the run's file address is the supervisor
+/// file base itself. Identity 72 is exactly aligned for its four-vector run.
+func deviceMSIRun() -> RvIMSICDeviceMSI {
+  guard
+    let layout = RvIMSICInterruptFileLayout(
+      base: supervisorInterruptFile,
+      guestIndexBits: 0,
+      hartIndexBits: 0,
+      groupIndexBits: 0,
+      groupIndexShift: 12),
+    let run = RvIMSICDeviceMSI(
+      firstIdentity: deviceMSIFirstIdentity,
+      vectorCount: deviceMSIVectorCount,
+      implementedIdentities: 255,
+      layout: layout,
+      hartIndex: 0)
+  else { fail(0x1c) }
+  return run
+}
+
+/// Device MSI and MSI-X program exactly the pair RvIMSICDeviceMSI serializes:
+/// the target interrupt-file address and the vector's identity. Writing vector
+/// three and then vector one while interrupts are masked leaves both messages
+/// pending in the real file; when delivery resumes the production stopei claim
+/// drains them in architectural priority order, proving both the contiguous
+/// identity encoding and the shared file address on hardware.
+func checkDeviceMSIRoute() -> UInt64 {
+  resetEvidence()
+  let run = deviceMSIRun()
+  var vector: UInt32 = 0
+  while vector < run.vectorCount {
+    guard let identity = run.identity(vector: vector) else { return 0x90 }
+    setFileIdentity(identity, enabled: true)
+    vector += 1
+  }
+  guard
+    let lateVector = run.identity(vector: 3),
+    let earlyVector = run.identity(vector: 1),
+    let lateMessage = run.message(vector: 3),
+    let earlyMessage = run.message(vector: 1),
+    lateMessage.address == supervisorInterruptFile,
+    earlyMessage.address == supervisorInterruptFile,
+    lateMessage.data == lateVector,
+    earlyMessage.data == earlyVector
+  else { return 0x91 }
+
+  let token = rv64MaskInterrupts()
+  writeDeviceMSI(lateMessage)
+  writeDeviceMSI(earlyMessage)
+  guard spinUntil(patience, {
+    filePending(lateVector) && filePending(earlyVector)
+  }) else {
+    rv64RestoreInterrupts(token)
+    return 0x92
+  }
+  resetEvidence()
+  rv64RestoreInterrupts(token)
+
+  let expected = UInt64(earlyVector) | UInt64(lateVector) << 8
+  guard spinUntil(patience, { claimCount == 2 }) else { return 0x93 }
+  pauseSome()
+  guard externalTraps == 1, claimCount == 2, claimOrder == expected,
+    !filePending(earlyVector), !filePending(lateVector)
+  else { return 0x94 }
+
+  vector = 0
+  while vector < run.vectorCount {
+    guard let identity = run.identity(vector: vector) else { return 0x95 }
+    setFileIdentity(identity, enabled: false)
+    vector += 1
+  }
+  return 0
+}
+
 /// The clock is wired to the machine domain and reaches this child domain
 /// only because firmware delegated source 11 and programmed its MSI address.
 /// Its high level is asserted before the source is unmasked, so only the
@@ -466,6 +553,8 @@ func main() -> UInt64 {
   result = checkPriorityOrder()
   guard result == 0 else { return result }
   result = checkPriorityThreshold()
+  guard result == 0 else { return result }
+  result = checkDeviceMSIRoute()
   guard result == 0 else { return result }
   result = checkRTCLevelRoute()
   guard result == 0 else { return result }

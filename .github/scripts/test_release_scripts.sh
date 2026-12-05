@@ -848,6 +848,10 @@ make_repro_checkout() {
     printf 'export ignored witness\n' > "$checkout/some/pkg/export-ignored-witness"
     printf 'substitution $Format:%%H$ witness\n' \
         > "$checkout/some/pkg/subst-witness"
+    # Build-plugin inputs can be files beside the package closure rather
+    # than package roots themselves. Keep this one outside some/pkg so only
+    # an explicit RELEASE_PATHS entry can export it.
+    printf 'train record input\n' > "$checkout/some/TARWIN-CHANGES.md"
     printf 'eol-witness text eol=crlf\nexport-ignored-witness export-ignore\nsubst-witness export-subst\n' \
         > "$checkout/some/pkg/.gitattributes"
     git init -q "$checkout"
@@ -856,7 +860,7 @@ make_repro_checkout() {
     git -C "$checkout" add some/pkg/Package.swift \
         some/pkg/mtime-a some/pkg/mtime-b some/pkg/eol-witness \
         some/pkg/export-ignored-witness some/pkg/subst-witness \
-        some/pkg/.gitattributes 2>/dev/null
+        some/pkg/.gitattributes some/TARWIN-CHANGES.md 2>/dev/null
     git -C "$checkout" commit -q -m fixture
 }
 
@@ -969,6 +973,9 @@ case "$product" in
     subst-witness)
         cat subst-witness
         ;;
+    plugin-input)
+        cat ../TARWIN-CHANGES.md
+        ;;
     *)
         exit 2
         ;;
@@ -995,9 +1002,10 @@ run_repro() {
     output=$2
     checkout=${3:-$repro}
     fake_linux=${4:-}
+    paths=${5:-some/pkg}
     (cd "$checkout" && PATH="$reprobin:$PATH" \
         UNCONTROLLED_CI_VALUE=runner-detail FAKE_UNAME_LINUX="$fake_linux" \
-        RELEASE_PATHS=some/pkg \
+        RELEASE_PATHS="$paths" \
         bash "$scripts/verify_reproducible_build.sh" \
         some/pkg "$mode" "$output")
 }
@@ -1031,6 +1039,14 @@ printf 'substitution $Format:%%H$ witness\n' \
     > "$work/repro-subst-witness.expected"
 check "release export preserves export-subst placeholders byte-exactly" 0 \
     cmp -s "$work/repro-subst-witness.expected" "$work/repro-subst-witness"
+
+check "individual plugin input file export builds reproducibly" 0 \
+    run_repro plugin-input "$work/repro-plugin-input" "$repro" '' \
+        'some/pkg
+some/TARWIN-CHANGES.md'
+printf 'train record input\n' > "$work/repro-plugin-input.expected"
+check "release export carries the exact plugin input file bytes" 0 \
+    cmp -s "$work/repro-plugin-input.expected" "$work/repro-plugin-input"
 
 check "Linux-shaped reproducible build accepted" 0 \
     run_repro arguments "$work/repro-arguments" "$repro" linux
@@ -1740,6 +1756,42 @@ EOF
     refuse_kmir_input "computed unsafe flags are not hidden by comment literals" \
         "unsafe build flags"
 
+    # Build-tool and macro targets execute package code while compiling. Their
+    # source being exported does not bound the host state that code can read,
+    # so either shape must fail release planning before a builder starts when
+    # no exact input-file vetting covers it.
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(
+            name: "kmir",
+            plugins: [.plugin(name: "generate")]),
+        .plugin(
+            name: "generate",
+            capability: .buildTool()),
+    ]
+)
+EOF
+    refuse_kmir_input "unvetted build-tool plugin input refused" \
+        "unvetted build-time plugin target generate"
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(name: "kmir"),
+        .macro(name: "compileTime"),
+    ]
+)
+EOF
+    refuse_kmir_input "macro target input refused" \
+        "compiler macro target"
+
     # Parent traversal that escapes the checkout must remain an escape. If it
     # were collapsed at the root, this dependency would be mistaken for the
     # root-relative `outside` fixture below and mirror/export the wrong tree.
@@ -1789,7 +1841,12 @@ EOF
     mkdir -p "$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests" \
         "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageTests" \
         "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageLinkTests" \
-        "$mirror/tessera-packages/tarwin/tarboot/tests/TarbootTests"
+        "$mirror/tessera-packages/tarwin/tarboot/tests/TarbootTests" \
+        "$mirror/tessera-packages/tarwin/tarwin-update" \
+        "$mirror/tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall"
+    printf '# train record\n' > "$mirror/tessera-packages/tarwin/TARWIN-CHANGES.md"
+    printf 'let callNumbers = 0\n' \
+        > "$mirror/tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift"
     cat > "$mirror/tessera-packages/tarwin/packaging/Package.swift" <<'EOF'
 // swift-tools-version: 6.0
 import PackageDescription
@@ -1799,6 +1856,7 @@ let package = Package(
         .executable(name: "tarwin-package-check", targets: ["check"]),
         .executable(name: "tarwin-package-pack", targets: ["pack"]),
     ],
+    dependencies: [.package(path: "../tarwin-update")],
     targets: [
         .executableTarget(name: "check"),
         .executableTarget(name: "pack"),
@@ -1808,6 +1866,29 @@ let package = Package(
             path: "tests/TarwinPackagingTests"),
     ]
 )
+EOF
+    cat > "$mirror/tessera-packages/tarwin/tarwin-update/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "TarwinUpdate",
+    dependencies: [.package(path: "../tarwin-syscall")],
+    targets: [
+        .target(
+            name: "TarwinUpdate",
+            plugins: [
+                .plugin(name: "RunningTrain"),
+                .plugin(name: "CallTableDigest"),
+            ]),
+        .plugin(name: "RunningTrain", capability: .buildTool()),
+        .plugin(name: "CallTableDigest", capability: .buildTool()),
+    ]
+)
+EOF
+    cat > "$mirror/tessera-packages/tarwin/tarwin-syscall/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "TarwinSyscall", targets: [])
 EOF
     cat > "$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests/ReleaseSuites.swift" <<'EOF'
 final class MirrorValidationTests {}
@@ -1893,6 +1974,37 @@ EOF
     fi
     check "packaging validation emits its complete test target" 0 \
         grep -Fq 'TarwinPackagingTests' "$output_file"
+    check "vetted train-record plugin input joins the release export" 0 \
+        grep -Fq 'tessera-packages/tarwin/TARWIN-CHANGES.md' "$output_file"
+    check "vetted call-table plugin input joins the release export" 0 \
+        grep -Fq 'tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift' \
+        "$output_file"
+
+    # The input registry is part of the release contract, not documentation:
+    # if the train record moves, planning must fail before a builder starts
+    # rather than letting the plugin rediscover the hole inside one matrix leg.
+    mv "$mirror/tessera-packages/tarwin/TARWIN-CHANGES.md" \
+        "$work/TARWIN-CHANGES.md"
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-missing-plugin-input" \
+        "${detect_dirty_runner[@]}" \
+        --release-info tessera-packages/tarwin/packaging \
+        --tag packaging-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    mv "$work/TARWIN-CHANGES.md" \
+        "$mirror/tessera-packages/tarwin/TARWIN-CHANGES.md"
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   missing vetted plugin input refused during planning"
+    else
+        failures=$((failures + 1))
+        echo "FAIL missing vetted plugin input refused during planning (status $status)"
+    fi
+    expect_in "missing plugin input names the train record" \
+        "tessera-packages/tarwin/TARWIN-CHANGES.md"
+    expect_in "missing plugin input explains the planning failure" \
+        "vetted build-plugin inputs missing"
     if grep -Eq 'MirrorValidationTests|PublicationValidationTests' \
             "$output_file"; then
         failures=$((failures + 1))

@@ -1,6 +1,6 @@
 /// Privileged authorities named by Tarwin §9.4. Values are kernel-internal;
 /// the kind never becomes a user-visible handle encoding.
-public enum TarwinResourceKind: UInt32 {
+public enum TarwinResourceKind: UInt32, Sendable {
   case launch = 0
   case deviceRoot = 1
   case namespace = 2
@@ -14,7 +14,7 @@ public enum TarwinResourceKind: UInt32 {
   public static let kindCount = 10
 }
 
-public enum ResourceRegistration {
+public enum ResourceRegistration: Equatable, Sendable {
   case created
   case wrongType
   case wrongRights

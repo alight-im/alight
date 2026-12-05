@@ -112,11 +112,21 @@ final class PartitionMapTests: XCTestCase {
     XCTAssertNil(RemovableVolumeMap.scan(media: extended, sectorBytes: 512))
   }
 
+  private func sealGPTHeader(_ bytes: inout [UInt8], at headerAt: Int, size: Int = 92) {
+    put32(&bytes, headerAt + 16, 0)
+    var input = Array(bytes[headerAt..<(headerAt + size)])
+    input[16] = 0
+    input[17] = 0
+    input[18] = 0
+    input[19] = 0
+    put32(&bytes, headerAt + 16, crc32(input))
+  }
+
   private func gptMedia(overlap: Bool = false) -> PartitionBytes {
-    let media = PartitionBytes(sectors: 64, sectorBytes: 512)
+    let media = PartitionBytes(sectors: 128, sectorBytes: 512)
     media.bytes[510] = 0x55
     media.bytes[511] = 0xaa
-    mbrEntry(&media.bytes, 0, type: 0xee, first: 1, count: 63)
+    mbrEntry(&media.bytes, 0, type: 0xee, first: 1, count: 127)
 
     var entries = [UInt8](repeating: 0, count: 128 * 128)
     entries[0] = 1
@@ -133,19 +143,14 @@ final class PartitionMapTests: XCTestCase {
     put32(&media.bytes, headerAt + 8, 0x0001_0000)
     put32(&media.bytes, headerAt + 12, 92)
     put64(&media.bytes, headerAt + 24, 1)
-    put64(&media.bytes, headerAt + 32, 63)
+    put64(&media.bytes, headerAt + 32, 127)
     put64(&media.bytes, headerAt + 40, 34)
     put64(&media.bytes, headerAt + 48, 61)
     put64(&media.bytes, headerAt + 72, 2)
     put32(&media.bytes, headerAt + 80, 128)
     put32(&media.bytes, headerAt + 84, 128)
     put32(&media.bytes, headerAt + 88, entriesCRC)
-    var crcInput = Array(media.bytes[headerAt..<(headerAt + 92)])
-    crcInput[16] = 0
-    crcInput[17] = 0
-    crcInput[18] = 0
-    crcInput[19] = 0
-    put32(&media.bytes, headerAt + 16, crc32(crcInput))
+    sealGPTHeader(&media.bytes, at: headerAt)
     return media
   }
 
@@ -182,17 +187,12 @@ final class PartitionMapTests: XCTestCase {
     put64(&media.bytes, headerAt + 24, 1)
     put64(&media.bytes, headerAt + 32, 15)
     put64(&media.bytes, headerAt + 40, 6)
-    put64(&media.bytes, headerAt + 48, 14)
+    put64(&media.bytes, headerAt + 48, 10)
     put64(&media.bytes, headerAt + 72, 2)
     put32(&media.bytes, headerAt + 80, 128)
     put32(&media.bytes, headerAt + 84, 128)
     put32(&media.bytes, headerAt + 88, entriesCRC)
-    var crcInput = Array(media.bytes[headerAt..<(headerAt + 92)])
-    crcInput[16] = 0
-    crcInput[17] = 0
-    crcInput[18] = 0
-    crcInput[19] = 0
-    put32(&media.bytes, headerAt + 16, crc32(crcInput))
+    sealGPTHeader(&media.bytes, at: headerAt)
 
     let map = RemovableVolumeMap.scan(media: media, sectorBytes: 4096)
     XCTAssertEqual(map?.volumes.map(\.firstSector), [6])
@@ -206,11 +206,88 @@ final class PartitionMapTests: XCTestCase {
 
     let largerImage = gptMedia()
     largerImage.bytes.append(contentsOf: [UInt8](repeating: 0, count: 512 * 512))
+    put32(&largerImage.bytes, 446 + 12, 639)
+    put64(&largerImage.bytes, 512 + 32, 639)
+    sealGPTHeader(&largerImage.bytes, at: 512)
     let large = CountingPartitionBytes(largerImage)
     XCTAssertNotNil(RemovableVolumeMap.scan(media: large, sectorBytes: 512))
 
     XCTAssertEqual(large.reads, small.reads)
     XCTAssertEqual(large.bytesRead, small.bytesRead)
+  }
+
+  func testGPTAuthenticatesExtendedHeadersAndRejectsMalformedTableShapes() {
+    let padding = gptMedia()
+    padding.bytes[512 + 92] = 1
+    XCTAssertNil(RemovableVolumeMap.scan(media: padding, sectorBytes: 512))
+
+    let widened = gptMedia()
+    put32(&widened.bytes, 512 + 12, 93)
+    sealGPTHeader(&widened.bytes, at: 512, size: 93)
+    XCTAssertNotNil(RemovableVolumeMap.scan(media: widened, sectorBytes: 512))
+
+    let empty = gptMedia()
+    put32(&empty.bytes, 512 + 80, 0)
+    put32(&empty.bytes, 512 + 88, crc32([]))
+    sealGPTHeader(&empty.bytes, at: 512)
+    XCTAssertNil(RemovableVolumeMap.scan(media: empty, sectorBytes: 512))
+
+    let undersized = gptMedia()
+    put32(&undersized.bytes, 512 + 80, 1)
+    put32(&undersized.bytes, 512 + 88, crc32(Array(undersized.bytes[1024..<1152])))
+    put64(&undersized.bytes, 512 + 48, 94)
+    sealGPTHeader(&undersized.bytes, at: 512)
+    XCTAssertNil(RemovableVolumeMap.scan(media: undersized, sectorBytes: 512))
+
+    let legacyEntrySize = gptMedia()
+    for index in 1024..<(1024 + 128 * 128) { legacyEntrySize.bytes[index] = 0 }
+    legacyEntrySize.bytes[1024] = 1
+    put64(&legacyEntrySize.bytes, 1024 + 32, 41)
+    put64(&legacyEntrySize.bytes, 1024 + 40, 50)
+    put32(&legacyEntrySize.bytes, 512 + 80, 120)
+    put32(&legacyEntrySize.bytes, 512 + 84, 136)
+    put32(
+      &legacyEntrySize.bytes, 512 + 88,
+      crc32(Array(legacyEntrySize.bytes[1024..<(1024 + 120 * 136)])))
+    sealGPTHeader(&legacyEntrySize.bytes, at: 512)
+    XCTAssertNil(RemovableVolumeMap.scan(media: legacyEntrySize, sectorBytes: 512))
+
+    // Widening entries to 256 bytes makes the fixture's second 128-byte entry
+    // part of the first entry's reserved tail. Even though the array bytes and
+    // CRC are unchanged, that nonzero reserved space is malformed.
+    let nonzeroEntryReserve = gptMedia()
+    put32(&nonzeroEntryReserve.bytes, 512 + 80, 64)
+    put32(&nonzeroEntryReserve.bytes, 512 + 84, 256)
+    sealGPTHeader(&nonzeroEntryReserve.bytes, at: 512)
+    XCTAssertNil(RemovableVolumeMap.scan(media: nonzeroEntryReserve, sectorBytes: 512))
+  }
+
+  func testGPTRejectsUsableBytesInsideEitherEntryArray() {
+    let wrongProtectiveSize = gptMedia()
+    put32(&wrongProtectiveSize.bytes, 446 + 12, 126)
+    XCTAssertNil(RemovableVolumeMap.scan(media: wrongProtectiveSize, sectorBytes: 512))
+
+    let staleBackup = gptMedia()
+    staleBackup.bytes.append(contentsOf: [UInt8](repeating: 0, count: 512))
+    XCTAssertNil(RemovableVolumeMap.scan(media: staleBackup, sectorBytes: 512))
+
+    let primary = gptMedia()
+    put64(&primary.bytes, 512 + 72, 1)
+    sealGPTHeader(&primary.bytes, at: 512)
+    XCTAssertNil(RemovableVolumeMap.scan(media: primary, sectorBytes: 512))
+
+    // The 16 KiB entry array of the fixture occupies sectors 95…126 ahead of
+    // the backup header at 127. Ending usable space at 94 is exact; one
+    // sector later overlaps that array even though no declared volume does.
+    let edge = gptMedia()
+    put64(&edge.bytes, 512 + 48, 94)
+    sealGPTHeader(&edge.bytes, at: 512)
+    XCTAssertNotNil(RemovableVolumeMap.scan(media: edge, sectorBytes: 512))
+
+    let backupOverlap = gptMedia()
+    put64(&backupOverlap.bytes, 512 + 48, 95)
+    sealGPTHeader(&backupOverlap.bytes, at: 512)
+    XCTAssertNil(RemovableVolumeMap.scan(media: backupOverlap, sectorBytes: 512))
   }
 
   func testOverlappingGPTVolumesAndATamperedHeaderAreNotScanned() {

@@ -17,8 +17,8 @@ import Foundation
 //
 // `--release-info` instead emits the release matrices as `macos` and `linux`,
 // the exact artifact names as `artifacts`, and the validation filters plus
-// package-local dependency export paths as the line-separated multiline
-// outputs `validations` and `release_paths`.
+// package-local dependency and vetted build-plugin input export paths as the
+// line-separated multiline outputs `validations` and `release_paths`.
 //
 // Usage:
 //   swift detect_dirty.swift --before <sha> --after <sha>   diff two commits
@@ -93,6 +93,23 @@ let releaseProducts: [String: [String: [String]]] = [
 // development executables belong here rather than in publication matrices.
 let releaseProductExclusions: [String: [String]] = [
     "infrastructure/cairn-swift": ["cairn-server-bench"],
+]
+
+// Build-tool plugins run package code while the artifact is built, so their
+// input files are part of the tagged source a release must export. A plugin
+// is publishable only when its exact package and target are vetted here with
+// every checkout-relative input file its generated build commands read.
+// TarwinUpdate's two generators read the train record beside the Tarwin
+// packages and the system-call table inside tarwin-syscall; everything else
+// about them is executable or Swift source already inside the dependency
+// closure. Macro targets are compiler plugins and have no vetted exceptions.
+let vettedBuildPluginInputs: [String: [String: [String]]] = [
+    "tessera-packages/tarwin/tarwin-update": [
+        "RunningTrain": ["tessera-packages/tarwin/TARWIN-CHANGES.md"],
+        "CallTableDigest": [
+            "tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift",
+        ],
+    ],
 ]
 
 // The package word a release tag must start with. This cannot be derived
@@ -864,6 +881,7 @@ for package in packageDirs {
 var deps: [String: Set<String>] = [:]
 var unresolvedDeps: [String: Set<String>] = [:]
 var nonExportableDeps: [String: Set<String>] = [:]
+var pluginExportInputsByPackage: [String: Set<String>] = [:]
 for (package, manifest) in manifests {
     var packageDeps: Set<String> = []
     var missing: Set<String> = []
@@ -952,6 +970,38 @@ for (package, manifest) in manifests {
         !groups("pkgConfig\\s*:", in: manifest).isEmpty {
         nonExportable.insert("a system-library or pkg-config build input")
     }
+    // Build-tool and compiler plugins are code that runs while the artifact
+    // is built. A build tool is publishable only when its exact target is
+    // vetted above with the input files its generated commands read; anything
+    // else can read host state neither the export nor the two scrubbed builds
+    // can bound. Macro targets are compiler plugins and remain unvetted.
+    var pluginExportInputs: Set<String> = []
+    let pluginScan = scanCallBlocks(named: ".plugin", in: manifest)
+    scanErrors.append(contentsOf: pluginScan.errors)
+    for block in pluginScan.blocks {
+        guard let arguments = callArguments(in: block),
+              let nameExpression = arguments["name"],
+              let pluginName = ordinaryStringLiteralSpelling(nameExpression),
+              !pluginName.contains("\\") else {
+            nonExportable.insert(
+                "a build-time plugin target whose name is not statically scannable")
+            continue
+        }
+        // A plugin usage names the target it invokes but has no capability
+        // argument. The declaration is what identifies the implementation;
+        // it is scanned in the package that defines the target.
+        guard arguments["capability"] != nil else { continue }
+        if let inputs = vettedBuildPluginInputs[package]?[pluginName] {
+            pluginExportInputs.formUnion(inputs)
+        } else {
+            nonExportable.insert("unvetted build-time plugin target \(pluginName)")
+        }
+    }
+    let macroScan = scanCallBlocks(named: ".macro", in: manifest)
+    scanErrors.append(contentsOf: macroScan.errors)
+    if !macroScan.blocks.isEmpty {
+        nonExportable.insert("a compiler macro target")
+    }
     // Unsafe flags need the explicit input-free vetting above: every other
     // flag can inject a search path, library, linker object or toolchain
     // detail the tagged export does not carry.
@@ -973,6 +1023,7 @@ for (package, manifest) in manifests {
     deps[package] = packageDeps
     unresolvedDeps[package] = missing
     nonExportableDeps[package] = nonExportable
+    pluginExportInputsByPackage[package] = pluginExportInputs
 }
 
 if let releaseInfo = releaseInfoPath {
@@ -1021,6 +1072,7 @@ if let releaseInfo = releaseInfoPath {
     var dependenciesSeen: Set<String> = []
     var missingReleaseDeps: Set<String> = []
     var nonExportableReleaseDeps: Set<String> = []
+    var releasePluginInputs: Set<String> = []
     while let package = dependencyQueue.popLast() {
         for dependency in deps[package] ?? [] {
             if dependenciesSeen.insert(dependency).inserted {
@@ -1031,6 +1083,7 @@ if let releaseInfo = releaseInfoPath {
         for dependency in nonExportableDeps[package] ?? [] {
             nonExportableReleaseDeps.insert("\(package) depends on \(dependency)")
         }
+        releasePluginInputs.formUnion(pluginExportInputsByPackage[package] ?? [])
     }
     if !missingReleaseDeps.isEmpty {
         releaseError("\(releaseInfo) has local dependencies missing from " +
@@ -1040,14 +1093,39 @@ if let releaseInfo = releaseInfoPath {
     // package dependencies and binary targets fetch bytes outside that commit
     // at build time; computed local paths cannot be statically exported or
     // checked against the mirror boundary; system-library/pkg-config inputs
-    // resolve against the build host; and unsafe flags can name inputs the
-    // static export cannot enumerate. Any one would make the artifact depend
-    // on state the release does not carry, so planning fails before any
+    // resolve against the build host; unvetted plugin or macro code runs with
+    // inputs the export cannot enumerate; and unsafe flags can name inputs
+    // the static export cannot enumerate. Any one would make the artifact
+    // depend on state the release does not carry, so planning fails before any
     // builder starts.
     if !nonExportableReleaseDeps.isEmpty {
         releaseError("\(releaseInfo) has build inputs outside the " +
             "exported tagged commit: " +
             nonExportableReleaseDeps.sorted().joined(separator: ", "))
+    }
+    // Vetted plugin input files are root-relative checkout paths rather
+    // than package roots. Validate them before they join the export: a moved
+    // train record or system-call table must fail planning rather than be
+    // rediscovered as a missing input by one build inside the matrix.
+    let malformedPluginInputs = releasePluginInputs.filter { input in
+        let components = input.split(separator: "/", omittingEmptySubsequences: false)
+            .map { String($0) }
+        return input.isEmpty || input.hasPrefix("/") || input.contains("\\") ||
+            input.contains(":") || components.contains("..") ||
+            components.contains(".") || resolvePath("", input) != input
+    }
+    if !malformedPluginInputs.isEmpty {
+        releaseError("release plugin input registry carries non-root-relative paths: " +
+            malformedPluginInputs.sorted().joined(separator: ", "))
+    }
+    let missingPluginInputs = releasePluginInputs.filter { input in
+        !FileManager.default.fileExists(
+            atPath: (root as NSString).appendingPathComponent(input))
+    }
+    if !missingPluginInputs.isEmpty {
+        releaseError("\(releaseInfo) has vetted build-plugin inputs missing " +
+            "from this checkout: " +
+            missingPluginInputs.sorted().joined(separator: ", "))
     }
     // Checking only the release package against the mirror allow list is not
     // enough in a private checkout: every package its products compile in is
@@ -1056,7 +1134,8 @@ if let releaseInfo = releaseInfoPath {
     // In the public mirror such a dependency is usually absent and fails
     // above; this check closes the same boundary when the private monorepo
     // can resolve it.
-    let exportClosure = dependenciesSeen.union([releaseInfo]).sorted()
+    let exportClosure = dependenciesSeen.union([releaseInfo])
+        .union(releasePluginInputs).sorted()
     let unmirroredReleaseDeps = exportClosure.filter {
         $0 != releaseInfo && !mirrorPublishes($0)
     }
