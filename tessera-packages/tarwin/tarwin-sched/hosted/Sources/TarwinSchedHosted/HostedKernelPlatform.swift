@@ -2,6 +2,7 @@ import TarwinArchHostedMachine
 import TarwinSched
 import TarwinSchedKernel
 import TarwinTime
+import TarwinTimeDeep
 
 // The hosted machine as a processor boundary of the kernel scheduler
 // (Tarwin.md sections 12 and 17.2). The scheduler core is generic over
@@ -155,6 +156,14 @@ public protocol HostedKernelSchedulerOwner {
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan
   /// Fire a bounded batch of a processor's due timer objects.
   static func fireTimerObjects(on cpu: Int, at now: SystemTime)
+  /// The processor's pinned deep-timer lane when the kernel composes section
+  /// 17.2 through a deadline center rather than folding every wake into the
+  /// scheduler's own comparator call.
+  static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>?
+  /// The scheduler's registration in that lane's deadline center.
+  static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey?
+  /// The kernel clock object of the same counter epoch as the hosted machine.
+  static func deepTimerClocks() -> UnsafePointer<SystemClocks>?
   /// The processor's section 12.11 target meter, when it has one.
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter?
   /// Whether two threads share one address space for the target meter's
@@ -166,6 +175,14 @@ public protocol HostedKernelSchedulerOwner {
   )
   /// Stop the kernel on a broken scheduler invariant.
   static func fault(_ fault: KernelSchedulerFault) -> Never
+}
+
+extension HostedKernelSchedulerOwner {
+  /// A composition without deep timer lanes keeps the legacy direct-comparator
+  /// programming of `KernelSchedulerPlatform`.
+  public static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? { nil }
+  public static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? { nil }
+  public static func deepTimerClocks() -> UnsafePointer<SystemClocks>? { nil }
 }
 
 /// The section 12.11 clock of one hosted scheduler machine. Time comes from
@@ -280,6 +297,73 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       case .accepted(let effectiveAt) = machine.requestFrequency(cluster: index, hz: hz)
     else { return nil }
     return effectiveAt
+  }
+
+  /// Program through the processor's deep deadline center when the owner
+  /// composed one. The scheduler publishes only its own source; timer-object
+  /// and accounting sources already in the center participate in the one
+  /// architectural compare. Without a lane this preserves the legacy direct
+  /// comparator composition exactly.
+  public static func programWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    if let lane = Owner.deepTimerLane(on: cpu),
+      let source = Owner.deepTimerSchedulerSource(on: cpu),
+      let clocks = Owner.deepTimerClocks()
+    {
+      var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+      return programKernelSchedulerWake(
+        lane: &lane.pointee, source: source, schedulerWake: schedulerWake,
+        clock: clocks.pointee, hardware: &hardware)
+    }
+
+    let objectWake = monotonicWakeProgramming(timerObjectsWake(on: cpu, at: now), at: now)
+    var schedulerDeadline: UInt64?
+    var objectDeadline: UInt64?
+    if case .atMonotonic(let deadline) = schedulerWake { schedulerDeadline = deadline }
+    if case .atMonotonic(let deadline) = objectWake { objectDeadline = deadline }
+    if schedulerWake == .unavailable || objectWake == .unavailable { return .unavailable }
+    let programmed: UInt64?
+    switch (schedulerDeadline, objectDeadline) {
+    case (nil, nil): programmed = nil
+    case (let a?, nil): programmed = a
+    case (nil, let b?): programmed = b
+    case (let a?, let b?): programmed = min(a, b)
+    }
+    guard setDeadline(programmed) else { return .refused }
+    return .programmed(programmed)
+  }
+
+  /// Begin service of the deep comparator interrupt on `cpu`, draining one
+  /// bounded batch into caller-owned fixed output. The pre-drain center root
+  /// in the result is the routing evidence the kernel uses to decide whether
+  /// `KernelScheduler.interruptThreadWork` is part of this interrupt pass.
+  public static func beginDeepTimerInterrupt(
+    on cpu: Int, into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
+  ) -> KernelSchedulerComparatorInterruptBegin? {
+    guard let lane = Owner.deepTimerLane(on: cpu),
+      let source = Owner.deepTimerSchedulerSource(on: cpu),
+      let clocks = Owner.deepTimerClocks()
+    else { return nil }
+    var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+    return beginKernelSchedulerComparatorInterrupt(
+      lane: &lane.pointee, schedulerSource: source, clock: clocks.pointee,
+      hardware: &hardware, into: output)
+  }
+
+  /// Finish one split deep comparator interrupt after every implicated owner
+  /// has drained or republished. The single architectural compare written
+  /// here represents the final center state, not each owner's intermediate
+  /// mutation.
+  public static func finishDeepTimerInterrupt(
+    on cpu: Int
+  ) -> KernelSchedulerComparatorInterruptEnd? {
+    guard let lane = Owner.deepTimerLane(on: cpu),
+      let clocks = Owner.deepTimerClocks()
+    else { return nil }
+    var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+    return finishKernelSchedulerComparatorInterrupt(
+      lane: &lane.pointee, clock: clocks.pointee, hardware: &hardware)
   }
 
   public static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {

@@ -25,7 +25,10 @@ name: Release
 #   registered package's binaries can never be published under another's tag;
 # - the same plan enforces the public mirror boundary across the package's
 #   whole local dependency closure, so a private checkout that can resolve an
-#   unmirrored dependency still cannot publish its code in a public binary;
+#   unmirrored dependency still cannot publish its code in a public binary.
+#   Remote dependencies and computed local paths are refused outright: their
+#   bytes are not statically carried by the tagged export, so they can never
+#   be mirror-checked or rebuilt from the release commit alone;
 # - the plan first runs the release automation's fixture regression suite, so
 #   a validator that stopped refusing bad input cannot be used to publish a
 #   release merely because the workflow itself still parses. Changes to the

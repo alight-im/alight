@@ -174,11 +174,19 @@ func inspectLayout(
   { return nil }
   let programs = start..<end
   guard r.validSectionInventory(programs: programs) else { return nil }
+  let structural = InspectedImage(
+    entry: entry, notes: notes, programHeaders: programs, loaderRecords: nil)
+  // PT_GNU_RELRO is image structure, not a hint installation may reinterpret:
+  // malformed ordering, coverage or file displacement fails the same immutable
+  // image before signature admission or any loader record is consumed.
+  guard ImageRelroCursor(structural, file: bytes, addressLimit: addressLimit) != nil else {
+    return nil
+  }
   switch r.findMetadataSection(".tirload", programs: programs, unloaded: false) {
   case .invalid: return nil
   case .absent:
     guard !requiresLoaderRecords else { return nil }
-    return InspectedImage(entry: entry, notes: notes, programHeaders: programs, loaderRecords: nil)
+    return structural
   case .found(let extent):
     return InspectedImage(
       entry: entry, notes: notes, programHeaders: programs, loaderRecords: extent)
