@@ -311,6 +311,18 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// reach this evidence: its unentered secondaries are the controller's
   /// own all-or-nothing publication refusal instead.
   case secondaryStartupNotDriven
+  /// The controller presented for publication is not the controller evidence
+  /// the composition's one secondary-startup drive consumed. The boolean
+  /// fields report exactly which evidence still matches the drive: a
+  /// controller copied as a value after the drive shares the same immutable
+  /// inventory memory, mutable startup-state memory and internal drive proof
+  /// and is the same evidence, while a freshly written controller only
+  /// repeats identities and can manufacture the same terminal states outside
+  /// the composition's mechanism, trampoline and entry-point proofs — even
+  /// when the caller reuses the same backing memory for the replacement.
+  case secondaryStartupControllerEvidenceMismatch(
+    inventoryMemoryMatches: Bool, stateMemoryMatches: Bool,
+    compositionDriveEvidenceMatches: Bool)
   /// The secondary kernel entry presented to an aarch64 or rv64 startup
   /// drive lies inside one admitted usable-memory-inventory region. Those
   /// drives release the processor directly at the entry in kernel memory,
@@ -540,6 +552,12 @@ public struct EarlyBootComposition {
   /// the first doorbell the drive issues and never cleared, so a terminal
   /// drive failure cannot be retried into a double processor start.
   private var startupDriveConsumed = false
+  /// Identity of the controller evidence whose startup drive the composition
+  /// consumed: the immutable inventory and mutable startup-state backing
+  /// extents. The driven controller carries the same identity internally, so
+  /// publication can distinguish a post-drive value copy from a replacement
+  /// constructed over even exactly the same memory.
+  private var drivenStartupControllerIdentity: CPUStartupCompositionDriveIdentity?
   /// The established heap layout, present once the heap is established.
   public private(set) var heapLayout: KernelHeapLayout?
   /// The verified measured-boot evidence, present once the handed-off
@@ -1240,11 +1258,15 @@ public struct EarlyBootComposition {
   /// publication scratch that would destroy the evidence being published is
   /// exact refusal evidence rather than a partially overwritten boot. A
   /// population with secondary processors must have been started through
-  /// the composition's own drive: the controller's entry evidence records
-  /// transitions without proving they were driven inside the composition's
-  /// mechanism, trampoline and entry-point proofs, so publication without
-  /// the drive is exact refusal evidence even when every state reads
-  /// entered. The count the composition records remains the controller's
+  /// the composition's own drive, and the controller presented here must
+  /// carry the same inventory memory, startup-state memory and internal
+  /// drive proof that drive consumed: a post-drive value copy shares that
+  /// evidence, while a replacement controller can copy the same identities
+  /// and write the same terminal states outside the composition's mechanism,
+  /// trampoline and entry-point proofs, even over reused backing memory.
+  /// Publication without the drive, or over replacement evidence, is exact
+  /// refusal evidence even when every state reads entered.
+  /// The count the composition records remains the controller's
   /// own publication evidence, so a partially entered machine cannot reach
   /// machine-security activation through this composition at all.
   @unsafe public mutating func publishProcessorPopulation(
@@ -1270,18 +1292,32 @@ public struct EarlyBootComposition {
     // follows every corruption and substitution proof: a controller whose
     // inventory, state or publication memory already disagrees with the
     // machine has more exact evidence to report than the missing drive.
-    // The controller the drive ran on is not compared here because the
-    // inventory validation above already proves the presented controller
-    // describes this machine exactly; what the drive artifact adds is that
-    // its kernel-entry transitions were driven inside the composition's
-    // mechanism, trampoline and entry-point proofs rather than outside
-    // them. The check is pre-write either way and changes no state.
-    // Consumption rather than the report is the evidence: a drive that
-    // consumed its attempt and failed leaves at least one secondary
-    // unentered, so the controller's own all-or-nothing publication
-    // refusal below names that machine more exactly than this gate can.
-    if controller.processorCount > 1, !startupDriveConsumed {
-      return .failure(.secondaryStartupNotDriven)
+    // Consumption rather than the report is the first evidence: a drive
+    // that consumed its attempt and failed leaves at least one secondary
+    // unentered, so the controller's own all-or-nothing publication refusal
+    // below names that machine more exactly than this gate can. Once a drive
+    // was consumed, the controller presented here must also be the same
+    // evidence the drive consumed. A post-drive value copy shares the backing
+    // extents and the internal drive proof; a replacement controller over
+    // other memory, or reconstructed over even the same memory, can copy the
+    // same firmware identities and write the same terminal states without
+    // any of the composition's mechanism, trampoline or entry-point proofs.
+    // Both checks are pre-write and change no state.
+    if controller.processorCount > 1 {
+      guard startupDriveConsumed else { return .failure(.secondaryStartupNotDriven) }
+      let inventoryMemoryMatches =
+        controller.inventoryMemory == drivenStartupControllerIdentity?.inventoryMemory
+      let stateMemoryMatches =
+        controller.stateMemory == drivenStartupControllerIdentity?.stateMemory
+      let compositionDriveEvidenceMatches =
+        controller.compositionDriveIdentity == drivenStartupControllerIdentity
+      guard inventoryMemoryMatches && stateMemoryMatches && compositionDriveEvidenceMatches else {
+        return .failure(
+          .secondaryStartupControllerEvidenceMismatch(
+            inventoryMemoryMatches: inventoryMemoryMatches,
+            stateMemoryMatches: stateMemoryMatches,
+            compositionDriveEvidenceMatches: compositionDriveEvidenceMatches))
+      }
     }
     switch controller.publishKernelEnteredCPUs(into: publication) {
     case .failure(let failure):
@@ -1456,7 +1492,11 @@ public struct EarlyBootComposition {
   /// Consume the one drive attempt and run the architecture drive after
   /// `secondaryStartupDriveRefusal` has proven the composition and controller.
   /// The consumption point is deliberately after every pre-machine refusal
-  /// and before the first doorbell the issue closure can publish.
+  /// and before the first doorbell the issue closure can publish. The exact
+  /// backing extents are part of the consumed evidence and are also admitted
+  /// into the controller as internal drive proof: a post-drive value copy
+  /// still names them, while a replacement controller cannot later claim the
+  /// transitions this drive admitted, even over reused backing memory.
   private mutating func driveValidatedSecondaryStartup<IssueFailure: Error & Equatable>(
     controller: inout CPUStartupController,
     issue: (CPUStartupRequest) -> Result<Void, IssueFailure>,
@@ -1465,6 +1505,11 @@ public struct EarlyBootComposition {
     now: () -> UInt64
   ) -> Result<SecondaryCPUStartupDriveReport, SecondaryStartupCompositionFailure<IssueFailure>> {
     startupDriveConsumed = true
+    let identity = CPUStartupCompositionDriveIdentity(
+      inventoryMemory: controller.inventoryMemory,
+      stateMemory: controller.stateMemory)
+    controller.compositionDriveIdentity = identity
+    drivenStartupControllerIdentity = identity
     switch driveSecondaryCPUStartup(
       controller: &controller, issue: issue, securityEvidence: securityEvidence,
       kernelEntryEvidence: kernelEntryEvidence, now: now)

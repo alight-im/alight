@@ -168,10 +168,12 @@ extension XHCIController {
     if force || !trained {
       // USB 2 ports are enabled only by a reset; a USB 3 port that did not
       // train gets a warm reset.
-      let reset: UInt32 = usb3 && !trained ? 1 << 31 : 1 << 4
-      try write32(register, value & Self.portPreserve | reset)
+      let warm = usb3 && !trained
+      let reset: UInt32 = warm ? 1 << 31 : 1 << 4
+      let completion: UInt32 = warm ? 1 << 19 : 1 << 21
+      try write32(register, value & Self.portPreserve | reset | completion)
       try awaitRegister(register, mask: 1 << 4, equals: 0)
-      try awaitRegister(register, mask: 1 << 21, equals: 1 << 21)
+      try awaitRegister(register, mask: completion, equals: completion)
       value = try read32(register)
       try write32(register, value & Self.portPreserve | value & Self.portChanges)
       delay.wait(microseconds: 10_000)  // reset recovery, USB 2.0 section 7.1.7.5

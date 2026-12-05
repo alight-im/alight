@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import TarwinLoaderLinking
 import TarwinLoader
@@ -168,5 +169,168 @@ final class LinkClosureValidationTests: XCTestCase {
       XCTFail("a dependency cycle planned: \(result)")
       return
     }
+  }
+
+  /// One pinned dependency-chain closure for validation scale evidence: the
+  /// empty-named root imports the chain end's object and every framework past
+  /// the first imports its predecessor's object, exactly the shape the
+  /// resolution scale tests use, so dependency extraction, per-image write-set
+  /// validation and eager-order planning are all exercised at once. Output
+  /// storage is allocated once; validation is pure over its inputs, so
+  /// repeated validations of the same closure measure the operation rather
+  /// than a first-touch cost.
+  private final class ValidationChainClosure {
+    let count: Int
+    private let expectedEdges: Int
+    private var allocations: [UnsafeMutableRawBufferPointer] = []
+    private var elements: [LinkClosureInput] = []
+    private var validated: [LinkValidatedImage?]
+    private var edges: [LoaderDependencyEdge]
+    private var nodes: [LoaderDependencyNode]
+    private var order: [LoaderImageLoadStep]
+    private var indegree: [UInt32]
+    private var queue: [UInt32]
+    private var starts: [UInt32]
+    private var scratch: [LoaderWriteDestination]
+    private let moduleStorage: UnsafeMutableBufferPointer<LinkModuleImage>
+
+    private static func frameworkName(_ index: Int) -> String {
+      String(format: "f%02x", index)
+    }
+
+    /// Whether every image of the chain inspected. False only for a malformed
+    /// fixture, which is a test bug rather than a validation outcome.
+    let valid: Bool
+
+    init(frameworkCount: Int, reservationBytes: UInt64) {
+      var inspectedAll = true
+      var fixtures: [(fixture: ClosureFixture, name: String)] = [(
+        ClosureFixture(imports: [(
+          ClosureFixture.importSlot(0), Self.frameworkName(frameworkCount - 1), "object")]),
+        "")]
+      for index in 0..<frameworkCount {
+        let imports: [(slot: UInt64, module: String, symbol: String)] = index == 0
+          ? []
+          : [(ClosureFixture.importSlot(0), Self.frameworkName(index - 1), "object")]
+        fixtures.append((
+          ClosureFixture(imports: imports, exports: ["object"]), Self.frameworkName(index)))
+      }
+      var pinned: [UnsafeMutableRawBufferPointer] = []
+      var built: [LinkClosureInput] = []
+      for entry in fixtures {
+        let file = UnsafeMutableRawBufferPointer.allocate(
+          byteCount: max(entry.fixture.bytes.count, 1), alignment: 1)
+        entry.fixture.bytes.withUnsafeBytes { file.copyMemory(from: $0) }
+        pinned.append(file)
+        let nameCopy = UnsafeMutableBufferPointer<UInt8>.allocate(
+          capacity: max(entry.name.utf8.count, 1))
+        nameCopy.initialize(repeating: 0)
+        for (at, byte) in entry.name.utf8.enumerated() { nameCopy[at] = byte }
+        pinned.append(UnsafeMutableRawBufferPointer(nameCopy))
+        guard let inspected = entry.fixture.inspect() else {
+          inspectedAll = false
+          continue
+        }
+        built.append(LinkClosureInput(
+          image: inspected, file: UnsafeRawBufferPointer(file), machine: ElfMachine.x64,
+          reservationBytes: reservationBytes,
+          name: UnsafeRawBufferPointer(start: nameCopy.baseAddress, count: entry.name.utf8.count),
+          alreadyLoaded: false))
+      }
+      allocations = pinned
+      elements = built
+      valid = inspectedAll
+      count = built.count
+      expectedEdges = frameworkCount
+      validated = [LinkValidatedImage?](repeating: nil, count: count)
+      edges = [LoaderDependencyEdge](
+        repeating: LoaderDependencyEdge(dependent: 0, dependency: 0), count: count * 2)
+      nodes = [LoaderDependencyNode](repeating: LoaderDependencyNode(alreadyLoaded: false), count: count)
+      order = [LoaderImageLoadStep](repeating: LoaderImageLoadStep(image: 0, reuseExisting: false), count: count)
+      indegree = [UInt32](repeating: 0, count: count)
+      queue = [UInt32](repeating: 0, count: count)
+      starts = [UInt32](repeating: 0, count: count + 1)
+      scratch = [LoaderWriteDestination](repeating: LoaderWriteDestination(start: 0, bytes: 0), count: 64)
+      moduleStorage = UnsafeMutableBufferPointer<LinkModuleImage>.allocate(capacity: count)
+    }
+
+    deinit {
+      moduleStorage.deallocate()
+      allocations.forEach { $0.deallocate() }
+    }
+
+    /// One whole-closure validation. False when the exact result is not the
+    /// chain's plan: a validation that drops or refuses an image is a failure
+    /// of the evidence, not a fast measurement.
+    func validate() -> Bool {
+      let result = elements.withUnsafeBufferPointer { inputBuffer in
+        validated.withUnsafeMutableBufferPointer { validatedBuffer in
+          edges.withUnsafeMutableBufferPointer { edgeBuffer in
+            nodes.withUnsafeMutableBufferPointer { nodeBuffer in
+              order.withUnsafeMutableBufferPointer { orderBuffer in
+                indegree.withUnsafeMutableBufferPointer { indegreeBuffer in
+                  queue.withUnsafeMutableBufferPointer { queueBuffer in
+                    starts.withUnsafeMutableBufferPointer { startsBuffer in
+                      scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+                        validateLinkClosure(
+                          inputs: inputBuffer, validated: validatedBuffer,
+                          edgeStorage: edgeBuffer, nodeStorage: nodeBuffer,
+                          order: orderBuffer, indegree: indegreeBuffer,
+                          queue: queueBuffer, edgeStarts: startsBuffer,
+                          writeScratch: scratchBuffer, moduleImages: moduleStorage)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      return result == .planned(edgeCount: expectedEdges)
+    }
+  }
+
+  func testValidationCostPerImageDoesNotGrowWithClosureSize() {
+    // The closure contract of section 7.2 step 3 is that no image is written
+    // before every image's write set is proved, and validation reuses one
+    // scratch across the images exactly so the cost stays linear in the
+    // closure: "writeScratch ... needs the largest single image's entry
+    // count, never their sum". A validation that rescanned earlier images or
+    // revalidated shared evidence per image would multiply the per-image cost
+    // by the closure's size. Measure the same chain shape at two sizes and
+    // normalize by image; the exact plan is checked on every validation.
+    func measurement(frameworkCount: Int, repetitions: Int) -> Double? {
+      let chain = ValidationChainClosure(
+        frameworkCount: frameworkCount, reservationBytes: reservationBytes)
+      guard chain.valid, chain.count == frameworkCount + 1 else {
+        XCTFail("chain closure fixtures do not inspect")
+        return nil
+      }
+      for _ in 0..<2 {
+        guard chain.validate() else {
+          XCTFail("a chain closure did not validate exactly")
+          return nil
+        }
+      }
+      var exact = true
+      let elapsed = ContinuousClock().measure {
+        for _ in 0..<repetitions {
+          guard chain.validate() else {
+            XCTFail("a chain closure did not validate exactly")
+            exact = false
+            return
+          }
+        }
+      }
+      guard exact else { return nil }
+      let nanos = Double(elapsed.components.seconds) * 1_000_000_000
+        + Double(elapsed.components.attoseconds) / 1_000_000_000
+      return nanos / Double(repetitions * chain.count)
+    }
+    guard let small = measurement(frameworkCount: 8, repetitions: 24),
+      let large = measurement(frameworkCount: 32, repetitions: 8)
+    else { return }
+    XCTAssertLessThan(large, small * 4 + 2_000)
   }
 }

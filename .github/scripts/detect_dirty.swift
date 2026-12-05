@@ -24,6 +24,7 @@ import Foundation
 //   swift detect_dirty.swift --before <sha> --after <sha>   diff two commits
 //   swift detect_dirty.swift --changed-files <file>         take a file list
 //   swift detect_dirty.swift --release-info <package-path>  release matrix
+//   swift detect_dirty.swift --release-smoke                 plan all Linux releases
 //
 // With no usable base (first push, deleted branch, unfetchable history) every
 // covered package is dirty — the safe side of "careful".
@@ -91,6 +92,18 @@ let releaseProducts: [String: [String: [String]]] = [
 // must be an explicit classification instead. Benchmarks and other internal
 // development executables belong here rather than in publication matrices.
 let releaseProductExclusions: [String: [String]] = [:]
+
+// Tagged releases are source-contained, while the day-to-day CI binary
+// matrix may fetch ordinary package dependencies. MeshScale's registered
+// executables therefore remain CI artifacts even though their closure still
+// carries remote Swift package dependencies and cannot yet make the tagged
+// release provenance promise. Keep that boundary explicit here: the smoke
+// validates every Linux registration that is currently source-containable
+// instead of either hiding the boundary or red-marking every unrelated
+// release-input change. When MeshScale's closure is vendored or mirrored into
+// the tagged export, remove it from this set so the same smoke starts
+// requiring its release plan.
+let releaseSmokeDeferredPackages: Set<String> = ["infrastructure/meshscale"]
 
 // Build-tool plugins run package code while the artifact is built, so their
 // input files are part of the tagged source a release must export. A plugin
@@ -1023,7 +1036,13 @@ for (package, manifest) in manifests {
     pluginExportInputsByPackage[package] = pluginExportInputs
 }
 
-if let releaseInfo = releaseInfoPath {
+// Plan one registered release against this checkout. The manual workflow
+// uses this for the one package being dispatched; `--release-smoke` uses the
+// same implementation for every Linux-publishable registration so release
+// validation cannot drift away from the real product, dependency and test
+// registries between tagged releases.
+func planRelease(releaseInfo: String, tag: String?, linuxOnly: Bool,
+                 emitOutputs: Bool) {
     func releaseError(_ message: String) -> Never {
         FileHandle.standardError.write(Data((message + "\n").utf8))
         exit(1)
@@ -1147,7 +1166,7 @@ if let releaseInfo = releaseInfoPath {
     // Refusing a malformed or wrong-package tag here — before any builder
     // starts — keeps a typo or a mismatched dispatch from burning the whole
     // matrix only to publish one package's binaries under another's release.
-    if let tag = option("--tag") {
+    if let tag = tag {
         guard let prefix = releaseTagPrefixes[releaseInfo] else {
             releaseError(
                 "\(releaseInfo) has no release tag prefix (not in releaseTagPrefixes)")
@@ -1246,7 +1265,6 @@ if let releaseInfo = releaseInfoPath {
         "path": releaseInfo,
         "slug": slug(releaseInfo),
     ]
-    let linuxOnly = arguments.contains("--linux-only")
     if linuxOnly && (products["linux"] ?? []).isEmpty {
         releaseError("\(releaseInfo) has no Linux products for a GitHub release")
     }
@@ -1276,11 +1294,69 @@ if let releaseInfo = releaseInfoPath {
             artifactNames.append("\(product)-linux-\(arch)")
         }
     }
-    emit("macos", macosEntries)
-    emit("linux", linuxEntries)
-    emit("artifacts", artifactNames)
-    emitLines("validations", validationFilters)
-    emitLines("release_paths", exportClosure)
+    if emitOutputs {
+        emit("macos", macosEntries)
+        emit("linux", linuxEntries)
+        emit("artifacts", artifactNames)
+        emitLines("validations", validationFilters)
+        emitLines("release_paths", exportClosure)
+    } else {
+        print("release-plan-ok=\(releaseInfo)")
+    }
+}
+
+if let releaseInfo = releaseInfoPath {
+    planRelease(releaseInfo: releaseInfo, tag: option("--tag"),
+                linuxOnly: arguments.contains("--linux-only"),
+                emitOutputs: true)
+    exit(0)
+}
+
+// Smoke-plan every registration the GitHub release workflow can publish.
+// The synthetic fixtures below pin individual planner refusals, but only the
+// real checkout can prove that the registry still names declared products,
+// mirrored dependency closures, vetted plugin inputs and existing validation
+// suites. The GitHub workflow deliberately publishes Linux artifacts only, so
+// macOS-only registrations are outside this smoke rather than failures.
+if arguments.contains("--release-smoke") {
+    func smokeError(_ message: String) -> Never {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+        exit(1)
+    }
+    for path in releaseTagPrefixes.keys.sorted() where releaseProducts[path] == nil {
+        smokeError("release tag prefix registry names unregistered package \(path)")
+    }
+    for path in releaseValidationFilters.keys.sorted() where releaseProducts[path] == nil {
+        smokeError("release validation registry names unregistered package \(path)")
+    }
+    for path in releaseProductExclusions.keys.sorted() where releaseProducts[path] == nil {
+        smokeError("release exclusion registry names unregistered package \(path)")
+    }
+    for path in releaseSmokeDeferredPackages.sorted() {
+        guard let products = releaseProducts[path],
+              !(products["linux"] ?? []).isEmpty else {
+            smokeError("deferred release smoke package \(path) is not a registered Linux release")
+        }
+    }
+    var planned: [String] = []
+    for path in releaseProducts.keys.sorted() {
+        guard let products = releaseProducts[path] else { continue }
+        guard let prefix = releaseTagPrefixes[path] else {
+            smokeError("\(path) has no release tag prefix (not in releaseTagPrefixes)")
+        }
+        guard !(products["linux"] ?? []).isEmpty else { continue }
+        if releaseSmokeDeferredPackages.contains(path) {
+            print("release-plan-deferred=\(path)")
+            continue
+        }
+        planRelease(releaseInfo: path, tag: "\(prefix)-26.11.4",
+                    linuxOnly: true, emitOutputs: false)
+        planned.append(path)
+    }
+    if planned.isEmpty {
+        smokeError("no Linux-publishable release products are registered")
+    }
+    print("release-smoke=\(planned.count) Linux release plans validated")
     exit(0)
 }
 

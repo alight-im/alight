@@ -342,7 +342,7 @@ final class MachineInventoryTests: XCTestCase {
     var sim = SimMachine()
     let port = SimFunction(device: 0x000c, classCode: 0x060400, header: 1)
       .bridge(primary: 0, secondary: 1, subordinate: 1).express(4)
-    sim.add(port.extended(0x0001).acs(implements: allAcs), bus: 0, device: 1)
+    sim.add(port.extended(0x000b).acs(implements: allAcs), bus: 0, device: 1)
     sim.add(port.acs(implements: allAcs, accepts: 0x03), bus: 0, device: 2)
     func probe(_ device: UInt32) -> PciFunctionEvidence {
       let words = sim.functions[SimMachine.key(0, 0, device, 0)]!.words
@@ -367,7 +367,7 @@ final class MachineInventoryTests: XCTestCase {
     var sim = SimMachine()
     let endpoint = SimFunction(device: 0x1041, classCode: 0x020000).express(0)
     sim.add(endpoint.extended(0x000f).acs(implements: allAcs).extended(0x001b), bus: 1, device: 0)
-    var last = endpoint.extended(0x0001)
+    var last = endpoint.extended(0x000b)
     last.words[0x100 / 4] |= 0xffc << 20
     last.words[0xffc / 4] = 0x0001_000d
     sim.add(last, bus: 1, device: 1)
@@ -426,6 +426,29 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(inventory.pciSvaDiscoveryRejections[pci(0, 0)], .malformedAtsCapability)
     XCTAssertEqual(inventory.pciSvaFacts[pci(0, 1)]?.ats?.invalidateQueueDepth, 32)
     XCTAssertNil(inventory.pciSvaDiscoveryRejections[pci(0, 1)])
+  }
+
+  /// The long-lived inventory carries exact AER capability locations and
+  /// malformed-register ownership by hardware location. Error service must
+  /// not rediscover a mutable extended-capability chain at interrupt time.
+  func testInventoryCarriesAdvancedErrorFactsAndRejectionsByLocation() throws {
+    var sim = SimMachine()
+    var malformed = endpoint().extended(0x0001)
+    malformed.words[0x114 / 4] = 1 << 2
+    sim.add(malformed, bus: 0, device: 0)
+    sim.add(endpoint().extended(0x0001), bus: 0, device: 1)
+    sim.add(endpoint(), bus: 0, device: 2)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertNil(inventory.pciAdvancedErrorFacts[pci(0, 0)])
+    XCTAssertEqual(
+      inventory.pciAdvancedErrorDiscoveryRejections[pci(0, 0)],
+      .malformedAdvancedErrorCapability)
+    XCTAssertEqual(
+      inventory.pciAdvancedErrorFacts[pci(0, 1)]?.capability?.offset, 0x100)
+    XCTAssertNil(inventory.pciAdvancedErrorDiscoveryRejections[pci(0, 1)])
+    XCTAssertNil(inventory.pciAdvancedErrorFacts[pci(0, 2)]?.capability)
+    XCTAssertNotNil(inventory.pciAdvancedErrorFacts[pci(0, 2)])
   }
 
   /// Hot-plug slot facts are evidence of the enumerating probe, indexed at

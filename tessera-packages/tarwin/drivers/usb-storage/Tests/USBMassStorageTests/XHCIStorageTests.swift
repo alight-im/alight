@@ -61,7 +61,7 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
     self.init(units: [.directAccess(blocks: blocks)])
   }
 
-  init(units: [SimulatedStorageUnit]) {
+  init(units: [SimulatedStorageUnit], speed: UsbSpeed = .high) {
     self.units = units
     for (index, unit) in units.enumerated() {
       switch unit {
@@ -76,15 +76,17 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
       default: break
       }
     }
+    let packet: UInt16 =
+      speed.usesSuperSpeedEndpointCompanions ? 1024 : speed == .high ? 512 : 64
     super.init(
-      speed: .high,
+      speed: speed,
       configurations: [
         SimulatedConfiguration(interfaces: [
           SimulatedInterface(
             number: 0, classCode: 8, subclass: 6, interfaceProtocol: 0x50,
             endpoints: [
-              SimulatedEndpoint(address: 0x81, attributes: 2, maxPacket: 512, interval: 0),
-              SimulatedEndpoint(address: 0x02, attributes: 2, maxPacket: 512, interval: 0),
+              SimulatedEndpoint(address: 0x81, attributes: 2, maxPacket: packet, interval: 0),
+              SimulatedEndpoint(address: 0x02, attributes: 2, maxPacket: packet, interval: 0),
             ])
         ])
       ])
@@ -93,6 +95,16 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
   override func reset() {
     super.reset()
     phase = .idle
+  }
+
+  /// Test visibility into unit zero's medium.
+  func mediumBytes(lba: Int, blocks: Int) -> [UInt8] {
+    guard let medium = media[0], lba >= 0, blocks >= 0 else { return [] }
+    let block = units[0].blockBytes
+    let start = lba * block
+    let end = start + blocks * block
+    guard start <= medium.count, end <= medium.count else { return [] }
+    return Array(medium[start..<end])
   }
 
   override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {

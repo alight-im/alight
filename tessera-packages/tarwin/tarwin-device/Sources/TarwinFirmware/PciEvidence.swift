@@ -103,6 +103,13 @@ public struct PciFunctionEvidence: Equatable {
   /// `svaDiscoveryRejection` is the exact chain or body decode failure.
   public let svaFacts: PciSvaConfigurationFacts?
   public let svaDiscoveryRejection: PciSvaDiscoveryRejection?
+  /// Validated Advanced Error Reporting capability location evidence from
+  /// the same extended-chain scan. Non-nil even when AER is absent whenever
+  /// the chain was valid; nil means there was no decode or decoding failed.
+  /// Dynamic error state is not retained here: error service rereads it under
+  /// the PCI family's serialized configuration access.
+  public let advancedErrorFacts: PciAdvancedErrorConfigurationFacts?
+  public let advancedErrorDiscoveryRejection: PciAdvancedErrorDiscoveryRejection?
   /// The root or downstream port's native hot-plug slot evidence, decoded
   /// during the same capability-list scan. Nil for endpoints, ports without
   /// a hot-plug capable implemented slot and conventional functions.
@@ -124,6 +131,8 @@ public struct PciFunctionEvidence: Equatable {
     securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList(),
     svaFacts: PciSvaConfigurationFacts? = nil,
     svaDiscoveryRejection: PciSvaDiscoveryRejection? = nil,
+    advancedErrorFacts: PciAdvancedErrorConfigurationFacts? = nil,
+    advancedErrorDiscoveryRejection: PciAdvancedErrorDiscoveryRejection? = nil,
     hotplugSlotFacts: PciHotPlugSlotFacts? = nil,
     messageSignaledInterrupts: MessageSignaledInterruptInventory? = nil,
     messageSignaledInterruptRejection: MessageInterruptInventoryRejection? = nil
@@ -145,6 +154,8 @@ public struct PciFunctionEvidence: Equatable {
     self.securityCapabilities = securityCapabilities
     self.svaFacts = svaFacts
     self.svaDiscoveryRejection = svaDiscoveryRejection
+    self.advancedErrorFacts = advancedErrorFacts
+    self.advancedErrorDiscoveryRejection = advancedErrorDiscoveryRejection
     self.hotplugSlotFacts = hotplugSlotFacts
     self.messageSignaledInterrupts = messageSignaledInterrupts
     self.messageSignaledInterruptRejection = messageSignaledInterruptRejection
@@ -295,6 +306,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
   var security: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList()
   var svaFacts: PciSvaConfigurationFacts?
   var svaRejection: PciSvaDiscoveryRejection?
+  var advancedErrorFacts: PciAdvancedErrorConfigurationFacts?
+  var advancedErrorRejection: PciAdvancedErrorDiscoveryRejection?
   if portType != .conventional {
     let head = read(&access, 0x100)
     // All ones: the function implements no extended space.
@@ -312,6 +325,12 @@ public func probePciFunction<A: PciEnumerationAccess>(
         case .success(let facts): svaFacts = facts
         case .failure(let rejection): svaRejection = rejection
         }
+        switch PciAdvancedErrorConfigurationFacts.decode(capabilities: found, read: { offset in
+          read(&access, offset)
+        }) {
+        case .success(let facts): advancedErrorFacts = facts
+        case .failure(let rejection): advancedErrorRejection = rejection
+        }
         for index in 0..<found.count where found[index].kind == .acs {
           let offset = found[index].offset
           let capability = UInt16(read(&access, offset + 4) & 0xffff)
@@ -328,10 +347,13 @@ public func probePciFunction<A: PciEnumerationAccess>(
         switch chainRejection {
         case .malformedConfigurationRead:
           svaRejection = .malformedConfigurationRead
+          advancedErrorRejection = .malformedConfigurationRead
         case .malformedExtendedCapabilityList:
           svaRejection = .malformedExtendedCapabilityList
+          advancedErrorRejection = .malformedExtendedCapabilityList
         case .capabilityListCycle:
           svaRejection = .capabilityListCycle
+          advancedErrorRejection = .capabilityListCycle
         }
       }
     }
@@ -381,6 +403,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
     powerStates: powerStates, powerFacts: powerFacts, resetRoutes: resetRoutes, wakeCapable: wake,
     acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security,
     svaFacts: svaFacts, svaDiscoveryRejection: svaRejection,
+    advancedErrorFacts: advancedErrorFacts,
+    advancedErrorDiscoveryRejection: advancedErrorRejection,
     hotplugSlotFacts: hotplugSlotFacts,
     messageSignaledInterrupts: messageSignaledInterrupts,
     messageSignaledInterruptRejection: messageSignaledInterruptRejection)

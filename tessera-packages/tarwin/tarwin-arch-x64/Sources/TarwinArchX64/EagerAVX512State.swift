@@ -74,13 +74,21 @@ public struct X64AVX512MachineEvidence: Equatable, Sendable {
   public var tesseraV4Instructions: Bool {
     foundation && doubleQuadword && conflictDetection && byteWord && vectorLength
   }
+  /// The complete hardware closure TVISA names `x64.v4`: its five AVX-512
+  /// instruction subsets together with the wide-vector XSAVE state. The
+  /// instruction bits alone are never a user-visible target feature because
+  /// a thread could not preserve the vector register file across a switch.
+  @_semantics("tarwin.context.any")
+  public var tesseraV4PublicationClosure: Bool {
+    tesseraV4Instructions && xsaveComponents
+  }
   /// The complete extended AVX-512 publication closure carried by
   /// `x64.avx10_2`: the x64.v4 subsets, IFMA, VBMI, VBMI2, VNNI, BITALG,
   /// VPOPCNTDQ, FP16 and BF16 together with the wide-vector XSAVE state.
   /// Nothing less may be widened into that target's feature set.
   @_semantics("tarwin.context.any")
   public var tesseraAVX512PublicationClosure: Bool {
-    tesseraV4Instructions && xsaveComponents
+    tesseraV4PublicationClosure
       && ifma && vbmi && vbmi2 && vnni && bitalg && vpopcntdq && fp16 && bf16
   }
   /// Whether exposing any AVX-512/AVX10 vector arithmetic requires this

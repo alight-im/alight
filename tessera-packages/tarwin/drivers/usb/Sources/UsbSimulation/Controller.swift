@@ -315,14 +315,16 @@ public final class SimulatedXHCI: MmioRegisterBackend, UsbDmaMemory, UsbDelay, @
   private func settle(_ port: Port) {
     if let done = port.resetDone, clock.microseconds >= done {
       port.resetDone = nil
-      if port.warm { port.changes |= 1 << 19 }
+      let warm = port.warm
       port.warm = false
       if let device = port.device {
         device.reset()
         port.enabled = true
         port.link = 0
       }
-      change(port, 1 << 21)
+      // A warm reset completes through WRC; PRC is the hot/USB 2 reset
+      // change. Software waiting for the wrong one never leaves reset.
+      change(port, warm ? 1 << 19 : 1 << 21)
     }
   }
 

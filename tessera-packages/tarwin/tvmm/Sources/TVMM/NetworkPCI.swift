@@ -758,7 +758,11 @@ private final class NetBackend: VirtioPCIBackend {
           continue
         }
         // What the link left to a guest that did not take it is done here.
-        if packet.large, !guestLarge {
+        // The receive offload this device model negotiates is TCP/IPv4, so
+        // a large IPv6 packet is made into plain segments even for a driver
+        // that takes TCP/IPv4 packets whole.
+        let guestTakesWhole = guestLarge && NetSegmenter.version(packet) == 4
+        if packet.large, !guestTakesWhole {
           guard let first = split(packet) else { continue }
           packet = first
         } else if packet.partial, !guestChecksum {

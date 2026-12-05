@@ -7,8 +7,9 @@ import TVMM
 /// interface (or creates it where its credentials permit) and moves whole
 /// Ethernet frames only. It does not invent addresses, routes, firewall
 /// rules or a bridge attachment. Transmit checksums the guest left to the
-/// device have already been completed by the device model; TCP/IPv4 large
-/// sends are divided into plain frames before they reach the interface.
+/// device have already been completed by the device model; TCP/IPv4 and
+/// TCP/IPv6 large sends are divided into plain frames before they reach the
+/// interface.
 final class TapLink: DeviceHost, NetHost, @unchecked Sendable {
   var device: VirtioNet?
   private let descriptor: Int32

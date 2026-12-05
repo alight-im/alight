@@ -314,16 +314,31 @@ The hosted implementation is real, but its scope is exact:
 - `tarwin-hosted-sign` signs hosted **debug-application-only** AArch64 images
   with the pinned development trust fixture. Those keys never authorize
   system images or production applications.
-- Hosted conformance boots real Tarwind compositions for object, IPC,
-  syscall, synchronization, storage, network-policy, crash and scheduling
-  mapping cases. The hosted I/O preflight builds the real sandboxed
-  `tarwin-task`, boots Tarwind over a fresh disposable data disk and a
-  generated read-only TRFS fixture, checks ordered boot/measurement witnesses,
-  receives the task check-in, terminates and reaps the child, requires a
-  concurrent boot of the same data image to be refused while the first kernel
-  holds it, writes one authenticated data file, shuts down, remounts and
-  reads it back, then damages both data-volume anchors and proves the next
-  boot refuses the volume without reformatting or rewriting it.
+- Hosted conformance has two distinct surfaces. `conformance/tarwind-hosted`
+  boots the real composed Tarwind/task stack for object, IPC, syscall,
+  synchronization, storage, network-policy, crash and scheduling-mapping
+  integration checks. `tarwin-arch-hosted/conformance` is the section 34.1
+  hosted execution runner: every registered case boots a fresh
+  `TarwinArchHostedMachine`, drives production kernel packages on hosted
+  virtual CPUs and writes captures using the acceptance outcome vocabulary
+  under a `tarwin-hosted` system identity that cannot be misread as native
+  acceptance. Its implemented inventory includes the six Loader and code
+  signing keys `loader.relocations`, `loader.image-integrity`,
+  `loader.page-integrity`, `loader.expiry-revocation`,
+  `loader.train-target` and `loader.trust-state`, driven over production
+  TarwinLoader admission, page-in verification, relocation and trust-state
+  machinery.
+- The hosted I/O preflight builds the real sandboxed `tarwin-task`, boots
+  Tarwind over a fresh disposable data disk and a generated read-only TRFS
+  fixture, checks ordered boot/measurement witnesses, receives the task
+  check-in, terminates and reaps the child, requires a concurrent boot of
+  the same data image to be refused while the first kernel holds it and a
+  concurrent boot of an independent data image to succeed. That pair proves
+  image-scoped media exclusion rather than a one-kernel-per-process limit.
+  The preflight then writes one authenticated data file, shuts down,
+  remounts and reads it back, and finally damages both data-volume anchors
+  and proves the next boot refuses the volume without reformatting or
+  rewriting it.
 - macOS driver packages exercise host Metal, HID, audio, power and display
   services. Hosted Metal validation reads pixels back from the real Metal
   queue.
@@ -366,6 +381,10 @@ swiftq run swift test --package-path ../tessera/build/tarwin-hosted \
   --filter TarwindKernelTests
 swiftq run swift test --package-path conformance/tarwind-hosted \
   --filter HostedConformanceTests
+swiftq run swift test --package-path tarwin-arch-hosted/conformance \
+  --filter SuiteExecutionTests
+swiftq run swift run --package-path tarwin-arch-hosted/conformance \
+  tarwin-hosted-conformance --list
 sh conformance/hosted-e2e/check.sh
 swiftq run swift test --package-path tarwin-arch-hosted \
   --filter <changed-suite>
@@ -373,10 +392,18 @@ swiftq run swift test --package-path tarwin-task \
   --filter TaskCommandTests
 ```
 
+The `tarwin-arch-hosted/conformance` test command is the same package gate
+the root integration gate runs. The `--list` command is wiring inspection,
+not execution. To produce captures for a selected hosted suite, give the
+runner a new output directory and suite or case selector, for example
+`tarwin-hosted-conformance --output <new-output-dir> --suite loader`; a
+manual capture remains hosted evidence even when every row passes.
+
 `conformance/hosted-e2e/check.sh` queues its own Swift builds and tests. It
 must pass exactly as written; weakening its missing-system or damaged-system
-anchor refusals, or its damaged-data-volume no-reformat proof, is not a
-valid way to make it pass. Use the root
+anchor refusals, its same-image lock refusal and independent-image success
+pair, or its damaged-data-volume no-reformat proof, is not a valid way to
+make it pass. Use the root
 `platform-tests.sh` Darwin gate for the complete hosted integration sweep,
 including the hosted package loop, kernel-ports/conformance suites, fuzz and
 scale host evidence, macOS driver packages and Metal validation.

@@ -78,6 +78,73 @@ private func payload(_ count: Int) -> [UInt8] {
   (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 8) }
 }
 
+/// The TCP header position of one Ethernet/IPv6 frame, walking the same
+/// length-encoded extension headers the segmenter accepts.
+private func tcp6Transport(_ frame: [UInt8]) -> Int? {
+  guard frame.count >= 54, half(frame, 12) == 0x86dd else { return nil }
+  var next = frame[20]
+  var cursor = 54
+  while next == 0 || next == 43 || next == 44 || next == 51 || next == 60
+    || next == 135 || next == 139 || next == 140
+  {
+    guard next != 44, cursor + 2 <= frame.count else { return nil }
+    let length = next == 51
+      ? (Int(frame[cursor + 1]) + 2) * 4
+      : (Int(frame[cursor + 1]) + 1) * 8
+    guard length >= 8, cursor + length <= frame.count else { return nil }
+    next = frame[cursor]
+    cursor += length
+  }
+  return next == 6 && cursor + 20 <= frame.count ? cursor : nil
+}
+
+/// Ethernet/IPv6/TCP with one eight-byte destination-options header, as a
+/// link that leaves the checksum to the guest gives it.
+private func stream6(payload: [UInt8], segment: Int, sequence: UInt32 = 0xffff_fff0) -> NetRxPacket {
+  var frame = netStation + netPeer + [0x86, 0xdd]
+  let payloadLength = 8 + 20 + payload.count
+  frame += [0x60, 0, 0, 0, UInt8(payloadLength >> 8), UInt8(truncatingIfNeeded: payloadLength), 60, 64]
+  frame += (0..<16).map { UInt8(truncatingIfNeeded: 0x20 + $0) }
+  frame += (0..<16).map { UInt8(truncatingIfNeeded: 0x50 + $0) }
+  frame += [6, 0, 0, 0, 0, 0, 0, 0]
+  frame += [0, 80, 0x9c, 0x40]
+  frame += (0..<4).map { UInt8(truncatingIfNeeded: sequence >> (24 - $0 * 8)) }
+  frame += [0, 0, 0, 1, 0x50, 0x19, 0xff, 0xff, 0, 0, 0, 0]
+  let pseudo = onesSum(frame[22..<54], UInt32(6 + 20 + payload.count))
+  frame[78] = UInt8(pseudo >> 8)
+  frame[79] = UInt8(pseudo & 255)
+  frame += payload
+  return NetRxPacket(
+    frame: frame, checksumStart: 62, checksumOffset: 16,
+    headerLength: payload.count > segment ? 82 : 0,
+    segmentSize: payload.count > segment ? UInt16(segment) : 0)
+}
+
+/// Whether a frame is a whole TCP/IPv6 segment a stack accepts: the
+/// payload length agrees and the transport checksum is right.
+private func sound6(_ frame: [UInt8]) -> Bool {
+  guard let transport = tcp6Transport(frame), half(frame, 18) == frame.count - 54
+  else { return false }
+  let initial = UInt32(onesSum(frame[22..<54])) + 6 + UInt32(frame.count - transport)
+  return onesSum(frame[transport...], initial) == 0xffff
+}
+
+private func sequenceOf6(_ frame: [UInt8]) -> UInt32? {
+  tcp6Transport(frame).map { word(frame, $0 + 4) }
+}
+
+/// The stream bytes plain IPv6 segments carry, checked to follow one
+/// another. The packets of this fixture have one extension header and a
+/// twenty-byte TCP header, so payload starts at byte 82.
+private func reassembled6(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]? {
+  var bytes: [UInt8] = []
+  for frame in frames {
+    guard sound6(frame), sequenceOf6(frame) == sequence &+ UInt32(bytes.count) else { return nil }
+    bytes += frame[82...]
+  }
+  return bytes
+}
+
 @Test func transmitLargeTcpBecomesWholePlainFrames() throws {
   let data = payload(5000)
   let large = stream(payload: data, segment: 1460)
@@ -111,6 +178,40 @@ private func payload(_ count: Int) -> [UInt8] {
   var unsupported = packet
   unsupported.gsoType = 2
   #expect(unsupported.plainFrames() == nil)
+}
+
+@Test func transmitLargeTcp6WithExtensionHeadersBecomesWholePlainFrames() throws {
+  let data = payload(5000)
+  let large = stream6(payload: data, segment: 1440)
+  let packet = NetTxPacket(
+    frame: large.frame, checksumStart: large.checksumStart,
+    checksumOffset: large.checksumOffset, gsoType: 4, headerLength: large.headerLength,
+    segmentSize: large.segmentSize)
+  let frames = try #require(packet.plainFrames())
+  #expect(frames.count > 1)
+  #expect(frames.allSatisfy { sound6($0) })
+  #expect(reassembled6(frames, from: 0xffff_fff0) == data)
+
+  // Every segment carries the corrected IPv6 payload length: extension
+  // headers count in it, while the TCP pseudo-header length still counts
+  // the TCP header and that segment's payload alone.
+  #expect(frames.allSatisfy { half($0, 18) == $0.count - 54 })
+  #expect(frames.dropLast().allSatisfy { $0.count == 82 + 1440 })
+
+  // The virtio ECN bit modifies the offload's meaning, not the family.
+  var ecn = packet
+  ecn.gsoType = 0x84
+  #expect(ecn.plainFrames() == frames)
+
+  // The family named by the virtio header is contractual: the same bytes
+  // are not a TCP/IPv4 large send, and a fragmented IPv6 packet has no one
+  // transport header to segment around.
+  var wrongFamily = packet
+  wrongFamily.gsoType = 1
+  #expect(wrongFamily.plainFrames() == nil)
+  var fragmented = packet
+  fragmented.frame[20] = 44
+  #expect(fragmented.plainFrames() == nil)
 }
 
 extension NetDriver {
@@ -188,6 +289,23 @@ private func reassembled(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]?
   #expect(packets.prefix(3).allSatisfy { $0.frame[47] & 0x09 == 0 } && packets[3].frame[47] & 0x09 == 0x09)
   // Each segment is a packet of its own to whoever reassembles fragments.
   #expect(Set(packets.prefix(4).map { half($0.frame, 18) }).count == 4)
+}
+
+@Test func virtioNetDividesLargeTcp6EvenWhenDriverTookTcp4Offload() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit | largeBit)
+  let buffers = driver.postBuffers(8, bytes: 1600)
+  let data = payload(5000)
+  driver.host.incomingPackets = [stream6(payload: data, segment: 1440)]
+  driver.device.linkReady()
+
+  let packets = driver.received(from: 0, buffers: buffers, merged: false)
+  #expect(packets.count == 4)
+  // TCP/IPv6 receive segmentation was never negotiated: every piece is a
+  // plain frame with a whole checksum, however much TCP/IPv4 offload the
+  // driver took.
+  #expect(packets.allSatisfy { $0.header[0] == 0 && $0.header[1] == 0 })
+  #expect(reassembled6(packets.map(\.frame), from: 0xffff_fff0) == data)
 }
 
 @Test func virtioNetGivesALargePacketWholeAcrossMergeableBuffers() throws {

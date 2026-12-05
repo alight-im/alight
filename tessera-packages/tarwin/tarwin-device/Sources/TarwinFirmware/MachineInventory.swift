@@ -617,6 +617,15 @@ public struct MachineInventory: Equatable {
   /// conventional functions or functions with no extended space.
   public let pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts]
   public let pciSvaDiscoveryRejections: [DeviceLocation: PciSvaDiscoveryRejection]
+  /// Validated Advanced Error Reporting capability location evidence of PCI
+  /// functions whose extended capability chain was valid, including exact
+  /// empty evidence when AER is absent. Chain and register-decode failures
+  /// are instead exact entries in `pciAdvancedErrorDiscoveryRejections`;
+  /// neither map has an entry for conventional functions or functions with
+  /// no extended space. Error service uses the enumeration offset and then
+  /// rereads dynamic state under serialized configuration access.
+  public let pciAdvancedErrorFacts: [DeviceLocation: PciAdvancedErrorConfigurationFacts]
+  public let pciAdvancedErrorDiscoveryRejections: [DeviceLocation: PciAdvancedErrorDiscoveryRejection]
   /// Validated PCI power-management evidence of every function whose
   /// capability list enumeration could trust, by function location. A valid
   /// function with no power capability carries an exact zero-capability entry;
@@ -744,6 +753,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var iommuTranslations: [DeviceLocation: MachineIommuTranslation] = [:]
   var pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts] = [:]
   var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
+  var pciAdvancedErrorFacts: [DeviceLocation: PciAdvancedErrorConfigurationFacts] = [:]
+  var pciAdvancedErrorRejections: [DeviceLocation: PciAdvancedErrorDiscoveryRejection] = [:]
   var pciPowerFacts: [DeviceLocation: PciPowerFacts] = [:]
   var pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts] = [:]
   var pciResetRoutes: [DeviceLocation: PciResetRoutes] = [:]
@@ -867,6 +878,10 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       let location = DeviceLocation.pci(segment: item.segment, requester: item.requester)
       if let facts = item.svaFacts { pciSvaFacts[location] = facts }
       if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
+      if let facts = item.advancedErrorFacts { pciAdvancedErrorFacts[location] = facts }
+      if let rejection = item.advancedErrorDiscoveryRejection {
+        pciAdvancedErrorRejections[location] = rejection
+      }
       if let facts = item.powerFacts { pciPowerFacts[location] = facts }
       if let facts = item.hotplugSlotFacts { pciHotPlugSlotFacts[location] = facts }
       if let facts = item.messageSignaledInterrupts { pciMessageSignaledInterrupts[location] = facts }
@@ -1274,6 +1289,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     devices: devices, interrupts: interrupts, companions: companions,
     matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
     pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
+    pciAdvancedErrorFacts: pciAdvancedErrorFacts,
+    pciAdvancedErrorDiscoveryRejections: pciAdvancedErrorRejections,
     pciPowerFacts: pciPowerFacts,
     pciHotPlugSlotFacts: pciHotPlugSlotFacts,
     pciResetRoutes: pciResetRoutes,

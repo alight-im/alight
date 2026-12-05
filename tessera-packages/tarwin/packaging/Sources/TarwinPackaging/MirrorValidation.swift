@@ -427,7 +427,7 @@ private func compareObject<Connection: TrainConnection>(
 /// The memory an `HttpTrainSource` borrows for the length of a mirror
 /// validation: the host and prefix texts and the scratch memory, allocated
 /// once because the source holds them as raw pointers.
-private final class MirrorSourceMemory {
+final class MirrorSourceMemory {
   let host: UnsafeMutableRawBufferPointer
   let prefix: UnsafeMutableRawBufferPointer
   let prefixCount: Int
