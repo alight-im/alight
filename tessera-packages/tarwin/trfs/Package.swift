@@ -52,12 +52,12 @@ let package = Package(
     .target(name: "TRFSAesAsm"),
     .target(
       name: "TRFSCpuAes", dependencies: ["TRFS", "TRFSAesAsm"],
-      swiftSettings: [.enableExperimentalFeature("Extern")]),
+      swiftSettings: [.enableExperimentalFeature("Extern"), .strictMemorySafety()]),
     .target(
       name: "TRFSKeys",
       dependencies: [
         "TRFS", "TRFSCpuAes", .product(name: "TarwinSecurity", package: "tarwin-security"),
-      ]),
+      ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TRFSKeysTests",
       dependencies: [
@@ -71,7 +71,7 @@ let package = Package(
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
         .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
-      ]),
+      ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TRFSBlockTests",
       dependencies: [

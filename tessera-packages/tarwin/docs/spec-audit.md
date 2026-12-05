@@ -1,4 +1,213 @@
 # Tarwin specification audit
+Round 136, first increment, at 17023: fold the Tarwin-affecting landed
+changes of 16987 to 17023. They are 16987 (tvmm gained a
+transport-independent virtio-gpu device model: the exact 2D control and
+cursor queue profile of virtio 1.3 section 5.7 with device ID 16, offering
+no virgl, context, blob, UUID, EDID or shared-memory feature so capsets are
+absent and every command is synchronous; cursor commands use ordinary
+controller-owned 64x64 image resources under the same response and fence
+rules as control commands, host image pixels stay outside the wire model
+because TRANSFER_TO_HOST copies guest backing memory into host image
+ownership, attach-backing pins guest-owned spans until detach, destruction
+or reset, host image, backing and surface handles never appear on the wire,
+and reset is total by contract because virtio reset has no failure channel;
+section 22), 16989 (`tarwin-image-stage` now measures the boot sets it
+stages: the exact archive bytes and canonical configuration are recorded in
+PCR 8 then PCR 9 order in a handed-off TCG crypto-agile event log,
+page-backed and reserved by kind in the published memory map, the
+`--developer-mode` flag explicitly stages that protected platform state with
+its measured statement behind the configuration and sets the handoff
+security bit, and `--debug-console` with a real boot set requires the signed
+debug flag rather than manufacturing one; the staging machine has no TPM
+register behind the log, so this is exact measurement evidence rather than
+proof of a live PCR; sections 6 and 25), 16990 (ThreadCpu and ProcessCpu
+accounting transitions gained mutation-and-replan forms: each form validates
+a live Monotonic center registration before touching the lane, converts the
+queue checkpoint and accounting sample into that center publication and
+reprograms the owning CPU's one-shot comparator before returning, empty and
+stopped-clock publications are deliberate mutations that can disarm an
+existing compare, and the interrupt-safe forms mask before the queue
+checkpoint is read and restore the exact caller token only after publication
+and hardware programming or fail-closed refusal complete, closing the race
+in which a comparator interrupt drains, republishes and reprograms the same
+lane underneath an interrupted thread-context operation; the package row
+arrived behind the TS-178 identifier and is recorded centrally as TS-179;
+sections 12 and 17), 16991 (power-plane dependencies resolve into controller
+nodes in the platform registry: `PlatformPowerRegistry` joins a consumer
+node's clocks, resets, power domains, interconnect paths and supplies to the
+registry nodes of the controllers firmware names, built as one entry per
+bound node at construction so lookups never walk unrelated devices,
+`dependencies(of:on:)` selecting exactly those one controller implementation
+answers for, a controller path that joins to no bound node refusing the
+whole list rather than silently dropping firmware evidence, and GPIO lines
+and pin-control states carried in the same dependency list but never
+answered here because their own families resolve them; section 19), 16997
+(the aarch64 hypervisor guest-entry probe is wired into `platform-tests.sh`
+beside the other architecture probes, so the integration matrix runs real
+guest entry and exit on QEMU rather than leaving the mechanism to its own
+harness; sections 23 and 34), 16999 (the memory-pressure registration a
+lifecycle admission occupies joined the per-process kernel-memory charge,
+recorded centrally as TA-009: one `PressureProcessRecord` plus the
+victim-index capacity reserved for that process's possible membership is
+charged even while the process is ineligible, because a later band narrowing
+can make it eligible and the index exists with one slot per pressure record
+precisely so that transition cannot exhaust membership storage, and the
+charge is admitted, rolled back, published to victim selection and reversed
+through the ordinary process-footprint edge exactly as the lifecycle half
+TA-008 established; sections 11 and 13), 17000 (tarwin-hv composes nested
+memory through the kernel direct map: `NestedDirectMapMemory` turns the
+outer machine's physical addresses into exact word and byte accesses over
+the direct-map window as a mapping contract rather than ownership of memory,
+with real read-modify-write atomics, a seq-cst bitwise-or and a
+compare-and-exchange composite set/clear, for table-entry access and
+dirty-bit publication so a concurrent hardware or software write to a table
+word is never lost; sections 13 and 23), 17001 (the memory manager gained
+its physical-page role oracle for the protected translation-table writer of
+section 25.2.1: a whole-table frame inside the protected table region
+answers the page-table role, a resident frame of the memory-object space
+takes the role of the object kind that owns it with a file object's resident
+frame being its private anonymous copy and contiguous RAM ordinary writable
+data, and everything else is unknown and therefore refused by the gate;
+file-pager leases are deliberately not guessed because their frames belong
+to the pager rather than to this object space and no pager-owned reverse
+metadata exists yet, so a writable alias can never be opened on a role
+inferred from the requested mapping; sections 13 and 25), 17002 (USB video
+absolute pan and tilt controls: separate `Camera` controls in arc seconds as
+the family exposes them, while the class carries them as one eight-byte pair
+so setting either carries the other's current value unchanged; section 19),
+17004 (rv64 user-resume trap frames are validated: the captured user
+shadow-stack pointer is architectural thread state across the trap rather
+than proof its address remains mapped, validated for a Zicfiss user return
+as nonzero, qword-aligned and in the canonical user half for the active
+translation mode, the deliberately narrow debugger and loader mutation
+refuses zero, misaligned, kernel-half and noncanonical replacements rather
+than letting a raw frame write make the next user return take a control-flow
+fault, and `canResumeUser` proves only fixed architectural facts, user-mode
+return with interrupts reopened by SRET, the 64-bit UXL, a canonical even
+program counter, a canonical aligned stack and a valid user shadow stack,
+never process memory, authority or image integrity; sections 18 and 25),
+17006 (translation revocation and reverse-index cost proved independent of
+population: scale benchmarks insert, look up and drain bounded revocation
+batches in reverse-index tables of 512 and 8192 unrelated page-consumer
+relations with per-insertion, per-lookup and per-batch cost flat across the
+sixteenfold growth, and the first revocation quantum of a fan-out admitted
+last probes exactly one chain node per collected target at every population
+size, never the unrelated sharing history behind it; sections 13 and 34),
+17007 (hosted hotplug-removal conformance: production hot-plug slot control
+over the hosted hierarchy's real slot registers, arrival power-up, link
+training and identity sequencing, attention-button removal request and
+abort-interval cancellation, orderly power-down after driver release,
+surprise removal in service, and slot power-fault loss reporting; sections
+19 and 34), 17013 (KMetal command buffers record indirect draws in both
+KMetal forms, four execution-time words for vertex count, instance count,
+vertex start and base instance or five for index count, instance count,
+first index, signed base vertex and base instance: encoding never copies or
+trusts those argument bytes but resolves the exact 16- or 20-byte
+device-read range as buffer plus offset or as a GPU address inside one
+admitted buffer of the context's address space with the first GPU address
+four-byte aligned, an indirect indexed draw also resolving the whole
+declared index extent naturally aligned to the index width, commit
+revalidating and counting pipeline, index and arguments memory for the
+device-use lifetime, capture copying the indirect draw exactly as submitted,
+and scale benchmarks holding encode, commit and finish cost flat over
+thousands of retired batches; section 22), 17014 (USB4 host-interface
+hardware control corrected: ring descriptors carry the interrupt flag
+beside the posted flag, ring allocation failure releases the descriptors
+and frames already taken rather than leaking them,
+raw mode carries frames with their CRC and no hardware EOF/SOF
+interpretation while the control channel nevertheless programs the
+all-protocols mask the interface expects, the transmit ring's option
+programming is distinct from the receive ring's maximum-frame programming,
+and power states that lose the interface's context are refused until save
+and restoration exist while a context-retaining sleep keeps the host router
+powered as the fabric's wake source; section 19), 17016 (the x64 `Log.write`
+provider copies its Appendix A.3 argument tail through the caller's
+immutable user-input boundary: `copyUserWords` performs the copy through the
+context's fault-recoverable byte input before `invoke` can inspect or copy
+the message fields, never making a user address a pointer, where the hook
+previously reported no copy so the twelve-word system-call form could not
+reach the provider; sections 10 and 16), 17017 (the boot memory inventory is
+preserved as composition evidence, recorded centrally as BO-121:
+`establishMemoryInventory` keeps every kind-0 descriptor's exact base,
+length, kind and attributes in immutable memory-map order in caller-pinned
+worst-case scratch of one region per memory-map descriptor, the exact
+maximum knowable before reading mutable map bytes, avoiding a validation
+pass followed by a second copy pass over two different readings, with
+undersized, unrepresentable or misaligned scratch and overlap with the block
+or the map bytes exact pre-write refusal evidence, so heap establishment
+consumes sizing evidence whose backing extents still exist for the memory
+composition instead of a total whose frames cannot be named; sections 6 and
+14), 17018 (the aarch64 hard-lockup watchdog source proven live on QEMU's
+virt machine: PMUv3 counter discovery, the exact configure and arm
+programming with read-back proofs, overflow delivery as the
+performance-monitor interrupt through the real vector entry, the
+claim-attribution restart sequence, delivery across a priority mask ordinary
+interrupts cannot pass and the silence and disarm guarantees, in an
+assembly-only probe because the mechanism under test is the
+architecture-private machine contract; sections 30 and 34), 17019
+(pin-control states resolve in the platform registry:
+`PlatformPinControlRegistry` joins every state a consumer's `pinctrl-N`
+properties list to the registry node of the pin controller below which the
+state is described, the nearest described proper ancestor because state
+nodes are data rather than devices, including when a grouping node without a
+device description sits between, preserving the property position, name,
+firmware handle and state path, `states(of:on:)` selecting exactly those one
+controller implementation answers for, a state with no bound controller
+ancestor or an unheld controller node refused rather than guessed, and
+`stateNumber(for:controller:)` resolving the state's firmware handle through
+the implementation the manager connected; section 19), 17021 (link-closure
+resolution memory ownership proven: the export index of a closure image
+became overwritable instance state, so a placement-first consumer holding
+the image's authoritative instance resources replaces it before resolution
+and caller-assembled closure records cannot substitute another image's
+exports, each image's slice of the flat import storage is proven to have
+exactly the import-record count its validated directory describes before the
+first scratch write rather than letting a later per-image resolution
+discover the shape after earlier modules were bound and rolled back, and
+single-image import resolution proves the output buffer disjoint from the
+immutable image evidence before handing the module table a buffer whose
+rollback zeroing could otherwise rewrite the evidence it resolves from;
+section 7), 17022 (train packaging validates complete boot-set artifacts:
+each boot-set archive must verify as a complete native-image artifact, the
+kernel, early executables, LibTessera and every policy-selected driver
+well-formed Tessera-profile images of the roles the boot-set inventory
+assigns them with slots A and B carrying the same kernel architecture, the
+recovery pair held to the same artifact contract with its kernel
+architecture required to be the train's, and the validation report carrying
+the kernel architecture the boot-set artifact validation established;
+sections 7 and 29), and 17023 (hosted block memory moves through the IOMMU:
+a driver bound to a `HostedBlockDma` moves client memory through that
+device-DMA unit, in the hosted composition the hosted IOMMU, rather than
+dereferencing the validation evidence, so exact device-read and device-write
+authority and invalidation behaviour decide whether memory is reached; write
+sources are device-read pages, read destinations device-write pages, a read
+offered a read-only destination completes unsupported with the unit's
+permission fault and unchanged client memory, and split-vector and atomic
+writes gather through the unit in exact byte order; sections 19 and 20).
+
+Sequences 16988, 16992, 16994, 16995, 16996, 16998, 17003, 17005, 17008,
+17009, 17015 and 17020 are KiOS work with no Tarwin implementation change
+in their landed paths. Sequence 17011 is shared KwiftDB storage work
+outside Tarwin. Sequences 16993 and 17010 are continuous-integration or
+release automation and documentation, and 17012 is this audit's own
+previous landing; none changes Tarwin implementation. Sequences from
+17024 remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: TA-009 is copied from
+its package row. BO-121 is recorded centrally from
+`tarwin-boot/decisions.md`, which uses that package's proposed-decision
+ledger rather than the central row format. The CPU-accounting timer
+decision arrived as TS-178 in `tarwin-time/decisions.md`, whose TS
+numbering has run one identifier behind the central ledger since the
+UTC-migration collision of round 122; it is therefore recorded centrally
+as TS-179. The package copy still uses the divergent spelling because
+that path is outside this request's owned paths. The tarwin-time
+TS numbering collision recorded in round 122 and distinct colliding
+identifiers AR-045, RC-014, SY-001 and SY-028 still require implementer
+renumbering.
+
 Round 135, first increment, at 16986: fold the Tarwin-affecting landed
 changes of 16951 to 16986. They are 16952 (loader page-in now proves the
 ownership of its three memory extents before population: the pinned page

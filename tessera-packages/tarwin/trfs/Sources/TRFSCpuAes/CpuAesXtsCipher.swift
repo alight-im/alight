@@ -67,15 +67,20 @@ import TRFS
         TrfsCpuAes.present(riscvScalarCrypto: riscvScalarCrypto)
       else { return nil }
       var difference = UInt8(0)
-      for i in 0..<32 { difference |= tweakKey[i] ^ dataKey[i] }
+      // Invariant: both keys are exactly 32 bytes, as the guard above
+      // requires, so every index read is inside its buffer.
+      for i in 0..<32 { difference |= unsafe tweakKey[i] ^ dataKey[i] }
       guard difference != 0 else { return nil }
       self.keyObject = keyObject
       self.bracket = bracket
       guard self.bracket.enter() else { return nil }
-      Self.expand(tweakKey, into: &tweakSchedule)
-      Self.expand(dataKey, into: &dataSchedule)
+      unsafe Self.expand(tweakKey, into: &tweakSchedule)
+      unsafe Self.expand(dataKey, into: &dataSchedule)
       withUnsafePointer(to: &dataSchedule) { encryption in
-        withUnsafeMutablePointer(to: &inverseDataSchedule) { inverseSchedule(encryption, $0) }
+        // Invariant: the encryption schedule is the 240 bytes the expansion
+        // above wrote and the inverse schedule is the same size, exactly
+        // what the instruction routine reads and writes.
+        withUnsafeMutablePointer(to: &inverseDataSchedule) { unsafe inverseSchedule(encryption, $0) }
       }
       self.bracket.leave()
     }
@@ -93,7 +98,10 @@ import TRFS
       guard bracket.enter() else { return nil }
       var pair = (block.low.littleEndian, block.high.littleEndian)
       withUnsafePointer(to: &tweakSchedule) { schedule in
-        withUnsafeMutablePointer(to: &pair) { encryptBlock(schedule, $0) }
+        // Invariant: the schedule is the 240 bytes of one expansion and
+        // the block is the 16 bytes of the pair, exactly what the
+        // instruction routine reads and writes.
+        withUnsafeMutablePointer(to: &pair) { unsafe encryptBlock(schedule, $0) }
       }
       bracket.leave()
       return CipherBlock(low: UInt64(littleEndian: pair.0), high: UInt64(littleEndian: pair.1))
@@ -104,7 +112,7 @@ import TRFS
       var pair = (block.low.littleEndian, block.high.littleEndian)
       var tweak = (UInt64(0), UInt64(0))
       withUnsafeMutablePointer(to: &pair) { p in
-        withUnsafeMutablePointer(to: &tweak) { blocks(p, p, 1, $0, decrypt) }
+        withUnsafeMutablePointer(to: &tweak) { unsafe blocks(p, p, 1, $0, decrypt) }
       }
       bracket.leave()
       return CipherBlock(low: UInt64(littleEndian: pair.0), high: UInt64(littleEndian: pair.1))
@@ -125,8 +133,11 @@ import TRFS
       else { return false }
       var tweak = (number.littleEndian, UInt64(0))
       withUnsafeMutablePointer(to: &tweak) { tweak in
-        withUnsafePointer(to: &tweakSchedule) { encryptBlock($0, tweak) }
-        blocks(from, to, source.count / 16, tweak, decrypt)
+        // Invariant: as in `encryptTweak` for the schedule and block, and
+        // the disjoint exact-count unit buffers the guard above proved for
+        // the whole transform.
+        withUnsafePointer(to: &tweakSchedule) { unsafe encryptBlock($0, tweak) }
+        unsafe blocks(from, to, source.count / 16, tweak, decrypt)
       }
       tweak = (0, 0)
       bracket.leave()
@@ -137,10 +148,13 @@ import TRFS
       _ from: UnsafeRawPointer, _ to: UnsafeMutableRawPointer, _ count: Int,
       _ tweak: UnsafeMutableRawPointer, _ decrypt: Bool
     ) {
+      // Invariant: the schedule is the 240 bytes of one expansion, the
+      // blocks are the caller's exact-count unit buffers and the tweak is
+      // its 16 bytes, exactly what the instruction routine uses.
       if decrypt {
-        withUnsafePointer(to: &inverseDataSchedule) { xts($0, from, to, count, tweak, 1) }
+        withUnsafePointer(to: &inverseDataSchedule) { unsafe xts($0, from, to, count, tweak, 1) }
       } else {
-        withUnsafePointer(to: &dataSchedule) { xts($0, from, to, count, tweak, 0) }
+        withUnsafePointer(to: &dataSchedule) { unsafe xts($0, from, to, count, tweak, 0) }
       }
     }
 
@@ -152,7 +166,10 @@ import TRFS
     ) {
       var words = InlineArray<60, UInt32>(repeating: 0)
       for i in 0..<8 {
-        words[i] = UInt32(littleEndian: key.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self))
+        // Invariant: the key is exactly 32 bytes, so the eight word reads
+        // are inside it.
+        words[i] = unsafe UInt32(
+          littleEndian: key.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self))
       }
       var constant = UInt32(1)
       for i in 8..<60 {

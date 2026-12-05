@@ -1133,7 +1133,9 @@ public func kernelStart() -> UInt64 {
   }
   // The process also starts with a handle to its job. The boot code hands
   // over one name in a register; this one waits in the image header's
-  // verdict word, which the process reads before it reports anything.
+  // verdict word, which the process reads before it reports anything. Unlike
+  // the startup capabilities below it is not consumed by the bootstrap
+  // message: the probe's job-call checks keep using this inherited name.
   let job = process.pointee.withTable(
     space: UnsafePointer(space.baseAddress!), machine: ProbeMachine()
   ) { table, _ in
@@ -1142,7 +1144,104 @@ public func kernelStart() -> UInt64 {
   guard case .installed(let jobName) = job,
     unprivileged().storeUserWord(jobName, to: imageBase() + 24)
   else { fail("LIBTESSERA-PROBE-FAILED job handle\n") }
-  return name
+
+  // The launch Memory of the bootstrap: one page whose first bytes are the
+  // strict helper encoding of two arguments, followed by the absent URL,
+  // intent and working-directory hint and the empty locale. Writing it here
+  // exercises the same object publication path a launcher-mediated boot
+  // uses before the process's first instruction.
+  let startupContext = ProbeMemoryContext(
+    state: Layout.state,
+    calls: KernelCallContext(
+      space: UnsafePointer(space.baseAddress!), process: process, machine: ProbeMachine()))
+  guard let launchBinding = startupContext.memory.reserveBinding(options: 0),
+    let launchObject = startupContext.memory.objects.create(kind: .anonymous, pages: 1)
+  else { fail("LIBTESSERA-PROBE-FAILED startup memory\n") }
+  startupContext.memory.attachReservedObject(launchBinding, object: launchObject)
+  var launchBytes = InlineArray<88, UInt8>(repeating: 0)
+  func putLaunchWord(_ value: UInt64, at offset: Int, into bytes: inout InlineArray<88, UInt8>) {
+    for index in 0..<8 {
+      bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (8 * index))
+    }
+  }
+  func putLaunchText(_ text: StaticString, at offset: Int, into bytes: inout InlineArray<88, UInt8>) {
+    for index in 0..<text.utf8CodeUnitCount { bytes[offset + index] = text.utf8Start[index] }
+  }
+  // Reason cold, two arguments, then their length-prefixed padded blobs.
+  // Everything after byte 56 is already zero: absent optionals and the
+  // empty locale are the four zero words the encoding defines.
+  putLaunchWord(2, at: 8, into: &launchBytes)
+  putLaunchWord(5, at: 16, into: &launchBytes)
+  putLaunchText("probe", at: 24, into: &launchBytes)
+  putLaunchWord(9, at: 32, into: &launchBytes)
+  putLaunchText("--startup", at: 40, into: &launchBytes)
+  guard let launchMinted = startupContext.mintMemory(
+    rights: TarwinRights.inspect | TarwinRights.read),
+    startupContext.memory.publishBinding(launchBinding, koid: launchMinted.koid)
+  else { fail("LIBTESSERA-PROBE-FAILED startup memory publication\n") }
+  let launchWritten = withUnsafeBytes(of: &launchBytes) { bytes in
+    startupContext.writeMemoryObject(launchObject, offset: 0, from: bytes)
+  }
+  guard launchWritten else { fail("LIBTESSERA-PROBE-FAILED startup memory write\n") }
+
+  // The private bootstrap channel and its one startup message. End B is the
+  // process's first handle; the executable node and launch Memory are moved
+  // out of its not-yet-running table with kernel authority, exactly once,
+  // and the channel delivers them back as its initial capabilities.
+  guard let bootstrapSlot = channels[0].create(ownerJob: process.pointee.job)
+  else { fail("LIBTESSERA-PROBE-FAILED bootstrap channel\n") }
+  let bootstrapEnds = channels[0].ends(of: bootstrapSlot)
+  guard let identity = StartupIdentity(
+    flags: 0, app: 0, process: process.pointee.koid, job: process.pointee.job)
+  else { fail("LIBTESSERA-PROBE-FAILED startup identity\n") }
+  var startupTags = InlineArray<2, UInt32>(repeating: 0)
+  startupTags[0] = 14  // StartupTag.executable
+  startupTags[1] = 8  // StartupTag.launch
+  var startupBytes = InlineArray<64, UInt8>(repeating: 0)
+  let startupSize = withUnsafeMutableBytes(of: &startupBytes) { bytes in
+    withUnsafeBytes(of: &startupTags) { tagBytes in
+      identity.encode(tags: tagBytes.bindMemory(to: UInt32.self), into: bytes)
+    }
+  }
+  guard startupSize == 64 else { fail("LIBTESSERA-PROBE-FAILED startup encoding\n") }
+  var startupNames = InlineArray<2, UInt64>(repeating: 0)
+  startupNames[0] = name
+  startupNames[1] = launchMinted.handle
+  var bootstrapName: UInt64 = 0
+  var startupWritten = false
+  process.pointee.withTable(
+    space: UnsafePointer(space.baseAddress!), machine: ProbeMachine()
+  ) { table, retirement in
+    guard case .installed(let endpointName) = table.install(
+      bootstrapEnds.b, rights: TarwinRights.read)
+    else { return }
+    bootstrapName = endpointName
+    let status = withUnsafeBytes(of: &startupBytes) { messageBytes in
+      withUnsafeBytes(of: &startupNames) { nameBytes in
+        channels[0].withPair(bootstrapEnds.a) { pair in
+          pair.sendKernelStartup(
+            from: .a, UnsafeRawBufferPointer(rebasing: messageBytes[..<64]),
+            names: nameBytes.bindMemory(to: UInt64.self), table: &table,
+            invalidate: { retirement.invalidate($0) }, retire: { retirement.retire($0) },
+            notify: { _ in })
+        }
+      }
+    }
+    startupWritten = status == .ok
+  }
+  guard bootstrapName != 0, startupWritten else {
+    fail("LIBTESSERA-PROBE-FAILED startup write\n")
+  }
+  channels[0].publish(bootstrapSlot) { ProbeMachine().destroy($0) }
+  // Finish the launcher end's destruction before the process starts: its
+  // close is already visible when the startup message has been drained, as
+  // it is from a launcher-mediated bootstrap channel.
+  var bootstrapSettlement = ChannelContext(
+    calls: KernelCallContext(
+      space: UnsafePointer(space.baseAddress!), process: process, machine: ProbeMachine()),
+    channels: UnsafePointer(channels.baseAddress!), transfers: ChannelWriteNoPageTransfers())
+  bootstrapSettlement.settle()
+  return bootstrapName
 }
 
 /// The verdict word the process left in its image header.

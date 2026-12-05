@@ -168,12 +168,12 @@ public struct KernelFileSpace: ~Copyable, @unchecked Sendable {
     watchBytes: UnsafeMutableBufferPointer<UInt8>
   ) {
     guard let records = unsafe FileSlab(objectRecords),
-      let headers = FileSlab(objectHeaders), let index = FileSlab(objectIndex),
+      let headers = unsafe FileSlab(objectHeaders), let index = unsafe FileSlab(objectIndex),
       let locks = unsafe FileSlab(lockSlots), let lockBuckets = unsafe FileSlab(lockIndex),
       let pending = unsafe FileSlab(lockPending), let watches = unsafe FileSlab(watchSlots),
       let watchBuckets = unsafe FileSlab(watchIndex), let bytes = unsafe FileSlab(watchBytes),
-      let segmentBase = unsafe lockSegments.baseAddress,
-      let waiterBase = unsafe lockWaiters.baseAddress,
+      let segmentBase = lockSegments.baseAddress,
+      let waiterBase = lockWaiters.baseAddress,
       headers.count == records.count, index.count & (index.count - 1) == 0,
       lockBuckets.count & (lockBuckets.count - 1) == 0,
       watchBuckets.count & (watchBuckets.count - 1) == 0,

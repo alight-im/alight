@@ -18,6 +18,7 @@ private final class Machine {
   private let owners: UnsafeMutableBufferPointer<Int>
   private let devices: UnsafeMutableBufferPointer<Int>
   var registry: WakeSourceRegistry
+  var binding = PacketWakeDeviceBinding()
   var kicks = 0
   var asked = 0
   var woke: [WakeEvent] = []
@@ -71,16 +72,41 @@ private final class Machine {
     return registry.register(owner: owner, device: device, kind: .networkPattern, pattern: pattern)
   }
 
+  /// A registration another device owns is not this interface's operation;
+  /// a complete composition dispatches it to that device's own binding.
+  func armBinding(_ source: WakeSource, _ token: UInt64) -> Bool {
+    guard source.kind == .networkPattern, source.device == Self.device else { return true }
+    return binding.arm(
+      source, device: Self.device, token: token, worker: worker,
+      watch: UnsafePointer(watch), gate: UnsafePointer(gate),
+      kick: { [unowned self] in kicks += 1 },
+      match: { [unowned self] sleep, count, byteAt in
+        asked += 1
+        return registry.matchPacket(
+          device: Self.device, token: sleep, count: count, byteAt: byteAt)
+      },
+      woke: { [unowned self] in woke.append($0) })
+  }
+
+  func disarmBinding(_ source: WakeSource, _ token: UInt64) -> Bool {
+    guard source.kind == .networkPattern, source.device == Self.device else { return true }
+    return binding.disarm(
+      source, device: Self.device, token: token, worker: worker,
+      watch: UnsafePointer(watch))
+  }
+
   /// Admit a sleep's gate and arm every registered source for it, the
-  /// network patterns by tapping the worker.
+  /// network patterns through the same binding a kernel composition uses.
   func sleep() -> UInt64? {
     guard let token = gate.pointee.arm() else { return nil }
     var scratch = [UInt64](repeating: 0, count: max(registry.count, 1))
     let armed = scratch.withUnsafeMutableBufferPointer { scratch in
       registry.armForSleep(
-        token: token, scratch: scratch, arm: { _, _ in true }, disarm: { _, _ in })
+        token: token, scratch: scratch,
+        arm: { [unowned self] source, token in armBinding(source, token) },
+        disarm: { [unowned self] source, token in _ = disarmBinding(source, token) })
     }
-    guard armed, begin(token) else { return nil }
+    guard armed else { return nil }
     return token
   }
 
@@ -98,6 +124,8 @@ private final class Machine {
 
   // The gate and the watch are not copyable, which `#expect` cannot take.
   func armed(_ token: UInt64) -> Bool { gate.pointee.armed(token) }
+  func sourceArmed(_ id: UInt64) -> Bool { registry.isArmed(id: id) }
+  func source(_ id: UInt64) -> WakeSource? { registry.source(id: id) }
   func cause(_ token: UInt64) -> WakeCause? { gate.pointee.cause(token) }
   var watching: UInt64 { watch.pointee.watching }
   var counts: (matched: UInt64, passed: UInt64) { watch.pointee.counts }
@@ -108,8 +136,9 @@ private final class Machine {
   }
 
   func resume(_ token: UInt64) -> Bool {
-    guard end(token) else { return false }
-    return registry.disarmForSleep(token: token) { _, _ in true }
+    registry.disarmForSleep(token: token) { [unowned self] source, token in
+      disarmBinding(source, token)
+    }
   }
 
   /// Count what the worker's chain hands on after the filters before it.
@@ -217,6 +246,92 @@ private final class Machine {
   machine.receive(machine.udp(to: 5000), at: 1)
   #expect(machine.cause(token) == .timer)
   #expect(machine.asked == 0 && machine.kicks == 0 && machine.woke.isEmpty)
+}
+
+@Test func everyPatternOfOneDeviceSharesOneTapForTheSleep() throws {
+  let machine = try #require(Machine())
+  #expect(machine.wakeOnPort(5000, owner: 41) != 0)
+  #expect(machine.wakeOnPort(7000, owner: 42) != 0)
+
+  let token = try #require(machine.sleep())
+  #expect(machine.worker.packetFilterCount(.ingress) == 1)
+  #expect(machine.watching == token)
+  #expect(machine.binding.armedPatternCount == 2)
+  #expect(machine.binding.attachedSleep == token)
+
+  machine.receive(machine.udp(to: 7000), at: 1)
+  #expect(machine.cause(token) == .networkPattern)
+  #expect(machine.woke.map(\.owner) == [42])
+  #expect(machine.resume(token))
+  #expect(machine.worker.packetFilterCount(.ingress) == 0)
+  #expect(machine.watching == 0)
+  #expect(machine.binding.armedPatternCount == 0)
+  #expect(machine.binding.attachedSleep == 0)
+}
+
+@Test func foreignOrInconsistentPatternsNeverChangeTheDevicesAttachment() throws {
+  let machine = try #require(Machine())
+  let id = machine.wakeOnPort(5000, owner: 41)
+  #expect(id != 0)
+  let source = try #require(machine.source(id))
+  let token = try #require(machine.sleep())
+  let foreign = WakeSource(
+    id: id, owner: 41, device: 0x900, kind: .networkPattern, pattern: source.pattern,
+    enabled: true)
+  let filterCount = machine.worker.packetFilterCount(.ingress)
+
+  let foreignArmed = machine.binding.arm(
+    foreign, device: Machine.device, token: token, worker: machine.worker,
+    watch: UnsafePointer(machine.watch), gate: UnsafePointer(machine.gate),
+    kick: {}, match: { _, _, _ in nil })
+  let nextSleepArmed = machine.binding.arm(
+    source, device: Machine.device, token: token + 1, worker: machine.worker,
+    watch: UnsafePointer(machine.watch), gate: UnsafePointer(machine.gate),
+    kick: {}, match: { _, _, _ in nil })
+  let nextSleepDisarmed = machine.binding.disarm(
+    source, device: Machine.device, token: token + 1, worker: machine.worker,
+    watch: UnsafePointer(machine.watch))
+  #expect(!foreignArmed && !nextSleepArmed && !nextSleepDisarmed)
+  #expect(machine.binding.armedPatternCount == 1)
+  #expect(machine.binding.attachedSleep == token)
+  #expect(machine.worker.packetFilterCount(.ingress) == filterCount)
+  #expect(machine.watching == token)
+  #expect(machine.resume(token))
+}
+
+@Test func armingRollbackUntapsOnlyAfterEverySharedPatternIsRolledBack() throws {
+  let machine = try #require(Machine())
+  #expect(machine.wakeOnPort(5000, owner: 41) != 0)
+  #expect(machine.wakeOnPort(7000, owner: 42) != 0)
+  let interrupt = machine.registry.register(
+    owner: 43, device: Machine.device, kind: .interrupt, pattern: nil)
+  #expect(interrupt != 0)
+  guard let token = machine.gate.pointee.arm() else {
+    #expect(Bool(false), "the test gate admits a sleep")
+    return
+  }
+  var scratch = [UInt64](repeating: 0, count: machine.registry.count)
+  var filtersAfterRollback: [Int] = []
+  let armed = scratch.withUnsafeMutableBufferPointer { scratch in
+    machine.registry.armForSleep(
+      token: token, scratch: scratch,
+      arm: { source, token in
+        if source.id == interrupt { return false }
+        return machine.armBinding(source, token)
+      },
+      disarm: { source, token in
+        _ = machine.disarmBinding(source, token)
+        filtersAfterRollback.append(machine.worker.packetFilterCount(.ingress))
+      })
+  }
+
+  #expect(!armed)
+  #expect(filtersAfterRollback == [1, 0])
+  #expect(machine.worker.packetFilterCount(.ingress) == 0)
+  #expect(machine.watching == 0)
+  #expect(machine.binding.armedPatternCount == 0)
+  #expect(machine.binding.attachedSleep == 0)
+  #expect(!machine.sourceArmed(interrupt))
 }
 
 @Test func oneSleepIsTappedAtATimeAndARefusalLeavesNothingBehind() throws {

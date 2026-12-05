@@ -47,4 +47,52 @@ final class LifetimeTests: XCTestCase {
     XCTAssertEqual(shared.header.signals, .max)
     XCTAssertEqual(shared.header.updateSignals(clear: .max, set: 3), 3)
   }
+
+  func testDiagnosticNameReturnsFullLengthAndTruncatesOnlyTheCopy() {
+    let shared = Shared()
+    let name = (0..<64).map { UInt8($0) }
+    name.withUnsafeBytes { shared.header.setDiagnosticName($0) }
+
+    var short = [UInt8](repeating: 0, count: 16)
+    let length = short.withUnsafeMutableBytes { shared.header.copyDiagnosticName(into: $0) }
+    XCTAssertEqual(length, 64)
+    XCTAssertEqual(short, Array(name.prefix(16)))
+
+    var full = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(full.withUnsafeMutableBytes { shared.header.copyDiagnosticName(into: $0) }, 64)
+    XCTAssertEqual(full, name)
+
+    let replacement: [UInt8] = [7, 8, 9]
+    replacement.withUnsafeBytes { shared.header.setDiagnosticName($0) }
+    full = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(full.withUnsafeMutableBytes { shared.header.copyDiagnosticName(into: $0) }, 3)
+    XCTAssertEqual(Array(full.prefix(3)), replacement)
+  }
+
+  func testConcurrentDiagnosticNameReadersObserveOnlyCompletePublications() {
+    let shared = Shared()
+    let first = (0..<64).map { UInt8($0) }
+    let second = (0..<64).map { UInt8($0 ^ 0xff) }
+    let violations = Atomic<Int>(0)
+
+    DispatchQueue.concurrentPerform(iterations: 8) { lane in
+      if lane < 2 {
+        let publication = lane == 0 ? first : second
+        for _ in 0..<256 {
+          publication.withUnsafeBytes { shared.header.setDiagnosticName($0) }
+        }
+      } else {
+        for _ in 0..<1024 {
+          var bytes = [UInt8](repeating: 0, count: 64)
+          let length = bytes.withUnsafeMutableBytes { shared.header.copyDiagnosticName(into: $0) }
+          if length != 0 {
+            if length != 64 || bytes != first && bytes != second {
+              violations.wrappingAdd(1, ordering: .relaxed)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(violations.load(ordering: .relaxed), 0)
+  }
 }

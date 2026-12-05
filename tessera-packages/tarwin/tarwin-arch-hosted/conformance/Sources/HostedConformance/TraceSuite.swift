@@ -1246,6 +1246,513 @@ func makeUserRingCase() -> HostedCase {
   }
 }
 
+// MARK: - trace.counters-ownership
+
+/// A counter unit as a session programs it: which target it counts and what
+/// it has counted. The hosted machine owns no performance hardware, so the
+/// unit is the machine boundary the production session programs, reads and
+/// releases; every transition the kernel may make is observed here.
+private struct HostedCounterUnit {
+  var target: UInt64 = 0
+  var count: UInt64 = 0
+  var programs = 0
+  var reads = 0
+  var releases = 0
+}
+
+/// `trace.counters-ownership` (Tarwin.md section 34.1; section 28.3):
+/// counter authority is object ownership, not handle possession. A thread or
+/// process counter opens to its owner alone, a system-wide counter requires
+/// the Debug resource, and a session programs, reads, stops and releases its
+/// counter only for its creator. Successive runs accumulate saturatingly,
+/// destruction releases an active counter exactly once, and closing an idle
+/// session touches nothing.
+func makeTraceCountersOwnershipCase() -> HostedCase {
+  HostedCase(
+    key: "trace.counters-ownership", suite: "trace",
+    title: "performance counter ownership, session authority and exact release"
+  ) { context in
+    guard let outcome = context.onCPU(0, {
+      () -> HostedCaseOutcome in
+      var rows: [String] = []
+      var failures: [String] = []
+      func evidence(_ behavior: String, _ passed: Bool) {
+        hostedTraceEvidence(&rows, &failures, behavior: behavior, passed: passed)
+      }
+
+      let owner: UInt64 = 0x51
+      let stranger: UInt64 = 0x52
+      let thread: UInt64 = 0x1_0000_0061
+
+      evidence(
+        "owned-thread-process-counters-open-to-owner",
+        counterAccess(.thread, owner, owner, false)
+          && counterAccess(.process, owner, owner, false))
+      evidence(
+        "foreign-thread-process-counters-refused-even-with-debug",
+        !counterAccess(.thread, owner, stranger, false)
+          && !counterAccess(.process, owner, stranger, false)
+          && !counterAccess(.thread, owner, stranger, true)
+          && !counterAccess(.process, owner, stranger, true)
+          && !counterAccess(.thread, 0, 0, true))
+      evidence(
+        "system-counters-require-debug-resource",
+        counterAccess(.system, owner, stranger, true)
+          && !counterAccess(.system, owner, owner, false))
+      evidence(
+        "sessions-require-target-and-owner",
+        PerformanceSession(target: 0, scope: .thread, owner: owner) == nil
+          && PerformanceSession(target: 0, scope: .process, owner: owner) == nil
+          && PerformanceSession(target: thread, scope: .thread, owner: 0) == nil)
+
+      guard var session = PerformanceSession(target: thread, scope: .thread, owner: owner),
+        var system = PerformanceSession(target: 0, scope: .system, owner: owner)
+      else {
+        evidence("owner-creates-thread-and-system-sessions", false)
+        return .failed("the production session refused a valid owner and target", rows: rows)
+      }
+      evidence("owner-creates-thread-and-system-sessions", true)
+      var unit = HostedCounterUnit()
+
+      let stolenStart = session.start(caller: stranger) { target in
+        unit.programs &+= 1
+        return target
+      }
+      evidence(
+        "stolen-start-programs-no-counter",
+        !stolenStart && unit.programs == 0 && session.hardware == 0
+          && !session.usable(by: stranger))
+
+      let started = session.start(caller: owner) { target in
+        unit.programs &+= 1
+        unit.target = target
+        return 0x900
+      }
+      let again = session.start(caller: owner) { _ in
+        unit.programs &+= 1
+        return 0x901
+      }
+      evidence(
+        "owner-start-programs-target-exactly-once",
+        started && !again && unit.programs == 1 && unit.target == thread
+          && session.hardware == 0x900)
+
+      unit.count = 1_000
+      let stolenRead = session.read(caller: stranger) { _ in
+        unit.reads &+= 1
+        return unit.count
+      }
+      let read = session.read(caller: owner) { hardware in
+        unit.reads &+= 1
+        return hardware == 0x900 ? unit.count : 0
+      }
+      evidence(
+        "only-owner-reads-counter",
+        stolenRead == nil && unit.reads == 1 && read == 1_000)
+
+      let stolenStop = session.stop(caller: stranger) { _ in
+        unit.releases &+= 1
+        return unit.count
+      }
+      let stopped = session.stop(caller: owner) { hardware in
+        unit.releases &+= 1
+        return hardware == 0x900 ? unit.count : 0
+      }
+      let stoppedAgain = session.stop(caller: owner) { _ in
+        unit.releases &+= 1
+        return unit.count
+      }
+      let settled = session.read(caller: owner) { _ in
+        unit.reads &+= 1
+        return 77
+      }
+      evidence(
+        "owner-stop-releases-once-and-preserves-total",
+        !stolenStop && stopped && !stoppedAgain && unit.releases == 1
+          && session.hardware == 0 && session.total == 1_000 && settled == 1_000
+          && unit.reads == 1)
+
+      let resumed = session.start(caller: owner) { _ in 0x902 }
+      let running = session.read(caller: owner) { _ in 24 }
+      let finished = session.stop(caller: owner) { _ in 24 }
+      let restarted = session.start(caller: owner) { _ in 0x903 }
+      let brimming = session.read(caller: owner) { _ in .max }
+      let overflowed = session.stop(caller: owner) { _ in .max }
+      evidence(
+        "successive-runs-accumulate-and-saturate",
+        resumed && running == 1_024 && finished && session.total == .max && restarted
+          && brimming == .max && overflowed)
+
+      let live = session.start(caller: owner) { _ in 0x904 }
+      unit.releases = 0
+      let closed = session.closeForObjectDestruction { hardware in
+        unit.releases &+= 1
+        return hardware == 0x904 ? 0 : 1
+      }
+      let closedAgain = session.closeForObjectDestruction { _ in
+        unit.releases &+= 1
+        return 0
+      }
+      let afterClose = session.start(caller: owner) { _ in
+        unit.programs &+= 1
+        return 0x905
+      }
+      let readClosed = session.read(caller: owner) { _ in 1 }
+      evidence(
+        "destruction-releases-active-counter-exactly-once",
+        live && closed && !closedAgain && unit.releases == 1 && session.closed
+          && session.hardware == 0 && !afterClose && readClosed == nil
+          && !session.usable(by: owner))
+
+      let systemStolen = system.start(caller: stranger) { _ in 0x910 }
+      let systemStarted = system.start(caller: owner) { target in target == 0 ? 0x910 : 0 }
+      let systemStopped = system.stop(caller: owner) { _ in 3 }
+      let idle = system.closeForObjectDestruction { _ in
+        unit.releases &+= 1
+        return 0
+      }
+      evidence(
+        "system-session-obeys-creator-and-idle-close-releases-nothing",
+        !systemStolen && systemStarted && systemStopped && system.total == 3 && idle
+          && unit.releases == 1)
+
+      var unavailable = false
+      if var third = PerformanceSession(target: thread, scope: .process, owner: owner) {
+        let programmed = third.start(caller: owner) { _ in 0 }
+        unavailable = !programmed && third.hardware == 0
+      }
+      evidence("unavailable-counter-leaves-session-stopped", unavailable)
+      rows.append("trace-counters\tprogramming-operations\t\(unit.programs)")
+      rows.append("trace-counters\tread-operations\t\(unit.reads)")
+      rows.append("trace-counters\trelease-operations\t\(unit.releases)")
+
+      if failures.isEmpty {
+        return .passed(
+          "performance counter ownership and exact session release held on the hosted machine",
+          rows: rows)
+      }
+      return .failed(failures.joined(separator: ","), rows: rows)
+    })
+    else { return .notVerified("the machine refused the cpu entry") }
+    return outcome
+  }
+}
+
+// MARK: - trace.counter-callchains
+
+private func hostedTraceSampleWord(_ bytes: UnsafeMutablePointer<UInt8>, _ offset: UInt64) -> UInt64 {
+  var value: UInt64 = 0
+  var index: UInt64 = 0
+  while index < 8 {
+    value |= UInt64(bytes[Int(offset &+ index)]) << (index &* 8)
+    index &+= 1
+  }
+  return value
+}
+
+/// `trace.counter-callchains` (Tarwin.md section 34.1; section 28.3): the
+/// production stopped-thread chain walker and sample writer over a hosted
+/// thread-shaped stack. Frame-pointer walking agrees with the shadow stack
+/// caller by caller, ends exactly at non-code, disagreement or malformed
+/// frames, and is bounded. A sample exists only through a counting session,
+/// for its owner and an in-scope thread, from the processor's preferred
+/// statistical extension where one exists; the canonical record carries both
+/// chains exactly and cuts deeper chains at the record bound.
+func makeTraceCounterCallchainsCase() -> HostedCase {
+  HostedCase(
+    key: "trace.counter-callchains", suite: "trace",
+    title: "performance-counter frame and shadow call-chain sampling"
+  ) { context in
+    guard let outcome = context.onCPU(0, {
+      () -> HostedCaseOutcome in
+      var rows: [String] = []
+      var failures: [String] = []
+      func evidence(_ behavior: String, _ passed: Bool) {
+        hostedTraceEvidence(&rows, &failures, behavior: behavior, passed: passed)
+      }
+
+      // A stopped thread's stack: frames of two words, the caller's frame
+      // then the return address, at rising addresses.
+      let frames = Int(PerformanceSampleLayout.callersPerChain) &+ 40
+      let words = frames &* 2 &+ 16
+      let stack = UnsafeMutablePointer<UInt64>.allocate(capacity: words)
+      defer { stack.deallocate() }
+      stack.initialize(repeating: 0, count: words)
+      let low = UInt64(UInt(bitPattern: stack))
+      let high = low &+ UInt64(words &* 8)
+      let text: UInt64 = 0x40_0000
+      let textEnd: UInt64 = 0x50_0000
+      func frame(_ index: Int) -> UInt64 { low &+ UInt64(index &* 16) }
+      func pc(_ index: Int) -> UInt64 { text &+ UInt64(index &* 4) &+ 4 }
+      func build() {
+        var index = 0
+        while index < frames {
+          stack[index &* 2] = index &+ 1 < frames ? frame(index &+ 1) : 0
+          stack[index &* 2 &+ 1] = pc(index)
+          index &+= 1
+        }
+      }
+      func read(_ address: UInt64) -> UInt64 {
+        guard address >= low, address <= high &- 8, address & 7 == 0 else { return 0 }
+        return stack[Int((address &- low) / 8)]
+      }
+      func executable(_ address: UInt64) -> Bool { address >= text && address < textEnd }
+      let bounds = StackBounds(low: low, high: high)
+      let layout = FrameLayout(previous: 0, link: 8)
+
+      /// Walks the chain; true when it yielded exactly the first `expected`
+      /// return addresses in order.
+      func walks(
+        _ expected: Int, limit: UInt64, bounds: StackBounds, layout: FrameLayout,
+        first: UInt64, shadow: (UInt64) -> UInt64
+      ) -> Bool {
+        var seen = 0
+        var inOrder = true
+        let depth = sampleChain(
+          first, bounds, layout, limit, read, executable, shadow,
+          {
+            if $0 != pc(seen) { inOrder = false }
+            seen &+= 1
+          })
+        return inOrder && seen == expected && depth == UInt64(expected)
+      }
+
+      build()
+      func agreeing(_ depth: UInt64) -> UInt64 { pc(Int(depth)) }
+      evidence(
+        "agreeing-chain-sampled-caller-by-caller-to-limit",
+        walks(40, limit: 40, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+          && walks(1, limit: 1, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+          && walks(0, limit: 0, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing))
+
+      stack[2 &* 5 &+ 1] = textEnd &+ 8
+      let data = walks(5, limit: 40, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+      stack[2 &* 5 &+ 1] = 0
+      let ended = walks(5, limit: 40, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+      build()
+      evidence("chain-ends-at-noncode-or-missing-return", data && ended)
+      evidence(
+        "shadow-mismatch-ends-chain",
+        walks(
+          7, limit: 40, bounds: bounds, layout: layout, first: frame(0),
+          shadow: { $0 == 7 ? pc(8) : pc(Int($0)) }))
+
+      stack[2 &* 9] = frame(3)
+      let looped = walks(10, limit: 40, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+      stack[2 &* 9] = frame(9)
+      let stuck = walks(10, limit: 40, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+      stack[2 &* 9] = high &+ 16
+      let escaped = walks(10, limit: 40, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+      stack[2 &* 9] = frame(10) &+ 4
+      let unaligned = walks(10, limit: 40, bounds: bounds, layout: layout, first: frame(0), shadow: agreeing)
+      build()
+      evidence(
+        "malformed-frame-pointer-ends-chain",
+        looped && stuck && escaped && unaligned)
+      evidence(
+        "impossible-stack-or-layout-samples-nothing",
+        walks(0, limit: 40, bounds: bounds, layout: layout, first: high, shadow: agreeing)
+          && walks(0, limit: 40, bounds: bounds, layout: layout, first: low &- 16, shadow: agreeing)
+          && walks(
+            0, limit: 40, bounds: StackBounds(low: high, high: low), layout: layout,
+            first: frame(0), shadow: agreeing)
+          && walks(
+            0, limit: 40, bounds: bounds, layout: FrameLayout(previous: 8, link: 8),
+            first: frame(0), shadow: agreeing)
+          && walks(
+            0, limit: 40, bounds: bounds, layout: FrameLayout(previous: 0, link: 4),
+            first: frame(0), shadow: agreeing))
+
+      // Sample records written through a session.
+      let owner: UInt64 = 0x51
+      let thread: UInt64 = 0x1_0000_0061
+      let capacity = PerformanceSampleLayout.recordBytes
+      let record = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(capacity))
+      defer { record.deallocate() }
+      record.initialize(repeating: 0xEE, count: Int(capacity))
+      guard var session = PerformanceSession(target: thread, scope: .thread, owner: owner) else {
+        evidence("owner-creates-thread-session", false)
+        return .failed("the production session refused a valid owner and target", rows: rows)
+      }
+      evidence("owner-creates-thread-session", true)
+      var stepped = 0
+
+      /// One sample of the stack above through `session`: its length, or nil.
+      func sample(
+        _ session: borrowing PerformanceSession, caller: UInt64, target: UInt64,
+        backend: PerformanceSampleBackend, capabilities: PerformanceSamplingCapabilities,
+        shadows: UInt64, room: UInt64, sampledPC: UInt64 = 0
+      ) -> UInt64? {
+        writePerformanceSessionSample(
+          session, caller: caller, monotonicNanos: 0x1122_3344_5566, target: target,
+          targetInScope: { scope, sessionTarget, sampled in
+            scope == .thread && sessionTarget == sampled
+          },
+          backend: backend, capabilities: capabilities, sampledPC: sampledPC,
+          firstFrame: frame(0),
+          frameStep: { at in
+            stepped &+= 1
+            let next = read(at)
+            let address = read(at &+ 8)
+            return address == 0 ? nil : (next: next, pc: address)
+          },
+          shadowPC: { index in
+            stepped &+= 1
+            return index < shadows ? pc(Int(index)) : nil
+          },
+          capacity: room,
+          write: { index, byte in
+            guard index < capacity else { return false }
+            record[Int(index)] = byte
+            return true
+          })
+      }
+
+      let frameOnly = PerformanceSamplingCapabilities(framePointer: true, shadowStack: true)
+      let idle = sample(
+        session, caller: owner, target: thread, backend: .framePointer,
+        capabilities: frameOnly, shadows: 3, room: capacity)
+      evidence(
+        "inactive-session-takes-no-sample-and-walks-no-stack",
+        idle == nil && stepped == 0)
+      _ = session.start(caller: owner) { _ in 0x900 }
+      let stranger = sample(
+        session, caller: 0x52, target: thread, backend: .framePointer,
+        capabilities: frameOnly, shadows: 3, room: capacity)
+      let elsewhere = sample(
+        session, caller: owner, target: thread &+ 1, backend: .framePointer,
+        capabilities: frameOnly, shadows: 3, room: capacity)
+      evidence(
+        "only-owner-and-in-scope-thread-are-sampled",
+        stranger == nil && elsewhere == nil && stepped == 0)
+
+      let statistical = PerformanceSamplingCapabilities(framePointer: true, armSPE: true)
+      let bypassed = sample(
+        session, caller: owner, target: thread, backend: .framePointer,
+        capabilities: statistical, shadows: 3, room: capacity)
+      let conflicting = preferredPerformanceSampleBackend(
+        PerformanceSamplingCapabilities(framePointer: true, intelPEBS: true, amdIBS: true))
+      evidence(
+        "statistical-extension-is-required-sampling-source",
+        bypassed == nil && stepped == 0
+          && preferredPerformanceSampleBackend(statistical) == .armSPE
+          && preferredPerformanceSampleBackend(PerformanceSamplingCapabilities(intelPEBS: true))
+            == .intelPEBS
+          && preferredPerformanceSampleBackend(PerformanceSamplingCapabilities(amdIBS: true))
+            == .amdIBS
+          && preferredPerformanceSampleBackend(frameOnly) == .framePointer
+          && preferredPerformanceSampleBackend(PerformanceSamplingCapabilities(shadowStack: true))
+            == .shadowStack
+          && conflicting == nil
+          && preferredPerformanceSampleBackend(PerformanceSamplingCapabilities()) == nil)
+
+      stepped = 0
+      let statisticalSample = sample(
+        session, caller: owner, target: thread, backend: .armSPE,
+        capabilities: statistical, shadows: 2, room: capacity, sampledPC: pc(100))
+      var statisticalWritten = statisticalSample != nil && stepped != 0
+      if let length = statisticalSample,
+        let header = parsePerformanceSample(length, { record[Int($0)] })
+      {
+        statisticalWritten = statisticalWritten && header.backend == .armSPE
+          && header.frameCount == PerformanceSampleLayout.callersPerChain
+          && header.shadowCount == 2 && header.recordBytes == length
+          && hostedTraceSampleWord(record, header.frameOffset) == pc(100)
+          && hostedTraceSampleWord(record, header.frameOffset &+ 8) == pc(0)
+          && hostedTraceSampleWord(record, header.shadowOffset) == pc(0)
+          && hostedTraceSampleWord(record, header.shadowOffset &+ 8) == pc(1)
+        rows.append("trace-counter-callchains\tstatistical-record-bytes\t\(length)")
+      } else {
+        statisticalWritten = false
+      }
+      evidence("statistical-sample-leads-with-sampled-instruction", statisticalWritten)
+
+      let small = sample(
+        session, caller: owner, target: thread, backend: .framePointer,
+        capabilities: frameOnly, shadows: 3, room: capacity &- 1)
+      evidence("insufficient-record-room-writes-no-sample", small == nil)
+
+      // Truncate the chain so it is shorter than the record's bound. Reset
+      // the output sentinel first: the statistical sample above legitimately
+      // used the same storage, and the trailing-byte check below is meaningful
+      // only against bytes this write did not touch.
+      stack[2 &* 6] = 0
+      for index in 0..<Int(capacity) { record[index] = 0xEE }
+      stepped = 0
+      let short = sample(
+        session, caller: owner, target: thread, backend: .framePointer,
+        capabilities: frameOnly, shadows: 3, room: capacity)
+      var faithful = false
+      if let length = short,
+        let header = parsePerformanceSample(length, { record[Int($0)] })
+      {
+        faithful = header.backend == .framePointer && header.target == thread
+          && header.monotonicNanos == 0x1122_3344_5566 && header.frameCount == 7
+          && header.shadowCount == 3 && header.recordBytes == length
+        var index: UInt64 = 0
+        while index < header.frameCount {
+          if hostedTraceSampleWord(record, header.frameOffset &+ index &* 8) != pc(Int(index)) {
+            faithful = false
+          }
+          index &+= 1
+        }
+        index = 0
+        while index < header.shadowCount {
+          if hostedTraceSampleWord(record, header.shadowOffset &+ index &* 8) != pc(Int(index)) {
+            faithful = false
+          }
+          index &+= 1
+        }
+        // Nothing follows the record's last return address.
+        if length < capacity && record[Int(length)] != 0xEE { faithful = false }
+        // A record cut short or padded is not a sample.
+        if parsePerformanceSample(length &- 8, { record[Int($0)] }) != nil
+          || parsePerformanceSample(length &+ 8, { record[Int($0)] }) != nil
+        {
+          faithful = false
+        }
+        rows.append("trace-counter-callchains\tshort-record-bytes\t\(length)")
+        rows.append("trace-counter-callchains\tshort-frame-count\t\(header.frameCount)")
+        rows.append("trace-counter-callchains\tshort-shadow-count\t\(header.shadowCount)")
+      }
+      evidence(
+        "sample-carries-exact-frame-and-shadow-chains",
+        faithful)
+
+      // A chain longer than a record holds.
+      build()
+      let deep = sample(
+        session, caller: owner, target: thread, backend: .framePointer,
+        capabilities: frameOnly, shadows: UInt64(frames), room: capacity)
+      var capped = false
+      if let length = deep,
+        let header = parsePerformanceSample(length, { record[Int($0)] })
+      {
+        capped = header.frameCount == PerformanceSampleLayout.callersPerChain
+          && header.shadowCount == PerformanceSampleLayout.callersPerChain && length == capacity
+          && hostedTraceSampleWord(record, header.frameOffset &+ (header.frameCount &- 1) &* 8)
+            == pc(Int(header.frameCount) &- 1)
+        rows.append("trace-counter-callchains\tdeep-record-bytes\t\(length)")
+      }
+      evidence("deep-chain-cut-at-record-bound", capped)
+      _ = session.closeForObjectDestruction { _ in 0 }
+      let closed = sample(
+        session, caller: owner, target: thread, backend: .framePointer,
+        capabilities: frameOnly, shadows: 3, room: capacity)
+      evidence("destroyed-session-takes-no-sample", closed == nil)
+
+      if failures.isEmpty {
+        return .passed(
+          "counter call-chain walking and scoped sample publication held on the hosted machine",
+          rows: rows)
+      }
+      return .failed(failures.joined(separator: ","), rows: rows)
+    })
+    else { return .notVerified("the machine refused the cpu entry") }
+    return outcome
+  }
+}
+
 // MARK: - trace.log-filter-ring
 
 private let hostedLogPage = 4096
