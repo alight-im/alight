@@ -1268,13 +1268,21 @@ public struct SwiftPMDriver: Sendable {
   }
 
   /// Builds `request`, streaming the compiler's output to `console`.
-  /// Throws `KCodeError.commandFailed` on a nonzero exit.
+  /// Throws `KCodeError.commandFailed` on a nonzero exit. A build with KiOS
+  /// aliasing off has no module closure or archive-invalidation question to
+  /// answer, so it does not pay for a package-manifest query before invoking
+  /// SwiftPM.
   public func build(_ request: BuildRequest) async throws {
     try Self.requirePackage(at: request.package)
-    let manifest = try await manifest(for: request.package, using: request)
-    let kiosModules = try await resolvableKiosModules(for: request, manifest: manifest)
-    try invalidateKiosLinkedExecutables(
-      for: request, manifest: manifest, linkerArchives: kiosModules.linkerArchives)
+    let kiosModules: KiosModuleSet
+    if request.kiosAliasing {
+      let manifest = try await manifest(for: request.package, using: request)
+      kiosModules = try await resolvableKiosModules(for: request, manifest: manifest)
+      try invalidateKiosLinkedExecutables(
+        for: request, manifest: manifest, linkerArchives: kiosModules.linkerArchives)
+    } else {
+      kiosModules = .none
+    }
     let command = try buildCommand(for: request, kiosModules: kiosModules)
     console(command.display)
     let status = try await ProcessRunner.run(command) { console($0) }

@@ -91,10 +91,14 @@ public struct KiosTree: Sendable {
   /// Besides the built frameworks, open-source Foundation, its C shims and
   /// the other support packages the umbrella graph compiles live under
   /// `ThirdParty` even though they are dependencies rather than `K*`
-  /// framework folders.
+  /// framework folders. Those support interfaces join the module set only
+  /// when KFoundation built: a narrow framework set that still uses the
+  /// platform Foundation must not shadow the platform's CoreFoundation
+  /// module with the vendored replacement's headers.
   func clangModulePackages(built: [String]) throws -> [URL] {
-    packages.filter { built.contains($0.lastPathComponent) }
-      + (try Self.vendoredPackages(in: url))
+    let frameworks = packages.filter { built.contains($0.lastPathComponent) }
+    guard built.contains("KFoundation") else { return frameworks }
+    return frameworks + (try Self.vendoredPackages(in: url))
   }
 
   /// Direct children of `ThirdParty` that are SwiftPM packages, sorted by
