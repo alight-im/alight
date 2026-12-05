@@ -23,6 +23,11 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
   private var reportCommand: UInt8?
   private var reportRepetitions = 0
   private var disableRun = 0
+  private var commandMode = false
+  private var nibbles: [UInt8] = []
+  private var currentAddress: UInt16 = 0
+  private var registers: [UInt16: UInt8] = [:]
+  private(set) var registerWrites: [(address: UInt16, value: UInt8)] = []
   private(set) var commands: [UInt8] = []
   private(set) var absoluteModeSelections = 0
   private(set) var scanning = false
@@ -30,9 +35,15 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
   let e7: [UInt8]
   let ec: [UInt8]
 
-  init(e7: [UInt8] = [0x73, 0x02, 0x0a], ec: [UInt8] = [0x88, 0x07, 0x90]) {
+  init(
+    e7: [UInt8] = [0x73, 0x02, 0x0a], ec: [UInt8] = [0x88, 0x07, 0x90],
+    trackstick: Bool = false
+  ) {
     self.e7 = e7
     self.ec = ec
+    let stick: UInt8 = trackstick ? 0x80 : 0
+    registers[0x0008] = stick
+    registers[0xc2c8] = stick
   }
 
   func wait(microseconds: UInt64) {}
@@ -81,33 +92,95 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
     reportRepetitions = 0
   }
 
+  private func encodedNibble(_ command: UInt8, argument: UInt8? = nil) -> UInt8? {
+    switch command {
+    case 0xf0: return 0
+    case 0xf6: return 1
+    case 0xe7: return 2
+    case 0xf3:
+      guard let argument else { return nil }
+      let rates: [UInt8] = [0x0a, 0x14, 0x28, 0x3c, 0x50, 0x64, 0xc8]
+      guard let index = rates.firstIndex(of: argument) else { return nil }
+      return UInt8(index + 3)
+    case 0xf2: return 0x0a
+    case 0xe8:
+      guard let argument, argument <= 3 else { return nil }
+      return 0x0b + argument
+    case 0xe6: return 0x0f
+    default: return nil
+    }
+  }
+
+  private func commandModeNibble(_ nibble: UInt8) {
+    nibbles.append(nibble)
+    if nibbles.count == 4 {
+      currentAddress = nibbles.reduce(UInt16(0)) { $0 << 4 | UInt16($1) }
+    } else if nibbles.count == 6 {
+      let value = nibbles[4] << 4 | nibbles[5]
+      registers[currentAddress] = value
+      registerWrites.append((currentAddress, value))
+      nibbles = []
+    }
+  }
+
+  private func commandModeCommand(_ value: UInt8) {
+    if value == 0xec {
+      nibbles = []
+      return
+    }
+    if value == 0xea {
+      commandMode = false
+      nibbles = []
+      return
+    }
+    guard let nibble = encodedNibble(value) else { return }
+    commandModeNibble(nibble)
+  }
+
   private func touchpad(_ value: UInt8) {
     commands.append(value)
     if let command = expectArgument {
       expectArgument = nil
       answer([0xfa])
-      if command == 0xe8 { resolutionZero = value == 0 }
+      if commandMode {
+        if let nibble = encodedNibble(command, argument: value) { commandModeNibble(nibble) }
+      } else if command == 0xe8 {
+        resolutionZero = value == 0
+      }
       return
     }
     answer([0xfa])
+    if commandMode {
+      if value == 0xe9 {
+        let high = UInt8(truncatingIfNeeded: currentAddress >> 8)
+        let low = UInt8(truncatingIfNeeded: currentAddress)
+        answer([high, low, registers[currentAddress] ?? 0])
+      } else {
+        commandModeCommand(value)
+      }
+      if value == 0xe8 || value == 0xf3 { expectArgument = value }
+      if value == 0xf2 { answer([0x00]) }
+      return
+    }
     switch value {
     case 0xff:
       resetReports()
       disableRun = 0
       scanning = false
+      commandMode = false
       answer([0xaa, 0x00])
     case 0xf2:
       answer([0x00])
     case 0xe8, 0xf3:
       expectArgument = value
+    case 0xf0:
+      break
     case 0xe6, 0xe7, 0xec:
-      if resolutionZero {
-        if reportCommand == value {
-          reportRepetitions += 1
-        } else {
-          reportCommand = value
-          reportRepetitions = 1
-        }
+      if reportCommand == value {
+        reportRepetitions += 1
+      } else {
+        reportCommand = value
+        reportRepetitions = 1
       }
       disableRun = 0
     case 0xe9:
@@ -115,12 +188,17 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
         switch command {
         case 0xe6: answer([0x00, 0x00, 100])
         case 0xe7: answer(e7)
-        default: answer(ec)
+        default:
+          answer(ec)
+          commandMode = true
+          nibbles = []
         }
       } else {
         answer([0x00, 0x00, 100])
       }
       resetReports()
+    case 0xea:
+      commandMode = false
     case 0xf5:
       disableRun += 1
       scanning = false
@@ -180,6 +258,38 @@ final class ALPSTests: XCTestCase {
       UInt8((x >> 4) & 0x78) | buttons,
       UInt8((y >> 4) & 0x78),
       UInt8(truncatingIfNeeded: z),
+    ]
+  }
+
+  private func infoV3(rushmore: Bool = false, hasDualPoint: Bool = false) -> PS2ALPSTouchpadInfo {
+    PS2ALPSTouchpadInfo(
+      protocolVersion: 3, deviceID: 0x730264, firmwareVersion: rushmore ? 0x880800 : 0x880790,
+      byte0: 0x8f, mask0: 0x8f, hasDualPoint: hasDualPoint,
+      xMaximum: 2000, yMaximum: 1400, usesRushmore: rushmore,
+      xBitmapBits: rushmore ? 16 : 15, yBitmapBits: rushmore ? 12 : 11)
+  }
+
+  private func packetV3Position(
+    x: Int, y: Int, z: Int, buttons: UInt8 = 0, firstMultiPacket: Bool = false
+  ) -> [UInt8] {
+    [
+      0x8f | UInt8((x & 0x03) << 4),
+      UInt8((x >> 4) & 0x7f),
+      UInt8((y >> 4) & 0x7f),
+      0x08 | buttons,
+      UInt8(y & 0x0f) | UInt8((x >> 2 & 0x03) << 4) | (firstMultiPacket ? 0x40 : 0),
+      UInt8(truncatingIfNeeded: z),
+    ]
+  }
+
+  private func packetV3Bitmap(xMap: Int, yMap: Int, fingers: Int) -> [UInt8] {
+    [
+      0xcf | UInt8((xMap & 0x03) << 4),
+      UInt8((xMap >> 2) & 0x7f),
+      UInt8((yMap >> 1) & 0x7f),
+      0x0f | UInt8((yMap >> 8 & 0x07) << 4),
+      UInt8((xMap >> 9 & 0x3f) << 1) | UInt8(yMap & 0x01),
+      0x40 | UInt8(fingers - 1),
     ]
   }
 
@@ -405,5 +515,104 @@ final class ALPSTests: XCTestCase {
     let resumed = Array(chip.commands.dropFirst(commandsBeforeSleep))
     let entry: [UInt8] = [0xec, 0xe9, 0xf5, 0xf5, 0xe7, 0xe6, 0xe7, 0xe9]
     XCTAssertNotNil(firstOccurrence(entry, in: resumed), "resume did not rewrite monitor mode")
+  }
+
+  func testTheControllerFindsAPinnacleTouchpadAndProgramsItsRegisters() throws {
+    let chip = ALPSChip(e7: [0x73, 0x02, 0x64], ec: [0x88, 0x07, 0x90])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 3)
+    XCTAssertFalse(information.usesRushmore)
+    XCTAssertFalse(information.hasDualPoint)
+    XCTAssertEqual(information.xMaximum, 2000)
+    XCTAssertEqual(information.yMaximum, 1400)
+    XCTAssertEqual(information.xBitmapBits, 15)
+    XCTAssertEqual(information.yBitmapBits, 11)
+    XCTAssertTrue(chip.scanning)
+    let written = chip.registerWrites.map { $0.address }
+    for address in [0x0004, 0x0006, 0x0007, 0x0144, 0x0159, 0x0163, 0x0162] {
+      XCTAssertTrue(written.contains(UInt16(address)), "register \(String(address, radix: 16)) was not written")
+    }
+  }
+
+  func testTheControllerFindsARushmoreTouchpadAtItsOwnRegisterBase() throws {
+    let chip = ALPSChip(e7: [0x73, 0x02, 0x64], ec: [0x88, 0x08, 0x33])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 3)
+    XCTAssertTrue(information.usesRushmore)
+    XCTAssertEqual(information.xBitmapBits, 16)
+    XCTAssertEqual(information.yBitmapBits, 12)
+    XCTAssertTrue(chip.scanning)
+    let written = chip.registerWrites.map { $0.address }
+    for address in [0xc2cb, 0xc2c6, 0xc2c9, 0xc2c4] {
+      XCTAssertTrue(written.contains(UInt16(address)), "register \(String(address, radix: 16)) was not written")
+    }
+  }
+
+  func testAVersionThreePositionPacketBecomesACheckedContact() throws {
+    let information = infoV3()
+    var decoder = PS2ALPSDecoder(info: information)
+    let layout = try HIDReportDescriptor(bytes: PS2ALPSFormat.descriptor(information))
+    let down = report(feed(&decoder, packetV3Position(x: 1234, y: 987, z: 55, buttons: 3)))
+    XCTAssertEqual(down.count, PS2ALPSFormat.reportBytes(information))
+    XCTAssertEqual(layout.shape(.input, reportID: 1)?.byteLength, down.count - 1)
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 1234)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 987)
+    XCTAssertEqual(down[6], 55)
+    XCTAssertEqual(down[7], 0x04, "the second contact is absent but keeps its identity")
+    XCTAssertEqual(down[13], 1)
+    XCTAssertEqual(down[14], 3)
+  }
+
+  func testAVersionThreeBitmapPacketSuppliesTheSecondContact() throws {
+    let information = infoV3()
+    var decoder = PS2ALPSDecoder(info: information)
+    XCTAssertNil(report(feed(
+      &decoder, packetV3Position(x: 100, y: 100, z: 45, firstMultiPacket: true))).first)
+    let down = report(feed(
+      &decoder, packetV3Bitmap(xMap: 1 << 2 | 1 << 10, yMap: 1 << 1 | 1 << 8, fingers: 2)))
+    XCTAssertFalse(down.isEmpty)
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 100)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 100)
+    XCTAssertEqual(down[7], 0x07, "the second contact is active in slot one")
+    XCTAssertEqual(Int(down[8]) | Int(down[9]) << 8, 1428)
+    XCTAssertEqual(Int(down[10]) | Int(down[11]) << 8, 1260)
+    XCTAssertEqual(down[13], 2)
+  }
+
+  func testAVersionThreeZeroPressureFlukeIsIgnoredButARealReleaseIsNot() throws {
+    var decoder = PS2ALPSDecoder(info: infoV3())
+    _ = feed(&decoder, packetV3Position(x: 300, y: 400, z: 45))
+    var event: PS2DecoderEvent?
+    for byte in packetV3Position(x: 350, y: 450, z: 0) {
+      if let next = decoder.accept(byte) { event = next }
+    }
+    XCTAssertNil(event)
+    let lifted = report(feed(&decoder, packetV3Position(x: 0, y: 0, z: 0)))
+    XCTAssertEqual(lifted[1], 0)
+    XCTAssertEqual(lifted[13], 0)
+    XCTAssertEqual(Int(lifted[2]) | Int(lifted[3]) << 8, 300)
+    XCTAssertEqual(Int(lifted[4]) | Int(lifted[5]) << 8, 400)
+  }
+
+  func testResumeRewritesVersionThreeRegisters() throws {
+    let chip = ALPSChip(e7: [0x73, 0x02, 0x64], ec: [0x88, 0x07, 0x90])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let before)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    try controller.suspend(wake: []).get()
+    let writesBeforeSleep = chip.registerWrites.count
+    XCTAssertEqual(try controller.resume().get(), [])
+    XCTAssertEqual(controller.devices[.second], .alpsTouchpad(before))
+    XCTAssertGreaterThan(chip.registerWrites.count, writesBeforeSleep)
+    XCTAssertTrue(chip.scanning)
   }
 }

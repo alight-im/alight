@@ -1,7 +1,7 @@
 // SCMI as DeviceKit runs it (DeviceKit.md sections 8.2 and 14.3): the
 // `Driver` of the firmware interface's node, and the `Clock`, `Regulator`,
-// `Reset` and `PowerDomain` families it registers there, one for each
-// protocol the platform implements.
+// `Reset`, `PowerDomain` and `PinControl` families it registers there, one
+// for each protocol the platform implements.
 
 import PlatformServices
 import Synchronization
@@ -19,6 +19,12 @@ public protocol SCMIEnvironment: Sendable {
   func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError>
   /// The longest firmware says the platform takes to answer, when it says.
   func responseMicroseconds(_ slot: DeviceSlotHandle) -> UInt32?
+  /// The pin-control states firmware describes below the interface, with
+  /// their pins, groups and function already resolved to SCMI numbers. This
+  /// is asked for only when the platform implements the pin-control protocol.
+  func pinControlDescription(
+    _ slot: DeviceSlotHandle
+  ) -> Result<SCMIPinControlDescription, DriverError>
   /// Waits on the driver's port for the interrupt's key, or until
   /// `microseconds` pass.
   func awaitInterrupt(microseconds: UInt32) -> Bool
@@ -87,6 +93,9 @@ final class SCMIAgent: Sendable {
         + ", base \(platform.baseVersion >> 16).\(platform.baseVersion & 0xffff)"
         + ", \(count(platform.clocks)) clocks, \(count(platform.regulators)) regulators"
         + ", \(count(platform.resets)) resets, \(count(platform.domains)) power domains"
+        + (platform.pinControl.map {
+          ", \($0.pinCount) pins in \($0.groupCount) groups"
+        } ?? ", no pin control")
         + (platform.unusable.isEmpty ? "" : ", unusable protocols \(platform.unusable)")
         + ", commands \(counters.commands), refusals \(counters.refusals)"
         + ", busy retries \(counters.busyRetries), timeouts \(counters.timeouts)"
@@ -212,7 +221,7 @@ public final class SCMIDriver: Driver {
     ],
     familiesOffered: [
       ClockFamily.familyName, RegulatorFamily.familyName, ResetFamily.familyName,
-      PowerDomainFamily.familyName,
+      PowerDomainFamily.familyName, PinControlFamily.familyName,
     ], familiesUsed: [],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
 
@@ -286,7 +295,7 @@ public final class SCMIDriver: Driver {
     if let microseconds = environment.responseMicroseconds(slot), microseconds > 0 {
       configuration.responseMicroseconds = microseconds
     }
-    let platform: SCMIPlatform
+    var platform: SCMIPlatform
     do throws(DriverError) {
       platform = try SCMIPlatform(
         channel: try SCMIChannel(
@@ -294,6 +303,16 @@ public final class SCMIDriver: Driver {
           waiter: Waiter(environment: environment, interrupt: interrupt),
           configuration: configuration))
     } catch { return .failure(error) }
+    if platform.pinControl != nil {
+      let pinDescription: SCMIPinControlDescription
+      switch environment.pinControlDescription(slot) {
+      case .failure(let error): return .failure(error)
+      case .success(let description): pinDescription = description
+      }
+      do throws(DriverError) {
+        try platform.installPinStates(pinDescription.states)
+      } catch { return .failure(error) }
+    }
 
     let agent = SCMIAgent(platform: platform)
     let log = context.log()
@@ -339,6 +358,18 @@ public final class SCMIDriver: Driver {
       if case .failure(let error) = context.register(
         node: own, implementation: SCMIPowerDomains(agent: agent, domainCount: domains.count),
         as: PowerDomainFamily.self)
+      {
+        return fail(error)
+      }
+    }
+    if let pins = platform.pinControl {
+      context.setProperty(key: "pinctrl.pins", value: .u64(UInt64(pins.pinCount)))
+      context.setProperty(key: "pinctrl.states", value: .u64(UInt64(platform.pinStates.count)))
+      if case .failure(let error) = context.register(
+        node: own,
+        implementation: SCMIPins(
+          agent: agent, pinCount: pins.pinCount, stateCount: platform.pinStates.count),
+        as: PinControlFamily.self)
       {
         return fail(error)
       }

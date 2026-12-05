@@ -372,6 +372,8 @@ final class MachineInventoryTests: XCTestCase {
     let bad = probe(1)
     XCTAssertNil(bad.securityCapabilities)
     XCTAssertNil(bad.acsCapability)
+    XCTAssertNil(bad.svaFacts)
+    XCTAssertEqual(bad.svaDiscoveryRejection, .malformedExtendedCapabilityList)
     XCTAssertFalse(bad.acsEnforces(PciAcs.function))
   }
 
@@ -391,6 +393,22 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(evidence.securityCapabilities?.map(\.kind), [.ats])
     XCTAssertNil(evidence.svaFacts)
     XCTAssertEqual(evidence.svaDiscoveryRejection, .malformedAtsCapability)
+  }
+
+  /// The long-lived inventory carries exact SVA evidence by hardware
+  /// location; a transient probe is not enough for composition after boot.
+  func testInventoryCarriesSvaFactsAndRejectionsByLocation() throws {
+    var sim = SimMachine()
+    var malformed = endpoint().extended(0x000f)
+    malformed.words[0x104 / 4] = 0x40
+    sim.add(malformed, bus: 0, device: 0)
+    sim.add(endpoint().extended(0x000f), bus: 0, device: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertNil(inventory.pciSvaFacts[pci(0, 0)])
+    XCTAssertEqual(inventory.pciSvaDiscoveryRejections[pci(0, 0)], .malformedAtsCapability)
+    XCTAssertEqual(inventory.pciSvaFacts[pci(0, 1)]?.ats?.invalidateQueueDepth, 32)
+    XCTAssertNil(inventory.pciSvaDiscoveryRejections[pci(0, 1)])
   }
 
   // MARK: Groups

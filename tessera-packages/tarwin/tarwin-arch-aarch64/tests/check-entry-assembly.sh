@@ -7,6 +7,11 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
+if ! command -v llvm-nm >/dev/null 2>&1 || ! command -v llvm-objdump >/dev/null 2>&1; then
+  llvm_bin=$(dirname "$(xcrun -f llvm-nm)")
+  PATH="$llvm_bin:$PATH"
+fi
+
 clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
 
@@ -172,6 +177,21 @@ test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*(por_el0|s3_3_c10
 llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x11,[[:space:]]*\[sp,[[:space:]]*#0x140\]'
 test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'ldr[[:space:]]+x12,[[:space:]]*\[(x9|x18),[[:space:]]*#0x140\]')" -eq 2
 test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'tbz[[:space:]]+[wx]1[0-9],[[:space:]]*#0x2,')" -ge 3
+# Process PAC key separation is a reference, never key material copied into
+# the frame: both lower-EL return forms load the pinned bank word at 0x148,
+# the entry and both returns install all five architectural key pairs behind
+# bit 3 of the per-CPU optional-state gate. Entry copies this CPU's active
+# bank reference into the frame; validated lower-EL returns republish it.
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi 'msr[[:space:]]+(apiakeylo_el1|s3_0_c2_c1_0),')" -ge 4
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi 'msr[[:space:]]+(apibkeylo_el1|s3_0_c2_c1_2),')" -ge 4
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi 'msr[[:space:]]+(apdakeylo_el1|s3_0_c2_c2_0),')" -ge 4
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi 'msr[[:space:]]+(apdbkeylo_el1|s3_0_c2_c2_2),')" -ge 4
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi 'msr[[:space:]]+(apgakeylo_el1|s3_0_c2_c2_4),')" -ge 4
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'ldr[[:space:]]+x11,[[:space:]]*\[(x9|x18),[[:space:]]*#0x148\]')" -eq 2
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'tbz[[:space:]]+[wx]1[0-9],[[:space:]]*#0x3,')" -ge 3
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x11,[[:space:]]*\[x9,[[:space:]]*#0x40\]'
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'str[[:space:]]+x11,[[:space:]]*\[sp,[[:space:]]*#0x148\]')" -eq 1
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE 'str[[:space:]]+x11,[[:space:]]*\[x14,[[:space:]]*#0x40\]')" -eq 2
 # GCSPR_EL0 is user control-flow state: exception save and both return paths
 # must access it only behind the machine-wide per-CPU GCS publication gate.
 test "$(llvm-objdump -d "$out/Entry.o" | grep -cEi '(mrs|msr).*gcspr_el0')" -ge 3

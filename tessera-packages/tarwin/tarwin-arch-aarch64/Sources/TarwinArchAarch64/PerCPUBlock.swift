@@ -15,8 +15,9 @@ public struct ArmPerCPUControl {
   public var exceptionNesting: UInt64
   /// `ArmPerCPUExceptionLayout.userGCSActive` once user GCS execution is on,
   /// `kernelGCSActive` once this CPU's kernel runs on a guarded control
-  /// stack and `userPermissionOverlayActive` once machine-wide FEAT_S1POE
-  /// evidence permits live user POR_EL0 state.
+  /// stack, `userPermissionOverlayActive` once machine-wide FEAT_S1POE
+  /// evidence permits live user POR_EL0 state and
+  /// `userPACKeySeparationActive` once process PAC key separation is live.
   public var userGCS: UInt64
   /// The value `armMTEExceptionControl` computed, zero until MTE is admitted.
   public var memoryTagging: UInt64
@@ -29,6 +30,9 @@ public struct ArmPerCPUControl {
   /// Pointer of this CPU's exception shadow stack, written with
   /// `kernelGCSActive` by `armEnterKernelShadowStack` and zero before.
   public var exceptionShadowStack: UInt64
+  /// The process PAC bank active at the most recent lower-EL return, zero
+  /// before the first user thread. The entry assembly owns this word.
+  public var activeUserPACKeyBank: UInt64
 
   @_semantics("tarwin.context.any")
   public init(
@@ -43,6 +47,7 @@ public struct ArmPerCPUControl {
     threadWork = 0
     self.threadStackTop = threadStackTop
     exceptionShadowStack = 0
+    activeUserPACKeyBank = 0
   }
 
   /// The optional-state word after user GCS publication, or nil when the
@@ -76,6 +81,23 @@ public struct ArmPerCPUControl {
     guard machineWideFeatures.contains(.stage1PermissionOverlay), exceptionNesting == 0
     else { return nil }
     return current | ArmPerCPUExceptionLayout.userPermissionOverlayActive
+  }
+
+  /// The optional-state word after user PAC key-separation publication, or
+  /// nil when the machine or CPU state cannot admit it. Pointer
+  /// authentication is mandatory baseline evidence rather than an optional
+  /// feature bit, so the composition supplies its supported-machine and
+  /// kernel-CFI readback proofs explicitly. Publication preserves every
+  /// existing bit and is refused inside an exception because a frame captured
+  /// before the gate does not carry a resumable process key-bank binding.
+  @_semantics("tarwin.context.any")
+  public static func userPACKeySeparationPublicationWord(
+    current: UInt64, machineSupported: Bool, kernelControlFlowEnabled: Bool,
+    exceptionNesting: UInt64
+  ) -> UInt64? {
+    guard machineSupported, kernelControlFlowEnabled, exceptionNesting == 0
+    else { return nil }
+    return current | ArmPerCPUExceptionLayout.userPACKeySeparationActive
   }
 }
 

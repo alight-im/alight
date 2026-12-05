@@ -21,6 +21,7 @@ public enum ArmKernelPACKeyLayout {
   public static let apgaLo = 64
   public static let apgaHi = 72
   public static let size = 80
+  public static let wordCount = size / 8
 
   /// Key blocks are byte sequences with eight-byte words; the assembly reads
   /// them with aligned doubleword pairs. Cache-line alignment of the boot
@@ -42,9 +43,9 @@ public enum ArmKernelPACKeyLayout {
   // exist.
   @_semantics("tarwin.context.any")
   public static func keyMaterialIsNonzero(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
-    guard words.count >= 10 else { return false }
+    guard words.count >= wordCount else { return false }
     var reduction: UInt64 = 0
-    for index in 0..<10 { unsafe reduction |= words[index] }
+    for index in 0..<wordCount { unsafe reduction |= words[index] }
     return reduction != 0
   }
 }
@@ -72,6 +73,42 @@ public enum ArmControlFlowSCTLR {
   }
 }
 
+/// Bind one runnable user frame to its process PAC bank by reference. The
+/// bank is the security composition's pinned kernel-only ten-word object in
+/// kernel storage order (APIA, APIB, APDA, APDB, APGA, low word first). The
+/// frame deliberately receives only its address: copying the bank into every
+/// trap frame would duplicate secret key material into long-lived diagnostic
+/// and context storage. The bank must remain pinned, immutable, unshared and
+/// kernel-only for every use of the frame, including migration and exception
+/// returns after thread work.
+///
+/// This is part of the final user-return transition, not a loader or ordinary
+/// scheduler operation. Invoke it inside the process-key borrow that selected
+/// the runnable thread, after `ArmInitialState.writeTrapFrame` has constructed
+/// the rest of the frame. An entirely zero bank is refused because it is
+/// indistinguishable from missing key installation.
+// Invariant: Both buffer shapes, the frame base's sixteen-byte alignment and
+// the bank base's eight-byte alignment are checked before the single aligned
+// word store at `ArmTrapLayout.userPACKeyBank`, which lies below
+// `ArmTrapLayout.size`. The caller of this `@unsafe` function owns both
+// objects exclusively and vouches for the bank lifetime contract above.
+@_semantics("tarwin.context.any")
+@unsafe public func bindArmUserPACKeyBank(
+  _ bank: UnsafeBufferPointer<UInt64>, toFrame frame: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard frame.count >= ArmTrapLayout.size, let frameBase = frame.baseAddress,
+    UInt(bitPattern: frameBase) & 15 == 0,
+    bank.count == ArmKernelPACKeyLayout.wordCount,
+    let bankBase = bank.baseAddress,
+    UInt(bitPattern: bankBase) & UInt(ArmKernelPACKeyLayout.handoffAlignment - 1) == 0,
+    ArmKernelPACKeyLayout.keyMaterialIsNonzero(bank)
+  else { return false }
+  unsafe frameBase.storeBytes(
+    of: UInt64(UInt(bitPattern: bankBase)), toByteOffset: ArmTrapLayout.userPACKeyBank,
+    as: UInt64.self)
+  return true
+}
+
 /// FEAT_EPAN system-control composition. EPAN is SCTLR_EL2 bit 57 in the
 /// EL2&0 host regime: with PAN active it extends privileged-access exclusion
 /// to pages executable by EL0, closing the privileged-data-access hole left by
@@ -96,6 +133,42 @@ public enum ArmEnhancedPrivilegedAccessControl {
 }
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  /// Publish process PAC key separation to this CPU's exception entry.
+  ///
+  /// Publication is a bring-up transition after the machine's mandatory
+  /// baseline has been admitted and this CPU's kernel CFI control bits have
+  /// read back exactly, before this CPU enters the first user thread under
+  /// the gate. False means either proof is absent, no per-CPU control block
+  /// is installed, or this CPU is inside an exception frame captured before
+  /// the gate. It deliberately writes no key register: the kernel bank
+  /// is already live, and each user frame carries only a reference to its
+  /// process bank for the entry/exit transition to install.
+  // Invariant: The caller of this `@unsafe` function vouches that TPIDR_EL1
+  // holds this CPU's installed block, whose first variable is the control
+  // words (`ArmPerCPUSection.control`, byte zero of every block), pinned
+  // private kernel memory, and that the thread cannot move to another CPU
+  // between the read of the base and the store (it runs before scheduling
+  // or with migration disabled). The control block is sixteen-byte aligned,
+  // so the variable is inside the block and aligned.
+  @_semantics("tarwin.context.any")
+  @unsafe public func armPublishUserPACKeySeparation(machineSupported: Bool) -> Bool {
+    guard
+      let control = unsafe UnsafeMutablePointer<ArmPerCPUControl>(
+        bitPattern: UInt(armPerCPUBase()))
+    else { return false }
+    let current = unsafe control.pointee.userGCS
+    let nesting = unsafe control.pointee.exceptionNesting
+    let kernelControlFlowEnabled = ArmControlFlowSCTLR.kernelControlFlowEnabled(
+      in: armReadEL2SystemControl())
+    guard
+      let publication = ArmPerCPUControl.userPACKeySeparationPublicationWord(
+        current: current, machineSupported: machineSupported,
+        kernelControlFlowEnabled: kernelControlFlowEnabled, exceptionNesting: nesting)
+    else { return false }
+    unsafe control.pointee.userGCS = publication
+    return true
+  }
+
   /// Publish EPAN after the machine-wide FEAT_PAN3 intersection has been
   /// proven. Exact readback is required because writing a bit that does not
   /// exist on the implementation cannot be treated as admission evidence.

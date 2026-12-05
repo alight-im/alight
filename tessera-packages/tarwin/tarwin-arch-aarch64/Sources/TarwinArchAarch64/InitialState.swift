@@ -53,9 +53,12 @@ public struct ArmInitialState {
   }
 
   /// Serialize this validated first-entry state in the exact trap-frame
-  /// layout consumed by `tarwin_aarch64_eret_frame`.  The caller owns pinned,
-  /// private kernel storage and excludes user access, DMA and every other CPU
-  /// until the eret transition has consumed the frame.
+  /// layout consumed by `tarwin_aarch64_eret_frame`. The process PAC bank
+  /// reference remains zero here because key authority is separate from
+  /// memory topology: the final user-return gate binds it with
+  /// `bindArmUserPACKeyBank` before publication of the frame. The caller owns
+  /// pinned, private kernel storage and excludes user access, DMA and every
+  /// other CPU until the eret transition has consumed the frame.
   // Invariant: `frame.count >= ArmTrapLayout.size` and 16-byte alignment of
   // `base` are checked first; every store is an 8-byte word at an
   // `ArmTrapLayout` offset, all of which lie below `ArmTrapLayout.size`, and

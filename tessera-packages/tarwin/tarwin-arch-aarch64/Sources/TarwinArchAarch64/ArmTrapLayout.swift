@@ -7,9 +7,14 @@ public enum ArmTrapLayout {
   /// guarded control stack.
   public static let kernelGCSPointer = 312
   /// The interrupted user thread's POR_EL0 when FEAT_S1POE is active, zero
-  /// when the machine-wide feature gate is absent. The following word is
-  /// alignment padding kept zero so vectors stay sixteen-byte aligned.
+  /// when the machine-wide feature gate is absent.
   public static let userPermissionOverlay = 320
+  /// The pinned kernel address of the runnable thread's five-pair process
+  /// PAC bank when user key separation is active, zero before publication.
+  /// The bank itself remains outside the frame so trap-frame copies and
+  /// diagnostic output never carry key material; this word occupies the
+  /// padding needed to keep vectors sixteen-byte aligned.
+  public static let userPACKeyBank = 328
   public static let vectors = 336
   public static let size = vectors + 32 * 16
 
@@ -37,10 +42,15 @@ public enum ArmTrapLayout {
 /// thread this CPU runs, which the scheduler republishes at every switch; the
 /// exit path continues a lower-EL frame there when thread work is requested.
 /// Offset sixteen is a word of feature-publication bits: `userGCSActive` as
-/// above, `kernelGCSActive`, set by `tarwin_aarch64_gcs_enter` when this CPU's
-/// kernel runs on a guarded control stack, and `userPermissionOverlayActive`,
-/// published only after machine-wide FEAT_S1POE evidence when the composition
-/// permits user access to POR_EL0. Offset fifty-six is the pointer of this
+/// above; `kernelGCSActive`, set by `tarwin_aarch64_gcs_enter` when this CPU's
+/// kernel runs on a guarded control stack; `userPermissionOverlayActive`,
+/// published only after machine-wide FEAT_S1POE evidence because POR_EL0 is
+/// user-writable architectural state; and `userPACKeySeparationActive`,
+/// published after the baseline pointer-authentication controls are live and
+/// the composition can bind every runnable user frame to its process key bank.
+/// Offset sixty-four is the active process-bank reference the entry copies
+/// into each newly captured frame and a validated lower-EL return republishes.
+/// Offset fifty-six is the pointer of this
 /// CPU's exception shadow stack; the entry reads it only under
 /// `kernelGCSActive`, so a block written before the word existed is valid.
 public enum ArmPerCPUExceptionLayout {
@@ -52,10 +62,16 @@ public enum ArmPerCPUExceptionLayout {
   public static let threadWork = 40
   public static let threadStackTop = 48
   public static let exceptionShadowStack = 56
-  public static let minimumSize = 64
+  /// The pinned kernel address of the process PAC bank active at the most
+  /// recent lower-EL return, zero before the first user thread. Entry copies
+  /// it into each new frame before restoring kernel keys; lower-EL return
+  /// republishes the frame's validated binding.
+  public static let activeUserPACKeyBank = 64
+  public static let minimumSize = 72
   public static let userGCSActive: UInt64 = 1
   public static let kernelGCSActive: UInt64 = 2
   public static let userPermissionOverlayActive: UInt64 = 4
+  public static let userPACKeySeparationActive: UInt64 = 8
 }
 
 @_semantics("tarwin.context.any")

@@ -58,6 +58,12 @@ private func rvUserPageUnmapped(tables: borrowing RvUserTranslation, _ va: UInt6
 /// zeroing the memory, pinning it, and excluding aliases, DMA and reuse.
 public struct RvInitialControlStack {
   public let root, pointer: UInt64
+  /// The exact shadow-stack virtual extent the proof validated. Keeping it
+  /// in the proof lets the first-thread binder compare the ordinary stack's
+  /// size with the sizing input instead of trusting a raw SSP value.
+  public let shadow: Range<UInt64>
+  /// Bytes of the ordinary user stack this shadow stack was sized for.
+  public let threadStackBytes: UInt64
 
   @_semantics("tarwin.context.any")
   public init?(
@@ -84,5 +90,7 @@ public struct RvInitialControlStack {
     }
     root = tables.physicalRoot
     pointer = shadow.upperBound
+    self.shadow = shadow
+    threadStackBytes = stackBytes
   }
 }

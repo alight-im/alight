@@ -67,6 +67,39 @@ public struct SimulatedSCMIPowerDomain: Equatable, Sendable {
   }
 }
 
+public struct SimulatedSCMIPin: Equatable, Sendable {
+  public var name: String
+  /// The selected function number, or the protocol's no-function value.
+  public var function: UInt32 = 0xffff_ffff
+  /// Active configuration values by SCMI configuration type.
+  public var configurations: [UInt32: UInt32] = [:]
+  public var requested = false
+  public var history: [String] = []
+  public init(name: String) { self.name = name }
+}
+
+public struct SimulatedSCMIPinGroup: Equatable, Sendable {
+  public var name: String
+  public var pins: [Int]
+  public var function: UInt32 = 0xffff_ffff
+  public var configurations: [UInt32: UInt32] = [:]
+  public var requested = false
+  public var history: [String] = []
+  public init(name: String, pins: [Int]) {
+    self.name = name
+    self.pins = pins
+  }
+}
+
+public struct SimulatedSCMIPinFunction: Equatable, Sendable {
+  public var name: String
+  public var groups: [Int]
+  public init(name: String, groups: [Int]) {
+    self.name = name
+    self.groups = groups
+  }
+}
+
 public struct SimulatedSCMIConfiguration: Sendable {
   public var areaBytes: UInt64 = 128
   public var vendor = "Tessera"
@@ -77,10 +110,16 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var voltageVersion: UInt32 = 0x2_0000
   public var resetVersion: UInt32 = 0x3_0001
   public var powerVersion: UInt32 = 0x3_0001
+  public var pinControlVersion: UInt32 = 0x1_0000
   public var clocks: [SimulatedSCMIClock] = []
   public var regulators: [SimulatedSCMIRegulator] = []
   public var resets: [SimulatedSCMIReset] = []
   public var domains: [SimulatedSCMIPowerDomain] = []
+  public var pins: [SimulatedSCMIPin] = []
+  public var pinGroups: [SimulatedSCMIPinGroup] = []
+  public var pinFunctions: [SimulatedSCMIPinFunction] = []
+  /// Whether the platform implements the optional ownership commands.
+  public var ownsPinResources = true
   /// Protocols listed besides those with resources (a protocol the driver
   /// does not know, one that is listed and not there).
   public var otherProtocols: [UInt8] = []
@@ -171,6 +210,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   }
   public var resets: [SimulatedSCMIReset] { state.withLock { $0.configuration.resets } }
   public var domains: [SimulatedSCMIPowerDomain] { state.withLock { $0.configuration.domains } }
+  public var pins: [SimulatedSCMIPin] { state.withLock { $0.configuration.pins } }
+  public var pinGroups: [SimulatedSCMIPinGroup] { state.withLock { $0.configuration.pinGroups } }
+  public var pinFunctions: [SimulatedSCMIPinFunction] {
+    state.withLock { $0.configuration.pinFunctions }
+  }
 
   /// The platform is gone: the area and the doorbell fail.
   public func remove() { state.withLock { $0.removed = true } }
@@ -250,7 +294,10 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         let message = UInt8(header & 0xff)
         let id = UInt8(header >> 10 & 0xff)
         let isList =
-          message == 0x4 && (id == SCMIProtocolID.clock || id == SCMIProtocolID.voltage)
+          (message == 0x4
+            && (id == SCMIProtocolID.clock || id == SCMIProtocolID.voltage
+              || id == SCMIProtocolID.pinControl))
+          || (message == 0x5 && id == SCMIProtocolID.pinControl)
         if state.faults[0] != .endlessList || isList {
           fault = state.faults.removeFirst()
           if case .busy(let times) = fault, times > 1 {
@@ -333,6 +380,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     if !configuration.clocks.isEmpty { protocols.append(SCMIProtocolID.clock) }
     if !configuration.resets.isEmpty { protocols.append(SCMIProtocolID.reset) }
     if !configuration.regulators.isEmpty { protocols.append(SCMIProtocolID.voltage) }
+    if !configuration.pins.isEmpty { protocols.append(SCMIProtocolID.pinControl) }
     return protocols
   }
 
@@ -456,6 +504,217 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       guard wanted <= 1 else { return [status(-2)] }
       configuration.clocks[index].enabled = wanted == 1
       configuration.clocks[index].history.append(wanted == 1 ? "on" : "off")
+      return [0]
+
+    case (SCMIProtocolID.pinControl, 0x0):
+      return expects(0) ? [0, configuration.pinControlVersion] : [status(-10)]
+    case (SCMIProtocolID.pinControl, 0x1):
+      guard expects(0) else { return [status(-10)] }
+      let low = UInt32(configuration.pins.count) | UInt32(configuration.pinGroups.count) << 16
+      return [0, low, UInt32(configuration.pinFunctions.count)]
+    case (SCMIProtocolID.pinControl, 0x3), (SCMIProtocolID.pinControl, 0x9):
+      guard expects(2) else { return [status(-10)] }
+      let selector = parameters[1]
+      let identifier = Int(parameters[0])
+      let name: String?
+      let elements: Int
+      switch selector {
+      case 0:
+        name = configuration.pins.indices.contains(identifier) ? configuration.pins[identifier].name : nil
+        elements = 0
+      case 1:
+        name = configuration.pinGroups.indices.contains(identifier)
+          ? configuration.pinGroups[identifier].name : nil
+        elements = configuration.pinGroups.indices.contains(identifier)
+          ? configuration.pinGroups[identifier].pins.count : 0
+      case 2:
+        name = configuration.pinFunctions.indices.contains(identifier)
+          ? configuration.pinFunctions[identifier].name : nil
+        elements = configuration.pinFunctions.indices.contains(identifier)
+          ? configuration.pinFunctions[identifier].groups.count : 0
+      default:
+        name = nil
+        elements = 0
+      }
+      guard let name else { return [status(-4)] }
+      if message == 0x9 {
+        guard configuration.pinControlVersion >> 16 >= 1 else { return [status(-1)] }
+        return [0, 0] + words(name, count: 16)
+      }
+      let long = name.utf8.count > 15 && configuration.pinControlVersion >> 16 >= 1
+      return [0, UInt32(elements) | (long ? 1 << 31 : 0)] + shortName(name)
+    case (SCMIProtocolID.pinControl, 0x4):
+      guard expects(3) else { return [status(-10)] }
+      let selector = parameters[1]
+      let identifier = Int(parameters[0])
+      let skip = Int(parameters[2])
+      let associations: [Int]?
+      switch selector {
+      case 1:
+        associations = configuration.pinGroups.indices.contains(identifier)
+          ? configuration.pinGroups[identifier].pins : nil
+      case 2:
+        associations = configuration.pinFunctions.indices.contains(identifier)
+          ? configuration.pinFunctions[identifier].groups : nil
+      default:
+        associations = nil
+      }
+      guard let associations, skip <= associations.count else { return [status(-4)] }
+      let fits = max(0, (room - 2) * 2)
+      var count = min(associations.count - skip, fits, configuration.entriesPerAnswer ?? fits)
+      var remaining = associations.count - skip - count
+      if endless {
+        count = 0
+        remaining = 1
+      }
+      var packed = [UInt32](repeating: 0, count: (count + 1) / 2)
+      for index in 0..<count {
+        let value = UInt32(associations[skip + index])
+        guard value < 0x1_0000 else { return [status(-10)] }
+        packed[index / 2] |= value << UInt32(16 * (index % 2))
+      }
+      let flags = UInt32(count) | UInt32(remaining) << 16
+      return [0, flags] + packed
+    case (SCMIProtocolID.pinControl, 0x5):
+      guard expects(2) else { return [status(-10)] }
+      let attributes = parameters[1]
+      let selector = attributes >> 16 & 3
+      let identifier = Int(parameters[0])
+      let function: UInt32
+      let configurations: [UInt32: UInt32]
+      switch selector {
+      case 0:
+        guard configuration.pins.indices.contains(identifier) else { return [status(-4)] }
+        function = configuration.pins[identifier].function
+        configurations = configuration.pins[identifier].configurations
+      case 1:
+        guard configuration.pinGroups.indices.contains(identifier) else { return [status(-4)] }
+        function = configuration.pinGroups[identifier].function
+        configurations = configuration.pinGroups[identifier].configurations
+      default:
+        return [status(-2)]
+      }
+      if (attributes & (1 << 18)) != 0 {
+        let all = configurations.keys.sorted()
+        let skip = Int(attributes >> 8 & 0xff)
+        guard skip <= all.count else { return [status(-2)] }
+        let fits = max(0, (room - 3) / 2)
+        var count = min(all.count - skip, fits, configuration.entriesPerAnswer ?? fits)
+        var remaining = all.count - skip - count
+        if endless {
+          count = 0
+          remaining = 1
+        }
+        var answer: [UInt32] = [
+          0, function, UInt32(count) | UInt32(remaining) << 24,
+        ]
+        for type in all[skip..<skip + count] {
+          answer.append(type)
+          answer.append(configurations[type] ?? 0)
+        }
+        return answer
+      }
+      let type = attributes & 0xff
+      guard let value = configurations[type] else { return [status(-1)] }
+      return [0, function, 1, type, value]
+    case (SCMIProtocolID.pinControl, 0x6):
+      guard parameters.count >= 3 else {
+        findings.append("pin settings configure with \(parameters.count) parameters")
+        return [status(-10)]
+      }
+      let identifier = Int(parameters[0])
+      let function = parameters[1]
+      let attributes = parameters[2]
+      let selector = attributes & 3
+      let count = Int(attributes >> 2 & 0xff)
+      guard parameters.count == 3 + count * 2 else {
+        findings.append("pin settings configure length does not match its attributes")
+        return [status(-10)]
+      }
+      guard selector != 2 else { return [status(-2)] }
+      let targetExists =
+        selector == 0
+        ? configuration.pins.indices.contains(identifier)
+        : configuration.pinGroups.indices.contains(identifier)
+      guard targetExists else { return [status(-4)] }
+      let selectsFunction = (attributes & (1 << 10)) != 0
+      if selectsFunction {
+        guard configuration.pinFunctions.indices.contains(Int(function)) else { return [status(-4)] }
+      }
+      var pairs: [(UInt32, UInt32)] = []
+      for index in 0..<count {
+        let type = parameters[3 + index * 2] & 0xff
+        pairs.append((type, parameters[4 + index * 2]))
+      }
+      if selector == 0 {
+        if selectsFunction { configuration.pins[identifier].function = function }
+        for (type, value) in pairs {
+          if [2, 4, 5, 6].contains(type) {
+            for bias in [UInt32(2), 4, 5, 6] {
+              configuration.pins[identifier].configurations.removeValue(forKey: bias)
+            }
+          }
+          configuration.pins[identifier].configurations[type] = value
+        }
+        configuration.pins[identifier].history.append(
+          selectsFunction ? "function \(function)" : "configure \(count)")
+      } else {
+        if selectsFunction { configuration.pinGroups[identifier].function = function }
+        for (type, value) in pairs {
+          if [2, 4, 5, 6].contains(type) {
+            for bias in [UInt32(2), 4, 5, 6] {
+              configuration.pinGroups[identifier].configurations.removeValue(forKey: bias)
+            }
+          }
+          configuration.pinGroups[identifier].configurations[type] = value
+        }
+        configuration.pinGroups[identifier].history.append(
+          selectsFunction ? "function \(function)" : "configure \(count)")
+      }
+      return [0]
+    case (SCMIProtocolID.pinControl, 0x7), (SCMIProtocolID.pinControl, 0x8):
+      guard expects(2) else { return [status(-10)] }
+      guard configuration.ownsPinResources else { return [status(-1)] }
+      let selector = parameters[1]
+      let identifier = Int(parameters[0])
+      let requesting = message == 0x7
+      func pinIsHeld(_ pin: Int, ignoringGroup group: Int? = nil) -> Bool {
+        if configuration.pins[pin].requested { return true }
+        for index in configuration.pinGroups.indices where index != group {
+          if configuration.pinGroups[index].requested && configuration.pinGroups[index].pins.contains(pin) {
+            return true
+          }
+        }
+        return false
+      }
+      switch selector {
+      case 0:
+        guard configuration.pins.indices.contains(identifier) else { return [status(-4)] }
+        if requesting {
+          guard !pinIsHeld(identifier) else { return [status(-3)] }
+          configuration.pins[identifier].requested = true
+        } else {
+          guard configuration.pins[identifier].requested else { return [status(-2)] }
+          configuration.pins[identifier].requested = false
+        }
+        configuration.pins[identifier].history.append(requesting ? "request" : "release")
+      case 1:
+        guard configuration.pinGroups.indices.contains(identifier) else { return [status(-4)] }
+        if requesting {
+          guard !configuration.pinGroups[identifier].requested,
+            configuration.pinGroups[identifier].pins.allSatisfy({
+              !pinIsHeld($0, ignoringGroup: identifier)
+            })
+          else { return [status(-3)] }
+          configuration.pinGroups[identifier].requested = true
+        } else {
+          guard configuration.pinGroups[identifier].requested else { return [status(-2)] }
+          configuration.pinGroups[identifier].requested = false
+        }
+        configuration.pinGroups[identifier].history.append(requesting ? "request" : "release")
+      default:
+        return [status(-2)]
+      }
       return [0]
 
     case (SCMIProtocolID.voltage, 0x0):

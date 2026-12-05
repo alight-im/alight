@@ -63,7 +63,9 @@ public struct PciPriCapabilityFacts: Equatable, Sendable {
   public let responsePasidRequired: Bool
 
   /// Decode the register block. A PRI capability occupies sixteen bytes, so
-  /// it cannot begin inside the last dword-pair of configuration space.
+  /// it cannot begin inside the last dword-pair of configuration space. A
+  /// zero capacity is represented exactly even though it cannot service SVA;
+  /// only contradictory allocation state is malformed.
   public init?(
     offset: UInt32, controlStatus: UInt32, maximumOutstanding: UInt32,
     allocatedOutstanding: UInt32
@@ -74,8 +76,7 @@ public struct PciPriCapabilityFacts: Equatable, Sendable {
     // Control bits: Enable and Reset. Status bits: Response Failure,
     // Unexpected PRG Index, PRI Stopped and PRG Response PASID Required.
     guard control & ~0x0003 == 0, status & ~0x8103 == 0 else { return nil }
-    guard maximumOutstanding != 0, allocatedOutstanding <= maximumOutstanding
-    else { return nil }
+    guard allocatedOutstanding <= maximumOutstanding else { return nil }
     self.offset = offset
     outstandingPageRequestCapacity = maximumOutstanding
     allocatedOutstandingPageRequests = allocatedOutstanding

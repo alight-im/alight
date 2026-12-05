@@ -496,7 +496,9 @@ final class LinkageValidationTests: XCTestCase {
 
   func testTLSSymbolWithinTheTemplateValidates() {
     var records = LinkRecords()
-    records.tlsSymbols = [(LinkFixtureImage.rwSlot(8), UInt64(LinkFixtureImage.tlsBytes - 1))]
+    records.tlsSymbols = [
+      (LinkFixtureImage.dispatchFieldSlot(1), UInt64(LinkFixtureImage.tlsBytes - 1))
+    ]
     let image = LinkFixtureImage(records: records, includeTLS: true)
     guard case .some(.some) = validate(image) else {
       XCTFail("a TLS symbol inside the image's template was refused")
@@ -504,9 +506,20 @@ final class LinkageValidationTests: XCTestCase {
     }
   }
 
+  func testTLSRelocationSlotOutsideRELROIsRefused() {
+    var records = LinkRecords()
+    records.tlsSymbols = [(LinkFixtureImage.rwSlot(8), UInt64(LinkFixtureImage.tlsBytes - 1))]
+    let image = LinkFixtureImage(records: records, includeTLS: true)
+    if case .some(.some) = validate(image) {
+      XCTFail("a TLS relocation in ordinary writable data validated")
+    }
+  }
+
   func testTLSSymbolAtTheTemplateEndIsRefused() {
     var records = LinkRecords()
-    records.tlsSymbols = [(LinkFixtureImage.rwSlot(8), UInt64(LinkFixtureImage.tlsBytes))]
+    records.tlsSymbols = [
+      (LinkFixtureImage.dispatchFieldSlot(1), UInt64(LinkFixtureImage.tlsBytes))
+    ]
     let image = LinkFixtureImage(records: records, includeTLS: true)
     if case .some(.some) = validate(image) {
       XCTFail("a TLS symbol outside the image's template validated")

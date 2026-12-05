@@ -26,14 +26,14 @@ import Testing
 
   guard let valid = ArmPerCPUExceptionStack(
     tables: tables,
-    controlVA: controlVA, controlPA: controlPA, controlBytes: 64,
+    controlVA: controlVA, controlPA: controlPA, controlBytes: 72,
     stackVA: stackVA, stackPA: stackPA)
   else {
     Issue.record("valid per-CPU exception topology rejected")
     return
   }
-  #expect(valid.control == controlVA..<controlVA + 64)
-  #expect(valid.controlPhysical == controlPA..<controlPA + 64)
+  #expect(valid.control == controlVA..<controlVA + 72)
+  #expect(valid.controlPhysical == controlPA..<controlPA + 72)
   #expect(valid.stack == stackVA..<stackVA + 2 * page)
   #expect(valid.stackPhysical == stackPA..<stackPA + 2 * page)
   #expect(valid.stackTop == stackVA + 2 * page)
@@ -50,6 +50,7 @@ import Testing
   // The kernel-GCS gate is clear and no exception shadow stack is named.
   #expect(words[ArmPerCPUExceptionLayout.userGCS / 8] == 0)
   #expect(words[ArmPerCPUExceptionLayout.exceptionShadowStack / 8] == 0)
+  #expect(words[ArmPerCPUExceptionLayout.activeUserPACKeyBank / 8] == 0)
   let short = UnsafeMutableBufferPointer<UInt64>(start: words.baseAddress, count: wordCount - 1)
   #expect(!valid.initializeControlWords(short, speculation: .none))
   #expect(words[0] == valid.stackTop)
@@ -74,27 +75,27 @@ import Testing
   #expect(
     ArmPerCPUExceptionStack(
       tables: tables,
-      controlVA: controlVA - 8, controlPA: controlPA, controlBytes: 64,
+      controlVA: controlVA - 8, controlPA: controlPA, controlBytes: 72,
       stackVA: stackVA, stackPA: stackPA) == nil)
   #expect(
     ArmPerCPUExceptionStack(
       tables: tables,
-      controlVA: controlVA, controlPA: controlPA + page, controlBytes: 64,
+      controlVA: controlVA, controlPA: controlPA + page, controlBytes: 72,
       stackVA: stackVA, stackPA: stackPA) == nil)
   #expect(
     ArmPerCPUExceptionStack(
       tables: tables,
-      controlVA: stackVA, controlPA: controlPA, controlBytes: 64,
+      controlVA: stackVA, controlPA: controlPA, controlBytes: 72,
       stackVA: stackVA, stackPA: stackPA) == nil)
   #expect(
     ArmPerCPUExceptionStack(
       tables: tables,
-      controlVA: controlVA, controlPA: stackPA, controlBytes: 64,
+      controlVA: controlVA, controlPA: stackPA, controlBytes: 72,
       stackVA: stackVA, stackPA: stackPA) == nil)
   #expect(
     ArmPerCPUExceptionStack(
       tables: tables,
-      controlVA: controlVA, controlPA: controlPA, controlBytes: 64,
+      controlVA: controlVA, controlPA: controlPA, controlBytes: 72,
       stackVA: stackVA + 8, stackPA: stackPA) == nil)
 
   let shortWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
@@ -127,7 +128,7 @@ import Testing
   let valid = ArmPerCPUExceptionStack(
     tables: tables,
     controlVA: controlPageVA + 128, controlPA: controlPagePA + 128,
-    controlBytes: 64, stackVA: stackVA, stackPA: stackPA)
+    controlBytes: 72, stackVA: stackVA, stackPA: stackPA)
   #expect(valid != nil)
 
   // A byte count beyond the output-address regime is refused rather than

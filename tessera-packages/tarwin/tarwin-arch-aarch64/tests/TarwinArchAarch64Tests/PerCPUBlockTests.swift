@@ -35,6 +35,10 @@ private func assemblyLayout() throws -> [String: Int] {
       "TARWIN_PERCPU_EXCEPTION_GCS", \.exceptionShadowStack,
       ArmPerCPUExceptionLayout.exceptionShadowStack
     ),
+    (
+      "TARWIN_PERCPU_USER_PAC_BANK", \.activeUserPACKeyBank,
+      ArmPerCPUExceptionLayout.activeUserPACKeyBank
+    ),
   ]
   for (name, field, swiftOffset) in fields {
     let stored = MemoryLayout<ArmPerCPUControl>.offset(of: field)
@@ -98,6 +102,7 @@ private struct Accounting: Equatable {
     #expect(
       block.load(fromByteOffset: ArmPerCPUExceptionLayout.threadStackTop, as: UInt64.self)
         == top + 0x8000)
+    #expect(block.load(fromByteOffset: ArmPerCPUExceptionLayout.activeUserPACKeyBank, as: UInt64.self) == 0)
     #expect(block[ArmPerCPUExceptionLayout.minimumSize...].allSatisfy { $0 == 0 })
   }
 
@@ -117,6 +122,7 @@ private struct Accounting: Equatable {
     #expect(control.pointee.exceptionStackTop == 0xffff_8000_0010_0000 + UInt64(cpu) * 0x10000)
     #expect(control.pointee.exceptionNesting == 0)
     #expect(control.pointee.threadWork == 0)
+    #expect(control.pointee.activeUserPACKeyBank == 0)
   }
 }
 
@@ -220,4 +226,40 @@ private struct Accounting: Equatable {
   #expect(
     ArmPerCPUControl.userPermissionOverlayPublicationWord(
       current: 0, machineWideFeatures: [.stage1PermissionOverlay], exceptionNesting: 1) == nil)
+}
+
+@Test func userPACKeySeparationPublicationPreservesEveryOtherOptionalStateBit() throws {
+  let current = ArmPerCPUExceptionLayout.userGCSActive
+    | ArmPerCPUExceptionLayout.kernelGCSActive
+    | ArmPerCPUExceptionLayout.userPermissionOverlayActive
+  let published = try #require(
+    ArmPerCPUControl.userPACKeySeparationPublicationWord(
+      current: current, machineSupported: true, kernelControlFlowEnabled: true,
+      exceptionNesting: 0))
+  #expect(published == current | ArmPerCPUExceptionLayout.userPACKeySeparationActive)
+}
+
+@Test func userPACKeySeparationPublicationRefusesMissingProofsOrAFrameBeforeTheGate() {
+  #expect(
+    ArmPerCPUControl.userPACKeySeparationPublicationWord(
+      current: 0, machineSupported: false, kernelControlFlowEnabled: true,
+      exceptionNesting: 0) == nil)
+  #expect(
+    ArmPerCPUControl.userPACKeySeparationPublicationWord(
+      current: 0, machineSupported: true, kernelControlFlowEnabled: false,
+      exceptionNesting: 0) == nil)
+  #expect(
+    ArmPerCPUControl.userPACKeySeparationPublicationWord(
+      current: 0, machineSupported: true, kernelControlFlowEnabled: true,
+      exceptionNesting: 1) == nil)
+}
+
+@Test func userPACKeySeparationPublicationIsIdempotentBeforeTheFirstException() throws {
+  let current = ArmPerCPUExceptionLayout.userGCSActive
+    | ArmPerCPUExceptionLayout.userPACKeySeparationActive
+  let published = try #require(
+    ArmPerCPUControl.userPACKeySeparationPublicationWord(
+      current: current, machineSupported: true, kernelControlFlowEnabled: true,
+      exceptionNesting: 0))
+  #expect(published == current)
 }

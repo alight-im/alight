@@ -4,7 +4,8 @@
 # entry, exact scalar/vector frame capture, the full four-register result
 # contract in x0...x3 at full width with argument registers intact, and exact
 # user-context restoration across a kernel-side floating-point bracket that
-# uses the whole vector lane.
+# uses the whole vector lane, and PACIA evidence that kernel entry restores the
+# machine-wide key bank while user return restores the process bank.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
