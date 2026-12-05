@@ -9,7 +9,7 @@
 //       --boot-set-a <archive> --boot-set-b <archive> --key <seeds>
 //       --serial <hexadecimal> --valid-from <seconds> --valid-until <seconds>
 //       [--root-name <text>] [--signer-name <text>] [--release-key]
-//       [--base <volume image>]... [--previous <manifest>]
+//       [--base <volume image>]... [--previous <manifest> --previous-signature <signature>]
 //       [--boot-driver <member path>]... [--firmware] [--tarboot] [--fat-volume]
 //       [--changes <TARWIN-CHANGES.md>] [--instant <seconds>]
 //
@@ -18,7 +18,9 @@
 // built it. `--key` is a file of 96 bytes: the seeds of the root, of the
 // Ed25519 signer and of the ML-DSA-65 signer. `--release-key` says the root
 // is enrolled as Tessera's release key rather than a user's platform key.
-// `--previous` is any manifest the previous train was published with.
+// `--previous` is any manifest the previous train was published with, and
+// `--previous-signature` its detached signature; the pair is authenticated
+// before it decides whether the new train may ever activate live.
 // Times are seconds since the Unix epoch. With `--fat-volume`, `--output`
 // is an existing raw FAT volume image or device rather than a directory;
 // the tool writes `\EFI\TARWIN\TRAIN` in place and neither creates,
@@ -49,7 +51,8 @@ var flags: Set<String> = []
 var arguments = Array(CommandLine.arguments.dropFirst())
 let valued: Set<String> = [
   "--output", "--system", "--boot-set-a", "--boot-set-b", "--key", "--serial", "--valid-from",
-  "--valid-until", "--root-name", "--signer-name", "--previous", "--changes", "--instant",
+  "--valid-until", "--root-name", "--signer-name", "--previous", "--previous-signature",
+  "--changes", "--instant",
 ]
 while !arguments.isEmpty {
   let name = arguments.removeFirst()
@@ -118,7 +121,9 @@ for path in bases {
 let release = TrainRelease(
   train: runningTrain, changes: contents(changesPath), bootSetA: contents(required("--boot-set-a")),
   bootSetB: contents(required("--boot-set-b")), systemCallTable: runningSystemCallTable,
-  previousManifest: single["--previous"].map(contents), firmwareChanged: flags.contains("--firmware"),
+  previousManifest: single["--previous"].map(contents),
+  previousManifestSignature: single["--previous-signature"].map(contents),
+  firmwareChanged: flags.contains("--firmware"),
   tarbootChanged: flags.contains("--tarboot"),
   signerClass: flags.contains("--release-key") ? .tesseraRelease : .userPlatform,
   bootDrivers: drivers,
@@ -149,7 +154,10 @@ case .refused(let refusal):
   case .changeLog(let finding):
     stop(1, "\(changesPath) does not record train \(text(runningTrain)): \(finding)")
   case .previousTrain:
-    stop(1, "--previous must be a manifest of the train before \(text(runningTrain))")
+    stop(
+      1,
+      "--previous and --previous-signature must be an authenticated manifest of the train before \(text(runningTrain))"
+    )
   case .signerClass: stop(1, "the signer's class signs no train")
   case .systemImage: stop(1, "\(systemPath) holds no published system snapshot")
   case .base(let index):

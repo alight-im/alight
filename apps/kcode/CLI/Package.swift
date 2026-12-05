@@ -32,6 +32,11 @@ let package = Package(
       ],
       swiftSettings: languageSettings
     ),
+    .testTarget(
+      name: "KCodeCLITests",
+      dependencies: ["kcode"],
+      swiftSettings: languageSettings
+    ),
   ],
   swiftLanguageModes: [.v6]
 )

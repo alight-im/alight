@@ -130,6 +130,44 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.rows.contains { $0 == "limit-behavior\ttimers\tcompleted-passed" })
   }
 
+  func testMemoryObjectBytesLimitHolds() {
+    let result = run("limits.memory-object-bytes")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "memory object byte limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tmemory-object-bytes\tcompleted-passed"
+      })
+  }
+
+  func testMappingsLimitHolds() {
+    let result = run("limits.mappings")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "mappings limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tmappings\tcompleted-passed" })
+  }
+
+  func testProbeInstructionsLimitHolds() {
+    let result = run("limits.probe-instructions")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "probe instruction limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tprobe-instructions\tcompleted-passed"
+      })
+  }
+
+  func testProbeMapEntriesLimitHolds() {
+    let result = run("limits.probe-map-entries")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "probe map entries limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tprobe-map-entries\tcompleted-passed"
+      })
+  }
+
   func testMeasuredFirmwareHolds() {
     let result = run("security.measured-firmware")
     XCTAssertEqual(

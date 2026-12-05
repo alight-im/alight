@@ -692,6 +692,46 @@ coverage_indirect_file=$out/coverage-indirect
 printf '%s\n' "$coverage_indirect" | tr 'A-Z' 'a-z' > "$coverage_indirect_file"
 coverage_indirect_suites_file=$out/coverage-indirect-suites
 printf '%s\n' "$coverage_indirect_suites" | tr 'A-Z' 'a-z' > "$coverage_indirect_suites_file"
+# The package-list loops are suite wiring only because their bodies invoke
+# `swift test` once per entry. Extract exactly those entries instead of
+# treating every path-shaped word in the harness as evidence: an embedded
+# compile gate, a skip diagnostic or prose-like shell data mentioning a
+# package never executes its tests. A loop counts only while its body still
+# carries the `run_swift_gate swift test` invocation; deleting that
+# invocation makes every entry in the loop unwired again.
+coverage_suite_loops=$out/coverage-suite-loops
+awk '
+    /^[[:space:]]*#/ { next }
+    {
+        trimmed=$0
+        sub(/^[[:space:]]+/, "", trimmed)
+        sub(/[[:space:]]+$/, "", trimmed)
+    }
+    state == 0 {
+        if (trimmed ~ /^for[[:space:]]+(driver|kernel|unit|hosted|conformance|macos)_package[[:space:]]+in[[:space:]]*\\$/) {
+            state=1; entries=""; body_tests=0
+        }
+        next
+    }
+    state == 1 {
+        if (trimmed == "do") { state=2; next }
+        if (trimmed == "") next
+        sub(/\\[[:space:]]*$/, "", trimmed)
+        split(trimmed, words, /[[:space:]]+/)
+        entry=words[1]
+        sub(/:.*/, "", entry)
+        if (entry != "") entries=entries entry "\n"
+        next
+    }
+    state == 2 {
+        if (trimmed ~ /run_swift_gate[[:space:]]+swift[[:space:]]+test/) body_tests=1
+        if (trimmed == "done") {
+            if (body_tests) printf "%s", entries
+            state=0
+        }
+        next
+    }
+' "$0" | tr 'A-Z' 'a-z' > "$coverage_suite_loops"
 coverage_unwired_scripts=$out/coverage-unwired-scripts
 coverage_unwired_suites=$out/coverage-unwired-suites
 : > "$coverage_unwired_scripts"
@@ -712,12 +752,15 @@ coverage_wired() {
 # A suite is wired only by a package test invocation, never by a mere
 # mention or a build whose dependency products never execute the tests. In
 # particular NativeDriverKit's deployment-floor probe names its Package.swift
-# whether or not the suite is ever run; use the strict match for the
-# adjacent suites, whose invocations are direct rather than through the
-# package-list loops below.
+# whether or not the suite is ever run. Direct invocations match the
+# invocation itself; loop invocations match the extracted entry list above,
+# whose entries survive only while the loop body invokes `swift test`.
 coverage_wired_suite() {
     coverage_pattern=$(printf '%s' "$1" | sed 's/[.+]/\\&/g')
-    grep -Eq -- "swift[[:space:]]+test[[:space:]].*--package-path(=|[[:space:]])[\"']?[^[:space:]\"']*$coverage_pattern([^a-z0-9_./+-]|$)" "$coverage_harness"
+    if grep -Eq -- "swift[[:space:]]+test[[:space:]].*--package-path(=|[[:space:]])[\"']?[^[:space:]\"']*$coverage_pattern([^a-z0-9_./+-]|$)" "$coverage_harness"; then
+        return 0
+    fi
+    grep -Fxq "$1" "$coverage_suite_loops"
 }
 find "$root" -type f \( -name run.sh -o -name 'check*.sh' -o -name '*-tests.sh' \) -print |
     awk -v root="$root/" '
@@ -743,7 +786,7 @@ find "$root" -type f -name Package.swift -print |
         if ! grep -q 'testTarget' "$root/$coverage_package/Package.swift" 2>/dev/null; then continue; fi
         coverage_key=$(printf '%s' "$coverage_package" | tr 'A-Z' 'a-z')
         if grep -Fxq "$coverage_key" "$coverage_indirect_suites_file"; then continue; fi
-        if coverage_wired "$coverage_key"; then continue; fi
+        if coverage_wired_suite "$coverage_key"; then continue; fi
         printf '%s\n' "$coverage_package" >> "$coverage_unwired_suites"
     done
 # The adjacent suites are rooted outside the Tarwin tree, so scan each root

@@ -72,6 +72,8 @@ public func hostedSuites() -> [HostedSuite] {
         makeHandleDefaultLimitCase(), makeHandlePolicyLimitCase(),
         makeChannelQueueDefaultLimitCase(), makeChannelQueueOptionLimitCase(),
         makePortPacketLimitCase(), makeTimerLimitCase(),
+        makeMemoryObjectBytesLimitCase(), makeMappingsLimitCase(),
+        makeProbeInstructionsLimitCase(), makeProbeMapEntriesLimitCase(),
       ]),
     HostedSuite(
       name: HostedSuiteName.trace,

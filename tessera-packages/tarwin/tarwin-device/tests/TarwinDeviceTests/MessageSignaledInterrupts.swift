@@ -1,6 +1,12 @@
 import TarwinDevice
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private func configReader(_ bytes: [UInt8]) -> (UInt32, UInt32) -> UInt32? {
   { offset, width in
     guard width == 1 || width == 2 || width == 4,
@@ -69,6 +75,12 @@ private func retireBatch(
 }
 
 final class MessageSignaledInterruptTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
   func testStatusWithoutCapabilitiesIgnoresPointerAndUnknownBytes() {
     var bytes = [UInt8](repeating: 0xff, count: 256)
     put16(&bytes, 0x06, 0)  // capabilities-list bit clear
@@ -399,5 +411,41 @@ final class MessageSignaledInterruptTests: XCTestCase {
       PciMessageVectorBinding(ordinal: 2047, vector: 2047, mechanism: .msix))
     XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 0, count: 1).0, .failure(.ordinalInUse))
     XCTAssertEqual(allocateBatch(&allocator, firstOrdinal: 2047, count: 2).0, .failure(.invalidOrdinalRange))
+  }
+
+  /// Binding lookup is on every activation and completion path. It must stay
+  /// flat when a function reaches the architectural vector limit rather than
+  /// scanning live ordinals or MSI-X table entries.
+  func testLeaseAllocatorBindingBenchmarkAtArchitecturalScale() {
+    func populated(_ batches: Int) -> PciMessageVectorAllocator {
+      var allocator = PciMessageVectorAllocator(
+        inventory: messageInventory(msiVectors: nil, msixVectors: 2048))
+      for batch in 0..<batches {
+        XCTAssertEqual(
+          allocateBatch(&allocator, firstOrdinal: UInt32(batch * 64), count: 64).0,
+          .success(.msix))
+      }
+      return allocator
+    }
+    func measure(
+      _ allocator: PciMessageVectorAllocator, ordinal: UInt32, iterations: Int
+    ) -> UInt64 {
+      var hits = 0
+      let start = Self.nanoseconds()
+      for _ in 0..<iterations {
+        if allocator.binding(ordinal: ordinal) != nil { hits += 1 }
+      }
+      let end = Self.nanoseconds()
+      XCTAssertEqual(hits, iterations)
+      return end - start
+    }
+
+    let iterations = 4_096
+    let small = measure(populated(1), ordinal: 63, iterations: iterations)
+    let large = measure(populated(32), ordinal: 2047, iterations: iterations)
+    print("message vector binding benchmark: \(small) ns at 64 live, \(large) ns at 2048 live")
+    XCTAssertLessThanOrEqual(
+      large, small * 3 + 1_000_000,
+      "ordinal binding lookup grew toward a scan of the live vector population")
   }
 }

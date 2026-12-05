@@ -1963,9 +1963,13 @@ do {
       deltaSize: UInt64(systemDeltaHeaderBytes), deltaDigest: some)!
     var previous = [UInt8](repeating: 0, count: trainManifestBytes)
     precondition(previous.withUnsafeMutableBytes { before.encode(into: $0) })
+    guard case .signed(let previousSignature) = signer.sign(
+      manifest: previous, changes: Array(log.utf8))
+    else { preconditionFailure() }
     let release = TrainRelease(
       train: released.last!, changes: Array(log.utf8), bootSetA: bootSet("A"),
       bootSetB: bootSet("B"), systemCallTable: some, previousManifest: previous,
+      previousManifestSignature: previousSignature,
       signerClass: .tesseraRelease, bootDrivers: ["drivers/nvme"], instant: 1_800_000_000)
     var sectors = 0
     var publication = BenchPublication()
