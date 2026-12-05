@@ -926,6 +926,61 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertEqual(installer.openCount, 0)
   }
 
+  // Import words are written by closure resolution before the immutable file
+  // is bound. If the two roles share bytes, that write can rewrite the very
+  // image evidence binding and rollback rely on, so adoption refuses before
+  // exposing the writable import buffer to a caller.
+  func testOpenRefusesImportMemoryAliasingTheImageFile() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let fixture = try? ClosureImageFixture(
+        imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["object"]),
+      let image = ClosureImage(fixture: fixture, name: "aaa", reservationBytes: reservationBytes)
+    else { throw XCTSkip("closure fixture does not build") }
+    var imageResources = resources(
+      for: image, token: 9, imports: 1, objects: UnsafePointer(harness.objects))
+    let fileStart = UnsafeMutableRawPointer(mutating: imageResources.file.baseAddress!)
+    imageResources.importAddresses = UnsafeMutableBufferPointer(
+      start: fileStart.assumingMemoryBound(to: UInt64.self), count: 1)
+    harness.provider.images["aaa"] = (image.admission, imageResources)
+
+    let opened = Array("aaa".utf8).withUnsafeBytes { installer.open(module: $0) }
+
+    guard case .refused(.invalid) = opened else {
+      XCTFail("import memory aliasing the file was opened")
+      return
+    }
+    XCTAssertEqual(harness.provider.events, [.giveBack(9)])
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  // The final mapped protection plan is read while the binder separately
+  // derives its own proof output. Sharing those bytes would let binder
+  // scratch rewrite the plan being installed, so the two mutable roles must
+  // be exact separate memory even though neither aliases installer state.
+  func testOpenRefusesAliasedProtectionPlanRoles() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let fixture = try? ClosureImageFixture(imports: [], exports: ["object"]),
+      let image = ClosureImage(fixture: fixture, name: "aaa", reservationBytes: reservationBytes)
+    else { throw XCTSkip("closure fixture does not build") }
+    var imageResources = resources(
+      for: image, token: 10, imports: 0, objects: UnsafePointer(harness.objects))
+    imageResources.protection.output = imageResources.plan
+    harness.provider.images["aaa"] = (image.admission, imageResources)
+
+    let opened = Array("aaa".utf8).withUnsafeBytes { installer.open(module: $0) }
+
+    guard case .refused(.invalid) = opened else {
+      XCTFail("aliased protection plan memory was opened")
+      return
+    }
+    XCTAssertEqual(harness.provider.events, [.giveBack(10)])
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
   // Resources of an image admission already refuses are never adopted, so
   // their ownership cannot rewrite the admission's exact refusal. The
   // installer still gives them back exactly once.

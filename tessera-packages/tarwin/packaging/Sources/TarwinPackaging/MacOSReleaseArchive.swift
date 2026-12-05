@@ -681,3 +681,38 @@ func validateMacOSTrainReleaseArchive(
     release: extraction.path, authority: authority, securityFloor: securityFloor,
     authenticateRecovery: authenticateRecovery)
 }
+
+/// Materialize a canonical macOS transport archive as its release layout.
+/// The archive is decoded directly into a private sibling of `output`, that
+/// exact tree authenticates end to end under installation trust, and only the
+/// authenticated tree is synchronized and renamed into place. A malformed,
+/// tampered or unauthentic transport therefore leaves no operator-visible
+/// release directory behind.
+@discardableResult
+public func materializeMacOSTrainReleaseArchive(
+  path: String, output: String, options: TrainPublicationValidationOptions
+) throws -> TrainReleaseLayoutReport {
+  let parsed = try parseMacOSReleaseArchive(path: path)
+  return try materializeValidatedReleaseTree(
+    output: output,
+    extract: { try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: $0) },
+    validate: { try validateTrainReleaseLayout(release: $0, options: options) })
+}
+
+/// Transport materialization with an already composed authority and recovery
+/// authentication boundary.
+@discardableResult
+func materializeMacOSTrainReleaseArchive(
+  path: String, output: String, authority: TrainPackageAuthority,
+  securityFloor: UInt64 = 0, authenticateRecovery: RecoveryBootSetAuthentication
+) throws -> TrainReleaseLayoutReport {
+  let parsed = try parseMacOSReleaseArchive(path: path)
+  return try materializeValidatedReleaseTree(
+    output: output,
+    extract: { try extractMacOSReleaseArchive(parsed: parsed, archive: path, directory: $0) },
+    validate: {
+      try validateTrainReleaseLayout(
+        release: $0, authority: authority, securityFloor: securityFloor,
+        authenticateRecovery: authenticateRecovery)
+    })
+}

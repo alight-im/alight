@@ -48,14 +48,14 @@ if [ ! -f "$package/Package.swift" ]; then
 fi
 
 # Object enforcement, the IPC channel/port/ring/call population, syscall
-# dispatch origin and user-copy validation, scheduling fairness, inheritance
-# and precedence, the clock page and timer deadlines, memory protection,
-# tagging and file mappings, loader image and page integrity, security
-# admission, the whole boot-and-update behavior set and exact limits are the
-# cross-suite population. The driver itself can run the complete hosted
-# registry; this gate keeps the recurring integration evidence bounded while
-# still booting one fresh kernel composition per case and covering every
-# suite user-mode Tarwin on macOS answers for.
+# dispatch origin and user-copy validation, the implemented scheduling and
+# time population, the complete memory, allocator, loader and security
+# behavior populations, the whole boot-and-update behavior set and the exact
+# CPU limit are the core user-mode population. The driver itself can run the
+# complete hosted registry; this gate keeps the recurring integration
+# evidence bounded while still booting one fresh kernel composition per case
+# across the behavior a hosted user-mode kernel must answer for before
+# device, power, probe, trace and deep-limit evidence.
 cases='objects.handle-lifetime
 objects.types-rights-signals
 ipc.ring
@@ -69,21 +69,50 @@ hosted.syscall.user-copy-fault-isolation
 sched.precedence-starvation
 sched.fairness
 sched.inheritance-donation
+sched.work-interval
+sched.heterogeneous-placement
+sched.kernel-floating-point
+sched.lazy-extended-vector
+sched.preemption-critical-section
+sched.deadline-admission-budget
 time.clock-page
 time.timer-deadlines
 memory.cow
 memory.file
+memory.compression-swap
+memory.purge-jetsam
+memory.large-pages
 memory.tags
+memory.sva
+allocator.type-isolation
+allocator.zero-tag-quarantine
+allocator.failure
+loader.relocations
 loader.image-integrity
 loader.page-integrity
+loader.expiry-revocation
+loader.train-target
+loader.trust-state
+security.control-flow
+security.shadow-stack
+security.return-control-flow
+security.indirect-control-flow
+security.code-pointer-integrity
+security.speculation-cpu-model
+security.capability-only
+security.measured-firmware
 security.cpu-admission
+security.user-memory
+security.gated-writer
+security.key-isolation
+security.attestation-challenge
 boot.ab-fallback
 boot.rollback
 boot.recovery
 boot.soft-reboot
 boot.live-update
 limits.cpus'
-case_count=27
+case_count=$(printf '%s\n' "$cases" | awk 'NF { count += 1 } END { print count + 0 }')
 
 # SwiftPM's normal package build directory is deliberate here, exactly as for
 # the host-suite Swift entries: this large dependency graph must not be

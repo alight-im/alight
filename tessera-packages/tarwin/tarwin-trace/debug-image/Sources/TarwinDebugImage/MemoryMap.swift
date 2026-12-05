@@ -51,6 +51,47 @@ public func validDebugMemoryMap(
   return true
 }
 
+/// Whether the composition's memory-map evidence forbids patching the byte
+/// range `[address, address + length)`. True only when a valid memory map
+/// exists and some byte of the range lies outside every `ram` region — in a
+/// hole, or in `rom` or `flash` memory a byte write cannot patch — or the
+/// range itself wraps the address space. False when there is no valid map:
+/// without region evidence the stub holds no opinion and the memory
+/// accessors remain the machine's own answer. A zero length is never
+/// forbidden. This gate exists so a mutation the map already proves
+/// impossible is refused before one byte of the machine changes, rather
+/// than after a prefix of it was written.
+public func debugMemoryMapForbidsPatch(
+  regionCount: UInt64,
+  region: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)?,
+  address: UInt64, length: UInt64
+) -> Bool {
+  guard length != 0, regionCount != 0,
+    validDebugMemoryMap(regionCount: regionCount, region: region)
+  else { return false }
+  guard length - 1 <= 0xffff_ffff_ffff_ffff - address else { return true }
+  let end = address + length  // exclusive, cannot wrap now
+  var cursor = address
+  var index: UInt64 = 0
+  while index < regionCount {
+    guard let span = region(index) else { return true }
+    let spanEnd = span.start + span.length  // validation proved no wrap
+    if spanEnd <= cursor {
+      index += 1
+      continue
+    }
+    if span.start >= end { break }
+    // The region overlaps the uncovered remainder [cursor, end). It helps
+    // only when it is patchable memory beginning at or before the cursor;
+    // anything else is a hole or memory a byte write cannot change.
+    if span.type != .ram || span.start > cursor { return true }
+    cursor = spanEnd
+    if cursor >= end { return false }
+    index += 1
+  }
+  return true
+}
+
 func emitDebugXmlAscii(_ text: StaticString, _ byte: (UInt8) -> Void) {
   var index = 0
   while index < text.utf8CodeUnitCount {

@@ -317,31 +317,101 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       extent, slots: slots, layout: layout, frame: frame)
   }
 
-  /// Whether every byte extent pinned with an opened image is outside the
-  /// installer's own mutable state. Provider memory is authoritative input
-  /// for the whole open/install/close lifetime; if any of it aliases the
-  /// slots, layout or frame, staging or rollback can rewrite the evidence or
-  /// the open-image record while that record is still being used.
+  /// Whether every byte extent pinned with an opened image is owned exactly.
+  /// Provider memory is authoritative input for the whole open/install/close
+  /// lifetime. Each mutable role must be disjoint from every other mutable
+  /// role and from the immutable file, module name, linkage evidence and
+  /// page-index evidence: resolution writes import words before binding,
+  /// staging and protection plans are written during the load, and rollback
+  /// reads the same evidence while it undoes those writes. Immutable inputs
+  /// may share bytes with one another (a module name can be image-owned
+  /// bytes), but no loader write may ever share them. Every extent must also
+  /// stay outside the installer's slots, layout and frame.
   private func resourcesSeparateFromPinnedMemory(
     _ resources: ProcessImageResources<Machine>
   ) -> Bool {
-    guard separateFromPinnedMemory(loaderMemoryExtent(resources.file.baseAddress, resources.file.count)),
-      separateFromPinnedMemory(loaderMemoryExtent(resources.name.baseAddress, resources.name.count)),
-      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.importAddresses)),
-      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.plan)),
-      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.sharingPlan)),
-      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.relroPlan)),
-      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.coverage)),
-      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.output)),
-      separateFromPinnedMemory(
-        loaderMemoryExtent(resources.staging.baseAddress, resources.staging.count)),
-      separateFromPinnedMemory(loaderMemoryPointerExtent(UnsafePointer(resources.data))),
-      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.pageNodes))
+    guard
+      let fileExtent = loaderMemoryExtent(resources.file.baseAddress, resources.file.count),
+      let nameExtent = loaderMemoryExtent(resources.name.baseAddress, resources.name.count),
+      let importsExtent = loaderMemoryTypedExtent(resources.importAddresses),
+      let planExtent = loaderMemoryTypedExtent(resources.plan),
+      let sharingExtent = loaderMemoryTypedExtent(resources.protection.sharingPlan),
+      let relroExtent = loaderMemoryTypedExtent(resources.protection.relroPlan),
+      let coverageExtent = loaderMemoryTypedExtent(resources.protection.coverage),
+      let outputExtent = loaderMemoryTypedExtent(resources.protection.output),
+      let stagingExtent = loaderMemoryExtent(
+        resources.staging.baseAddress, resources.staging.count),
+      let dataExtent = loaderMemoryPointerExtent(UnsafePointer(resources.data)),
+      let nodesExtent = loaderMemoryTypedExtent(resources.pageNodes)
     else { return false }
-    if let validated = resources.validatedLink,
-      !separateFromPinnedMemory(
-        loaderMemoryExtent(validated.section.baseAddress, validated.section.count))
-    { return false }
+
+    guard separateFromPinnedMemory(fileExtent), separateFromPinnedMemory(nameExtent),
+      separateFromPinnedMemory(importsExtent), separateFromPinnedMemory(planExtent),
+      separateFromPinnedMemory(sharingExtent), separateFromPinnedMemory(relroExtent),
+      separateFromPinnedMemory(coverageExtent), separateFromPinnedMemory(outputExtent),
+      separateFromPinnedMemory(stagingExtent), separateFromPinnedMemory(dataExtent),
+      separateFromPinnedMemory(nodesExtent)
+    else { return false }
+
+    // No mutable role overlaps another. Keep the proof scalar: this kernel
+    // loader cannot allocate even a fixed array of extents to iterate over.
+    guard loaderMemorySeparate(importsExtent, planExtent),
+      loaderMemorySeparate(importsExtent, sharingExtent),
+      loaderMemorySeparate(importsExtent, relroExtent),
+      loaderMemorySeparate(importsExtent, coverageExtent),
+      loaderMemorySeparate(importsExtent, outputExtent),
+      loaderMemorySeparate(importsExtent, stagingExtent),
+      loaderMemorySeparate(importsExtent, dataExtent),
+      loaderMemorySeparate(planExtent, sharingExtent),
+      loaderMemorySeparate(planExtent, relroExtent),
+      loaderMemorySeparate(planExtent, coverageExtent),
+      loaderMemorySeparate(planExtent, outputExtent),
+      loaderMemorySeparate(planExtent, stagingExtent),
+      loaderMemorySeparate(planExtent, dataExtent),
+      loaderMemorySeparate(sharingExtent, relroExtent),
+      loaderMemorySeparate(sharingExtent, coverageExtent),
+      loaderMemorySeparate(sharingExtent, outputExtent),
+      loaderMemorySeparate(sharingExtent, stagingExtent),
+      loaderMemorySeparate(sharingExtent, dataExtent),
+      loaderMemorySeparate(relroExtent, coverageExtent),
+      loaderMemorySeparate(relroExtent, outputExtent),
+      loaderMemorySeparate(relroExtent, stagingExtent),
+      loaderMemorySeparate(relroExtent, dataExtent),
+      loaderMemorySeparate(coverageExtent, outputExtent),
+      loaderMemorySeparate(coverageExtent, stagingExtent),
+      loaderMemorySeparate(coverageExtent, dataExtent),
+      loaderMemorySeparate(outputExtent, stagingExtent),
+      loaderMemorySeparate(outputExtent, dataExtent),
+      loaderMemorySeparate(stagingExtent, dataExtent)
+    else { return false }
+
+    func immutableIsSeparate(fromWrites immutable: Range<UInt>?) -> Bool {
+      loaderMemorySeparate(immutable, importsExtent)
+        && loaderMemorySeparate(immutable, planExtent)
+        && loaderMemorySeparate(immutable, sharingExtent)
+        && loaderMemorySeparate(immutable, relroExtent)
+        && loaderMemorySeparate(immutable, coverageExtent)
+        && loaderMemorySeparate(immutable, outputExtent)
+        && loaderMemorySeparate(immutable, stagingExtent)
+        && loaderMemorySeparate(immutable, dataExtent)
+    }
+    guard immutableIsSeparate(fromWrites: fileExtent),
+      immutableIsSeparate(fromWrites: nameExtent),
+      immutableIsSeparate(fromWrites: nodesExtent)
+    else { return false }
+
+    if let validated = resources.validatedLink {
+      guard
+        let validatedFileExtent = loaderMemoryExtent(
+          validated.file.baseAddress, validated.file.count),
+        let validatedSectionExtent = loaderMemoryExtent(
+          validated.section.baseAddress, validated.section.count),
+        separateFromPinnedMemory(validatedFileExtent),
+        separateFromPinnedMemory(validatedSectionExtent),
+        immutableIsSeparate(fromWrites: validatedFileExtent),
+        immutableIsSeparate(fromWrites: validatedSectionExtent)
+      else { return false }
+    }
     return true
   }
 

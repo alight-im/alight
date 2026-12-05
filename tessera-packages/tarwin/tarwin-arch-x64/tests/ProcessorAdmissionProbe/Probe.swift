@@ -97,17 +97,16 @@ func independentRow(
   independentCPUID(UInt64(leaf), 0, UInt64(UInt(bitPattern: base)))
 }
 
-/// Independently capture one architecturally covered CPUID row. A row the
-/// caller decides is not covered remains zero, matching the production
-/// optional-evidence decoder's fail-closed treatment of absent leaves.
-func independentWords(_ leaf: UInt32, _ subleaf: UInt32) -> InlineArray<4, UInt32> {
-  var row = InlineArray<4, UInt32>(repeating: 0)
-  withUnsafeMutableBytes(of: &row) { raw in
-    let words = unsafe raw.bindMemory(to: UInt32.self)
-    guard let base = words.baseAddress else { return }
-    independentCPUID(UInt64(leaf), UInt64(subleaf), UInt64(UInt(bitPattern: base)))
-  }
-  return row
+/// Independently capture one CPUID row at a four-word-aligned position in
+/// one contiguous InlineArray. Rows the caller does not capture remain zero,
+/// matching the production optional-evidence decoder's absent-leaf contract.
+func independentRowAt(
+  _ leaf: UInt32, _ subleaf: UInt32, firstWord: Int,
+  into words: UnsafeMutableBufferPointer<UInt32>
+) {
+  guard let base = words.baseAddress else { return }
+  independentCPUID(
+    UInt64(leaf), UInt64(subleaf), UInt64(UInt(bitPattern: base + firstWord)))
 }
 
 /// The probe installs no interrupt descriptor table entries and takes no
@@ -433,22 +432,33 @@ func main() -> UInt64 {
   // absent row remains zero evidence, so this comparison is exact rather
   // than a spot check of one feature bit.
   guard let liveOptional = x64ReadOptionalMachineFeatureEvidence() else { fail(0x70) }
-  let leaf70 = independentWords(7, 0)
-  let zeroRow = InlineArray<4, UInt32>(repeating: 0)
-  let leaf71 = leaf70[0] >= 1 ? independentWords(7, 1) : zeroRow
-  let leafD0 = independentWords(0xd, 0)
-  let leafD1 = independentWords(0xd, 1)
-  let avx10Foundation = leaf71[3] & (UInt32(1) << 19) != 0
-  let leaf24 = rows[0] >= 0x24 && avx10Foundation ? independentWords(0x24, 0) : zeroRow
+  // Rows 0/4/8/12/16 of this fixed storage are leaf 7:0, leaf 7:1, leaf
+  // 0xd:0, leaf 0xd:1 and leaf 0x24:0 respectively. The row bounds are the
+  // harness invariant established by the five possible four-word write positions below.
+  var optionalRows = InlineArray<20, UInt32>(repeating: 0)
+  let maximumStandardLeaf = rows[0]
+  withUnsafeMutableBytes(of: &optionalRows) { raw in
+    let words = unsafe raw.bindMemory(to: UInt32.self)
+    independentRowAt(7, 0, firstWord: 0, into: words)
+    if unsafe words[0] >= 1 {
+      independentRowAt(7, 1, firstWord: 4, into: words)
+    }
+    independentRowAt(0xd, 0, firstWord: 8, into: words)
+    independentRowAt(0xd, 1, firstWord: 12, into: words)
+    let leaf71EDX = unsafe words[7]
+    if maximumStandardLeaf >= 0x24 && (leaf71EDX & (UInt32(1) << 19)) != 0 {
+      independentRowAt(0x24, 0, firstWord: 16, into: words)
+    }
+  }
   let witnessOptional = X64OptionalMachineFeatureEvidence(
-    cpuid7EBX: UInt64(leaf70[1]),
-    cpuid7EDX: UInt64(leaf70[3]),
-    cpuid7Subleaf1EAX: UInt64(leaf71[0]),
-    cpuid7Subleaf1EDX: UInt64(leaf71[3]),
-    xsaveSubleaf0EAX: UInt64(leafD0[0]),
-    xsaveSubleaf1EAX: UInt64(leafD1[0]),
-    avx10Subleaf0EBX: UInt64(leaf24[1]),
-    cpuid7ECX: UInt64(leaf70[2]))
+    cpuid7EBX: UInt64(optionalRows[1]),
+    cpuid7EDX: UInt64(optionalRows[3]),
+    cpuid7Subleaf1EAX: UInt64(optionalRows[4]),
+    cpuid7Subleaf1EDX: UInt64(optionalRows[7]),
+    xsaveSubleaf0EAX: UInt64(optionalRows[8]),
+    xsaveSubleaf1EAX: UInt64(optionalRows[12]),
+    avx10Subleaf0EBX: UInt64(optionalRows[17]),
+    cpuid7ECX: UInt64(optionalRows[2]))
   if liveOptional != witnessOptional { fail(0x71) }
 
   // Live optional evidence is machine-wide only after the enumerator folds

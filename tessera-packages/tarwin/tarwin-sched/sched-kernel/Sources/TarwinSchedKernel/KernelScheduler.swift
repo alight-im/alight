@@ -493,6 +493,64 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     Platform.restoreInterrupts(mask)
   }
 
+  // MARK: Process-energy boundaries
+
+  /// Settle the executing CPU's process-energy run at its machine's present
+  /// time. False when the platform is executing for no composed processor.
+  /// The caller already holds the scheduler lock; this changes no scheduling
+  /// state and never scans another CPU.
+  // Invariant: as the accessors above; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func settleEnergyLocked() -> Bool {
+    let cpu = Platform.currentCPU()
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    unsafe heart(cpu).pointee.settleEnergy()
+    return true
+  }
+
+  /// Unlocked form of `settleEnergyLocked` for a timer or power composition
+  /// that does not already serialize with the scheduler.
+  // Invariant: as the accessors above.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func settleEnergy() -> Bool {
+    let mask = lock()
+    let settled = settleEnergyLocked()
+    unlock()
+    Platform.restoreInterrupts(mask)
+    return settled
+  }
+
+  /// Tell the executing CPU's scheduler machine that it crossed the frequency
+  /// boundary process-energy accounting uses. False when the platform is
+  /// executing for no composed processor. The caller already holds the
+  /// scheduler lock; frequency compositions use this form when their accepted
+  /// hardware write is made inside a scheduler or frequency serialization.
+  // Invariant: as the accessors above; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func frequencyChangedLocked() -> Bool {
+    let cpu = Platform.currentCPU()
+    guard cpu >= 0, cpu < cpuCount else { return false }
+    unsafe heart(cpu).pointee.frequencyChanged()
+    return true
+  }
+
+  /// Unlocked form of `frequencyChangedLocked`. The hook is deliberately
+  /// current-CPU only: a run book slot is owned by the processor it records,
+  /// so another processor must never write it here.
+  // Invariant: as the accessors above.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func frequencyChanged() -> Bool {
+    let mask = lock()
+    let changed = frequencyChangedLocked()
+    unlock()
+    Platform.restoreInterrupts(mask)
+    return changed
+  }
+
   // MARK: Completing a scheduler operation
 
   /// Settle the physical core of a processor whose run queue changed,

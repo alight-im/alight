@@ -676,6 +676,17 @@ public func handleDebugPacket(
       return .replied
     }
     let data = length.next + 1
+    if debugMemoryMapForbidsPatch(
+      regionCount: memoryMapRegionCount, region: memoryMapRegion,
+      address: address.value, length: length.value)
+    {
+      // The composition's own memory-map evidence already proves some byte
+      // of this range cannot be patched; refusing here changes no byte of
+      // the machine, where writing until the first failure would leave a
+      // mutated prefix behind an error reply.
+      finishSimpleReply(2, send)
+      return .replied
+    }
     var offset: UInt64 = 0
     var wrote = true
     while offset < length.value {
@@ -741,6 +752,13 @@ public func handleDebugPacket(
       return .replied
     }
     let data = length.next + 1
+    if debugMemoryMapForbidsPatch(
+      regionCount: memoryMapRegionCount, region: memoryMapRegion,
+      address: address.value, length: length.value)
+    {
+      finishSimpleReply(2, send)
+      return .replied
+    }
     var offset: UInt64 = 0
     var valid = true
     while offset < length.value {
@@ -784,6 +802,22 @@ public func handleDebugPacket(
     }
     let kind = scanHex(n, get, address.next + 1)
     if !kind.valid || kind.next != n || kind.value == 0 {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if command == 90, type == .software, let targetArchitecture,
+      let instruction = targetArchitecture.breakInstruction(kind: kind.value, address: address.value),
+      debugMemoryMapForbidsPatch(
+        regionCount: memoryMapRegionCount, region: memoryMapRegion,
+        address: address.value, length: instruction.length)
+    {
+      // A software breakpoint is the architecture's break instruction
+      // patched over memory. Where the composition's memory-map evidence
+      // already proves those bytes cannot be patched — a hole, rom or
+      // flash — the insertion is refused before the composition's
+      // accessors are asked, exactly as the memory-write commands are.
+      // Clearing is never gated: bytes already planted must always be able
+      // to go back.
       finishSimpleReply(2, send)
       return .replied
     }

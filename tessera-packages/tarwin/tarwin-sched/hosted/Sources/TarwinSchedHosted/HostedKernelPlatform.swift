@@ -1,4 +1,5 @@
 import TarwinArchHostedMachine
+import TarwinPower
 import TarwinSched
 import TarwinSchedKernel
 import TarwinTime
@@ -274,6 +275,20 @@ public protocol HostedKernelSchedulerOwner {
   /// Close exactly the run `beginCPUAccountingRun` opened. False is an
   /// accounting failure and is latched by the machine boundary.
   static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool
+  /// The per-CPU run book process-energy accounting uses, or nil when the
+  /// kernel does not compose section 26.5 on that processor. The book's
+  /// pinned memory is owned by the kernel object graph, never by this adapter.
+  static func energyRunBook(on cpu: Int) -> EnergyRunBook?
+  /// The machine-wide validated CPU energy model, pinned for the kernel's
+  /// lifetime. Nil together with a nil run book means no energy adapter.
+  static func energyModels() -> UnsafePointer<CPUEnergyModelSet>?
+  /// The open process-energy account of a scheduling subject. Nil means a
+  /// kernel thread or other execution charged to no process.
+  static func energyAccount(thread: UInt64) -> EnergyAccount?
+  /// The frequency the processor runs at for energy attribution. Zero means
+  /// unknown or unmodelled; the hosted default is the machine's delivered
+  /// frequency evidence.
+  static func energyFrequencyHz(on cpu: Int) -> UInt64
   /// A non-preemptible window ended.
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int)
   /// The earliest instant a timer object needs a processor at.
@@ -307,6 +322,16 @@ extension HostedKernelSchedulerOwner {
   public static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? { nil }
   public static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? { nil }
   public static func deepTimerClocks() -> UnsafePointer<SystemClocks>? { nil }
+
+  /// A composition with no process-energy objects keeps the exact scheduling
+  /// boundary without charging energy. Supplying a run book and model together
+  /// installs the power package's real `EnergyAccountingMachine` instead.
+  public static func energyRunBook(on cpu: Int) -> EnergyRunBook? { nil }
+  public static func energyModels() -> UnsafePointer<CPUEnergyModelSet>? { nil }
+  public static func energyAccount(thread: UInt64) -> EnergyAccount? { nil }
+  public static func energyFrequencyHz(on cpu: Int) -> UInt64 {
+    Self.machine.frequency(ofCPU: cpu) ?? 0
+  }
 }
 
 /// The hosted machine's invariant counter as the CPU-accounting counter.
@@ -376,6 +401,162 @@ public struct HostedKernelSchedulerTargetClock<Owner: HostedKernelSchedulerOwner
   }
 }
 
+/// The owner boundary as the power package's dispatch-energy binding. The
+/// hosted invariant counter is nanoseconds, so it is both the scheduler's
+/// Monotonic time and the energy book's clock on this machine.
+public struct HostedKernelSchedulerEnergyBinding<Owner: HostedKernelSchedulerOwner>:
+  EnergyDispatchBinding
+{
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func monotonicNow() -> UInt64 { Owner.machine.counter() }
+
+  @_semantics("tarwin.context.any")
+  public mutating func energyAccount(thread: UInt64) -> EnergyAccount? {
+    Owner.energyAccount(thread: thread)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyHz(cpu: Int) -> UInt64 {
+    Owner.energyFrequencyHz(on: cpu)
+  }
+}
+
+/// The hosted register machine with process-energy accounting installed when
+/// the owner supplies both fixed objects it needs. `HostedSchedulerMachine`
+/// is itself a copyable handle to the one machine boundary, so the optional
+/// adapter and the direct fallback may each hold a handle copy without
+/// duplicating frame state. When both objects are absent this wrapper is only
+/// a forwarder and pays no energy-book work on the switch path; supplying only
+/// one is a machine-composition fault.
+public struct HostedKernelSchedulerEnergyMachine<Owner: HostedKernelSchedulerOwner>:
+  SchedulerMachine
+{
+  public var machine: HostedSchedulerMachine
+  private var energy: EnergyAccountingMachine<
+    HostedSchedulerMachine, HostedKernelSchedulerEnergyBinding<Owner>
+  >?
+  public let cpu: Int
+
+  public init(machine: HostedSchedulerMachine, cpu: Int) {
+    self.machine = machine
+    self.cpu = cpu
+    switch (Owner.energyRunBook(on: cpu), Owner.energyModels()) {
+    case (let runs?, let models?):
+      energy = EnergyAccountingMachine(
+        machine: machine, binding: HostedKernelSchedulerEnergyBinding<Owner>(),
+        runs: runs, models: models, cpu: cpu)
+    case (nil, nil):
+      break
+    default:
+      Owner.fault(.machineCompositionInvalid)
+    }
+  }
+
+  /// Whether the composed power adapter rejected an exact boundary. False
+  /// both before the first boundary and when no energy adapter is installed.
+  public var energyAccountingFailed: Bool { energy?.energyAccountingFailed ?? false }
+
+  public mutating func save(thread: UInt64) {
+    if energy != nil { energy?.save(thread: thread) } else { machine.save(thread: thread) }
+  }
+
+  public mutating func restore(thread: UInt64) {
+    if energy != nil { energy?.restore(thread: thread) } else { machine.restore(thread: thread) }
+  }
+
+  public mutating func saveUserFPForKernel(thread: UInt64, depth: Int) {
+    if energy != nil {
+      energy?.saveUserFPForKernel(thread: thread, depth: depth)
+    } else {
+      machine.saveUserFPForKernel(thread: thread, depth: depth)
+    }
+  }
+
+  public mutating func restoreUserFPForKernel(thread: UInt64, depth: Int) {
+    if energy != nil {
+      energy?.restoreUserFPForKernel(thread: thread, depth: depth)
+    } else {
+      machine.restoreUserFPForKernel(thread: thread, depth: depth)
+    }
+  }
+
+  public mutating func enterIdle() {
+    if energy != nil { energy?.enterIdle() } else { machine.enterIdle() }
+  }
+
+  public mutating func enterIdle(state: Int?) {
+    if energy != nil { energy?.enterIdle(state: state) } else { machine.enterIdle(state: state) }
+  }
+
+  public mutating func saveExtendedVectors(thread: UInt64, mask: UInt8) {
+    if energy != nil {
+      energy?.saveExtendedVectors(thread: thread, mask: mask)
+    } else {
+      machine.saveExtendedVectors(thread: thread, mask: mask)
+    }
+  }
+
+  public mutating func restoreExtendedVectors(thread: UInt64, mask: UInt8) {
+    if energy != nil {
+      energy?.restoreExtendedVectors(thread: thread, mask: mask)
+    } else {
+      machine.restoreExtendedVectors(thread: thread, mask: mask)
+    }
+  }
+
+  public mutating func enableExtendedVector(
+    _ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8
+  ) -> Bool {
+    if energy != nil {
+      energy?.enableExtendedVector(unit, thread: thread, mask: mask) ?? false
+    } else {
+      machine.enableExtendedVector(unit, thread: thread, mask: mask)
+    }
+  }
+
+  public mutating func releaseExtendedVectors(thread: UInt64) {
+    // The power adapter predates lazy-unit release forwarding, while both
+    // machine handles name the same hosted register machine. Forwarding here
+    // keeps removal exact without making the owned boundary depend on that
+    // foreign adapter's optional default implementation.
+    machine.releaseExtendedVectors(thread: thread)
+  }
+
+  public mutating func schedulerEvent(_ event: SchedulerEvent) {
+    if energy != nil { energy?.schedulerEvent(event) } else { machine.schedulerEvent(event) }
+  }
+
+  public mutating func schedulerMeasure(_ measure: SchedulerMeasure) {
+    if energy != nil { energy?.schedulerMeasure(measure) } else { machine.schedulerMeasure(measure) }
+  }
+
+  public mutating func settleEnergy() {
+    energy?.settleEnergy()
+  }
+
+  public mutating func frequencyChanged() {
+    energy?.frequencyChanged()
+  }
+
+  public mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {
+    if energy != nil {
+      energy?.endCPUAccounting(executing: executing, charging: charging)
+    } else {
+      machine.endCPUAccounting(executing: executing, charging: charging)
+    }
+  }
+
+  public mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {
+    if energy != nil {
+      energy?.beginCPUAccounting(executing: executing, charging: charging)
+    } else {
+      machine.beginCPUAccounting(executing: executing, charging: charging)
+    }
+  }
+}
+
 /// `KernelSchedulerPlatform` over the hosted machine. `Owner` supplies the
 /// kernel object graph; this type supplies no policy of its own. Every method
 /// acts on the machine's real virtual CPU boundary: a deadline is the CPU's
@@ -391,7 +572,7 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
   // switch the target is defined to include.
   public typealias Machine = SchedulerTargetMachine<
     CPUWorkIntervalAccountingMachine<
-      HostedSchedulerMachine,
+      HostedKernelSchedulerEnergyMachine<Owner>,
       HostedKernelSchedulerCPUAccountingBinding<Owner>,
       HostedKernelSchedulerCounter<Owner>,
       HostedKernelSchedulerWorkIntervalSink<Owner>
@@ -401,19 +582,21 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
 
   private static var machine: HostedMachine { Owner.machine }
 
-  /// The per-CPU scheduler machine `KernelScheduler.compose` installs. It is
-  /// the hosted register machine wrapped first in exact ThreadCpu/ProcessCpu
-  /// and WorkInterval execution accounting, then in the section 12.11 target
-  /// meter the owner pins for that CPU, all over the machine's one invariant
-  /// counter. That nesting makes the meter's switch endpoint the completion
-  /// of the incoming accounting open rather than the register restore alone.
+  /// The per-CPU scheduler machine `KernelScheduler.compose` installs. The
+  /// hosted register machine first gains process-energy accounting when the
+  /// owner pins the power objects, then exact ThreadCpu/ProcessCpu and
+  /// WorkInterval execution accounting, then the section 12.11 target meter,
+  /// all over the machine's one invariant counter. That nesting makes the
+  /// meter's switch endpoint the completion of every incoming accounting
+  /// open rather than the register restore alone.
   public static func machine(on cpu: Int) -> Machine {
     guard let capacity = Owner.schedulerTables.topologyCapacity(ofCPU: cpu) else {
       Owner.fault(.machineCompositionInvalid)
     }
     return Machine(
       machine: CPUWorkIntervalAccountingMachine(
-        machine: HostedSchedulerMachine(machine: Owner.machine),
+        machine: HostedKernelSchedulerEnergyMachine(
+          machine: HostedSchedulerMachine(machine: Owner.machine), cpu: cpu),
         binding: HostedKernelSchedulerCPUAccountingBinding<Owner>(),
         counter: HostedKernelSchedulerCounter<Owner>(),
         sink: HostedKernelSchedulerWorkIntervalSink<Owner>(), cpu: cpu, capacity: capacity),

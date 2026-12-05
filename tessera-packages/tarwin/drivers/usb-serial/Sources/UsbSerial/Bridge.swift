@@ -6,7 +6,8 @@ import TarwinDeviceKit
 // Written from the chips' published interface descriptions: Silicon Labs
 // AN571 (CP210x), FTDI AN232B-05 and the D2XX request set (FT232B, FT232R,
 // FT232H, FT-X, FT2232C, FT2232H, FT4232H, the FT232HP/FT2232HP generation
-// and the FT4232HA), and WCH's CH340/CH341 register description.
+// and the FT4232HA), WCH's CH340/CH341 register description, and
+// Prolific's PL2303-family behaviour as the PL256x multi-port chips continue it.
 //
 // The bytes travel exactly as an ACM function's do (`UsbSerialDriver`);
 // what differs is told here: which requests set the line, how the chip
@@ -37,8 +38,9 @@ public enum UsbSerialDialect: Equatable, Sendable {
   case ftdi8u232amOrB
   /// WCH CH340 and CH341 in serial mode.
   case ch34x
-  /// Prolific PL2303-family single-port chips. The releases differ in
-  /// their clocking and in whether the older divisor encoding exists.
+  /// Prolific PL2303-family chips. The releases differ in their clocking
+  /// and in whether the older divisor encoding exists; the MP release is
+  /// the PL256x multi-port family.
   case pl2303(PL2303Variant)
 }
 
@@ -61,6 +63,9 @@ public enum PL2303Variant: Equatable, Sendable {
   /// The GC, GT, GL, GE, GS, GR and later releases with no divisor
   /// encoding; every rate is written directly.
   case hxn
+  /// The PL256x multi-port releases (PL2533, PL2543 and PL2565), also
+  /// written directly but with a higher clock ceiling.
+  case mp
 }
 
 /// One control request of a line change.
@@ -89,10 +94,14 @@ public struct UsbSerialBridge: Equatable, Sendable {
   /// the device node's and serves one serial port per vendor interface.
   /// The single-port FTDI identities share nothing of this.
   public var multiport: Bool {
-    guard family == .ftdi else { return false }
-    switch product {
-    case 0x6010, 0x6011, 0x6040, 0x6041, 0x6042, 0x6043, 0x6048: return true
-    default: return false
+    switch family {
+    case .ftdi:
+      switch product {
+      case 0x6010, 0x6011, 0x6040, 0x6041, 0x6042, 0x6043, 0x6048: return true
+      default: return false
+      }
+    case .pl2303: return product == 0x2533
+    case .cp210x, .ch34x: return false
     }
   }
 
@@ -127,6 +136,7 @@ public struct UsbSerialBridge: Equatable, Sendable {
     UsbSerialBridge(vendor: 0x067b, product: 0x23d3, family: .pl2303),  // PL2303GL
     UsbSerialBridge(vendor: 0x067b, product: 0x23e3, family: .pl2303),  // PL2303GE
     UsbSerialBridge(vendor: 0x067b, product: 0x23f3, family: .pl2303),  // PL2303GS
+    UsbSerialBridge(vendor: 0x067b, product: 0x2533, family: .pl2303),  // PL2533/PL2543/PL2565 multi-port
   ]
 
   public static func known(vendor: UInt16, product: UInt16) -> UsbSerialBridge? {
@@ -158,6 +168,8 @@ public struct UsbSerialBridge: Equatable, Sendable {
           return .pl2303(.hxn)
         case 0x0300: return .pl2303(device.product == 0x23c3 ? .hxn : .gtOrTa)
         case 0x0500: return .pl2303(device.product == 0x2304 ? .tb : .hxn)
+        case 0x3302, 0x3304, 0x4302, 0x4304, 0x6502, 0x6504, 0x6506:
+          return .pl2303(.mp)
         default: return nil
         }
       default: return nil
@@ -295,7 +307,12 @@ extension UsbSerialFunction {
       // family-specific dance that ends with register 2 holding the
       // chip's divisor mode; their replies are not values the host uses.
       var requests: [UsbSerialControl] = []
-      if variant != .hxn {
+      if variant == .mp {
+        // Every port is reset through its own interface number before its
+        // line is written; the family has none of the single-port legacy
+        // initialisation dance.
+        requests = [UsbSerialControl(requestType: 0x40, request: 0x96, index: port)]
+      } else if variant != .hxn {
         func read(_ value: UInt16) -> UsbSerialControl {
           UsbSerialControl(requestType: 0xc0, request: 1, value: value, inputLength: 1)
         }
@@ -512,6 +529,7 @@ extension UsbSerialFunction {
     case .hx(let hxd): maximum = hxd ? 12_000_000 : 6_000_000
     case .ta: maximum = 6_000_000
     case .tb, .hxn: maximum = 12_000_000
+    case .mp: maximum = 24_000_000
     case .gtOrTa: return nil
     }
     guard rate <= maximum else { return nil }
@@ -521,7 +539,7 @@ extension UsbSerialFunction {
         UInt8(value >> 24),
       ]
     }
-    if variant == .hxn { return direct(rate) }
+    if variant == .hxn || variant == .mp { return direct(rate) }
     // The direct rates the older encoding has. A requested rate not among
     // them is divided down from the chip's 384 MHz baseline.
     let directRates: [UInt32] = [

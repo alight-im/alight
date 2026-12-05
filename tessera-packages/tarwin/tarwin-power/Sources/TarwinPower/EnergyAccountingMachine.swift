@@ -73,9 +73,17 @@ public struct EnergyAccountingMachine<Machine: SchedulerMachine, Binding: Energy
   /// the one the binding reports now.
   @_semantics("tarwin.context.any")
   public mutating func frequencyChanged() {
+    frequencyChanged(to: binding.frequencyHz(cpu: cpu))
+  }
+
+  /// This CPU's frequency changed to a frequency the caller observed
+  /// directly. The frequency actuator uses this form because the accepted
+  /// control point is the exact frequency evidence; the binding does not
+  /// need to re-read or infer it.
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyChanged(to frequencyHz: UInt64) {
     let now = binding.monotonicNow()
-    let hz = binding.frequencyHz(cpu: cpu)
-    if !runs.frequencyChanged(cpu: cpu, at: now, frequencyHz: hz, model: power) {
+    if !runs.frequencyChanged(cpu: cpu, at: now, frequencyHz: frequencyHz, model: power) {
       energyAccountingFailed = true
     }
   }
@@ -147,5 +155,20 @@ public struct EnergyAccountingMachine<Machine: SchedulerMachine, Binding: Energy
   @_semantics("tarwin.context.any")
   public mutating func schedulerMeasure(_ measure: SchedulerMeasure) {
     machine.schedulerMeasure(measure)
+  }
+}
+
+extension EnergyAccountingMachine: FrequencyWriteObserver {
+  /// The actuator's accepted frequency is the exact frequency evidence this
+  /// machine exists to observe. A mismatched CPU is malformed composition
+  /// evidence: it fails accounting rather than charging the boundary to a
+  /// CPU whose run it does not own.
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    guard cpu == self.cpu else {
+      energyAccountingFailed = true
+      return
+    }
+    frequencyChanged(to: hz)
   }
 }

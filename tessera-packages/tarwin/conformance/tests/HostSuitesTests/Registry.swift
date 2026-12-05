@@ -164,10 +164,19 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "ipc.ring", "ipc.channel", "ipc.port", "ipc.call", "ipc.cancel", "ipc.peer-death",
     "hosted.syscall.dispatch-origin-arguments", "hosted.syscall.user-copy-fault-isolation",
     "sched.precedence-starvation", "sched.fairness", "sched.inheritance-donation",
+    "sched.work-interval", "sched.heterogeneous-placement", "sched.kernel-floating-point",
+    "sched.lazy-extended-vector", "sched.preemption-critical-section", "sched.deadline-admission-budget",
     "time.clock-page", "time.timer-deadlines",
-    "memory.cow", "memory.file", "memory.tags",
-    "loader.image-integrity", "loader.page-integrity",
-    "security.cpu-admission",
+    "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
+    "memory.large-pages", "memory.tags", "memory.sva",
+    "allocator.type-isolation", "allocator.zero-tag-quarantine", "allocator.failure",
+    "loader.relocations", "loader.image-integrity", "loader.page-integrity",
+    "loader.expiry-revocation", "loader.train-target", "loader.trust-state",
+    "security.control-flow", "security.shadow-stack", "security.return-control-flow",
+    "security.indirect-control-flow", "security.code-pointer-integrity", "security.speculation-cpu-model",
+    "security.capability-only", "security.measured-firmware", "security.cpu-admission",
+    "security.user-memory", "security.gated-writer", "security.key-isolation",
+    "security.attestation-challenge",
     "boot.ab-fallback", "boot.rollback", "boot.recovery", "boot.soft-reboot", "boot.live-update",
     "limits.cpus",
   ]
@@ -182,7 +191,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   for key in captures where !key.hasPrefix("hosted.") {
     #expect(entry.relatedCases.contains(key), Comment(rawValue: key))
   }
-  for suite in ["objects-ipc", "scheduling", "memory", "loader-signing", "security", "boot-update", "limits"] {
+  for suite in ["objects-ipc", "scheduling", "memory", "allocator", "loader-signing", "security", "boot-update", "limits"] {
     #expect(entry.additionalSuites.contains(suite), Comment(rawValue: suite))
   }
 

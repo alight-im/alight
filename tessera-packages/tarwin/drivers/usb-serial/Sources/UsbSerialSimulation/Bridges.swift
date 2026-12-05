@@ -763,6 +763,204 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
   }
 }
 
+/// A Prolific PL256x multi-port bridge: the PL2533, PL2543 or PL2565 in
+/// its two- or four-port form. Every port is a vendor interface with an
+/// interrupt and a bulk pair; the line coding and control-line requests
+/// keep the PL2303's class-shaped form and name their interface, while
+/// opening a port resets it through the multi-port vendor request. Rates
+/// are written directly, without the older divisor encodings.
+public final class SimulatedPL256X: SimulatedSerialBridge {
+  /// One UART of the chip and what the host did to it.
+  public final class Port {
+    public internal(set) var line = Line()
+    public internal(set) var enabled = false
+    public internal(set) var sent: [UInt8] = []
+    public internal(set) var lineChangedAfter: [Int] = []
+    public internal(set) var inputs = Inputs()
+    /// Errors the UART has to tell in its next status packet: bit 2 break,
+    /// 4 framing, 5 parity and 6 overrun of the status byte.
+    public var lineErrors: UInt8 = 0 { didSet { if lineErrors != 0 { statusOwed = true } } }
+    public internal(set) var resets = 0
+    var statusOwed = false
+    var incoming: [UInt8] = []
+    var incomingHead = 0
+
+    var bytesWaiting: Int { incoming.count - incomingHead }
+
+    func take(_ count: Int) -> [UInt8] {
+      let count = min(count, bytesWaiting)
+      let bytes = Array(incoming[incomingHead..<incomingHead + count])
+      incomingHead += count
+      if incomingHead == incoming.count {
+        incoming.removeAll(keepingCapacity: true)
+        incomingHead = 0
+      }
+      return bytes
+    }
+  }
+
+  /// bcdDevice, by which hosts tell the family member and port count apart.
+  public let release: UInt16
+  public private(set) var ports: [Port]
+
+  /// A chip of `count` ports. The release is the member's descriptor
+  /// release: 0x3302/0x3304 PL2533, 0x4302/0x4304 PL2543, and
+  /// 0x6502/0x6504/0x6506 PL2565.
+  public init(ports count: Int = 4, release requestedRelease: UInt16? = nil) {
+    precondition(count == 2 || count == 4, "the family has chips of two and of four ports")
+    release = requestedRelease ?? (count == 2 ? 0x6502 : 0x6504)
+    ports = (0..<count).map { _ in Port() }
+    var interfaces: [SimulatedInterface] = []
+    for port in 0..<UInt8(count) {
+      interfaces.append(
+        SimulatedInterface(
+          number: port, classCode: 0xff,
+          endpoints: [
+            SimulatedEndpoint(address: 0x81 + 3 * port, attributes: 3, maxPacket: 10, interval: 1),
+            SimulatedEndpoint(address: 0x82 + 3 * port, attributes: 2, maxPacket: 512, interval: 0),
+            SimulatedEndpoint(address: 0x03 + 3 * port, attributes: 2, maxPacket: 512, interval: 0),
+          ]))
+    }
+    super.init(
+      speed: .high,
+      configurations: [SimulatedConfiguration(attributes: 0xa0, interfaces: interfaces)],
+      usbVersion: 0x0200)
+    vendor = 0x067b
+    product = 0x2533
+  }
+
+  public override func deviceDescriptor() -> [UInt8] {
+    var bytes = super.deviceDescriptor()
+    bytes[12] = UInt8(release & 0xff)
+    bytes[13] = UInt8(release >> 8)
+    return bytes
+  }
+
+  public override func reset() {
+    super.reset()
+    for port in ports {
+      port.line = Line()
+      port.enabled = false
+      port.sent = []
+      port.lineChangedAfter = []
+    }
+  }
+
+  /// Bytes arrive on one port's line.
+  public func receive(_ bytes: [UInt8], port: Int) {
+    ports[port].incoming += bytes
+  }
+
+  /// The far end moves one port's lines.
+  public func setInputs(_ inputs: Inputs, port: Int) {
+    let port = ports[port]
+    guard inputs != port.inputs else { return }
+    port.inputs = inputs
+    port.statusOwed = true
+  }
+
+  public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    guard setup.index < UInt16(ports.count) else {
+      noteProtocolError("a request to a port the chip does not have")
+      return .stall
+    }
+    let port = ports[Int(setup.index)]
+    let before = port.line
+    defer {
+      if port.line != before { port.lineChangedAfter.append(port.sent.count) }
+    }
+    switch (setup.requestType, setup.request) {
+    case (0x21, 0x20):  // SET_LINE_CODING shaped request
+      guard data.count == 7 else {
+        noteProtocolError("a line coding of \(data.count) bytes")
+        return .stall
+      }
+      let rate = UInt32(data[0]) | UInt32(data[1]) << 8 | UInt32(data[2]) << 16
+        | UInt32(data[3]) << 24
+      guard rate & 0x8000_0000 == 0, rate > 0, rate <= 24_000_000 else {
+        noteProtocolError("a rate encoding the multi-port chip does not have")
+        return .stall
+      }
+      guard data[4] <= 2, data[5] <= 4, (5...8).contains(data[6]) else {
+        noteProtocolError("framing the chip does not have")
+        return .stall
+      }
+      port.line.bitsPerSecond = rate
+      port.line.stopHalves = data[4] + 2
+      port.line.parity = data[5]
+      port.line.dataBits = data[6]
+      port.enabled = true
+      return .ack
+    case (0x21, 0x22):  // DTR and RTS
+      guard setup.value & ~3 == 0 else {
+        noteProtocolError("control lines with reserved bits")
+        return .stall
+      }
+      port.line.dataTerminalReady = setup.value & 1 != 0
+      port.line.requestToSend = setup.value & 2 != 0
+      return .ack
+    case (0x40, 0x96):  // UART reset of this interface
+      guard setup.value == 0 else {
+        noteProtocolError("a UART reset with reserved value bits")
+        return .stall
+      }
+      port.resets += 1
+      return .ack
+    default:
+      noteProtocolError("request \(setup.request), which this model of the chip does not have")
+      return .stall
+    }
+  }
+
+  /// The port whose bulk OUT endpoint `endpoint` is.
+  private func outputPort(_ endpoint: UInt8) -> Int? {
+    guard endpoint >= 0x03, (endpoint - 0x03) % 3 == 0 else { return nil }
+    let port = Int((endpoint - 0x03) / 3)
+    return port < ports.count ? port : nil
+  }
+
+  /// The port whose bulk or interrupt IN endpoint `endpoint` is.
+  private func inputPort(_ endpoint: UInt8) -> (port: Int, interrupt: Bool)? {
+    guard endpoint >= 0x81 else { return nil }
+    let offset = endpoint - 0x81
+    guard offset % 3 <= 1 else { return nil }
+    let port = Int(offset / 3)
+    guard port < ports.count else { return nil }
+    return (port, offset % 3 == 0)
+  }
+
+  public override func output(endpoint: UInt8, data: [UInt8], stream: UInt16) -> SimulatedResponse {
+    guard let index = outputPort(endpoint) else { return .stall }
+    let port = ports[index]
+    if stallNext.remove(endpoint) != nil { return .stall }
+    guard port.enabled, port.line.bitsPerSecond != 0 else {
+      noteProtocolError("bytes sent before the port was set up")
+      return .stall
+    }
+    if holdsOutput { return .nak }
+    port.sent += data
+    return .ack
+  }
+
+  public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    if stallNext.remove(endpoint) != nil { return .stall }
+    guard let (index, interrupt) = inputPort(endpoint) else { return .stall }
+    let port = ports[index]
+    if interrupt {
+      guard port.statusOwed else { return .nak }
+      port.statusOwed = false
+      var status: UInt8 = port.lineErrors
+      if port.inputs.carrier { status |= 0x01 }
+      if port.inputs.dataSetReady { status |= 0x02 }
+      if port.inputs.ring { status |= 0x08 }
+      port.lineErrors = 0
+      return .data([0, 0, 0, 0, 0, 0, 0, 0, status, 0])
+    }
+    guard port.enabled, port.bytesWaiting > 0 else { return .nak }
+    return .data(port.take(length))
+  }
+}
+
 /// An FTDI multi-port chip: the FT2232C (full speed, two ports), the
 /// FT2232H (high speed, two) or the FT4232H (high speed, four). Every port
 /// is one vendor interface with a bulk pair of its own, and every request

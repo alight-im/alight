@@ -1,6 +1,8 @@
 import Foundation
 import KwiftDB
 import KwiftDBQUIC
+import NIOCore
+import NIOPosix
 import Testing
 
 /// One member of an in-process replication group on loopback: its database, its
@@ -59,7 +61,11 @@ enum ReplicationGroupFixture {
     let material = try LoopbackTLSFixture.credentials()
     let certificate = material.certificate
     let trust = material.trust
-    let ports = try (0..<count).map { _ in try reserveUDPPort() }
+    var ports: [Int] = []
+    ports.reserveCapacity(count)
+    for _ in 0..<count {
+      ports.append(try await reserveUDPPort())
+    }
     let list = (0..<count).map { Member(id: "m\($0 + 1)", address: "localhost:\(ports[$0])") }
 
     var members: [GroupMember] = []
@@ -109,24 +115,18 @@ enum ReplicationGroupFixture {
     throw FixtureError.noLeader
   }
 
-  /// Finds a free UDP port by binding one and letting it go.
-  private static func reserveUDPPort() throws -> Int {
-    let descriptor = socket(AF_INET6, SOCK_DGRAM, 0)
-    guard descriptor >= 0 else { throw FixtureError.noPort }
-    defer { close(descriptor) }
-    var address = sockaddr_in6()
-    address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-    address.sin6_family = sa_family_t(AF_INET6)
-    address.sin6_addr = in6addr_any
-    let bound = withUnsafePointer(to: &address) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
+  /// Finds a free UDP port by binding one and letting it go. SwiftNIO owns the
+  /// platform socket shape, so the fixture is not tied to Darwin's `sockaddr_in6`.
+  private static func reserveUDPPort() async throws -> Int {
+    let channel = try await DatagramBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+      .bind(host: "::", port: 0)
+      .get()
+    guard let port = channel.localAddress?.port else {
+      try await channel.close()
+      throw FixtureError.noPort
     }
-    var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
-    let named = withUnsafeMutablePointer(to: &address) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(descriptor, $0, &length) }
-    }
-    guard bound == 0, named == 0 else { throw FixtureError.noPort }
-    return Int(UInt16(bigEndian: address.sin6_port))
+    try await channel.close()
+    return port
   }
 }
 
