@@ -717,6 +717,43 @@ EOF
         echo "FAIL package outside the mirror allow list refused (status $status)"
     fi
     expect_in "mirror refusal names the mirror" "mirror"
+
+    # A private checkout can resolve a path dependency the public mirror
+    # would omit. That must still refuse release planning, because the
+    # binary would carry code the mirror boundary deliberately withholds.
+    # Make it transitive so the check proves it covers the whole dependency
+    # closure rather than only the release package's direct edges.
+    printf 'infrastructure\nlanguages/kmir\n' > "$mirror/GITHUB_MIRROR_ALLOW_LIST.txt"
+    mkdir -p "$mirror/swift-packages/privatecrypto"
+    cat > "$mirror/swift-packages/privatecrypto/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "privatecrypto", targets: [])
+EOF
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [.package(path: "../../swift-packages/privatecrypto")],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out5" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   unmirrored transitive dependency refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL unmirrored transitive dependency refused (status $status)"
+    fi
+    expect_in "dependency refusal names the mirror boundary" \
+        "not published to the GitHub mirror"
 else
     echo "skipped detect_dirty.swift tests: no swift toolchain on PATH"
 fi

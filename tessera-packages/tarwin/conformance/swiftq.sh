@@ -1,7 +1,10 @@
 #!/bin/sh
 # Sourced by conformance scripts. Submit every Swift compile, build or test
 # through the machine-wide queue; emulators, debuggers and already-built test
-# executables remain ordinary child processes.
+# executables remain ordinary child processes. This is a shell function, so
+# invoke it directly: external launchers such as nice, env or timeout cannot
+# execute a function and would make the validation stop before reaching the
+# queue. The host-suite runner already runs the script process through nice.
 # TARWIN_SWIFTQ names the queue command when it is not `swiftq` on PATH.
 tarwin_conformance_swiftq() {
     tarwin_conformance_queue=${TARWIN_SWIFTQ:-}

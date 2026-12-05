@@ -21,7 +21,7 @@ command -v nice >/dev/null 2>&1 || {
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 trap 'exit 1' INT TERM
-nice -n 10 tarwin_conformance_swiftq swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
+tarwin_conformance_swiftq swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
 checker=$(tarwin_conformance_swiftq swift build --package-path "$here/metal-integration" --scratch-path "$build" --show-bin-path)/metal-present-check
 log="$build/hosted.log"
 if ! nice -n 10 "$checker" >"$build/hosted.out" 2>"$log"; then

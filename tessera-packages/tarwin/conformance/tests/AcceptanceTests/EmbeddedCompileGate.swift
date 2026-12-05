@@ -165,6 +165,18 @@ import Testing
           trimmed.contains("tarwin_conformance_swiftq"),
           Comment(rawValue: "unqueued Swift invocation in \(name): \(trimmed)"))
       }
+      if let helper = trimmed.range(of: "tarwin_conformance_swiftq") {
+        // The queue entry point is a shell function in the same script, not an
+        // executable. Putting it behind nice, env or timeout makes the shell
+        // look for a nonexistent external command before any compile is
+        // queued, so the validation can never run.
+        let beforeHelper = trimmed[..<helper.lowerBound]
+        for launcher in ["nice ", "env ", "timeout "] {
+          #expect(
+            !beforeHelper.contains(launcher),
+            Comment(rawValue: "external launcher before shell queue function in \(name): \(trimmed)"))
+        }
+      }
       if trimmed.contains("swift test") {
         #expect(trimmed.contains("--filter"), Comment(rawValue: "\(name): \(trimmed)"))
         #expect(trimmed.contains("-j 2"), Comment(rawValue: "\(name): \(trimmed)"))

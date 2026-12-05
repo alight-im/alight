@@ -20,8 +20,10 @@ import TarwinImageLink
 // --signature, tarboot's detached TSG1 authentication runs first over the
 // complete archive digest; the enrolled roots, revocation member and trusted
 // instant are independent command-line evidence, never derived from the
-// artifact. Signer policy, train admission and CPU admission remain the
-// consumer's platform decisions.
+// artifact. The authenticated signer class then bounds the boot
+// configuration's flag and option admission exactly as tarboot's does.
+// Signer policy, train admission and CPU admission remain the consumer's
+// platform decisions.
 
 func fail(_ message: String) -> Never {
   FileHandle.standardError.write(Data("tarwin-image-verify: \(message)\n".utf8))
@@ -170,13 +172,16 @@ if bootSetMode {
   let verification: BootSetVerification
   do {
     verification = try verifyBootSetArtifact(
-      artifact, architecture: architecture, driverNames: driverNames)
+      artifact, architecture: architecture, driverNames: driverNames,
+      authenticatedSigner: authenticatedSigner)
   } catch BootSetVerificationRejection.inventory(let refusal) {
     fail("boot-set inventory refused: \(refusal)")
   } catch BootSetVerificationRejection.memberExtentUnreadable(let member) {
     fail("boot-set member extent is unreadable: \(member)")
   } catch BootSetVerificationRejection.image(let member, let rejection) {
     fail("boot-set member \(member) does not verify: \(rejection)")
+  } catch BootSetVerificationRejection.debugKernelOptionsWithoutDebugImage {
+    fail("boot-set configuration requests debug-only kernel options without the debug-image flag")
   }
 
   var lines: [String] = []

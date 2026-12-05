@@ -35,6 +35,10 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
   /// A native image member does not verify as the role section 6.3 assigns
   /// to it.
   case image(member: String, rejection: ImageVerificationRejection)
+  /// The configuration asks for a kernel effect that exists only on a debug
+  /// image while withholding the debug-image flag, so the handoff it asks
+  /// for cannot be admitted by the kernel.
+  case debugKernelOptionsWithoutDebugImage
 }
 
 /// What boot-set verification established, all of it carried in or proven
@@ -59,8 +63,13 @@ public struct BootSetVerification: Equatable, Sendable {
   public var drivers: [ImageVerification]
 }
 
+private let debugImageOnlyKernelOptionsMask =
+  (UInt64(1) << BootCommandOptionBit.keepEarlyConsole.rawValue)
+  | (UInt64(1) << BootCommandOptionBit.verboseBootstrapLog.rawValue)
+
 private func bootSetAuthentication(
-  archive: UnsafeRawBufferPointer, driverNames: [String]
+  archive: UnsafeRawBufferPointer, driverNames: [String],
+  authenticatedSigner: BootSignerClass?
 ) -> BootSetAuthentication {
   let nameBytes = driverNames.map { Array($0.utf8) }
 
@@ -88,12 +97,15 @@ private func bootSetAuthentication(
         driverNames: drivers,
         scratch: scratch,
         digestScratch: &digestScratch,
-        // The archive's detached signature and the signer's class are outside
-        // the TIRA bytes. Internal verification uses the train's maximum
-        // release-signer allowance so that canonical flags and options are
-        // checked for format without claiming the external policy proof.
-        allowedKernelOptions: { bootCommandOptionAssignmentMask },
-        flagBit: { bootFlagBit($0, signer: .tesseraRelease) },
+        // The archive's detached signature is outside the TIRA bytes. An
+        // internal proof uses the release-signer allowance, which is the
+        // train's maximum; once the detached signature has authenticated,
+        // the exact enrolled signer class bounds flags and options here just
+        // as it does in tarboot.
+        allowedKernelOptions: {
+          allowedBootKernelOptions(signer: authenticatedSigner ?? .tesseraRelease)
+        },
+        flagBit: { bootFlagBit($0, signer: authenticatedSigner ?? .tesseraRelease) },
         archiveSignature: { _ in true })
     }
   }
@@ -103,22 +115,30 @@ private func bootSetAuthentication(
 /// native images it carries for `architecture`.
 ///
 /// `driverNames` is the installation policy in load order, as tarboot's
-/// inventory admission requires. The verification is deliberately not an
-/// archive-signature or signer-policy decision: the archive-signature hook
-/// is structural here because TIRA carries no signature bytes. A release
-/// pipeline must authenticate the detached signature separately before
-/// treating this result as boot authority.
+/// inventory admission requires. When the archive's detached signature has
+/// already authenticated, `authenticatedSigner` is the enrolled signer class
+/// that proof returned and the configuration is admitted under exactly that
+/// class's flag and option allowance. Leave it nil only for an internal
+/// artifact proof: the archive-signature hook is structural then because
+/// TIRA carries no signature bytes, so the result is artifact evidence
+/// rather than boot authority.
 public func verifyBootSetArtifact(
-  _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String]
+  _ archive: [UInt8], architecture: KernelImageArchitecture, driverNames: [String],
+  authenticatedSigner: BootSignerClass? = nil
 ) throws(BootSetVerificationRejection) -> BootSetVerification {
   let authentication = archive.withUnsafeBytes { raw in
-    bootSetAuthentication(archive: raw, driverNames: driverNames)
+    bootSetAuthentication(
+      archive: raw, driverNames: driverNames, authenticatedSigner: authenticatedSigner)
   }
   let bootSet: AuthenticatedBootSet
   switch authentication {
   case .authenticated(let authenticated): bootSet = authenticated
   case .refused(let refusal): throw .inventory(refusal)
   }
+
+  guard bootSet.configuration.flags & debugImageBootFlag != 0
+    || bootSet.configuration.kernelOptions & debugImageOnlyKernelOptionsMask == 0
+  else { throw .debugKernelOptionsWithoutDebugImage }
 
   func memberBytes(_ member: BootMember, _ name: String) throws(BootSetVerificationRejection)
     -> [UInt8]
