@@ -43,6 +43,6 @@ let package = Package(
         .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
         .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
       ],
-      path: "tests/TarwinPowerPortsTests"),
+      path: "Tests/TarwinPowerPortsTests"),
   ],
   swiftLanguageModes: [.v6])

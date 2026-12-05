@@ -25,6 +25,10 @@ public final class LoopbackChannel: HostedDeviceChannel {
 public final class XPCDeviceChannel: HostedDeviceChannel, @unchecked Sendable {
   public var onReceive: ((UnsafeRawBufferPointer) -> Void)?
   public var onSharedMemory: ((xpc_object_t) -> Void)?
+  /// Whole dictionaries carried in the channel's typed-object wrapper. Unlike
+  /// `onSharedMemory`, this preserves every scalar and nested shmem object in
+  /// family-specific publication envelopes such as audio link descriptions.
+  public var onObject: ((xpc_object_t) -> Void)?
   private let connection: xpc_connection_t
   private let queue = DispatchQueue(label: "tarwin.devices.receive", qos: .userInteractive)
   public convenience init(serviceName: String = "dev.tessera.tarwind.devices") {
@@ -53,6 +57,9 @@ public final class XPCDeviceChannel: HostedDeviceChannel, @unchecked Sendable {
       if let memory = xpc_dictionary_get_value(message, "tw.shmem"), xpc_get_type(memory) == XPC_TYPE_SHMEM {
         self.onSharedMemory?(memory)
       }
+      if let object = xpc_dictionary_get_value(message, "tw.object"), xpc_get_type(object) == XPC_TYPE_DICTIONARY {
+        self.onObject?(object)
+      }
     }
     xpc_connection_resume(connection)
   }
@@ -68,6 +75,18 @@ public final class XPCDeviceChannel: HostedDeviceChannel, @unchecked Sendable {
     let message = xpc_dictionary_create(nil, nil, 0)
     xpc_dictionary_set_value(message, "tw.shmem", memory)
     xpc_connection_send_message(connection, message)
+  }
+  /// Send one whole XPC dictionary as a typed object. The dictionary is nested
+  /// rather than flattened, so family envelopes keep their exact keys and any
+  /// shared-memory object they carry. Messages on one connection remain ordered
+  /// after the object, letting a peer attach before it handles later frames.
+  @discardableResult
+  public func send(object: xpc_object_t) -> Bool {
+    guard xpc_get_type(object) == XPC_TYPE_DICTIONARY else { return false }
+    let message = xpc_dictionary_create(nil, nil, 0)
+    xpc_dictionary_set_value(message, "tw.object", object)
+    xpc_connection_send_message(connection, message)
+    return true
   }
   public func close() { xpc_connection_cancel(connection) }
 }

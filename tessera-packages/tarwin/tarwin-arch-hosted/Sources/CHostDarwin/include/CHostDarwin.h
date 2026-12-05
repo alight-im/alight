@@ -36,6 +36,23 @@ int th_exception_install_mask(mach_port_t, mach_port_t, int, exception_mask_t);
 int th_exception_install_save(mach_port_t, mach_port_t, int, th_exception_port_state *);
 int th_exception_restore_saved(th_exception_port_state *);
 int th_exception_copy_handler(mach_port_t, exception_mask_t, int, mach_port_t *);
+/// The user-ABI form of one out-of-line memory descriptor. Its byte fields
+/// are widened here so Swift never depends on imported C bitfield layout.
+typedef struct {
+  uint64_t address;
+  uint64_t size;
+  uint8_t deallocate;
+  uint8_t copy;
+  uint8_t type;
+} th_mach_ool_descriptor;
+
+size_t th_mach_port_descriptor_bytes(void);
+size_t th_mach_ool_descriptor_bytes(void);
+size_t th_mach_guarded_port_descriptor_bytes(void);
+uint8_t th_mach_descriptor_type(const void *);
+void th_mach_write_ool_descriptor(void *, const th_mach_ool_descriptor *);
+void th_mach_read_ool_descriptor(const void *, th_mach_ool_descriptor *);
+
 typedef struct { pthread_override_t override; int realtime; } th_scheduling_state;
 int th_initialize_worker(void);
 int th_apply_policy(pthread_t, th_scheduling_state *, int, uint64_t, uint64_t);
