@@ -135,7 +135,7 @@ if [ -L "$rv64_compile_queue_dir" ]; then
   exit 1
 fi
 mkdir -p "$rv64_compile_queue_dir"
-chmod 700 "$rv64_compile_queue_dir" 2>/dev/null || true
+chmod 700 "$rv64_compile_queue_dir"
 
 rv64_write_compile_shim() { # tool name
   rv64_shim_name=$1

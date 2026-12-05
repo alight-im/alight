@@ -574,6 +574,7 @@ final class HostedParityTests: XCTestCase {
       .hypercall(0),
     ])
   }
+
   /// With several list registers pending the architectural scan order decides
   /// which interrupt an acknowledgement takes first, and a second pending
   /// interrupt vectors again only after the handler returns.
@@ -604,8 +605,9 @@ final class HostedParityTests: XCTestCase {
       })
   }
 
-  /// A pending interrupt makes the wait a no-op rather than an exit: the
-  /// instruction completes and the interrupt vectors before the next one.
+  /// With the interrupt unmasked the pending interrupt vectors before the
+  /// wait instruction itself: the handler runs first and the wait, reached
+  /// with nothing left pending, is the exit on both sides.
   func testWaitWithAPendingInterruptDoesNotStopOnEitherSide() throws {
     let handler = codeAddress + UInt64(5 * TVISAInstruction.byteCount)
     try compare(
@@ -685,6 +687,24 @@ final class HostedParityTests: XCTestCase {
         state.listRegisters[0] = .pending(42)
         state.listRegisters[1] = .pending(9)
         state.maintenanceRequested = true
+      })
+  }
+
+  /// The wait itself observes the pending interrupt even while delivery is
+  /// masked: it completes as a no-op instead of stopping the vCPU, and the
+  /// interrupt stays pending in its list register.
+  func testWaitCompletesWhenAnInterruptIsPendingAndMasked() throws {
+    try compare(
+      [
+        .setInterruptVector(codeAddress),
+        .waitForInterrupt,
+        .hypercall(0),
+      ],
+      configureHosted: { cpu in
+        XCTAssertTrue(cpu.setListRegister(1, .pending(42)))
+      },
+      configureNested: { state in
+        state.listRegisters[1] = .pending(42)
       })
   }
 

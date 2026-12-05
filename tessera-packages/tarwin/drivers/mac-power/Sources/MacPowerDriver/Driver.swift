@@ -50,10 +50,10 @@ public final class MacPowerDriver {
       guard p.count == 8, let band = Self.thermalBand(rawValue: UInt32(Wire.read(p,0,4))),
         Wire.read(p,4,4) <= 1 else { return }
       thermalBand = band; lowPower = Wire.read(p,4,4) == 1
-    case PowerKind.sleep, PowerKind.wake:
-      guard p.isEmpty else { return }
+    case PowerKind.sleep, PowerKind.wake, PowerKind.sleepCancelled, PowerKind.willPowerOn:
+      guard p.isEmpty, let event = PowerSystemEvent(kind: frame.kind) else { return }
       latestTimestamp = frame.timestampNs
-      onSystemEvent?(frame.kind == PowerKind.sleep ? .sleep : .wake, frame.timestampNs)
+      onSystemEvent?(event, frame.timestampNs)
       return
     default: return
     }
