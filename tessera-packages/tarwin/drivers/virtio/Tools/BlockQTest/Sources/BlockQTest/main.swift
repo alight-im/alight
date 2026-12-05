@@ -1023,7 +1023,7 @@ do {
       : CommandLine.arguments.last == "--gpu"
       ? "PASS: virtio-gpu fenced 2D scanout, all 3072 pixels matched QEMU display capture; backing retired"
       : CommandLine.arguments.last == "--ufs-vtd"
-      ? "PASS: q35 UFS translated command pages and directional scatter DMA; nine page drains, read remap, both backing files verified"
+      ? "PASS: q35 UFS translated command pages and directional scatter DMA; eleven page drains, read remap, both backing files verified"
       : CommandLine.arguments.last == "--ufs"
         ? "PASS: q35 UFS discovered LUs 1 and 2, stopped on invalid selection, verified LU 2 scatter write/FUA/flush/read and unchanged LU 1"
         : CommandLine.arguments.last == "--net-tap"

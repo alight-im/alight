@@ -15,6 +15,7 @@ private func choose(
             memoryBanks: bankBuffer,
             reservations: reservationBuffer,
             pinned: pinnedBuffer,
+            pageSize: 4096,
             bytes: bytes,
             alignment: alignment,
             randomWord: word,
@@ -138,4 +139,20 @@ private func rejectionThreshold(_ count: UInt64) -> UInt64 {
   // are suitable physical memory and must remain in the uniform draw.
   #expect(choose(banks: banks, bytes: 3 * p, word: 6) == .placement(base + 2 * p))
   #expect(choose(banks: banks, bytes: 3 * p, word: 7) == .placement(base + 3 * p))
+}
+
+@Test func soCPlacementKeepsUnalignedAdjacentBankEdgesOutOfTheDraw() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let banks = [
+    SoCMemorySpan(base: base, length: p + p / 2),
+    SoCMemorySpan(base: base + p + p / 2, length: 2 * p + p / 2),
+  ]
+  // The two nodes touch at base + 1.5 pages, so inward rounding leaves the
+  // whole second page outside the publishable memory map. The usable positions
+  // are base, base + 2 pages and base + 3 pages; with three positions, words
+  // 3...5 are outside the rejection tail and select those positions in order.
+  #expect(choose(banks: banks, bytes: p, word: 3) == .placement(base))
+  #expect(choose(banks: banks, bytes: p, word: 4) == .placement(base + 2 * p))
+  #expect(choose(banks: banks, bytes: p, word: 5) == .placement(base + 3 * p))
 }

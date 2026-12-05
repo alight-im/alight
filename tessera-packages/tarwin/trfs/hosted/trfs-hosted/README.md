@@ -41,6 +41,13 @@ public API.
   malformed or overlapping table never falls through to interpreting its
   bytes as a whole-disk file system, and a malformed candidate constructs no
   partial server before a later valid partition is tried.
+  `HostedRemovableServer.mountEach` is the batch launch boundary: it scans
+  once, validates each candidate before allocating that volume's fresh ring
+  pair, gives the composition each fully constructed server in disk order and
+  reports exactly which candidates were refused by validation, epoch choice,
+  ring allocation or the start handoff. One failure does not suppress later
+  partitions, and a declined start consumes the server rather than leaving a
+  half-launched endpoint outside composition ownership.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the

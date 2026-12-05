@@ -126,6 +126,7 @@ public struct LifecycleStandingApplication: Equatable, Sendable {
 
   public var schedulingOrIOChanged: Bool {
     previous?.ioRank != current.ioRank || previous?.cpuShare != current.cpuShare
+      || previous?.realtimeLimitPpb != current.realtimeLimitPpb
       || previous?.maxQos != current.maxQos || previous?.gate != current.gate
   }
 }

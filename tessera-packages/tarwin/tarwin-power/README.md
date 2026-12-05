@@ -333,7 +333,14 @@ on their own threads converging on the last request, and request and pass
 cost on 16 and 4,096 CPUs), `AcpiFrequencyControlTests`, and in `power-ports`
 `X64PerformancePortTests` and `RvPerformancePortTests`. `sh
 power-ports/check-embedded.sh` compiles both ports for their targets and
-assembles the SBI calls.
+assembles the SBI calls. `sh
+power-ports/Tests/Rv64PerformanceProbe/run.sh` boots a small rv64 kernel on
+QEMU against a machine-mode SBI CPPC stand-in and makes requests through
+`RvPerformancePort` itself: firmware probing bounds each field, the maximum
+write reaches firmware before the desired write with its value intact,
+over-wide requests never reach firmware, a desired-register refusal follows
+the maximum write, a maximum-register refusal suppresses the desired write,
+and the working target still requests after those refusals.
 
 `HostedFrequencyActuator` in `TarwinPowerHosted` is the hosted kernel
 composition's actuator (PW-130). Once the hosted machine's clusters and
@@ -344,10 +351,11 @@ other CPUs' `applyPending` passes. A cluster with no request register keeps
 its cluster number but is not driven. `HostedFrequencyActuatorTests` runs the
 actuator against the real hosted machine: shared and per-CPU registers,
 remote convergence, register loss and invalidation, refusal and retry, and an
-undriven cluster. No kernel composition builds an x64 or rv64 actuator yet,
-and neither architecture port has written a register on a machine: QEMU's
-CPUs have none of the x64 registers and its firmware has no SBI CPPC
-extension.
+undriven cluster. No kernel composition builds an x64 or rv64 actuator yet.
+The rv64 port has written SBI CPPC registers through the probe above, whose
+firmware stand-in supplies the extension QEMU's firmware does not; the x64
+port still has no machine register evidence because QEMU's CPUs have none
+of its request registers.
 
 ### Thermal-pressure propagation (§26.4)
 

@@ -247,6 +247,96 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertEqual(statistics?.totalBlocks, 77)
   }
 
+  func testBatchLauncherStartsEveryValidPartitionInDiskOrder() throws {
+    let path = dir + "/batch-partitions.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 32)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media, at: 4096, totalSectors: 100)
+    writeEmptyFat12(to: &media, at: 15 * 4096, totalSectors: 80)
+    writeMBR(to: &media, entries: [(0x0b, 1, 13), (0x0c, 15, 13)])
+
+    var raws: [UnsafeMutableRawBufferPointer] = []
+    var mappings: [IoRingMapping] = []
+    var slabBuffers: [UnsafeMutableBufferPointer<FsPendingSlot>] = []
+    for _ in 0..<2 {
+      let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+      raws.append(raw)
+      mappings.append(IoRingMapping(initializing: raw, count: 64, stride: 64)!)
+      let slab = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 8)
+      slab.initialize(repeating: FsPendingSlot())
+      slabBuffers.append(slab)
+    }
+    defer {
+      for slab in slabBuffers { slab.deallocate() }
+      for raw in raws { raw.deallocate() }
+    }
+
+    var endpointIndex = 0
+    var sources: [RemovableVolumeRange.Source] = []
+    var totals: [UInt64] = []
+    let epochs: [UInt64] = [41, 42]
+    let report = try XCTUnwrap(
+      HostedRemovableServer.mountEach(
+        device: device,
+        epoch: { volume in volume.range.source == .mbr(1) ? epochs[0] : epochs[1] },
+        endpoints: { _ in
+          let mapping = mappings[endpointIndex]
+          endpointIndex += 1
+          return HostedRemovableRingEndpoints(
+            requests: mapping.endpoint(completion: false, producer: false)!,
+            replies: mapping.endpoint(completion: true, producer: true)!)
+        },
+        start: { volume, mounted in
+          let index = sources.count
+          sources.append(volume.range.source)
+          let mapping = mappings[index]
+          var kernel = FsRingSession(
+            volume: 9, epoch: epochs[index], slots: slabBuffers[index],
+            requests: mapping.endpoint(completion: false, producer: true)!,
+            replies: mapping.endpoint(completion: true, producer: false)!)!
+          var shares = Shares()
+          let statistics: FsVolumeStatistics?
+          switch mounted {
+          case .fat(var server):
+            statistics = requestStatistics(server: &server, kernel: &kernel, shares: &shares)
+          case .exFat(var server):
+            statistics = requestStatistics(server: &server, kernel: &kernel, shares: &shares)
+          }
+          guard let statistics else { return false }
+          totals.append(statistics.totalBlocks)
+          return true
+        }))
+
+    XCTAssertEqual(sources, [.mbr(1), .mbr(2)])
+    XCTAssertEqual(totals, [97, 77])
+    XCTAssertEqual(report, HostedRemovableLaunchReport(candidates: 2, started: 2, failures: []))
+  }
+
+  func testBatchLauncherValidatesAVolumeBeforeAllocatingItsRing() throws {
+    let path = dir + "/invalid-batch-partition.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 16)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media, at: 4096, totalSectors: 120)
+    writeMBR(to: &media, entries: [(0x0b, 1, 13)])
+    let volume = try XCTUnwrap(HostedRemovableProbe.volumes(device: device).first)
+
+    var endpointCalls = 0
+    let report = try XCTUnwrap(
+      HostedRemovableServer.mountEach(
+        device: device,
+        epoch: { _ in 17 },
+        endpoints: { _ in
+          endpointCalls += 1
+          return nil
+        },
+        start: { _, _ in true }))
+
+    XCTAssertEqual(endpointCalls, 0)
+    XCTAssertEqual(
+      report.failures,
+      [HostedRemovableLaunchFailure(volume: volume, reason: .invalidVolume)])
+  }
+
   func testExactVolumeMountRefusesAChangedIdentity() throws {
     let path = dir + "/identity-partition.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)

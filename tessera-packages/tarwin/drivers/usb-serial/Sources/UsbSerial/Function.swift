@@ -33,7 +33,7 @@ public struct UsbSerialFunction: Equatable, Sendable {
   public var reportsSignals: Bool {
     switch dialect {
     case .acm, .ch34x, .pl2303: return notification != nil
-    case .ftdi: return true
+    case .ftdi, .ftdi8u232am, .ftdi8u232amOrB: return true
     case .cp210x: return false
     }
   }

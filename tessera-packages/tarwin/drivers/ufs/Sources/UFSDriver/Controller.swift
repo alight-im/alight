@@ -183,8 +183,10 @@ func validateCapacity(_ limits: BlockLimits, _ data: [UInt8]) throws {
   else { throw UFSError.configuration }
 }
 
-/// One polled, serially owned block queue. Retain every DMA grant until
-/// a matching completion or a positive controller and IOMMU drain.
+/// One polled block queue owning every configured legacy transfer slot.
+/// Ordinary commands may be outstanding in independent slots; flush remains
+/// a full durability barrier. Retain every DMA grant until its keyed
+/// completion or a positive controller and IOMMU drain.
 public final class UFSController {
   public let limits: BlockLimits, epoch: UInt64, lun: UInt8
   /// Blocks per single-range UNMAP command, from the Block Limits VPD page.
@@ -194,7 +196,13 @@ public final class UFSController {
   /// Zero when WRITE SAME is not advertised. Split larger requests above.
   public let maxZeroBlocks: UInt32
   private let transfer: Transfer
-  private var token: UInt64?
+  /// Live block token by hardware slot. The legacy slots complete
+  /// independently, so completions are keyed by request identifier and may
+  /// leave the device out of submission order.
+  private var tokens: [Int: UInt64] = [:]
+  /// The conservative flush barrier: a flush starts only on an idle device,
+  /// and nothing later is admitted until that flush completes.
+  private var flushSlots: Set<Int> = []
   private init(
     _ transfer: Transfer, _ limits: BlockLimits, _ epoch: UInt64, _ lun: UInt8, discard: UInt32,
     zero: UInt32
@@ -255,6 +263,7 @@ public final class UFSController {
       throw UFSError.configuration
     }
     let unit = try descriptor(t, id: 2, index: lun)
+    if unit[6] != 0 { t.limitSlots(Int(unit[6])) }
     let geometry = try unitLimits(unit, lun)
     // A fresh LU can report Unit Attention on the first TEST UNIT READY.
     let ready = scsiRequest(lun: lun, cdb: .init(repeating: 0, count: 16))
@@ -354,18 +363,21 @@ public final class UFSController {
     _ record: borrowing RingRecord, allows: (UInt64, UInt64, Bool) -> Bool,
     readVector: (UInt64) -> BlockDmaVector?
   ) throws {
-    guard token == nil else { throw UFSError.busy }
     guard let r = BlockRequest(record: record, epoch: epoch, queue: 0), limits.supports(r) else {
       throw UFSError.configuration
     }
+    // SCSI's simple task model gives no durability ordering between
+    // parallel commands. Keep flush exact by making it a barrier: it starts
+    // only when the device is idle and nothing later starts before it ends.
+    guard flushSlots.isEmpty, r.op != .flush || tokens.isEmpty else { throw UFSError.busy }
     if r.op == .discard {
       // The UNMAP parameter list is private; a discard never maps client DMA.
       guard r.blocks <= UInt64(maxDiscardBlocks), r.blocks <= UInt32.max else {
         throw UFSError.configuration
       }
       let unmap = unmapPayload(lba: r.lba, blocks: UInt32(r.blocks))
-      try transfer.submitControl(lun: lun, cdb: unmap.cdb, dataOut: unmap.list)
-      token = r.id
+      let slot = try transfer.submitControl(lun: lun, cdb: unmap.cdb, dataOut: unmap.list)
+      tokens[slot] = r.id
       return
     }
     if r.op == .zero {
@@ -373,11 +385,11 @@ public final class UFSController {
       guard r.blocks <= UInt64(maxZeroBlocks), r.blocks <= UInt32.max else {
         throw UFSError.configuration
       }
-      try transfer.submit(
+      let slot = try transfer.submit(
         scsiRequest(
           lun: lun, cdb: writeSameZeroCommand(lba: r.lba, blocks: UInt32(r.blocks))),
         expect: 0x21)
-      token = r.id
+      tokens[slot] = r.id
       return
     }
     let bytes = r.blocks.multipliedReportingOverflow(by: UInt64(limits.blockBytes))
@@ -401,19 +413,21 @@ public final class UFSController {
         spans.withUnsafeBufferPointer({ limits.checkVectors(r, snapshot: $0, validate: allows) })
       else { throw UFSError.configuration }
     }
-    try transfer.submit(
+    let slot = try transfer.submit(
       scsiRequest(lun: lun, cdb: cdb, bytes: UInt32(bytes.partialValue), read: r.op == .read),
       expect: 0x21, spans: spans)
-    token = r.id
+    tokens[slot] = r.id
+    if r.op == .flush { flushSlots.insert(slot) }
   }
   public func poll() throws -> BlockCompletion? {
-    guard let id = token, let r = try transfer.poll() else { return nil }
-    self.token = nil
-    let ok = exactSCSISuccess(r)
+    guard let answer = try transfer.poll() else { return nil }
+    guard let id = tokens.removeValue(forKey: answer.slot) else { throw UFSError.malformed }
+    flushSlots.remove(answer.slot)
+    let ok = exactSCSISuccess(answer.response)
     return BlockCompletion(id: id, epoch: epoch, queue: 0, status: ok ? .ok : .media)
   }
   public func stop() throws {
-    guard token == nil else { throw UFSError.busy }
+    guard tokens.isEmpty else { throw UFSError.busy }
     try transfer.stop()
   }
 }

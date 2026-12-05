@@ -295,6 +295,7 @@ private func placeFixtureOnSoC(
               memoryBanks: bankBuffer,
               reservations: reservationBuffer,
               pinned: pinnedBuffer,
+              pageSize: p,
               cuts: cutBuffer,
               entropyWord: {
                 defer { wordIndex += 1 }

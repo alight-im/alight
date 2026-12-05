@@ -76,6 +76,61 @@ public enum HostedRemovableServerMount: ~Copyable {
   }
 }
 
+/// The server halves of one fresh A.4 ring pair allocated by a launcher for
+/// one removable volume. The launcher moves both halves into the server it
+/// starts; a volume whose allocation fails is reported before either half is
+/// attached to a malformed or unchosen mount.
+public struct HostedRemovableRingEndpoints: ~Copyable {
+  public var requests: RingEndpoint
+  public var replies: RingEndpoint
+
+  public init(requests: consuming RingEndpoint, replies: consuming RingEndpoint) {
+    self.requests = requests
+    self.replies = replies
+  }
+}
+
+public enum HostedRemovableLaunchFailureReason: Equatable {
+  /// The boot-signature probe named a format whose authoritative constructor
+  /// refused the bytes. No server or ring endpoint was created for it.
+  case invalidVolume
+  /// The launcher could not allocate a fresh ring pair for this volume.
+  case endpointsUnavailable
+  /// The composition supplied the forbidden zero mount epoch.
+  case invalidEpoch
+  /// The composition's start hook declined the fully constructed server. The
+  /// server was destroyed with its endpoints rather than left half-launched.
+  case startRefused
+}
+
+/// One volume the batch launcher did not start. Volumes unsupported or absent
+/// after the partition scan are not failures: they were never mountable
+/// candidates. Every entry here names a candidate that was mountable enough
+/// to consider or the exact stage at which launching it was refused.
+public struct HostedRemovableLaunchFailure: Equatable {
+  public let volume: HostedRemovableVolume
+  public let reason: HostedRemovableLaunchFailureReason
+
+  public init(volume: HostedRemovableVolume, reason: HostedRemovableLaunchFailureReason) {
+    self.volume = volume
+    self.reason = reason
+  }
+}
+
+/// The exact outcome of one batch launch. `started` counts only volumes whose
+/// start hook accepted ownership of the constructed server.
+public struct HostedRemovableLaunchReport: Equatable {
+  public let candidates: Int
+  public let started: Int
+  public let failures: [HostedRemovableLaunchFailure]
+
+  public init(candidates: Int, started: Int, failures: [HostedRemovableLaunchFailure]) {
+    self.candidates = candidates
+    self.started = started
+    self.failures = failures
+  }
+}
+
 private enum HostedRemovableMountedVolume {
   case fat(FatFileSystem<HostedRemovableMedium>)
   case exFat(ExFatFileSystem<HostedRemovableMedium>)
@@ -176,5 +231,66 @@ extension HostedRemovableServer {
         fatClock: fatClock, exFatClock: exFatClock)
     else { return nil }
     return serve(prepared, epoch: epoch, requests: requests, replies: replies)
+  }
+
+  /// Scan one removable image once and construct a server for every probed
+  /// volume in disk order. This is the hosted launch boundary for a disk with
+  /// several mountable partitions: `endpoints` allocates a fresh server-side
+  /// ring pair for one exact volume and `start` takes ownership of the fully
+  /// constructed server, ordinarily by moving it into that volume's server
+  /// process or worker. File-system validation happens before ring allocation,
+  /// so a malformed candidate never consumes or half-attaches composition
+  /// endpoints. One volume's failure does not suppress later volumes, and the
+  /// report names every candidate that did not start; nil means the partition
+  /// scan itself had no authoritative map.
+  ///
+  /// The composition chooses each mount epoch. Zero is never valid. `start`
+  /// consumes its server whether it accepts it or not: returning false cannot
+  /// leave a live server behind outside the composition's ownership.
+  public static func mountEach(
+    device: HostedBlockDevice,
+    readOnly: Bool = false,
+    fatClock: @escaping () -> FatStamp = { .epoch },
+    exFatClock: @escaping () -> ExFatStamp = { .epoch },
+    epoch: (HostedRemovableVolume) -> UInt64,
+    endpoints: (HostedRemovableVolume) -> HostedRemovableRingEndpoints?,
+    start: (HostedRemovableVolume, consuming HostedRemovableServerMount) -> Bool
+  ) -> HostedRemovableLaunchReport? {
+    guard let scanned = scan(device: device) else { return nil }
+    let mountReadOnly = readOnly || device.readOnly
+    var started = 0
+    var failures: [HostedRemovableLaunchFailure] = []
+    for volume in scanned.volumes {
+      guard let prepared = prepare(
+        volume, media: scanned.media, readOnly: mountReadOnly,
+        fatClock: fatClock, exFatClock: exFatClock)
+      else {
+        failures.append(HostedRemovableLaunchFailure(volume: volume, reason: .invalidVolume))
+        continue
+      }
+      let serverEpoch = epoch(volume)
+      guard serverEpoch != 0 else {
+        failures.append(HostedRemovableLaunchFailure(volume: volume, reason: .invalidEpoch))
+        continue
+      }
+      guard let ringEndpoints = endpoints(volume) else {
+        failures.append(HostedRemovableLaunchFailure(volume: volume, reason: .endpointsUnavailable))
+        continue
+      }
+      guard let mounted = serve(
+        prepared, epoch: serverEpoch,
+        requests: ringEndpoints.requests, replies: ringEndpoints.replies)
+      else {
+        failures.append(HostedRemovableLaunchFailure(volume: volume, reason: .invalidVolume))
+        continue
+      }
+      if start(volume, mounted) {
+        started += 1
+      } else {
+        failures.append(HostedRemovableLaunchFailure(volume: volume, reason: .startRefused))
+      }
+    }
+    return HostedRemovableLaunchReport(
+      candidates: scanned.volumes.count, started: started, failures: failures)
   }
 }

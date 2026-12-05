@@ -236,21 +236,28 @@ public final class SimulatedCP210x: SimulatedSerialBridge {
 /// this model answers.
 public final class SimulatedFTDI: SimulatedSerialBridge {
   public let highSpeed: Bool
+  /// Whether the chip is the original FT8U232AM: no latency-timer read,
+  /// and the legacy quarter/half-step baud-rate divisor encoding.
+  public let legacyDivisors: Bool
   /// bcdDevice, by which hosts tell the chips apart.
   public var release: UInt16
   /// Errors the UART saw since it last told: bit 1 overrun, 2 parity,
   /// 3 framing, 4 break.
   public var lineErrors: UInt8 = 0 { didSet { if lineErrors != 0 { statusOwed = true } } }
   public private(set) var flowControl: UInt16 = 0
+  /// Every baud-rate request as it arrived, so tests can compare the
+  /// divisor encodings rather than only the rates they approximately make.
+  public private(set) var baudRequests: [(value: UInt16, index: UInt16)] = []
   public private(set) var resets232 = 0
   private var statusOwed = false
   private let packet: Int
 
   public init(
     highSpeed: Bool = false, product requestedProduct: UInt16? = nil,
-    release requestedRelease: UInt16? = nil
+    release requestedRelease: UInt16? = nil, legacyDivisors: Bool = false
   ) {
     self.highSpeed = highSpeed
+    self.legacyDivisors = legacyDivisors
     release = requestedRelease ?? (highSpeed ? 0x0900 : 0x0600)
     packet = highSpeed ? 512 : 64
     super.init(
@@ -290,8 +297,13 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
     // generation: its one channel, 1, is the low byte of every request's
     // index. The chips before channels are asked at index 0, except the
     // baud rate request whose index is the divisor's high bits.
-    guard setup.requestType == 0x40 else {
+    guard setup.requestType == 0x40 || setup.requestType == 0xc0 else {
       noteProtocolError("a request that is not a vendor request to the device")
+      return .stall
+    }
+    let input = setup.requestType == 0xc0
+    guard !input || setup.request == 0x0a else {
+      noteProtocolError("a vendor request in the wrong direction")
       return .stall
     }
     if setup.request != 3, setup.index & 0xff != (highSpeed ? 1 : 0) {
@@ -324,6 +336,28 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
       flowControl = setup.index & 0xff00
       return .ack
     case 3:  // Baud rate (AN232B-05)
+      baudRequests.append((setup.value, setup.index))
+      if legacyDivisors {
+        // The original chip's divisor is the whole request value; its
+        // index carries nothing. Its fraction bits are not the later
+        // eighths encoding: both set is +1/8, bit 15 alone +1/4 and bit
+        // 14 +1/2; zero is the divisor-one special case.
+        guard setup.index == 0 else {
+          noteProtocolError("a legacy divisor with index bits the chip does not have")
+          return .stall
+        }
+        let divisor = UInt32(setup.value)
+        let whole = divisor & 0x3fff
+        let fraction: UInt32 = divisor & 0xc000 == 0xc000 ? 1 : divisor & 0x4000 != 0 ? 4
+          : divisor & 0x8000 != 0 ? 2 : 0
+        let scaled = divisor == 0 ? 8 : whole * 8 + fraction
+        guard scaled >= 8 else {
+          noteProtocolError("a divisor faster than the chip's clock")
+          return .stall
+        }
+        line.bitsPerSecond = 24_000_000 / scaled
+        return .ack
+      }
       let high = highSpeed ? UInt32(setup.index >> 8) : UInt32(setup.index)
       guard high & ~(highSpeed ? 0b11 : 0b1) == 0 else {
         noteProtocolError("a divisor with bits the chip does not have")
@@ -355,8 +389,11 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
       line.parity = UInt8(parity)
       line.stopHalves = UInt8(stop) + 2
       return .ack
-    case 9:  // Latency timer
+    case 9 where !input:  // Set latency timer
       return .ack
+    case 0x0a where input:  // Get latency timer: after the original chip.
+      guard !legacyDivisors else { return .stall }
+      return .data([16])
     default:
       noteProtocolError("request \(setup.request), which this model of the chip does not have")
       return .stall

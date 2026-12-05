@@ -28,6 +28,13 @@ public enum UsbSerialDialect: Equatable, Sendable {
   /// single-port chips have no channels and take the divisor's bit 16 in the
   /// index's low bits.
   case ftdi(highSpeed: Bool, channelled: Bool)
+  /// The original FT8U232AM, whose divisor uses quarter- and half-step
+  /// rounding rather than the later chips' eighths encoding.
+  case ftdi8u232am
+  /// A release-2.00 chip with no serial-number string. That descriptor is
+  /// either an FT8U232AM or an FT232B whose release number is corrupted;
+  /// only its latency-timer answer tells them apart before bring-up.
+  case ftdi8u232amOrB
   /// WCH CH340 and CH341 in serial mode.
   case ch34x
   /// Prolific PL2303-family single-port chips. The releases differ in
@@ -96,7 +103,8 @@ public struct UsbSerialBridge: Equatable, Sendable {
     UsbSerialBridge(vendor: 0x10c4, product: 0xea60, family: .cp210x),  // CP2102, CP2104
     UsbSerialBridge(vendor: 0x10c4, product: 0xea70, family: .cp210x),  // CP2105
     UsbSerialBridge(vendor: 0x10c4, product: 0xea71, family: .cp210x),  // CP2108
-    UsbSerialBridge(vendor: 0x0403, product: 0x6001, family: .ftdi),  // FT232B, FT232R
+    UsbSerialBridge(vendor: 0x0403, product: 0x6001, family: .ftdi),  // FT8U232AM, FT232B, FT232R
+    UsbSerialBridge(vendor: 0x0403, product: 0x6006, family: .ftdi),  // FT8U232AM, alternate identity
     UsbSerialBridge(vendor: 0x0403, product: 0x6010, family: .ftdi),  // FT2232C, FT2232H
     UsbSerialBridge(vendor: 0x0403, product: 0x6011, family: .ftdi),  // FT4232H
     UsbSerialBridge(vendor: 0x0403, product: 0x6014, family: .ftdi),  // FT232H
@@ -168,6 +176,13 @@ public struct UsbSerialBridge: Equatable, Sendable {
       // shares at its one channel, is what the request encodings below
       // follow.
       switch device.deviceVersion {
+      case 0x0200:
+        // Release 2.00 is the FT8U232AM. Some FT232B chips without a
+        // serial-number string report it as well; the latency-timer probe
+        // at bring-up separates those from the legacy chip. The alternate
+        // product identity belongs only to the legacy chip.
+        if device.product == 0x6006 || device.serialNumberIndex != 0 { return .ftdi8u232am }
+        return .ftdi8u232amOrB
       case 0x0400, 0x0600, 0x1000: return .ftdi(highSpeed: false, channelled: false)
       case 0x0500: return .ftdi(highSpeed: false, channelled: true)  // FT2232C
       case 0x0700, 0x0800: return .ftdi(highSpeed: true, channelled: true)  // FT2232H, FT4232H
@@ -217,7 +232,11 @@ extension UsbSerialFunction {
       input.maxPacketBytes > 0, output.maxPacketBytes > 0
     else { return nil }
     // An FTDI packet is two status bytes and then data.
-    if case .ftdi = dialect, input.maxPacketBytes <= 2 { return nil }
+    switch dialect {
+    case .ftdi, .ftdi8u232am, .ftdi8u232amOrB:
+      if input.maxPacketBytes <= 2 { return nil }
+    default: break
+    }
     self.init(
       dialect: dialect, controlInterface: setting.number, dataInterface: setting.number,
       dataSetting: 0,
@@ -254,13 +273,17 @@ extension UsbSerialFunction {
       // IFC_ENABLE.
       return [UsbSerialControl(requestType: 0x41, request: 0x00, value: 1, index: port)] + line
         + lineRequests([])
-    case .ftdi:
+    case .ftdi, .ftdi8u232am:
       // Reset, then no flow control. Both name the port's channel on the
       // generations that have channels.
       let channel = ftdiChannel ?? 0
       return [UsbSerialControl(requestType: 0x40, request: 0, value: 0, index: channel)] + line + [
         UsbSerialControl(requestType: 0x40, request: 2, value: 0, index: channel)
       ] + lineRequests([])
+    case .ftdi8u232amOrB:
+      // The latency-timer probe resolves this ambiguous release before
+      // any line request is made.
+      return nil
     case .ch34x:
       // The chip's version, which starts it listening, then serial mode.
       return [
@@ -298,10 +321,35 @@ extension UsbSerialFunction {
     return port + 1
   }
 
+  /// Whether packets from the device start with FTDI's two status bytes.
+  var usesFTDIStatusBytes: Bool {
+    switch dialect {
+    case .ftdi, .ftdi8u232am, .ftdi8u232amOrB: return true
+    default: return false
+    }
+  }
+
   /// The requests that set `coding`; nil when the chip has no such line.
   func codingRequests(_ coding: SerialLineCoding) -> [UsbSerialControl]? {
     guard coding.isValid else { return nil }
     let rate = coding.bitsPerSecond
+    func ftdiRequests(_ divisor: UInt32, channelled: Bool) -> [UsbSerialControl] {
+      // The chips before channels take the divisor's bit 16 in the
+      // index's low bits. On the channelled generations the low byte is
+      // the port's channel and bits 16 and up of the divisor move to the
+      // index's high byte.
+      let channel = ftdiChannel ?? 0
+      let index = channelled
+        ? UInt16(divisor >> 16) << 8 | channel : UInt16(divisor >> 16)
+      return [
+        UsbSerialControl(
+          requestType: 0x40, request: 3, value: UInt16(divisor & 0xffff), index: index),
+        UsbSerialControl(
+          requestType: 0x40, request: 4,
+          value: UInt16(coding.dataBits) | UInt16(coding.parity.rawValue) << 8
+            | UInt16(coding.stopBits.rawValue) << 11, index: channel),
+      ]
+    }
     switch dialect {
     case .acm:
       return [
@@ -333,21 +381,14 @@ extension UsbSerialFunction {
       guard coding.dataBits >= 7,
         let divisor = Self.ftdiDivisor(bitsPerSecond: rate, highSpeed: highSpeed)
       else { return nil }
-      // The chips before channels take the divisor's bit 16 in the
-      // index's low bits. On the channelled generations the low byte is
-      // the port's channel and bits 16 and up of the divisor move to the
-      // index's high byte.
-      let channel = ftdiChannel ?? 0
-      let index = channelled
-        ? UInt16(divisor >> 16) << 8 | channel : UInt16(divisor >> 16)
-      return [
-        UsbSerialControl(
-          requestType: 0x40, request: 3, value: UInt16(divisor & 0xffff), index: index),
-        UsbSerialControl(
-          requestType: 0x40, request: 4,
-          value: UInt16(coding.dataBits) | UInt16(coding.parity.rawValue) << 8
-            | UInt16(coding.stopBits.rawValue) << 11, index: channel),
-      ]
+      return ftdiRequests(divisor, channelled: channelled)
+    case .ftdi8u232am:
+      guard coding.dataBits >= 7,
+        let divisor = Self.ftdi8u232amDivisor(bitsPerSecond: rate)
+      else { return nil }
+      return ftdiRequests(divisor, channelled: false)
+    case .ftdi8u232amOrB:
+      return nil
     case .ch34x:
       guard coding.stopBits != .onePointFive,
         let divisor = Self.ch34xDivisor(bitsPerSecond: rate)
@@ -389,7 +430,7 @@ extension UsbSerialFunction {
     case .cp210x:
       // SET_MHS: the levels, and above them which of the two to change.
       return [UsbSerialControl(requestType: 0x41, request: 0x07, value: 0x0300 | bits, index: port)]
-    case .ftdi:
+    case .ftdi, .ftdi8u232am, .ftdi8u232amOrB:
       return [
         UsbSerialControl(
           requestType: 0x40, request: 1, value: 0x0300 | bits, index: ftdiChannel ?? 0)
@@ -412,6 +453,26 @@ extension UsbSerialFunction {
     let wanted = UInt64(wanted)
     let apart = actual > wanted ? actual - wanted : wanted - actual
     return apart * 1000 <= wanted * rateTolerance
+  }
+
+  /// The divisor an FT8U232AM is given for a rate: its fraction encoding
+  /// has +1/8 only for an exact eighth, +1/4 below a half and +1/2 at or
+  /// above one, with a remainder of 7/8 rounded up to the next whole
+  /// divisor. Nil when no divisor comes close enough.
+  static func ftdi8u232amDivisor(bitsPerSecond rate: UInt32) -> UInt32? {
+    guard rate > 0 else { return nil }
+    var scaled = (24_000_000 + UInt64(rate) / 2) / UInt64(rate)
+    if scaled < 8 { scaled = 8 }
+    if scaled & 7 == 7 { scaled += 1 }
+    let whole = scaled >> 3, remainder = scaled & 7
+    guard whole <= 0x3fff else { return nil }
+    let fraction: UInt64 = remainder == 1 ? 1 : remainder >= 4 ? 4 : remainder != 0 ? 2 : 0
+    let encoded = UInt32(whole)
+      | (fraction == 1 ? 0xc000 : fraction == 4 ? 0x4000 : fraction == 2 ? 0x8000 : 0)
+    let divisor = scaled == 8 ? 0 : encoded
+    let actualScaled = whole * 8 + fraction
+    guard actualScaled != 0, close(24_000_000 / actualScaled, to: rate) else { return nil }
+    return divisor
   }
 
   /// The divisor an FTDI chip is given for a rate, as its baud rate

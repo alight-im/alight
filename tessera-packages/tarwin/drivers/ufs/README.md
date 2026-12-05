@@ -10,9 +10,21 @@ selected unit descriptor against SCSI
 READ CAPACITY(16). It rejects a disabled or empty LU, protection information,
 disagreeing capacities and block sizes outside 512–4096 bytes.
 
-One polled hardware slot serves one A.4 queue. READ/WRITE(10) or (16) is chosen
-by LBA and length. MODE SENSE(10) determines FUA support and augments the unit's
-write protection. FUA sets the SCSI write command's FUA bit; flush uses
+One A.4 queue is served by the controller's legacy transfer-request slots.
+The composition supplies one private 4 KiB command page for each slot it
+wants to use, up to the smaller of 32 and the CAP slot count; with only the
+original one command page it remains a one-slot controller. Every request's
+task tag is its slot number, as legacy slot-mode hardware requires. Slots
+carry independent descriptors and complete independently, so ordinary reads,
+writes, discards and zeroing commands may be outstanding together and their
+completions are keyed by request identifier rather than submission order. A
+nonzero logical-unit queue depth narrower than the slot count narrows the
+usable slots. SCSI simple tasks provide no durability ordering between those parallel
+commands, so flush is conservative and exact: SYNCHRONIZE CACHE(10) is
+admitted only when every earlier command has been polled complete, and no
+later command is admitted until that flush completes. READ/WRITE(10) or (16)
+is chosen by LBA and length. MODE SENSE(10) determines FUA support and
+augments the unit's write protection. FUA sets the SCSI write command's FUA bit; flush uses
 SYNCHRONIZE CACHE(10) with IMMED clear. Discard is advertised only when READ
 CAPACITY(16) reports LBPME and the INQUIRY Block Limits VPD page (0xB0)
 reports nonzero UNMAP maxima; an INQUIRY the target does not implement
@@ -36,15 +48,17 @@ of up to 256 KiB fit in the private PRD table. Epoch, range, directional grants
 and exact byte count are checked before ringing the doorbell. A residual
 transfer cannot produce a successful block completion.
 
-The caller supplies two distinct, pinned 4 KiB DMA pages and the mapped BAR.
-It must serialize calls, prevent physical aliases of the private pages and
-hold every grant until completion or a positive controller reset and domain
-drain. A normal discovery or command rejection stops the idle controller before
-returning. If ownership is uncertain (malformed reply, fault, timeout or failed
+The caller supplies distinct, pinned 4 KiB DMA pages — one transfer-list
+page and one command page per legacy slot the composition uses — and the
+mapped BAR. It must serialize calls, prevent physical aliases of the
+private pages and hold every grant until completion or a positive
+controller reset and domain drain. A normal discovery or command rejection
+stops the idle controller before returning.
+If ownership is uncertain (malformed reply, fault, timeout or failed
 stop), startup throws `UFSStartupQuarantine`: retain the controller and its
 grants for platform recovery, not immediate reuse.
 A malformed reply, device failure or timeout does not release active grants.
-Stop is refused until the pending block completion has been polled.
+Stop is refused until every pending block completion has been polled.
 MCQ, inline crypto, native driver launch, interrupt delivery, PHY power
 management and recovery after a fatal fault are not implemented here.
 
@@ -54,16 +68,19 @@ Run `swift test` here. The QEMU check runs on macOS:
 swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(command -v qemu-system-x86_64)" --ufs
 ```
 
-The host-side driver discovers two LUs on q35, selects one and checks its geometry. The fixture
-tests ordinary and FUA writes through three DMA segments, flush, readback,
-guard bytes and four client port completions. After shutdown it compares the
-entire backing file and the untouched second disk.
+The host-side driver discovers two LUs on q35, selects one and checks its
+geometry. The fixture tests ordinary and FUA writes through three DMA
+segments, flush, readback, guard bytes and four client port completions. It
+then publishes independent write and FUA commands on two legacy slots before
+the first poll, checks both keyed completions and compares the entire backing
+file and the untouched second disk after shutdown.
 
 Replace `--ufs` with `--ufs-vtd` for q35's VT-d model. Before enabling bus
 mastering, the harness binds the UFS requester from PCI enumeration to a
 private domain identified through firmware DMAR. The controller uses
-non-identity addresses for its two queue pages; data pages have directional
-permissions for one command only. All three data mappings are drained before
-the client gets its completion. The read reuses the write IOVAs with different
-frames and verifies the retired frames stay untouched. ATS is off. Neither
-mode boots Tarwin, simulates power loss or tests a physical flash controller.
+non-identity addresses for its transfer-list and two command pages; data
+pages have directional permissions for one command only. Every data mapping
+is drained before its DMA ownership is released. The read reuses the write
+IOVAs with different frames and verifies the retired frames stay untouched.
+ATS is off. Neither mode boots Tarwin, simulates power loss or tests a
+physical flash controller.

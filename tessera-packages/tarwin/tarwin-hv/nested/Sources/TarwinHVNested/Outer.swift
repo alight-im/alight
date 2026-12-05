@@ -69,6 +69,19 @@ private struct NestedCounterComposingHardware<H: TVISAHardware>: TVISAHardware {
   mutating func claimFileInterrupt() -> UInt32? { base.claimFileInterrupt() }
 }
 
+/// Publish one exit from a nested outer run under the same cancellation
+/// contract as the TVISA interpreter itself. The interpreter checks while it
+/// runs and when an instruction exit first forms; this final check closes the
+/// window in which the coordinator services a register-page access, reflects
+/// an inner exit or reaches a budget boundary it synthesized itself. A cancel
+/// already consumed inside the interpreter is not polled again.
+private func publishedNestedExit<H: TVISAHardware>(
+  _ exit: TVISAExit, hardware: inout H
+) -> TVISAExit {
+  guard exit != .canceled else { return exit }
+  return hardware.consumeCancelRequest() ? .canceled : exit
+}
+
 /// Runs one outer TVISA vCPU with nested virtualization enabled. The
 /// coordinator implements the two pieces of nested semantics the hardware
 /// leaves to Tarwin: system registers in the control window are ordinary
@@ -152,7 +165,9 @@ public struct NestedOuterCoordinator: Sendable {
 
   /// Runs the outer vCPU. Nested register-page operations and reflected inner
   /// exits are consumed inside the run; every other exit is reported exactly
-  /// as TVISA produces it.
+  /// as TVISA produces it. Cancellation is checked again at this wrapper's
+  /// publication boundary, so work done inside the wrapper cannot reopen a
+  /// race against the run contract.
   public func run<M: NestedPhysicalMemory & NestedByteMemory, S: NestedStageTwoSpace, H: TVISAHardware>(
     state: inout TVISAGuestState,
     stage2: S,
@@ -183,14 +198,16 @@ public struct NestedOuterCoordinator: Sendable {
           state: &state, page: page, stage2: stage2, memory: memory)
         {
         case .failure(let fault):
-          return .exit(.memoryFault(fault))
+          return .exit(publishedNestedExit(.memoryFault(fault), hardware: &hardware))
         case .success(false):
-          return .exit(exit)
+          return .exit(publishedNestedExit(exit, hardware: &hardware))
         case .success(true):
           state.skipInstruction()
           state.executed &+= 1
           remaining = remaining == 0 ? 0 : remaining - 1
-          if remaining == 0 { return .exit(.budget) }
+          if remaining == 0 {
+            return .exit(publishedNestedExit(.budget, hardware: &hardware))
+          }
           continue
         }
 
@@ -221,9 +238,13 @@ public struct NestedOuterCoordinator: Sendable {
             // fault the outer VMM must service, with no fabricated guest
             // destination register; only malformed control is a nested-entry
             // failure.
-            return .exit(.memoryFault(memoryFault(
-              fault, address: registerPageBase, operation: .read, width: 0,
-              register: 0, value: 0)))
+            return .exit(
+              publishedNestedExit(
+                .memoryFault(
+                  memoryFault(
+                    fault, address: registerPageBase, operation: .read, width: 0,
+                    register: 0, value: 0)),
+                hardware: &hardware))
           case .control:
             return .controlFailure(failure)
           }
@@ -231,7 +252,7 @@ public struct NestedOuterCoordinator: Sendable {
           return .writebackFailure(fault, exit: innerExit)
         case .exit(let innerExit, let reflection, _, let innerInstructions):
           if reflection.consumer == .outerVMM {
-            return .exit(innerExit)
+            return .exit(publishedNestedExit(innerExit, hardware: &hardware))
           }
           // A reflected exit completes the outer guest hypervisor's
           // enterGuest. The hypervisor reads the cause and the inner state
@@ -242,12 +263,14 @@ public struct NestedOuterCoordinator: Sendable {
           state.skipInstruction()
           state.executed &+= 1
           remaining = innerInstructions >= remaining ? 0 : remaining - innerInstructions
-          if remaining == 0 { return .exit(.budget) }
+          if remaining == 0 {
+            return .exit(publishedNestedExit(.budget, hardware: &hardware))
+          }
           continue
         }
 
       default:
-        return .exit(exit)
+        return .exit(publishedNestedExit(exit, hardware: &hardware))
       }
     }
   }
