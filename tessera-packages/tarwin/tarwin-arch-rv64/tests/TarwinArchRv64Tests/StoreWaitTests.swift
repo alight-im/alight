@@ -21,10 +21,17 @@ import TarwinArchRv64
   #expect(!rv64StoreWaitBlockValid(UInt64.max, sv57: false))
 }
 
-@Test func storeWaitEncodingMatchesTheAssemblyContract() {
-  #expect(Rv64StoreWaitTimeout.shortTimeout.rawValue == 0)
-  #expect(Rv64StoreWaitTimeout.noTimeout.rawValue == 1)
-  #expect(Rv64StoreWaitOutcome.refused.rawValue == 0)
-  #expect(Rv64StoreWaitOutcome.signalled.rawValue == 1)
-  #expect(Rv64StoreWaitOutcome.woke.rawValue == 2)
+@Test func idleWakeWordRefusalIsNonMutating() {
+  let storage = UnsafeMutableRawPointer.allocate(byteCount: 128, alignment: 64)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0xa5, count: 128)
+
+  // Hosted memory is in the user/low half rather than an rv64 kernel-half
+  // reservation block. Rejection must happen before the initializer's zeroing
+  // so a failed publication cannot destroy caller memory.
+  #expect(unsafe Rv64IdleWakeWord(storage: storage, bytes: 128) == nil)
+  #expect(unsafe Rv64IdleWakeWord(storage: storage, bytes: Rv64IdleWakeWord.blockBytes - 1) == nil)
+  for offset in 0..<128 {
+    #expect(storage.load(fromByteOffset: offset, as: UInt8.self) == 0xa5)
+  }
 }

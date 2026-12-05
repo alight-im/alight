@@ -170,22 +170,19 @@ final class BootStartupObjectBenchmarkTests: XCTestCase {
     let storage = ObjectDirectoryStorage(count: capacity)
     defer { storage.destroy() }
     var directory = storage.makeDirectory()
-    let koids = UnsafeMutablePointer<KoidSource>.allocate(capacity: 1)
-    koids.initialize(to: KoidSource())
+    let koids = KoidSource()
     let headers = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: capacity)
     for index in 0..<capacity {
       (headers + index).initialize(
         to: ObjectHeader(
-          source: koids.pointee, ownerJob: 1, kind: TarwinKind.port, maximumRights: 15)!)
+          source: koids, ownerJob: 1, kind: TarwinKind.port, maximumRights: 15)!)
     }
     defer {
       for index in 0..<capacity {
         XCTAssertEqual((headers + index).pointee.release(), .destroy)
+        _ = (headers + index).move()
       }
-      headers.deinitialize(count: capacity)
       headers.deallocate()
-      koids.deinitialize()
-      koids.deallocate()
     }
 
     for index in 0..<preload {

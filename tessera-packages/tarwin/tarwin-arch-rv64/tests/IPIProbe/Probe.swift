@@ -84,7 +84,13 @@ func count(_ which: Word) { _ = unsafe word(which).pointee.wrappingAddSeqCst(1) 
 
 // The reservation line both harts use for the Zawrs evidence. Boot.S
 // reserves the whole aligned 64-byte block and nothing else uses it.
-func wakeWord() -> UInt64 { wakeWordAddress() }
+func wakeWord(zeroing: Bool = false) -> Rv64IdleWakeWord? {
+  guard let storage = UnsafeMutableRawPointer(bitPattern: UInt(wakeWordAddress()))
+  else { return nil }
+  return zeroing
+    ? unsafe Rv64IdleWakeWord(storage: storage, bytes: Rv64IdleWakeWord.blockBytes)
+    : unsafe Rv64IdleWakeWord(existing: storage, bytes: Rv64IdleWakeWord.blockBytes)
+}
 
 // Invariant: Boot.S reserves 64 zeroed 64-byte-aligned bytes at
 // `probe_queue`, initialized as hart 1's queue by hart 0 before hart 1
@@ -282,10 +288,11 @@ func hold<Mask: KernelInterruptMask>(_ lock: borrowing InterruptMaskingSpinLock<
 func waitForStoreWake() {
   let token = rv64MaskInterrupts()
   write(.holding, 1)
-  guard let expected = rv64LoadStoreWaitWord(wakeWord()) else { fail(0x94) }
+  guard let word = wakeWord() else { fail(0x94) }
+  let expected = word.load()
   write(.waitReady, 1)
   while true {
-    switch rv64WaitForStore(address: wakeWord(), expected: expected) {
+    switch word.wait(expected: expected) {
     case .refused:
       fail(0x95)
     case .signalled:
@@ -295,7 +302,7 @@ func waitForStoreWake() {
       write(.command, 0)
       return
     case .woke:
-      guard let generation = rv64LoadStoreWaitWord(wakeWord()) else { fail(0x96) }
+      let generation = word.load()
       if generation != expected {
         write(.waitOutcome, 1)
         write(.holding, 0)
@@ -367,6 +374,9 @@ func main() -> UInt64 {
   // Firmware reports the hart stopped once it has parked it.
   guard spinUntil(patience, { rvHartIsStopped(1) }) else { return 0x31 }
   guard !rvHartIsStopped(0), rvHartStatus(2) == nil else { return 0x32 }
+  // Initialize the idle wake word once before either hart can wait on it.
+  // Hart 1 adopts the layout proof without rezeroing it.
+  guard let word = wakeWord(zeroing: true) else { return 0x37 }
   guard
     startStoppedRvHart(
       1, bootHart: 0, physicalEntry: physical(secondaryEntryAddress()),
@@ -437,18 +447,17 @@ func main() -> UInt64 {
   // completion is evidence that the signalling store became visible through
   // the exact Zawrs protocol rather than a claim that the architecture can
   // never wake spuriously.
-  guard let initialGeneration = rv64LoadStoreWaitWord(wakeWord()) else { return 0x94 }
+  let initialGeneration = word.load()
   write(.waitReady, 0)
   write(.waitOutcome, 0)
   write(.command, 3)
   guard spinUntil(patience, { read(.waitReady) == 1 }) else { return 0x97 }
   _ = spinUntil(100_000, { false })
   guard read(.waitOutcome) == 0 else { return 0x98 }
-  guard let newGeneration = rv64SignalStoreWait(wakeWord()),
-    newGeneration == initialGeneration &+ 1
-  else { return 0x99 }
+  let newGeneration = word.signal()
+  guard newGeneration == initialGeneration &+ 1 else { return 0x99 }
   guard spinUntil(patience, { read(.waitOutcome) == 1 }) else { return 0x9a }
-  guard rv64LoadStoreWaitWord(wakeWord()) == newGeneration else { return 0x9b }
+  guard word.load() == newGeneration else { return 0x9b }
   guard spinUntil(patience, { read(.command) == 0 }) else { return 0x9c }
 
   // 6. Stop goes through the mask that holds a reschedule back, to the hart

@@ -512,6 +512,60 @@ final class ServerVolumeCallTests: XCTestCase {
     XCTAssertNotEqual(refusal(&c, TarwinCall.fileClone, [readOnly, source]), 0)
   }
 
+  func testServerFileSizeLimitIsPreflightedBeforeAnyPrefix() throws {
+    let host = CallHost()
+    let server = host.serve(fileSizeLimit: 8)
+    server.add(1, "note", bytes: "abc")
+    server.add(1, "big", bytes: "123456789")
+    server.add(1, "copy", bytes: "x")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let mode = TrfsOpenMode.read | TrfsOpenMode.write
+    let noteCompletion = open(&c, lookup(&c, root, "note").result0, mode: mode)
+    XCTAssertEqual(noteCompletion.error, 0)
+    let note = noteCompletion.result0
+
+    // Two scatter buffers are one positional range. The first four bytes fit
+    // below the ceiling and the second five cross it, so nothing of the
+    // first buffer may be published before the failure.
+    let firstBytes = Array("1234".utf8), secondBytes = Array("56789".utf8)
+    let first = c.put(firstBytes, at: 4096)
+    let second = c.put(secondBytes, at: 8192)
+    let list = c.put(words([first, 4, second, 5]), at: 2048)
+    let writesBefore = server.seen.filter { $0.op == .write }.count
+    let crossed = c.submit(TarwinCall.fileWrite, [note, 0, list, 2])
+    XCTAssertEqual(crossed.error, 6)
+    XCTAssertEqual(crossed.result0, 0)
+    XCTAssertEqual(server.text("note"), "abc")
+    XCTAssertEqual(server.seen.filter { $0.op == .write }.count, writesBefore)
+
+    // Append checks the serialized end of the file, not merely the explicit
+    // offset form: four more bytes reach the ceiling exactly and are written,
+    // while one byte past it produces no write request at all.
+    XCTAssertEqual(write(&c, note, Array("d".utf8), at: .max).error, 0)
+    XCTAssertEqual(server.text("note"), "abcd")
+    XCTAssertEqual(write(&c, note, Array("efgh".utf8), at: .max).error, 0)
+    XCTAssertEqual(server.text("note"), "abcdefgh")
+    let appendsBefore = server.seen.filter { $0.op == .write }.count
+    let append = write(&c, note, Array("i".utf8), at: .max)
+    XCTAssertEqual(append.error, 6)
+    XCTAssertEqual(append.result0, 0)
+    XCTAssertEqual(server.text("note"), "abcdefgh")
+    XCTAssertEqual(server.seen.filter { $0.op == .write }.count, appendsBefore)
+
+    // Resize, allocation and clone are the same hard ceiling before the wire.
+    XCTAssertEqual(c.submit(TarwinCall.fileResize, [note, 9]).error, 6)
+    XCTAssertEqual(c.submit(TarwinCall.fileAllocate, [note, 0, 9, 0]).error, 6)
+    XCTAssertFalse(server.seen.contains { $0.op == .setAttributes })
+    XCTAssertFalse(server.seen.contains { $0.op == .allocate })
+
+    let copy = open(&c, lookup(&c, root, "copy").result0, mode: mode).result0
+    let big = open(&c, lookup(&c, root, "big").result0, mode: TrfsOpenMode.read).result0
+    XCTAssertEqual(c.submit(TarwinCall.fileClone, [copy, big]).error, 6)
+    XCTAssertEqual(server.text("copy"), "x")
+    XCTAssertFalse(server.seen.contains { $0.op == .clone })
+  }
+
   func testTheTwoKindsOfVolumeDoNotMix() throws {
     let host = CallHost()
     let server = host.serve()

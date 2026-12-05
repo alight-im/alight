@@ -108,11 +108,66 @@ private struct InspectRun {
 
 @Test func corruptedImageIsNoInspection() {
   let run = InspectRun()
+  guard let inspection = run.open(run.image) else {
+    Issue.record("no validated dump")
+    return
+  }
   var image = run.image
-  // One payload byte flipped anywhere in the image fails the whole dump.
-  let last = image.count - 1
-  image[last] ^= 0xff
+  // One payload byte flipped anywhere in the committed image fails the whole
+  // dump. Blocks after the committed image are not its bytes.
+  let firstPayload = Int(inspection.header.payloadBlock * run.blockBytes)
+  image[firstPayload] ^= 0xff
   #expect(run.open(image) == nil)
+}
+
+@Test func streamingValidationProvesTheSameDumpAndItsExactLength() {
+  let run = InspectRun()
+  guard let inspection = run.open(run.image) else {
+    Issue.record("no validated dump")
+    return
+  }
+  let evidence = validateKernelDumpEvidence(capacity: UInt64(run.image.count)) {
+    $0 < UInt64(run.image.count) ? run.image[Int($0)] : nil
+  }
+  #expect(evidence?.header.context == inspection.header.context)
+  #expect(evidence?.header.blockBytes == inspection.header.blockBytes)
+  #expect(evidence?.header.extentCount == inspection.header.extentCount)
+  #expect(evidence?.header.payloadBytes == inspection.header.payloadBytes)
+  let payloadBlocks = (inspection.header.payloadBytes + run.blockBytes - 1) / run.blockBytes
+  let exactBytes = (inspection.header.payloadBlock + payloadBlocks) * run.blockBytes
+  #expect(evidence?.bytes == exactBytes)
+  #expect(exactBytes < UInt64(run.image.count))
+
+  // Bytes after the committed image are not evidence and are not exported.
+  var trailingChanged = run.image
+  trailingChanged[trailingChanged.count - 1] ^= 0xff
+  let afterTrailingChange = validateKernelDumpEvidence(
+    capacity: UInt64(trailingChanged.count)
+  ) { $0 < UInt64(trailingChanged.count) ? trailingChanged[Int($0)] : nil }
+  #expect(afterTrailingChange?.bytes == exactBytes)
+
+  // The same proof is fail-closed for a torn payload and for unreadable bytes.
+  let torn = validateKernelDumpEvidence(capacity: exactBytes - 1) {
+    $0 < exactBytes - 1 ? run.image[Int($0)] : nil
+  }
+  #expect(torn == nil)
+  let unreadable = validateKernelDumpEvidence(capacity: UInt64(run.image.count)) { _ in nil }
+  #expect(unreadable == nil)
+}
+
+@Test func streamingValidationRefusesAPayloadChange() {
+  let run = InspectRun()
+  guard let inspection = run.open(run.image) else {
+    Issue.record("no validated dump")
+    return
+  }
+  var image = run.image
+  let firstPayload = Int(inspection.header.payloadBlock * run.blockBytes)
+  image[firstPayload] ^= 0x80
+  let evidence = validateKernelDumpEvidence(capacity: UInt64(image.count)) {
+    $0 < UInt64(image.count) ? image[Int($0)] : nil
+  }
+  #expect(evidence == nil)
 }
 
 @Test func headerOnlyImageIsNoInspection() {
@@ -121,4 +176,8 @@ private struct InspectRun {
   // whole dump.
   let truncated = Array(run.image[..<Int(run.blockBytes)])
   #expect(run.open(truncated) == nil)
+  #expect(
+    validateKernelDumpEvidence(capacity: UInt64(truncated.count)) {
+      $0 < UInt64(truncated.count) ? truncated[Int($0)] : nil
+    } == nil)
 }

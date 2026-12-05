@@ -289,7 +289,9 @@ struct MemoryServerLink: FsServerLink {
 
 extension CallHost {
   /// Mount a file-system server's volume beside the TRFS volume.
-  @discardableResult func serve(stage: Int = 8192, bounce: Int = 8192) -> MemoryServer {
+  @discardableResult func serve(
+    stage: Int = 8192, bounce: Int = 8192, fileSizeLimit: UInt64 = 1 << 30
+  ) -> MemoryServer {
     func bytes(_ count: Int, _ alignment: Int = 8) -> UnsafeMutableRawBufferPointer {
       let made = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: alignment)
       made.initializeMemory(as: UInt8.self, repeating: 0)
@@ -326,7 +328,7 @@ extension CallHost {
       walk: TrfsWalkStorage(bytes: bytes(TrfsWalkStorage.byteCount))!,
       watch: FsStage(id: 3, backing: 42, offset: 0, bytes: watch)!)!
     served = KernelServerMount(
-      volume: volume,
+      volume: volume, fileSizeLimit: fileSizeLimit,
       scratch: bytes(KernelServerMount<MemoryServerLink>.scratchBytes(bounce: bounce)))!
     link.state.events = []
     links = link.state

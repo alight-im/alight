@@ -133,6 +133,10 @@ struct DumpChecksum: ~Copyable {
 
   mutating func restart() { state = 0xffff_ffff }
 
+  mutating func update(byte: UInt8) {
+    state = table[Int((state ^ UInt32(byte)) & 255)] ^ (state >> 8)
+  }
+
   mutating func update(_ bytes: UnsafeRawPointer, _ count: Int) {
     var value = state
     var index = 0
@@ -463,4 +467,141 @@ public func verifyKernelDump(
     left -= step
   }
   return checksum.value == header.payloadCrc
+}
+
+/// A committed kernel dump validated whole through a byte accessor.
+/// `bytes` is the exact committed image length: the header, table and
+/// payload blocks, without whatever unused blocks the partition may hold
+/// after them.
+public struct KernelDumpEvidence: Sendable, Equatable {
+  public let header: KernelDumpHeader
+  public let bytes: UInt64
+}
+
+/// Validate one committed dump in a byte string of at least `capacity`
+/// accessible bytes, returning its exact committed length. This is the
+/// streaming form of `readKernelDumpHeader` and `verifyKernelDump` for a
+/// caller whose evidence is a byte range rather than a block device: the
+/// header, sorted disjoint extent table, table checksum, payload size and
+/// every payload byte must prove whole before the answer is evidence. Bytes
+/// beyond the committed image do not belong to the dump and are ignored.
+public func validateKernelDumpEvidence(
+  capacity: UInt64, byte: (UInt64) -> UInt8?
+) -> KernelDumpEvidence? {
+  func word16(_ offset: UInt64) -> UInt16? {
+    var value: UInt16 = 0
+    var index: UInt64 = 0
+    while index < 2 {
+      guard let next = byte(offset + index) else { return nil }
+      value |= UInt16(next) << UInt16(index * 8)
+      index += 1
+    }
+    return value
+  }
+  func word32(_ offset: UInt64) -> UInt32? {
+    var value: UInt32 = 0
+    var index: UInt64 = 0
+    while index < 4 {
+      guard let next = byte(offset + index) else { return nil }
+      value |= UInt32(next) << UInt32(index * 8)
+      index += 1
+    }
+    return value
+  }
+  func word64(_ offset: UInt64) -> UInt64? {
+    var value: UInt64 = 0
+    var index: UInt64 = 0
+    while index < 8 {
+      guard let next = byte(offset + index) else { return nil }
+      value |= UInt64(next) << (index * 8)
+      index += 1
+    }
+    return value
+  }
+
+  guard capacity >= 512, let magic = word32(0), magic == KernelDumpLayout.magic,
+    let version = word16(4), version == KernelDumpLayout.version,
+    let state = byte(6), state == KernelDumpLayout.committed,
+    let architectureByte = byte(7),
+    let architecture = DumpArchitecture(rawValue: architectureByte),
+    let blockBytes32 = word32(8)
+  else { return nil }
+  let blockBytes = UInt64(blockBytes32)
+  guard validBlockBytes(blockBytes), blockBytes <= capacity,
+    let count32 = word32(12), let payloadBytes = word64(16),
+    let payloadCrc = word32(24), let tableCrc = word32(28),
+    let imageBase = word64(32), let directMapBase = word64(40),
+    let translationRoot = word64(48), let monotonic = word64(56),
+    let headerCrc = word32(64)
+  else { return nil }
+  let count = UInt64(count32)
+  guard count != 0, count <= KernelDumpLayout.maxExtents, payloadBytes != 0,
+    payloadBytes <= UInt64.max - blockBytes
+  else { return nil }
+
+  let tableBytes = count * KernelDumpLayout.entryBytes
+  let tableBlocks = (tableBytes + blockBytes - 1) / blockBytes
+  let payloadBlocks = (payloadBytes + blockBytes - 1) / blockBytes
+  let (usedBlocks, blockOverflow) = (1 + tableBlocks).addingReportingOverflow(payloadBlocks)
+  let (usedBytes, byteOverflow) = usedBlocks.multipliedReportingOverflow(by: blockBytes)
+  guard !blockOverflow, !byteOverflow, usedBytes <= capacity else { return nil }
+
+  var checksum = DumpChecksum()
+  var offset: UInt64 = 0
+  while offset < 64 {
+    guard let next = byte(offset) else { return nil }
+    checksum.update(byte: next)
+    offset += 1
+  }
+  guard checksum.value == headerCrc else { return nil }
+
+  checksum.restart()
+  var total: UInt64 = 0
+  var previousEnd: UInt64 = 0
+  var first = true
+  var extentIndex: UInt64 = 0
+  while extentIndex < count {
+    let at = blockBytes + extentIndex * KernelDumpLayout.entryBytes
+    var extentBase: UInt64 = 0
+    var extentBytes: UInt64 = 0
+    offset = 0
+    while offset < KernelDumpLayout.entryBytes {
+      guard let next = byte(at + offset) else { return nil }
+      checksum.update(byte: next)
+      if offset < 8 {
+        extentBase |= UInt64(next) << (offset * 8)
+      } else {
+        extentBytes |= UInt64(next) << ((offset - 8) * 8)
+      }
+      offset += 1
+    }
+    guard extentBytes != 0, extentBase <= UInt64.max - extentBytes,
+      first || extentBase >= previousEnd, extentBytes <= UInt64.max - total
+    else { return nil }
+    total += extentBytes
+    previousEnd = extentBase + extentBytes
+    first = false
+    extentIndex += 1
+  }
+  guard total == payloadBytes, checksum.value == tableCrc else { return nil }
+
+  let payloadBlock = 1 + tableBlocks
+  let payloadStart = payloadBlock * blockBytes
+  checksum.restart()
+  offset = 0
+  while offset < payloadBytes {
+    guard let next = byte(payloadStart + offset) else { return nil }
+    checksum.update(byte: next)
+    offset += 1
+  }
+  guard checksum.value == payloadCrc else { return nil }
+
+  return KernelDumpEvidence(
+    header: KernelDumpHeader(
+      context: DumpContext(
+        architecture: architecture, imageBase: imageBase, directMapBase: directMapBase,
+        translationRoot: translationRoot, monotonic: monotonic),
+      blockBytes: blockBytes, extentCount: count, payloadBytes: payloadBytes,
+      payloadBlock: payloadBlock, payloadCrc: payloadCrc, tableCrc: tableCrc),
+    bytes: usedBytes)
 }

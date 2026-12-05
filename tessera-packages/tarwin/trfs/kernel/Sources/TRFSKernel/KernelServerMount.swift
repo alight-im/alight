@@ -8,6 +8,8 @@ import TRFS
 @safe
 public struct KernelServerMount<Link: FsServerLink>: ~Copyable {
   public var volume: ServerVolume<Link>
+  /// The largest size a file on this mount may reach.
+  public let fileSizeLimit: UInt64
   let path: UnsafeMutableRawBufferPointer
   let name: UnsafeMutableRawBufferPointer
   let other: UnsafeMutableRawBufferPointer
@@ -28,7 +30,10 @@ public struct KernelServerMount<Link: FsServerLink>: ~Copyable {
   /// has access to it.
   // Invariant: The caller's promise above, taken once; every sub-range below
   // is inside the count just checked.
-  public init?(volume: consuming ServerVolume<Link>, scratch: UnsafeMutableRawBufferPointer) {
+  public init?(
+    volume: consuming ServerVolume<Link>, fileSizeLimit: UInt64,
+    scratch: UnsafeMutableRawBufferPointer
+  ) {
     let fixed = Self.pageBytes + Self.nameBytes * 2
     guard let base = scratch.baseAddress, scratch.count > fixed,
       (scratch.count - fixed) % Self.pageBytes == 0
@@ -42,5 +47,6 @@ public struct KernelServerMount<Link: FsServerLink>: ~Copyable {
     at += Self.nameBytes
     unsafe bounce = UnsafeMutableRawBufferPointer(start: base + at, count: scratch.count - at)
     self.volume = volume
+    self.fileSizeLimit = fileSizeLimit
   }
 }

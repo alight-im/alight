@@ -286,6 +286,12 @@ extension KernelFileContext {
   ) -> UInt32? {
     var at: UInt64 = 0
     let most = unsafe min(mount.bounce.count, mount.volume.transferBytes)
+    if write, offset != .max {
+      guard done <= UInt64.max - offset else { return FileCode.outOfRange }
+      let position = offset + done
+      guard length <= UInt64.max - position, position + length <= mount.fileSizeLimit
+      else { return FileCode.outOfRange }
+    }
     while at < length {
       let size = Int(min(length - at, UInt64(most)))
       let piece = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.bounce[0..<size])
@@ -295,7 +301,8 @@ extension KernelFileContext {
       if write {
         guard unsafe move(at, piece) else { return FileCode.invalidArgument }
         switch unsafe mount.volume.writeFile(
-          file: file, offset: position, bytes: UnsafeRawBufferPointer(piece))
+          file: file, offset: position, bytes: UnsafeRawBufferPointer(piece),
+          limit: mount.fileSizeLimit)
         {
         case .failure(let error): return FileCode.of(error)
         case .success(let count):
@@ -329,6 +336,26 @@ extension KernelFileContext {
     let range = calls.userRange
     return calls.machine.withServer(volume: view.volume, mount: view.mount) {
       mount -> FileAnswer in
+      if write, offset != .max {
+        // Preflight the concatenated range before copying or publishing any
+        // buffer. Otherwise a scatter write crossing the composing ceiling
+        // could commit a prefix and only then discover the limit.
+        var total: UInt64 = 0
+        var preflightIndex: UInt64 = 0
+        while preflightIndex < UInt64(bufferCount) {
+          var pair: (UInt64, UInt64) = (0, 0)
+          let copied = withUnsafeMutableBytes(of: &pair) {
+            unsafe context.calls.readBytes(from: buffers + preflightIndex * 16, into: $0)
+          }
+          guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound)
+          else { return .failed(FileCode.invalidArgument) }
+          guard pair.1 <= UInt64.max - total else { return .failed(FileCode.outOfRange) }
+          total += pair.1
+          preflightIndex += 1
+        }
+        guard total <= UInt64.max - offset, offset + total <= mount.fileSizeLimit
+        else { return .failed(FileCode.outOfRange) }
+      }
       if write, offset == .max {
         // A File.write append is one atomic position reservation. Gather the
         // whole scatter list before the server is asked anything: splitting it
@@ -367,7 +394,8 @@ extension KernelFileContext {
         let piece = unsafe UnsafeMutableRawBufferPointer(
           rebasing: mount.bounce[0..<Int(gathered)])
         switch unsafe mount.volume.writeFile(
-          file: found.file, offset: .max, bytes: UnsafeRawBufferPointer(piece))
+          file: found.file, offset: .max, bytes: UnsafeRawBufferPointer(piece),
+          limit: mount.fileSizeLimit)
         {
         case .failure(let error): return .failed(error)
         case .success(let count):
@@ -426,7 +454,8 @@ extension KernelFileContext {
           || (unsafe machine.copyMemory(header, offset: memoryOffset, bytes: piece, store: false))
         else { return .failed(FileCode.outOfRange) }
         switch unsafe mount.volume.writeFile(
-          file: found.file, offset: .max, bytes: UnsafeRawBufferPointer(piece))
+          file: found.file, offset: .max, bytes: UnsafeRawBufferPointer(piece),
+          limit: mount.fileSizeLimit)
         {
         case .failure(let error): return .failed(error)
         case .success(let count):
@@ -450,8 +479,8 @@ extension KernelFileContext {
 
   /// `File.sync`, `File.resize`, `File.allocate` and `File.clone` on a server
   /// volume. Allocate and clone reach the server, whose backing filesystem
-  /// performs them or answers unsupported; the volume's own backing governs
-  /// its size, so the namespace limit is the wire's range.
+  /// performs them or answers unsupported; every growth operation first
+  /// observes the composing system's hard file-size ceiling.
   // Invariant: As `serverRun`.
   func serverControl(
     _ number: UInt64, _ words: UnsafeBufferPointer<UInt64>, _ found: FileOperand,
@@ -466,7 +495,7 @@ extension KernelFileContext {
         return mount.volume.syncFile(file: found.file).map { .failed($0) } ?? FileAnswer()
       case TarwinCall.fileResize:
         let error = unsafe mount.volume.resizeFile(
-          file: found.file, size: words[1],
+          file: found.file, size: words[1], limit: mount.fileSizeLimit,
           isUnmapped: {
             unsafe context.memory.pointee.isUnmapped(
               volume: view.volume, mount: view.mount, object: view.object, above: $0.lowerBound)
@@ -477,7 +506,7 @@ extension KernelFileContext {
       case TarwinCall.fileAllocate:
         let error = unsafe mount.volume.allocateFile(
           file: found.file, offset: words[1], length: words[2],
-          options: UInt32(truncatingIfNeeded: words[3]), limit: UInt64.max)
+          options: UInt32(truncatingIfNeeded: words[3]), limit: mount.fileSizeLimit)
         if let error { return .failed(error) }
         if unsafe words[3] != 0 { context.modified(view) }
         return FileAnswer()
@@ -488,7 +517,7 @@ extension KernelFileContext {
         guard let source, source.view.volume == view.volume, source.view.mount == view.mount
         else { return .failed(FileCode.unsupported) }
         let error = mount.volume.cloneFile(
-          destination: found.file, source: source.file, limit: UInt64.max)
+          destination: found.file, source: source.file, limit: mount.fileSizeLimit)
         if let error { return .failed(error) }
         context.modified(view)
         return FileAnswer()
