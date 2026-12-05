@@ -11,8 +11,10 @@
 # the check fails until the kernel is booted under QEMU and the new boundary
 # is recorded in the same change.
 #
-# Exit 0 when the artifact facts agree, 1 when they contradict the ledger,
-# 2 when the compiler, tools or tree prevented a verdict.
+# The evaluator's machine-readable verdict rows are written to
+# composition-validation.tsv in the work directory. Exit 0 when the artifact
+# facts agree, 1 when they contradict the ledger, 2 when the compiler, tools
+# or tree prevented a verdict.
 set -euo pipefail
 
 # Every compose and evaluation is a child of this script, so lowering the
@@ -85,4 +87,4 @@ for arch in "${architectures[@]}"; do
     done
 done
 
-"$evaluator" composition-check "$here/boundaries.tsv" "${checks[@]}"
+"$evaluator" composition-check --report "$output/composition-validation.tsv" "$here/boundaries.tsv" "${checks[@]}"

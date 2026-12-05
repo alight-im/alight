@@ -1927,12 +1927,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "platform.composition-boundaries", suite: "platform",
     path: "conformance/e2e/check-composition-boundaries.sh",
     relatedCases: ["train.kernel-profile", "train.layers"],
-    additionalSuites: ["boot-update"], takesWorkDirectory: true),
+    additionalSuites: ["boot-update"], takesWorkDirectory: true,
+    workEvidenceFiles: ["composition-validation.tsv"]),
   HostSuiteEntry(
     script: "boot.w0-boundaries", suite: "boot-update",
     path: "conformance/e2e/check-w0-boundaries.sh",
     relatedCases: ["boot.live-update", "boot.rollback"],
-    additionalSuites: ["platform"], takesWorkDirectory: true),
+    additionalSuites: ["platform"], takesWorkDirectory: true,
+    workEvidenceFiles: ["w0-validation.tsv"]),
   HostSuiteEntry(
     script: "boot.section6-chain", suite: "boot-update",
     path: "conformance/e2e/check-section6-boot-chain.sh",

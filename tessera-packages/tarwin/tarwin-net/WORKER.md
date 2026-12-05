@@ -611,6 +611,27 @@ keeps the class facade, runtime array, link allocations and packet copies
 outside the kernel profile. The checker compiles `EthernetLink`
 allocation-free for all three targets.
 
+NET-122 opens the multipath pipe conversion with its reassembly memory.
+`MpReadableRing` holds the session's ordered receive output — the bytes
+`MpPipe.read`/`peek` hand the endpoint — over owner memory fixed at pipe
+creation, sized to the initial receive budget. Receive memory geometry is
+therefore exact: wire admission already charges every incoming mapping
+against the budget before it enters the session plane, the budget never
+exceeds the ring storage, and the emission into the ring is a proof rather
+than a growth operation. Fast Open adoption preflights the destructive
+prefix transfer against the ring's room before anything commits, so owner
+memory smaller than the negotiated subflow capacity refuses adoption
+intact instead of losing bytes mid-transfer. `adoptReceiveBufferLimit`
+answers false when the fixed memory cannot honor the adopted capacity:
+the smaller current budget stays in force, which is safe because
+unadmitted bytes simply remain inside the subflow receive window under
+ordinary flow control. `MpReadableStore` is the intermediate hosted owner
+of the storage; when the rest of the pipe converts, that memory becomes
+the composition owner's supply exactly as the mailbox conversions did.
+The checker compiles `MpReadable` allocation-free for all three targets.
+The conversion also ends the array's quadratic head removal: reads now
+advance a cursor rather than shifting every retained byte.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

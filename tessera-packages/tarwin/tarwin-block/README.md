@@ -100,7 +100,11 @@ When draining a failed backend, stop publication first. Do not replay finished o
 adapter. Its `BlockKernelPorts` resolves only open PORT KOIDs for new
 reservations, retains the exact port object so outstanding work can finish
 or cancel against that object after close, revisits it under the real port lock
-and forwards ring events to the native port machine.
+and forwards ring events to the native port machine. Its integration tests
+compose that production provider with `BlockQosSubmission.stamped`, a real
+IPC ring and the port-backed scheduler, so the authenticated ceiling is the
+class on the published wire request and the terminal packet returns through
+the exact retained port object.
 `BlockKernelPortCallMachine` supplies the production Object.wait, observer
 and Port.wait wakeup path over the kernel object space. Its retention
 directory is caller-pinned fixed storage sized by the composition.

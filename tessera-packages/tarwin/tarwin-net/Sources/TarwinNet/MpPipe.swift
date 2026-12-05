@@ -33,8 +33,15 @@ public struct MpPipe {
   /// default with the receive capacity negotiated for that subflow; a peer
   /// cannot make the session grow merely by adding paths.
   public private(set) var receiveBufferLimit: Int
-  /// Ordered reassembly output waiting for the endpoint.
-  private var readable: [UInt8] = []
+  /// Ordered reassembly output waiting for the endpoint, over memory fixed
+  /// at pipe creation (decision NET-122). The receive budget can never
+  /// exceed this storage, so admission remains exactly what the memory
+  /// holds rather than what a growing array could lazily become.
+  private var readable: MpReadableRing
+  /// Hosted owner of the ring's storage. The pipe conversion is partial:
+  /// when the rest of the object graph converts, this memory becomes the
+  /// composition owner's supply exactly as the mailbox conversions did.
+  private let readableStore: MpReadableStore
   private var finDelivered = false
   /// Session fast-close: once either direction fires, the pipe carries
   /// no more data. Required subflow resets are emitted during service.
@@ -125,6 +132,11 @@ public struct MpPipe {
 
   public init(session: MpSession, receiveBufferLimit: Int = 1 << 20) {
     precondition((1...1_048_576).contains(receiveBufferLimit))
+    // Validated by the precondition: creation memory is exactly the initial
+    // budget, so a valid limit always formats.
+    let store = MpReadableStore(capacity: receiveBufferLimit)!
+    readableStore = store
+    readable = MpReadableRing(store.bytes)!
     self.session = session
     self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpScheduler(idsn: session.localIdsn &+ 1)
@@ -138,9 +150,18 @@ public struct MpPipe {
   /// Adopt the endpoint receive capacity carried by the first subflow.
   /// Composition calls this once at attachment; after negotiation a stream
   /// receive buffer cannot honestly resize.
-  mutating func adoptReceiveBufferLimit(_ bytes: Int) {
+  /// False, keeping the current budget, when the memory fixed at creation
+  /// cannot hold the adopted capacity: a budget the storage cannot honor
+  /// would misreport admission. Composition sizes creation memory to the
+  /// largest receive capacity it negotiates, so a refusal is owner geometry
+  /// damage rather than peer pressure, and the smaller current budget stays
+  /// safe because unadmitted bytes simply remain in the subflow window.
+  @discardableResult
+  mutating func adoptReceiveBufferLimit(_ bytes: Int) -> Bool {
     precondition((1...1_048_576).contains(bytes))
+    guard bytes <= readable.capacity else { return false }
     receiveBufferLimit = bytes
+    return true
   }
 
   private var receiveOccupancy: Int { readable.count + plane.heldBytes }
@@ -338,7 +359,15 @@ public struct MpPipe {
       else { return false }
       scheduler = next
     }
-    readable.append(contentsOf: connection.takeFastOpenPrefix())
+    // The prefix is taken destructively, so prove the ring room first:
+    // the bytes were admitted under the connection's own receive capacity,
+    // which the adopted budget matches when memory geometry is correct, so
+    // a refusal here is owner geometry damage rather than wire pressure.
+    guard connection.fastOpenPrefixBytes <= readable.remaining else { return false }
+    let prefix = connection.takeFastOpenPrefix()
+    if !prefix.isEmpty {
+      precondition(prefix.withUnsafeBytes { readable.append($0) })
+    }
     return true
   }
 
@@ -370,8 +399,11 @@ public struct MpPipe {
   /// Ordered connection-level bytes for the endpoint, first-copy-wins.
   public mutating func read(upTo limit: Int) -> [UInt8] {
     let n = min(limit, readable.count)
-    let out = Array(readable.prefix(n))
-    readable.removeFirst(n)
+    guard n > 0 else { return [] }
+    var out = [UInt8](repeating: 0, count: n)
+    // The ring copies exactly n bytes into n bytes of destination.
+    let copied = out.withUnsafeMutableBytes { readable.copyPrefix(upTo: n, into: $0) }
+    readable.consume(copied)
     return out
   }
   /// The same ordered prefix without consuming it. Endpoint Peek must be
@@ -379,7 +411,11 @@ public struct MpPipe {
   /// are already reassembled once here, so copying the prefix cannot affect
   /// the data acknowledgment or a later ordinary read.
   public func peek(upTo limit: Int) -> [UInt8] {
-    Array(readable.prefix(min(limit, readable.count)))
+    let n = min(limit, readable.count)
+    guard n > 0 else { return [] }
+    var out = [UInt8](repeating: 0, count: n)
+    _ = out.withUnsafeMutableBytes { readable.copyPrefix(upTo: n, into: $0) }
+    return out
   }
   public var readableBytes: Int { readable.count }
   public var finished: Bool { finDelivered }
@@ -651,7 +687,12 @@ public struct MpPipe {
         dsn: event.dsn, payload: bytes.prefix(length)[...], dataFin: event.fin,
         capacity: receiveBufferLimit
       ) { emitted.append(contentsOf: $0) }
-      readable.append(contentsOf: emitted)
+      // Admission above charged exactly these bytes against the budget the
+      // ring storage was formatted to hold, so a refusal is impossible in
+      // correct geometry: it means owner memory smaller than the budget.
+      if !emitted.isEmpty {
+        precondition(emitted.withUnsafeBytes { readable.append($0) })
+      }
       if completed { finDelivered = true }
     }
     for event in connection.drainMultipathControl() {
@@ -843,4 +884,20 @@ public struct MpPipe {
   public func coupledCwnd(_ id: UInt64) -> UInt64? { scheduler.coupledCwnd(id) }
   public var bufferedBytes: Int { scheduler.bufferedBytes }
   public var dataAckPosition: UInt64 { plane.dataAck }
+}
+
+/// Hosted owner of one pipe's reassembly ring storage (decision NET-122).
+/// Creation fixes the memory geometry: the ring inside never grows, so
+/// receive admission is exact memory accounting rather than lazy array
+/// growth. When the rest of the pipe converts, this allocation moves to
+/// the composition owner exactly as the mailbox conversions did.
+final class MpReadableStore {
+  let bytes: UnsafeMutableRawBufferPointer
+
+  init?(capacity: Int) {
+    guard capacity >= 1, capacity <= MpReadableRing.byteBound else { return nil }
+    bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity, alignment: 8)
+  }
+
+  deinit { bytes.deallocate() }
 }

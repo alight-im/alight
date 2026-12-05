@@ -703,19 +703,24 @@ check-embedded.sh` for the non-allocating three-ISA build.
 
 The power space's service deadline and the thermal space's poll deadline are
 Boot-clock sources of the kernel's deep per-CPU timer lanes (PW-153). Boot
-registers a distinct lane source for each owner with
-`registerKernelPowerDeadlineSource`; `powerDeadlineChanged` and
-`powerThermalPollDeadlineChanged` then call `programKernelPowerDeadline`
-with that owner's key, the exact announced instant and the lane's comparator
-hardware. The lane's center root, not the power owner alone, decides the one
-comparator program, so scheduler, timer-object, accounting, power and
-thermal deadlines share it in deadline order. Inside a split comparator
-interrupt the owner drains its bounded work and republishes with
-`publishKernelPowerDeadline`; the lane's finish pass performs the single
-post-drain comparator write. `UInt64.max` withdraws the source, while a
-wrong-domain or reused key fails closed without touching hardware.
+makes one `KernelPowerDeadlineRouter` beside each lane (PW-154): it owns the
+distinct service and thermal registrations, and the machine's
+`powerDeadlineChanged` and `powerThermalPollDeadlineChanged` hooks call its
+matching publication methods with the exact announced instant, lane clock and
+comparator hardware. The lane's center root, not the power owner alone,
+decides the one comparator program, so scheduler, timer-object, accounting,
+power and thermal deadlines share it in deadline order. Inside a split
+comparator interrupt the interrupt owner passes the begin pass's due center
+root to `drainComparatorDeadline` with the pinned power and thermal spaces.
+The router drains only the implicated owner: service expires wake locks and
+delivers a bounded batch of wakes, while thermal polls a bounded batch of
+firmware sensors, evaluates, enforces and publishes. Deadline hooks raised
+synchronously by that drain only republish; the lane's finish pass performs
+the single post-drain comparator write. `UInt64.max` withdraws a source,
+while a wrong-owner root drains nothing and a wrong-domain or reused key
+fails closed without touching hardware.
 `swift test --filter PowerDeepTimerCompositionTests` runs the sharing,
-split-interrupt, refusal and scale behaviour.
+routing, split-interrupt, refusal and full-center scale behaviour.
 
 The power service reaches the same space through its `Power` resource
 (§9.4): bank `0x10900` of the private call index (PW-110). Register

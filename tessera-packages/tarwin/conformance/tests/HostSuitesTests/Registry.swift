@@ -837,6 +837,13 @@ private func writeExecutable(_ text: String, at url: URL) throws {
   #expect(entries.allSatisfy { $0.workEvidenceFiles == ["section6-validation.tsv"] })
 }
 
+@Test func boundaryCheckEntriesDeclareTheirValidationReportAsEvidence() throws {
+  let composition = try #require(hostSuiteEntry(id: "platform.composition-boundaries"))
+  let w0 = try #require(hostSuiteEntry(id: "boot.w0-boundaries"))
+  #expect(composition.workEvidenceFiles == ["composition-validation.tsv"])
+  #expect(w0.workEvidenceFiles == ["w0-validation.tsv"])
+}
+
 @Test func declaredScriptEvidenceIsCopiedBeforeScratchIsRemoved() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: root) }

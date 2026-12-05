@@ -677,37 +677,105 @@ func callArguments(in block: String) -> [String: String]? {
     return arguments
 }
 
-// Accept exactly one ordinary single-line string literal as a static value.
-// Raw strings, multiline strings, interpolation and concatenation are all
-// refused as dynamic input: even when some of them are constant in isolation,
-// the release boundary deliberately keeps the static grammar narrow rather
-// than reimplementing SwiftPM's evaluator.
-func staticStringLiteral(_ expression: String) -> String? {
-    var lexer = SwiftManifestLexer(bytes: Array(expression.utf8))
-    let bytes = lexer.bytes
-    let start = lexer.skippedTriviaEnd(at: 0, limit: bytes.count)
-    guard let literal = lexer.stringStart(at: start),
+// Read one ordinary single-line string token. Escapes are not evaluated: the
+// spelling remains visible so callers can reject interpolation and escaped
+// input as dynamic rather than guessing a value SwiftPM would compute.
+func ordinaryStringLiteralToken(in bytes: [UInt8], at index: Int)
+    -> (end: Int, spelling: String)? {
+    let lexer = SwiftManifestLexer(bytes: bytes)
+    guard let literal = lexer.stringStart(at: index),
           !literal.multiline, literal.hashes == 0 else { return nil }
     var cursor = literal.contentStart
+    var escaped = false
     while cursor < bytes.count {
+        if escaped {
+            escaped = false
+            cursor += 1
+            continue
+        }
         if bytes[cursor] == ManifestAscii.backslash {
-            // Interpolation and escaped spelling both make this something
-            // other than one plainly inspectable literal for this boundary.
-            return nil
+            escaped = true
+            cursor += 1
+            continue
         }
         if bytes[cursor] == ManifestAscii.lineFeed ||
             bytes[cursor] == ManifestAscii.carriageReturn {
             return nil
         }
         if bytes[cursor] == ManifestAscii.quote {
-            let end = lexer.skippedTriviaEnd(at: cursor + 1, limit: bytes.count)
-            guard end == bytes.count else { return nil }
-            return String(decoding: bytes[literal.contentStart..<cursor],
-                          as: UTF8.self)
+            return (cursor + 1,
+                    String(decoding: bytes[literal.contentStart..<cursor],
+                           as: UTF8.self))
         }
         cursor += 1
     }
     return nil
+}
+
+// Extract exactly one ordinary single-line string literal without evaluating
+// it. Raw strings, multiline strings and concatenation are not one ordinary
+// literal. Backslashes remain visible in the spelling so local-path callers can
+// reject interpolation and escaped path spelling as dynamic input; remote
+// inputs are already refused regardless of how their identity is spelled.
+func ordinaryStringLiteralSpelling(_ expression: String) -> String? {
+    var lexer = SwiftManifestLexer(bytes: Array(expression.utf8))
+    let bytes = lexer.bytes
+    let start = lexer.skippedTriviaEnd(at: 0, limit: bytes.count)
+    guard let token = ordinaryStringLiteralToken(in: bytes, at: start) else {
+        return nil
+    }
+    let end = lexer.skippedTriviaEnd(at: token.end, limit: bytes.count)
+    guard end == bytes.count else { return nil }
+    return token.spelling
+}
+
+// Extract an array literal containing only ordinary static strings. Escape
+// sequences and interpolation are rejected rather than partially evaluated,
+// because unsafe-flag vetting must compare the exact arguments SwiftPM will
+// pass to the toolchain.
+func ordinaryStringArrayLiteral(_ expression: String) -> [String]? {
+    var lexer = SwiftManifestLexer(bytes: Array(expression.utf8))
+    let bytes = lexer.bytes
+    var cursor = lexer.skippedTriviaEnd(at: 0, limit: bytes.count)
+    guard cursor < bytes.count,
+          bytes[cursor] == ManifestAscii.openBracket else { return nil }
+    cursor += 1
+    var values: [String] = []
+    while cursor < bytes.count {
+        cursor = lexer.skippedTriviaEnd(at: cursor, limit: bytes.count)
+        guard cursor < bytes.count else { return nil }
+        if bytes[cursor] == ManifestAscii.closeBracket {
+            cursor += 1
+            cursor = lexer.skippedTriviaEnd(at: cursor, limit: bytes.count)
+            return cursor == bytes.count ? values : nil
+        }
+        guard let token = ordinaryStringLiteralToken(in: bytes, at: cursor),
+              !token.spelling.contains("\\") else { return nil }
+        values.append(token.spelling)
+        cursor = lexer.skippedTriviaEnd(at: token.end, limit: bytes.count)
+        guard cursor < bytes.count else { return nil }
+        if bytes[cursor] == ManifestAscii.comma {
+            cursor += 1
+            continue
+        }
+        guard bytes[cursor] == ManifestAscii.closeBracket else { return nil }
+        cursor += 1
+        cursor = lexer.skippedTriviaEnd(at: cursor, limit: bytes.count)
+        return cursor == bytes.count ? values : nil
+    }
+    return nil
+}
+
+// `.unsafeFlags` has one unlabelled array parameter. Require the whole call
+// payload to be that literal: a whitelisted spelling inside a comment must
+// never make a computed flags array look statically vetted.
+func unsafeBuildFlags(in block: String) -> [String]? {
+    let bytes = Array(block.utf8)
+    guard bytes.count >= 2,
+          bytes.first == ManifestAscii.openParen,
+          bytes.last == ManifestAscii.closeParen else { return nil }
+    return ordinaryStringArrayLiteral(
+        String(decoding: bytes[1..<(bytes.count - 1)], as: UTF8.self))
 }
 
 // Extract the parenthesised body of each call to one manifest API. Manifests
@@ -800,7 +868,7 @@ for (package, manifest) in manifests {
             continue
         }
         if let pathExpression = arguments["path"] {
-            if let relative = staticStringLiteral(pathExpression) {
+            if let relative = ordinaryStringLiteralSpelling(pathExpression) {
                 if relative.contains("\\") {
                     nonExportable.insert(
                         "dynamic local dependency path \(relative)")
@@ -822,7 +890,7 @@ for (package, manifest) in manifests {
             var identity = "an external dependency with no static literal identity"
             for key in ["url", "id"] {
                 if let expression = arguments[key],
-                   let literal = staticStringLiteral(expression) {
+                   let literal = ordinaryStringLiteralSpelling(expression) {
                     identity = literal
                     break
                 }
@@ -844,11 +912,11 @@ for (package, manifest) in manifests {
             continue
         }
         if let urlExpression = arguments["url"] {
-            let url = staticStringLiteral(urlExpression)
+            let url = ordinaryStringLiteralSpelling(urlExpression)
                 ?? "with a dynamic location"
             nonExportable.insert("remote binary target \(url)")
         } else if let pathExpression = arguments["path"] {
-            if let relative = staticStringLiteral(pathExpression),
+            if let relative = ordinaryStringLiteralSpelling(pathExpression),
                !relative.contains("\\") {
                 let resolved = resolvePath(package, relative)
                 if relative.hasPrefix("/") ||
@@ -880,10 +948,12 @@ for (package, manifest) in manifests {
     let unsafeScan = scanCallBlocks(named: ".unsafeFlags", in: manifest)
     scanErrors.append(contentsOf: unsafeScan.errors)
     for block in unsafeScan.blocks {
-        let flags = groups("\"([^\"]*)\"", in: block)
-        if flags.isEmpty ||
-            flags.contains(where: { !inputFreeUnsafeBuildFlags.contains($0) }) {
+        guard let flags = unsafeBuildFlags(in: block),
+              !flags.isEmpty,
+              !flags.contains(where: { !inputFreeUnsafeBuildFlags.contains($0) })
+        else {
             nonExportable.insert("unvetted unsafe build flags")
+            continue
         }
     }
     if !scanErrors.isEmpty {
