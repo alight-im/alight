@@ -77,7 +77,8 @@ final class PortBlockTests: XCTestCase {
       BlockCompletion(id: id, epoch: epoch, queue: 0, status: .ok).record()
     }
     XCTAssertEqual(q.receive(queue: 0, record: reply(second, 1)), second)
-    XCTAssertTrue(q.release(id: second, at: 10, ports: &ports, retireBuffers: { _ in true }))
+    XCTAssertEqual(
+      q.releaseTerminal(at: 10, ports: &ports, retireBuffers: { _ in true }), .released(second))
     XCTAssertNil(ports.a.take())
     var cancel: PortOperation?
     XCTAssertEqual(ports.a.cancel(key: 101) { cancel = $0 }, 1)
@@ -123,6 +124,93 @@ final class PortBlockTests: XCTestCase {
     XCTAssertEqual(lost.key, 101)
     XCTAssertEqual(ports.retained, 0)
     XCTAssertEqual(ports.woken, 3)
+  }
+
+  func testRemovalDrainReleasesTerminalWorkWithoutCallerIds() {
+    let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    a.initialize(repeating: PortSlot())
+    b.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: 4)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    defer {
+      a.deinitialize()
+      a.deallocate()
+      b.deinitialize()
+      b.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
+    var q = PortBlockQueue(limits: limits(64), queueCount: 1, depth: 4, slots: slots)!
+    func read(_ lba: UInt64) -> BlockCommand {
+      BlockCommand(op: .read, lba: lba, blocks: 1, qos: .interactive, queue: 0)
+    }
+    let first = q.submit(read(0), object: 9, key: 1, port: 7, ports: &ports)
+    let second = q.submit(read(1), object: 9, key: 2, port: 7, ports: &ports)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(second, 0)
+
+    q.stop()
+    XCTAssertTrue(q.recover(removed: true, drainOldBackend: { true }))
+    XCTAssertEqual(
+      q.releaseTerminal(at: 20, ports: &ports, retireBuffers: { _ in false }), .retry(first))
+    XCTAssertEqual(ports.retained, 2)
+    XCTAssertEqual(
+      q.releaseTerminal(at: 21, ports: &ports, retireBuffers: { _ in true }), .released(first))
+    let firstLost = ports.a.take()!
+    XCTAssertEqual(firstLost.key, 1)
+    XCTAssertEqual(firstLost.error, 70)
+    XCTAssertEqual(
+      q.releaseTerminal(at: 22, ports: &ports, retireBuffers: { _ in true }), .released(second))
+    let secondLost = ports.a.take()!
+    XCTAssertEqual(secondLost.key, 2)
+    XCTAssertEqual(secondLost.error, 70)
+    XCTAssertEqual(
+      q.releaseTerminal(at: 23, ports: &ports, retireBuffers: { _ in true }), .empty)
+    XCTAssertEqual(ports.retained, 0)
+  }
+
+  func testOutOfOrderReleaseKeepsTerminalDrainOrderExact() {
+    let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    a.initialize(repeating: PortSlot())
+    b.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: 4)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    defer {
+      a.deinitialize()
+      a.deallocate()
+      b.deinitialize()
+      b.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
+    var q = PortBlockQueue(limits: limits(64), queueCount: 1, depth: 4, slots: slots)!
+    func read(_ lba: UInt64) -> BlockCommand {
+      BlockCommand(op: .read, lba: lba, blocks: 1, qos: .interactive, queue: 0)
+    }
+    let first = q.submit(read(0), object: 9, key: 1, port: 7, ports: &ports)
+    let middle = q.submit(read(1), object: 10, key: 2, port: 7, ports: &ports)
+    let last = q.submit(read(2), object: 9, key: 3, port: 7, ports: &ports)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(middle, 0)
+    XCTAssertNotEqual(last, 0)
+
+    q.stop()
+    XCTAssertTrue(q.recover(removed: true, drainOldBackend: { true }))
+    XCTAssertTrue(q.release(id: middle, at: 30, ports: &ports, retireBuffers: { _ in true }))
+    XCTAssertEqual(
+      q.releaseTerminal(at: 31, ports: &ports, retireBuffers: { _ in true }), .released(first))
+    XCTAssertEqual(
+      q.releaseTerminal(at: 32, ports: &ports, retireBuffers: { _ in true }), .released(last))
+    XCTAssertEqual(
+      q.releaseTerminal(at: 33, ports: &ports, retireBuffers: { _ in true }), .empty)
+    XCTAssertEqual(ports.a.take()?.key, 2)
+    XCTAssertEqual(ports.a.take()?.key, 1)
+    XCTAssertEqual(ports.a.take()?.key, 3)
+    XCTAssertEqual(ports.retained, 0)
   }
 
   func testCompletedPortWorkLeavesSchedulingBeforeBufferRetirement() {
@@ -361,7 +449,7 @@ final class PortBlockTests: XCTestCase {
         let found = ports.a.cancel(key: key) { token = $0 }
         if id == 0 || found != 1 { failures += 1 }
         if let token, q.cancel(port: 7, operation: token) == id,
-          q.release(id: id, at: key, ports: &ports, retireBuffers: { _ in true }),
+          q.releaseTerminal(at: key, ports: &ports, retireBuffers: { _ in true }) == .released(id),
           let packet = ports.a.take(), packet.key == key
         {
           continue

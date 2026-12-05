@@ -34,6 +34,11 @@ public enum NestedFault: Error, Equatable, Sendable {
   case stage1Missing(UInt64)
   case stage1Reserved(UInt64)
   case stage1Permission(UInt64, NestedMemoryOperation)
+  /// The leaf was valid and permits the operation, but hardware access-state
+  /// management is off and the access flag or dirty state the operation needs
+  /// is clear. Software can mark the leaf and retry; this is not a permission
+  /// denial.
+  case stage1AccessState(UInt64, NestedMemoryOperation)
   case stage1Malformed(UInt64)
   case stage2Missing(UInt64)
   case stage2Permission(UInt64, NestedMemoryOperation)

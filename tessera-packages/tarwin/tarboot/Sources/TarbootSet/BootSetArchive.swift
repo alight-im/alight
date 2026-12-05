@@ -22,6 +22,14 @@ public enum BootSetArchiveError: Error, Equatable, Sendable {
   /// found at fault, or the first member when the reader refused the whole.
   case invalidPath(String)
   case duplicatePath(String)
+  /// A complete boot set lacks the fixed-role or policy-selected member.
+  case missingMember(String)
+  /// A member exists but cannot carry the role the boot reader requires.
+  case malformedMember(String)
+  /// `boot.json` is not a canonical configuration of this train.
+  case invalidConfiguration
+  /// More than the bounded inventory's sixteen overlay positions are present.
+  case tooManyDeviceTreeOverlays
 }
 
 private struct Bytes: ByteSource {
@@ -83,4 +91,78 @@ public func packBootSetArchive(_ members: [BootSetMember]) throws(BootSetArchive
   }
   guard readable else { throw .invalidPath(ordered[0].path) }
   return out
+}
+
+private func constructionFlagBit(_ name: UnsafeRawBufferPointer) -> UInt8? {
+  let debug: StaticString = "debug"
+  guard name.count == debug.utf8CodeUnitCount else { return nil }
+  for index in 0..<name.count where name[index] != debug.utf8Start[index] { return nil }
+  return 0
+}
+
+private func pathHasPrefix(_ path: String, _ prefix: StaticString) -> Bool {
+  let bytes = Array(path.utf8)
+  guard bytes.count > prefix.utf8CodeUnitCount else { return false }
+  for index in 0..<prefix.utf8CodeUnitCount where bytes[index] != prefix.utf8Start[index] {
+    return false
+  }
+  return true
+}
+
+private func fixedBootSetRole(_ path: String) -> Bool {
+  ["kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera", "system.trfs.root"]
+    .contains(path)
+}
+
+private func validDriverPolicy(_ driverNames: [String]) -> Bool {
+  guard !driverNames.isEmpty, driverNames.count <= 16 else { return false }
+  var names: [[UInt8]] = []
+  for name in driverNames {
+    let bytes = Array(name.utf8)
+    guard !bytes.isEmpty, bytes.count <= 256, !fixedBootSetRole(name),
+      !pathHasPrefix(name, "dtoverlays/"), !names.contains(bytes)
+    else { return false }
+    names.append(bytes)
+  }
+  return true
+}
+
+/// Pack one complete boot set whose inventory and configuration are already
+/// shaped for tarboot's admission reader.
+///
+/// `driverNames` is the installation policy in load order: one to sixteen
+/// distinct archive paths naming the boot-device drivers this set carries.
+/// The packer proves the six fixed members, a nonzero 32-byte system-image
+/// root hash, every policy-selected driver, the bounded overlay inventory and
+/// a canonical `boot.json` whose flags and options are inside this train's
+/// assignments before writing archive bytes. Signature-class policy is still
+/// enforced by tarboot when the detached signature is verified; packing uses
+/// the train-wide maxima here because the signer is chosen after packing.
+/// Unknown additional members remain permitted signed payload.
+public func packCompleteBootSetArchive(
+  _ members: [BootSetMember], driverNames: [String]
+) throws(BootSetArchiveError) -> [UInt8] {
+  guard validDriverPolicy(driverNames) else { throw .missingMember("drivers") }
+  func member(_ path: String) -> BootSetMember? {
+    members.first { $0.path == path }
+  }
+  for path in ["kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera"] {
+    guard member(path) != nil else { throw .missingMember(path) }
+  }
+  guard let root = member("system.trfs.root") else { throw .missingMember("system.trfs.root") }
+  guard root.bytes.count == 32, root.bytes.contains(where: { $0 != 0 })
+  else { throw .malformedMember("system.trfs.root") }
+  for driver in driverNames {
+    guard member(driver) != nil else { throw .missingMember(driver) }
+  }
+  guard let configuration = member("boot.json"), configuration.bytes.count <= 4096,
+    configuration.bytes.withUnsafeBytes({
+      parseBootConfiguration(
+        $0, allowedKernelOptions: bootCommandOptionAssignmentMask,
+        flagBit: constructionFlagBit) != nil
+    })
+  else { throw .invalidConfiguration }
+  let overlayCount = members.reduce(0) { $0 + (pathHasPrefix($1.path, "dtoverlays/") ? 1 : 0) }
+  guard overlayCount <= 16 else { throw .tooManyDeviceTreeOverlays }
+  return try packBootSetArchive(members)
 }

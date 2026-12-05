@@ -79,6 +79,111 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
   }
 }
 
+private struct LinkTestInitializer {
+  var entry: UInt64
+  var tag: UInt32
+  var priority: UInt16
+  var functionIndex: UInt32
+}
+
+private func put16(_ value: UInt16, into bytes: inout [UInt8], at: Int) {
+  for index in 0..<2 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+}
+
+private func put32(_ value: UInt32, into bytes: inout [UInt8], at: Int) {
+  for index in 0..<4 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+}
+
+private func put64(_ value: UInt64, into bytes: inout [UInt8], at: Int) {
+  for index in 0..<8 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+}
+
+/// Code containing the exact typed-entry prologues initializer records name.
+private func initializerCode(_ architecture: KernelImageArchitecture, tags: [UInt32]) -> [UInt8] {
+  var code = [UInt8](repeating: 0, count: max(256, (tags.count + 2) * 16))
+  for (index, tag) in tags.enumerated() {
+    let entry = (index + 1) * 16
+    put32(tag, into: &code, at: entry - 4)
+    switch architecture {
+    case .x64:
+      code[entry - 5] = 0xb8
+      put32(0xfa1e_0ff3, into: &code, at: entry)
+    case .aarch64:
+      put32(0xd503_245f, into: &code, at: entry)
+    case .rv64:
+      put32(tag << 12 | 0x17, into: &code, at: entry)
+    }
+  }
+  return code
+}
+
+private func initializerTable(_ records: [LinkTestInitializer]) -> [UInt8] {
+  var table: [UInt8] = [0x54, 0x49, 0x4e, 0x49, 1, 0, 0, 0]
+  table += (0..<4).map { UInt8(truncatingIfNeeded: UInt32(records.count) >> ($0 * 8)) }
+  table += [0, 0, 0, 0]
+  for record in records {
+    let at = table.count
+    table += [UInt8](repeating: 0, count: 20)
+    put64(record.entry, into: &table, at: at)
+    put32(record.tag, into: &table, at: at + 8)
+    put16(record.priority, into: &table, at: at + 12)
+    put32(record.functionIndex, into: &table, at: at + 16)
+  }
+  return table
+}
+
+private func inputWithInitializers(
+  _ architecture: KernelImageArchitecture, table: [UInt8], tags: [UInt32]
+) -> StaticLink {
+  var input = StaticLink(architecture: architecture)
+  input.code = initializerCode(architecture, tags: tags)
+  input.extraSection = (".tirinit", 0)
+  input.extraSectionAddress = 0
+  input.extraSectionContent = table
+  return input
+}
+
+/// Read one section's exact bytes from an ELF64 image, for comparing the
+/// producer's metadata with what the consumer's section inventory sees.
+private func sectionBytes(_ image: [UInt8], named wanted: String) -> [UInt8]? {
+  func u16(_ at: Int) -> UInt16 { UInt16(image[at]) | UInt16(image[at + 1]) << 8 }
+  func u32(_ at: Int) -> UInt32 {
+    (0..<4).reduce(0) { $0 | UInt32(image[at + $1]) << ($1 * 8) }
+  }
+  func u64(_ at: Int) -> UInt64 {
+    (0..<8).reduce(0) { $0 | UInt64(image[at + $1]) << ($1 * 8) }
+  }
+  guard image.count >= 64 else { return nil }
+  let tableAt = Int(u64(40))
+  let count = Int(u16(60))
+  let namesIndex = Int(u16(62))
+  guard tableAt >= 0, count > 0, namesIndex < count,
+    tableAt <= image.count, count <= (image.count - tableAt) / 64
+  else { return nil }
+  let namesHeader = tableAt + namesIndex * 64
+  let namesAt = Int(u64(namesHeader + 24))
+  let namesCount = Int(u64(namesHeader + 32))
+  guard namesAt >= 0, namesCount >= 0, namesAt <= image.count, namesCount <= image.count - namesAt
+  else { return nil }
+  let namesEnd = namesAt + namesCount
+  let wantedBytes = Array(wanted.utf8)
+  for index in 1..<count {
+    let at = tableAt + index * 64
+    let nameOffset = Int(u32(at))
+    guard nameOffset < namesCount else { continue }
+    let start = namesAt + nameOffset
+    var end = start
+    while end < namesEnd && image[end] != 0 { end += 1 }
+    guard end < namesEnd, Array(image[start..<end]) == wantedBytes else { continue }
+    let offset = Int(u64(at + 24))
+    let size = Int(u64(at + 32))
+    guard offset >= 0, size >= 0, offset <= image.count, size <= image.count - offset
+    else { return nil }
+    return Array(image[offset..<(offset + size)])
+  }
+  return nil
+}
+
 @Suite struct KernelImageLinkTests {
   /// The early images of a boot set (section 6.3) link like the kernel and
   /// are what tarboot's inspection reads them as: the role's profile and
@@ -378,6 +483,110 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
       beyondWindow.role = role
       beyondWindow.expiryTrain = KernelImageVersion(year: 99, month: 1, week: 1)
       #expect(!links(beyondWindow))
+    }
+  }
+
+  /// A boot-set image's `.tirinit` is signed metadata, not memory: the
+  /// linker carries its exact canonical bytes outside every PT_LOAD and the
+  /// loader reads the same invocation order after the image is prepared for
+  /// signing.
+  @Test(arguments: architectures)
+  func initializerTablesAreCarriedAndReadableAfterSigning(_ architecture: KernelImageArchitecture) throws {
+    let tags: [UInt32] = [0x0001_2222, 0x0003_4444]
+    var input = StaticLink(architecture: architecture)
+    input.code = initializerCode(architecture, tags: tags)
+    let records = [
+      LinkTestInitializer(
+        entry: input.codeAt + 16, tag: tags[0], priority: 3, functionIndex: 9),
+      LinkTestInitializer(
+        entry: input.codeAt + 32, tag: tags[1], priority: 4, functionIndex: 2),
+    ]
+    let table = initializerTable(records)
+    input.extraSection = (".tirinit", 0)
+    input.extraSectionAddress = 0
+    input.extraSectionContent = table
+    var described = metadata(architecture)
+    described.role = .systemExecutable
+    let image = try linkKernelImage(
+      input.bytes(), architecture: architecture, metadata: described)
+    #expect(sectionBytes(image.bytes, named: ".tirinit") == table)
+
+    let prepared = try prepareImageSignature(
+      image.bytes, architecture: architecture, role: .systemExecutable,
+      chain: testChain().chain)
+    let plan = prepared.bytes.withUnsafeBytes { raw -> ImageInitializerPlan? in
+      guard
+        let inspected = TarwinLoader.inspectELF(
+          raw, target: architecture.machine, addressLimit: kernelImageByteLimit,
+          finalized: false, requiresEntry: true, requiresLoaderRecords: true)
+      else { return nil }
+      return inspectImageInitializers(
+        inspected, file: raw, machine: architecture.machine, context: .loadingThread)
+    }
+    var running = try #require(plan)
+    #expect(running.count == records.count)
+    let sealed = running.sealForExecution()
+    #expect(sealed)
+    for record in records {
+      let next = running.next()
+      #expect(
+        next
+          == ImageInitializerRecord(
+            imageOffset: record.entry, typeTag: record.tag,
+            priority: record.priority, functionIndex: record.functionIndex))
+    }
+    let end = running.next()
+    #expect(end == nil)
+  }
+
+  /// The consumer never sorts or repairs an initializer table, so malformed
+  /// framing, noncanonical ordering and records that do not name their exact
+  /// typed native entries never leave the producer.
+  @Test func malformedInitializerTablesNeverLeaveTheLinker() throws {
+    let tags: [UInt32] = [0x0001_2222, 0x0003_4444]
+    let probe = StaticLink(architecture: .x64)
+    let entries = [probe.codeAt + 16, probe.codeAt + 32]
+    let ordered = [
+      LinkTestInitializer(entry: entries[0], tag: tags[0], priority: 3, functionIndex: 9),
+      LinkTestInitializer(entry: entries[1], tag: tags[1], priority: 4, functionIndex: 2),
+    ]
+    let valid = initializerTable(ordered)
+    var badMagic = valid
+    badMagic[0] = 0
+    var badReserved = valid
+    badReserved[14] = 1
+    var badCount = valid
+    put32(0, into: &badCount, at: 8)
+    let unordered = initializerTable([
+      LinkTestInitializer(entry: entries[1], tag: tags[1], priority: 4, functionIndex: 2),
+      LinkTestInitializer(entry: entries[0], tag: tags[0], priority: 3, functionIndex: 9),
+    ])
+    let duplicated = initializerTable([
+      ordered[0],
+      LinkTestInitializer(entry: entries[1], tag: tags[1], priority: 3, functionIndex: 9),
+    ])
+    let zeroTag = initializerTable([
+      LinkTestInitializer(entry: entries[0], tag: 0, priority: 3, functionIndex: 9)
+    ])
+    let unaligned = initializerTable([
+      LinkTestInitializer(entry: entries[0] + 1, tag: tags[0], priority: 3, functionIndex: 9)
+    ])
+    var inputs = [badMagic, badReserved, badCount, unordered, duplicated, zeroTag, unaligned, Array(valid.dropLast())]
+      .map { inputWithInitializers(.x64, table: $0, tags: tags) }
+    // A structurally canonical table is still not evidence when the code's
+    // typed entries do not carry the tags it names.
+    inputs.append(inputWithInitializers(.x64, table: valid, tags: [0x0005_6666, tags[1]]))
+    // `.tirinit` is signed metadata, not an allocated input section.
+    var allocated = inputWithInitializers(.x64, table: valid, tags: tags)
+    allocated.extraSection = (".tirinit", 2)
+    inputs.append(allocated)
+
+    for input in inputs {
+      var described = metadata(.x64)
+      described.role = .systemExecutable
+      #expect(throws: KernelLinkError.self) {
+        try linkKernelImage(input.bytes(), architecture: .x64, metadata: described)
+      }
     }
   }
 

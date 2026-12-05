@@ -16,15 +16,44 @@ public enum NVMeError: Error, Equatable {
   case configuration, busy, timeout, device, protocolFault
   case command(UInt16)
 }
+/// The pages of one additional I/O queue pair, wire queue 1 and above
+/// (queue identifiers 2 and above). Each pair owns its private
+/// device-readable PRP list pool: a list page is a command's until that
+/// command's validated completion, and two queues complete independently,
+/// so no page is ever shared across pairs.
+public struct NVMeIOQueuePages {
+  let sq: UInt64, cq: UInt64
+  let lists: [UInt64]
+  var pages: [UInt64] { [sq, cq] + lists }
+  public init?(submission: UInt64, completion: UInt64, prpLists: [UInt64] = []) {
+    sq = submission
+    cq = completion
+    lists = prpLists
+    guard lists.count <= 63, pages.allSatisfy({ $0 != 0 && $0 & 4095 == 0 }),
+      Set(pages).count == pages.count
+    else { return nil }
+  }
+}
 public struct NVMePages {
   let aSQ: UInt64, aCQ: UInt64, sq: UInt64, cq: UInt64, scratch: UInt64
   let lists: [UInt64]
-  var pages: [UInt64] { [aSQ, aCQ, sq, cq, scratch] + lists }
+  let ioQueues: [NVMeIOQueuePages]
+  var pages: [UInt64] {
+    [aSQ, aCQ, sq, cq, scratch] + lists + ioQueues.flatMap(\.pages)
+  }
   /// Queue, Identify and optional device-readable PRP list pages are pinned
-  /// and exclusive to this controller epoch. No chained lists.
+  /// and exclusive to this controller epoch. No chained lists. `ioQueues`
+  /// supplies the pages of additional I/O queue pairs in wire-queue order:
+  /// wire queue 0 is always the pair of `submission`/`completion` (queue
+  /// identifier 1), and `ioQueues[i]` is wire queue i + 1 (queue identifier
+  /// i + 2). At most 63 additional pairs, a 64-pair composition ceiling:
+  /// reference machines expose far fewer hardware queues than processors
+  /// and Tarwin's block layer assigns one ring pair per hardware queue.
+  /// Without `ioQueues` the controller is composed exactly as it always
+  /// was: one I/O queue pair, requests naming any other queue refused.
   public init?(
     adminSubmission: UInt64, adminCompletion: UInt64, submission: UInt64, completion: UInt64,
-    identify: UInt64, prpLists: [UInt64] = []
+    identify: UInt64, prpLists: [UInt64] = [], ioQueues: [NVMeIOQueuePages] = []
   ) {
     aSQ = adminSubmission
     aCQ = adminCompletion
@@ -32,7 +61,9 @@ public struct NVMePages {
     cq = completion
     scratch = identify
     lists = prpLists
-    guard lists.count <= 63, pages.allSatisfy({ $0 != 0 && $0 & 4095 == 0 }),
+    self.ioQueues = ioQueues
+    guard lists.count <= 63, ioQueues.count <= 63,
+      pages.allSatisfy({ $0 != 0 && $0 & 4095 == 0 }),
       Set(pages).count == pages.count
     else { return nil }
   }

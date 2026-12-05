@@ -44,6 +44,13 @@ private struct InputSection {
   var fileBacked: Bool { type != 8 }
 }
 
+/// A non-loaded metadata section the conversion carries into the signed
+/// image bytes rather than into a memory protection class.
+private struct InputMetadataSection {
+  var offset: UInt64
+  var size: UInt64
+}
+
 private struct Reader {
   let bytes: [UInt8]
   func has(_ at: UInt64, _ count: UInt64) -> Bool {
@@ -142,6 +149,85 @@ private func note(_ type: UInt32, _ descriptor: [UInt8]) -> [UInt8] {
   return out
 }
 
+private func little32(_ bytes: [UInt8], _ at: Int) -> UInt32 {
+  (0..<4).reduce(0) { $0 | UInt32(bytes[at + $1]) << ($1 * 8) }
+}
+
+/// The typed local-entry check of IMAGE-WIRE's initializer table, applied
+/// to the output image's one executable load. `entry` is an image RVA; in
+/// this producer file offsets and RVAs of load bytes are the same.
+private func validInitializerEntry(
+  _ entry: UInt64, tag: UInt32, architecture: KernelImageArchitecture,
+  image: [UInt8], codeStart: UInt64, codeFileEnd: UInt64
+) -> Bool {
+  let before: UInt64 = architecture == .x64 ? 5 : 4
+  guard entry & 15 == 0, entry >= before else { return false }
+  let start = entry - before
+  guard start >= codeStart else { return false }
+  let displacement = start - codeStart
+  let fileBytes = codeFileEnd - codeStart
+  guard displacement <= fileBytes else { return false }
+  guard before + 4 <= fileBytes - displacement, entry <= UInt64(image.count)
+  else { return false }
+  let at = Int(entry)
+  guard little32(image, at - 4) == tag else { return false }
+  switch architecture {
+  case .aarch64:
+    return little32(image, at) == 0xd503_245f
+  case .x64:
+    return image[at - 5] == 0xb8 && little32(image, at) == 0xfa1e_0ff3
+  case .rv64:
+    return little32(image, at) == (tag << 12 | 0x17)
+  }
+}
+
+/// Validate the complete canonical `.tirinit` v1 table the linker carries.
+/// The consumer sorts nothing: order, reserved fields, function indexes and
+/// every typed native entry are producer-checked before the bytes are signed.
+/// TarwinLoader's initializer entry point requires an already signed image,
+/// so the unsigned producer cannot call it here; this mirrors its exact v1
+/// checks and the linker tests prove the carried table through that consumer
+/// after signature preparation.
+private func validInitializerTable(
+  _ table: [UInt8], architecture: KernelImageArchitecture,
+  image: [UInt8], codeStart: UInt64, codeFileEnd: UInt64
+) -> Bool {
+  func u16(_ at: Int) -> UInt16 { UInt16(table[at]) | UInt16(table[at + 1]) << 8 }
+  func u32(_ at: Int) -> UInt32 { little32(table, at) }
+  func u64(_ at: Int) -> UInt64 {
+    (0..<8).reduce(0) { $0 | UInt64(table[at + $1]) << ($1 * 8) }
+  }
+  guard table.count >= 16, (table.count - 16) % 20 == 0,
+    u32(0) == 0x494e_4954, u16(4) == 1, u16(6) == 0, u32(12) == 0
+  else { return false }
+  let count = Int(u32(8))
+  guard count != 0, count == (table.count - 16) / 20, count < 1 << 28 else { return false }
+  var previousPriority: UInt16 = 0
+  var previousIndex: UInt32 = 0
+  var first = true
+  for index in 0..<count {
+    let at = 16 + index * 20
+    let entry = u64(at)
+    let tag = u32(at + 8)
+    let priority = u16(at + 12)
+    let functionIndex = u32(at + 16)
+    guard tag != 0, u16(at + 14) == 0, functionIndex < 1 << 28,
+      validInitializerEntry(
+        entry, tag: tag, architecture: architecture, image: image,
+        codeStart: codeStart, codeFileEnd: codeFileEnd)
+    else { return false }
+    if !first {
+      guard priority > previousPriority
+        || (priority == previousPriority && functionIndex > previousIndex)
+      else { return false }
+    }
+    first = false
+    previousPriority = priority
+    previousIndex = functionIndex
+  }
+  return true
+}
+
 /// Convert a static position-independent kernel link into the unsigned
 /// Tessera-profile kernel image for `architecture`.
 ///
@@ -191,6 +277,7 @@ public func linkKernelImage(
   // Classify every section. Anything allocated must be either part of the
   // kernel inventory or dynamic-loader apparatus that is dropped.
   var sections: [InputSection] = []
+  var initializers: InputMetadataSection?
   var dropped: [Range<UInt64>] = []
   var relocationTables: [Range<UInt64>] = []
   for index in 1..<sectionCount {
@@ -221,6 +308,18 @@ public func linkKernelImage(
         guard address <= UInt64.max - size else { throw .layout("section \(sectionName) wraps") }
         dropped.append(address..<(address + size))
       }
+      continue
+    }
+    if sectionName == ".tirinit" {
+      // The native initializer list is signed metadata, never memory of the
+      // protection classes above. One non-loaded nonempty SHT_PROGBITS input
+      // section is carried; an allocated or empty one would either lie about
+      // memory layout or be the empty table the wire format forbids.
+      guard initializers == nil, type == 1, flags == 0, address == 0, size != 0 else {
+        throw .metadata(".tirinit is not one non-loaded initializer table")
+      }
+      guard r.has(offset, size) else { throw .layout(".tirinit outside the file") }
+      initializers = InputMetadataSection(offset: offset, size: size)
       continue
     }
     guard flags & 2 != 0, size != 0 else { continue }
@@ -484,6 +583,19 @@ public func linkKernelImage(
   let records = try kernelLoaderRecords(relativeSlots: slots)
   let recordsAt = out.count
   out += records
+  var initializerOutput: (section: InputMetadataSection, at: Int)?
+  if let initializers {
+    let lower = Int(initializers.offset)
+    let upper = Int(initializers.offset + initializers.size)
+    let initializerAt = out.count
+    initializerOutput = (initializers, initializerAt)
+    out += input[lower..<upper]
+    let table = Array(out[initializerAt..<out.count])
+    guard validInitializerTable(
+      table, architecture: architecture, image: out,
+      codeStart: code.start, codeFileEnd: code.fileEnd)
+    else { throw .metadata(".tirinit is not a canonical initializer table") }
+  }
   programs.append(
     Program(
       type: 4, flags: 4, offset: UInt64(notesAt), address: 0, fileBytes: UInt64(notes.count),
@@ -523,6 +635,12 @@ public func linkKernelImage(
     Header(
       name: intern(".tirload"), type: 1, flags: 0, address: 0, offset: UInt64(recordsAt),
       size: UInt64(records.count), alignment: 8))
+  if let initializerOutput {
+    headers.append(
+      Header(
+        name: intern(".tirinit"), type: 1, flags: 0, address: 0,
+        offset: UInt64(initializerOutput.at), size: initializerOutput.section.size, alignment: 1))
+  }
   let namesHeaderName = intern(".shstrtab")
   let namesFileAt = out.count
   out += names

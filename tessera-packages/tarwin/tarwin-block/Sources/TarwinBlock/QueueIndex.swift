@@ -46,6 +46,8 @@ extension BlockQueue {
   mutating func prepareIndex() {
     var index = slots.count
     vacantHead = -1
+    firstTerminal = -1
+    lastTerminal = -1
     while index > 0 {
       index -= 1
       slots[index].blockers = 0
@@ -126,11 +128,48 @@ extension BlockQueue {
   mutating func vacate(at index: Int) {
     guard slots[index].id != 0 else { return }
     unschedule(at: index)
+    leaveTerminal(at: index)
     release(index)
     slots[index].bytes = 0
     slots[index].reservation = nil
     slots[index].terminal = nil
     slots[index].cancelling = false
+  }
+
+  /// Mark a port-backed operation terminal and append it to the terminal
+  /// release order. Terminal slots no longer occupy the acceptance-order
+  /// index, so those two links carry this order instead; releasing any one
+  /// of them, in or out of order, never scans the slab.
+  mutating func finishTerminal(at index: Int, status: BlockStatus) {
+    guard slots[index].id != 0, slots[index].terminal == nil else { return }
+    if slots[index].scheduled { unschedule(at: index) }
+    slots[index].terminal = status
+    slots[index].before = lastTerminal
+    slots[index].after = -1
+    if lastTerminal >= 0 {
+      slots[Int(lastTerminal)].after = Int32(index)
+    } else {
+      firstTerminal = Int32(index)
+    }
+    lastTerminal = Int32(index)
+  }
+
+  private mutating func leaveTerminal(at index: Int) {
+    guard slots[index].terminal != nil else { return }
+    let previous = slots[index].before
+    let following = slots[index].after
+    if previous >= 0 {
+      slots[Int(previous)].after = following
+    } else {
+      firstTerminal = following
+    }
+    if following >= 0 {
+      slots[Int(following)].before = previous
+    } else {
+      lastTerminal = previous
+    }
+    slots[index].before = -1
+    slots[index].after = -1
   }
 
   // MARK: Lifecycle

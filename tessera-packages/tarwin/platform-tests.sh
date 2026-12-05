@@ -677,6 +677,55 @@ if [ "$(uname -s)" = Darwin ]; then
     swift test --package-path "$root/conformance/tarwind-hosted" \
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
     run_script "$root/conformance/hosted-e2e/check.sh"
+    # Hosted user-mode package integration: exercise the production hosted
+    # machine, pager, loader, syscall gate, scheduler, clock, security,
+    # counter, block, network and file-system paths on the real host kernel.
+    # These are the packages the user-mode boot composes; the aggregate
+    # conformance runner below is not a substitute for their own integration
+    # tests. HostedPanic lives under tests because it is the panic package's
+    # hosted integration probe rather than a product package.
+    for hosted_package in \
+        tarwin-arch-hosted:arch \
+        tarwin-block/hosted/tarwin-block-hosted:block \
+        tarwin-loader/hosted/TarwinLoaderHosted:loader \
+        tarwin-loader/hosted/TarwinLoaderProtected:loader-protected \
+        tarwin-loader/hosted/integration:loader-integration \
+        tarwin-mm/hosted/TarwinMMHosted:mm \
+        tarwin-mm/hosted/Integration:mm-integration \
+        tarwin-net/hosted/tarwin-net-hosted:net \
+        tarwin-panic/tests/HostedPanic:panic \
+        tarwin-power/hosted-clocks:power-clocks \
+        tarwin-sched/hosted:sched \
+        tarwin-security/hosted:security \
+        tarwin-syscall/hosted:syscall-gate \
+        tarwin-syscall/hosted/kernel-gate:kernel-gate \
+        tarwin-syscall/hosted/trap-decode:trap-decode \
+        tarwin-time/hosted:time \
+        tarwin-trace/counters/hosted:counters \
+        trfs/hosted/trfs-hosted:trfs
+    do
+        package=${hosted_package%%:*}
+        scratch=${hosted_package#*:}
+        swift test --package-path "$root/$package" \
+            --scratch-path "$out/hosted-package-$scratch"
+    done
+    # macOS platform integration: the host device wire, capture and driver
+    # packages and the Metal-backed display and GPU paths run against this
+    # Mac's real IOKit, HID, audio, power and Metal services. Their evidence
+    # is host integration evidence beside the user-mode kernel boots, not
+    # evidence of the production drivers running inside a booted Tarwin.
+    for macos_package in \
+        drivers/metal-gpu:metal-gpu \
+        drivers/mac-audio:audio \
+        drivers/mac-display:display \
+        drivers/mac-hid:hid \
+        drivers/mac-power:power
+    do
+        package=${macos_package%%:*}
+        scratch=${macos_package#*:}
+        swift test --package-path "$root/$package" \
+            --scratch-path "$out/hosted-macos-$scratch"
+    done
     # Hosted user-mode conformance execution: the kernel conformance suites of
     # section 34.1 run natively, every case booting its own
     # TarwinArchHostedMachine and driving the kernel packages' production code

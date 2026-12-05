@@ -44,7 +44,7 @@ private func admit(_ bytes: [UInt8]) -> BootSetAuthentication {
   /// every member where the directory says and its digest holding.
   @Test func packedSetIsAdmittedByTarboot() throws {
     let members = fullSet()
-    let bytes = try packBootSetArchive(members)
+    let bytes = try packCompleteBootSetArchive(members, driverNames: ["drivers/nvme"])
     guard case .authenticated(let bootSet) = admit(bytes) else {
       Issue.record("the packed set was refused")
       return
@@ -80,6 +80,62 @@ private func admit(_ bytes: [UInt8]) -> BootSetAuthentication {
         try packBootSetArchive(fullSet() + [BootSetMember(path: path, bytes: [1])])
       }
     }
+  }
+
+  @Test func completePackingRequiresTheBootInventoryAndConfiguration() {
+    #expect(throws: BootSetArchiveError.missingMember("drivers")) {
+      try packCompleteBootSetArchive(fullSet(), driverNames: [])
+    }
+    #expect(throws: BootSetArchiveError.missingMember("drivers/ufs")) {
+      try packCompleteBootSetArchive(fullSet(), driverNames: ["drivers/nvme", "drivers/ufs"])
+    }
+    for path in ["kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
+      "system.trfs.root"]
+    {
+      #expect(throws: BootSetArchiveError.missingMember(path)) {
+        try packCompleteBootSetArchive(
+          fullSet().filter { $0.path != path }, driverNames: ["drivers/nvme"])
+      }
+    }
+
+    var zeroRoot = fullSet()
+    zeroRoot[5].bytes = [UInt8](repeating: 0, count: 32)
+    #expect(throws: BootSetArchiveError.malformedMember("system.trfs.root")) {
+      try packCompleteBootSetArchive(zeroRoot, driverNames: ["drivers/nvme"])
+    }
+    var shortRoot = fullSet()
+    shortRoot[5].bytes = [1]
+    #expect(throws: BootSetArchiveError.malformedMember("system.trfs.root")) {
+      try packCompleteBootSetArchive(shortRoot, driverNames: ["drivers/nvme"])
+    }
+
+    for configuration in [
+      "{\"flags\":[],\"kernelOptions\":[5],\"securityVersion\":3,\"slot\":\"A\"}",
+      "{\"flags\":[\"other\"],\"kernelOptions\":[],\"securityVersion\":3,\"slot\":\"A\"}",
+      "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":03,\"slot\":\"A\"}",
+    ] {
+      var members = fullSet()
+      members[1].bytes = Array(configuration.utf8)
+      #expect(throws: BootSetArchiveError.invalidConfiguration) {
+        try packCompleteBootSetArchive(members, driverNames: ["drivers/nvme"])
+      }
+    }
+
+    var manyOverlays = fullSet()
+    for index in 0..<16 {
+      manyOverlays.append(BootSetMember(path: "dtoverlays/overlay\(index)", bytes: [1]))
+    }
+    #expect(throws: BootSetArchiveError.tooManyDeviceTreeOverlays) {
+      try packCompleteBootSetArchive(manyOverlays, driverNames: ["drivers/nvme"])
+    }
+  }
+
+  @Test func completePackingAcceptsTrainAssignedFlagsAndOptions() throws {
+    var members = fullSet()
+    members[1].bytes = Array(
+      "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,2,3,4],\"securityVersion\":3,\"slot\":\"A\"}"
+        .utf8)
+    _ = try packCompleteBootSetArchive(members, driverNames: ["drivers/nvme"])
   }
 
   /// Packing reads each member once: a set ten times larger costs about ten

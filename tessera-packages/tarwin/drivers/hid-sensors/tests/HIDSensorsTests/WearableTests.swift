@@ -4,8 +4,8 @@ import TarwinIPC
 import XCTest
 
 // The sensors of `Fixtures.wearable`: a linear accelerometer, a pedometer,
-// a hinge and a temperature sensor, end to end through the driver and the
-// ring.
+// a hinge, a temperature sensor, a step detector and a heart-rate sensor,
+// end to end through the driver and the ring.
 
 final class HIDSensorWearableTests: XCTestCase {
   private func samples(_ consumer: inout RingEndpoint) -> [SensorSample] {
@@ -18,10 +18,12 @@ final class HIDSensorWearableTests: XCTestCase {
   }
 
   private func hub(
-    temperatureUnit: Int64 = 0x0100_0100, memory: RingMemory
+    temperatureUnit: Int64 = 0x0100_0100, heartRateUnit: Int64 = 0, memory: RingMemory
   ) throws -> HIDSensorHub<SimulatedHub> {
     try HIDSensorHub(
-      transport: SimulatedHub(descriptor: Fixtures.wearable(temperatureUnit: temperatureUnit)),
+      transport: SimulatedHub(
+        descriptor: Fixtures.wearable(
+          temperatureUnit: temperatureUnit, heartRateUnit: heartRateUnit)),
       writer: memory.writer())
   }
 
@@ -30,17 +32,19 @@ final class HIDSensorWearableTests: XCTestCase {
     XCTAssertTrue(HIDSensorLayout.describesSensors(descriptor))
     let layout = HIDSensorLayout(descriptor)
     XCTAssertEqual(
-      layout.sensors.map(\.kind), [.linearAcceleration, .stepCounter, .hinge, .temperature])
+      layout.sensors.map(\.kind),
+      [.linearAcceleration, .stepCounter, .hinge, .temperature, .stepDetector, .heartRate])
     XCTAssertEqual(layout.unserved, [])
-    XCTAssertEqual(layout.sensors.map(\.inputReportID), [4, 5, 6, 7])
-    XCTAssertEqual(layout.sensors.map { $0.featureReportID == nil }, [true, true, true, true])
+    XCTAssertEqual(layout.sensors.map(\.inputReportID), [4, 5, 6, 7, 8, 9])
+    XCTAssertEqual(
+      layout.sensors.map { $0.featureReportID == nil }, [true, true, true, true, true, true])
   }
 
   func testNewKindsBecomeSamplesInTheUnitsOfTheirKind() throws {
     let memory = RingMemory()
     var hub = try self.hub(memory: memory)
     var consumer = memory.consumer()
-    for index in 0..<4 { _ = try hub.configure(sensor: index, SensorRequest(rateHz: 10)).get() }
+    for index in 0..<6 { _ = try hub.configure(sensor: index, SensorRequest(rateHz: 10)).get() }
 
     let x = Fixtures.little(100, bytes: 2)
     let y = Fixtures.little(0, bytes: 2)
@@ -52,10 +56,15 @@ final class HIDSensorWearableTests: XCTestCase {
       hub.received([6] + Fixtures.little(900, bytes: 2), timestampNanoseconds: 3).failure)
     XCTAssertNil(
       hub.received([7] + Fixtures.little(29315, bytes: 2), timestampNanoseconds: 4).failure)
+    XCTAssertNil(
+      hub.received([8] + Fixtures.little(2, bytes: 1), timestampNanoseconds: 5).failure)
+    XCTAssertNil(
+      hub.received([9] + Fixtures.little(63, bytes: 2), timestampNanoseconds: 6).failure)
 
     let found = samples(&consumer)
     XCTAssertEqual(
-      found.map(\.kind), [.linearAcceleration, .stepCounter, .hinge, .temperature])
+      found.map(\.kind),
+      [.linearAcceleration, .stepCounter, .hinge, .temperature, .stepDetector, .heartRate])
     XCTAssertEqual(found[0].values[0], 9.80665, accuracy: 1e-4)
     XCTAssertEqual(found[0].values[1], 0)
     XCTAssertEqual(found[0].values[2], -2.5 * 9.80665, accuracy: 1e-3)
@@ -64,6 +73,16 @@ final class HIDSensorWearableTests: XCTestCase {
     XCTAssertEqual(found[2].values[0], Float.pi / 2, accuracy: 1e-5)
     // 293.15 kelvin are twenty degrees Celsius.
     XCTAssertEqual(found[3].values[0], 20, accuracy: 1e-2)
+    XCTAssertEqual(found[4].values, [1])
+    XCTAssertEqual(found[5].values, [63])
+  }
+
+  func testAStepTypeOutsideTheSelectorsIsNotAStep() throws {
+    let memory = RingMemory()
+    var hub = try self.hub(memory: memory)
+    _ = try hub.configure(sensor: 4, SensorRequest(rateHz: 10)).get()
+    XCTAssertEqual(
+      hub.received([8, 3], timestampNanoseconds: 1).failure, .noValue)
   }
 
   func testATemperatureInFahrenheitScalesToCelsius() throws {
@@ -98,6 +117,14 @@ final class HIDSensorWearableTests: XCTestCase {
     XCTAssertTrue(layout.sensors.isEmpty)
     XCTAssertEqual(layout.unserved.map(\.type.id), [0xb4])
     XCTAssertNotNil(bringUpError(SimulatedHub(descriptor: d.bytes)))
+  }
+
+  func testAHeartRateInAnOverriddenUnitIsNotServed() throws {
+    // The sensor usages do not allow a heart rate's unit to be overridden:
+    // a field that names one is not a measurement the driver may guess at.
+    let descriptor = try HIDReportDescriptor(bytes: Fixtures.wearable(heartRateUnit: 0x01f0))
+    let layout = HIDSensorLayout(descriptor)
+    XCTAssertEqual(layout.unserved.map(\.type.id), [0x16])
   }
 
   func testAHingeInRadiansIsNotScaled() throws {

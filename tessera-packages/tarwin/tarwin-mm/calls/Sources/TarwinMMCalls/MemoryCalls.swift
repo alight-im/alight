@@ -1016,9 +1016,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     else { return memoryCallError(1) }
     guard hint <= UInt64.max - (alignment - 1) else { return memoryCallError(1) }
     guard let fit = placeDynamically(hint: hint, fit: { space, start, ceiling in
-      let remainder = start % alignment
-      let floor = remainder == 0 ? start : start + (alignment - remainder)
-      return space.firstFit(size: length, floor: floor, alignment: alignment, ceiling: ceiling)
+      // firstFit owns alignment rounding and its overflow proof. Rounding here
+      // as well can overflow before the gap search is even asked when a caller
+      // supplies a huge power-of-two alignment.
+      space.firstFit(size: length, floor: start, alignment: alignment, ceiling: ceiling)
     })
     else { return memoryCallError(30) }
     let reserved = context.withCallerSpace { $0.reserve(base: fit, size: length) }
