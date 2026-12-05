@@ -1,6 +1,6 @@
 import KCore
 
-public enum ProcessorFamily { case arm64, x64, rv64 }
+public enum ProcessorFamily: Equatable, Sendable { case arm64, x64, rv64 }
 
 public struct FirmwareProcessor {
   public let hardwareID: UInt64
@@ -254,14 +254,75 @@ func matches<S: ByteSource>(
   return !cstring || s.byteAt(at + UInt64(n)) == 0
 }
 
-/// DTSpec /cpus: one complete reg tuple per enabled CPU. Non-CPU children
-/// (cpu-map, idle-states, caches) and subnodes of a CPU never create a CPU.
-public func treeProcessors<S: ByteSource>(
+/// The exact reason a flattened device tree cannot produce the machine's
+/// firmware processor inventory. Scratch is validated before any tree byte is
+/// read. Property failures name the binding whose evidence is malformed;
+/// `malformedTree` is reserved for the flattened format itself.
+public enum DeviceTreeProcessorInventoryFailure: Error, Equatable {
+  case invalidProcessorScratch
+  case processorScratchExceedsMaximumCount(provided: Int, maximum: Int)
+  case unsupportedProcessorFamily
+  case malformedTree
+  case duplicateCPUsNode
+  case missingCPUsNode
+  case missingCPUsAddressCells
+  case malformedCPUsAddressCells
+  case missingCPUsSizeCells
+  case malformedCPUsSizeCells
+  case malformedCPUsStatus
+  case malformedTimebaseFrequency
+  case malformedCPUReg
+  case missingCPUReg
+  case malformedCPUDeviceType
+  case missingCPUDeviceType
+  case malformedCPUStatus
+  case malformedCPUEnableMethod
+  case malformedCPUISAExtensions
+  case misnamedCPUNode
+  case malformedHardwareID(hardwareID: UInt64)
+  case duplicateProcessorHardwareID(hardwareID: UInt64)
+  case processorScratchTooSmall(processorIndex: Int, provided: Int)
+  case emptyInventory
+}
+
+private func stageDeviceTreeProcessor(
+  _ cpus: inout StagedCPUs, id: UInt64
+) -> DeviceTreeProcessorInventoryFailure? {
+  let validID: Bool
+  switch cpus.family {
+  case .arm64: validID = id & ~UInt64(0xff00_ffffff) == 0
+  case .x64: validID = false
+  case .rv64: validID = id != .max
+  }
+  guard validID else { return .malformedHardwareID(hardwareID: id) }
+  for index in 0..<cpus.count where cpus.storage[index].hardwareID == id {
+    return .duplicateProcessorHardwareID(hardwareID: id)
+  }
+  guard cpus.count < cpus.storage.count else {
+    return .processorScratchTooSmall(processorIndex: cpus.count, provided: cpus.storage.count)
+  }
+  cpus.storage[cpus.count] = FirmwareProcessor(hardwareID: id, acpiUID: nil)
+  cpus.count += 1
+  return nil
+}
+
+/// Checked DTSpec `/cpus` inventory parser. One complete `reg` tuple produces
+/// each enabled CPU; non-CPU children (`cpu-map`, idle states and caches) and
+/// subnodes of a CPU never create one. The whole flattened tree is consumed
+/// before the inventory answers, so malformed trailing structure cannot be
+/// hidden behind an already complete processor list.
+public func admitTreeProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
-) -> Int? {
-  guard validFirmwareProcessorScratch(storage) else { return nil }
-  guard family != .x64 else { return nil }
+) -> Result<Int, DeviceTreeProcessorInventoryFailure> {
+  guard storage.count <= FirmwareProcessor.maximumCount else {
+    return .failure(.processorScratchExceedsMaximumCount(
+      provided: storage.count, maximum: FirmwareProcessor.maximumCount))
+  }
+  guard validFirmwareProcessorScratch(storage) else {
+    return .failure(.invalidProcessorScratch)
+  }
+  guard family != .x64 else { return .failure(.unsupportedProcessorFamily) }
   var cpus = StagedCPUs(family: family, storage: storage)
   var c = openTree(s)
   var parent = false
@@ -280,11 +341,11 @@ public func treeProcessors<S: ByteSource>(
   var psci: Bool?
   while !c.ended {
     let x = nextItem(s, c: &c)
-    guard !c.failed else { return nil }
+    guard !c.failed else { return .failure(.malformedTree) }
     if x.token == 1 && c.depth == 2 {
       parent = matches(s, at: x.nameAt, length: x.nameLength, "cpus")
       if parent {
-        guard !found else { return nil }
+        guard !found else { return .failure(.duplicateCPUsNode) }
         found = true
       }
     }
@@ -292,7 +353,8 @@ public func treeProcessors<S: ByteSource>(
     if x.token == 1 && c.depth == 3 {
       cpu = x.nameLength > 4 && big(s, p: x.nameAt, n: 4) == 0x6370_7540
       if cpu {
-        guard addressCells != 0 && sizeCells else { return nil }
+        guard addressCells != 0 else { return .failure(.missingCPUsAddressCells) }
+        guard sizeCells else { return .failure(.missingCPUsSizeCells) }
         id = nil
         status = false
         deviceType = false
@@ -308,60 +370,70 @@ public func treeProcessors<S: ByteSource>(
       }
       if c.depth == 2 {
         if family == .rv64 && prop("timebase-frequency") {
-          guard timebase == nil, x.valueLength == 4 else { return nil }
+          guard timebase == nil, x.valueLength == 4 else {
+            return .failure(.malformedTimebaseFrequency)
+          }
           let hz = UInt32(big(s, p: x.valueAt, n: 4))
-          guard hz != 0 else { return nil }
+          guard hz != 0 else { return .failure(.malformedTimebaseFrequency) }
           timebase = hz
         } else if prop("#address-cells") {
-          guard x.valueLength == 4, addressCells == 0 else { return nil }
+          guard x.valueLength == 4, addressCells == 0 else {
+            return .failure(.malformedCPUsAddressCells)
+          }
           addressCells = big(s, p: x.valueAt, n: 4)
-          guard addressCells == 1 || addressCells == 2 else { return nil }
+          guard addressCells == 1 || addressCells == 2 else {
+            return .failure(.malformedCPUsAddressCells)
+          }
         } else if prop("#size-cells") {
-          guard !sizeCells, x.valueLength == 4, big(s, p: x.valueAt, n: 4) == 0 else { return nil }
+          guard !sizeCells, x.valueLength == 4, big(s, p: x.valueAt, n: 4) == 0 else {
+            return .failure(.malformedCPUsSizeCells)
+          }
           sizeCells = true
         } else if prop("status") {
           guard !parentStatus,
             matches(s, at: x.valueAt, length: x.valueLength, "okay", cstring: true)
-          else { return nil }
+          else { return .failure(.malformedCPUsStatus) }
           parentStatus = true
         }
       } else if c.depth == 3 && cpu {
         if family == .arm64 && prop("enable-method") {
-          guard psci == nil else { return nil }
+          guard psci == nil else { return .failure(.malformedCPUEnableMethod) }
           psci = matches(s, at: x.valueAt, length: x.valueLength, "psci", cstring: true)
         } else if family == .rv64 && prop("riscv,isa-extensions") {
-          guard timerExtensions == nil, x.valueLength != 0 else { return nil }
+          guard timerExtensions == nil, x.valueLength != 0 else {
+            return .failure(.malformedCPUISAExtensions)
+          }
           let end = x.valueAt + x.valueLength
           var at = x.valueAt, sstc = false, counter = false
           while at < end {
             let stop = nul(s, p: at, limit: end)
-            guard stop < end, stop > at else { return nil }
+            guard stop < end, stop > at else { return .failure(.malformedCPUISAExtensions) }
             if matches(s, at: at, length: stop - at, "sstc") {
-              guard !sstc else { return nil }
+              guard !sstc else { return .failure(.malformedCPUISAExtensions) }
               sstc = true
             } else if matches(s, at: at, length: stop - at, "zicntr") {
-              guard !counter else { return nil }
+              guard !counter else { return .failure(.malformedCPUISAExtensions) }
               counter = true
             } else if matches(s, at: at, length: stop - at, "ssaia") {
-              guard !ssaia else { return nil }
+              guard !ssaia else { return .failure(.malformedCPUISAExtensions) }
               ssaia = true
             }
             at = stop + 1
           }
           timerExtensions = sstc && counter
         } else if prop("reg") {
-          guard id == nil, x.valueLength == addressCells * 4 else { return nil }
+          guard id == nil, x.valueLength == addressCells * 4 else {
+            return .failure(.malformedCPUReg)
+          }
           id = big(s, p: x.valueAt, n: x.valueLength)
         } else if prop("device_type") {
           guard !deviceType, matches(s, at: x.valueAt, length: x.valueLength, "cpu", cstring: true)
-          else { return nil }
+          else { return .failure(.malformedCPUDeviceType) }
           deviceType = true
         } else if prop("status") {
           guard !status, x.valueLength >= 2,
             nul(s, p: x.valueAt, limit: x.valueAt + x.valueLength) == x.valueAt + x.valueLength - 1
-          else {
-            return nil
-          }
+          else { return .failure(.malformedCPUStatus) }
           status = true
           enabled = matches(s, at: x.valueAt, length: x.valueLength, "okay", cstring: true)
           if !enabled {
@@ -370,20 +442,21 @@ public func treeProcessors<S: ByteSource>(
                 || matches(s, at: x.valueAt, length: x.valueLength, "reserved", cstring: true)
                 || matches(s, at: x.valueAt, length: x.valueLength, "fail", cstring: true)
                 || (x.valueLength >= 7 && big(s, p: x.valueAt, n: 5) == 0x66_6169_6c2d)
-            else { return nil }
+            else { return .failure(.malformedCPUStatus) }
           }
         }
       } else if c.depth == 3 && prop("device_type")
         && matches(s, at: x.valueAt, length: x.valueLength, "cpu", cstring: true)
       {
-        return nil  // A CPU with a reg tuple needs a cpu@<address> node.
+        return .failure(.misnamedCPUNode)
       }
     }
     if x.token == 2 {
       if c.depth == 2 && cpu {
-        guard let id, deviceType else { return nil }
+        guard let id else { return .failure(.missingCPUReg) }
+        guard deviceType else { return .failure(.missingCPUDeviceType) }
         if enabled {
-          guard cpus.append(id, uid: nil) else { return nil }
+          if let failure = stageDeviceTreeProcessor(&cpus, id: id) { return .failure(failure) }
           if timerExtensions == true { cpus.storage[cpus.count - 1].sstcFrequency = timebase }
           cpus.storage[cpus.count - 1].usesPSCI = psci == true
           cpus.storage[cpus.count - 1].supervisorAIA = ssaia
@@ -394,5 +467,19 @@ public func treeProcessors<S: ByteSource>(
       }
     }
   }
-  return cpus.count == 0 ? nil : cpus.count
+  guard found else { return .failure(.missingCPUsNode) }
+  guard cpus.count != 0 else { return .failure(.emptyInventory) }
+  return .success(cpus.count)
+}
+
+/// DTSpec /cpus compatibility form for callers already on the terminal
+/// bad-boot path. Composition code uses `admitTreeProcessors` so malformed
+/// firmware evidence remains distinguishable.
+public func treeProcessors<S: ByteSource>(
+  _ s: S, family: ProcessorFamily,
+  into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+) -> Int? {
+  guard case .success(let count) = admitTreeProcessors(s, family: family, into: storage)
+  else { return nil }
+  return count
 }

@@ -18,6 +18,7 @@ private final class MultiQueueModel: NVMeAccess {
   var commands = [(op: UInt8, qid: UInt32, d10: UInt32, d11: UInt32, prp1: UInt64)]()
   /// The zero-based pair count the controller grants at most; nil grants all.
   var grantCap: UInt32?
+  var diskBlocks: UInt64 = 4096
   var completionsPosted = 0
   private var cqHead = 0, phase = 1
 
@@ -70,8 +71,10 @@ private final class MultiQueueModel: NVMeAccess {
       case 2:
         store(0x5000, 3)
       case 0:
-        store(0x5000, 4096)
-        store(0x5008, 4096)
+        store(0x5000, UInt32(truncatingIfNeeded: diskBlocks))
+        store(0x5004, UInt32(diskBlocks >> 32))
+        store(0x5008, UInt32(truncatingIfNeeded: diskBlocks))
+        store(0x500c, UInt32(diskBlocks >> 32))
         store(0x5080, 9 << 16)
       default:
         status = 2
@@ -196,6 +199,43 @@ final class MultiQueueTests: XCTestCase {
     XCTAssertEqual(m.registers[0x1010], 1)
     XCTAssertEqual(m.load(0x3000 + 64) & 255, 0)  // queue 1 holds no second command
     XCTAssertEqual(doorbellsBefore, nil)
+  }
+
+  func testChainedPRPListsUseTheSelectedQueueOwnPool() throws {
+    let m = MultiQueueModel()
+    m.diskBlocks = 8192
+    let extra = NVMeIOQueuePages(
+      submission: 0x8000, completion: 0x9000, prpLists: [0xc000, 0xd000])!
+    let pages = NVMePages(
+      adminSubmission: 0x1000, adminCompletion: 0x2000, submission: 0x3000,
+      completion: 0x4000, identify: 0x5000, prpLists: [0x6000, 0x7000],
+      ioQueues: [extra])!
+    var driver = try NVMeController.start(m, pages: pages, depth: 8, epoch: 1) { $0.first }
+    XCTAssertEqual(driver.maxTransferBytes, 4 << 20)
+    XCTAssertEqual(driver.limits.maxVectors, 1024)
+
+    func write(_ id: UInt64, queue: UInt32) throws {
+      let r = BlockRequest(
+        id: id, epoch: 1, lba: 0, blocks: 8192, queue: queue, op: .write, qos: .standard,
+        payload: .init(list: 0x20000, vectors: 1))!
+      try driver.submit(
+        r.record(), allows: { _, _, _ in true },
+        readVector: { _ in BlockDmaVector(address: 0x100000, bytes: 4 << 20) })
+    }
+    try write(51, queue: 0)
+    try write(52, queue: 1)
+
+    // A 4 MiB contiguous write names 1,024 data pages: PRP1 directly,
+    // 511 entries before the first chain link and 512 in the second list
+    // page. Each wire queue uses only its own private pair of pages.
+    XCTAssertEqual(m.load(0x3020), 0x6000)
+    XCTAssertEqual(m.load(0x6000 + 511 * 8), 0x7000)
+    XCTAssertEqual(m.load(0x7000 + 511 * 8), 0x4ff000)
+    XCTAssertEqual(m.load(0x8020), 0xc000)
+    XCTAssertEqual(m.load(0xc000 + 511 * 8), 0xd000)
+    XCTAssertEqual(m.load(0xd000 + 511 * 8), 0x4ff000)
+    XCTAssertEqual(m.load(0x6000), 0x101000)
+    XCTAssertEqual(m.load(0xc000), 0x101000)
   }
 
   func testCompletionsSurfaceOnTheirOwnQueue() throws {

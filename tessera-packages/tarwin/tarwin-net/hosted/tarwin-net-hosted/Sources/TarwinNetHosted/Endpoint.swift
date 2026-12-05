@@ -219,6 +219,61 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     return n >= 0 ? .bytes(n) : Self.io(n)
   }
 
+  /// Joins one any-source multicast group on this datagram endpoint.
+  /// Joining is listen authority: it is filtered before the host socket
+  /// option. Interface indexes are numeric; zero lets the host choose the
+  /// default interface, while an IPv6 group zone supplies the index already
+  /// carried by the address. A conflicting explicit index is invalid.
+  public func joinMulticast(_ group: NetAddress, interfaceIndex: UInt32 = 0) throws {
+    let wireGroup = try multicastGroup(group, interfaceIndex: interfaceIndex)
+    let verdict = network.policy.check(
+      NetFlow(app: app, proto: .udp, direction: .listen, address: wireGroup.group))
+    guard verdict == .allow else {
+      network.count(denied: true)
+      if case .deny(let why) = verdict { throw NetError.denied(why) }
+      throw NetError.denied("")
+    }
+    try multicastMembership(wireGroup, command: MCAST_JOIN_GROUP)
+  }
+
+  /// Leaves one multicast group. Leaving only reduces what the endpoint can
+  /// receive, so it is not a new grant decision.
+  public func leaveMulticast(_ group: NetAddress, interfaceIndex: UInt32 = 0) throws {
+    let wireGroup = try multicastGroup(group, interfaceIndex: interfaceIndex)
+    try multicastMembership(wireGroup, command: MCAST_LEAVE_GROUP)
+  }
+
+  private func multicastGroup(
+    _ group: NetAddress, interfaceIndex: UInt32
+  ) throws -> (group: NetAddress, interfaceIndex: UInt32) {
+    guard kind == .datagram, !isClosed else { throw NetError.closed }
+    let wireGroup = group.unmapped
+    guard wireGroup.family == family else { throw NetError.host(EAFNOSUPPORT) }
+    guard wireGroup.isMulticast else { throw NetError.host(EINVAL) }
+    var index = interfaceIndex
+    if wireGroup.family == .v6, wireGroup.zone != 0 {
+      guard index == 0 || index == wireGroup.zone else { throw NetError.host(EINVAL) }
+      index = wireGroup.zone
+    }
+    return (wireGroup, index)
+  }
+
+  private func multicastMembership(
+    _ membership: (group: NetAddress, interfaceIndex: UInt32), command: Int32
+  ) throws {
+    var request = group_req()
+    request.gr_interface = membership.interfaceIndex
+    membership.group.withSockaddr { address, length in
+      withUnsafeMutableBytes(of: &request.gr_group) { destination in
+        destination.copyBytes(from: UnsafeRawBufferPointer(start: address, count: Int(length)))
+      }
+    }
+    let level = membership.group.family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
+    guard setsockopt(fd, level, command, &request, socklen_t(MemoryLayout<group_req>.size)) == 0 else {
+      throw NetError.host(errno)
+    }
+  }
+
   /// Receives one datagram. Datagrams from sources the filter denies are
   /// dropped; replies from peers this app sent to are allowed.
   public func receiveDatagram(into buf: UnsafeMutableRawBufferPointer) throws -> (Int, NetAddress)? {
@@ -378,7 +433,13 @@ public final class HostedNetwork: @unchecked Sendable {
       guard reserve(app) else { throw NetError.limit }
     }
     let fd = try socket(local.family, datagramSocketType, app)
-    guard local.withSockaddr({ bind(fd, $0, $1) }) == 0 else {
+    // The host requires SO_BROADCAST before a limited-broadcast send. The
+    // option is mechanism, not authority: policy still filters every
+    // destination before sendto(), and no entitlement implies broadcast.
+    var broadcast: Int32 = 1
+    guard setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, 4) == 0,
+      local.withSockaddr({ bind(fd, $0, $1) }) == 0
+    else {
       let e = errno
       _ = systemClose(fd)
       release(app)

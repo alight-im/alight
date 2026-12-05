@@ -1554,9 +1554,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "probe.power.x64-halt-idle", suite: "power",
-    path: "tarwin-power/power-ports/tests/HaltIdleProbe/run.sh",
+    path: "tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh",
     relatedCases: ["power.wake"],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     "drivers.usb-bluetooth", suite: "devices", package: "drivers/usb-bluetooth",
     filter: "UsbBluetoothTests", relatedCases: deviceCases),
@@ -1753,6 +1753,75 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "image.boot-options", suite: "boot-update", package: "tarwin-image/bootopts",
     filter: "TarwinBootOptsTests", relatedCases: bootCases,
     additionalSuites: ["loader-signing"]),
+  HostSuiteEntry(
+    "fuzz.block", suite: "storage", package: "conformance/fuzz", filter: "BlockFuzzTests",
+    relatedCases: storageCases, additionalSuites: ["devices"]),
+  HostSuiteEntry(
+    "fuzz.journal", suite: "storage", package: "conformance/fuzz", filter: "JournalFuzzTests",
+    relatedCases: ["storage.power-cut", "storage.trfs-format-reference"]),
+  HostSuiteEntry(
+    "fuzz.syscall-dispatch", suite: "system-calls", package: "conformance/fuzz",
+    filter: "SyscallDispatchFuzzTests", relatedCases: syscallCases + ["syscall.continuous-fuzz"]),
+  HostSuiteEntry(
+    "objects.revoke", suite: "objects-ipc", package: "tarwin-object/revoke",
+    filter: "TarwinObjectRevokeTests", relatedCases: ["objects.handle-lifetime"]),
+  HostSuiteEntry(
+    "loader.memory", suite: "loader-signing", package: "tarwin-loader/loader-memory",
+    filter: "TarwinLoaderMemoryTests",
+    relatedCases: ["loader.page-integrity", "loader.image-integrity"],
+    additionalSuites: ["memory"]),
+  HostSuiteEntry(
+    "gpu.memory-objects", suite: "gpu", package: "tarwin-gpu/memory",
+    filter: "TarwinGPUMemoryObjectsTests",
+    relatedCases: ["gpu.memory-charging", "gpu.device-local-aperture"]),
+  HostSuiteEntry(
+    "hv.nested-virtualization", suite: "hypervisor", package: "tarwin-hv/nested",
+    filter: "TarwinHVNestedTests", relatedCases: ["hv.nested", "hv.reject-nested"]),
+  HostSuiteEntry(
+    "power.kernel-log", suite: "power", package: "tarwin-power/kernel-log",
+    filter: "TarwinPowerKernelLogTests", relatedCases: ["trace.log-filter-ring"],
+    additionalSuites: ["probes"]),
+  HostSuiteEntry(
+    "packaging.validation", suite: "boot-update", package: "packaging",
+    filter: "TarwinPackagingTests",
+    relatedCases: ["boot.rollback", "boot.recovery", "boot.ab-fallback"]),
+  HostSuiteEntry(
+    script: "probe.x64.user-fault", suite: "platform",
+    path: "tarwin-arch-x64/tests/UserFaultProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.ap-trampoline", suite: "platform",
+    path: "tarwin-arch-x64/tests/APTrampolineProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.sve-call-boundary", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh",
+    relatedCases: ["sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.hard-lockup", suite: "devices",
+    path: "tarwin-arch-rv64/tests/HardLockupProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "integration.metal-hosted", suite: "gpu",
+    path: "conformance/check-metal-host.sh",
+    relatedCases: ["device.kmetal-paravirtual-gpu", "tvmm.mosaic-present-deadline"],
+    requirements: [.apple, .metal]),
+  HostSuiteEntry(
+    script: "platform.composition-boundaries", suite: "platform",
+    path: "conformance/e2e/check-composition-boundaries.sh",
+    relatedCases: ["train.kernel-profile", "train.layers"],
+    additionalSuites: ["boot-update"], takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "boot.w0-boundaries", suite: "boot-update",
+    path: "conformance/e2e/check-w0-boundaries.sh",
+    relatedCases: ["boot.live-update", "boot.rollback"],
+    additionalSuites: ["platform"], takesWorkDirectory: true),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

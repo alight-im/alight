@@ -53,6 +53,13 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   case processorInventoryAlreadyAdmitted
   /// The unchanged failure evidence of ACPI root-chain and MADT validation.
   case processorInventoryAdmission(ACPIProcessorDiscoveryFailure)
+  /// The unchanged failure evidence of flattened-device-tree `/cpus`
+  /// validation for a device-tree processor inventory.
+  case deviceTreeInventoryAdmission(DeviceTreeProcessorInventoryFailure)
+  /// The startup controller is for a different processor family than the
+  /// inventory admission parsed. Equal hardware numbers in another family are
+  /// not evidence for this machine.
+  case processorInventoryFamilyMismatch(admitted: ProcessorFamily, startup: ProcessorFamily)
   /// The startup controller's population is not the admitted firmware
   /// inventory's population.
   case processorInventoryPopulationMismatch(admittedProcessors: Int, startupProcessors: Int)
@@ -68,9 +75,11 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
 /// real artifacts of the boot through it: the admitted boot information
 /// block, the checksum-valid UEFI runtime services of a UEFI boot, the
 /// physical memory inventory's usable-memory total computed from the same
-/// pinned map bytes admission validated, the ACPI processor inventory
-/// admitted through the immutable RSDP root on x64, the all-or-nothing CPU
-/// publication of that inventory, the completed machine-wide capability
+/// pinned map bytes admission validated, the processor inventory admitted
+/// through the immutable RSDP root on x64 or through the immutable flattened
+/// device-tree root on arm64 and rv64 (falling back to RSDP when the handoff
+/// has no device tree), the all-or-nothing CPU publication of that inventory,
+/// the completed machine-wide capability
 /// reduction and finally the heap layout whose sizing derives from the
 /// admitted inventory rather than from any caller assertion.
 ///
@@ -97,6 +106,13 @@ public struct EarlyBootComposition {
   /// these identities before any publication write.
   public private(set) var admittedACPIProcessorCount: Int?
   private var acpiProcessorInventory: UnsafeBufferPointer<FirmwareProcessor>?
+  private var acpiProcessorInventoryFamily: ProcessorFamily?
+  /// The number of processors device-tree discovery wrote in immutable
+  /// firmware order. Device-tree inventories carry no ACPI UID; identity
+  /// comparison below therefore binds exactly the hardware identifier.
+  public private(set) var admittedDeviceTreeProcessorCount: Int?
+  private var deviceTreeProcessorInventory: UnsafeBufferPointer<FirmwareProcessor>?
+  private var deviceTreeProcessorInventoryFamily: ProcessorFamily?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The established heap layout, present once the heap is established.
@@ -172,7 +188,36 @@ public struct EarlyBootComposition {
       return .failure(.processorInventoryAdmission(failure))
     case .success(let count):
       acpiProcessorInventory = UnsafeBufferPointer(rebasing: storage[..<count])
+      acpiProcessorInventoryFamily = family
       admittedACPIProcessorCount = count
+      return .success(count)
+    }
+  }
+
+  /// Admit the machine's device-tree processor inventory through the
+  /// immutable handoff device-tree root. `source` is stable caller-pinned
+  /// memory indexed by physical address; the flattened tree parser itself is
+  /// re-based at that root, so no caller-supplied table address can become a
+  /// second opinion. `storage` is caller-pinned inventory scratch whose first
+  /// returned entries become the composition's immutable publication evidence.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitDeviceTreeProcessorInventory<S: ByteSource>(
+    _ source: S, family: ProcessorFamily,
+    into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+  ) -> Result<Int, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.deviceTree != 0 else { return .failure(.processorInventoryAbsentInHandoff) }
+    guard deviceTreeProcessorInventory == nil else {
+      return .failure(.processorInventoryAlreadyAdmitted)
+    }
+    let tree = WindowedSource(source: source, base: info.deviceTree)
+    switch TarwinBoot.admitTreeProcessors(tree, family: family, into: storage) {
+    case .failure(let failure):
+      return .failure(.deviceTreeInventoryAdmission(failure))
+    case .success(let count):
+      deviceTreeProcessorInventory = UnsafeBufferPointer(rebasing: storage[..<count])
+      deviceTreeProcessorInventoryFamily = family
+      admittedDeviceTreeProcessorCount = count
       return .success(count)
     }
   }
@@ -247,25 +292,51 @@ public struct EarlyBootComposition {
     guard publishedProcessorCount == nil else {
       return .failure(.ordering(.processorPopulationAlreadyPublished))
     }
-    if controller.family == .x64 {
+    let inventory: UnsafeBufferPointer<FirmwareProcessor>
+    let inventoryFamily: ProcessorFamily
+    switch controller.family {
+    case .x64:
       guard let info = bootInfo, info.rsdp != 0 else {
         return .failure(.processorInventoryAbsentInHandoff)
       }
-      guard let inventory = acpiProcessorInventory else {
-        return .failure(.processorInventoryNotAdmitted)
+      guard let acpiInventory = acpiProcessorInventory,
+        let acpiFamily = acpiProcessorInventoryFamily
+      else { return .failure(.processorInventoryNotAdmitted) }
+      inventory = acpiInventory
+      inventoryFamily = acpiFamily
+    case .arm64, .rv64:
+      guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+      if info.deviceTree != 0 {
+        guard let treeInventory = deviceTreeProcessorInventory,
+          let treeFamily = deviceTreeProcessorInventoryFamily
+        else { return .failure(.processorInventoryNotAdmitted) }
+        inventory = treeInventory
+        inventoryFamily = treeFamily
+      } else if info.rsdp != 0 {
+        guard let acpiInventory = acpiProcessorInventory,
+          let acpiFamily = acpiProcessorInventoryFamily
+        else { return .failure(.processorInventoryNotAdmitted) }
+        inventory = acpiInventory
+        inventoryFamily = acpiFamily
+      } else {
+        return .failure(.processorInventoryAbsentInHandoff)
       }
-      guard inventory.count == controller.processorCount else {
-        return .failure(
-          .processorInventoryPopulationMismatch(
-            admittedProcessors: inventory.count, startupProcessors: controller.processorCount))
-      }
-      for index in inventory.indices {
-        let processor = inventory[index]
-        guard controller.inventoryEntryMatches(
-          index, hardwareID: processor.hardwareID, acpiUID: processor.acpiUID)
-        else {
-          return .failure(.processorInventoryIdentityMismatch(inventoryIndex: index))
-        }
+    }
+    guard inventoryFamily == controller.family else {
+      return .failure(.processorInventoryFamilyMismatch(
+        admitted: inventoryFamily, startup: controller.family))
+    }
+    guard inventory.count == controller.processorCount else {
+      return .failure(
+        .processorInventoryPopulationMismatch(
+          admittedProcessors: inventory.count, startupProcessors: controller.processorCount))
+    }
+    for index in inventory.indices {
+      let processor = inventory[index]
+      guard controller.inventoryEntryMatches(
+        index, hardwareID: processor.hardwareID, acpiUID: processor.acpiUID)
+      else {
+        return .failure(.processorInventoryIdentityMismatch(inventoryIndex: index))
       }
     }
     switch controller.publishKernelEnteredCPUs(into: publication) {

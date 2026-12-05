@@ -127,7 +127,7 @@ final class DriverTests: XCTestCase {
     try checkFrames(options, large, largeMode)
   }
 
-  func testFramesAreStampedWithTheTimeTheyArrived() throws {
+  func testFrameGapsMatchTheCaptureInterval() throws {
     let rig = try Rig()
     try rig.start()
     try rig.stream(small)
@@ -141,6 +141,61 @@ final class DriverTests: XCTestCase {
     // On the monotonic clock, not the bus's.
     XCTAssertGreaterThan(times[0], rig.clockOffset)
     XCTAssertLessThanOrEqual(times.last!, rig.now)
+    rig.assertClean()
+  }
+
+  func testFramesAreStampedWithTheTimeTheyWereCaptured() throws {
+    var options = SimulatedCamera.Options()
+    // Four milliseconds of sensor pipeline behind every capture: timing
+    // the frame as it arrives would put it whole milliseconds late.
+    options.pipelineMicroseconds = 4000
+    let rig = try Rig(options)
+    try rig.start()
+    try rig.stream(jpeg)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 8 }
+    // The camera stamps its payloads: the stamp is the capture instant
+    // they name, on the monotonic clock, however long the frame then
+    // took to cross the bus, to within the bus's service intervals.
+    for (frame, capture) in zip(rig.client.taken, rig.camera.captureTimes) {
+      let expected = rig.clockOffset + capture * 1000
+      XCTAssertLessThan(abs(Int64(frame.timestamp) - Int64(expected)), 1_000_000)
+    }
+    rig.assertClean()
+  }
+
+  func testACameraWhoseClockDriftsKeepsCaptureTimeStamps() throws {
+    var options = SimulatedCamera.Options()
+    options.clockDriftPPM = 400
+    let rig = try Rig(options)
+    try rig.start()
+    try rig.stream(jpeg)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 8 }
+    for (frame, capture) in zip(rig.client.taken, rig.camera.captureTimes) {
+      let expected = rig.clockOffset + capture * 1000
+      XCTAssertLessThan(abs(Int64(frame.timestamp) - Int64(expected)), 1_000_000)
+    }
+    rig.assertClean()
+  }
+
+  func testACameraThatDoesNotStampIsTimedAsItArrives() throws {
+    var options = SimulatedCamera.Options()
+    options.timestamps = false
+    options.pipelineMicroseconds = 4000
+    let rig = try Rig(options)
+    try rig.start()
+    try rig.stream(jpeg)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 8 }
+    // No stamps in the payloads: the frame is timed as its first bytes
+    // arrive, the sensor pipeline behind its capture.
+    for (frame, capture) in zip(rig.client.taken, rig.camera.captureTimes) {
+      XCTAssertGreaterThanOrEqual(
+        frame.timestamp, rig.clockOffset + capture * 1000 + 3_000_000)
+    }
+    let times = rig.client.taken.map(\.timestamp)
+    for (earlier, later) in zip(times, times.dropFirst()) {
+      let gap = Int64(later) - Int64(earlier)
+      XCTAssertLessThan(abs(gap - 33_250_000), 3_000_000)
+    }
     rig.assertClean()
   }
 

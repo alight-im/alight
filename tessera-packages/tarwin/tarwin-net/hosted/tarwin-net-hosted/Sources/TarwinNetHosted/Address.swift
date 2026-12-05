@@ -69,10 +69,25 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
     return a.family == .v4 ? a.bytes[0] == 127 : a.bytes == NetAddress.loopback(.v6).bytes
   }
   public var isUnspecified: Bool { unmapped.bytes.allSatisfy { $0 == 0 } }
-  public var isMulticastOrBroadcast: Bool {
+  /// IPv4 169.254/16 or IPv6 fe80::/10 link-local. A scoped IPv6
+  /// link-local address remains link-local in its zone.
+  public var isLinkLocal: Bool {
     let a = unmapped
-    return a.family == .v4 ? a.bytes[0] >= 224 : a.bytes[0] == 0xff
+    if a.family == .v4 { return a.bytes[0] == 169 && a.bytes[1] == 254 }
+    return a.bytes[0] == 0xfe && a.bytes[1] & 0xc0 == 0x80
   }
+  /// IPv4 224/4 or IPv6 ff00::/8. IPv4 240/4 is reserved, not multicast.
+  public var isMulticast: Bool {
+    let a = unmapped
+    return a.family == .v4 ? a.bytes[0] & 0xf0 == 224 : a.bytes[0] == 0xff
+  }
+  /// The limited broadcast address. Directed broadcast is a property of an
+  /// interface prefix, so this host-agnostic endpoint type does not infer it.
+  public var isLimitedBroadcast: Bool {
+    let a = unmapped
+    return a.family == .v4 && a.bytes.allSatisfy { $0 == 0xff }
+  }
+  public var isMulticastOrBroadcast: Bool { isMulticast || isLimitedBroadcast }
 
   public var description: String {
     var buf = [CChar](repeating: 0, count: 64)

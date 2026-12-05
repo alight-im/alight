@@ -30,6 +30,15 @@ final class NetHostedTests: XCTestCase {
     XCTAssertTrue(NetPrefix("fe80::/10")!.contains(NetAddress("fe80::1", port: 0)!))
     XCTAssertNil(NetPrefix("10.0.0.0/33"))
     XCTAssertTrue(mapped.unmapped.family == .v4)
+    XCTAssertTrue(NetAddress("169.254.1.2", port: 0)!.isLinkLocal)
+    XCTAssertTrue(NetAddress("fe80::1%3", port: 0)!.isLinkLocal)
+    XCTAssertTrue(NetAddress("239.255.255.250", port: 0)!.isMulticast)
+    XCTAssertTrue(NetAddress("ff02::fb", port: 0)!.isMulticast)
+    XCTAssertFalse(NetAddress("240.0.0.1", port: 0)!.isMulticast, "240/4 is reserved, not multicast")
+    XCTAssertTrue(NetAddress("255.255.255.255", port: 0)!.isLimitedBroadcast)
+    XCTAssertFalse(NetAddress("255.255.255.255", port: 0)!.isMulticast)
+    XCTAssertFalse(NetAddress("192.168.1.255", port: 0)!.isLimitedBroadcast,
+      "directed broadcast depends on an interface prefix")
   }
 
   func testScopedIPv6AddressesAreNumericAndExact() {
@@ -115,10 +124,41 @@ final class NetHostedTests: XCTestCase {
     XCTAssertEqual(f("app", .outbound, "192.168.1.1"), .deny("rule"))
     XCTAssertEqual(f("app", .listen, "0.0.0.0", 8080), .deny("no server entitlement"))
     XCTAssertEqual(f("app", .listen, "127.0.0.1", 8080), .allow)
-    XCTAssertEqual(f("app", .outbound, "224.0.0.251", 5353, .udp), .deny("multicast"))
+    XCTAssertEqual(f("app", .outbound, "224.0.0.251", 5353, .udp), .allow)
     XCTAssertEqual(f("other", .outbound, "1.1.1.1"), .deny("no client entitlement"))
     XCTAssertEqual(f("other", .outbound, "8.8.8.8", 53, .udp), .allow)
     XCTAssertEqual(f("ghost", .outbound, "1.1.1.1"), .deny("unknown app"))
+  }
+
+  func testLocalEntitlementIsLinkLocalAndMulticastDiscovery() {
+    let p = NetPolicy()
+    p.setEntitlements(NetEntitlements(local: true), for: "discovery")
+    func f(_ direction: NetDirection, _ address: String, _ proto: NetProtocol = .udp) -> NetVerdict {
+      p.check(NetFlow(
+        app: "discovery", proto: proto, direction: direction,
+        address: NetAddress(address, port: 5353)!))
+    }
+    XCTAssertEqual(f(.outbound, "169.254.1.2"), .allow)
+    XCTAssertEqual(f(.outbound, "239.255.255.250"), .allow)
+    XCTAssertEqual(f(.outbound, "fe80::1%3"), .allow)
+    XCTAssertEqual(f(.outbound, "ff02::fb"), .allow)
+    XCTAssertEqual(f(.outbound, "8.8.8.8"), .deny("no client entitlement"))
+    XCTAssertEqual(f(.outbound, "127.0.0.1"), .deny("no client entitlement"))
+    XCTAssertEqual(f(.outbound, "255.255.255.255"), .deny("broadcast"))
+    XCTAssertEqual(f(.listen, "239.255.255.250"), .allow)
+    XCTAssertEqual(f(.inbound, "169.254.1.2"), .allow)
+    XCTAssertEqual(f(.inbound, "192.0.2.10"), .deny("no server entitlement"))
+
+    let broadcastRule = NetPolicy(rules: [
+      NetRule(.allow, direction: .outbound, prefix: NetPrefix("255.255.255.255/32"))
+    ])
+    broadcastRule.setEntitlements(NetEntitlements(), for: "announcer")
+    XCTAssertEqual(
+      broadcastRule.check(NetFlow(
+        app: "announcer", proto: .udp, direction: .outbound,
+        address: NetAddress("255.255.255.255", port: 9)!)),
+      .allow,
+      "an explicit rule can authorize limited broadcast")
   }
 
   /// The hosted client fixture grant: app-bound allow 43871, deny 43872, terminal deny-all.
@@ -230,6 +270,51 @@ final class NetHostedTests: XCTestCase {
     n.policy.setRules([NetRule(.deny, direction: .outbound, ports: 9...9)])
     XCTAssertThrowsError(
       try Array("z".utf8).withUnsafeBytes { try a.sendDatagram($0, to: .loopback(.v4, port: 9)) })
+  }
+
+  func testDatagramBroadcastOptionAndMulticastMembership() throws {
+    let p = NetPolicy()
+    p.setEntitlements(NetEntitlements(client: true), for: "app")
+    let n = HostedNetwork(policy: p)
+    let endpoint = try n.datagram(app: "app", on: v4)
+    var enabled: Int32 = 0
+    var length = socklen_t(MemoryLayout<Int32>.size)
+    XCTAssertEqual(getsockopt(endpoint.fd, SOL_SOCKET, SO_BROADCAST, &enabled, &length), 0)
+    XCTAssertNotEqual(enabled, 0)
+
+    let group = NetAddress("224.0.0.1", port: 0)!
+    XCTAssertThrowsError(try endpoint.joinMulticast(group)) {
+      XCTAssertEqual($0 as? NetError, .denied("no server entitlement"))
+    }
+    XCTAssertEqual(n.deniedCount, 1)
+
+    p.setEntitlements(NetEntitlements(client: true, local: true), for: "app")
+    let loopbackInterface = if_nametoindex("lo0")
+    XCTAssertNotEqual(loopbackInterface, 0)
+    try endpoint.joinMulticast(group, interfaceIndex: loopbackInterface)
+    try endpoint.leaveMulticast(group, interfaceIndex: loopbackInterface)
+    XCTAssertThrowsError(try endpoint.joinMulticast(.loopback(.v4))) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    XCTAssertThrowsError(try endpoint.joinMulticast(NetAddress("ff02::1", port: 0)!)) {
+      XCTAssertEqual($0 as? NetError, .host(EAFNOSUPPORT))
+    }
+  }
+
+  func testScopedIPv6MulticastInterfaceValidation() throws {
+    let p = NetPolicy()
+    p.setEntitlements(NetEntitlements(local: true), for: "app")
+    let n = HostedNetwork(policy: p)
+    let endpoint = try n.datagram(app: "app", on: .loopback(.v6))
+    let scoped = NetAddress("ff02::1%3", port: 0)!
+    XCTAssertThrowsError(try endpoint.joinMulticast(scoped, interfaceIndex: 4)) {
+      XCTAssertEqual($0 as? NetError, .host(EINVAL))
+    }
+    let loopbackInterface = if_nametoindex("lo0")
+    XCTAssertNotEqual(loopbackInterface, 0)
+    let loopbackGroup = try XCTUnwrap(NetAddress("ff02::1%\(loopbackInterface)", port: 0))
+    try endpoint.joinMulticast(loopbackGroup)
+    try endpoint.leaveMulticast(loopbackGroup)
   }
 
   func testPerAppLimit() throws {

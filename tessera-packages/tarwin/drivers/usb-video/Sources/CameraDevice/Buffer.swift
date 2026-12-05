@@ -14,7 +14,9 @@
 //     0   sequence: odd while the driver writes the slot
 //     1   bytes in the frame
 //     2-3 the frame's number, from one; zero for an empty slot
-//     4-5 the monotonic time the frame's first bytes arrived, in nanoseconds
+//     4-5 the monotonic time the frame was captured, in nanoseconds, for
+//         a camera that stamps its payloads; the time the frame's first
+//         bytes arrived for one that does not
 //
 // Frame `n` is in slot `(n - 1) % slots` until frame `n + slots` begins.
 

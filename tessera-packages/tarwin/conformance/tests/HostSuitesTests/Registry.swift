@@ -70,9 +70,12 @@ private func tarwinRoot() -> URL {
       #expect(FileManager.default.fileExists(atPath: script.path), Comment(rawValue: entry.id))
       let text = try String(contentsOf: script, encoding: .utf8)
       if path.hasPrefix("conformance/") {
-        // The harness's own scripts are POSIX shell and lower the priority
-        // of what they build and run themselves.
-        #expect(text.hasPrefix("#!/bin/sh\n"), Comment(rawValue: entry.id))
+        // The harness's own scripts are POSIX shell or, where the artifact
+        // matrix needs arrays, bash; either way they lower the priority of
+        // what they build and run themselves.
+        #expect(
+          text.hasPrefix("#!/bin/sh\n") || text.hasPrefix("#!/bin/bash\n"),
+          Comment(rawValue: entry.id))
         #expect(text.contains("nice"), Comment(rawValue: entry.id))
       } else {
         // A package's probe names its shell; the runner lowers its priority.
@@ -100,15 +103,19 @@ private func tarwinRoot() -> URL {
     "integration.qemu-device-hotplug-guest", "integration.qemu-storage-suite-guest",
     "integration.qemu-dump-guest", "integration.qemu-stop-guest",
     "integration.qemu-boot-guest", "integration.qemu-syscalls-guest",
+    "integration.qemu-network-guest", "integration.metal-hosted",
+    "platform.composition-boundaries", "boot.w0-boundaries",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })
-  for entry in scripts where !entry.id.hasPrefix("platform.") {
+  // Guest-boot integration scripts require QEMU; the compile gates and the
+  // hosted Metal check run on the host itself instead.
+  for entry in scripts where entry.id.hasPrefix("integration.qemu") {
     #expect(entry.requirements.contains(.qemu), Comment(rawValue: entry.id))
   }
   for entry in scripts {
     #expect(entry.filter.hasSuffix(".sh"), Comment(rawValue: entry.id))
-    #expect(entry.packagePath == "conformance", Comment(rawValue: entry.id))
+    #expect(entry.packagePath.hasPrefix("conformance"), Comment(rawValue: entry.id))
   }
   #expect(scripts.contains { $0.suite == "hypervisor" })
   #expect(scripts.contains { $0.suite == "storage" })
@@ -135,7 +142,7 @@ private func tarwinRoot() -> URL {
   }
   let wired = Set(
     hostSuiteEntries.compactMap { entry -> String? in
-      guard case .script(let path) = entry.execution, path.hasPrefix("conformance/check-")
+      guard case .script(let path) = entry.execution, path.hasPrefix("conformance/")
       else { return nil }
       return URL(fileURLWithPath: path).lastPathComponent
     })
@@ -149,7 +156,7 @@ private func tarwinRoot() -> URL {
 @Test func scriptToolRequirementsFollowTheToolsEachScriptInvokes() throws {
   let root = tarwinRoot()
   for entry in hostSuiteEntries {
-    guard case .script(let path) = entry.execution, path.hasPrefix("conformance/check-")
+    guard case .script(let path) = entry.execution, path.hasPrefix("conformance/")
     else { continue }
     let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
     let invokesLLDB = text.contains("TARWIN_LLDB") || text.contains("lldb")

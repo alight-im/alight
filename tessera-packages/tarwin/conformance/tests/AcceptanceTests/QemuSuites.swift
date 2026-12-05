@@ -114,6 +114,8 @@ import Testing
       (hypervisorBehaviorNames, "hypervisor-behavior", "tarwin-hypervisor-health"),
       (powerBehaviorNames, "power-behavior", "tarwin-power-health"),
       (probeBehaviorNames, "probe-behavior", "tarwin-probe-health"),
+      (tvmmBehaviorNames, "tvmm-behavior", "tarwin-tvmm-health"),
+      (androidBehaviorNames, "android-behavior", "tarwin-android-health"),
     ]
     for (names, rowKind, health) in behaviorSuites {
       for (key, behavior) in names {
