@@ -714,6 +714,7 @@ func run() throws {
   let listen = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--tcp-listen"
   let intx = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--intx"
   let blockMQ = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--block-mq"
+  let nvmeMQ = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--nvme-mq"
   let nvme = CommandLine.arguments.count == 3 && ["--nvme", "--nvme-vtd", "--nvme-discard"].contains(CommandLine.arguments[2])
   let coldPCI = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--cold-virt-pci"
   let signed = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--trfs-signed-pcr11"
@@ -726,7 +727,7 @@ func run() throws {
     CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd"].contains(CommandLine.arguments[2])
   guard
     CommandLine.arguments.count == 2 || translated || neighbors || streams || tcp || listen || intx
-      || blockMQ || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
+      || blockMQ || nvmeMQ || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
     let machine = Machine(
       rawValue: URL(fileURLWithPath: CommandLine.arguments[1]).lastPathComponent)
   else {
@@ -735,6 +736,7 @@ func run() throws {
   guard !translated || machine == .x64 else { throw Failure("--vtd requires q35") }
   guard !intx || machine == .x64 else { throw Failure("--intx requires q35") }
   guard !nvme || machine == .x64 else { throw Failure("--nvme requires q35") }
+  guard !nvmeMQ || machine == .x64 else { throw Failure("--nvme-mq requires q35") }
   guard !ufs || machine == .x64 else { throw Failure("--ufs requires q35") }
   let disk = FileManager.default.temporaryDirectory.appendingPathComponent(
     UUID().uuidString + ".raw")
@@ -801,6 +803,10 @@ func run() throws {
     try testUFS(
       binary: CommandLine.arguments[1], disk: disk,
       translated: CommandLine.arguments[2] == "--ufs-vtd")
+    return
+  }
+  if nvmeMQ {
+    try testNVMeMultiQueue(binary: CommandLine.arguments[1], disk: disk)
     return
   }
   if nvme {
@@ -916,6 +922,8 @@ do {
       ? "PASS: q35 UFS translated command pages and directional scatter DMA; nine page drains, read remap, both backing files verified"
       : CommandLine.arguments.last == "--ufs"
         ? "PASS: q35 UFS discovered LUs 1 and 2, stopped on invalid selection, verified LU 2 scatter write/FUA/flush/read and unchanged LU 1"
+        : CommandLine.arguments.last == "--nvme-mq"
+          ? "PASS: two NVMe I/O queue pairs carried concurrent ring-pair write/read traffic, queue-zero flush and exact backing bytes"
         : CommandLine.arguments.last == "--nvme-discard"
           ? "PASS: q35 NVMe consumed one translated DSM range, completed discard and preserved every byte outside it"
         : CommandLine.arguments.last == "--nvme-vtd"

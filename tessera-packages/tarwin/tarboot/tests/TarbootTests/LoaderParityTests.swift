@@ -72,8 +72,9 @@ func imageIsReadAsTheKernelLoaderReadsIt(_ image: [UInt8], machine: UInt16) -> B
 /// copy to the loader: over real images and every damaged variant of their
 /// structure, tarboot accepts what the loader accepts and reads it the same
 /// way. The one rule tarboot adds is BO-033's: it refuses at inspection an
-/// image whose thread-local template or read-only-after-relocation header is
-/// malformed, which the loader refuses later, when it reserves them.
+/// image whose thread-local template is malformed, which the loader refuses
+/// later, when it reserves the template. RELRO structure is inspection-time
+/// evidence on both sides.
 final class LoaderParityTests: XCTestCase {
   private struct Source: ByteSource {
     let bytes: UnsafeRawBufferPointer
@@ -131,15 +132,12 @@ final class LoaderParityTests: XCTestCase {
     return value
   }
 
-  /// Whether a program header names a thread-local template or a
-  /// read-only-after-relocation extent: what BO-033 has tarboot check early.
-  private func hasEarlyCheckedHeader(_ bytes: [UInt8]) -> Bool {
+  /// Whether a program header names a thread-local template: what BO-033 has
+  /// tarboot check earlier than the kernel loader.
+  private func hasEarlyCheckedTLSHeader(_ bytes: [UInt8]) -> Bool {
     let table = word(bytes, 32, 8)
     let count = word(bytes, 56, 2)
-    for index in 0..<count {
-      let kind = word(bytes, table + index * 56, 4)
-      if kind == 7 || kind == 0x6474_e552 { return true }
-    }
+    for index in 0..<count where word(bytes, table + index * 56, 4) == 7 { return true }
     return false
   }
 
@@ -191,7 +189,7 @@ final class LoaderParityTests: XCTestCase {
             refused += 1
             if loaders != nil {
               XCTAssertTrue(
-                hasEarlyCheckedHeader(image),
+                hasEarlyCheckedTLSHeader(image),
                 "\(name): byte \(offset) = \(damaged) is refused by tarboot alone")
             }
           }

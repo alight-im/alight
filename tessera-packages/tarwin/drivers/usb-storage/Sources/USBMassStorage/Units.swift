@@ -1,0 +1,117 @@
+/// What one logical unit of a mass-storage interface is, as its INQUIRY
+/// answer reports it. A multi-LUN device — a card reader, a composite
+/// stick with a CD-ROM emulation unit — numbers its units from zero to the
+/// maximum GET MAX LUN returns, and every number in between answers
+/// INQUIRY: which kind of device it is, or that nothing is there.
+public enum USBStorageUnitKind: Equatable, Sendable {
+  /// No device at this logical unit: INQUIRY's peripheral qualifier says
+  /// nothing is or can be connected here (or the peripheral device type is
+  /// the no-device type), or the unit refuses INQUIRY itself with
+  /// ILLEGAL REQUEST.
+  case absent
+  /// A direct-access block device: the kind `USBDisk` serves.
+  case directAccess
+  /// A device of another peripheral device type (an optical drive, a tape,
+  /// a media changer): present, but nothing this package serves. The value
+  /// is the peripheral device type.
+  case other(UInt8)
+}
+
+/// The logical units of one mass-storage interface, scanned once when the
+/// interface is claimed. The scan asks every unit for its INQUIRY answer
+/// and nothing more: whether a direct-access unit then becomes a disk —
+/// whether it has a medium, what its geometry is — is `USBDisk`'s bring-up,
+/// which runs per unit. The SCSI command contract stays serialized across
+/// all of a interface's units: the one worker the interface's composition
+/// is built around owns every disk it makes, so two units never have a
+/// command on the wire at once, however many there are.
+public struct USBMassStorageUnits: Equatable, Sendable {
+  /// The answer GET MAX LUN gave: the highest logical-unit number the
+  /// device has. A device that STALLs the request has unit zero only.
+  public let maximumLUN: UInt8
+  /// What each unit answered, indexed by logical-unit number; the count is
+  /// `maximumLUN + 1`.
+  public let units: [USBStorageUnitKind]
+  /// The numbers of the units that are direct-access block devices, in
+  /// unit order.
+  public var directAccessLUNs: [UInt8] {
+    units.enumerated().compactMap { $0.element == .directAccess ? UInt8($0.offset) : nil }
+  }
+
+  /// Scan a Bulk-Only interface. A device whose maximum is fifteen or more
+  /// is outside what the transport's four-bit unit field carries and is
+  /// refused rather than truncated.
+  public init(pipes: any USBStoragePipes, interface: BulkInterface) throws {
+    let maximum = try pipes.getMaxLUN(interface: interface.number) ?? 0
+    guard maximum < 16 else { throw StorageError.lun }
+    var scanned: [USBStorageUnitKind] = []
+    scanned.reserveCapacity(Int(maximum) + 1)
+    for lun in 0...maximum {
+      var transport: any SCSICommandTransport = try BulkOnly(pipes, interface, lun: lun)
+      scanned.append(try Self.probe(&transport))
+    }
+    maximumLUN = maximum
+    units = scanned
+  }
+
+  /// Scan over transports made per logical unit, the form a UAS
+  /// composition uses: each unit's transport carries the unit in every
+  /// information unit it sends, so the scan is the same commands over a
+  /// transport constructed for the unit. `makeTransport` must return a
+  /// fresh serialized transport for the unit it is given.
+  static func scan(
+    maximumLUN: UInt8, makeTransport: (UInt8) throws -> any SCSICommandTransport
+  ) throws -> USBMassStorageUnits {
+    var scanned: [USBStorageUnitKind] = []
+    scanned.reserveCapacity(Int(maximumLUN) + 1)
+    for lun in 0...maximumLUN {
+      var transport = try makeTransport(lun)
+      scanned.append(try probe(&transport))
+    }
+    return USBMassStorageUnits(maximumLUN: maximumLUN, units: scanned)
+  }
+
+  private init(maximumLUN: UInt8, units: [USBStorageUnitKind]) {
+    self.maximumLUN = maximumLUN
+    self.units = units
+  }
+
+  /// One unit's INQUIRY over its serialized transport. Only the first
+  /// answer byte decides: the peripheral qualifier in its high bits says
+  /// whether the device the type names is connected at all, the peripheral
+  /// device type in its low bits what it is.
+  static func probe(_ transport: inout any SCSICommandTransport) throws -> USBStorageUnitKind {
+    let inquiry: [UInt8]
+    do {
+      inquiry = try transport.run([0x12, 0, 0, 0, 36, 0], .input(36))
+    } catch StorageError.commandFailed {
+      // A unit the device does not implement at all can refuse even
+      // INQUIRY; ILLEGAL REQUEST is the sense that means the unit is not
+      // there. Any other refusal is the device misbehaving, not an
+      // absence.
+      guard try sense(&transport) == 5 else { throw StorageError.commandFailed }
+      return .absent
+    }
+    guard inquiry.count >= 1 else { throw StorageError.shortTransfer }
+    let qualifier = inquiry[0] >> 5
+    let type = inquiry[0] & 0x1f
+    guard qualifier == 0, type != 0x1f else { return .absent }
+    return type == 0 ? .directAccess : .other(type)
+  }
+
+  private static func sense(_ transport: inout any SCSICommandTransport) throws -> UInt8? {
+    if let automatic = transport.automaticSense, !automatic.isEmpty {
+      return senseKey(automatic)
+    }
+    return senseKey(try transport.run([3, 0, 0, 0, 18, 0], .input(18)))
+  }
+
+  private static func senseKey(_ sense: [UInt8]) -> UInt8? {
+    guard sense.count >= 8 else { return nil }
+    switch sense[0] & 0x7f {
+    case 0x70, 0x71: return sense[2] & 15
+    case 0x72, 0x73: return sense[1] & 15
+    default: return nil
+    }
+  }
+}

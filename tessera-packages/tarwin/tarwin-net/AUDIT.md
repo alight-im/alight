@@ -563,6 +563,14 @@ profile. Refused promotion
 memory commits nothing: an ordinary handshake stays retryable, and Fast Open memory is committed before the SYN/ACK so
 a peer is never answered into a half-established connection. The compiled
 set, listener included, compiles allocation-free for all three targets.
+NET-115 places the connection objects themselves in the table's owner
+memory: `TcpConnectionObjectTable` formats one aligned object slot per
+`FlowTable` slot in caller storage, initializes a moved-in connection in
+place, moves it back out on removal and destroys live occupants at table
+teardown. The hosted `ConnectionTable` now only allocates that object
+storage and the flow-index words; the per-connection class box and slot
+array are gone. Connection slab bytes remain per-connection hosted
+allocations until the uniform table-slot layout lands.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

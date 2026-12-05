@@ -97,6 +97,7 @@ check runs from this directory:
 swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(command -v qemu-system-x86_64)" --nvme
 swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(command -v qemu-system-x86_64)" --nvme-vtd
 swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(command -v qemu-system-x86_64)" --nvme-discard
+swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(command -v qemu-system-x86_64)" --nvme-mq
 ```
 
 The host discovers q35's NVMe function and its active namespace, sends a 12 KiB
@@ -115,3 +116,13 @@ controller decoded one translated descriptor for exactly eight blocks at LBA
 64. It checks the client completion and every backing byte outside that range.
 Discard is a hint; the test does not require discarded blocks to read as zero
 or establish physical flash reclamation.
+
+The multi-queue fixture composes a second I/O queue pair with its own private
+PRP list page, publishes writes through both per-hardware-queue A.4 ring pairs
+before polling either completion queue, then reads both sectors back through
+the same lanes. Each completion must carry its own wire queue into its own
+reply ring. A device-wide flush submitted on queue zero completes through
+that lane, then every backing byte outside the two written sectors is checked
+unchanged. It is device-model evidence for queue creation, routing and
+independent completion under QEMU, not a booted Tarwin driver or physical
+parallelism proof.

@@ -46,9 +46,40 @@ extension ELFReader {
     return nil
   }
 
+  /// TVISA 18.2's mandatory relative order for the sections it names.
+  /// `.tirimport` and `.tirfeat` are part of the `.data.rel.ro` ordering
+  /// position. ELF metadata sections that TVISA does not order (`.tirload`,
+  /// `.tirinit`, dynamic-string tables and notes) do not participate here;
+  /// the rest of the inventory validator constrains their form and placement.
+  func tesseraSectionOrder(_ bit: UInt32) -> UInt8? {
+    switch bit {
+    case UInt32(1) << 0: return 0  // .text.startup
+    case UInt32(1) << 1: return 1  // .text
+    case UInt32(1) << 2: return 2  // .text.cold
+    case UInt32(1) << 3: return 3  // .rodata
+    case UInt32(1) << 4: return 4  // .eh_frame_hdr
+    case UInt32(1) << 5: return 5  // .eh_frame
+    case UInt32(1) << 6: return 6  // .tirlsda
+    case UInt32(1) << 7: return 7  // .tirtrap
+    case UInt32(1) << 8, UInt32(1) << 9, UInt32(1) << 10: return 8  // rel-ro position
+    case UInt32(1) << 11: return 9  // .data
+    case UInt32(1) << 12: return 10  // .bss
+    case UInt32(1) << 13: return 11  // .tdata
+    case UInt32(1) << 14: return 12  // .tbss
+    case UInt32(1) << 15: return 13  // .tirgpu
+    case UInt32(1) << 16: return 14  // .ridlmeta
+    case UInt32(1) << 17: return 15  // .tirdeps
+    case UInt32(1) << 18: return 16  // .tirbridge
+    case UInt32(1) << 19: return 17  // .tirrt
+    default: return nil
+    }
+  }
+
   /// Validate that every nonzero, non-string-table section belongs to the
-  /// Tessera native-image inventory. The string-table and Tessera note sections are ELF
-  /// structural metadata; the string-table section is exempt by index. A missing section table is empty.
+  /// Tessera native-image inventory and that the sections TVISA names are in
+  /// TVISA 18.2 order. The string-table and Tessera note sections are ELF
+  /// structural metadata; the string-table section is exempt by index. A
+  /// missing section table is empty.
   func validSectionInventory(programs: Range<Int>) -> Bool {
     let offset = u64(40)
     let count = Int(u16(60))
@@ -65,6 +96,7 @@ extension ELFReader {
       !names.isEmpty, bytes[names.lowerBound] == 0, bytes[names.upperBound - 1] == 0
     else { return false }
     var seen: UInt32 = 0
+    var lastTvisaOrder: UInt8 = 0
     var dynsymAt: Int?
     var dynstrAt: Int?
     var dynstrIndex = 0
@@ -80,6 +112,10 @@ extension ELFReader {
       guard end < limit, end != start, let bit = tesseraSectionBit(start..<end),
         seen & bit == 0
       else { return false }
+      if let order = tesseraSectionOrder(bit) {
+        guard order >= lastTvisaOrder else { return false }
+        lastTvisaOrder = order
+      }
       if bit == UInt32(1) << 22 {
         dynsymAt = at
       }
