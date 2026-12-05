@@ -54,6 +54,10 @@ public enum ReplicationTuning {
   public static let election: Duration = .milliseconds(1_500)
   /// Base election timeout expressed in seconds for Foundation date arithmetic.
   public static let electionSeconds = 1.5
+  /// Largest key-plus-value content one snapshot piece carries, unless one
+  /// pair alone is larger. The piece format counts pairs in its offset; this
+  /// byte budget bounds the wire frame and scan memory instead.
+  static let snapshotChunkBytes = 256 * 1_024
 }
 
 /// A single-member and Raft-style multi-member replication engine.
@@ -434,10 +438,12 @@ public actor ReplicationNode {
     resetElectionDeadline(from: date)
     guard leader == sender else { throw KwiftDBError.invalidEncoding("snapshot sender does not match its leader id") }
     let offsetValue = try Self.unsigned(offset)
-    if offsetValue.isZero { installBuffer = SnapshotBuffer(index: index, term: indexTerm, members: newMembers, pairs: [], nextOffset: .zero) }
-    guard var buffer = installBuffer, buffer.index == index, buffer.term == indexTerm,
-          buffer.nextOffset == offsetValue else {
-      throw KwiftDBError.invalidEncoding("snapshot pieces are missing or out of order")
+    if offsetValue.isZero {
+      installBuffer = SnapshotBuffer(leaderTerm: incoming, index: index, term: indexTerm, members: newMembers, pairs: [], nextOffset: .zero)
+    }
+    guard var buffer = installBuffer, buffer.leaderTerm == incoming, buffer.index == index,
+          buffer.term == indexTerm, buffer.members == newMembers, buffer.nextOffset == offsetValue else {
+      throw KwiftDBError.invalidEncoding("snapshot pieces are missing, inconsistent or out of order")
     }
     buffer.pairs.append(contentsOf: pairs)
     buffer.nextOffset = buffer.nextOffset.adding(UInt64(pairs.count))
@@ -453,7 +459,7 @@ public actor ReplicationNode {
     }
     snapshotPairs.sort { $0.key.lexicographicallyPrecedes($1.key) }
     try await database.replaceAll(with: snapshotPairs)
-    let replacement = ReplicationSnapshot(index: index, term: indexTerm, members: newMembers)
+    let replacement = ReplicationSnapshot(index: index, term: indexTerm, members: buffer.members)
     try await log.store(snapshot: replacement)
     snapshot = replacement
     members = newMembers
@@ -506,14 +512,7 @@ public actor ReplicationNode {
   private func sendAppend(to member: String, at date: Date) async throws {
     guard let next = nextIndex[member] else { return }
     if let snapshot, next <= snapshot.index {
-      let freshSnapshot = ReplicationSnapshot(index: appliedIndex, term: try await term(at: appliedIndex), members: members)
-      let pairs = try await database.allPairs()
-      try await log.store(snapshot: freshSnapshot)
-      self.snapshot = freshSnapshot
-      outgoing.append(PeerMessage(member: member, message: .install(
-        term: term, leader: group.me, index: freshSnapshot.index, indexTerm: freshSnapshot.term,
-        members: freshSnapshot.members, offset: .zero, pairs: pairs, done: true
-      )))
+      try await sendSnapshot(to: member)
       return
     }
     let previousIndex = try Self.decremented(next)
@@ -525,6 +524,44 @@ public actor ReplicationNode {
       entries: entries, commit: commitIndex, live: live
     )))
     lastHeartbeat = date
+  }
+
+  /// Sends the consistent database state at one applied index as ordered,
+  /// byte-bounded snapshot pieces. Capturing the store snapshot can suspend,
+  /// so the applied index is checked again afterwards: if entries were applied
+  /// concurrently, the capture is discarded and retaken rather than pairing a
+  /// newer database image with an older log index.
+  private func sendSnapshot(to member: String) async throws {
+    let capture = try await consistentDatabaseSnapshot()
+    let freshSnapshot = ReplicationSnapshot(index: capture.index, term: try await term(at: capture.index), members: members)
+    try await log.store(snapshot: freshSnapshot)
+    snapshot = freshSnapshot
+
+    var start: [UInt8] = []
+    var offset = DatabaseUInt(0)
+    let snapshotTerm = term
+    while true {
+      let chunk = try capture.view.scanChunk(from: start, maximumBytes: ReplicationTuning.snapshotChunkBytes)
+      let done = chunk.nextStart == nil
+      outgoing.append(PeerMessage(member: member, message: .install(
+        term: snapshotTerm, leader: group.me, index: freshSnapshot.index, indexTerm: freshSnapshot.term,
+        members: freshSnapshot.members, offset: try Number(offset.description), pairs: chunk.pairs, done: done
+      )))
+      guard let nextStart = chunk.nextStart else { return }
+      offset = offset.adding(UInt64(chunk.pairs.count))
+      start = nextStart
+      // A large scan does not monopolise the state machine between pieces.
+      await Task.yield()
+    }
+  }
+
+  /// Captures a store snapshot known to belong to the returned applied index.
+  private func consistentDatabaseSnapshot() async throws -> (index: Number, view: StoreReadSnapshot) {
+    while true {
+      let index = appliedIndex
+      let view = try await database.storageSnapshot()
+      if appliedIndex == index { return (index, view) }
+    }
   }
 
   private func isLive(_ id: String, at date: Date) -> Bool {
@@ -639,6 +676,7 @@ public actor ReplicationNode {
 }
 
 private struct SnapshotBuffer {
+  let leaderTerm: Number
   let index: Number
   let term: Number
   let members: [Member]

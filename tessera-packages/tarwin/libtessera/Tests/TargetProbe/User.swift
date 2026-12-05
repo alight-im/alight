@@ -8,6 +8,7 @@ import LibTesseraNative
 import LibTesseraTarwin
 import Synchronization
 import TarwinABI
+import TarwinIPC
 import TarwinRandomCore
 import TarwinTime
 
@@ -696,6 +697,130 @@ func memoryInformation(_ kernel: inout Kernel, _ memory: Handle) -> MemoryInfo? 
   return result
 }
 
+/// Section 31 "Ports and completions" with section 10.5's ring-backed
+/// ports: the rings live in the pinned frames of one memory object, the
+/// kernel stamps the ring header when the port is published, and packets
+/// the process posts land in the completion ring as ring records, oldest
+/// first, in the record encoding of Appendix A. Refusals: a memory handle
+/// that is not memory, a second pin while one lives, a misaligned offset.
+/// Nothing here may sleep: every wait polls or names an instant that has
+/// passed. Returns the number of the first check that failed, or zero.
+func ringPortChecks(_ kernel: inout Kernel, passed: UInt64) -> UInt64 {
+  // Sixty-four entries of the port stride: the header page plus the two
+  // rings, exactly the length the kernel requires of the range. The
+  // object is one page larger, four pages in all, so the composition's
+  // large-page reservation places every frame of it in one contiguous
+  // aligned run and the pinned range's frames are contiguous, as the
+  // rings require; the fourth page is never part of the pin.
+  let entries: UInt32 = 64
+  let length = UInt64(4096 + 2 * 64 * 64)
+  guard let memory = try? kernel.memoryCreate(size: 4 * 4096) else { return 130 }
+  var ringBase: UInt64 = 0
+  // A handle that is not a memory object is wrong for rings whatever the
+  // range is; a misaligned offset is invalid before the memory is looked
+  // at. Both checks enter the kernel: only the entry count is the
+  // library's own to know.
+  guard let plainPort = try? kernel.portCreate() else { return 130 }
+  guard refusal({ () throws(TesseraError) in
+      _ = try kernel.portCreate(
+        ring: PortRingDescriptor(memory: plainPort, offset: 0, length: length, entryCount: entries))
+    }) == .wrongType,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.portCreate(
+        ring: PortRingDescriptor(memory: memory, offset: 1, length: length, entryCount: entries))
+    }) == .invalidArgument,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(plainPort) }) == .ok
+  else { return 131 }
+
+  guard let port = try? kernel.portCreate(
+    ring: PortRingDescriptor(memory: memory, offset: 0, length: length, entryCount: entries))
+  else { return 132 }
+
+  // The frames behind the object are pages of this image's own memory.
+  // The kernel stamped the ring header at the range's first frame when it
+  // published the port: the magic and version of Appendix A name it.
+  let backing = imageAddress() + Published.backingOffset
+  for page in 0..<Published.backingPages {
+    let at = backing + UInt64(page) * 4096
+    guard let words = UnsafePointer<UInt32>(bitPattern: UInt(at)) else { continue }
+    if words[0] == RingFormat.magic,
+      words[1] & 0xffff == UInt32(RingFormat.version), words[1] >> 16 == 0
+    {
+      ringBase = at
+      break
+    }
+  }
+  guard ringBase != 0 else { return 133 }
+
+  // A second pin while one lives is refused even over the same object,
+  // and the first port's rings are undisturbed by the attempt.
+  guard refusal({ () throws(TesseraError) in
+      _ = try kernel.portCreate(
+        ring: PortRingDescriptor(memory: memory, offset: 0, length: length, entryCount: entries))
+    }) == .busy
+  else { return 134 }
+
+  // The completion-ring endpoint over the pinned memory: fresh, so every
+  // index stands at zero and the header names the port completion side.
+  var posted = false
+  var popped = false
+  var emptied = false
+  if let atomic = UnsafePointer<Atomic<UInt32>>(bitPattern: UInt(ringBase)) {
+    let words = UnsafeBufferPointer(start: atomic, count: Int(length) / 4)
+    if var endpoint = RingEndpoint(fresh: words, completion: true, producer: false),
+      endpoint.isPortCompletionReader
+    {
+      // Two posted packets queue on the port; the pump of Port.enter
+      // moves them into the completion ring as two ring records in order,
+      // stamped by the kernel with the time it published them at. The
+      // third pop of an emptied ring waits. What the process reads from
+      // the ring afterwards never enters the kernel.
+      let first = Completion(key: 0x5151, result0: 11, result1: 12, aux: 13)
+      let second = Completion(key: 0x5252, result0: 14, result1: 15, aux: 16)
+      posted = refusal({ () throws(TesseraError) in try kernel.portPost(port, packet: first) })
+          == .ok
+        && refusal({ () throws(TesseraError) in try kernel.portPost(port, packet: second) })
+          == .ok
+      // The pump moves the queue into the ring before it answers; with
+      // both packets gone from the queue and an instant behind the clock
+      // there is nothing to wait for, so the answer is the timeout of an
+      // empty port, never a sleep.
+      if posted {
+        posted = refusal({ () throws(TesseraError) in
+          try kernel.portEnter(port, deadline: passed) }) == .timeout
+      }
+      if posted {
+        var record = RingRecord()
+        var secondRecord = RingRecord()
+        if case .transferred = endpoint.pop(into: &record),
+          case .transferred = endpoint.pop(into: &secondRecord)
+        {
+          func pair(_ record: RingRecord, _ index: Int) -> UInt64 {
+            UInt64(record.words[index]) | UInt64(record.words[index + 1]) << 32
+          }
+          popped = pair(record, 0) == 0x5151 && pair(record, 8) == 11
+            && pair(record, 10) == 12 && pair(record, 12) == 13
+            && record.words[2] == 0 && pair(record, 14) >= passed
+            && pair(secondRecord, 0) == 0x5252 && pair(secondRecord, 8) == 14
+            && pair(secondRecord, 10) == 15 && pair(secondRecord, 12) == 16
+            && pair(secondRecord, 14) >= pair(record, 14)
+          var spare = RingRecord()
+          if case .wait = endpoint.pop(into: &spare) { emptied = true }
+        }
+      }
+    }
+  }
+  guard posted, popped, emptied else { return 135 }
+
+  // The port dies before its memory: closing both names in that order is
+  // the lifetime section 10.5 gives the pin. The kernel settles the
+  // port's death after the process is gone and must release the pin then.
+  guard refusal({ () throws(TesseraError) in try kernel.handleClose(port) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(memory) }) == .ok
+  else { return 137 }
+  return 0
+}
+
 /// Section 31 "Memory": memory objects over the kernel's pool. Creation,
 /// the zero fill, writes and reads across a page boundary, range and size
 /// refusals, resize, shared and copy-on-write slices, locking, and rights
@@ -1121,6 +1246,12 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   // 11b. Memory objects: creation, reads and writes, resize, slices, lock.
   let failedMemory = memoryChecks(&kernel, kernelAddress: kernelAddress)
   guard failedMemory == 0 else { stop(failedMemory) }
+
+  // 11c. Ring-backed ports: pinned memory-object frames carry the rings,
+  // posted completions land in the completion ring. Runs after the memory
+  // checks so no later object reuses frames a dying ring port still names.
+  let failedRingPort = ringPortChecks(&kernel, passed: t0)
+  guard failedRingPort == 0 else { stop(failedRingPort) }
 
   // 12. Close-many takes its names from this process's memory; afterwards
   // every name is dead.

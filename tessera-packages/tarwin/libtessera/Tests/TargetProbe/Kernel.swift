@@ -151,6 +151,13 @@ struct KernelState {
   var memoryObjectsMinted: UInt64 = 0
   var memoryObjectsDestroyed: UInt64 = 0
   var memoryBindingsRetired: UInt64 = 0
+  /// The one ring pin a port of this probe can hold at a time (Tarwin
+  /// section 10.5): the koid of the memory object whose frames back the
+  /// rings, its first pinned object page and the pinned page count. Zero
+  /// pages is no pin.
+  var ringPinKoid: UInt64 = 0
+  var ringPinFirstPage: Int = 0
+  var ringPinPages: Int = 0
 }
 
 /// The probe's kernel memory is one zeroed region the boot code reserves.
@@ -391,13 +398,18 @@ struct ProbeMachine: CallMachine {
 
 /// Status codes of the refusals below (Tarwin section 9.2).
 enum Refusal {
+  static let invalidArgument: UInt32 = 1
   static let invalidHandle: UInt32 = 2
   static let unsupported: UInt32 = 10
+  static let busy: UInt32 = 22
+  static let outOfMemory: UInt32 = 30
 }
 
-/// The operations a port's rings would carry. This probe has no Memory
-/// objects, so no port ever has rings and nothing reaches a backend: each
-/// operation is refused the way a kernel that does not carry it refuses.
+/// The operations a port's rings would carry. This probe has no observers
+/// or timers and its channels do not cross rings, so no ring operation
+/// ever completes: each is refused the way a kernel that does not carry
+/// it refuses. Completions the process posts are the port queue's own
+/// work and reach the completion ring without the backend.
 struct NoRingOperations: PortRingBackend, PortNotifications {
   var notifications: KernelPortNotifications<ProbeMachine>
 
@@ -434,15 +446,72 @@ struct NoRingOperations: PortRingBackend, PortNotifications {
 }
 
 extension ProbeMachine: PortCallMachine {
-  /// No Memory object exists here, so no range can back rings.
+  /// Pin the frames behind a page-aligned range of one memory object for a
+  /// port's rings (Tarwin section 10.5): commit the pages, then resolve
+  /// every one to its frame of the backing store. The rings are one
+  /// contiguous shared buffer, so the frames must be one contiguous run
+  /// and no live pin may overlap them. The backing store is memory of the
+  /// process image's own range, so what the pin returns is memory the
+  /// process reaches without a kernel entry. Nothing in this machine ever
+  /// reclaims, compresses or moves a committed frame, so the composition's
+  /// commit is what keeps the frames resident and fixed for the pin's
+  /// whole lifetime; there is no separate residency state to carry.
   func pinPortRing(memory: UnsafePointer<ObjectHeader>, offset: UInt64, length: UInt64)
     -> PortRingPin
-  { .refused(Refusal.unsupported) }
-  func unpinPortRing(_ pin: UInt64) {}
+  {
+    let state = Layout.state
+    guard offset & 4095 == 0, length & 4095 == 0, length != 0,
+      length / 4096 <= UInt64(Layout.memoryBackingPages)
+    else { return .refused(Refusal.invalidArgument) }
+    let composition = state.pointee.memoryComposition
+    guard let object = composition.pointee.object(forKoid: memory.pointee.koid)
+    else { return .refused(Refusal.invalidHandle) }
+    let firstPage = Int(offset / 4096)
+    let pages = Int(length / 4096)
+    // The pool holds one pin at a time: a second range, overlapping or
+    // not, is the contention a fuller kernel reports as busy.
+    guard state.pointee.ringPinPages == 0 else { return .refused(Refusal.busy) }
+    let range = firstPage..<(firstPage + pages)
+    guard composition.pointee.commitObject(object, pageRange: range)
+    else { return .refused(Refusal.outOfMemory) }
+    var firstFrame = -1
+    var contiguous = true
+    for page in range {
+      guard let frame = composition.pointee.objects.translationFrame(object, page: page),
+        case .frame(let number) = frame.location
+      else {
+        contiguous = false
+        break
+      }
+      if firstFrame == -1 {
+        firstFrame = number
+      } else if number != firstFrame + page - firstPage {
+        contiguous = false
+        break
+      }
+    }
+    guard contiguous, firstFrame >= 0 else { return .refused(Refusal.outOfMemory) }
+    state.pointee.ringPinKoid = memory.pointee.koid
+    state.pointee.ringPinFirstPage = firstPage
+    state.pointee.ringPinPages = pages
+    let base = UInt(imageBase() + Published.backingOffset) + UInt(firstFrame) * 4096
+    return .pinned(
+      UnsafeMutableRawBufferPointer(
+        start: UnsafeMutableRawPointer(bitPattern: base), count: pages * 4096),
+      pin: 1)
+  }
+  /// Release the probe's one pin. The frames stay committed to the memory
+  /// object; what ends here is the destroyed port's use of them.
+  func unpinPortRing(_ pin: UInt64) {
+    guard pin == 1 else { return }
+    Layout.state.pointee.ringPinPages = 0
+    Layout.state.pointee.ringPinKoid = 0
+  }
   func ringBackend(_ notifications: KernelPortNotifications<ProbeMachine>) -> NoRingOperations {
     NoRingOperations(notifications: notifications)
   }
-  // No port has rings, and no operation stays pending behind a port.
+  // No ring operation completes, and no operation stays pending behind a
+  // port, so no provider event reaches the machine.
   func portEvent(_ event: PortQueueEvent) {}
   func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
   func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
@@ -747,11 +816,12 @@ struct ProbeMemoryContext: MemoryCallContext {
 
   // Invariant: the composition pointer is pinned storage carved once at
   // kernel start; the probe's single thread makes every access exclusive.
+  // The addressors, not the coroutine form: a coroutine accessor boxes its
+  // frame under the strict no-allocations checker, which is the heap
+  // allocation an embedded kernel does not have.
   var memory: MemoryComposition {
-    @inline(__always)
-    _read { yield state.pointee.memoryComposition.pointee }
-    @inline(__always)
-    nonmutating _modify { yield &state.pointee.memoryComposition.pointee }
+    unsafeAddress { UnsafePointer(state.pointee.memoryComposition) }
+    nonmutating unsafeMutableAddress { state.pointee.memoryComposition }
   }
 
   func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
@@ -1058,13 +1128,25 @@ public func kernelStart() -> UInt64 {
       cells: carve(&cursor, HandleCell.self, Layout.cellCount), salt: 7, machine: ProbeMachine())
   else { fail("LIBTESSERA-PROBE-FAILED process\n") }
 
-  // The memory-object pool and the process's address space, every byte of
-  // it in the machine's region: backing pages in front, fixed records in
-  // the slab behind. Sixteen pages of four kilobytes on every target keep
-  // the region small; the address space takes the target's own page size.
+  // The memory-object pool and the process's address space. The backing
+  // pages are memory of the process image's own range, after the shared
+  // pages: what a memory object holds is memory the process can reach,
+  // which is what a ring-backed port's rings are made of. The space's
+  // fixed records stay in the slab of the machine's kernel region, whose
+  // first pages are no longer the backing store. Sixteen pages of four
+  // kilobytes on every target keep the pool small; the address space
+  // takes the target's own page size.
   var slabCursor = 0
+  // The grant drops the privileged-access isolation bits with the counter
+  // access: privileged code reaching the backing store directly is this
+  // machine's memory model from here on.
+  grantCounter()
+  guard let backingStart = UnsafeMutableRawPointer(
+    bitPattern: UInt(imageBase() + Published.backingOffset))
+  else { fail("LIBTESSERA-PROBE-FAILED memory backing\n") }
   let memoryBytes = UnsafeMutableRawBufferPointer(
-    start: memoryRegion(), count: Layout.memoryBackingPages * 4096)
+    start: backingStart, count: Layout.memoryBackingPages * 4096)
+  memoryBytes.initializeMemory(as: UInt8.self, repeating: 0)
   let memoryObjectIndex = memoryCarve(&slabCursor, MemoryObjectSpaceIndex.self, 1)
   memoryObjectIndex.initializeElement(at: 0, to: MemoryObjectSpaceIndex())
   guard
@@ -1331,6 +1413,10 @@ func processTerminatedForOrigin() -> Never {
   guard ports.pointee.portCount == 0, ports.pointee.pendingCount == 0,
     ports.pointee.retiredCount == 0
   else { fail("LIBTESSERA-PROBE-FAILED port state after the calls\n") }
+  // The ring-backed port's death released its pin of the memory object's
+  // frames; a pin that outlives its port is the leak section 10.5 forbids.
+  guard state.pointee.ringPinPages == 0, state.pointee.ringPinKoid == 0
+  else { fail("LIBTESSERA-PROBE-FAILED ring pin after the calls\n") }
   // The process counted the calls LibTessera had to enter the kernel for;
   // the ones LibTessera answers itself must not have arrived here. The
   // last entry is the one that ended the process.

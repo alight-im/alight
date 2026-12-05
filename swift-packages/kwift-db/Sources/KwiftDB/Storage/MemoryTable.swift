@@ -79,12 +79,19 @@ internal struct MemoryTable: Sendable {
 
   /// Returns all entries in the half-open key range visible at `snapshot`.
   func entries(from start: [UInt8], to end: [UInt8], at snapshot: DatabaseUInt) -> [Entry] {
-    guard KeyOrder.precedes(start, end) else { return [] }
+    entries(from: start, below: end, at: snapshot)
+  }
+
+  /// Returns all entries at or after `start` and below `end` when one is
+  /// supplied. A nil end scans the otherwise unbounded byte keyspace to its
+  /// last key, including keys at and beyond `[UInt8.max]`.
+  func entries(from start: [UInt8], below end: [UInt8]?, at snapshot: DatabaseUInt) -> [Entry] {
+    if let end, !KeyOrder.precedes(start, end) { return [] }
     var result: [Entry] = []
     var index = lowerBound(for: start)
     while index < entries.count {
       let entry = entries[index]
-      guard KeyOrder.precedes(entry.key, end) else { break }
+      if let end, !KeyOrder.precedes(entry.key, end) { break }
       if entry.sequence <= snapshot { result.append(entry) }
       index += 1
     }

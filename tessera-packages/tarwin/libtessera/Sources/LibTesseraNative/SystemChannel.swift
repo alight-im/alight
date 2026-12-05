@@ -131,7 +131,7 @@ public enum SystemProtocol {
   ) -> MessageEncoder {
     MessageEncoder(
       bytes: bytes, handles: handles,
-      header: MessageHeader(ordinal: ordinal, flags: [.event], version: version))
+      header: MessageHeader(ordinal: ordinal, flags: .event, version: version))
   }
 
   /// Builds a `lifecycle` event. The event carries no handles; the answer

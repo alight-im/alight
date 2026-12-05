@@ -240,6 +240,10 @@ long_entry:
 .balign 16
 .Lresume_access_write:
     TRAPPED
+    /* Access-disable also closes the verification read. Return the key to
+       write-disable before proving that both refused writes stored nothing. */
+    mov $PKRS_KEY3_WRITE_DISABLE, %edi
+    call write_pkrs
     movabs $BASE_VALUE, %rax
     cmp %rax, (%r12)
     jne fail

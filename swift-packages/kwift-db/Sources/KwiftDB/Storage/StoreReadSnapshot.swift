@@ -1,5 +1,18 @@
 import Foundation
 
+/// One bounded piece of an unbounded keyspace scan. `nextStart` is the first
+/// key not included in `pairs`; nil means the scan reached the end.
+struct StoreScanChunk: Sendable {
+  /// A conservative allowance for the typed-document fields and lengths that
+  /// surround one pair's key and value bytes on the replication wire. Counting
+  /// it keeps a piece of many empty values bounded as well as one of large
+  /// values.
+  static let encodedPairAllowance = 64
+
+  var pairs: [KeyValue]
+  var nextStart: [UInt8]?
+}
+
 /// A consistent, immutable view of one committed store state.
 ///
 /// Capturing a snapshot is an actor-turn-sized copy of the memory-table
@@ -48,14 +61,36 @@ final class StoreReadSnapshot: @unchecked Sendable {
   /// answers false. The merge holds one decoded block per source, so large
   /// scans do not materialize their ranges.
   func scan(from start: [UInt8], to end: [UInt8], visitingWhile visit: (KeyValue) throws -> Bool) throws {
-    guard KeyOrder.precedes(start, end) else { return }
-    var arrays: [[Entry]] = [memory.entries(from: start, to: end, at: sequence)]
-    for held in frozen { arrays.append(held.memory.entries(from: start, to: end, at: sequence)) }
-    let cache = scanCache
-    var merge = MergedScan(arrays: arrays, tables: tables, from: start, to: end, snapshot: sequence)
-    while let pair = try merge.next(cache: cache) {
-      guard try visit(pair) else { return }
+    try scan(from: start, below: end, visitingWhile: visit)
+  }
+
+  /// Visits visible pairs at or after `start` through the end of the byte
+  /// keyspace. No byte array is a highest key: `[UInt8.max]` is below both
+  /// `[UInt8.max, 0]` and longer extensions, so full snapshots cannot use it
+  /// as their upper bound.
+  func scanUnbounded(from start: [UInt8], visitingWhile visit: (KeyValue) throws -> Bool) throws {
+    try scan(from: start, below: nil, visitingWhile: visit)
+  }
+
+  /// Reads the next unbounded-scan piece whose small pairs carry at most
+  /// `maximumBytes` of key, value and fixed per-pair wire content. One pair
+  /// larger than the limit forms a piece alone rather than being split or
+  /// dropped.
+  func scanChunk(from start: [UInt8], maximumBytes: Int) throws -> StoreScanChunk {
+    var pairs: [KeyValue] = []
+    var bytes = 0
+    var nextStart: [UInt8]?
+    try scanUnbounded(from: start) { pair in
+      let pairBytes = pair.key.count + pair.value.count + StoreScanChunk.encodedPairAllowance
+      if !pairs.isEmpty, bytes + pairBytes > maximumBytes {
+        nextStart = pair.key
+        return false
+      }
+      pairs.append(pair)
+      bytes += pairBytes
+      return true
     }
+    return StoreScanChunk(pairs: pairs, nextStart: nextStart)
   }
 
   /// Visits every visible pair in `[start, end)` in key order.
@@ -64,6 +99,18 @@ final class StoreReadSnapshot: @unchecked Sendable {
       try visit(pair)
       return true
     })
+  }
+
+  /// The shared bounded-or-unbounded scan implementation.
+  private func scan(from start: [UInt8], below end: [UInt8]?, visitingWhile visit: (KeyValue) throws -> Bool) throws {
+    if let end, !KeyOrder.precedes(start, end) { return }
+    var arrays: [[Entry]] = [memory.entries(from: start, below: end, at: sequence)]
+    for held in frozen { arrays.append(held.memory.entries(from: start, below: end, at: sequence)) }
+    let cache = scanCache
+    var merge = MergedScan(arrays: arrays, tables: tables, from: start, to: end, snapshot: sequence)
+    while let pair = try merge.next(cache: cache) {
+      guard try visit(pair) else { return }
+    }
   }
 
   /// Reads visible key/value pairs in `[start, end)` in key order.

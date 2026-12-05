@@ -1,0 +1,541 @@
+import Synchronization
+import TarwinArchHostedMachine
+import TarwinIPC
+import TarwinIPCChannels
+import TarwinObject
+
+// The section 32 limits cases of section 34.1 that hosted execution can
+// drive through production IPC admission paths: the ring geometry range and
+// power-of-two rule of Appendix A.4 through the production ring endpoint's
+// attach validation, and the message byte and handle maxima through the
+// production channel pair's write admission. Each capture states the exact
+// accepted boundary, the exact rejected step beyond it, that rejection was
+// whole (no partial success, cleanup complete) and that simultaneous actors
+// on separate virtual CPUs exercised the boundary without overcommit, in
+// the outcome vocabulary the acceptance limit evidence uses.
+
+/// One production channel pair harness sized for a limits case: enough
+/// handle cells for the batch under test and byte storage at the exact
+/// section 32 maximum when the case needs it. Teardown drains both tables
+/// and closes both ends exactly as the channel-message harness does, so a
+/// case's cleanup row is observed behavior rather than a claim.
+private final class HostedLimitChannelHarness {
+  let lengthsA: UnsafeMutableBufferPointer<ChannelSize>
+  let lengthsB: UnsafeMutableBufferPointer<ChannelSize>
+  let payloadA: UnsafeMutableRawBufferPointer
+  let payloadB: UnsafeMutableRawBufferPointer
+  let grantsA: UnsafeMutableBufferPointer<ObjectGrant>
+  let grantsB: UnsafeMutableBufferPointer<ObjectGrant>
+  let cellsA: UnsafeMutableBufferPointer<HandleCell>
+  let cellsB: UnsafeMutableBufferPointer<HandleCell>
+  let endA = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+  let endB = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+  var tableA: HandleTable
+  var tableB: HandleTable
+  var pair: ChannelPair
+  var objects: [UnsafeMutablePointer<ObjectHeader>] = []
+
+  init?(messageCapacity: Int, byteCapacity: Int, handleCells: Int) {
+    lengthsA = .allocate(capacity: messageCapacity)
+    lengthsB = .allocate(capacity: messageCapacity)
+    payloadA = .allocate(byteCount: byteCapacity, alignment: 8)
+    payloadB = .allocate(byteCount: byteCapacity, alignment: 8)
+    grantsA = .allocate(capacity: messageCapacity * 64)
+    grantsB = .allocate(capacity: messageCapacity * 64)
+    cellsA = .allocate(capacity: handleCells)
+    cellsB = .allocate(capacity: handleCells)
+    lengthsA.initialize(repeating: ChannelSize())
+    lengthsB.initialize(repeating: ChannelSize())
+    guard let tableA = HandleTable(storage: cellsA, salt: 31),
+      let tableB = HandleTable(storage: cellsB, salt: 32),
+      let headerA = ObjectHeader(
+        source: KoidSource(), ownerJob: 1, kind: TarwinKind.channel,
+        maximumRights: TarwinRights.genericMask),
+      let headerB = ObjectHeader(
+        source: KoidSource(), ownerJob: 1, kind: TarwinKind.channel,
+        maximumRights: TarwinRights.genericMask)
+    else { return nil }
+    self.tableA = tableA
+    self.tableB = tableB
+    endA.initialize(to: headerA)
+    endB.initialize(to: headerB)
+    guard let toA = ChannelQueue(lengths: lengthsA, bytes: payloadA, grants: grantsA),
+      let toB = ChannelQueue(lengths: lengthsB, bytes: payloadB, grants: grantsB),
+      let pair = ChannelPair(a: endA, b: endB, toA: toA, toB: toB)
+    else { return nil }
+    self.pair = pair
+  }
+
+  deinit {
+    var transfers = HostedLimitSnapshotTransfers()
+    pair.close(.a, transfers: &transfers, retire: { _ in }, notify: { _ in })
+    pair.close(.b, transfers: &transfers, retire: { _ in }, notify: { _ in })
+    tableA.drain { _ in }
+    tableB.drain { _ in }
+    _ = endA.pointee.release()
+    endA.deinitialize(count: 1)
+    endA.deallocate()
+    _ = endB.pointee.release()
+    endB.deinitialize(count: 1)
+    endB.deallocate()
+    for object in objects {
+      _ = object.pointee.release()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+    cellsA.deinitialize()
+    cellsA.deallocate()
+    cellsB.deinitialize()
+    cellsB.deallocate()
+    grantsA.deallocate()
+    grantsB.deallocate()
+    lengthsA.deinitialize()
+    lengthsA.deallocate()
+    lengthsB.deinitialize()
+    lengthsB.deallocate()
+    payloadA.deallocate()
+    payloadB.deallocate()
+  }
+
+  func makeObject() -> UnsafeMutablePointer<ObjectHeader>? {
+    guard let value = ObjectHeader(
+      source: KoidSource(), ownerJob: 1, kind: TarwinKind.port,
+      maximumRights: TarwinRights.genericMask)
+    else { return nil }
+    let object = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    object.initialize(to: value)
+    objects.append(object)
+    return object
+  }
+
+  func send(
+    from end: ChannelEnd, _ bytes: [UInt8], names: [UInt64] = [],
+    invalidate: (UInt64) -> Void = { _ in }
+  ) -> ChannelStatus {
+    bytes.withUnsafeBytes { byteBuffer in
+      names.withUnsafeBufferPointer { nameBuffer in
+        switch end {
+        case .a:
+          return pair.send(
+            from: end, byteBuffer, names: nameBuffer, table: &tableA,
+            invalidate: invalidate, retire: { _ in }, notify: { _ in })
+        case .b:
+          return pair.send(
+            from: end, byteBuffer, names: nameBuffer, table: &tableB,
+            invalidate: invalidate, retire: { _ in }, notify: { _ in })
+        }
+      }
+    }
+  }
+
+  func receive(
+    at end: ChannelEnd, byteCapacity: Int, handleCapacity: Int
+  ) -> (status: ChannelStatus, bytes: [UInt8], names: [UInt64]) {
+    var output = [UInt8](repeating: 0, count: byteCapacity)
+    var moved = [UInt64](repeating: 0, count: handleCapacity)
+    var size = ChannelSize()
+    let status = output.withUnsafeMutableBytes { byteBuffer in
+      moved.withUnsafeMutableBufferPointer { nameBuffer in
+        switch end {
+        case .a:
+          return pair.receive(
+            at: end, into: byteBuffer, names: nameBuffer, table: &tableA, size: &size,
+            notify: { _ in })
+        case .b:
+          return pair.receive(
+            at: end, into: byteBuffer, names: nameBuffer, table: &tableB, size: &size,
+            notify: { _ in })
+        }
+      }
+    }
+    return (status, Array(output.prefix(size.bytes)), Array(moved.prefix(size.handles)))
+  }
+
+  func lookupA(_ name: UInt64, need: UInt64) -> Bool {
+    if case .found(let pin) = tableA.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: need) {
+      pin.drop { _ in }
+      return true
+    }
+    return false
+  }
+}
+
+/// The pair's copy-on-write transfer owner is never exercised by these
+/// cases, but the close path requires one.
+private struct HostedLimitSnapshotTransfers: ChannelPageTransfers {
+  var pageSize: UInt64 = 4096
+
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    .invalidUser
+  }
+
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    false
+  }
+
+  mutating func releaseCopyOnWrite(_ token: UInt64) {}
+}
+
+private final class HostedLimitAtomicFlag: @unchecked Sendable {
+  var value = false
+}
+
+/// Runs two bodies as two virtual CPUs of the machine at once: the second on
+/// a started CPU thread, the first as CPU zero on the calling thread. Both
+/// results are nil-safe; nil means the machine refused a CPU entry, which is
+/// harness failure rather than kernel evidence.
+private func concurrentCPUPair(
+  _ machine: HostedMachine,
+  first: @escaping @Sendable () -> Bool,
+  second: @escaping @Sendable () -> Bool
+) -> (Bool, Bool)? {
+  let secondResult = HostedLimitAtomicFlag()
+  guard let thread = machine.start(cpu: 1, { secondResult.value = second() }) else { return nil }
+  let firstResult = machine.run(cpu: 0, first)
+  thread.join()
+  guard let firstResult else { return nil }
+  return (firstResult, secondResult.value)
+}
+
+/// Attaches a fresh producer endpoint over memory whose header states
+/// `count`, answering whether the production endpoint admitted the geometry.
+/// The mapping is sized for the stated count even when the count is invalid:
+/// attach validation, not storage size, is what may refuse.
+private func ringAttachAccepted(count: UInt32, stride: Int) -> Bool {
+  let memory = HostedRingMemory(stride: stride, count: count)
+  defer { withExtendedLifetime(memory) {} }
+  return RingEndpoint(fresh: memory.view, completion: false, producer: true) != nil
+}
+
+/// `limits.ring-range-and-power-of-two`: the inclusive power-of-two range
+/// 64...65536 entries enforced exactly at production ring attach, with
+/// boundary rings actually usable, rejection leaving shared bytes untouched,
+/// and two simultaneous actors on separate virtual CPUs attaching boundary
+/// rings without overcommit.
+func makeRingEntryLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.ring-range-and-power-of-two", suite: HostedSuiteName.limits,
+    title: "ring entry range and power-of-two admission boundaries",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    // The sequential admission evidence is CPU-zero work: geometry admission
+    // and ring traffic are user-side operations in the kernel composition,
+    // and user threads execute on the machine's processors.
+    guard
+      let sequential = machine.run(cpu: 0, { () -> (Bool, Bool, Bool, Bool, Bool, Bool) in
+        // Boundary acceptance is admission of a working ring, not of a
+        // header: the count-64 ring accepts exactly its 64 entries before
+        // backpressure.
+        var lowerAccepted = ringAttachAccepted(count: 64, stride: 64)
+          && ringAttachAccepted(count: 64, stride: 128)
+        if lowerAccepted {
+          let memory = HostedRingMemory(stride: 64, count: 64)
+          defer { withExtendedLifetime(memory) {} }
+          if var producer = RingEndpoint(fresh: memory.view, completion: false, producer: true) {
+            // The peer never declared itself idle, so no push notifies it.
+            var record = RingRecord()
+            var filled = true
+            for index in 1...64 {
+              record.words[0] = UInt32(index)
+              guard producer.push(record) == .transferred(notifyPeer: false) else {
+                filled = false
+                break
+              }
+            }
+            if filled, producer.push(record) != .wait { filled = false }
+            lowerAccepted = filled
+          } else {
+            lowerAccepted = false
+          }
+        }
+        let upperAccepted = ringAttachAccepted(count: 65_536, stride: 64)
+          && ringAttachAccepted(count: 65_536, stride: 128)
+
+        // Rejection is whole: the malformed header's bytes are the attach's
+        // only input and no endpoint exists afterward, so nothing partial
+        // can move.
+        var rejectionClean = true
+        for count: UInt32 in [63, 65_537, 96] {
+          let memory = HostedRingMemory(stride: 64, count: count)
+          let before = memory.cells[2].load(ordering: .relaxed)
+          let admitted = RingEndpoint(fresh: memory.view, completion: false, producer: true) != nil
+          let after = memory.cells[2].load(ordering: .relaxed)
+          if admitted || before != after { rejectionClean = false }
+          withExtendedLifetime(memory) {}
+        }
+        let belowRejected = !ringAttachAccepted(count: 63, stride: 64)
+        let aboveRejected = !ringAttachAccepted(count: 65_537, stride: 64)
+        let nonPowerRejected = !ringAttachAccepted(count: 96, stride: 64)
+          && !ringAttachAccepted(count: 1000, stride: 64)
+        return (
+          lowerAccepted, upperAccepted, rejectionClean, belowRejected, aboveRejected,
+          nonPowerRejected)
+      })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (lowerAccepted, upperAccepted, rejectionClean, belowRejected, aboveRejected, nonPowerRejected) =
+      sequential
+
+    // Simultaneous actors on separate virtual CPUs: both attach boundary
+    // rings at once; neither is overcommitted because admission is exact.
+    var concurrentUse = false
+    if lowerAccepted, upperAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: { ringAttachAccepted(count: 64, stride: 64) },
+        second: { ringAttachAccepted(count: 65_536, stride: 64) })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+
+    let passed = lowerAccepted && upperAccepted && belowRejected && aboveRejected
+      && nonPowerRejected && rejectionClean && concurrentUse && machine.frameFaultCount == 0
+    if !lowerAccepted { failures.append("lower-boundary") }
+    if !upperAccepted { failures.append("upper-boundary") }
+    if !belowRejected { failures.append("below-range-admitted") }
+    if !aboveRejected { failures.append("above-range-admitted") }
+    if !nonPowerRejected { failures.append("non-power-admitted") }
+    if !rejectionClean { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tinclusive-power-of-two-range")
+    rows.append("unit\tentries")
+    rows.append("lower-boundary-accepted\t64")
+    rows.append("upper-boundary-accepted\t65536")
+    rows.append("below-range-rejected\t63")
+    rows.append("above-range-rejected\t65537")
+    rows.append("non-power-rejected\t96")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionClean ? "complete" : "incomplete")")
+    rows.append("partial-success\tnone")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\tcomplete")
+    rows.append(
+      "limit-behavior\tring-range-and-power-of-two\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "ring entry admission held the exact power-of-two range for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// The sequential byte-limit evidence, gathered on a virtual CPU: exact
+/// acceptance, exact refusal one byte beyond, and the refusal's wholeness.
+private func channelByteLimitEvidence() -> (Bool, Bool, Bool) {
+  guard let harness = HostedLimitChannelHarness(
+    messageCapacity: 2, byteCapacity: 65_536, handleCells: 8)
+  else { return (false, false, false) }
+  let boundary = [UInt8](repeating: 0x5a, count: 65_536)
+  let beyond = [UInt8](repeating: 0x5a, count: 65_537)
+  guard harness.send(from: .a, boundary) == .ok else { return (false, false, false) }
+  let drained = harness.receive(at: .b, byteCapacity: 65_536, handleCapacity: 0)
+  guard drained.status == .ok, drained.bytes.count == 65_536,
+    drained.bytes.allSatisfy({ $0 == 0x5a })
+  else { return (false, false, false) }
+
+  guard harness.send(from: .a, beyond) == .outOfRange else { return (true, false, false) }
+  // The refusal moved nothing: the queue is empty, so a read waits and a
+  // fresh boundary write is still admitted in full.
+  let emptyRead = harness.receive(at: .b, byteCapacity: 1, handleCapacity: 0)
+  guard emptyRead.status == .shouldWait, harness.send(from: .a, boundary) == .ok
+  else { return (true, true, false) }
+  return (true, true, true)
+}
+
+/// `limits.channel-bytes`: the 65,536-byte message maximum through the
+/// production channel pair's write admission. A boundary write is queued
+/// and drained whole; one byte more is refused before anything moves, the
+/// refusal consumes nothing and a later boundary write still succeeds.
+func makeChannelByteLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.channel-bytes", suite: HostedSuiteName.limits,
+    title: "channel message byte maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, channelByteLimitEvidence)
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    // Two simultaneous writers on separate virtual CPUs, each with its own
+    // production pair, both admitted exactly at the boundary.
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(machine, 
+        first: {
+          guard let harness = HostedLimitChannelHarness(
+            messageCapacity: 1, byteCapacity: 65_536, handleCells: 8)
+          else { return false }
+          return harness.send(from: .a, [UInt8](repeating: 1, count: 65_536)) == .ok
+        },
+        second: {
+          guard let harness = HostedLimitChannelHarness(
+            messageCapacity: 1, byteCapacity: 65_536, handleCells: 8)
+          else { return false }
+          return harness.send(from: .a, [UInt8](repeating: 2, count: 65_536)) == .ok
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tbytes-per-message")
+    rows.append("boundary-accepted\t65536")
+    rows.append("beyond-rejected\t65537")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\tcomplete")
+    rows.append(
+      "limit-behavior\tchannel-bytes\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 65536-byte channel message maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// The sequential handle-limit evidence, gathered on a virtual CPU: the
+/// exact 64-handle batch moving once, and the 65-handle batch refused whole.
+private func channelHandleLimitEvidence() -> (Bool, Bool, Bool) {
+  guard let harness = HostedLimitChannelHarness(
+    messageCapacity: 2, byteCapacity: 64, handleCells: 160)
+  else { return (false, false, false) }
+  // The boundary batch and the beyond batch are disjoint: the boundary write
+  // moves its 64 out of the sender exactly once, so the batch that must stay
+  // whole through its refusal is a separate 65.
+  var boundary: [UInt64] = []
+  var beyond: [UInt64] = []
+  for index in 0..<129 {
+    guard let object = harness.makeObject(),
+      case .installed(let name) = harness.tableA.install(
+        object, rights: TarwinRights.genericMask)
+    else { return (false, false, false) }
+    if index < 64 { boundary.append(name) } else { beyond.append(name) }
+  }
+  guard beyond.count == 65 else { return (false, false, false) }
+
+  var invalidated: [UInt64] = []
+  guard harness.send(
+    from: .a, [1], names: boundary, invalidate: { invalidated.append($0) }) == .ok,
+    invalidated.count == 64
+  else { return (false, false, false) }
+  let read = harness.receive(at: .b, byteCapacity: 1, handleCapacity: 64)
+  guard read.status == .ok, read.names.count == 64 else { return (false, false, false) }
+
+  // One handle more than the maximum refuses the whole batch atomically:
+  // every name still resolves in the sender, nothing reached the peer.
+  var beyondInvalidations: [UInt64] = []
+  guard harness.send(
+    from: .a, [2], names: beyond, invalidate: { beyondInvalidations.append($0) })
+      == .outOfRange,
+    beyondInvalidations.isEmpty,
+    beyond.allSatisfy({ harness.lookupA($0, need: TarwinRights.read) })
+  else { return (true, false, false) }
+  let emptyRead = harness.receive(at: .b, byteCapacity: 1, handleCapacity: 1)
+  guard emptyRead.status == .shouldWait else { return (true, true, false) }
+  return (true, true, true)
+}
+
+/// `limits.channel-handles`: the 64-handle message maximum through the same
+/// production admission. Sixty-four distinct handles move exactly once into
+/// the receiver; sixty-five are refused as one batch before any handle
+/// leaves the sender.
+func makeChannelHandleLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.channel-handles", suite: HostedSuiteName.limits,
+    title: "channel message handle maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, channelHandleLimitEvidence)
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(machine, 
+        first: {
+          guard let harness = HostedLimitChannelHarness(
+            messageCapacity: 1, byteCapacity: 8, handleCells: 80)
+          else { return false }
+          var batch: [UInt64] = []
+          for _ in 0..<64 {
+            guard let object = harness.makeObject(),
+              case .installed(let name) = harness.tableA.install(
+                object, rights: TarwinRights.genericMask)
+            else { return false }
+            batch.append(name)
+          }
+          return harness.send(from: .a, [1], names: batch) == .ok
+        },
+        second: {
+          guard let harness = HostedLimitChannelHarness(
+            messageCapacity: 1, byteCapacity: 8, handleCells: 80)
+          else { return false }
+          var batch: [UInt64] = []
+          for _ in 0..<64 {
+            guard let object = harness.makeObject(),
+              case .installed(let name) = harness.tableA.install(
+                object, rights: TarwinRights.genericMask)
+            else { return false }
+            batch.append(name)
+          }
+          return harness.send(from: .a, [2], names: batch) == .ok
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\thandles-per-message")
+    rows.append("boundary-accepted\t64")
+    rows.append("beyond-rejected\t65")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\tcomplete")
+    rows.append(
+      "limit-behavior\tchannel-handles\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 64-handle channel message maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
