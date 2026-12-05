@@ -38,7 +38,12 @@ struct CodexBackendTests {
     let payload = Data(claims.utf8).base64EncodedString()
       .replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
     #expect(try CodexOAuthSession.account(inIDToken: "e30.\(payload).sig") == "acct-1")
-    // A token that is not a JWT is an error, not a missing account.
+    // A token that is not a JWT is an error, not a missing account, and a
+    // payload outside the unpadded base64url alphabet is refused strictly.
     #expect(throws: AIError.self) { try CodexOAuthSession.account(inIDToken: "nonsense") }
+    #expect(throws: AIError.self) { try CodexOAuthSession.account(inIDToken: "e30.\(payload)") }
+    #expect(throws: AIError.self) { try CodexOAuthSession.account(inIDToken: "e30..sig") }
+    #expect(throws: AIError.self) { try CodexOAuthSession.account(inIDToken: "e30.+\(payload).sig") }
+    #expect(throws: AIError.self) { try CodexOAuthSession.account(inIDToken: "e30.\(payload)=.sig") }
   }
 }

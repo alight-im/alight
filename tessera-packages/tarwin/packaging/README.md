@@ -512,27 +512,40 @@ tarwin-package-pack releasebundlecheck --release-bundle <bundle> \
 ```
 
 The bundle root carries exactly `release/` (the complete TRL1 release
-layout), `release.zip` (its canonical ZIP64 transport) and `release.dmg`
-(its canonical UDIF transport). Staging authenticates the package and
-recovery pair before the layout is written, then produces both transports
-from that same staged layout in parallel. Neither transport revalidates the
-just-staged layout from scratch during production; their object copies still
-recompute and enforce the authenticated inventory digests, so a replaced
-artifact cannot ride into either output. The whole bundle is staged below a
-private sibling, synchronized and renamed only when all three outputs are
-complete.
+layout), `release.zip` (its canonical ZIP64 transport), `release.dmg` (its
+canonical UDIF transport) and `release.trb` (the canonical TRB1 family
+inventory). TRB1 is a fixed-width digest-trailered record naming the train,
+security version and target system root and carrying the size and
+whole-object SHA-256 of `release/release.trl`, `release.zip` and
+`release.dmg` in that fixed order. It gives release automation one small
+machine-readable boundary for the assembled family without parsing either
+macOS transport; its digests are transport evidence, never installation
+trust. Staging authenticates the package and recovery pair before the layout
+is written, then produces both transports from that same staged layout in
+parallel. Neither transport revalidates the just-staged layout from scratch
+during production; their object copies still recompute and enforce the
+authenticated inventory digests, so a replaced artifact cannot ride into
+either output. The three inventory object hashes are computed in parallel
+after transport production, `release.trb` is written as one synchronized
+small object, and the whole bundle is staged below a private sibling,
+synchronized and renamed only when all four outputs are complete.
 
 `releasebundlecheck` first validates `release/` exactly as `releasecheck`,
 then validates the archive and disk image end to end in parallel. The
 authenticated release report inside each transport must equal the layout's
 report exactly, including train, security version, recovery boot-set facts
 and the complete TRL1 inventory. A mixed family therefore fails closed even
-when every artifact is individually a valid Tarwin release. Foreign, missing
-or wrongly typed bundle entries fail before validation; `.DS_Store` and
-`._*` names at the bundle root are ignored as macOS metadata because bundle
-consumers never interpret them. The transports remain transport forms rather
-than additional install artifacts: installation trust still comes only from
-the signed train and recovery boot set inside `release/`.
+when every artifact is individually a valid Tarwin release. Validation then
+decodes the canonical TRB1 record, requires its train facts to be the
+authenticated layout's and compares every size and whole-object digest with
+a streaming pass over the object it names. A substituted, truncated or
+repointed inventory fails even when the artifacts themselves authenticate.
+Foreign, missing or wrongly typed bundle entries fail before validation;
+`.DS_Store` and `._*` names at the bundle root are ignored as macOS metadata
+because bundle consumers never interpret them. The transports remain
+transport forms rather than additional install artifacts: installation trust
+still comes only from the signed train and recovery boot set inside
+`release/`.
 
 ## Train release metadata
 
@@ -917,7 +930,9 @@ for the attachable read-only UDIF transport of that layout, plus
 `materializeMacOSTrainReleaseDiskImage` for the same authenticated
 materialization path,
 `stageTrainReleaseBundle` and `validateTrainReleaseBundle` for the atomic
-layout/ZIP64/UDIF release family and its mixed-artifact validation,
+layout/ZIP64/UDIF release family and its mixed-artifact validation, plus the
+`encodeTrainReleaseBundleInventory`/`decodeTrainReleaseBundleInventory` codec
+for its canonical TRB1 family inventory,
 plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact,
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,

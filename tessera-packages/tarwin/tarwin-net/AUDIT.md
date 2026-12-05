@@ -673,12 +673,29 @@ fixed owner-supplied words formatted at pipe creation beside the
 integrity registry: one entry per registrable subflow, inserted at
 registration and dropped before the id can be reused, so correct geometry
 never grows it and the bound is explicit memory rather than lazy growth.
-The hosted control-event FIFO and ADD_ADDR echo queue remain hosted as
-composition-facing wire-order data. `MpFactsStore` is the intermediate
-hosted owner; the checker compiles `MpFacts` allocation-free for all
-three targets.
+`MpFactsStore` is the intermediate hosted owner; the checker compiles
+`MpFacts` allocation-free for all three targets. NET-128 removes the pipe's growing control-event FIFO and ADD_ADDR echo
+queue: `MpControlQueue` and `MpAddressEchoQueue` (`MpControl`) store typed
+control events and echo obligations in fixed owner words formatted at pipe
+creation, with admission reserved before destructive input so a full
+surface leaves peer evidence in the subflow rings as composition
+backpressure rather than silent loss or reordering. NET-129 removes the
+pipe's growing session form: `MpPipe` no longer retains an `MpSession`.
+The session's keys, role, checksum decision, nonce draws, withdrawal
+history and live records freeze at pipe creation into the same
+`MpSessionTable` core over fixed owner words — four records per subflow
+the integrity registry admits, covering the subflow record and the
+target, observed and advertised history its peer identifier carries —
+held by the `MpPipeSessionStore` intermediate hosted owner. What the
+fixed memory cannot hold is refused exactly as the table specifies rather
+than lazily grown into, and the array-rendered queries stay a hosted
+reading surface over the same words. With this conversion no state the
+pipe holds per session grows behind the wire's back; `MpSession` remains
+the growing creation/test bridge in `LegacyArrayForms.swift`.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets) and the MPTCP pipe. They reach
-converted code through `LegacyArrayForms.swift`.
+connections, mailboxes and queued packets) and the MPTCP pipe object
+itself, whose per-session state is now entirely fixed-memory but whose
+layout is not yet owner-supplied. They reach converted code through
+`LegacyArrayForms.swift`.

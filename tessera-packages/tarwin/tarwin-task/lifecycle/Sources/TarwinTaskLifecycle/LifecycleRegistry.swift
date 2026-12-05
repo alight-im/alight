@@ -62,6 +62,12 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   /// carries the same immutable term in every footprint publication so
   /// pressure victim selection and job accounting never diverge.
   var backingFootprint: UInt64 = 0
+  /// Publication order of the composed footprint level state. The lifecycle
+  /// gate owns every mutation. Footprint-violation enforcement uses it to
+  /// recognize that its accounting edge raced another publication; a newer
+  /// value is retried as current level state rather than letting the older
+  /// refusal become a jetsam death claim.
+  var footprintPublication: UInt64 = 0
   /// The memory-manager slot the first footprint report proved for this
   /// address space. Later reports from another slot are ignored as stale.
   var memorySlot = -1
@@ -188,6 +194,18 @@ public struct LifecycleMemoryReleaseDrain: Equatable, Sendable {
   public init() {}
 }
 
+
+private enum LifecycleFootprintAccountingKind {
+  case accounted
+  case superseded
+  case missing
+}
+
+private struct LifecycleFootprintAccountingOutcome {
+  var kind: LifecycleFootprintAccountingKind
+  var accepted: Bool
+}
+
 /// The bounded result of one job-footprint enforcement pass. `resolved` means
 /// current job accounting accepted the footprint when retried (another process
 /// may have exited or the footprint may have shrunk); `terminationRequested`
@@ -198,6 +216,10 @@ public struct LifecycleFootprintViolationDrain: Equatable, Sendable {
   public var resolved: Int = 0
   public var terminationRequested: Int = 0
   public var missing: Int = 0
+  /// Entries whose accounting edge raced a newer memory or external-footprint
+  /// publication. They are requeued as the newest level state; neither an
+  /// accepted stale charge nor a stale refusal may decide jetsam death.
+  public var superseded: Int = 0
   public var remaining = false
 
   public init() {}
@@ -403,6 +425,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].memoryFootprint = 0
     unsafe records[slot].externalFootprint = 0
     unsafe records[slot].backingFootprint = 0
+    unsafe records[slot].footprintPublication = 0
     unsafe records[slot].memorySlot = -1
     unsafe records[slot].standing = nil
     unsafe records[slot].standingQueued = standingQueued
@@ -472,6 +495,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].memoryFootprint = memoryFootprint
     unsafe records[slot].externalFootprint = 0
     unsafe records[slot].backingFootprint = backingFootprint
+    unsafe records[slot].footprintPublication = 1
     unsafe records[slot].memorySlot = -1
     unsafe records[slot].standing = standing
     guard index.insert(slot) else {
@@ -1191,7 +1215,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let firstSlot = unsafe records[slot].memorySlot
     let slotMatched = firstSlot == -1 || firstSlot == memorySlot
     if firstSlot == -1 { unsafe records[slot].memorySlot = memorySlot }
-    if slotMatched { unsafe records[slot].memoryFootprint = bytes }
+    if slotMatched {
+      unsafe records[slot].memoryFootprint = bytes
+      unsafe records[slot].footprintPublication &+= 1
+    }
     let memoryBytes = unsafe records[slot].memoryFootprint
     let externalBytes = unsafe records[slot].externalFootprint
     let backingBytes = unsafe records[slot].backingFootprint
@@ -1251,6 +1278,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard isLive(token) else { gate.unlock(); return nil }
     let slot = token.slot
     unsafe records[slot].externalFootprint = bytes
+    unsafe records[slot].footprintPublication &+= 1
     let memoryBytes = unsafe records[slot].memoryFootprint
     let backingBytes = unsafe records[slot].backingFootprint
     let total = Self.footprintTotal(
@@ -1770,30 +1798,74 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   public mutating func drainFootprintViolations<M: CallMachine>(
     tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, machine: M
   ) -> LifecycleFootprintViolationDrain {
+    unsafe drainFootprintViolations(
+      tasks: tasks, maximum: maximum, machine: machine, observingAccounting: nil)
+  }
+
+  // Invariant: `tasks` is the kernel's pinned task space and `machine.cpuSlot`
+  // is the current CPU's epoch-reader slot. The accounting observer is test
+  // instrumentation for the exact instant before the post-accounting currency
+  // check; production passes nil through the public entry point.
+  @_semantics("tarwin.context.any")
+  mutating func drainFootprintViolations<M: CallMachine>(
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, machine: M,
+    observingAccounting: (() -> Void)?
+  ) -> LifecycleFootprintViolationDrain {
     var result = LifecycleFootprintViolationDrain()
     while result.popped < maximum {
       guard let violation = unsafe takeFootprintViolation() else { break }
       result.popped += 1
-      gate.lock()
-      let live = unsafe isLive(violation.token)
-      let currentFootprint = live ? unsafe records[violation.token.slot].footprint : 0
-      gate.unlock()
-      guard live else {
+      let space = unsafe tasks.pointee.space
+      let accounting: LifecycleFootprintAccountingOutcome? = unsafe space.pointee.reclaimer.domain
+        .withRead(slot: machine.cpuSlot) { () -> LifecycleFootprintAccountingOutcome? in
+          gate.lock()
+          guard isLive(violation.token),
+            unsafe records[violation.token.slot].process == UInt(bitPattern: violation.process)
+          else {
+            gate.unlock()
+            return nil
+          }
+          let total = unsafe records[violation.token.slot].footprint
+          let publication = unsafe records[violation.token.slot].footprintPublication
+          gate.unlock()
+          let accepted = unsafe tasks.pointee.setFootprint(of: violation.process, to: total)
+          observingAccounting?()
+          gate.lock()
+          let stillLive = unsafe isLive(violation.token)
+          let current = unsafe records[violation.token.slot].footprintPublication == publication
+          gate.unlock()
+          guard stillLive else {
+            return LifecycleFootprintAccountingOutcome(kind: .missing, accepted: accepted)
+          }
+          guard current else {
+            return LifecycleFootprintAccountingOutcome(kind: .superseded, accepted: accepted)
+          }
+          return LifecycleFootprintAccountingOutcome(kind: .accounted, accepted: accepted)
+        }
+      guard let accounting else {
         result.missing += 1
         continue
       }
-      let accountingAccepted = unsafe withLiveProcessInEpoch(
-        token: violation.token, process: violation.process, tasks: tasks, machine: machine
-      ) { process in
-        unsafe tasks.pointee.setFootprint(of: process, to: currentFootprint)
-      } ?? false
-      if accountingAccepted {
+      switch accounting.kind {
+      case .accounted where accounting.accepted:
         result.resolved += 1
-      } else if unsafe terminateForMemory(
-        violation.koid, reason: .footprintLimit, tasks: tasks, machine: machine)
-      {
-        result.terminationRequested += 1
-      } else {
+      case .accounted:
+        if unsafe terminateForMemory(
+          violation.koid, reason: .footprintLimit, tasks: tasks, machine: machine)
+        {
+          result.terminationRequested += 1
+        } else {
+          result.missing += 1
+        }
+      case .superseded:
+        // A footprint report is level state. When another publication passed
+        // this retry while its job-accounting edge was in flight, the popped
+        // entry no longer represents the process's current footprint. Requeue
+        // one enforcement edge for the newest composition rather than letting
+        // either acceptance or refusal of the older level decide death.
+        queueFootprintViolation(slot: violation.token.slot, generation: violation.token.generation)
+        result.superseded += 1
+      case .missing:
         result.missing += 1
       }
     }

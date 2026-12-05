@@ -149,14 +149,12 @@ public actor CodexOAuthSession {
   /// The ChatGPT account id an OpenAI id token names, under its
   /// `https://api.openai.com/auth` claim.
   static func account(inIDToken token: String) throws -> String? {
-    let parts = token.split(separator: ".")
-    guard parts.count >= 2 else {
+    let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty, !parts[2].isEmpty else {
       throw AIError.malformed("The ChatGPT id token is not a JWT.")
     }
-    var payload = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-    while payload.count % 4 != 0 { payload += "=" }
-    guard let data = Data(base64Encoded: payload) else {
-      throw AIError.malformed("The ChatGPT id token's payload is not valid base64.")
+    guard let data = Self.decodeBase64URL(parts[1]) else {
+      throw AIError.malformed("The ChatGPT id token's payload is not valid base64url.")
     }
     let claims: [String: JSONValue]
     switch Result(catching: { try jsonObject(data) }) {
@@ -169,5 +167,29 @@ public actor CodexOAuthSession {
       let account = auth["chatgpt_account_id"]?.stringValue, !account.isEmpty
     else { return nil }
     return account
+  }
+
+  /// Decodes unpadded base64url strictly. Foundation's base64 reader skips
+  /// characters outside the standard alphabet, so without this check a
+  /// credential carrying `+`, `/`, padding or punctuation could be read as a
+  /// different payload instead of being refused.
+  private static func decodeBase64URL(_ text: some StringProtocol) -> Data? {
+    guard text.count % 4 != 1 else { return nil }
+    var base64 = String()
+    base64.reserveCapacity(text.count + 3)
+    for character in text {
+      switch character {
+      case "A" ... "Z", "a" ... "z", "0" ... "9":
+        base64.append(character)
+      case "-":
+        base64.append("+")
+      case "_":
+        base64.append("/")
+      default:
+        return nil
+      }
+    }
+    base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
+    return Data(base64Encoded: base64)
   }
 }

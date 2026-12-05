@@ -5,6 +5,10 @@ public struct USBDisk: ~Copyable {
   public let blocks: UInt64, blockBytes: Int
   public let readOnly, forceUnitAccess: Bool
   public let maxDiscardBlocks: UInt32
+  /// Most logical blocks one WRITE SAME command is asked to zero. Zero means
+  /// the unit gave no positive evidence of either WRITE SAME command.
+  public let maxZeroBlocks: UInt32
+  private let writeSame10, writeSame16: Bool
   private var transport: any SCSICommandTransport
   private var offline = false
 
@@ -66,19 +70,30 @@ public struct USBDisk: ~Copyable {
     // DBD, all current mode pages; the four-byte header suffices for WP/DPOFUA.
     let mode = try t.run([0x1a, 8, 0x3f, 0, 4, 0], .input(4))
     guard mode.count == 4, mode[0] >= 3 else { throw StorageError.unsupported }
-    let discard = !optical && mode[2] & 0x80 == 0 && inquiry[2] >= 5 ? try Self.discardLimit(&t) : 0
+    let capabilities =
+      !optical && mode[2] & 0x80 == 0 && inquiry[2] >= 5
+      ? try Self.blockCapabilities(&t)
+      : (discard: UInt32(0), zero: UInt32(0), writeSame10: false, writeSame16: false)
     self.blocks = last + 1
     self.blockBytes = Int(size)
     self.readOnly = optical || mode[2] & 0x80 != 0
     self.forceUnitAccess = mode[2] & 0x10 != 0
-    maxDiscardBlocks = discard
+    maxDiscardBlocks = capabilities.discard
+    maxZeroBlocks = capabilities.zero
+    writeSame10 = capabilities.writeSame10
+    writeSame16 = capabilities.writeSame16
     self.transport = consume t
   }
 
   // Only enable UNMAP when both provisioning and block-limits pages say
-  // that a single non-empty descriptor is supported. Never infer UNMAP or
-  // read-zero-after-discard from a device's capacity or media type.
-  private static func discardLimit(_ t: inout any SCSICommandTransport) throws -> UInt32 {
+  // that a single non-empty descriptor is supported. WRITE SAME is separate:
+  // it is enabled only when REPORT SUPPORTED OPERATION CODES positively says
+  // the command is supported, with the block-limits page's maximum when the
+  // page carries one. Never infer either capability from a device's capacity
+  // or media type.
+  private static func blockCapabilities(_ t: inout any SCSICommandTransport) throws -> (
+    discard: UInt32, zero: UInt32, writeSame10: Bool, writeSame16: Bool
+  ) {
     func page(_ code: UInt8, _ t: inout any SCSICommandTransport) throws -> [UInt8]? {
       do {
         let data = try t.run([0x12, 1, code, 0, 255, 0], .input(255))
@@ -91,12 +106,54 @@ public struct USBDisk: ~Copyable {
         return nil
       }
     }
-    guard let supported = try page(0, &t)?.dropFirst(4),
-      supported.contains(0xb0), supported.contains(0xb2),
-      let provision = try page(0xb2, &t), provision.count >= 8, provision[5] & 0x80 != 0,
-      let limits = try page(0xb0, &t), limits.count >= 28, big(limits[24..<28]) > 0
-    else { return 0 }
-    return UInt32(big(limits[20..<24]))
+    guard let supported = try page(0, &t)?.dropFirst(4), supported.contains(0xb0)
+    else { return (0, 0, false, false) }
+    var provision: [UInt8]?
+    if supported.contains(0xb2) { provision = try page(0xb2, &t) }
+    guard let limits = try page(0xb0, &t) else { return (0, 0, false, false) }
+
+    var discard: UInt32 = 0
+    if let provision, provision.count >= 8, provision[5] & 0x80 != 0,
+      limits.count >= 28, big(limits[24..<28]) > 0
+    {
+      discard = UInt32(big(limits[20..<24]))
+    }
+
+    // The sixteen-byte form is preferred: it reaches the whole capacity of a
+    // large disk. Ask about the ten-byte form only when the first is absent.
+    let writeSame16 = try supportsOperation(0x93, commandBytes: 16, &t)
+    let writeSame10 = writeSame16 ? false : try supportsOperation(0x41, commandBytes: 10, &t)
+    guard writeSame16 || writeSame10 else { return (discard, 0, false, false) }
+    let encodedCeiling: UInt64 = writeSame16 ? 0x7f_ffff : 0xffff
+    // A zero maximum in the block-limits page means the device stated no
+    // tighter bound; the command encoding (and a conservative long-command
+    // ceiling for the sixteen-byte form) remains the bound.
+    let stated = limits.count >= 44 ? big(limits[36..<44]) : 0
+    let ceiling = stated == 0 ? encodedCeiling : min(stated, encodedCeiling)
+    return (discard, UInt32(min(ceiling, UInt64(UInt32.max))), writeSame10, writeSame16)
+  }
+
+  /// REPORT SUPPORTED OPERATION CODES, one-command format. Only the exact
+  /// "supported" answer is positive evidence; an illegal request simply means
+  /// the target cannot say, which is no evidence.
+  private static func supportsOperation(
+    _ opcode: UInt8, commandBytes: Int, _ t: inout any SCSICommandTransport
+  ) throws -> Bool {
+    let answerBytes = 4 + commandBytes
+    var cdb = [UInt8](repeating: 0, count: 12)
+    cdb[0] = 0xa3
+    cdb[1] = 0x0c
+    cdb[2] = 1
+    cdb[3] = opcode
+    let length = bytes(UInt64(answerBytes), 4)
+    for index in 0..<4 { cdb[6 + index] = length[index] }
+    do {
+      let answer = try t.run(cdb, .input(answerBytes))
+      return answer.count >= 2 && answer[1] & 3 == 3
+    } catch StorageError.commandFailed {
+      guard try Self.sense(&t) == 5 else { throw StorageError.commandFailed }
+      return false
+    }
   }
 
   private static func senseKey(_ sense: [UInt8]) -> UInt8? {
@@ -161,6 +218,26 @@ public struct USBDisk: ~Copyable {
     // media can refuse.
     guard !readOnly else { return }
     _ = try issue([0x35] + [UInt8](repeating: 0, count: 9), .none)
+  }
+  /// Zero a range with one WRITE SAME command. The data phase is exactly one
+  /// zero logical block whatever the range's length; the command's own block
+  /// count carries the repetition. As everywhere in this driver, a command
+  /// whose outcome is unknown is never replayed.
+  public mutating func zero(lba: UInt64, blocks count: UInt32) throws {
+    guard !offline else { throw StorageError.detached }
+    guard !readOnly else { throw StorageError.readOnly }
+    guard maxZeroBlocks != 0 else { throw StorageError.unsupported }
+    guard count != 0, count <= maxZeroBlocks, lba < blocks, UInt64(count) <= blocks - lba
+    else { throw StorageError.bounds }
+    let command: [UInt8]
+    if writeSame16 {
+      command = [0x93, 0] + bytes(lba, 8) + bytes(UInt64(count), 4) + [0, 0]
+    } else {
+      guard writeSame10, lba + UInt64(count) - 1 <= UInt32.max
+      else { throw StorageError.unsupported }
+      command = [0x41, 0] + bytes(lba, 4) + [0] + bytes(UInt64(count), 2) + [0]
+    }
+    _ = try issue(command, .output([UInt8](repeating: 0, count: blockBytes)))
   }
   public mutating func discard(lba: UInt64, blocks count: UInt32) throws {
     guard !offline else { throw StorageError.detached }
