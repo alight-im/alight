@@ -83,18 +83,40 @@ zero_file() {
 }
 
 macho_thin() {
-    # macho_thin <output> <cputype-hex>: thin Mach-O magic + cputype + padding.
+    # macho_thin <output> <cputype-hex>: thin Mach-O magic, cputype,
+    # executable filetype and padding.
     zero_file "$1" 72
     write_hex_at cffaedfe "$1" 0
     write_hex_at "$2" "$1" 4
+    write_hex_at 02000000 "$1" 12
 }
 
 fat_macho() {
-    # fat_macho <output> <cputype-hex>: big-endian fat header with one slice.
-    zero_file "$1" 128
+    # fat_macho <output> <cputype-hex>: big-endian fat header with one
+    # slice at offset 128 carrying a valid thin arm64 executable header.
+    zero_file "$1" 200
     write_hex_at cafebabe "$1" 0
     write_hex_at 00000001 "$1" 4
     write_hex_at "$2" "$1" 8
+    write_hex_at 00000080 "$1" 16
+    write_hex_at 00000048 "$1" 20
+    write_hex_at cffaedfe "$1" 128
+    write_hex_at 0c000001 "$1" 132
+    write_hex_at 02000000 "$1" 140
+}
+
+fat_macho64() {
+    # fat_macho64 <output>: big-endian fat64 header with one arm64 slice at
+    # offset 160 carrying a valid thin executable header.
+    zero_file "$1" 232
+    write_hex_at cafebabf "$1" 0
+    write_hex_at 00000001 "$1" 4
+    write_hex_at 0100000c "$1" 8
+    write_hex_at 00000000000000a0 "$1" 16
+    write_hex_at 0000000000000048 "$1" 24
+    write_hex_at cffaedfe "$1" 160
+    write_hex_at 0c000001 "$1" 164
+    write_hex_at 02000000 "$1" 172
 }
 
 elf() {
@@ -118,15 +140,36 @@ check "thin x86 Mach-O refused for macos-arm64" 1 \
     bash "$scripts/validate_binary.sh" "$binaries/x86-macho" macos-arm64
 expect_in "x86 refusal names arm64" "not arm64"
 
+cp "$binaries/good-macho" "$binaries/object-macho"
+write_hex_at 01000000 "$binaries/object-macho" 12
+check "thin arm64 object file refused for macos-arm64" 1 \
+    bash "$scripts/validate_binary.sh" "$binaries/object-macho" macos-arm64
+expect_in "object refusal names executability" "not an executable"
+
 # Fat Mach-O (big-endian): magic cafebabe, one slice whose cputype is arm64.
 fat_macho "$binaries/fat-arm64" 0100000c
 check "fat Mach-O with arm64 slice accepted" 0 \
     bash "$scripts/validate_binary.sh" "$binaries/fat-arm64" macos-arm64
 
+fat_macho64 "$binaries/fat64-arm64"
+check "fat64 Mach-O with arm64 slice accepted" 0 \
+    bash "$scripts/validate_binary.sh" "$binaries/fat64-arm64" macos-arm64
+
 fat_macho "$binaries/fat-noarm" 01000007
 check "fat Mach-O without arm64 slice refused" 1 \
     bash "$scripts/validate_binary.sh" "$binaries/fat-noarm" macos-arm64
 expect_in "fat refusal names the missing slice" "no arm64 slice"
+
+dd if="$binaries/fat-arm64" of="$binaries/fat-header-only" bs=1 count=128 2>/dev/null
+check "fat header without its arm64 slice refused" 1 \
+    bash "$scripts/validate_binary.sh" "$binaries/fat-header-only" macos-arm64
+expect_in "missing slice refusal says truncated" "arm64 slice is truncated"
+
+cp "$binaries/fat-arm64" "$binaries/fat-object"
+write_hex_at 01000000 "$binaries/fat-object" 140
+check "fat arm64 object slice refused" 1 \
+    bash "$scripts/validate_binary.sh" "$binaries/fat-object" macos-arm64
+expect_in "fat object refusal names executability" "not an executable"
 
 elf "$binaries/good-x86" "0200" "3e00"
 check "x86_64 ELF executable accepted" 0 \

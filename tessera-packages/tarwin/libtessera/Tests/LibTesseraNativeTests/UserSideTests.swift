@@ -62,7 +62,11 @@ import Testing
   #expect(
     qualified.withUnsafeBytes { MessageHeader.ordinal($0) }
       == MessageHeader.ordinal(service: "tessera.system", method: "connectService"))
+  #expect(
+    SystemProtocol.attach
+      == MessageHeader.ordinal(service: "tessera.system", method: "attach"))
   #expect(SystemProtocol.connectService != SystemProtocol.listServices)
+  #expect(SystemProtocol.attach != SystemProtocol.connectService)
 }
 
 @Test func anEncoderThatRunsOutOfRoomSaysSoAndStaysInBounds() {
@@ -192,6 +196,63 @@ import Testing
         handles: UnsafeBufferPointer(start: nil, count: 0), transactionId: 6)
     }
   }
+}
+
+@Test func systemAttachSubscribesTheChannelAndValidatesItsEmptyReply() throws {
+  var request = [UInt8](repeating: 0, count: 32)
+  let length = try request.withUnsafeMutableBytes { try SystemProtocol.encodeAttach(into: $0) }
+  #expect(length == MessageHeader.byteCount)
+  try request.withUnsafeBytes { raw in
+    var decoder = try MessageDecoder(
+      bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]))
+    #expect(decoder.header.ordinal == SystemProtocol.attach)
+    #expect(decoder.header.flags.isEmpty)
+    #expect(decoder.header.version == SystemProtocol.version)
+    #expect(decoder.remaining == 0)
+  }
+  refused {
+    var short = [UInt8](repeating: 0, count: MessageHeader.byteCount - 1)
+    _ = try short.withUnsafeMutableBytes { try SystemProtocol.encodeAttach(into: $0) }
+  }
+
+  var reply = [UInt8](repeating: 0, count: 64)
+  let replyLength = try reply.withUnsafeMutableBytes { raw in
+    var encoder = MessageEncoder(
+      bytes: raw,
+      header: MessageHeader(
+        transactionId: 9, ordinal: SystemProtocol.attach, flags: [.response],
+        version: SystemProtocol.version))
+    return try encoder.finish()
+  }
+  try reply.withUnsafeBytes { raw in
+    try SystemProtocol.attachReply(
+      bytes: UnsafeRawBufferPointer(rebasing: raw[..<replyLength]), transactionId: 9)
+    refused {
+      try SystemProtocol.attachReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<replyLength]), transactionId: 10)
+    }
+  }
+
+  // The broker can refuse attachment; the caller receives that error rather
+  // than treating the channel as subscribed.
+  let errorLength = try reply.withUnsafeMutableBytes { raw in
+    var encoder = MessageEncoder(
+      bytes: raw,
+      header: MessageHeader(
+        transactionId: 9, ordinal: SystemProtocol.attach, flags: [.response, .error],
+        version: SystemProtocol.version))
+    encoder.put(error: TesseraError(.peerClosed))
+    return try encoder.finish()
+  }
+  do {
+    try reply.withUnsafeBytes { raw in
+      try SystemProtocol.attachReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<errorLength]), transactionId: 9)
+    }
+    Issue.record("an attach error reply was accepted")
+  } catch let error as TesseraError {
+    #expect(error.code == .peerClosed)
+  } catch { Issue.record("unexpected error \(error)") }
 }
 
 @Test func serviceDiscoveryRoundTrips() throws {

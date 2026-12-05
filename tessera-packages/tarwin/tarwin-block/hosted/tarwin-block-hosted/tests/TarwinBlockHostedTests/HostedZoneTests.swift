@@ -117,6 +117,20 @@ final class HostedZoneTests: XCTestCase {
       XCTAssertEqual(device.zoneBlocks, 4)
       XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 3)
       XCTAssertEqual(device.zoneSnapshot(containing: 4)?.writePointer, 1)
+      // The replay identity itself is durable control state: after a close
+      // and reopen, only the same scheduler operation under a new epoch is
+      // acknowledged at the end of the pointer. An unrelated write there is
+      // still a random rewrite even when its bytes happen to match.
+      let replayRig = WriteRig.make(blocks: 2)
+      defer { replayRig.release() }
+      let driver = HostedBlockDriver(device: device)
+      XCTAssertEqual(
+        replayRig.serve(
+          driver, replayRig.request(id: 4, lba: 1, blocks: 2, epoch: 2), blocks: 2), .ok)
+      XCTAssertEqual(device.zoneSnapshot(containing: 0)?.writePointer, 3)
+      XCTAssertEqual(
+        replayRig.serve(
+          driver, replayRig.request(id: 6, lba: 1, blocks: 2, epoch: 2), blocks: 2), .unsupported)
       XCTAssertEqual(device.zone(0, count: 4, action: .finish), .ok)
       XCTAssertEqual(
         device.zoneSnapshot(containing: 0),

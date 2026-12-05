@@ -52,10 +52,12 @@ name: Release
 # - binaries are staged from SwiftPM's own `--show-bin-path`, never by
 #   searching `.build`, so a stale or wrong-architecture artifact can never
 #   be picked up;
-# - every staged binary is validated for object format and machine
+# - every staged binary is validated for executable object format and machine
 #   architecture when it is built, and again in the release job after the
 #   artifact round-trip (which does not preserve executable bits — every
-#   file is chmodded back before publishing);
+#   file is chmodded back before publishing). Mach-O validation follows fat
+#   slice bounds to the arm64 slice itself, so a header that merely names
+#   arm64 or a non-executable object cannot pass as a release binary;
 # - the release job requires exactly the artifact set the plan promised, so
 #   a missing or unexpected upload can never become a partial release;
 # - a tag already pointing at this commit is treated as resumable publication

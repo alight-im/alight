@@ -153,22 +153,28 @@ private func tarwinRoot() -> URL {
   #expect(present.isSubset(of: wired), Comment(rawValue: present.subtracting(wired).sorted().joined(separator: ",")))
 }
 
-// Host-capability requirements are part of the script contract: without
+// Host-capability requirements are part of every script's contract: without
 // them a missing debugger or timeout utility is misreported as a kernel
 // failure instead of missing harness evidence.
 @Test func scriptToolRequirementsFollowTheToolsEachScriptInvokes() throws {
   let root = tarwinRoot()
   for entry in hostSuiteEntries {
-    guard case .script(let path) = entry.execution, path.hasPrefix("conformance/")
-    else { continue }
+    guard case .script(let path) = entry.execution else { continue }
     let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
     let invokesLLDB = text.contains("TARWIN_LLDB") || text.contains("lldb")
     let invokesTimeout = text.split(separator: "\n").contains { line in
       !line.hasPrefix("#")
         && (line.contains("run-plan.sh") || line.hasPrefix("timeout ") || line.contains(" timeout "))
     }
+    // QEMU is also composed indirectly by the conformance integration
+    // wrappers, so only a direct emulator invocation proves the requirement
+    // from this one script; absence here never proves the converse.
+    let directlyInvokesQEMU = text.split(separator: "\n").contains { line in
+      !line.hasPrefix("#") && line.contains("qemu-system-")
+    }
     #expect(invokesLLDB == entry.requirements.contains(.lldb), Comment(rawValue: entry.id))
     #expect(invokesTimeout == entry.requirements.contains(.timeout), Comment(rawValue: entry.id))
+    if directlyInvokesQEMU { #expect(entry.requirements.contains(.qemu), Comment(rawValue: entry.id)) }
   }
 }
 
@@ -340,6 +346,14 @@ private func tarwinRoot() -> URL {
     entry.suite == "scheduling" && entry.packagePath == "tarwin-arch-x64/tests/VectorContextProbe"
       && entry.filter == "run.sh" && entry.relatedCases == ["sched.kernel-floating-point", "sched.lazy-extended-vector"]
       && entry.additionalSuites == ["platform"] && entry.requirements == [.qemu, .timeout])
+}
+
+@Test func rv64SyscallEntryProbeIsWiredWithItsEmulatorRequirements() throws {
+  let entry = try #require(hostSuiteEntry(id: "probe.rv64.syscall-entry"))
+  #expect(
+    entry.suite == "platform" && entry.packagePath == "tarwin-arch-rv64/tests/SyscallEntryProbe"
+      && entry.filter == "run.sh" && entry.relatedCases == ["train.kernel-profile"]
+      && entry.additionalSuites.isEmpty && entry.requirements == [.qemu, .timeout])
 }
 
 @Test func allSelectionIncludesEveryRegisteredEntry() {
