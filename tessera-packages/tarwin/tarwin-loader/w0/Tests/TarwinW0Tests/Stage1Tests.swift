@@ -273,6 +273,86 @@ private func checkPlacement(_ set: W1BootSet) {
         }))
   }
   checkUserInstall(set, plan: plan)
+  checkUserPaging(set)
+}
+
+private func checkUserPaging(_ set: W1BootSet) {
+  let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
+  guard let processCapacity = NativePageIndex.capacity(fileBytes: set.process.bytes.count),
+    let libraryCapacity = NativePageIndex.capacity(fileBytes: set.library.bytes.count)
+  else { return XCTFail("W1 images have page-index capacities") }
+  var processNodes = [BlakeCv](repeating: zero, count: processCapacity)
+  var libraryNodes = [BlakeCv](repeating: zero, count: libraryCapacity)
+  let captured = processNodes.withUnsafeMutableBufferPointer { processStorage in
+    libraryNodes.withUnsafeMutableBufferPointer { libraryStorage in
+      set.captureUserExecutableSegments(
+        processNodes: processStorage, libraryNodes: libraryStorage)
+    }
+  }
+  guard let segments = captured else { return XCTFail("verified W1 images capture RX paging") }
+  XCTAssertEqual(segments.process.rva, set.process.layout.code.lowerBound)
+  XCTAssertEqual(segments.process.fileBytes, UInt64(set.process.layout.code.count))
+  XCTAssertEqual(segments.library.rva, set.library.layout.code.lowerBound)
+  XCTAssertEqual(segments.library.fileBytes, UInt64(set.library.layout.code.count))
+
+  let page = Int(segments.process.pageSize)
+  guard let offset = segments.process.fileOffset(pageRVA: segments.process.rva) else {
+    return XCTFail("the first init code page has an authenticated file offset")
+  }
+  var frame = [UInt8](repeating: 0, count: page)
+  for index in frame.indices {
+    let at = Int(offset) + index
+    frame[index] = at < set.process.bytes.count ? set.process.bytes[at] : 0
+  }
+  var witness = [UInt8](repeating: 0, count: 4096)
+  let prepared = frame.withUnsafeMutableBufferPointer { frameBytes in
+    witness.withUnsafeMutableBytes { witnessBytes in
+      processNodes.withUnsafeBufferPointer { nodes in
+        guard let used = segments.process.witnesses(
+          pageRVA: segments.process.rva, nodes: nodes, into: witnessBytes)
+        else { return false }
+        return segments.process.prepare(
+          pageRVA: segments.process.rva, frame: frameBytes,
+          witnesses: UnsafeBufferPointer(
+            start: witnessBytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: used))
+      }
+    }
+  }
+  XCTAssertTrue(prepared)
+  frame[0] ^= 1
+  let changed = frame.withUnsafeMutableBufferPointer { frameBytes in
+    witness.withUnsafeMutableBytes { witnessBytes in
+      processNodes.withUnsafeBufferPointer { nodes in
+        guard let used = segments.process.witnesses(
+          pageRVA: segments.process.rva, nodes: nodes, into: witnessBytes)
+        else { return true }
+        return segments.process.prepare(
+          pageRVA: segments.process.rva, frame: frameBytes,
+          witnesses: UnsafeBufferPointer(
+            start: witnessBytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: used))
+      }
+    }
+  }
+  XCTAssertFalse(changed)
+
+  var shared = [BlakeCv](repeating: zero, count: max(processCapacity, libraryCapacity))
+  let overlapping = shared.withUnsafeMutableBufferPointer { storage in
+    set.captureUserExecutableSegments(
+      processNodes: UnsafeMutableBufferPointer(
+        start: storage.baseAddress, count: processCapacity),
+      libraryNodes: UnsafeMutableBufferPointer(
+        start: storage.baseAddress, count: libraryCapacity))
+  }
+  XCTAssertNil(overlapping)
+
+  var shortProcessNodes = [BlakeCv](repeating: zero, count: processCapacity - 1)
+  let short = shortProcessNodes.withUnsafeMutableBufferPointer { processStorage in
+    libraryNodes.withUnsafeMutableBufferPointer { libraryStorage in
+      set.captureUserExecutableSegments(
+        processNodes: processStorage, libraryNodes: libraryStorage)
+    }
+  }
+  XCTAssertNil(short)
 }
 
 private struct W1ProbeSigner: StoragePointerSigner {

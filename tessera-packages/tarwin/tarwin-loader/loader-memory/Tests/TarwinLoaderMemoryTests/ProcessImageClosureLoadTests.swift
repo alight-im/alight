@@ -904,6 +904,83 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     }
   }
 
+  // TVISA.md section 19.2: the batch is the process-wide completion point
+  // of an initial closure. Before it answers, the 64 KiB late-load surplus
+  // must be reserved, or a late-loaded image's template could never be laid
+  // out for the threads that already exist. The proof is behavioral: a late
+  // block does not fit before the batch and does fit after it.
+  func testASuccessfulBatchPublishesTheLateLoadSurplusBeforeAnswering() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let lateBlock = ImageTLSTemplate(fileRange: 0..<0, imageAddress: 0, memoryBytes: 128, alignment: 64)
+    var probe = harness.layout.pointee
+    XCTAssertNil(probe.appendLate(lateBlock))
+
+    let (result, _, _, handles) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+
+    XCTAssertEqual(result, .installed)
+    var finished = harness.layout.pointee
+    XCTAssertNotNil(finished.appendLate(lateBlock))
+
+    var boundHandles = handles
+    opened.order.withUnsafeBufferPointer { orderBuffer in
+      boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
+        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+      }
+    }
+    for step in opened.order.reversed() {
+      let slot = opened.slots[Int(step.image)]
+      installer.remove(slot)
+      installer.close(slot)
+    }
+  }
+
+  // The surplus is process-lifetime state, not the newest image's: rolling
+  // back or unloading the batch afterwards must not strand it. Once the
+  // batch's images are out of the process a late block still fits.
+  func testBatchUnloadKeepsTheSurplusProcessLifetime() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, _, _, handles) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+    XCTAssertEqual(result, .installed)
+
+    var boundHandles = handles
+    opened.order.withUnsafeBufferPointer { orderBuffer in
+      boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
+        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+      }
+    }
+    for step in opened.order.reversed() {
+      let slot = opened.slots[Int(step.image)]
+      installer.remove(slot)
+      installer.close(slot)
+    }
+
+    let lateBlock = ImageTLSTemplate(fileRange: 0..<0, imageAddress: 0, memoryBytes: 128, alignment: 64)
+    var after = harness.layout.pointee
+    XCTAssertNotNil(after.appendLate(lateBlock))
+  }
+
   // A fault uses the process address of the exact code extent, not an image
   // RVA or a nearby reservation hole. The first valid fault populates and
   // maps the code object; an address before the code is an ordinary fault.

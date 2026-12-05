@@ -1087,6 +1087,18 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform", "scheduling"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.x64.wired-interrupt", suite: "devices",
+    path: "tarwin-arch-x64/tests/WiredInterruptProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.remapped-interrupt", suite: "devices",
+    path: "tarwin-arch-x64/tests/RemappedInterruptProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.x64.kernel-entry", suite: "platform",
     path: "tarwin-arch-x64/tests/KernelEntryProbe/run.sh",
     relatedCases: ["train.kernel-profile"],
@@ -1144,6 +1156,17 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.aarch64.wired-interrupt", suite: "devices",
+    path: "tarwin-arch-aarch64/tests/WiredInterruptProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.instruction-cache", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/InstructionCacheProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.aarch64.entropy", suite: "security",
     path: "tarwin-arch-aarch64/tests/EntropyProbe/run.sh",
     relatedCases: ["security.key-isolation"],
@@ -1199,6 +1222,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.rv64.machine-identity", suite: "security",
     path: "tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.processor-admission", suite: "security",
+    path: "tarwin-arch-rv64/tests/ProcessorAdmissionProbe/run.sh",
     relatedCases: ["security.cpu-admission"],
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),

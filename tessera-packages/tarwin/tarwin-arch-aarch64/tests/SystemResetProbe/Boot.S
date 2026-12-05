@@ -16,7 +16,7 @@
  *
  * Failure numbers reported as two letters ('a' is 0):
  *   1 malformed or pre-1.1 PSCI version;
- *   2 SYSTEM_RESET2 refused by PSCI_FEATURES;
+ *   2 malformed PSCI_FEATURES response;
  *   3 corrupt reset witness;
  *   4 unknown reset generation;
  *   5 SYSTEM_RESET returned;
@@ -91,10 +91,12 @@ version_bad:
     b probe_fail
 version_ok:
 
-    /* This probe requires firmware advertisement for the typed reset
-     * operation it executes. A positive feature word carries implementation
-     * feature bits and is accepted exactly; every negative answer means the
-     * machine cannot supply the evidence this probe exists to check. */
+    /* Discover whether this firmware offers the optional typed reset
+     * operation. x20 carries the exact availability evidence into the second
+     * reset generation: zero for no architectural advertisement, one for a
+     * nonnegative feature word. Nonzero upper X0 bits remain malformed
+     * firmware evidence because PSCI_FEATURES is an SMC32 result. */
+    mov x20, xzr
     mov w0, #0x000a
     movk w0, #0x8400, lsl #16             /* PSCI_FEATURES */
     mov w1, #0x0012
@@ -103,12 +105,15 @@ version_ok:
     mov x3, xzr
     bl tarwin_psci_smc
     lsr x9, x0, #32
-    cbnz x9, reset2_missing
-    tbz x0, #31, reset2_available
-reset2_missing:
+    cbnz x9, reset2_features_malformed
+    tbnz x0, #31, reset2_features_done
+    mov x20, #1
+reset2_features_done:
+    b reset2_features_known
+reset2_features_malformed:
     mov x0, #2
     b probe_fail
-reset2_available:
+reset2_features_known:
 
     /* Read and authenticate the reset witness. x19 is the witness base and
      * x10 its generation when the whole four-word shape is exact. */
@@ -153,6 +158,11 @@ first_boot:
     b probe_fail
 
 second_boot:
+    /* The untyped reset has re-entered. Where firmware does not implement
+     * the optional typed operation, report that boundary honestly and finish
+     * with the power-off half rather than claiming typed-reset evidence. */
+    cbz x20, reset2_not_present
+
     /* Second generation: prove SYSTEM_RESET2's architectural warm reset,
      * whose type and cookie are both exactly zero. */
     ldr x10, =SECOND_RESET_GENERATION
@@ -166,12 +176,19 @@ second_boot:
     mov x0, #6
     b probe_fail
 
+reset2_not_present:
+    adrp x1, no_reset2_message
+    add x1, x1, :lo12:no_reset2_message
+    b terminal_power_off
+
 third_boot:
     /* Both reset generations have re-entered and authenticated their exact
      * witness. Report that before the terminal power-off; if SYSTEM_OFF is
      * refused, the FAIL line after it makes the refusal explicit. */
     adrp x1, pass_message
     add x1, x1, :lo12:pass_message
+
+terminal_power_off:
     mov x0, #4
     hlt #0xf000
 
@@ -212,6 +229,7 @@ probe_fail:
 .balign 8
 exit_block: .quad 0x20026, 0
 pass_message: .asciz "AARCH64-SYSTEM-RESET\n"
+no_reset2_message: .asciz "AARCH64-SYSTEM-RESET-NO-RESET2\n"
 
 .section .data
 .balign 8

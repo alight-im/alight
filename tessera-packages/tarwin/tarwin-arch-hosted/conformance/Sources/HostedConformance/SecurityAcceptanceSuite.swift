@@ -686,6 +686,7 @@ func securityAcceptanceCases() -> [HostedCase] {
       key: "security.capability-only", behavior: "capability-only",
       title: "capability-only sandbox authority admission",
       body: capabilityOnly),
+    makeMeasuredFirmwareCase(),
     hostedAcceptanceSecurityCase(
       key: "security.cpu-admission", behavior: "cpu-admission",
       title: "mandatory architecture feature and SMP-set admission",

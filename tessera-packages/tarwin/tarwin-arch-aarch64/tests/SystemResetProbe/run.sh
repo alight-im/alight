@@ -27,10 +27,15 @@ if [ "$status" -ne 0 ]; then
   echo "qemu system-reset probe exited with status $status" >&2
   exit 1
 fi
-grep -Fx 'AARCH64-SYSTEM-RESET' "$out/qemu.log" >/dev/null
 if grep -q '^FAIL' "$out/qemu.log"; then
   echo "qemu system-reset probe reported failure" >&2
   exit 1
 fi
-
-echo "aarch64 system reset: SYSTEM_RESET, SYSTEM_RESET2 and SYSTEM_OFF passed"
+if grep -Fx 'AARCH64-SYSTEM-RESET' "$out/qemu.log" >/dev/null; then
+  echo "aarch64 system reset: SYSTEM_RESET, SYSTEM_RESET2 and SYSTEM_OFF passed"
+elif grep -Fx 'AARCH64-SYSTEM-RESET-NO-RESET2' "$out/qemu.log" >/dev/null; then
+  echo "aarch64 system reset: SYSTEM_RESET and SYSTEM_OFF passed; SYSTEM_RESET2 not present"
+else
+  echo "qemu system-reset probe produced no pass evidence" >&2
+  exit 1
+fi
