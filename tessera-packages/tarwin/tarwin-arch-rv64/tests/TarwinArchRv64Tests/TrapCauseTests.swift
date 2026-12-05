@@ -134,6 +134,79 @@ private func withRv64Frame(user: Bool, _ body: (inout Rv64TrapFrame) -> Void) {
   }
 }
 
+@Test func rv64UserShadowStackPointerIsTypedValidatedFrameState() {
+  withRv64Frame(user: true) { frame in
+    let valid: UInt64 = 0x1_0001_0000
+    let outcomes = [
+      frame.userShadowStackPointer == 0,
+      frame.setUserShadowStackPointer(valid, sv57: false),
+      frame.userShadowStackPointer == valid,
+      frame.setUserShadowStackPointer(0, sv57: false),
+      frame.setUserShadowStackPointer(valid + 4, sv57: false),
+      frame.setUserShadowStackPointer(0x8000, sv57: false),
+      frame.setUserShadowStackPointer(rvKernelHalfBase(sv57: false), sv57: false),
+      frame.userShadowStackPointer == valid,
+    ]
+    #expect(outcomes == [true, true, true, false, false, false, false, true])
+  }
+
+  withRv64Frame(user: false) { frame in
+    let outcome = (
+      frame.userShadowStackPointer == nil,
+      frame.setUserShadowStackPointer(0x1_0001_0000, sv57: false),
+      frame.validUserShadowStack(sv57: false))
+    #expect(outcome == (true, false, false))
+  }
+}
+
+@Test func rv64CanResumeUserProvesFixedUserReturnEncoding() {
+  withRv64Frame(user: true) { frame in
+    let pc: UInt64 = 0x1_0000_2000
+    let sp: UInt64 = 0x1_0000_9000
+    let ssp: UInt64 = 0x1_0001_0000
+    let state = Rv64SStatus.spie | Rv64SStatus.uxl64
+    frame.storeWord(Rv64TrapLayout.sstatus, state)
+    frame.storeWord(Rv64TrapLayout.sepc, pc)
+    frame.storeWord(Rv64TrapLayout.sp, sp)
+    frame.storeWord(Rv64TrapLayout.userSSP, ssp)
+
+    var outcomes = [frame.canResumeUser(sv57: false)]
+    frame.storeWord(Rv64TrapLayout.sepc, pc + 1)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.sepc, rvKernelHalfBase(sv57: false))
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.sepc, pc)
+
+    frame.storeWord(Rv64TrapLayout.sp, sp + 8)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.sp, 0x8000)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.sp, sp)
+
+    frame.storeWord(Rv64TrapLayout.userSSP, 0)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.userSSP, ssp + 4)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.userSSP, rvKernelHalfBase(sv57: false))
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.userSSP, ssp)
+
+    frame.storeWord(Rv64TrapLayout.sstatus, Rv64SStatus.uxl64)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.sstatus, Rv64SStatus.spie | Rv64SStatus.uxl32)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(
+      Rv64TrapLayout.sstatus, state | Rv64TrapLayout.sstatusSPP)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    frame.storeWord(Rv64TrapLayout.sstatus, state)
+
+    frame.storeWord(Rv64TrapLayout.sepc, UInt64(1) << 47)
+    outcomes.append(frame.canResumeUser(sv57: false))
+    outcomes.append(frame.canResumeUser(sv57: true))
+    #expect(outcomes == [true, false, false, false, false, false, false, false, false, false, false, false, true])
+  }
+}
+
 @Test func rv64DebuggerWriteCostIsIndependentOfHistory() {
   withRv64Frame(user: false) { frame in
     let kernelBase = rvKernelHalfBase(sv57: false)

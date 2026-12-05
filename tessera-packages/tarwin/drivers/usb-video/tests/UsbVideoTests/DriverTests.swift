@@ -55,6 +55,14 @@ final class DriverTests: XCTestCase {
       CameraControlDescription(
         control: .roll, minimum: -1800, maximum: 1800, step: 10, initial: 0, settable: true))
     XCTAssertEqual(
+      control(description, .pan),
+      CameraControlDescription(
+        control: .pan, minimum: -648_000, maximum: 648_000, step: 3600, initial: 0, settable: true))
+    XCTAssertEqual(
+      control(description, .tilt),
+      CameraControlDescription(
+        control: .tilt, minimum: -180_000, maximum: 180_000, step: 1800, initial: 0, settable: true))
+    XCTAssertEqual(
       control(description, .digitalMultiplier),
       CameraControlDescription(
         control: .digitalMultiplier, minimum: 100, maximum: 800, step: 5, initial: 100,
@@ -69,6 +77,8 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(state.stream, .closed)
     XCTAssertEqual(state.controls[.contrast], 50)
     XCTAssertEqual(state.controls[.exposureAutomatic], 1)
+    XCTAssertEqual(state.controls[.pan], 0)
+    XCTAssertEqual(state.controls[.tilt], 0)
     rig.assertClean()
   }
 
@@ -447,6 +457,18 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(reply?.value, -40)
     XCTAssertEqual(rig.camera.values[0x010f], -40)
     XCTAssertEqual(rig.driver.cameraState(0)?.controls[.roll], -40)
+    // Pan and tilt are independent to the client but one paired control on
+    // the bus: setting either preserves the other.
+    reply = try rig.ask { .setControl(.pan, 722_000, tag: $0) }
+    XCTAssertEqual(reply?.value, 648_000)
+    XCTAssertEqual(rig.camera.panTiltPosition.pan, 648_000)
+    XCTAssertEqual(rig.camera.panTiltPosition.tilt, 0)
+    reply = try rig.ask { .setControl(.tilt, 3_700, tag: $0) }
+    XCTAssertEqual(reply?.value, 3_600)
+    XCTAssertEqual(rig.camera.panTiltPosition.pan, 648_000)
+    XCTAssertEqual(rig.camera.panTiltPosition.tilt, 3_600)
+    XCTAssertEqual(rig.driver.cameraState(0)?.controls[.pan], 648_000)
+    XCTAssertEqual(rig.driver.cameraState(0)?.controls[.tilt], 3_600)
     // The scanning mode, iris and digital multiplier are the camera's own.
     reply = try rig.ask { .setControl(.scanningMode, 0, tag: $0) }
     XCTAssertEqual(reply?.status, .done)
@@ -496,15 +518,17 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(rig.client.events, [.control(.privacyShutter, 1)])
     XCTAssertEqual(rig.driver.cameraState(0)?.controls[.privacyShutter], 1)
     rig.camera.drift(brightness: -7)
+    rig.camera.driftPanTilt(pan: 72_000, tilt: -18_000)
     rig.camera.button(true)
     rig.camera.button(false)
     rig.camera.setPrivacy(false)
-    try rig.run { rig.client.events.count >= 5 }
+    try rig.run { rig.client.events.count >= 7 }
     XCTAssertEqual(
       Set(rig.client.events.map { "\($0)" }),
       Set(
         [
-          CameraEvent.control(.privacyShutter, 1), .control(.brightness, -7), .button(true),
+          CameraEvent.control(.privacyShutter, 1), .control(.brightness, -7),
+          .control(.pan, 72_000), .control(.tilt, -18_000), .button(true),
           .button(false), .control(.privacyShutter, 0),
         ].map { "\($0)" }))
     // Frames went on all the while.

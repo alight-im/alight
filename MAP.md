@@ -64,9 +64,14 @@ Files at the top:
   incremental object tree, while upload still publishes one
   `<product>-linux-<arch>` artifact per product; an incremental run does not
   carry artifacts for packages it did not build. A push touching `.github`
-  uses the first available smoke package among MeshScale, `tarwin-image`,
-  Tarwin packaging and Cairn, falling back to every package when none exists,
-  so validation cannot pass as a silent no-op. `release.yml` makes a tagged
+  uses the first available smoke package among `tarwin-image`, Tarwin
+  packaging, MeshScale and Cairn. Tarwin's host tools come first because
+  their local dependency closure stays inside the fully mirrored
+  `tessera-packages` tree. The injected smoke package must survive closure
+  filtering into both the Linux build/test and release-binary matrices; its
+  omission fails detection as a mirror-contract failure rather than passing
+  green as no work. When no smoke package exists, detection falls back to
+  every package. `release.yml` makes a tagged
   binary release of one published package on demand, after registered
   validation, reproducible scratch builds and exact asset verification pass.
   Planning resolves every validation filter to a test target or suite type

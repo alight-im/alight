@@ -34,7 +34,9 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
   first bytes arrive, as every frame of a camera that does not stamp is.
   Changes the camera reports on its status endpoint (a privacy shutter, a
   control it adjusts itself, its button) are read back and told to the
-  client.
+  client. Absolute pan and tilt are separate `Camera` controls in arc
+  seconds, as the family exposes them, while the class carries them as one
+  eight-byte pair: setting either carries the other's current value unchanged.
 - `UsbVideoNodeDriver` is the DeviceKit driver around it (`NodeDriver.swift`),
   bound to the node of the function's VideoControl interface. It opens the
   `UsbDevice` session on that node (refusing a node that does not reach the
@@ -70,6 +72,5 @@ bulk transfers.
   not exist yet.
 - Stream-based formats (the payload formats of their own that are not
   frame-based), still image capture, extension units, and the controls
-  `CameraControl` does not name: pan and tilt, which the class carries
-  as one pair a control, the relative and momentary controls, the
+  `CameraControl` does not name: the relative and momentary controls, the
   digital window and the region of interest.

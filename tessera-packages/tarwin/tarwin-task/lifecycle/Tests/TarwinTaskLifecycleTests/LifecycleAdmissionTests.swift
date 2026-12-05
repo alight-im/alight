@@ -199,8 +199,18 @@ private final class AdmissionFixture {
   }
 }
 
-private var lifecycleRegistryCharge: UInt64 {
-  TaskLifecycleRegistry<AdmissionLock>.occupiedProcessMemory
+private var lifecycleRecordCharge: UInt64 {
+  UInt64(
+    MemoryLayout<LifecycleProcessRecord>.stride
+      + 2 * MemoryLayout<LifecycleAddressNode>.stride)
+}
+
+private var pressureRecordCharge: UInt64 {
+  UInt64(MemoryLayout<PressureProcessRecord>.stride + MemoryLayout<PressureVictimSlot>.stride)
+}
+
+private var processRegistrationCharge: UInt64 {
+  lifecycleRecordCharge + pressureRecordCharge
 }
 
 private var memberRegistryCharge: UInt64 {
@@ -208,7 +218,7 @@ private var memberRegistryCharge: UInt64 {
 }
 
 private func lifecycleCharge(image memory: UInt64) -> UInt64 {
-  memory + lifecycleRegistryCharge
+  memory + processRegistrationCharge
 }
 
 final class LifecycleAdmissionTests: XCTestCase {
@@ -321,9 +331,15 @@ final class LifecycleAdmissionTests: XCTestCase {
         let application = registry.setExternalFootprint(of: token, to: 0, tasks: fixture.tasks)
         XCTAssertEqual(application?.memoryBytes, 0)
         XCTAssertEqual(application?.externalBytes, 0)
-        XCTAssertEqual(application?.totalBytes, lifecycleRegistryCharge)
+        XCTAssertEqual(application?.totalBytes, processRegistrationCharge)
         XCTAssertEqual(application?.pressureApplied, true)
         XCTAssertEqual(application?.jobAccountingApplied, true)
+        let pressureToken = registry.records[token.slot].pressure
+        XCTAssertNotNil(pressureToken)
+        if let pressureToken {
+          XCTAssertEqual(
+            fixture.pressure.pointee.stated(pressureToken)?.bytes, processRegistrationCharge)
+        }
       case .failure(let failure):
         XCTFail("zero-image admission failed: \(failure)")
       }

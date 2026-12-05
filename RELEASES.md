@@ -181,14 +181,18 @@ push.
 
 `.github` is not package source. The workflow removes those paths from the
 package input and, whenever a pushed diff includes them, adds the first
-available smoke package in this order: `infrastructure/meshscale`,
-`tessera-packages/tarwin/tarwin-image`, `tessera-packages/tarwin/packaging`
-or `infrastructure/cairn-swift`. If the checkout carries none of them,
-detection deliberately treats every package as dirty. Either outcome still
-exercises `ci.yml`'s detection, build, test, release-binary and
-artifact-upload path; an infrastructure edit can never pass green because a
-missing smoke package matched nothing. When a smoke package exists, package
-changes outside `.github` keep their normal dirty closure alongside it.
+available smoke package in this order: `tessera-packages/tarwin/tarwin-image`,
+`tessera-packages/tarwin/packaging`, `infrastructure/meshscale` or
+`infrastructure/cairn-swift`. Tarwin's host tools come first because their
+local dependency closure stays inside the fully mirrored `tessera-packages`
+tree; the infrastructure packages remain fallbacks and still exercise broader
+external dependency resolution. If the checkout carries none of them,
+detection deliberately treats every package as dirty. The injected smoke
+package proves the infrastructure path only when it survives mirror-closure
+filtering into both the Linux build/test matrix and the release-binary
+matrix, so filtering that leaves it out fails detection and names the missing
+matrices rather than passing green as no work. Package changes outside
+`.github` keep their normal dirty closure alongside a smoke package.
 
 The open-source mirror publishes binary releases only through the manual
 `.github/workflows/release.yml` workflow. The person running it supplies a
