@@ -345,7 +345,24 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       guard unsafe cpus[i].capacity != 0, unsafe cpus[i].cluster < UInt32(cpus.count)
       else { return false }
       efficiency = unsafe efficiency || cpus[i].efficiency
-      for j in (i + 1)..<cpus.count where unsafe cpus[i].heart == cpus[j].heart { return false }
+      // A heart supplied for two CPUs would dispatch one machine context on
+      // both. `cpuSlot` and `slotCPU` still hold their zero initialization
+      // here, so together they are one 8192-entry open-addressed index of
+      // the hearts seen so far: the duplicate check stays proportional to
+      // the machine's CPUs instead of comparing every pair, which at the
+      // section 32 ceiling would cost millions of comparisons in one boot
+      // pass (TS-109).
+      let address = UInt(bitPattern: unsafe cpus[i].heart)
+      var probe = Int(mixedKernelThreadID(UInt64(address)) % 8_192)
+      while true {
+        let stored = heartIndexValue(at: probe)
+        if stored == 0 {
+          setHeartIndexValue(UInt16(i) + 1, at: probe)
+          break
+        }
+        guard unsafe cpus[Int(stored) - 1].heart != cpus[i].heart else { return false }
+        probe = probe + 1 == 8_192 ? 0 : probe + 1
+      }
       let cluster = unsafe Int(cpus[i].cluster)
       if clusterHeads[cluster] == .max { distinctClusters += 1 }
       nextInCluster[i] = clusterHeads[cluster]
@@ -356,18 +373,36 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
 
     // Placement classes. `cpuSlot` first holds each CPU's class, numbered in
     // order of first appearance; `slotCPU` holds one representative CPU per
-    // class and `classStart` each class's size, until the slots are laid out.
+    // class and `classStart` each class's size, until the slots are laid
+    // out. `segmentStart` and `segmentEnd` still hold their zero
+    // initialization, so together they are one 8192-entry open-addressed
+    // index of the classes found so far, keyed by the mixed placement
+    // properties and always confirmed by exact comparison: numbering the
+    // classes stays proportional to the machine's CPUs however many
+    // distinct classes it carries, where scanning the representatives of a
+    // machine whose every CPU is its own class would be quadratic.
     var classes = 0
     for i in cpus.indices {
+      let reference = unsafe cpus[i]
+      let key = reference.features ^ (UInt64(reference.capacity) << 32)
+        ^ UInt64(reference.energy) ^ (reference.efficiency ? 1 << 30 : 0)
+        ^ (reference.isolatedSiblings ? 1 << 31 : 0)
+      var probe = Int(mixedKernelThreadID(key) % 8_192)
       var found = classes
-      for c in 0..<classes
-      where unsafe Self.samePlacementClass(cpus[Int(slotCPU[c])], cpus[i]) {
-        found = c
-        break
-      }
-      if found == classes {
-        slotCPU[classes] = UInt16(i)
-        classes += 1
+      while true {
+        let stored = classIndexValue(at: probe)
+        if stored == 0 {
+          setClassIndexValue(UInt16(classes) + 1, at: probe)
+          slotCPU[classes] = UInt16(i)
+          classes += 1
+          break
+        }
+        let c = Int(stored) - 1
+        if unsafe Self.samePlacementClass(cpus[Int(slotCPU[c])], reference) {
+          found = c
+          break
+        }
+        probe = probe + 1 == 8_192 ? 0 : probe + 1
       }
       cpuSlot[i] = UInt16(found)
       classStart[found + 1] += 1
@@ -427,6 +462,38 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       unsafe cpus[i].heart.pointee.attachPlacementBoard(board, slot: Int(cpuSlot[i]))
     }
     return true
+  }
+
+  /// The scratch index the validation pass builds over `cpuSlot` and
+  /// `slotCPU` before either array takes its layout meaning: probes below
+  /// 4096 address `cpuSlot`, the rest `slotCPU`. A zero entry is empty; a
+  /// stored value is a CPU index plus one.
+  @_semantics("tarwin.context.any")
+  private func heartIndexValue(at probe: Int) -> UInt16 {
+    probe < 4_096 ? cpuSlot[probe] : slotCPU[probe - 4_096]
+  }
+
+  // Invariant: `probe` is below 8192, as produced by the probing loop of
+  // `layOut`.
+  @_semantics("tarwin.context.any")
+  private mutating func setHeartIndexValue(_ value: UInt16, at probe: Int) {
+    if probe < 4_096 { cpuSlot[probe] = value } else { slotCPU[probe - 4_096] = value }
+  }
+
+  /// The scratch index the placement-class pass builds over `segmentStart`
+  /// and `segmentEnd` before either array takes its layout meaning: probes
+  /// below 4096 address `segmentStart`, the rest `segmentEnd`. A zero entry
+  /// is empty; a stored value is a class index plus one.
+  @_semantics("tarwin.context.any")
+  private func classIndexValue(at probe: Int) -> UInt16 {
+    probe < 4_096 ? segmentStart[probe] : segmentEnd[probe - 4_096]
+  }
+
+  // Invariant: `probe` is below 8192, as produced by the probing loop of
+  // `layOut`.
+  @_semantics("tarwin.context.any")
+  private mutating func setClassIndexValue(_ value: UInt16, at probe: Int) {
+    if probe < 4_096 { segmentStart[probe] = value } else { segmentEnd[probe - 4_096] = value }
   }
 
   /// Whether two CPUs are interchangeable for section 12.6 placement: every

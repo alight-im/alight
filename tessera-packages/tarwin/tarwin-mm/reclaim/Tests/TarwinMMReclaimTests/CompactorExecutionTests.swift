@@ -188,22 +188,28 @@ private func makeNoiseFrame(noiseBytes: Int, seed: UInt32) -> ReclaimTestBytes {
 }
 
 private func withMultiShardCompressedSegment(
-  shardCount: Int, identity: UInt64,
+  shardCount: Int, identity: UInt64, victimIndexed: Bool = false,
   _ body: (inout CompressedSegment) -> Void
 ) {
   var backing = [UInt8](repeating: 0, count: shardCount * 4096)
   var slots = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * 64)
   var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
   var positions = [Int](repeating: 0, count: shardCount)
+  var victimPositions = [Int](repeating: 0, count: shardCount)
   backing.withUnsafeMutableBufferPointer { storage in
     slots.withUnsafeMutableBufferPointer { slotBuffer in
       shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
         positions.withUnsafeMutableBufferPointer { positionBuffer in
-          guard var segment = CompressedSegment(
-            identity: identity, storage: storage, slots: slotBuffer,
-            shards: shardBuffer, shardPositions: positionBuffer)
-          else { Issue.record("segment"); return }
-          body(&segment)
+          victimPositions.withUnsafeMutableBufferPointer { victimPositionBuffer in
+            let victimMetadata: UnsafeMutableBufferPointer<Int>? =
+              victimIndexed ? victimPositionBuffer : nil
+            guard var segment = CompressedSegment(
+              identity: identity, storage: storage, slots: slotBuffer,
+              shards: shardBuffer, shardPositions: positionBuffer,
+              victimPositions: victimMetadata)
+            else { Issue.record("segment"); return }
+            body(&segment)
+          }
         }
       }
     }
@@ -355,3 +361,149 @@ private func storeNoiseBlocks(
   }
 }
 
+
+/// Leave exactly two occupants in shard zero, keep shard one heavily occupied
+/// and make shard two empty target capacity. The shape makes shard zero the
+/// only honest evacuation victim while movement always has somewhere to go.
+private func fragmentShardZeroForEvacuation(
+  segment: inout CompressedSegment, references: [CompressedPage]
+) -> [CompressedPage] {
+  let shardOneOccupants = references.filter { segment.storageShard(of: $0) == 1 }
+  guard shardOneOccupants.count >= 4 else {
+    Issue.record("fixed geometry did not populate shard one")
+    return []
+  }
+  for reference in references {
+    if let shard = segment.storageShard(of: reference), shard != 1,
+      !segment.discard(reference)
+    {
+      Issue.record("discard non-victim occupant")
+    }
+  }
+  var victimOccupants: [CompressedPage] = []
+  for reference in shardOneOccupants.prefix(2) {
+    guard segment.moveCompressedBlock(reference, toShard: 0) else {
+      Issue.record("move victim occupant into shard zero")
+      return []
+    }
+    victimOccupants.append(reference)
+  }
+  guard let victimUsed = segment.shardUsedBytes(0), victimUsed <= 2048 else {
+    Issue.record("fragmented shard zero is not evacuation eligible")
+    return []
+  }
+  return victimOccupants
+}
+
+/// Victim-heap selection is the production path: one bounded quantum starts
+/// the emptiest occupied shard, continuation keeps that victim instead of
+/// reselecting, and the next quantum finishes it without changing block
+/// identities.
+@Test func evacuationPassUsesVictimHeapAndContinuesSameVictimAcrossQuanta() {
+  withMultiShardCompressedSegment(shardCount: 3, identity: 914, victimIndexed: true) { segment in
+    let frame = makeNoiseFrame(noiseBytes: 256, seed: 44)
+    let references = storeNoiseBlocks(segment: &segment, frame: frame, count: 48)
+    let victimRefs = fragmentShardZeroForEvacuation(segment: &segment, references: references)
+    guard victimRefs.count == 2 else { return }
+    let victimIndexed = segment.hasEvacuationVictimIndex()
+    #expect(victimIndexed)
+
+    let first = executeEvacuationCompactionPass(segment: &segment, blocks: 1)
+
+    #expect(first.victimSelected)
+    #expect(first.victim == 0)
+    #expect(first.victimSelectionUsedIndex)
+    #expect(first.victimSelectionShardsExamined == 0)
+    #expect(first.movement.attempted == 1)
+    #expect(first.movement.moved == 1)
+    #expect(first.movement.failed == 0)
+    #expect(first.continuationVictim == 0)
+    #expect(segment.shardOccupancyCount(2) == 0)
+
+    // A smaller newer occupant now makes shard two the victim a fresh
+    // selection would choose. Continuing the first evacuation must still
+    // finish shard zero rather than chasing that newer fragmentation.
+    var continuationTable = ReclaimTestTable()
+    let smallFrame = reclaimTestBuffer(4096, fill: 0x5c)
+    guard let small = segment.store(smallFrame, tagged: false, table: &continuationTable)
+    else { Issue.record("small continuation distractor"); return }
+    #expect(segment.storageShard(of: small) == 2)
+    #expect(selectCompressedPoolEvacuationVictim(segment: segment).victim == 2)
+
+    let second = executeEvacuationCompactionPass(
+      segment: &segment, blocks: compactorPassBudget(), continuingVictim: first.continuationVictim)
+
+    #expect(second.victimSelected)
+    #expect(second.victim == 0)
+    #expect(!second.victimMissing)
+    #expect(second.movement.attempted == 1)
+    #expect(second.movement.moved == 1)
+    #expect(second.movement.exhaustedVictim)
+    #expect(second.continuationVictim == -1)
+    #expect(segment.shardUsedBytes(0) == 0)
+    #expect(segment.firstOccupant(ofShard: 0) == nil)
+    for reference in victimRefs {
+      #expect(segment.references(reference) != nil)
+      #expect(segment.storageShard(of: reference) != 0)
+    }
+  }
+}
+
+/// Pools built before victim-heap metadata existed use the fixed-geometry
+/// compatibility scan. The scan selects the same victim and its record count
+/// proves compressed-block population is not part of the cost.
+@Test func evacuationPassFallsBackToBoundedVictimScanWithoutIndex() {
+  withMultiShardCompressedSegment(shardCount: 3, identity: 915) { segment in
+    let frame = makeNoiseFrame(noiseBytes: 256, seed: 55)
+    let references = storeNoiseBlocks(segment: &segment, frame: frame, count: 48)
+    let victimRefs = fragmentShardZeroForEvacuation(segment: &segment, references: references)
+    guard victimRefs.count == 2 else { return }
+    let victimIndexed = segment.hasEvacuationVictimIndex()
+    #expect(!victimIndexed)
+
+    let selection = selectCompressedPoolEvacuationVictim(segment: segment)
+    #expect(selection.victim == 0)
+    #expect(!selection.usedVictimIndex)
+    #expect(selection.shardsExamined == 3)
+
+    let report = executeEvacuationCompactionPass(
+      segment: &segment, blocks: compactorPassBudget())
+
+    #expect(report.victimSelected)
+    #expect(report.victim == 0)
+    #expect(!report.victimSelectionUsedIndex)
+    #expect(report.victimSelectionShardsExamined == 3)
+    #expect(report.movement.attempted == 2)
+    #expect(report.movement.moved == 2)
+    #expect(report.movement.failed == 0)
+    #expect(report.movement.exhaustedVictim)
+    #expect(report.continuationVictim == -1)
+    #expect(segment.shardUsedBytes(0) == 0)
+  }
+}
+
+/// A one-shard compressed pool may have a low-utilization occupant, but it
+/// has nowhere that occupant can evacuate to. Selection must report no victim
+/// rather than spending a pass proving that its only shard cannot be a target.
+@Test func evacuationVictimSelectionRefusesOneShardGeometry() {
+  var backing = [UInt8](repeating: 0, count: 4096)
+  var slots = [CompressedSlot](repeating: CompressedSlot(), count: 64)
+  backing.withUnsafeMutableBufferPointer { storage in
+    slots.withUnsafeMutableBufferPointer { slotBuffer in
+      guard var segment = CompressedSegment(identity: 916, storage: storage, slots: slotBuffer)
+      else { Issue.record("segment"); return }
+      var table = ReclaimTestTable()
+      let frame = makeNoiseFrame(noiseBytes: 256, seed: 66)
+      #expect(segment.store(frame, tagged: false, table: &table) != nil)
+
+      let selection = selectCompressedPoolEvacuationVictim(segment: segment)
+      #expect(selection.victim == nil)
+      #expect(selection.shardsExamined == 0)
+
+      let report = executeEvacuationCompactionPass(
+        segment: &segment, blocks: compactorPassBudget(), continuingVictim: 99)
+      #expect(report.victimMissing)
+      #expect(report.movement.attempted == 0)
+    }
+  }
+}
