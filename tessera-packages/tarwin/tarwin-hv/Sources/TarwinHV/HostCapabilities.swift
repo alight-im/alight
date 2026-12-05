@@ -1,0 +1,106 @@
+// §23.6 architecture integration. A kernel composition discovers each
+// processor's virtualization facts through its architecture port and one
+// machine-wide capability set is composed here; nothing a VMM or a single
+// CPU's evidence says is trusted beyond what every processor proves.
+//
+// The intersection is machine-wide because a vCPU is a thread the scheduler
+// shares all processors among (HV-029): a guest may run on any processor of
+// the machine, so a capability exists only where every processor offers it.
+
+/// One processor's decoded virtualization evidence. The architecture ports
+/// decode the raw discovery words (x64 VMX capability MSRs and the SVM
+/// feature leaf, aarch64 feature registers, the rv64 H-extension state) into these
+/// architecture-neutral facts; this package owns what they mean for guests.
+///
+/// `nested` is the §23.6 nested hardware fact of this processor: FEAT_NV2,
+/// VMCS shadowing or nested SVM, or the RISC-V nested H facilities.
+/// `confidential` is the confidential-hardware fact: an Arm CCA realm,
+/// AMD SEV-SNP or Intel TDX capable processor. `nestedConfidentialIsolation`
+/// is the independent evidence HV-002 requires for the combination of nested
+/// and confidential: each mode alone never implies it.
+public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
+  public let stageTwo: Bool
+  public let interruptController: Bool
+  public let architecturalTimer: Bool
+  public let nested: Bool
+  public let confidential: Bool
+  public let nestedConfidentialIsolation: Bool
+  /// The guest physical address width this processor's stage-two translation
+  /// carries. Zero is nonsense evidence and fails closed through the minimum.
+  public let addressBits: UInt64
+  /// The host-supported guest CPU-feature word in the architecture's
+  /// encoding (HV-005; x64's feature groups are HV-030). Words intersect by
+  /// conjunction because every group is a closed unit: the conjunction of
+  /// consistent words never exposes a feature its required state lacks.
+  public let cpuFeatures: UInt64
+
+  public init(
+    stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool,
+    nested: Bool, confidential: Bool, nestedConfidentialIsolation: Bool,
+    addressBits: UInt64, cpuFeatures: UInt64
+  ) {
+    self.stageTwo = stageTwo
+    self.interruptController = interruptController
+    self.architecturalTimer = architecturalTimer
+    self.nested = nested
+    self.confidential = confidential
+    self.nestedConfidentialIsolation = nestedConfidentialIsolation
+    self.addressBits = addressBits
+    self.cpuFeatures = cpuFeatures
+  }
+}
+
+/// Composes the one capability set a machine reports, from the evidence of
+/// every processor a vCPU may be scheduled on and the platform's attestation
+/// root. The rules are exact:
+///
+/// - Boolean facts are the conjunction over all processors. A guest must
+///   never observe a feature on one processor that another lacks.
+/// - `addressBits` is the minimum over all processors: the widest guest
+///   address every processor's stage two translates.
+/// - `cpuFeatures` is the bitwise conjunction over all processors.
+/// - `nestedConfidential` is the combination's isolation evidence, itself
+///   conjuncted, and only when both modes survive their own intersections;
+///   independent support for an unusable combination is not a capability.
+/// - `attestation` is the platform fact alone. It is not conjuncted into
+///   `confidential` because admission (HV-002) already refuses a confidential
+///   guest without it, and the capability stays an honest hardware fact.
+/// - Empty evidence fails closed: no processor, no capabilities.
+public func composeGuestCapabilities(
+  processors: UnsafeBufferPointer<ProcessorVirtualizationEvidence>,
+  platformAttestation: Bool
+) -> GuestCapabilities {
+  guard let first = processors.first else {
+    return GuestCapabilities(
+      stageTwo: false, interruptController: false, architecturalTimer: false,
+      nested: false, confidential: false, attestation: false,
+      nestedConfidential: false, addressBits: 0, cpuFeatures: 0)
+  }
+  var stageTwo = first.stageTwo
+  var interruptController = first.interruptController
+  var architecturalTimer = first.architecturalTimer
+  var nested = first.nested
+  var confidential = first.confidential
+  var isolation = first.nestedConfidentialIsolation
+  var addressBits = first.addressBits
+  var cpuFeatures = first.cpuFeatures
+  var index = 1
+  while index < processors.count {
+    let processor = processors[index]
+    stageTwo = stageTwo && processor.stageTwo
+    interruptController = interruptController && processor.interruptController
+    architecturalTimer = architecturalTimer && processor.architecturalTimer
+    nested = nested && processor.nested
+    confidential = confidential && processor.confidential
+    isolation = isolation && processor.nestedConfidentialIsolation
+    addressBits = processor.addressBits < addressBits ? processor.addressBits : addressBits
+    cpuFeatures &= processor.cpuFeatures
+    index += 1
+  }
+  return GuestCapabilities(
+    stageTwo: stageTwo, interruptController: interruptController,
+    architecturalTimer: architecturalTimer, nested: nested, confidential: confidential,
+    attestation: platformAttestation,
+    nestedConfidential: isolation && nested && confidential,
+    addressBits: addressBits, cpuFeatures: cpuFeatures)
+}

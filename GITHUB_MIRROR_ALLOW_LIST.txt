@@ -66,6 +66,9 @@ swift-packages/ai-sdk
 swift-packages/ai-subscriptions since 1654
 # model-board builds with it.
 swift-packages/swallowed-error-check since 1654
+# MeshScale's device agent builds on it. Its history starts at the
+# audited public snapshot rather than backporting earlier internal revisions.
+swift-packages/alight-keys since 16315
 # MeshScale logs through it.
 swift-packages/kwift-log since 1654
 

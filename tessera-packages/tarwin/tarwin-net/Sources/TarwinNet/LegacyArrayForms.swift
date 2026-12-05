@@ -4312,52 +4312,6 @@ struct MpSubflowEventQueue {
   mutating func removeAll() { words = [] }
 }
 
-/// A stream's held sources over a `TcpReferenceHolds` whose storage this
-/// owns and grows, for the connection until it takes storage from its
-/// owner. A stream that sends nothing by reference holds no storage.
-struct TcpReferenceHoldQueue {
-  private var words: [UInt64] = []
-
-  private mutating func withHolds<R>(_ body: (TcpReferenceHolds) -> R) -> R? {
-    guard !words.isEmpty else { return nil }
-    return words.withUnsafeMutableBufferPointer { body(TcpReferenceHolds(attaching: $0)!) }
-  }
-
-  private func reading<R>(_ body: (TcpReferenceHolds) -> R) -> R? {
-    guard !words.isEmpty else { return nil }
-    return words.withUnsafeBufferPointer {
-      body(TcpReferenceHolds(attaching: UnsafeMutableBufferPointer(mutating: $0))!)
-    }
-  }
-
-  var count: Int { words.isEmpty ? 0 : Int(words[4]) }
-  var isEmpty: Bool { count == 0 }
-
-  /// False when the source is already held or `bytes` is not positive.
-  mutating func append(source: UInt64, bytes: Int) -> Bool {
-    if words.isEmpty || words[2] == words[0] {
-      // Twice the sources held: withdrawn records are left behind.
-      let holds = max(4, count * 2)
-      var larger = [UInt64](repeating: 0, count: TcpReferenceHolds.storageWords(holds: holds)!)
-      let moved = larger.withUnsafeMutableBufferPointer { room in
-        let fresh = TcpReferenceHolds(formatting: room, holds: holds)!
-        return withHolds { $0.move(into: fresh) } ?? true
-      }
-      precondition(moved, "holds twice the size take every source")
-      words = larger
-    }
-    return withHolds { $0.append(source: source, bytes: bytes) } ?? false
-  }
-
-  func holds(_ source: UInt64) -> Bool { reading { $0.holds(source) } ?? false }
-  mutating func acknowledge(source: UInt64, bytes: Int) -> Bool {
-    withHolds { $0.acknowledge(source: source, bytes: bytes) } ?? false
-  }
-  mutating func withdraw(_ source: UInt64) -> Bool { withHolds { $0.withdraw(source) } ?? false }
-  func each(_ body: (UInt64) -> Void) { reading { $0.each(body) } }
-  mutating func removeAll() { words = [] }
-}
-
 /// The room a connection writes one segment into before handing it on,
 /// until the connection takes that room from its owner. It grows to the
 /// largest segment asked for and is kept from one segment to the next.

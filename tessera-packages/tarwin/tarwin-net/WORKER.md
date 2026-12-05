@@ -394,7 +394,12 @@ kernel-profile list plus its forms:
    the whole slab becomes owner-supplied.
 2. `output`: TcpOutputQueue → TcpOutputRing over slab.
 3. `flights`: TcpFlightQueue → TcpFlightRing over slab.
-4. `referenceHolds`: → TcpReferenceHolds over slab words.
+4. `referenceHolds`: → TcpReferenceHolds over slab words — LANDED
+   (NET-106): `TcpReferenceHoldSlab` holds the table over words fixed at
+   creation at the layout's own `holdRecords` capacity. A full table
+   refuses a further referenced write, which the zero-copy send path
+   already answers by copying; records free as bytes are acknowledged or
+   sources withdraw. The growing `TcpReferenceHoldQueue` is retired.
 5. `segmentRoom`: fixed inline scratch.
 6. The multipath plane has growing queues of its own — `mpMappings`
    (MpMappingQueue) and `mpEvents` (MpSubflowEventQueue) — which need the

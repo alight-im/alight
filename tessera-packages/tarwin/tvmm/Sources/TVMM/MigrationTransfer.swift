@@ -31,6 +31,13 @@ public struct MigrationSourceTransfer: Sendable {
   public private(set) var initialMemoryCopiedPages: UInt64 = 0
   public private(set) var memoryFinished = false
   public private(set) var precopyPasses: UInt64 = 0
+  /// Cancellation is terminal for this transfer, not a pause: once it is
+  /// observed no further migration frame may be emitted, because a caller
+  /// that asked for cancellation must never find the transfer continued
+  /// underneath it. Frames already accepted remain valid records and their
+  /// positions exact; `abort` remains the only ownership resolution. After
+  /// commit cancellation no longer exists.
+  public private(set) var cancelled = false
 
   public init?(
     epoch: UInt64,
@@ -59,19 +66,30 @@ public struct MigrationSourceTransfer: Sendable {
   /// remain counted and a retry resumes at the first uncopied page with the
   /// receiver's next sequence. Initial-image frames are contiguous and in page
   /// order, so the accepted frame frontier is an exact page frontier.
+  /// `cancellation` is consulted before the transfer starts and before every
+  /// frame is accepted; observing it leaves every already accepted position
+  /// exact and makes this transfer emit nothing further.
   public mutating func beginPrecopy(
     read: (UInt64) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
     emit: (MigrationFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard !cancelled else { return false }
+    let phaseCanBegin = checkpoint.phase == .running
+      || (checkpoint.phase == .precopy && !initialMemoryCopied)
+    let remainingPages = pageCount - initialMemoryCopiedPages
+    guard phaseCanBegin, remainingPages != 0 else { return false }
+    guard !cancellation() else {
+      cancelled = true
+      return false
+    }
+    var cancelHit = false
+    defer { if cancelHit { cancelled = true } }
     if checkpoint.phase == .running {
       guard checkpoint.start(epoch) else { return false }
-    } else {
-      guard checkpoint.phase == .precopy, !initialMemoryCopied else { return false }
     }
     var accepted: UInt64 = 0
     var acceptedPages: UInt64 = 0
-    let remainingPages = pageCount - initialMemoryCopiedPages
-    guard remainingPages != 0 else { return false }
     let emitted = emitMigrationMemoryFrames(
       epoch: epoch,
       firstSequence: memorySequence,
@@ -80,7 +98,8 @@ public struct MigrationSourceTransfer: Sendable {
       pageShift: pageShift,
       read: read
     ) { frame, wire in
-      guard emit(frame, wire) else { return false }
+      if !cancelHit, cancellation() { cancelHit = true }
+      guard !cancelHit, emit(frame, wire) else { return false }
       accepted += 1
       if case .memory(let run, _) = frame.content {
         acceptedPages += UInt64(run.pageCount)
@@ -98,13 +117,22 @@ public struct MigrationSourceTransfer: Sendable {
   /// dirty log generation and must have exactly this memory's shape. A pass
   /// counts only when its whole bitmap was emitted; frames of an interrupted
   /// pass still advance the memory sequence because they are valid independent
-  /// copies, and the next bitmap must remain cumulative.
+  /// copies, and the next bitmap must remain cumulative. Cancellation has the
+  /// same terminal emission rule as the initial copy.
   public mutating func precopyPass(
     words: [UInt64],
     read: (UInt64) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
     emit: (MigrationFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard !cancelled else { return false }
     guard checkpoint.phase == .precopy, initialMemoryCopied, !memoryFinished else { return false }
+    guard !cancellation() else {
+      cancelled = true
+      return false
+    }
+    var cancelHit = false
+    defer { if cancelHit { cancelled = true } }
     var accepted: UInt64 = 0
     let emitted = emitMigrationDirtyFrames(
       epoch: epoch,
@@ -115,7 +143,8 @@ public struct MigrationSourceTransfer: Sendable {
       pageShift: pageShift,
       read: read
     ) { frame, wire in
-      guard emit(frame, wire) else { return false }
+      if !cancelHit, cancellation() { cancelHit = true }
+      guard !cancelHit, emit(frame, wire) else { return false }
       accepted += 1
       return true
     }
@@ -149,6 +178,12 @@ public struct MigrationSourceTransfer: Sendable {
   /// object. A retry after a partial dirty copy must pass a bitmap cumulative
   /// since the last successful pass; duplication of a page is safe, omission is
   /// not. Once memory finish has been accepted no further memory frame exists.
+  ///
+  /// `cancellation` is consulted before the stopped transition, before every
+  /// memory or state frame is accepted, and again before capture is sealed.
+  /// Observing it is terminal for emission but does not move ownership: the
+  /// machine-side stopped evidence remains the caller's, positions already
+  /// accepted stay exact, and `abort` is required to resolve the transfer.
   public mutating func stopAndCapture(
     cpusExited: Bool,
     dmaDrained: Bool,
@@ -159,14 +194,36 @@ public struct MigrationSourceTransfer: Sendable {
     readMemory: (UInt64) -> [UInt8]?,
     cpuState: (Int) -> [UInt8]?,
     deviceState: (Int) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
     emitMemory: (MigrationFrame, [UInt8]) -> Bool,
     emitState: (MigrationStateFrame, [UInt8]) -> Bool
   ) -> Bool {
-    guard initialMemoryCopied else { return false }
+    guard !cancelled, initialMemoryCopied else { return false }
+    guard checkpoint.phase == .precopy || checkpoint.phase == .stopped else { return false }
+    if checkpoint.phase == .precopy {
+      guard cpusExited, dmaDrained, inputsFrozen else { return false }
+    }
+    guard !cancellation() else {
+      cancelled = true
+      return false
+    }
+    var memoryCancelHit = false
+    var stateCancelHit = false
+    defer {
+      if memoryCancelHit || stateCancelHit { cancelled = true }
+    }
+    let emittingMemory = { (frame: MigrationFrame, wire: [UInt8]) in
+      if !memoryCancelHit, cancellation() { memoryCancelHit = true }
+      guard !memoryCancelHit else { return false }
+      return emitMemory(frame, wire)
+    }
+    let emittingState = { (frame: MigrationStateFrame, wire: [UInt8]) in
+      if !stateCancelHit, cancellation() { stateCancelHit = true }
+      guard !stateCancelHit else { return false }
+      return emitState(frame, wire)
+    }
     if checkpoint.phase == .precopy {
       guard checkpoint.stopped(cpusExited, dmaDrained, inputsFrozen) else { return false }
-    } else {
-      guard checkpoint.phase == .stopped else { return false }
     }
 
     if !memoryFinished {
@@ -180,12 +237,12 @@ public struct MigrationSourceTransfer: Sendable {
         pageShift: pageShift,
         read: readMemory
       ) { frame, wire in
-        guard emitMemory(frame, wire) else { return false }
+        guard emittingMemory(frame, wire) else { return false }
         acceptedMemory += 1
         return true
       }
       memorySequence += acceptedMemory
-      guard dirtyEmitted, finishMemory(emit: emitMemory) else { return false }
+      guard dirtyEmitted, finishMemory(emit: emittingMemory) else { return false }
     }
 
     var staged = checkpoint
@@ -209,7 +266,7 @@ public struct MigrationSourceTransfer: Sendable {
       case .finish:
         break
       }
-      guard emitState(frame, wire) else { return false }
+      guard emittingState(frame, wire) else { return false }
       staged = recorded
       acceptedObjects += 1
       nextStateSequence = frame.sequence + 1
@@ -219,6 +276,10 @@ public struct MigrationSourceTransfer: Sendable {
     stateObjectCount += acceptedObjects
     checkpoint = staged
     guard stateEmitted else { return false }
+    guard !cancelled, !cancellation() else {
+      cancelled = true
+      return false
+    }
 
     return checkpoint.seal(
       true, irqTimerSaved, destinationMemoryDurable)
@@ -229,13 +290,15 @@ public struct MigrationSourceTransfer: Sendable {
   /// more; transport authentication and the control message that carries the
   /// verification belong to the host-to-host channel.
   public mutating func prepare(destinationVerified: Bool) -> Bool {
-    checkpoint.prepared(epoch, destinationVerified)
+    guard !cancelled else { return false }
+    return checkpoint.prepared(epoch, destinationVerified)
   }
 
   /// Commit ownership only after the source is fenced and the commit decision
   /// is durable. A lost acknowledgement after this point is not an abort.
   public mutating func commit(sourceFenced: Bool, decisionDurable: Bool) -> Bool {
-    checkpoint.commit(sourceFenced, decisionDurable)
+    guard !cancelled else { return false }
+    return checkpoint.commit(sourceFenced, decisionDurable)
   }
 
   public mutating func retire() -> Bool {

@@ -115,6 +115,39 @@ final class TcpEmissionTests: XCTestCase {
     XCTAssertEqual(named, [range])
   }
 
+  /// The hold table is memory fixed at creation (decision NET-106): once
+  /// every record is taken a further referenced write is refused — the
+  /// caller copies instead — until a hold leaves, here by withdrawal.
+  func testAFullReferenceHoldTableRefusesUntilAHoldLeaves() {
+    var c = opened(window: 60_000)
+    let sink = TcpReferenceSink()
+    let holds = TcpConnectionLayout.holdRecords
+    for source in 1...UInt64(holds) {
+      XCTAssertTrue(
+        c.writeReferenced(
+          TcpReference(source: source, offset: 0, count: 8),
+          release: { sink.report(source: $0, delivered: $1) }, at: source + 1
+        ) { (_: TcpEmission) in true },
+        "referenced write \(source) refused before the table was full")
+    }
+    XCTAssertEqual(c.heldReferenceCount, holds)
+    let extra = TcpReference(source: UInt64(holds) + 1, offset: 0, count: 8)
+    XCTAssertFalse(
+      c.writeReferenced(extra, release: { sink.report(source: $0, delivered: $1) }, at: UInt64(holds) + 2)
+      { (_: TcpEmission) in true })
+    // The oldest source leaves; its record is free for the write refused before.
+    XCTAssertTrue(
+      c.adoptReferences(1) { (_: Int, room: UnsafeMutableRawBufferPointer) in
+        for index in 0..<room.count { room[index] = 0 }
+        return true
+      })
+    XCTAssertEqual(sink.report(for: 1), false)
+    XCTAssertTrue(
+      c.writeReferenced(extra, release: { sink.report(source: $0, delivered: $1) }, at: UInt64(holds) + 3)
+      { (_: TcpEmission) in true })
+    XCTAssertEqual(c.heldReferenceCount, holds)
+  }
+
   /// A SYN whose data the peer took only a part of: the rest stays in the
   /// flight and is sent, acknowledged in parts and sent again as the same
   /// bytes of the stream.
