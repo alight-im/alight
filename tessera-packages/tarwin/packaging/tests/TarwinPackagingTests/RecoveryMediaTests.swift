@@ -1147,6 +1147,30 @@ final class RecoveryMediaTests: XCTestCase {
         targetRoot: fixture.targetRoot, kernel: input.kernel))
   }
 
+  private func stageReleaseBundleFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    output: URL
+  ) throws -> TrainReleaseBundleReport {
+    try stageTrainReleaseBundle(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
+  private func validateReleaseBundleFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    bundle: URL
+  ) throws -> TrainReleaseBundleReport {
+    try validateTrainReleaseBundle(
+      bundle: bundle.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
   func testTrainReleaseLayoutStagesAndValidatesEndToEnd() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -1618,6 +1642,90 @@ final class RecoveryMediaTests: XCTestCase {
     }
   }
 
+  func testReleaseBundleStagesAndValidatesOneArtifactFamily() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let parent = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let bundle = parent.appendingPathComponent("bundle", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+
+    let staged = try stageReleaseBundleFixture(fixture: fixture, input: input, output: bundle)
+    let names = try FileManager.default.contentsOfDirectory(atPath: bundle.path)
+    XCTAssertEqual(Set(names), Set(trainReleaseBundleObjectNames))
+    let validated = try validateReleaseBundleFixture(fixture: fixture, input: input, bundle: bundle)
+    XCTAssertEqual(validated, staged)
+  }
+
+  func testReleaseBundleValidationRejectsAMixedTransportFamily() throws {
+    let firstFixture = try preparePackage(imageSectors: 2)
+    defer { remove(firstFixture) }
+    let secondFixture = try preparePackage(imageSectors: 3)
+    defer { remove(secondFixture) }
+    let firstInput = try writeRecoveryInputs(targetRoot: firstFixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: firstInput.directory) }
+    let secondInput = try writeRecoveryInputs(targetRoot: secondFixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: secondInput.directory) }
+    let parent = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let firstBundle = parent.appendingPathComponent("first", isDirectory: true)
+    let secondBundle = parent.appendingPathComponent("second", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseBundleFixture(fixture: firstFixture, input: firstInput, output: firstBundle)
+    _ = try stageReleaseBundleFixture(fixture: secondFixture, input: secondInput, output: secondBundle)
+
+    let foreignArchive = secondBundle.appendingPathComponent(trainReleaseBundleArchiveObjectName)
+    let mixedArchive = firstBundle.appendingPathComponent(trainReleaseBundleArchiveObjectName)
+    try FileManager.default.removeItem(at: mixedArchive)
+    try FileManager.default.copyItem(at: foreignArchive, to: mixedArchive)
+    XCTAssertThrowsError(
+      try validateReleaseBundleFixture(fixture: firstFixture, input: firstInput, bundle: firstBundle)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainReleaseBundleError,
+        .artifactMismatch(trainReleaseBundleArchiveObjectName))
+    }
+  }
+
+  func testReleaseBundleValidationRejectsAForeignRootObject() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let parent = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let bundle = parent.appendingPathComponent("bundle", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseBundleFixture(fixture: fixture, input: input, output: bundle)
+    try Data([1]).write(to: bundle.appendingPathComponent("foreign.bin"))
+
+    XCTAssertThrowsError(
+      try validateReleaseBundleFixture(fixture: fixture, input: input, bundle: bundle)
+    ) { error in
+      XCTAssertEqual(error as? TrainReleaseBundleError, .unexpectedObject("foreign.bin"))
+    }
+  }
+
+  func testReleaseBundleStagingRefusesAnExistingOutput() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let parent = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let bundle = parent.appendingPathComponent("bundle", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+
+    XCTAssertThrowsError(
+      try stageReleaseBundleFixture(fixture: fixture, input: input, output: bundle)
+    ) { error in
+      XCTAssertEqual(error as? TrainReleaseBundleError, .outputConflict(bundle.path))
+    }
+  }
+
   func testMacOSDiskImageAttachesOnTheHost() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -1761,5 +1869,32 @@ final class RecoveryMediaTests: XCTestCase {
       "release layout validation benchmark: checked \(megabytes) MB in \(validationElapsed)s "
         + "(\(megabytes / validationElapsed) MB/s)")
     XCTAssertEqual(staged.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testReleaseBundleStagingAndValidationBenchmark() throws {
+    let fixture = try preparePackage(imageSectors: 128)
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let parent = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let bundle = parent.appendingPathComponent("bundle", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+
+    var start = Date()
+    let staged = try stageReleaseBundleFixture(fixture: fixture, input: input, output: bundle)
+    let stagedElapsed = Date().timeIntervalSince(start)
+    let bytes = staged.release.inventory.objectsInCanonicalOrder.reduce(UInt64(0)) { $0 + $1.size }
+    let megabytes = Double(bytes) / (1024 * 1024)
+    print(
+      "release bundle staging benchmark: wrote \(megabytes) MB of release bytes in "
+        + "\(stagedElapsed)s (\(megabytes / stagedElapsed) MB/s)")
+    start = Date()
+    _ = try validateReleaseBundleFixture(fixture: fixture, input: input, bundle: bundle)
+    let validationElapsed = Date().timeIntervalSince(start)
+    print(
+      "release bundle validation benchmark: checked \(megabytes) MB of release bytes in "
+        + "\(validationElapsed)s (\(megabytes / validationElapsed) MB/s)")
+    XCTAssertEqual(staged.release.train.systemRoot, fixture.targetRoot)
   }
 }

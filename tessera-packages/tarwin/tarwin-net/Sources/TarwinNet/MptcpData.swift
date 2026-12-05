@@ -336,6 +336,41 @@ public struct MpSendStream {
     return nil
   }
 
+  /// The payload view of an assignment still issued in this stream. This
+  /// reconstructs what `schedule` returned without copying or storing the
+  /// pointer: the mapping is checked against the chunk words, and its
+  /// positions are checked against the unfreed ring prefix. Nil when the
+  /// chunk is absent, no longer matches, or its bytes have been freed —
+  /// all impossible for a correctly held first-transmission assignment,
+  /// whose subflow acknowledgment cannot have completed before service.
+  public func payloadView(
+    for mapping: MpMapping, ring: UnsafeMutableRawBufferPointer,
+    words: UnsafeMutableBufferPointer<UInt64>
+  ) -> PacketBytes? {
+    check(ring.count, words.count)
+    guard mapping.payloadBytes >= 0, mapping.payloadBytes <= capacity,
+      let index = find(mapping.dsn, words)
+    else { return nil }
+    let held = chunk(index, words)
+    guard held.subflow == mapping.subflow, held.payload == mapping.payloadBytes,
+      held.fin == mapping.dataFin
+    else { return nil }
+    if mapping.payloadBytes == 0 {
+      // Invariant: zero is a valid empty rebasing of any raw buffer.
+      return PacketBytes(UnsafeRawBufferPointer(rebasing: ring[0..<0]))
+    }
+    let distance = dsnDelta(mapping.dsn, base)
+    guard distance >= 0, distance < Int64(buffered) else { return nil }
+    let offset = Int(distance)
+    guard mapping.payloadBytes <= buffered - offset else { return nil }
+    let at = (head + offset) % capacity
+    // Assignments are cut at the ring's end, so a live one never wraps.
+    guard mapping.payloadBytes <= capacity - at else { return nil }
+    // Invariant: `at` through `at + payloadBytes` lies inside the checked
+    // unfreed ring positions, and `capacity <= ring.count`.
+    return PacketBytes(UnsafeRawBufferPointer(rebasing: ring[at..<at + mapping.payloadBytes]))
+  }
+
   private func shortenable(
     _ mapping: MpMapping, to limit: Int, _ words: UnsafeMutableBufferPointer<UInt64>
   ) -> Int? {

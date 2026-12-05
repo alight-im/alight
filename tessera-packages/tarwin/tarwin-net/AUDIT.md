@@ -652,6 +652,20 @@ outside the adopted window is dropped whole for retransmission exactly as
 the lazy form's capacity made it. Neither pipe data plane now reaches a
 growing array wrapper; `MpSendPlane`, `MpReceivePlane` and `MpScheduler`
 remain hosted test bridges.
+NET-126 removes the pipe pending-service dictionary. A subflow can hold
+one first-transmission assignment consumed from the scheduler but not yet
+written whole into TCP output, so `MpPendingTable` formats exactly one
+entry per integrity-table subflow in owner-supplied words at pipe creation.
+Entries carry the mapping and installation bit rather than a copied byte
+slice or a payload pointer; each service pass reconstructs the checked
+ring view from `MpSendStream`, whose both-levels rule keeps those bytes
+lent while the assignment exists. Shortening updates the mapping in the
+same fixed entry and re-lends the shortened view, removal before failure
+reinjection is explicit, and correct pipe geometry never grows the table
+because registration capacity and pending capacity are the same bound.
+`MpPendingStore` is the intermediate hosted owner until the whole pipe
+layout exists; the checker compiles `MpPending` allocation-free for all
+three targets.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

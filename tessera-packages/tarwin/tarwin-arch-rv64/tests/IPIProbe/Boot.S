@@ -175,6 +175,7 @@ probe_shutdown:
 .endm
 address_of probe_trap_entry_address, tarwin_rv64_trap_entry
 address_of probe_words_address, probe_words
+address_of probe_wake_word_address, probe_wake_word
 address_of probe_queue_address, probe_queue
 address_of probe_calls_address, probe_calls
 address_of probe_boot_block_address, probe_boot_block
@@ -262,6 +263,7 @@ probe_shadow_stacks: .zero 4 * SHADOW_BYTES
 .balign 128
 probe_percpu: .zero 2 * 128
 .balign 64
+probe_wake_word: .zero 64
 probe_queue: .zero 64
 probe_calls: .zero 512
 probe_boot_block: .zero 64

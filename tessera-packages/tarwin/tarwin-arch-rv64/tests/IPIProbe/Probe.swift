@@ -15,7 +15,9 @@
 //    the lock is released and then runs all three oldest first;
 // 4. a reschedule IPI waits for the end of a section held under the
 //    ordinary mask (`Rv64OrdinaryInterruptMask`), and only for that;
-// 5. stop goes through that mask while the reschedule it holds back stays
+// 5. a hart waiting in the Zawrs protocol wakes when the wake word is
+//    signalled;
+// 6. stop goes through that mask while the reschedule it holds back stays
 //    pending, reaches only the hart named, and the stopped hart is the
 //    firmware's again and takes nothing afterwards.
 //
@@ -44,6 +46,7 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_exception_stack_top") func exceptionStackTop(_ hart: UInt64) -> UInt64
 @_extern(c, "probe_shadow_stack_pointer") func shadowStackPointer(_ index: UInt64) -> UInt64
 @_extern(c, "probe_words_address") func wordsAddress() -> UInt64
+@_extern(c, "probe_wake_word_address") func wakeWordAddress() -> UInt64
 @_extern(c, "probe_queue_address") func queueAddress() -> UInt64
 @_extern(c, "probe_calls_address") func callsAddress() -> UInt64
 @_extern(c, "probe_boot_block_address") func bootBlockAddress() -> UInt64
@@ -65,6 +68,7 @@ enum Word: UInt64 {
   case command, holding, release, pending
   case callsRun, callOrder, callCPUs
   case stopEvidence, reschedulesAtStop
+  case waitReady, waitOutcome
 }
 
 // Invariant: Boot.S reserves sixteen zeroed 8-byte-aligned words at
@@ -77,6 +81,10 @@ func word(_ which: Word) -> UnsafeMutablePointer<KernelAtomicUInt64> {
 func read(_ which: Word) -> UInt64 { unsafe word(which).pointee.loadAcquire() }
 func write(_ which: Word, _ value: UInt64) { unsafe word(which).pointee.storeRelease(value) }
 func count(_ which: Word) { _ = unsafe word(which).pointee.wrappingAddSeqCst(1) }
+
+// The reservation line both harts use for the Zawrs evidence. Boot.S
+// reserves the whole aligned 64-byte block and nothing else uses it.
+func wakeWord() -> UInt64 { wakeWordAddress() }
 
 // Invariant: Boot.S reserves 64 zeroed 64-byte-aligned bytes at
 // `probe_queue`, initialized as hart 1's queue by hart 0 before hart 1
@@ -266,6 +274,39 @@ func hold<Mask: KernelInterruptMask>(_ lock: borrowing InterruptMaskingSpinLock<
   lock.unlock(token)
 }
 
+/// Wait, with interrupts masked, until hart 0 advances the wake word. WRS
+/// may complete early for any implementation reason, so the correct caller
+/// loop reloads the generation and re-enters until the architectural memory
+/// evidence is present. A timeout in QEMU, not a local bounded spin, is the
+/// refusal evidence for a wait whose store never reaches it.
+func waitForStoreWake() {
+  let token = rv64MaskInterrupts()
+  write(.holding, 1)
+  guard let expected = rv64LoadStoreWaitWord(wakeWord()) else { fail(0x94) }
+  write(.waitReady, 1)
+  while true {
+    switch rv64WaitForStore(address: wakeWord(), expected: expected) {
+    case .refused:
+      fail(0x95)
+    case .signalled:
+      write(.waitOutcome, 1)
+      write(.holding, 0)
+      rv64RestoreInterrupts(token)
+      write(.command, 0)
+      return
+    case .woke:
+      guard let generation = rv64LoadStoreWaitWord(wakeWord()) else { fail(0x96) }
+      if generation != expected {
+        write(.waitOutcome, 1)
+        write(.holding, 0)
+        rv64RestoreInterrupts(token)
+        write(.command, 0)
+        return
+      }
+    }
+  }
+}
+
 /// Hart 1, on its own stack, from `tarwin_rv64_secondary_entry`.
 @_cdecl("probe_secondary_main")
 func secondaryMain(_ hart: UInt64) {
@@ -286,6 +327,8 @@ func secondaryMain(_ hart: UInt64) {
       hold(long)
       // The ordinary mask leaves sstatus.SIE as it found it.
       guard rv64InterruptsUnmasked() else { fail(0x89) }
+    case 3:
+      waitForStoreWake()
     default:
       break
     }
@@ -389,7 +432,26 @@ func main() -> UInt64 {
   guard spinUntil(patience, { read(.reschedulesOnSecondary) == 2 }) else { return 0x74 }
   guard spinUntil(patience, { read(.command) == 0 }) else { return 0x75 }
 
-  // 5. Stop goes through the mask that holds a reschedule back, to the hart
+  // 5. A store to a wake word reaches a hart waiting on its reservation.
+  // The waiter re-enters after implementation-defined early completions, so
+  // completion is evidence that the signalling store became visible through
+  // the exact Zawrs protocol rather than a claim that the architecture can
+  // never wake spuriously.
+  guard let initialGeneration = rv64LoadStoreWaitWord(wakeWord()) else { return 0x94 }
+  write(.waitReady, 0)
+  write(.waitOutcome, 0)
+  write(.command, 3)
+  guard spinUntil(patience, { read(.waitReady) == 1 }) else { return 0x97 }
+  _ = spinUntil(100_000, { false })
+  guard read(.waitOutcome) == 0 else { return 0x98 }
+  guard let newGeneration = rv64SignalStoreWait(wakeWord()),
+    newGeneration == initialGeneration &+ 1
+  else { return 0x99 }
+  guard spinUntil(patience, { read(.waitOutcome) == 1 }) else { return 0x9a }
+  guard rv64LoadStoreWaitWord(wakeWord()) == newGeneration else { return 0x9b }
+  guard spinUntil(patience, { read(.command) == 0 }) else { return 0x9c }
+
+  // 6. Stop goes through the mask that holds a reschedule back, to the hart
   // named, and the stopped hart takes nothing afterwards.
   write(.command, 2)
   guard spinUntil(patience, { read(.holding) == 1 }) else { return 0x78 }
@@ -410,7 +472,7 @@ func main() -> UInt64 {
     read(.reschedulesOnSecondary) == 2, read(.holding) == 1, rvHartIsStopped(1)
   else { return 0x90 }
 
-  // 6. Each hart counted the interrupts it claimed in its own block: the
+  // 7. Each hart counted the interrupts it claimed in its own block: the
   // boot hart the one reschedule, hart 1 its two reschedules, the two
   // remote-call interrupts and the stop. Hart 1 is stopped, so its block is
   // read at rest.

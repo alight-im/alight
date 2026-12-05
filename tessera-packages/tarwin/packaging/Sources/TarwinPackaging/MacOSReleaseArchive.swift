@@ -277,7 +277,7 @@ private func macOSArchiveObject(
 /// recomputed; the bytes must still be the inventory's authenticated bytes
 /// when they are read for output, so validation and emission cannot be
 /// separated by replacement with a different artifact.
-private func writeMacOSReleaseArchive(
+func writeMacOSReleaseArchive(
   release root: URL, inventory: TrainReleaseInventory, output: String
 ) throws -> UInt64 {
   var atomicOutput: AtomicFileOutput

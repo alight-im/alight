@@ -18,6 +18,14 @@ private final class PinnedKernelSchedulerStorage: @unchecked Sendable {
   }
 }
 
+/// The owner fault endpoint as a sendable object a CPU-entry closure can
+/// carry. The endpoint itself remains the owner's exact kernel fault path.
+private final class HostedKernelEntryFaultHandler<Owner: HostedKernelSchedulerOwner>:
+  @unchecked Sendable
+{
+  func fault(_ fault: KernelSchedulerFault) -> Never { Owner.fault(fault) }
+}
+
 /// A hosted kernel scheduler composed in memory the composition itself pins.
 ///
 /// Boot otherwise had to repeat the same fragile sequence by hand: derive
@@ -63,10 +71,17 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// The rendezvous arriving secondaries write themselves into.
   private let rendezvous: SecondaryBootRendezvous
 
+  /// Every CPU's pinned block, replicated in one layout.
+  private let perCPUBlocks: HostedKernelPerCPUBlocks
+  /// The machine-entropy key source every CPU draws its pointer keys from
+  /// at its entry.
+  private let entryKeys: HostedKernelEntryKeySource
+
   /// Compose the hosted machine's scheduler. Nil when the machine and its
   /// scheduler tables disagree, the feature and efficiency vectors do not
   /// have exactly one entry per CPU, the owner's clocks cannot read the
-  /// machine's present counter, or the scheduler refuses the geometry.
+  /// machine's present counter, the machine lacks the mandatory entropy
+  /// source of section 5.2, or the scheduler refuses the geometry.
   ///
   /// `features` and `efficiency` are boot's processor facts because the
   /// hosted frequency and core tables do not carry instruction requirements
@@ -97,22 +112,32 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
         waitEdges: waitEdges, now: time.monotonic, policy: policy,
         machine: { cpu in Platform.machine(on: cpu) })
     }
-    guard let scheduler = composed else { return nil }
+    guard let scheduler = composed,
+      let perCPUBlocks = HostedKernelPerCPUBlocks(cpuCount: machine.cpuCount),
+      let entryKeys = HostedKernelEntryKeySource(machine: machine)
+    else { return nil }
 
     // Declare the kernel entry firmware sends started CPUs to before any
     // start can be requested, exactly as the trampoline is in place before
-    // the first `CPU_ON` on hardware. The entry's first kernel code is the
-    // CPU's own rendezvous write (section 6.7); only then does the CPU
-    // become the scheduler's idle context. The closure intentionally
-    // retains the pinned storage, so it cannot be released under a running
-    // CPU, and it does not retain the composition: the machine's entry
-    // table keeps it for the machine's lifetime either way.
+    // the first `CPU_ON` on hardware. The entry's first kernel code installs
+    // the CPU's pointer keys and execution controls (section 6.7), then its
+    // per-CPU base (section 8.4); the CPU's rendezvous write records that
+    // established state, and only then does the CPU become the scheduler's
+    // idle context. The closure intentionally retains the pinned storage and
+    // entry objects, so they cannot be released under a running CPU, and it
+    // does not retain the composition: the machine's entry table keeps it
+    // for the machine's lifetime either way.
     guard let base = storage.bytes.baseAddress else { return nil }
     let entry = UInt64(UInt(bitPattern: base))
     let rendezvous = SecondaryBootRendezvous(cpuCount: machine.cpuCount)
+    let faultHandler = HostedKernelEntryFaultHandler<Owner>()
     guard machine.declareSecondaryEntry(at: entry, { context in
       _ = storage
-      rendezvous.arrive(cpu: Int(truncatingIfNeeded: context))
+      let cpu = Int(truncatingIfNeeded: context)
+      let record = Self.performKernelEntry(
+        forCPU: cpu, machine: machine, blocks: perCPUBlocks, keys: entryKeys,
+        fault: { fault in faultHandler.fault(fault) })
+      rendezvous.arrive(cpu: cpu, entry: record)
       scheduler.idle()
     })
     else { return nil }
@@ -124,6 +149,56 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     self.storage = storage
     self.secondaryEntryAddress = entry
     self.rendezvous = rendezvous
+    self.perCPUBlocks = perCPUBlocks
+    self.entryKeys = entryKeys
+  }
+
+  /// The kernel-entry sequence every CPU runs before it may execute any
+  /// other kernel code: fresh pointer keys from the machine's entropy
+  /// instruction, every execution control the hardware provides, then the
+  /// CPU's fixed per-CPU base. Any failure is a broken or unsupported
+  /// machine composition and is the kernel owner's fault, never a silently
+  /// weakened CPU.
+  static func performKernelEntry(
+    forCPU cpu: Int, machine: HostedMachine, blocks: HostedKernelPerCPUBlocks,
+    keys entryKeys: HostedKernelEntryKeySource,
+    fault: (KernelSchedulerFault) -> Never
+  ) -> HostedKernelEntryRecord {
+    guard cpu >= 0, cpu < machine.cpuCount, machine.currentCPU == cpu,
+      let pointerKeys = entryKeys.keys(),
+      machine.installPointerKeys(pointerKeys),
+      machine.setExecutionControls(.all),
+      let perCPUBase = blocks.base(forCPU: cpu),
+      machine.installPerCPUBase(perCPUBase)
+    else { fault(.machineCompositionInvalid) }
+    return HostedKernelEntryRecord(
+      cpu: cpu, perCPUBase: UInt64(perCPUBase), executionControls: .all,
+      pointerKeysInstalled: true)
+  }
+
+  /// Run the boot CPU's entry sequence without entering idle. This is the
+  /// operation `enterBootCPU` composes; hosted validation uses it to inspect
+  /// the established state before the point of no return.
+  func performBootKernelEntry() -> HostedKernelEntryRecord {
+    Self.performKernelEntry(
+      forCPU: 0, machine: Owner.machine, blocks: perCPUBlocks, keys: entryKeys,
+      fault: { fault in Owner.fault(fault) })
+  }
+
+  /// Enter the boot processor into the same kernel CPU sequence a firmware
+  /// started secondary runs, then make it the scheduler's boot idle context.
+  /// This is where boot ends after it has composed the kernel and started
+  /// the secondaries: the boot CPU is never started through firmware because
+  /// it is already executing the kernel.
+  public func enterBootCPU() -> Never {
+    guard Owner.machine.currentCPU == 0 else { Owner.fault(.processorMissing) }
+    _ = performBootKernelEntry()
+    scheduler.idle()
+  }
+
+  /// The logical processor number in one CPU's pinned block.
+  func perCPUProcessorNumber(forCPU cpu: Int) -> UInt64? {
+    perCPUBlocks.processorNumber(forCPU: cpu)
   }
 
   /// Start every secondary processor through the machine's start firmware

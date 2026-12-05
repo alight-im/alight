@@ -274,10 +274,51 @@ final class SecondaryBootTests: XCTestCase {
     }
     waiter.start()
     XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
-    XCTAssertEqual(box.evidence, SecondaryArrivalEvidence(
-      arrivalOrder: [1], missing: [], expired: false))
+    let evidence = try XCTUnwrap(box.evidence)
+    XCTAssertEqual(evidence.arrivalOrder, [1])
+    XCTAssertEqual(evidence.missing, [])
+    XCTAssertFalse(evidence.expired)
+    let entry = try XCTUnwrap(evidence.entries.first)
+    XCTAssertEqual(entry.cpu, 1)
+    XCTAssertEqual(entry.executionControls, .all)
+    XCTAssertTrue(entry.pointerKeysInstalled)
+    XCTAssertNotEqual(entry.perCPUBase, 0)
+    XCTAssertEqual(entry.perCPUBase % 64, 0)
+    XCTAssertEqual(composition.perCPUProcessorNumber(forCPU: 1), 1)
     XCTAssertEqual(machine.cpuPowerState(1), .on)
     XCTAssertEqual(machine.cpuStartCount(cpu: 1), 1)
+  }
+
+  /// The boot processor runs the same entry sequence as a firmware-started
+  /// secondary before it becomes the boot idle context: keys from the
+  /// machine entropy instruction, every execution control and then its own
+  /// per-CPU base. Validation stops before `scheduler.idle()`, the point
+  /// after which the CPU never returns.
+  func testBootCPUEntryInstallsKeysControlsAndPerCPUBaseBeforeIdle() throws {
+    typealias Composition = HostedKernelSchedulerComposition<HostedBootNoFirmwareOwner>
+    let fixture = HostedBootNoFirmwareOwner.fixture
+    let machine = fixture.machine
+
+    let clocks = UnsafePointer(fixture.clockStorage)
+    let composition = try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, features: [.max, .max],
+      efficiency: [false, false], clocks: clocks))
+
+    let record = try XCTUnwrap(machine.run(cpu: 0) {
+      let entropyBefore = machine.entropyWordCount
+      let record = composition.performBootKernelEntry()
+      XCTAssertEqual(machine.entropyWordCount, entropyBefore + 8)
+      XCTAssertEqual(machine.executionControls, .all)
+      XCTAssertNotNil(machine.pointerKeys)
+      XCTAssertEqual(UInt64(machine.perCPUBase()), record.perCPUBase)
+      return record
+    })
+    XCTAssertEqual(record.cpu, 0)
+    XCTAssertEqual(record.executionControls, .all)
+    XCTAssertTrue(record.pointerKeysInstalled)
+    XCTAssertNotEqual(record.perCPUBase, 0)
+    XCTAssertEqual(record.perCPUBase % 64, 0)
+    XCTAssertEqual(composition.perCPUProcessorNumber(forCPU: 0), 0)
   }
 
   /// A machine without start firmware answers every start with firmware's

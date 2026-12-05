@@ -108,8 +108,16 @@ keyboard, pointer, tablet, and consumer-control reports and clears local held
 state. Translation
 while unfocused is ignored. The translator does not consume or install a global
 event monitor. Forward received LED frames to `translator.receive` on the main
-actor (copy the borrowed frame before a queue hop), and handle `onLEDs` to reflect
-caps-lock (bit 1); this package does not modify global macOS keyboard LEDs.
+actor (copy the borrowed frame before a queue hop). `MacKeyboardLEDController`
+is the matching physical-keyboard output side: construct/retain it on the main
+actor and call `apply` from `translator.onLEDs`. It tracks every HID keyboard
+(usage page 1, usage 6), including later hotplug, and writes the complete
+five-bit boot-keyboard bitmap to each writable Num/Caps/Scroll/Compose/Kana
+LED output or feature element. Bits 5...7 remain reserved and are ignored.
+New keyboards receive the current state when discovered; devices without LED
+elements are ordinary, while refused writes are counted in
+`writeFailureCount` and retried on the next state or rediscovery. There is no
+global macOS LED object, so each physical keyboard is written individually.
 
 On the driver side retain `MacHIDDriver(channel:ring:)`. It installs the receive
 callback. One receive producer and one input-service consumer own the SPSC ring.

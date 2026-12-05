@@ -878,10 +878,13 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     }
     installer.remove(opened.slots[0])
     installer.close(opened.slots[0])
+    XCTAssertNil(installer.importAddresses(of: opened.slots[0]))
+    XCTAssertNil(installer.code(of: opened.slots[0]))
     XCTAssertEqual(installer.openCount, 2)
     XCTAssertTrue(harness.provider.events.isEmpty)
 
     installer.frame = harness.frame
+    XCTAssertNotNil(installer.code(of: opened.slots[0]))
     for slot in opened.slots { installer.close(slot) }
     XCTAssertEqual(installer.openCount, 0)
   }
@@ -911,6 +914,32 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       return
     }
     XCTAssertEqual(harness.provider.events, [.giveBack(7)])
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  // Resources of an image admission already refuses are never adopted, so
+  // their ownership cannot rewrite the admission's exact refusal. The
+  // installer still gives them back exactly once.
+  func testARefusedAdmissionKeepsItsRefusalWhenResourcesAreNotAdopted() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let fixture = try? ClosureImageFixture(imports: [], exports: ["object"]),
+      let image = ClosureImage(fixture: fixture, name: "aaa", reservationBytes: reservationBytes)
+    else { throw XCTSkip("closure fixture does not build") }
+    var imageResources = resources(
+      for: image, token: 8, imports: 0, objects: UnsafePointer(harness.objects))
+    imageResources.staging = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(harness.frame.baseAddress), count: 64)
+    harness.provider.images["aaa"] = (.refused(.signatureInvalid), imageResources)
+
+    let opened = Array("aaa".utf8).withUnsafeBytes { installer.open(module: $0) }
+
+    guard case .refused(.signatureInvalid) = opened else {
+      XCTFail("admission refusal was rewritten")
+      return
+    }
+    XCTAssertEqual(harness.provider.events, [.giveBack(8)])
     XCTAssertEqual(installer.openCount, 0)
   }
 
