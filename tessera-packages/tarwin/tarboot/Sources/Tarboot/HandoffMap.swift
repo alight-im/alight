@@ -55,12 +55,18 @@ private func piecewiseHandoffCoverage(
   return false
 }
 
+func piecewiseLoaderDataCoverage(
+  base: UInt64, length: UInt64, in regions: UnsafeBufferPointer<FirmwareRegion>
+) -> Bool {
+  piecewiseHandoffCoverage(base: base, length: length, in: regions) {
+    $0.type == 2 && $0.ordinaryWritableRAM
+  }
+}
+
 private func loaderDataCoverage(
   _ pin: LoaderExtent, in regions: UnsafeBufferPointer<FirmwareRegion>
 ) -> Bool {
-  piecewiseHandoffCoverage(base: pin.base, length: pin.length, in: regions) {
-    $0.type == 2 && $0.ordinaryWritableRAM
-  }
+  piecewiseLoaderDataCoverage(base: pin.base, length: pin.length, in: regions)
 }
 
 private func eventLogCoverage(

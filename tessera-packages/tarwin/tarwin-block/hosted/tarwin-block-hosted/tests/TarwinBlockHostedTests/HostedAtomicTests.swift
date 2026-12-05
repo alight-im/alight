@@ -3,6 +3,8 @@ import Darwin
 #else
 import Glibc
 #endif
+import Dispatch
+import Synchronization
 import TarwinBlock
 import TarwinBlockWire
 import XCTest
@@ -49,6 +51,62 @@ final class HostedAtomicTests: XCTestCase {
     defer { readback.deallocate() }
     XCTAssertTrue(device.read(8, into: readback))
     XCTAssertEqual(Array(readback), Array(written))
+  }
+
+  /// Atomic units of disjoint media ranges still share the one sidecar
+  /// journal. Concurrent hosted workers must serialize that transaction
+  /// state; every write here targets a different unit, so a byte mixture can
+  /// come only from the journal protocol itself, never media-range overlap.
+  func testConcurrentAtomicUnitsShareOneJournalSafely() throws {
+    let count = 8
+    let blockBytes = HostedBlockDevice.blockBytes
+    let device = try HostedBlockDevice.create(
+      path: dir + "/concurrent.img", blocks: UInt64(count), atomicUnit: 1)
+    let written = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: count * blockBytes, alignment: 4096)
+    defer { written.deallocate() }
+    for index in 0..<written.count {
+      let unit = index / blockBytes
+      written[index] = UInt8(truncatingIfNeeded: unit * 37 + index / 131)
+    }
+    let failures = Mutex(0)
+    let writtenBase = UInt(bitPattern: written.baseAddress!)
+    DispatchQueue.concurrentPerform(iterations: count) { unit in
+      guard let base = UnsafeMutableRawPointer(bitPattern: writtenBase) else {
+        failures.withLock { $0 += 1 }
+        return
+      }
+      let slice = UnsafeRawBufferPointer(start: base + unit * blockBytes, count: blockBytes)
+      if !device.writeAtomic(UInt64(unit), from: slice) {
+        failures.withLock { $0 += 1 }
+      }
+    }
+    XCTAssertEqual(failures.withLock { $0 }, 0)
+
+    let readback = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 4096)
+    defer { readback.deallocate() }
+    for unit in 0..<count {
+      XCTAssertTrue(device.read(UInt64(unit), into: readback))
+      let expected = UnsafeRawBufferPointer(
+        start: written.baseAddress! + unit * blockBytes, count: blockBytes)
+      XCTAssertEqual(Array(readback), Array(expected), "unit \(unit)")
+    }
+  }
+
+  /// A foreign sidecar is not an absent journal: opening must fail rather
+  /// than silently downgrade an atomic image to an ordinary one. A symlink
+  /// loop is one malicious or corrupted sidecar whose lookup fails even
+  /// though the image itself opens cleanly.
+  func testOpenRefusesForeignJournalInsteadOfDowngradingAtomicity() throws {
+    let path = dir + "/foreign.img"
+    try {
+      _ = try HostedBlockDevice.create(path: path, blocks: 16)
+    }()
+    let journalPath = HostedAtomicJournal.path(forImage: path)
+    XCTAssertEqual(symlink(journalPath, journalPath), 0)
+    XCTAssertThrowsError(try HostedBlockDevice.open(path: path)) { error in
+      XCTAssertEqual(error as? HostedDiskError, .io(ELOOP))
+    }
   }
 
   func testWriteAtomicRefusesBadShapeAndReadOnly() throws {

@@ -184,9 +184,36 @@ jobs:
             git diff --name-only --diff-filter=ACMRD "$BEFORE" "$AFTER" > "$all"
             awk '$0 !~ /^\.github\//' "$all" > "$files"
             if grep -q '^\.github/' "$all"; then
-              echo infrastructure/meshscale/Package.swift >> "$files"
+              # The smoke input must name a package this checkout actually
+              # carries: one that does not exist belongs to no package, so
+              # detection would find nothing dirty and an infrastructure
+              # change would pass green having exercised nothing. Candidates
+              # are ordered by smoke value — test targets and release
+              # products exercise the most workflow surface — and a checkout
+              # carrying none of them falls back to the everything-dirty
+              # verdict rather than a silent no-op pass.
+              smoke=""
+              for candidate in \
+                infrastructure/meshscale \
+                tessera-packages/tarwin/tarwin-image \
+                tessera-packages/tarwin/packaging \
+                infrastructure/cairn-swift; do
+                if [ -f "$candidate/Package.swift" ]; then
+                  smoke=$candidate
+                  break
+                fi
+              done
+              if [ -n "$smoke" ]; then
+                echo "$smoke/Package.swift" >> "$files"
+                swift .github/scripts/detect_dirty.swift --changed-files "$files"
+              else
+                echo "no smoke package exists in this checkout;" \
+                  "detection falls back to every package dirty" >&2
+                swift .github/scripts/detect_dirty.swift
+              fi
+            else
+              swift .github/scripts/detect_dirty.swift --changed-files "$files"
             fi
-            swift .github/scripts/detect_dirty.swift --changed-files "$files"
           else
             case "$BEFORE" in
               ''|0000000000000000000000000000000000000000)

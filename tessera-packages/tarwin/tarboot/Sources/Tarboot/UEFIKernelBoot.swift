@@ -574,13 +574,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       // The copy is not one of the handoff writer's specially retyped
       // extents: its LoaderData pages remain reserved in the published map.
       // Require that backing and revalidate the exact merged flattened tree
-      // after exit before TBIB may name it.
-      var copyBacked = false
-      for region in finalRegions
-      where region.holdsLoaderData(base: treeCopy.pages.base, length: treeCopy.pages.length) {
-        copyBacked = true
-      }
-      guard copyBacked, UInt64(treeCopy.bytes) <= treeCopy.pages.length,
+      // after exit before TBIB may name it. AllocatePages may cross firmware
+      // descriptor boundaries, so ownership is the same piecewise LoaderData
+      // cover the handoff pins receive (decision BO-101).
+      guard piecewiseLoaderDataCoverage(
+        base: treeCopy.pages.base, length: treeCopy.pages.length, in: finalRegions),
+        UInt64(treeCopy.bytes) <= treeCopy.pages.length,
         let copyBase = UnsafeRawPointer(bitPattern: UInt(treeCopy.pages.base))
       else { return .handoffPublicationRefused }
       let copyBytes = UnsafeRawBufferPointer(start: copyBase, count: treeCopy.bytes)
