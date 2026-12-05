@@ -54,12 +54,14 @@ public struct StartupChannelWrite<Owner: StartupChannelWriteOwner>: StartupWrite
     self.end = end
   }
 
-  public mutating func reserve(byteCount: Int, handleCount: Int) -> StartupChannelReservation? {
+  public mutating func reserve(
+    byteCount: Int, handles: UnsafeBufferPointer<UInt64>
+  ) -> StartupChannelReservation? {
     let room = unsafe owner.withStartupWrite { pair, _, _, _, _ in
-      pair.canSendStartup(from: end, byteCount: byteCount, handleCount: handleCount)
+      pair.canSendStartup(from: end, byteCount: byteCount, handleCount: handles.count)
     }
     guard room else { return nil }
-    return StartupChannelReservation(byteCount: byteCount, handleCount: handleCount)
+    return StartupChannelReservation(byteCount: byteCount, handleCount: handles.count)
   }
 
   /// Nothing was moved or mutated when the reservation was made, so

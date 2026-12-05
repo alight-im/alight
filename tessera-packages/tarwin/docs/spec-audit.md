@@ -1,5 +1,120 @@
 # Tarwin specification audit
 
+Documentation fold at 18788: fold the Tarwin-affecting landed changes of
+18716 to 18788. They are 18718 (SE-099, copied centrally:
+attestation-statement issuance proves transcript and quote storage disjoint,
+with overflow-checked addresses, immediately after nonce and certificate
+shape admission and before transcript construction; overlap is a
+write-nothing refusal and the quote backend is never invoked, so failure
+behavior no longer depends on storage layout; sections 25 and 34), 18722
+(tarboot firmware-table backing no longer treats EfiConventionalMemory
+without write-back attributes or memory-mapped I/O as firmware-table
+backing: conventional memory is the unallocated pool however it is
+attributed and MMIO is not memory at all, so bytes found in either are
+never firmware's own table evidence. The kind-based rule had admitted both
+because their handoff kind is the reserved kind, contradicting the log-view
+type allowlist and the recorded backing expectations; sections 5, 6 and
+34), 18724 (the tarwin-block kernel-port provider is documented in its
+package; documentation-only, sections 20 and 22), 18725 (the kernel memory
+space composes reverse translation indexing as `VirtTranslationReverseIndex`
+beside the shared virtual-memory reverse index machinery, with the virt
+share index updated in the same change; composition evidence, sections 13,
+32 and 34), 18731 (continuous integration rejects validation-skipping
+trigger filters, so a workflow change cannot silently narrow which
+validation runs; validation infrastructure, section 34), 18733 (the hosted
+macOS platform implements XNU work intervals over the host's workloop
+primitives, with host benchmarks beside the hosted tests; macOS user-mode
+development evidence, sections 12, 31 and 34), 18734 (the LibTessera target
+probe's memory-mapping coverage is corrected so the W^X, split-unmap,
+floor-hint, query and commit/decommit cases exercise the implementation
+they name; probe evidence repair, sections 13, 31 and 34), 18735 (the macOS
+HID capture driver drives physical keyboard LEDs through the host input
+plane; hosted driver evidence, sections 19, 31 and 34), 18736 (the process
+image installer's exact memory-ownership proof is finished across the
+closure-load path, completing the mutation-disable and refusal boundaries
+begun earlier; sections 7, 13, 31 and 34), 18737 (the platform integration
+gate fails closed when its own gate accounting breaks rather than treating
+an accounting loss as evidence; validation infrastructure, section 34),
+18739 and 18745 (macOS release bundles are validated atomically as one
+release family: `releasebundle` stages the authenticated layout and
+produces both macOS transports from it below a private sibling, synchronized
+and renamed only when all three outputs are complete, while
+`releasebundlecheck` validates the layout exactly as `releasecheck` and
+then both transports end to end, requiring each transport's authenticated
+release report to equal the layout's report exactly so a valid transport
+from a different release fails closed beside the wrong layout; sections 36
+and 34), 18740 (rv64 gains Zawrs store-wait primitives in the architecture
+package, checked by package tests, exercised in the inter-processor
+interrupt probe and pinned by the entry-assembly audit; sections 15 and
+34), 18741 (nested TVISA speculation residue is attributed to inner
+principals: the nested engine derives each inner run's principal from the
+outer identity and the inner address space — translation mode, stage-one
+configuration and root — keyed so one inner guest keeps one principal
+across entries while distinct address spaces are distinct principals, so
+residue an inner vCPU leaves in the CPU's buffers and predictor is visible
+to its hypervisor rather than invisible under the outer guest's identity;
+sections 23, 25 and 34), 18747 (the hosted kernel composition composes
+exact CPU entry state into secondary boot through a dedicated KernelEntry
+surface rather than leaving entry state implicit; hosted composition
+evidence, sections 5, 31 and 34), 18748 (the multipath pipe's pending
+first-transmission assignments move into fixed creation memory as
+`MpPending`, joining the send-schedule and receive-plane fixed memory
+already recorded, with scheduler, data, hosted-pipe and kernel-profile
+surfaces updated together; sections 21, 32 and 34), 18755 (UP-076, copied
+centrally: train-publication withdrawal classifies a train edition name
+without following symbolic links. Only a genuine directory is recursively
+withdrawn; a file or symbolic link at an edition name is foreign damage
+that refuses the publication, exactly as at a manifest name, so a later
+begin can never write signed train objects through a link into foreign
+namespace; sections 29, 33 and 34), 18758 (the x64 system-reset probe image
+is proved scalar, extending the probe's retained vector and x87 scan
+evidence; it remains package-level evidence rather than a root-gate
+verdict, sections 5 and 34), 18760 (boot-image staging compares the staged
+kernel member through bounded bulk extents rather than byte-at-a-time
+reads, keeping the comparison exact over the member extent; sections 6, 25
+and 34), 18761 (PW-159, copied centrally: `deviceTreeFrequencyClusters`
+forms the fixed tables `ClusterFrequencyActuator` takes from decoded
+devicetree operating points. CPUs naming an `opp-shared` table join one
+conservatively coordinated `.everyCPU` cluster because the binding proves
+shared DVFS effects but not a shared control write; a table without
+`opp-shared` gives each CPU its own cluster over the same copied
+control-point slice; control points are compacted once per used table in
+first-use order; a level-less table is left undriven rather than given an
+invented control; formation is two linear passes over caller-pinned
+scratch, validated whole before any output write and measured proportional
+from 64 to 4,096 CPUs; sections 26, 32 and 34), 18763 (the keyboard LED
+output compile repair restores the physical-LED evidence without changing
+its contract; harness repair for sections 19 and 34), 18768 (DeviceKit
+hot-unplug removal ownership is committed across the manager runtime,
+removal and supervisor planes, with typed removal-commitment tests;
+sections 8, 20 and 34), 18773 (continuous integration prevents conditional
+validation skips, closing the remaining path by which a workflow condition
+could bypass required validation; validation infrastructure, section 34),
+18778 (the duplicated hosted conformance loop is dropped from the Darwin
+gate so each hosted row is recorded once; validation infrastructure,
+section 34), 18780 (SE-100, copied centrally: DICE attestation issuance is
+a write-nothing boundary on every failure, not only on overlap. The one
+fallible signature step is ordered into the signature's canonical trailing
+position before any infallible key, count, header or certificate copy, and
+key derivation refuses a wrong-length CDI before any output byte exists, so
+a malformed argument, overlapping input or unusable CDI leaves every output
+byte unchanged; sections 25 and 34), and 18788 (TA-024, copied centrally: a
+lifecycle worker round reports remaining work as the exact end-of-round
+state of every drain chain, reread through the constant-time chain-head
+predicates after memory settle, rather than the moment each drain finished.
+A footprint violation whose termination publication is linked only after
+that round's termination drain therefore no longer reads as idle, so the
+dead process's scheduler and I/O projection removal runs before recycling;
+sections 12, 31 and 34).
+
+None of these changes moves the release state. The range strengthens
+attestation and train-publication write-nothing discipline, boot and loader
+ownership proofs, nested-hypervisor speculation attribution, fixed-memory
+networking, release-family assembly validation, device removal commitment,
+frequency-cluster formation and validation-gate integrity, but it is not
+native hardware acceptance, not completion of the section 34 suites or
+performance gates and not a W0-W12 milestone exit.
+
 Documentation fold at 18715: fold the Tarwin-affecting landed changes of
 18649 to 18715. They are 18652 (TVISA hosted/nested parity now distinguishes
 two pending-wait cases: with delivery unmasked the pending interrupt vectors

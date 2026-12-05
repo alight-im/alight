@@ -8,7 +8,7 @@ import XCTest
 /// A real pair and source table underneath the production startup transport.
 /// The test host's allocated storage stands in for the kernel's pinned slabs;
 /// no second write path or message encoding is involved.
-private final class StartupChannelFixture {
+final class StartupChannelFixture {
   let ids = KoidSource()
   let headers = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 3)
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
@@ -178,7 +178,9 @@ final class StartupChannelWriteTests: XCTestCase {
         invalidate: { _ in }, retire: { _ in XCTFail() }, notify: { _ in }),
       .ok)
     let source = fixture.install(rights: TarwinRights.transfer)
-    XCTAssertNil(transport.reserve(byteCount: 1, handleCount: 1))
+    XCTAssertNil([UInt64(1)].withUnsafeBufferPointer {
+      transport.reserve(byteCount: 1, handles: $0)
+    })
     XCTAssertEqual(fixture.sender.count, 1)
     XCTAssertTrue(fixture.transferable(source))
   }

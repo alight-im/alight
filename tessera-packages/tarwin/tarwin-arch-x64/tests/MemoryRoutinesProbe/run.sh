@@ -4,14 +4,15 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../compile-queue.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
-nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+x64_swiftq_compile swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
   -enable-experimental-feature Embedded -enable-experimental-feature Extern \
   -O -no-allocations -Xcc -mno-red-zone \
   -Xfrontend -disable-stack-protector \
@@ -45,7 +46,7 @@ if llvm-objdump -d --no-show-raw-insn "$out/Memory.o" \
   exit 1
 fi
 
-ld.lld --gc-sections -T "$here/probe.ld" "$out/Boot.o" "$out/Probe.o" "$out/Memory.o" \
+x64_swiftq_compile ld.lld --gc-sections -T "$here/probe.ld" "$out/Boot.o" "$out/Probe.o" "$out/Memory.o" \
   -o "$out/memory-probe.elf"
 
 # TCG with instruction counting: the cost bounds are in instructions.

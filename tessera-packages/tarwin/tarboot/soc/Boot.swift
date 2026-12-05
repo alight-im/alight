@@ -128,6 +128,7 @@ func refusePreparation<S: ProtectedSlotStore>(
     console.diagnostic(.bootSetBelowRollbackFloor)
     rejectBootSet(console, "the boot set is below the anti-rollback version", &store, selection)
   case .invalidMemoryLayout: halt(console, "the memory layout is unusable")
+  case .handoffEvidenceUnavailable: halt(console, "boot evidence is unavailable")
   case .processorHoldUnavailable: halt(console, "secondary CPUs are not held")
   case .selectionUnavailable: halt(console, "slot selection is unavailable")
   case .slotMismatch:

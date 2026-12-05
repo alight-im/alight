@@ -605,6 +605,31 @@ nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.CallSpaceTests'
 or expired with 16 and with 16,384 other ends holding calls, and fails when
 the second costs more.
 
+## Kernel-started services
+
+`services/` (`TarwinIPCServices`) is the boot-time service machinery: the
+fixed registry of the services the kernel starts before init, the ordering
+and death attribution of their wiring, and the privileged write of the one
+Startup message a bootstrap channel ever carries. The wiring speaks in
+kernel object identifiers because registration, discovery and death
+attribution are object-identity operations. A channel write instead moves
+handle names out of a source table, whose salted names cannot be chosen to
+equal those identifiers. `BootStartupObjectDirectory` is the explicit
+boundary: the composition registers each object pointer with the narrowed
+rights its wiring may pass, and `BootStartupChannelWrite` mints one fresh
+staging-table capability for every entry while reserving the write. The
+channel consumes those ephemeral staging names exactly once; withdrawal
+closes them all, so a refused batch moves nothing and a repeated object
+identifier correctly arrives as two independent capabilities to the same
+object. Directory registration, lookup and withdrawal walk one hash chain
+and are scale-benchmarked with 16 and 16,384 unrelated objects.
+
+```sh
+cd services
+swiftq run swift test -j 2 --filter 'TarwinIPCServicesTests\.BootStartupObject'
+sh check-embedded.sh
+```
+
 ## Checking a change
 
 Run the tests of what you changed, with capped parallelism:

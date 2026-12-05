@@ -147,7 +147,11 @@ a failure is recorded against that gate, and the remaining gates still run.
 At the end the script either reports that no executed gate failed or lists
 every recorded failure and exits nonzero. This means one broken package does
 not suppress the boot matrix, hosted user-mode or macOS integration evidence
-behind it. Machine-local `not run` diagnostics are still missing evidence,
+behind it. The accounting itself fails closed: if the gate's own recording
+breaks, the run is a failure rather than evidence, and each hosted
+conformance row is recorded exactly once because the duplicated loop was
+dropped from the Darwin gate. Machine-local `not run` diagnostics are still
+missing evidence,
 not failures; the boot matrix's exit status 2 keeps that distinction rather
 than being folded into a boot contradiction.
 
@@ -284,7 +288,10 @@ The hosted implementation is real, but its scope is exact:
 
 - `tarwin-arch-hosted` provides the macOS hosted platform layer. The package
   is regular Swift for Apple silicon macOS with a macOS 26 deployment floor,
-  without making the other Tarwin layers import Darwin.
+  without making the other Tarwin layers import Darwin. It implements XNU
+  work intervals over the host's workloop primitives, with host benchmarks
+  beside the hosted tests; this is user-mode scheduler-hint evidence, not
+  native scheduler acceptance.
 - `tessera/build/tarwin-hosted` composes Tarwind, the hosted kernel, as a
   regular Swift macOS process. It boots time, objects, syscalls, storage,
   networking, scheduler integration and diagnostics; it opens or creates a
@@ -446,6 +453,15 @@ tarwin-package-pack macosimage --release <release-directory> \
 tarwin-package-pack macosimagecheck --release-disk-image <release.dmg> \
   --release-root <root-certificate.der> \
   --boot-driver <archive-member>
+
+tarwin-package-pack releasebundle --package <archive> --output <bundle> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+
+tarwin-package-pack releasebundlecheck --release-bundle <bundle> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
 ```
 
 Repeat `--boot-driver` in installation-policy load order and supply platform
@@ -471,6 +487,22 @@ is a transport for the install contract, not a seventh inventoried release
 artifact. `macosimage` never replaces an existing output. Likewise,
 `.DS_Store` and `._*` names are tolerated only as macOS metadata in
 carried-media layouts; recovery never interprets them.
+
+Release CI ships the install layout and its two macOS transports as one
+family, because validating `release/`, `release.zip` and `release.dmg`
+separately proves each artifact authentic but not that all three belong to
+the same train. `releasebundle` authenticates the package and recovery pair
+before the layout is written, produces both transports from that same staged
+layout and publishes the whole bundle below a private sibling, synchronized
+and renamed only when all three outputs are complete. `releasebundlecheck`
+validates `release/` exactly as `releasecheck` and then both transports end
+to end, requiring each transport's authenticated release report to equal the
+layout's report exactly; a valid transport from a different release
+therefore fails closed beside the wrong layout. Foreign, missing or wrongly
+typed bundle entries fail before validation, while `.DS_Store` and `._*`
+names at the bundle root are ignored as macOS metadata. The transports
+remain transport forms: installation trust still comes only from the signed
+train and recovery boot set inside `release/`.
 
 Every operator-visible packaging output, whether one artifact or a staged
 directory tree, is durability ordered. It is written below a private

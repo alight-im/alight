@@ -52,10 +52,10 @@ struct HarnessWriter: StartupWriteTransport {
     let handles: Int
   }
 
-  func reserve(byteCount: Int, handleCount: Int) -> Reservation? {
-    harness.events.append(.reserve(end: end, bytes: byteCount, handles: handleCount))
+  func reserve(byteCount: Int, handles: UnsafeBufferPointer<UInt64>) -> Reservation? {
+    harness.events.append(.reserve(end: end, bytes: byteCount, handles: handles.count))
     guard !harness.failReserve else { return nil }
-    return Reservation(end: end, bytes: byteCount, handles: handleCount)
+    return Reservation(end: end, bytes: byteCount, handles: handles.count)
   }
 
   func withdraw(_ reservation: Reservation) {

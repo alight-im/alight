@@ -10,6 +10,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../compile-queue.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${X64_QEMU:-qemu-system-x86_64}
 objdump=${LLVM_OBJDUMP:-}
@@ -20,15 +21,8 @@ if ! command -v "$qemu" >/dev/null 2>&1; then
 fi
 # Embedded Swift's freestanding standard library is in the swift.org
 # toolchains, not in Xcode's compiler. Resolve the compiler and its sibling
-# LLVM tools explicitly; every compiler and linker invocation then enters the
-# machine-wide queue even when this probe is run directly.
-queue=${TARWIN_SWIFTQ:-}
-if [ -z "$queue" ]; then queue=$(command -v swiftq 2>/dev/null || true); fi
-if [ -z "$queue" ]; then
-  echo "swiftq is required for x64 system-reset compiler invocations" >&2
-  exit 2
-fi
-queued() { "$queue" run "$@"; }
+# LLVM tools explicitly; compile-queue.sh admits every compiler and linker
+# invocation even when this probe is run directly.
 
 compiler=${EMBEDDED_SWIFTC:-${SWIFTC:-swiftc}}
 case $compiler in
@@ -74,7 +68,7 @@ cat >"$out/embedded-check.swift" <<'SWIFT'
 @_cdecl("embedded_check")
 func embeddedCheck() -> Int { 1 }
 SWIFT
-if ! queued "$compiler" -target x86_64-unknown-none-elf -parse-as-library \
+if ! x64_swiftq_compile "$compiler" -target x86_64-unknown-none-elf -parse-as-library \
   -enable-experimental-feature Embedded -enable-experimental-feature Extern \
   -wmo -Osize -no-allocations -c "$out/embedded-check.swift" \
   -o "$out/embedded-check.o" 2>"$out/embedded-check.log"; then
@@ -85,10 +79,10 @@ if ! queued "$compiler" -target x86_64-unknown-none-elf -parse-as-library \
 fi
 rm -f "$out/embedded-check.swift" "$out/embedded-check.o" "$out/embedded-check.log"
 
-queued "$clang" --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
-queued "$clang" --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile "$clang" --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
+x64_swiftq_compile "$clang" --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-queued "$clang" --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile "$clang" --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
 
 object() { # module, extra swiftc arguments..., sources
@@ -100,7 +94,7 @@ object() { # module, extra swiftc arguments..., sources
   # and may not retain any vector or x87 register use. The boot harness
   # enables SSE, as the other x64 probes do, for compiler-emitted
   # copies in probe code.
-  if ! queued "$compiler" -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  if ! x64_swiftq_compile "$compiler" -wmo -parse-as-library -target x86_64-unknown-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone \
@@ -109,7 +103,7 @@ object() { # module, extra swiftc arguments..., sources
     -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
     -module-name "$module" "$@" -c -o "$out/$module.o" \
     >"$out/$module.exact.log" 2>&1; then
-    queued "$compiler" -wmo -parse-as-library -target x86_64-unknown-none-elf \
+    x64_swiftq_compile "$compiler" -wmo -parse-as-library -target x86_64-unknown-none-elf \
       -enable-experimental-feature Embedded -enable-experimental-feature Extern \
       -enable-experimental-feature RawLayout -enable-builtin-module \
       -Osize -no-allocations -Xcc -mno-red-zone \
@@ -137,7 +131,7 @@ object TarwinArchX64 -emit-module \
   "$root"/Sources/TarwinArchX64/PortIO.swift
 object SystemResetProbe -I "$out" "$here/Probe.swift"
 
-queued "$lld" --gc-sections -T "$here/probe.ld" \
+x64_swiftq_compile "$lld" --gc-sections -T "$here/probe.ld" \
   "$out/Boot.o" "$out/SystemResetProbe.o" "$out/TarwinArchX64.o" \
   "$out/Entry.o" "$out/Memory.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \

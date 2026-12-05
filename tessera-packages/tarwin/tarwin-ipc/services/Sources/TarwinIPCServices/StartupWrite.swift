@@ -23,7 +23,9 @@ public enum StartupWriteOutcome: Equatable {
 /// semantics:
 ///
 /// 1. The message is shaped and encoded before anything is reserved.
-/// 2. The transport reserves space for exactly the bytes and handles.
+/// 2. The transport reserves space for exactly the bytes and the exact
+///    handle list. Kernel-object transports also use that list to prestage
+///    every capability the publication will move.
 /// 3. Every handle is preflighted against the authority — the Launcher's
 /// startup preloads need Transfer on every source handle (decision IP-004);
 ///    the kernel's own boot write mints the handles itself, so its authority
@@ -39,10 +41,13 @@ public enum StartupWriteOutcome: Equatable {
 public protocol StartupWriteTransport {
   /// The reservation token; opaque to the plan, small, copyable.
   associatedtype Reservation
-  /// Reserve room for one message of `byteCount` bytes and `handleCount`
-  /// handles on the write side of the channel, or answer nil when the
-  /// channel cannot take it. Reserving moves nothing.
-  mutating func reserve(byteCount: Int, handleCount: Int) -> Reservation?
+  /// Reserve room for one message of `byteCount` bytes and exactly
+  /// `handles` on the write side of the channel, or answer nil when the
+  /// channel cannot take it or the transport cannot prepare every capability.
+  /// Reserving moves nothing out of its source, but a transport may mint the
+  /// kernel-private staging capabilities its publication will consume; those
+  /// are withdrawn exactly if the batch is not published.
+  mutating func reserve(byteCount: Int, handles: UnsafeBufferPointer<UInt64>) -> Reservation?
   /// Drop a reservation nothing was published through. The channel and
   /// every handle are exactly as before `reserve`.
   mutating func withdraw(_ reservation: Reservation)
@@ -108,7 +113,7 @@ public enum StartupWritePlan {
     guard let byteCount = unsafe identity.encode(tags: tags, into: scratch) else {
       return .invalidShape
     }
-    guard let reservation = transport.reserve(byteCount: byteCount, handleCount: handles.count)
+    guard let reservation = transport.reserve(byteCount: byteCount, handles: handles)
     else { return .noSpace }
     for index in handles.indices {
       if unsafe !authority(handles[index]) {

@@ -26,6 +26,22 @@ private final class HostedKernelEntryFaultHandler<Owner: HostedKernelSchedulerOw
   func fault(_ fault: KernelSchedulerFault) -> Never { Owner.fault(fault) }
 }
 
+/// The scheduler idle endpoint as a non-generic object a CPU-entry closure
+/// can carry. The endpoint owns the pinned scheduler storage together with
+/// one scheduler value naming it; the composition's owner type remains boot
+/// wiring and does not cross the CPU boundary.
+private final class HostedKernelIdleContext: @unchecked Sendable {
+  private let enterIdle: () -> Never
+
+  init<Platform: KernelSchedulerPlatform>(
+    scheduler: KernelScheduler<Platform>, storage: PinnedKernelSchedulerStorage
+  ) {
+    enterIdle = { [storage] in scheduler.idle() }
+  }
+
+  func idle() -> Never { enterIdle() }
+}
+
 /// A hosted kernel scheduler composed in memory the composition itself pins.
 ///
 /// Boot otherwise had to repeat the same fragile sequence by hand: derive
@@ -73,9 +89,10 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
 
   /// Every CPU's pinned block, replicated in one layout.
   private let perCPUBlocks: HostedKernelPerCPUBlocks
-  /// The machine-entropy key source every CPU draws its pointer keys from
-  /// at its entry.
-  private let entryKeys: HostedKernelEntryKeySource
+  /// The non-generic operation every CPU runs at its kernel entry.
+  private let entryRunner: HostedKernelEntryRunner
+  /// The non-generic idle endpoint every CPU enters after its entry.
+  private let idleContext: HostedKernelIdleContext
 
   /// Compose the hosted machine's scheduler. Nil when the machine and its
   /// scheduler tables disagree, the feature and efficiency vectors do not
@@ -116,6 +133,8 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
       let perCPUBlocks = HostedKernelPerCPUBlocks(cpuCount: machine.cpuCount),
       let entryKeys = HostedKernelEntryKeySource(machine: machine)
     else { return nil }
+    let entryRunner = HostedKernelEntryRunner(blocks: perCPUBlocks, keys: entryKeys)
+    let idleContext = HostedKernelIdleContext(scheduler: scheduler, storage: storage)
 
     // Declare the kernel entry firmware sends started CPUs to before any
     // start can be requested, exactly as the trampoline is in place before
@@ -134,11 +153,11 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     guard machine.declareSecondaryEntry(at: entry, { context in
       _ = storage
       let cpu = Int(truncatingIfNeeded: context)
-      let record = Self.performKernelEntry(
-        forCPU: cpu, machine: machine, blocks: perCPUBlocks, keys: entryKeys,
+      let record = entryRunner.perform(
+        forCPU: cpu, machine: machine,
         fault: { fault in faultHandler.fault(fault) })
       rendezvous.arrive(cpu: cpu, entry: record)
-      scheduler.idle()
+      idleContext.idle()
     })
     else { return nil }
 
@@ -150,38 +169,16 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     self.secondaryEntryAddress = entry
     self.rendezvous = rendezvous
     self.perCPUBlocks = perCPUBlocks
-    self.entryKeys = entryKeys
-  }
-
-  /// The kernel-entry sequence every CPU runs before it may execute any
-  /// other kernel code: fresh pointer keys from the machine's entropy
-  /// instruction, every execution control the hardware provides, then the
-  /// CPU's fixed per-CPU base. Any failure is a broken or unsupported
-  /// machine composition and is the kernel owner's fault, never a silently
-  /// weakened CPU.
-  static func performKernelEntry(
-    forCPU cpu: Int, machine: HostedMachine, blocks: HostedKernelPerCPUBlocks,
-    keys entryKeys: HostedKernelEntryKeySource,
-    fault: (KernelSchedulerFault) -> Never
-  ) -> HostedKernelEntryRecord {
-    guard cpu >= 0, cpu < machine.cpuCount, machine.currentCPU == cpu,
-      let pointerKeys = entryKeys.keys(),
-      machine.installPointerKeys(pointerKeys),
-      machine.setExecutionControls(.all),
-      let perCPUBase = blocks.base(forCPU: cpu),
-      machine.installPerCPUBase(perCPUBase)
-    else { fault(.machineCompositionInvalid) }
-    return HostedKernelEntryRecord(
-      cpu: cpu, perCPUBase: UInt64(perCPUBase), executionControls: .all,
-      pointerKeysInstalled: true)
+    self.entryRunner = entryRunner
+    self.idleContext = idleContext
   }
 
   /// Run the boot CPU's entry sequence without entering idle. This is the
   /// operation `enterBootCPU` composes; hosted validation uses it to inspect
   /// the established state before the point of no return.
   func performBootKernelEntry() -> HostedKernelEntryRecord {
-    Self.performKernelEntry(
-      forCPU: 0, machine: Owner.machine, blocks: perCPUBlocks, keys: entryKeys,
+    entryRunner.perform(
+      forCPU: 0, machine: Owner.machine,
       fault: { fault in Owner.fault(fault) })
   }
 
@@ -193,7 +190,7 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   public func enterBootCPU() -> Never {
     guard Owner.machine.currentCPU == 0 else { Owner.fault(.processorMissing) }
     _ = performBootKernelEntry()
-    scheduler.idle()
+    idleContext.idle()
   }
 
   /// The logical processor number in one CPU's pinned block.

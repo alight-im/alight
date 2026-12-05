@@ -5,15 +5,16 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../compile-queue.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$here/Probe.S" -o "$out/Probe.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-ld.lld "$out/Probe.o" "$out/Entry.o" -o "$out/hardware-entropy-probe"
+x64_swiftq_compile ld.lld "$out/Probe.o" "$out/Entry.o" -o "$out/hardware-entropy-probe"
 
 set +e
 "$out/hardware-entropy-probe" >"$out/probe.log" 2>&1

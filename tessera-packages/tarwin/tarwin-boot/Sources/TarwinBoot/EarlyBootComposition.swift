@@ -60,6 +60,15 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// Establishing memory inventory is a write transition too: it cannot
   /// destroy the immutable firmware order publication is bound to.
   case memoryInventoryScratchOverlapsProcessorInventory
+  /// The inventory scratch overlaps the pinned event-log bytes of the
+  /// admitted measured-boot evidence. The log is immutable handoff authority
+  /// beyond its verification: attestation and DICE evidence read exactly
+  /// these bytes, so a write transition cannot destroy them either.
+  case memoryInventoryScratchOverlapsEventLog
+  /// The inventory scratch overlaps the pinned boot-set bytes of the
+  /// admitted measured-boot evidence, for the same immutable-evidence
+  /// reason.
+  case memoryInventoryScratchOverlapsBootSet
   /// Processor-inventory output overlaps the immutable boot-information block.
   case processorInventoryScratchOverlapsBootBlock
   /// Processor-inventory output overlaps the immutable memory-map bytes.
@@ -71,6 +80,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// artifact. Parsing may use every element of caller scratch before producing
   /// its final count, so the whole capacity is write evidence.
   case processorInventoryScratchOverlapsProcessorInventory
+  /// Processor-inventory output overlaps the pinned event-log bytes of the
+  /// admitted measured-boot evidence.
+  case processorInventoryScratchOverlapsEventLog
+  /// Processor-inventory output overlaps the pinned boot-set bytes of the
+  /// admitted measured-boot evidence.
+  case processorInventoryScratchOverlapsBootSet
   case processorPublication(CPUPublicationFailure)
   /// The publication output overlaps the immutable boot-information block.
   /// CPU publication is all-or-nothing, so this is exact pre-write evidence:
@@ -86,6 +101,14 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The publication output overlaps the admitted ACPI or device-tree
   /// processor-inventory artifact selected by the handoff.
   case processorPublicationScratchOverlapsProcessorInventory
+  /// The publication output overlaps the pinned event-log bytes of the
+  /// admitted measured-boot evidence. Publication's all-or-nothing write
+  /// cannot destroy the immutable measurement authority of the machine it
+  /// publishes.
+  case processorPublicationScratchOverlapsEventLog
+  /// The publication output overlaps the pinned boot-set bytes of the
+  /// admitted measured-boot evidence.
+  case processorPublicationScratchOverlapsBootSet
   /// The startup controller's mutable state scratch overlaps the immutable
   /// boot-information block. Startup-state writes begin at controller
   /// admission and continue through every drive transition; composition
@@ -103,6 +126,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// only from its own inventory copy; the composition's admitted artifact
   /// is separate evidence the drive's writes must never destroy.
   case startupStateOverlapsProcessorInventory
+  /// The startup controller's mutable state scratch overlaps the pinned
+  /// event-log bytes of the admitted measured-boot evidence.
+  case startupStateOverlapsEventLog
+  /// The startup controller's mutable state scratch overlaps the pinned
+  /// boot-set bytes of the admitted measured-boot evidence.
+  case startupStateOverlapsBootSet
   /// The capability reduction's population is not the published processor
   /// population. Machine security cannot activate over a different machine
   /// than the one whose processors were published.
@@ -518,6 +547,15 @@ public struct EarlyBootComposition {
   /// the machine's live PCRs. Boots whose immutable block carries no log
   /// never carry this artifact.
   public private(set) var measuredBootEvidence: MeasuredBootEvidence?
+  /// The virtual-memory extent of the pinned event-log bytes the admitted
+  /// measured-boot evidence was verified over, retained so later output
+  /// scratch cannot overwrite the immutable measurement authority. An
+  /// unrepresentable extent carries no overlap the composition can name,
+  /// exactly as the other pinned-artifact proofs treat nil arithmetic.
+  private var measuredLogMemory: Range<UInt>?
+  /// The virtual-memory extent of the pinned boot-set bytes of the admitted
+  /// measured-boot evidence, retained for the same overlap proof.
+  private var measuredBootSetMemory: Range<UInt>?
 
   public init() {}
 
@@ -970,6 +1008,14 @@ public struct EarlyBootComposition {
     case .failure(let failure):
       return .failure(.measuredBootVerification(failure))
     case .success(let evidence):
+      // The verified pinning is immutable evidence for every later write
+      // transition: publication, inventory parsing, inventory establishment
+      // and the startup drive all refuse scratch overlapping these bytes,
+      // so the machine's measurement authority survives the boot that
+      // verified it. Before this admission the composition cannot know
+      // where the caller pinned the log, so the proof begins here.
+      measuredLogMemory = compositionBufferExtent(log.baseAddress, byteCount: log.count)
+      measuredBootSetMemory = compositionBufferExtent(bootSet.baseAddress, byteCount: bootSet.count)
       measuredBootEvidence = evidence
       return .success(evidence)
     }
@@ -1040,6 +1086,12 @@ public struct EarlyBootComposition {
     }
     if processorInventoryArtifactsOverlap(scratchMemory) {
       return .failure(.memoryInventoryScratchOverlapsProcessorInventory)
+    }
+    if let measuredLogMemory, scratchMemory.overlaps(measuredLogMemory) {
+      return .failure(.memoryInventoryScratchOverlapsEventLog)
+    }
+    if let measuredBootSetMemory, scratchMemory.overlaps(measuredBootSetMemory) {
+      return .failure(.memoryInventoryScratchOverlapsBootSet)
     }
 
     var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
@@ -1126,6 +1178,12 @@ public struct EarlyBootComposition {
     if processorInventoryArtifactsOverlap(scratchMemory) {
       return .processorInventoryScratchOverlapsProcessorInventory
     }
+    if let measuredLogMemory, scratchMemory.overlaps(measuredLogMemory) {
+      return .processorInventoryScratchOverlapsEventLog
+    }
+    if let measuredBootSetMemory, scratchMemory.overlaps(measuredBootSetMemory) {
+      return .processorInventoryScratchOverlapsBootSet
+    }
     return nil
   }
 
@@ -1163,6 +1221,12 @@ public struct EarlyBootComposition {
     }
     if processorInventoryArtifactsOverlap(publicationMemory) {
       return .processorPublicationScratchOverlapsProcessorInventory
+    }
+    if let measuredLogMemory, publicationMemory.overlaps(measuredLogMemory) {
+      return .processorPublicationScratchOverlapsEventLog
+    }
+    if let measuredBootSetMemory, publicationMemory.overlaps(measuredBootSetMemory) {
+      return .processorPublicationScratchOverlapsBootSet
     }
     return nil
   }
@@ -1342,6 +1406,12 @@ public struct EarlyBootComposition {
     }
     if processorInventoryArtifactsOverlap(stateMemory) {
       return .startupStateOverlapsProcessorInventory
+    }
+    if let measuredLogMemory, stateMemory.overlaps(measuredLogMemory) {
+      return .startupStateOverlapsEventLog
+    }
+    if let measuredBootSetMemory, stateMemory.overlaps(measuredBootSetMemory) {
+      return .startupStateOverlapsBootSet
     }
     return nil
   }
