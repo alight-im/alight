@@ -578,4 +578,62 @@ final class ELFTests: XCTestCase {
     f.put(0x6000, at: 192, width: 8)
     XCTAssertNotNil(f.inspect(ElfMachine.rv64))
   }
+
+  func testRejectsMalformedRelroProgramHeadersAtInspection() {
+    func fixture() -> ImageFixture {
+      var image = ImageFixture(ElfMachine.x64, finalizer: false)
+      image.put(5, at: 56, width: 2)
+      image.put(1, at: 176, width: 4)
+      image.put(6, at: 180, width: 4)
+      image.put(4096, at: 184, width: 8)
+      image.put(0x6000, at: 192, width: 8)
+      image.put(0x100, at: 208, width: 8)
+      image.put(0x100, at: 216, width: 8)
+      image.put(4096, at: 224, width: 8)
+      for (header, start) in [(232, 0x6000), (288, 0x6080)] {
+        image.put(0x6474_e552, at: header, width: 4)
+        image.put(UInt64(4096 + start - 0x6000), at: header + 8, width: 8)
+        image.put(UInt64(start), at: header + 16, width: 8)
+        image.put(0x80, at: header + 32, width: 8)
+        image.put(0x80, at: header + 40, width: 8)
+      }
+      let originalNoteStart = Int(imagePage(ElfMachine.x64))
+      let noteBytes = Array(image.bytes[originalNoteStart...])
+      let relocatedNoteStart = 8192
+      if image.bytes.count < relocatedNoteStart + noteBytes.count {
+        image.bytes += [UInt8](
+          repeating: 0, count: relocatedNoteStart + noteBytes.count - image.bytes.count)
+      }
+      image.bytes[relocatedNoteStart..<(relocatedNoteStart + noteBytes.count)] = noteBytes[...]
+      image.put(UInt64(relocatedNoteStart), at: 128, width: 8)
+      return image
+    }
+    XCTAssertNotNil(fixture().inspect(ElfMachine.x64))
+
+    var overlapping = fixture()
+    overlapping.put(4223, at: 288 + 8, width: 8)
+    overlapping.put(0x607f, at: 288 + 16, width: 8)
+    XCTAssertNil(overlapping.inspect(ElfMachine.x64))
+
+    var descending = fixture()
+    descending.put(4224, at: 232 + 8, width: 8)
+    descending.put(0x6080, at: 232 + 16, width: 8)
+    descending.put(4096, at: 288 + 8, width: 8)
+    descending.put(0x6000, at: 288 + 16, width: 8)
+    XCTAssertNil(descending.inspect(ElfMachine.x64))
+
+    var mismatchedFile = fixture()
+    mismatchedFile.put(4225, at: 288 + 8, width: 8)
+    XCTAssertNil(mismatchedFile.inspect(ElfMachine.x64))
+
+    var uncovered = fixture()
+    uncovered.put(4352, at: 288 + 8, width: 8)
+    uncovered.put(0x6100, at: 288 + 16, width: 8)
+    XCTAssertNil(uncovered.inspect(ElfMachine.x64))
+
+    var emptyRange = fixture()
+    emptyRange.put(0, at: 288 + 32, width: 8)
+    emptyRange.put(0, at: 288 + 40, width: 8)
+    XCTAssertNotNil(emptyRange.inspect(ElfMachine.x64))
+  }
 }

@@ -785,6 +785,104 @@ EOF
     expect_in "dependency refusal names the mirror boundary" \
         "not published to the GitHub mirror"
 
+    # A remote dependency is outside the tagged commit even when pinned: the
+    # release export cannot carry or mirror-check those bytes, so the build
+    # would depend on external state at publication time. Traverse into the
+    # dependency and refuse it during planning rather than after a builder
+    # has started.
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [
+        .package(url: "https://example.invalid/private.git", exact: "1.0.0"),
+    ],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-remote-dependency" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   remote transitive dependency refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL remote transitive dependency refused (status $status)"
+    fi
+    expect_in "remote dependency refusal names the tagged export" \
+        "outside the exported tagged commit"
+    expect_in "remote dependency refusal names the dependency" \
+        "https://example.invalid/private.git"
+
+    # A computed local path is also unexportable evidence: SwiftPM would
+    # resolve it when running the manifest, but the static plan cannot export
+    # it or prove it stays inside the mirror boundary.
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [.package(path: "\(checkoutRoot)/swift-packages/privatecrypto")],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-dynamic-dependency" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   dynamic transitive dependency path refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL dynamic transitive dependency path refused (status $status)"
+    fi
+    expect_in "dynamic dependency refusal names the dynamic path" \
+        "dynamic local dependency path"
+
+    # Parent traversal that escapes the checkout must remain an escape. If it
+    # were collapsed at the root, this dependency would be mistaken for the
+    # root-relative `outside` fixture below and mirror/export the wrong tree.
+    mkdir -p "$mirror/outside"
+    cat > "$mirror/outside/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "outside", targets: [])
+EOF
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [.package(path: "../../../../outside")],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-escaping-dependency" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   checkout-escaping dependency refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL checkout-escaping dependency refused (status $status)"
+    fi
+    expect_in "escaping dependency refusal names the missing checkout path" \
+        "../../outside"
+    expect_in "escaping dependency refusal names the checkout boundary" \
+        "missing from this checkout"
+
     # Tarwin release validation registrations are part of the plan's
     # contract. Build a checkout-shaped fixture whose test target uses a
     # custom lowercase path, exactly as the real packages do: class suites
