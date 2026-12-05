@@ -228,9 +228,11 @@ public func executeCompactionPass(
 }
 
 /// Choose the byte shard into which one victim occupant compacts. The target
-/// is the fullest shard whose packed free tail still fits the block — best
-/// fit — so evacuation packs compressed bytes instead of spreading them back
-/// across the pool. Occupancy-list capacity is part of fitness: tarwin-mm's
+/// is the fullest occupied shard whose packed free tail still fits the block
+/// — best fit — so evacuation packs compressed bytes instead of spreading
+/// them back across the pool. Empty shards are deliberately not targets:
+/// moving victim bytes into one would leave the number of empty shards
+/// unchanged. Occupancy-list capacity is part of fitness: tarwin-mm's
 /// multi-shard contract fixes exactly 64 slots per shard, and a block moved
 /// into a full list could not be enumerated for later eviction even though
 /// its bytes fit. The scan is over the segment's fixed shard geometry, never
@@ -246,7 +248,8 @@ public func pickCompactionTarget(
   var shard = 0
   while let free = segment.shardFreeBytes(shard) {
     let occupancy = segment.shardOccupancyCount(shard) ?? Int.max
-    if shard != victim, free >= needed, free < targetFree, occupancy < 64 {
+    if shard != victim, free >= needed, free < targetFree,
+      occupancy != 0, occupancy < 64 {
       target = shard
       targetFree = free
     }
@@ -277,7 +280,8 @@ public func executeBestFitCompactionPass(
 ) -> CompactionPassReport {
   var report = CompactionPassReport()
   guard blocks != 0 else { return report }
-  let evacuation = segment.evacuateShard(victim: victim, blocks: blocks)
+  let boundedBlocks = blocks < compactionExecutionLimit() ? blocks : compactionExecutionLimit()
+  let evacuation = segment.evacuateShard(victim: victim, blocks: boundedBlocks)
   report.attempted = evacuation.attempted
   report.moved = evacuation.moved
   report.failed = evacuation.failed

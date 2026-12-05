@@ -2,6 +2,7 @@ import AppKit
 import HostedMetalGPU
 import Metal
 import QuartzCore
+import Synchronization
 
 public struct MacDisplayTiming: Sendable {
   public let output, generation: UInt64
@@ -48,6 +49,20 @@ private struct UncheckedSendableDrawable: @unchecked Sendable {
   let value: any MTLDrawable
 }
 
+/// The output generation visible to Metal's completion callback thread. Zero
+/// is never a live scanout generation, so it also means the output stopped.
+final class ScanoutGeneration: @unchecked Sendable {
+  private let value = Atomic<UInt64>(0)
+
+  func store(_ generation: UInt64) {
+    value.store(generation, ordering: .releasing)
+  }
+
+  func isLive(_ generation: UInt64) -> Bool {
+    generation != 0 && value.load(ordering: .acquiring) == generation
+  }
+}
+
 @MainActor
 public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLinkDelegate {
   public let id: UInt64
@@ -63,6 +78,7 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
   }
   public private(set) var generation: UInt64
   private var highestSerial: UInt64 = 0
+  let scanoutGeneration = ScanoutGeneration()
   private weak var hostedView: OutputView?
   /// Trusted host input binding. The scanout view consumes the events it
   /// forwards while this is installed. `MacDisplayInputBridge` owns the HID
@@ -114,6 +130,7 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     link?.invalidate()
     link = nil
     guard let mode else { return }
+    scanoutGeneration.store(0)
     self.mode = nil
     discardStaleFrames()
     transport?.outputRemoved(id, generation: mode.generation)
@@ -139,6 +156,7 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     else { return false }
     generation = next.generation
     highestSerial = 0
+    scanoutGeneration.store(next.generation)
     mode = next
     layer.contentsScale = scale
     layer.drawableSize = CGSize(width: width, height: height)
@@ -208,7 +226,11 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     blit.endEncoding()
 
     presentation.begin(frame.id, events: MetalPresentationEvents(buffer: buffer, drawable: drawable))
-    Self.presentAfterCompletionAndCommit(buffer, drawable: drawable)
+    let scanoutGeneration = self.scanoutGeneration
+    let frameGeneration = frame.id.generation
+    Self.presentAfterCompletionAndCommit(buffer, drawable: drawable) {
+      scanoutGeneration.isLive(frameGeneration)
+    }
   }
 
   /// Scanout is a completion of the copy command buffer, never an independent
@@ -217,15 +239,24 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
   /// even for a buffer that completes immediately: the drawable cannot reach
   /// the window server while its blit is still running, and a failed copy never
   /// replaces the last intact frame.
-  static func presentAfterCompletionAndCommit(
-    _ buffer: any MTLCommandBuffer, drawable: any MTLDrawable
+  nonisolated static func presentAfterCompletionAndCommit(
+    _ buffer: any MTLCommandBuffer, drawable: any MTLDrawable,
+    valid: @escaping @Sendable () -> Bool = { true }
   ) {
     let scanoutDrawable = UncheckedSendableDrawable(value: drawable)
     buffer.addCompletedHandler { completed in
-      guard completed.status == .completed else { return }
-      scanoutDrawable.value.present()
+      presentCompleted(status: completed.status, drawable: scanoutDrawable.value, valid: valid)
     }
     buffer.commit()
+  }
+
+  /// A frame whose mode generation stopped being live before its copy finished
+  /// must never replace the scanout, even though Metal cannot cancel the copy.
+  nonisolated static func presentCompleted(
+    status: MTLCommandBufferStatus, drawable: any MTLDrawable, valid: () -> Bool
+  ) {
+    guard status == .completed, valid() else { return }
+    drawable.present()
   }
 
   func deliverInput(_ event: NSEvent, view: NSView) {

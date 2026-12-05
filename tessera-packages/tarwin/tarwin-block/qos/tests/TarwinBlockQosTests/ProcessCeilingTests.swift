@@ -81,7 +81,9 @@ final class ProcessCeilingTests: XCTestCase {
     var ceilings = BlockQosProcessCeilings(slots: storage.slots, buckets: storage.buckets)!
     XCTAssertTrue(ceilings.apply(ioCeiling: BlockThreadClass.utility, process: 11))
     XCTAssertTrue(ceilings.apply(ioCeiling: BlockThreadClass.initiated, process: 22))
+    XCTAssertFalse(ceilings.didOverflow)
     XCTAssertFalse(ceilings.apply(ioCeiling: BlockThreadClass.background, process: 33))
+    XCTAssertTrue(ceilings.didOverflow)
 
     // Full fixed storage never prevents a tightening or other update of a
     // process already admitted; that would let a stale higher ceiling live.
@@ -93,6 +95,8 @@ final class ProcessCeilingTests: XCTestCase {
     XCTAssertTrue(ceilings.remove(process: 11))
     XCTAssertTrue(ceilings.apply(ioCeiling: BlockThreadClass.background, process: 33))
     XCTAssertEqual(ceilings.ceiling(forProcess: 33), BlockThreadClass.background)
+    XCTAssertTrue(
+      ceilings.didOverflow, "a later successful admission does not erase capacity evidence")
   }
 
   func testReusedStorageCannotCarryARemovedProjectionForward() {

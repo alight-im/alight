@@ -18,6 +18,9 @@ let package = Package(
       .product(name: "TarwinGateTransport", package: "HostedGate"),
       .product(name: "TarwinHostedGate", package: "HostedGate"),
       .product(name: "TarwinHostedImage", package: "TarwinHostedImage"),
+      .product(name: "TarwinArchHosted", package: "tarwin-arch-hosted"),
+      .product(name: "TarwinTaskTransport", package: "tarwin-task"),
+      .product(name: "TarwinABI", package: "tarwin-syscall"),
       .product(name: "TarwindKernel", package: "tarwin-hosted"),
     ]),
     .testTarget(name: "TarwinKernelGateTests", dependencies: [

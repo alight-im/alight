@@ -380,28 +380,27 @@ checkout falls back to the event's recorded base. Pull-request artifacts are
 review evidence, not the binary distribution channel, and pull requests never
 become validation checkpoints because their merge commits are ephemeral
 rather than durable mirror history. The default-branch push chain uses the
-checkpoint chain described above, so overlapping synthetic mirror commits are
-covered once in one range rather than once each. A push whose head is already
-covered by a queued or in-flight push, scheduled or manual batch at the same
-or a descendant head deliberately does no work: the covering batch's range
-contains this push's commits, so the duplicate matrices stay empty. Coverage
-is an ancestry test rather than a timing guess; when the API cannot prove
-coverage, detection pays a duplicate matrix rather than risking an
-unvalidated gap. Because coverage chains end at a frontier batch with no
-newer covering run, a burst still always validates its newest tree.
+checkpoint chain described above, with batching inside each run's validation
+range rather than across runs. Overlapping synthetic mirror commits can
+therefore produce overlapping validation ranges, but no push is retired,
+coalesced or skipped because another queued or in-flight batch covers the
+same commits. A late batch chooses the newest reachable green checkpoint
+that is an ancestor of its own head and still completes validation over its
+own range, so every pushed tree receives its own verdict even when that
+duplicates work a neighbouring run also performs.
 
 The full-matrix cadence is artifact-based because schedule payloads do not
 identify their cron entry, queued runs can start late and pushes are now the
-chain's driver. After the coverage check, both default-branch pushes and
-scheduled batches consult the full-validation checkpoint artifact. A green
-full run started by either event publishes that checkpoint; when it is
+chain's driver. Both default-branch pushes and scheduled batches consult the
+full-validation checkpoint artifact before choosing an incremental base. A
+green full run started by either event publishes that checkpoint; when it is
 absent, untrusted, unreadable or older than the cadence slack, a later push
 or scheduled batch becomes full unless a live one-day attempt lease is
-throttling a full-matrix retry. Both artifact lookups prove provenance from
-the owning run: only this workflow's push or scheduled event on the same
-branch counts, and the checkpoint must come from completed success. The lease
-never becomes green evidence, and only push and scheduled runs publish either
-artifact, so a manual full dispatch of another branch cannot reset main's
+throttling a full-matrix retry. Both artifact lookups verify that the owning
+run belongs to this workflow on the same branch, and the checkpoint must
+come from completed success. The lease never becomes green evidence, and
+only push and scheduled runs publish the full-validation attempt or
+checkpoint artifacts, so a manual full dispatch cannot reset main's
 whole-tree clock. An explicit full manual dispatch also has no validation
 base, so detection treats every package as dirty. A successful full run
 therefore rebuilds every registered Linux product whose package closure is

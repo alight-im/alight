@@ -21,6 +21,19 @@ struct ReplicationLogScanTests {
     try await log.close()
   }
 
+  @Test func byteBoundedSuffixKeepsOneOversizedEntryAndStops() async throws {
+    let directory = try Self.makeDirectory(named: "bounded")
+    defer { Self.remove(directory) }
+    try await Self.writeRawKey(Self.entryKey(3) + [0], in: directory)
+    let log = try ReplicationLog(directory: directory)
+    for index in Int64(1)...Int64(3) { try await log.append(Self.entry(index)) }
+
+    let entries = try await log.entries(after: .zero, maximumBytes: 1)
+
+    #expect(entries.map(\.index) == [Number(1)])
+    try await log.close()
+  }
+
   @Test func truncationStartsAtTheRequestedIndex() async throws {
     let directory = try Self.makeDirectory(named: "truncate")
     defer { Self.remove(directory) }

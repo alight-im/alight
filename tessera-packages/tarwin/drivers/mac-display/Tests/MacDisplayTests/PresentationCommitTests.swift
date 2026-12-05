@@ -1,4 +1,5 @@
 import Foundation
+import HostedMetalGPU
 @testable import MacDisplay
 import Metal
 import XCTest
@@ -9,6 +10,7 @@ import XCTest
 private final class RecordingDrawable: NSObject, MTLDrawable {
   private let lock = NSLock()
   private var observedStatus: MTLCommandBufferStatus?
+  private var presentations = 0
   private let status: () -> MTLCommandBufferStatus
 
   init(status: @escaping () -> MTLCommandBufferStatus) {
@@ -21,10 +23,17 @@ private final class RecordingDrawable: NSObject, MTLDrawable {
     return observedStatus
   }
 
+  var presentCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return presentations
+  }
+
   private func record() {
     let value = status()
     lock.lock()
     observedStatus = value
+    presentations += 1
     lock.unlock()
   }
 
@@ -34,6 +43,14 @@ private final class RecordingDrawable: NSObject, MTLDrawable {
   func addPresentedHandler(_ block: @escaping (any MTLDrawable) -> Void) {}
   var presentedTime: CFTimeInterval { 0 }
   var drawableID: Int { 0 }
+}
+
+@MainActor
+private final class CommitTransport: MacDisplayTransport {
+  func modeChanged(_ mode: HostedOutputMode) {}
+  func outputRemoved(_ output: UInt64, generation: UInt64) {}
+  func timing(_ update: MacDisplayTiming) {}
+  func presentationFinished(_ result: HostedPresentation) {}
 }
 
 final class PresentationCommitTests: XCTestCase {
@@ -67,5 +84,33 @@ final class PresentationCommitTests: XCTestCase {
       try await Task.sleep(for: .milliseconds(1))
     }
     XCTFail("completion-mediated drawable presentation did not arrive")
+  }
+
+  @MainActor
+  func testModeTransitionsInvalidateScanoutGeneration() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let output = try XCTUnwrap(
+      MacDisplayOutput(id: 61, device: device, transport: CommitTransport()))
+    XCTAssertTrue(output.updateMode(width: 256, height: 256, scale: 1, refreshHz: 60))
+    let first = try XCTUnwrap(output.mode).generation
+    XCTAssertTrue(output.scanoutGeneration.isLive(first))
+
+    XCTAssertTrue(output.updateMode(width: 320, height: 256, scale: 1, refreshHz: 60))
+    let second = try XCTUnwrap(output.mode).generation
+    XCTAssertFalse(output.scanoutGeneration.isLive(first))
+    XCTAssertTrue(output.scanoutGeneration.isLive(second))
+
+    output.stop()
+    XCTAssertFalse(output.scanoutGeneration.isLive(second))
+  }
+
+  func testCompletedCopyHonorsScanoutValidity() {
+    let drawable = RecordingDrawable { .completed }
+    MacDisplayOutput.presentCompleted(status: .error, drawable: drawable) { true }
+    MacDisplayOutput.presentCompleted(status: .completed, drawable: drawable) { false }
+    XCTAssertEqual(drawable.presentCount, 0)
+    MacDisplayOutput.presentCompleted(status: .completed, drawable: drawable) { true }
+    XCTAssertEqual(drawable.presentCount, 1)
+    XCTAssertEqual(drawable.lastStatus, .completed)
   }
 }

@@ -317,21 +317,40 @@ public actor ReplicationLog {
 
   /// Reads the retained suffix strictly after `index`, in numeric order.
   public func entries(after index: Number = .zero) async throws -> [ReplicationEntry] {
-    let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    // Same-arity tuple keys are never prefixes of one another, so appending a
-    // zero byte starts immediately after the hypothetical entry at `index`
-    // while still ordering before every later entry. Compacted entries in
-    // front of it are never opened.
-    let start = try Self.entryKey(index) + [0]
-    let rows = try await database.scanKeys(from: start, to: DocumentCollection.upperBound(after: prefix))
-    return try rows.compactMap { row in
-      let tuple = try KeyDecoder.decodeTuple(row.key)
-      guard tuple.count == 3, case .number(let number) = tuple[2], number > index else { return nil }
-      guard case .document(let value) = try ValueCodec.decode(Data(row.value)) else {
-        throw KwiftDBError.corruptStorage("replication entry value is not a document")
-      }
-      return try Self.decodeEntry(index: number, value: .document(value))
-    }.sorted { $0.index < $1.index }
+    let (start, end) = try suffixRange(after: index)
+    let rows = try await database.scanKeys(from: start, to: end)
+    return try rows.compactMap { try Self.decodeEntryRow($0, after: index) }.sorted { $0.index < $1.index }
+  }
+
+  /// Reads the retained entries after `index` through `last`, in numeric order.
+  func entries(after index: Number, through last: Number) async throws -> [ReplicationEntry] {
+    guard last > index else { return [] }
+    let (start, _) = try suffixRange(after: index)
+    let end = try Self.entryKey(last) + [0]
+    let rows = try await database.scanKeys(from: start, to: end)
+    return try rows.compactMap { try Self.decodeEntryRow($0, after: index) }.sorted { $0.index < $1.index }
+  }
+
+  /// Reads the longest prefix of the retained suffix strictly after `index`
+  /// whose stored keys and values fit in `maximumBytes`.
+  ///
+  /// One entry larger than the budget is still returned whole: a log entry is
+  /// atomic, so splitting it would corrupt replication. The scan stops before
+  /// the first entry that does not fit rather than reading the unbounded tail.
+  func entries(after index: Number, maximumBytes: Int) async throws -> [ReplicationEntry] {
+    guard maximumBytes > 0 else { return [] }
+    let (start, end) = try suffixRange(after: index)
+    var entries: [ReplicationEntry] = []
+    var bytes = 0
+    try await database.scan(from: start, to: end) { row in
+      guard let entry = try Self.decodeEntryRow(row, after: index) else { return true }
+      let entryBytes = row.key.count + row.value.count
+      if !entries.isEmpty, bytes + entryBytes > maximumBytes { return false }
+      entries.append(entry)
+      bytes += entryBytes
+      return true
+    }
+    return entries
   }
 
   /// Removes the entry at `index` and every later entry after a conflict.
@@ -364,6 +383,26 @@ public actor ReplicationLog {
 
   /// Closes the replication log database.
   public func close() async throws { try await database.close() }
+
+  /// The ordered byte range holding entry records strictly after `index`.
+  private func suffixRange(after index: Number) throws -> (start: [UInt8], end: [UInt8]) {
+    let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
+    // Same-arity tuple keys are never prefixes of one another, so appending a
+    // zero byte starts immediately after the hypothetical entry at `index`
+    // while still ordering before every later entry. Compacted entries in
+    // front of it are never opened.
+    return (try Self.entryKey(index) + [0], try DocumentCollection.upperBound(after: prefix))
+  }
+
+  /// Decodes one row when it is a live log entry after `index`.
+  private static func decodeEntryRow(_ row: KeyValue, after index: Number) throws -> ReplicationEntry? {
+    let tuple = try KeyDecoder.decodeTuple(row.key)
+    guard tuple.count == 3, case .number(let number) = tuple[2], number > index else { return nil }
+    guard case .document(let value) = try ValueCodec.decode(Data(row.value)) else {
+      throw KwiftDBError.corruptStorage("replication entry value is not a document")
+    }
+    return try decodeEntry(index: number, value: .document(value))
+  }
 
   private func readValue(_ key: [UInt8]) async throws -> Value? {
     guard let data = try await database.readKey(key) else { return nil }

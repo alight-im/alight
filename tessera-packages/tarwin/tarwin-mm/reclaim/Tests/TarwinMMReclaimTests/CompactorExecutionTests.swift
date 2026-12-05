@@ -249,7 +249,8 @@ private func storeNoiseBlocks(
       Issue.record("unbalanced fixed-geometry population")
       return
     }
-    for reference in secondTargetRefs {
+    // Keep one occupant: already-empty shards are evacuation output, not targets.
+    for reference in secondTargetRefs.dropFirst() {
       if !segment.discard(reference) { Issue.record("discard fixed block") }
     }
     guard let firstFree = segment.shardFreeBytes(1),
@@ -267,8 +268,10 @@ private func storeNoiseBlocks(
 }
 
 /// Occupant-list capacity is as real as byte capacity: a full target list
-/// must not attract a move merely because its packed byte tail has room.
-@Test func bestFitCompactionTargetSkipsFullOccupantLists() {
+/// must not attract a move merely because its packed byte tail has room. An
+/// empty shard is not a target either because moving into it cannot increase
+/// the number of evacuated shards.
+@Test func bestFitCompactionTargetSkipsFullOccupantListsAndEmptyShards() {
   withMultiShardCompressedSegment(shardCount: 3, identity: 913) { segment in
     let frame = reclaimTestBuffer(4096, fill: 0x61)
     let references = storeNoiseBlocks(segment: &segment, frame: frame, count: 192)
@@ -281,12 +284,18 @@ private func storeNoiseBlocks(
       Issue.record("compressible population did not fill fixed occupant lists")
       return
     }
-    for reference in secondTargetRefs {
+    // Keep one occupant: already-empty shards are evacuation output, not targets.
+    for reference in secondTargetRefs.dropFirst() {
       if !segment.discard(reference) { Issue.record("discard fixed block") }
     }
     #expect(segment.shardOccupancyCount(1) == 64)
-    #expect(segment.shardOccupancyCount(2) == 0)
+    #expect(segment.shardOccupancyCount(2) == 1)
     #expect(pickCompactionTarget(segment: segment, victim: 0, blockBytes: 1) == 2)
+    if let lastSparseOccupant = secondTargetRefs.first, !segment.discard(lastSparseOccupant) {
+      Issue.record("discard sparse target occupant")
+    }
+    #expect(segment.shardOccupancyCount(2) == 0)
+    #expect(pickCompactionTarget(segment: segment, victim: 0, blockBytes: 1) == nil)
   }
 }
 
@@ -307,7 +316,8 @@ private func storeNoiseBlocks(
       Issue.record("unbalanced fixed-geometry population")
       return
     }
-    for reference in secondTargetRefs {
+    // Keep one occupant: already-empty shards are evacuation output, not targets.
+    for reference in secondTargetRefs.dropFirst() {
       if !segment.discard(reference) { Issue.record("discard fixed block") }
     }
     let packedMoves = firstFree / Int(storedBytes)
@@ -410,8 +420,9 @@ private func storeNoiseBlocks(
 
 
 /// Leave exactly two occupants in shard zero, keep shard one heavily occupied
-/// and make shard two empty target capacity. The shape makes shard zero the
-/// only honest evacuation victim while movement always has somewhere to go.
+/// and leave shard two empty for later placement evidence. The shape makes
+/// shard zero the only honest evacuation victim while movement always has an
+/// occupied destination in shard one.
 private func fragmentShardZeroForEvacuation(
   segment: inout CompressedSegment, references: [CompressedPage]
 ) -> [CompressedPage] {
@@ -434,6 +445,11 @@ private func fragmentShardZeroForEvacuation(
       return []
     }
     victimOccupants.append(reference)
+  }
+  // Shard one remains heavily occupied, but leaves room for both victim
+  // blocks because empty shard two is evidence capacity rather than a target.
+  for reference in shardOneOccupants.dropFirst(2).prefix(2) {
+    if !segment.discard(reference) { Issue.record("discard target-headroom occupant") }
   }
   guard let victimUsed = segment.shardUsedBytes(0), victimUsed <= 2048 else {
     Issue.record("fragmented shard zero is not evacuation eligible")

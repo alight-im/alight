@@ -58,6 +58,10 @@ public enum ReplicationTuning {
   /// pair alone is larger. The piece format counts pairs in its offset; this
   /// byte budget bounds the wire frame and scan memory instead.
   static let snapshotChunkBytes = 256 * 1_024
+  /// Largest stored key-plus-value content one append carries, unless one
+  /// entry alone is larger. Entries are atomic, so the budget bounds the frame
+  /// without splitting an indivisible batch.
+  static let appendChunkBytes = 256 * 1_024
 }
 
 /// A single-member and Raft-style multi-member replication engine.
@@ -415,7 +419,15 @@ public actor ReplicationNode {
     if success {
       if last > (matchIndex[sender] ?? .zero) { matchIndex[sender] = last }
       nextIndex[sender] = try Self.incremented(last)
+      let committedBefore = commitIndex
       try await advanceCommitIndex()
+      // A byte-bounded append can be only the first piece of a long suffix.
+      // Chain the next piece from the acknowledgement instead of waiting for
+      // the next heartbeat; when commit advanced, `advanceCommitIndex` already
+      // queued that piece with the newer commit index.
+      if commitIndex == committedBefore, let next = nextIndex[sender], next <= lastIndex {
+        try await sendAppend(to: sender, at: date)
+      }
     } else {
       // The rejected append's previous entry conflicts, so the retry must
       // start strictly before it. The follower's `last` alone is not enough:
@@ -517,7 +529,7 @@ public actor ReplicationNode {
     }
     let previousIndex = try Self.decremented(next)
     let previousTerm = try await term(at: previousIndex)
-    let entries = try await log.entries(after: previousIndex)
+    let entries = try await log.entries(after: previousIndex, maximumBytes: ReplicationTuning.appendChunkBytes)
     let live = members.filter { isLive($0.id, at: date) }.map(\.id)
     outgoing.append(PeerMessage(member: member, message: .append(
       term: term, leader: group.me, previousIndex: previousIndex, previousTerm: previousTerm,
@@ -571,13 +583,17 @@ public actor ReplicationNode {
   private func advanceCommitIndex() async throws {
     let start = try Self.incremented(commitIndex)
     if start > lastIndex { return }
+    let acknowledged = members.map { member in
+      member.id == group.me ? lastIndex : (matchIndex[member.id] ?? .zero)
+    }.sorted(by: >)
+    let majorityIndex = acknowledged[majority - 1]
+    if majorityIndex <= commitIndex { return }
     var candidate = commitIndex
-    for value in try await log.entries(after: commitIndex) {
-      let acknowledgements = members.reduce(into: 0) { count, member in
-        let index = member.id == group.me ? lastIndex : (matchIndex[member.id] ?? .zero)
-        if index >= value.index { count += 1 }
-      }
-      if acknowledgements >= majority, value.term == term { candidate = value.index }
+    // Every index through the majority-th highest acknowledgement necessarily
+    // has a majority, and no later index can have one. Reading only that
+    // prefix keeps a long replication tail out of every acknowledgement round.
+    for value in try await log.entries(after: commitIndex, through: majorityIndex) where value.term == term {
+      candidate = value.index
     }
     if candidate > commitIndex {
       commitIndex = candidate
