@@ -49,8 +49,12 @@ On successful admission, do not write the source again until its entry in
 a `.failed` receipt is terminal and the import must be retired. Use
 `retireSurface(_:)` to stop new copies, retrying after collection if one is
 outstanding. Retiring does not wait for presentation of the private output copy.
-Imports share the output's generation and presentation rules, but do not expose
-guest hit targets or mix with guest placements in a single composition.
+An empty imported placement list is a valid opaque black frame, matching an
+empty guest composition. A live private output backing handed to the display
+transport is refused as an import source rather than allowing scanout backing
+to alias a later copy target. Imports share the output's generation and
+presentation rules, but do not expose guest hit targets or mix with guest
+placements in a single composition.
 
 Open the host service slots via `HostedGraphicsDeviceProvider.Kind` in the
 hosted kernel's `HostDeviceRegistry` (`gpu` and `display`). The binding can

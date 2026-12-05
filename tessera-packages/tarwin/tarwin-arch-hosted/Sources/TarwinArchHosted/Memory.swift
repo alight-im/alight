@@ -40,6 +40,13 @@ public enum HostMemoryCapture: Sendable {
   case shared, copy
 }
 
+/// The user-visible state of a purgeable memory object. Setting `.empty`
+/// discards the object's contents at once; a later query or state change
+/// reporting `.empty` means they did not survive reclamation.
+public enum HostMemoryPurgeState: Int32, Sendable {
+  case nonvolatile = 0, volatile = 1, empty = 2
+}
+
 private func hostMemoryPageBytes() -> UInt64 {
   let value = sysconf(Int32(_SC_PAGESIZE))
   return UInt64(value > 0 ? value : 4096)
@@ -85,15 +92,18 @@ public struct HostMemory: ~Copyable, Sendable {
   }
 
   /// Creates an anonymous memory object whose maximum access is `access`.
+  /// With `purgeable`, XNU may discard the object's volatile pages under
+  /// pressure and every mapping of it can drive that state.
   public static func anonymous(
-    bytes: UInt64, maximumAccess access: HostMemoryAccess = [.read, .write]
+    bytes: UInt64, maximumAccess access: HostMemoryAccess = [.read, .write],
+    purgeable: Bool = false
   ) throws -> HostMemory {
     guard validMemoryRange(address: 0, bytes: bytes, requireAddressAlignment: false),
       access.isValid, !access.isEmpty, bytes <= UInt64(Int.max)
     else { throw HostError("memory entry size", code: KERN_INVALID_ARGUMENT) }
     var size = mach_vm_size_t(bytes)
     var entry: mach_port_t = 0
-    let permission = MAP_MEM_NAMED_CREATE | access.vmProtection
+    let permission = MAP_MEM_NAMED_CREATE | (purgeable ? MAP_MEM_PURGABLE : 0) | access.vmProtection
     let result = mach_make_memory_entry_64(mach_task_self_, &size, 0, permission, &entry, 0)
     guard result == KERN_SUCCESS else { throw HostError("mach_make_memory_entry_64", code: result) }
     guard entry != 0, UInt64(size) == bytes else {
@@ -263,6 +273,33 @@ public struct HostMemoryMapping: ~Copyable, Sendable {
     UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer(bitPattern: UInt(address)), count: Int(bytes))
   }
 
+  /// The purgeable state of the memory object this mapping reaches. The
+  /// state belongs to the object, not to this mapping alone.
+  public borrowing func purgeState() throws -> HostMemoryPurgeState {
+    try purgeControl(VM_PURGABLE_GET_STATE, state: 0)
+  }
+
+  /// Sets the memory object's purgeable state and returns its previous
+  /// state, exactly as XNU reports it. Setting `.empty` is the deterministic
+  /// discard: bytes already thrown away or discarded by that transition read
+  /// as zero. A previous state of `.empty` is the memory-loss report.
+  @discardableResult
+  public borrowing func setPurgeState(_ state: HostMemoryPurgeState) throws -> HostMemoryPurgeState {
+    try purgeControl(VM_PURGABLE_SET_STATE, state: state.rawValue)
+  }
+
+  private borrowing func purgeControl(
+    _ operation: vm_purgable_t, state: Int32
+  ) throws -> HostMemoryPurgeState {
+    var state = state
+    let result = mach_vm_purgable_control(mach_task_self_, address, operation, &state)
+    guard result == KERN_SUCCESS else { throw HostError("memory purge control", code: result) }
+    guard let parsed = HostMemoryPurgeState(rawValue: state & VM_PURGABLE_STATE_MASK) else {
+      throw HostError("memory purge state", code: KERN_FAILURE)
+    }
+    return parsed
+  }
+
   /// Changes the whole mapping's current protection within the memory
   /// object's maximum access.
   public borrowing func protect(_ access: HostMemoryAccess) throws {
@@ -318,6 +355,12 @@ public enum HostMemoryCapture: Sendable {
   case shared, copy
 }
 
+/// The user-visible state of a purgeable memory object. Mach purgeable
+/// objects do not exist on Linux; control fails closed there.
+public enum HostMemoryPurgeState: Int32, Sendable {
+  case nonvolatile = 0, volatile = 1, empty = 2
+}
+
 /// Mach memory entries are not portable kernel authority on Linux.
 public struct HostMemory: ~Copyable, Sendable {
   public let rawName: UInt32
@@ -329,7 +372,8 @@ public struct HostMemory: ~Copyable, Sendable {
   }
 
   public static func anonymous(
-    bytes: UInt64, maximumAccess access: HostMemoryAccess = [.read, .write]
+    bytes: UInt64, maximumAccess access: HostMemoryAccess = [.read, .write],
+    purgeable: Bool = false
   ) throws -> HostMemory {
     throw HostError("memory entry unsupported", code: ENOSYS)
   }
@@ -373,6 +417,12 @@ public struct HostMemoryMapping: ~Copyable, Sendable {
   public let bytes: UInt64
   public let maximumAccess: HostMemoryAccess
   public var buffer: UnsafeMutableRawBufferPointer { UnsafeMutableRawBufferPointer(start: nil, count: 0) }
+  public borrowing func purgeState() throws -> HostMemoryPurgeState {
+    throw HostError("memory purge state unsupported", code: ENOSYS)
+  }
+  public borrowing func setPurgeState(_ state: HostMemoryPurgeState) throws -> HostMemoryPurgeState {
+    throw HostError("memory purge control unsupported", code: ENOSYS)
+  }
   public borrowing func protect(_ access: HostMemoryAccess) throws {
     throw HostError("memory protect unsupported", code: ENOSYS)
   }

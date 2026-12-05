@@ -65,8 +65,13 @@ Day-to-day binaries do not come from tagged releases: every push to the
 mirror already builds the registered packages' executable products
 release-mode in `ci.yml`'s `binaries-linux` jobs and uploads them as Actions
 artifacts, so the latest Linux binaries always sit on the newest main run.
-Mirror CI is deliberately Linux-only; macOS builds are the release
-workflow's job.
+Linux artifacts cover both x86_64 and aarch64. Mirror CI is deliberately
+Linux-only; macOS arm64 builds are the release workflow's job.
+
+Push CI is incremental, but the same workflow also runs weekly on a schedule
+with no event base. Detection then treats every package as dirty, giving the
+full Linux matrix a standing verdict on environmental drift — toolchain,
+runner-image and dependency-host changes — outside any individual push.
 
 The open-source mirror publishes binary releases only through the manual
 `.github/workflows/release.yml` workflow. The person running it supplies a
