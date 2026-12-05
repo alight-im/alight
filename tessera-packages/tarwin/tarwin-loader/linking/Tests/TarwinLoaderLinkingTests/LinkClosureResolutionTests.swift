@@ -753,4 +753,156 @@ final class LinkClosureResolutionTests: XCTestCase {
     }
     XCTAssertEqual(lists[0], [0x4000_0000 + object])
   }
+
+  func testResolutionAndRollbackCostDoesNotGrowWithRepeatedCycles() {
+    // A dependency chain of frameworks, each importing the object of the one
+    // before it, the root importing the chain's end. Repeated resolution of
+    // the whole closure against one module table, rolled back completely
+    // after every round, must keep resolving exactly and must not cost more
+    // in later rounds: a binding left behind would surface as a duplicate,
+    // and degraded table or resolution state would surface as growth.
+    let frameworkCount = 16
+    func frameworkName(_ index: Int) -> String {
+      "f" + (index < 10 ? "0\(index)" : "\(index)")
+    }
+    var pinnedImages: [(image: PinnedClosureImage, name: String)] = []
+    pinnedImages.append(
+      (PinnedClosureImage(
+        fixture: ClosureFixture(
+          imports: [
+            (ClosureFixture.importSlot(0), frameworkName(frameworkCount - 1), "object")
+          ]),
+        reservationBytes: reservationBytes), ""))
+    for index in 0..<frameworkCount {
+      let imports: [(slot: UInt64, module: String, symbol: String)] = index == 0
+        ? []
+        : [(ClosureFixture.importSlot(0), frameworkName(index - 1), "object")]
+      pinnedImages.append(
+        (PinnedClosureImage(
+          fixture: ClosureFixture(imports: imports, exports: ["object"]),
+          reservationBytes: reservationBytes), frameworkName(index)))
+    }
+    for element in pinnedImages {
+      guard element.image.validated != nil else {
+        XCTFail("fixtures do not validate")
+        return
+      }
+    }
+    // Pinned module-name bytes for the whole test: the table records them by
+    // reference across every resolve/withdraw cycle.
+    let pinnedNames = pinnedImages.map { element -> UnsafeMutableRawBufferPointer in
+      let copy = UnsafeMutableBufferPointer<UInt8>.allocate(
+        capacity: max(element.name.utf8.count, 1))
+      copy.initialize(repeating: 0)
+      for (at, byte) in element.name.utf8.enumerated() { copy[at] = byte }
+      return UnsafeMutableRawBufferPointer(copy)
+    }
+    defer { for name in pinnedNames { name.deallocate() } }
+    let count = pinnedImages.count
+    let placeholder = LinkClosureImage(
+      validated: pinnedImages[0].image.validated!,
+      name: UnsafeRawBufferPointer(start: nil, count: 0), exports: nil, base: 0)
+    let imageStorage = UnsafeMutableBufferPointer<LinkClosureImage>.allocate(capacity: count)
+    imageStorage.initialize(repeating: placeholder)
+    defer { imageStorage.deallocate() }
+    for index in 0..<count {
+      let element = pinnedImages[index]
+      imageStorage[index] = LinkClosureImage(
+        validated: element.image.validated!,
+        name: UnsafeRawBufferPointer(
+          start: pinnedNames[index].baseAddress, count: element.name.utf8.count),
+        exports: element.image.exports, base: 0x4000_0000 + UInt64(index) * 0x1_0000)
+    }
+    // Dependency order: the chain in order, the root last. Image zero is the
+    // empty-named root; framework `index` sits at image index `index + 1`.
+    var stepValues = (0..<frameworkCount).map {
+      LoaderImageLoadStep(image: UInt32($0 + 1), reuseExisting: false)
+    }
+    stepValues.append(LoaderImageLoadStep(image: 0, reuseExisting: false))
+    let stepStorage = UnsafeMutableBufferPointer<LoaderImageLoadStep>.allocate(capacity: count)
+    stepStorage.initialize(repeating: LoaderImageLoadStep(image: 0, reuseExisting: false))
+    defer { stepStorage.deallocate() }
+    for index in 0..<count { stepStorage[index] = stepValues[index] }
+
+    // Flat import-address storage: every image of the chain and the root
+    // import exactly one object except the chain's first framework.
+    var importTotal = 0
+    var startValues = [UInt64](repeating: 0, count: count + 1)
+    for index in 0..<count {
+      let imports = index == 1 ? 0 : 1
+      importTotal += imports
+      startValues[index + 1] = UInt64(importTotal)
+    }
+    let startStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count + 1)
+    startStorage.initialize(repeating: 0)
+    defer { startStorage.deallocate() }
+    for index in 0...count { startStorage[index] = startValues[index] }
+    let wordStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: max(importTotal, 1))
+    wordStorage.initialize(repeating: 0)
+    defer { wordStorage.deallocate() }
+    let handleStorage = UnsafeMutableBufferPointer<ImageModuleHandle?>.allocate(capacity: count)
+    handleStorage.initialize(repeating: nil)
+    defer { handleStorage.deallocate() }
+    let markStorage = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: count)
+    markStorage.initialize(repeating: 0)
+    defer { markStorage.deallocate() }
+
+    let moduleRecords = UnsafeMutableBufferPointer<ImageModuleRecord>.allocate(
+      capacity: count + 2)
+    moduleRecords.initialize(repeating: ImageModuleRecord())
+    defer { moduleRecords.deallocate() }
+    var table = ImageModuleTable(records: moduleRecords)
+
+    func cycle() -> Bool {
+      let result = resolveLinkClosure(
+        images: UnsafeBufferPointer(imageStorage),
+        order: UnsafeBufferPointer(stepStorage),
+        addresses: LinkClosureImportAddresses(
+          words: wordStorage, starts: UnsafeBufferPointer(startStorage)),
+        handles: handleStorage, orderMarks: markStorage, modules: &table)
+      guard result == .resolved else { return false }
+      withdrawLinkClosureBindings(
+        handles: handleStorage, order: UnsafeBufferPointer(stepStorage), modules: &table)
+      return true
+    }
+    // The first cycle's binding is exact before any repetition: the root's
+    // one import word is the chain end's object at that framework's base,
+    // and rollback leaves no module behind.
+    guard cycle() else {
+      XCTFail("a dependency-chained closure did not resolve")
+      return
+    }
+    XCTAssertEqual(table.count, 0)
+    let lastBase = 0x4000_0000 + UInt64(frameworkCount) * 0x1_0000
+    guard let object = pinnedImages[frameworkCount].image.fixture.objects["object"] else {
+      XCTFail("chain end fixture has no object")
+      return
+    }
+    let check = resolveLinkClosure(
+      images: UnsafeBufferPointer(imageStorage),
+      order: UnsafeBufferPointer(stepStorage),
+      addresses: LinkClosureImportAddresses(
+        words: wordStorage, starts: UnsafeBufferPointer(startStorage)),
+      handles: handleStorage, orderMarks: markStorage, modules: &table)
+    XCTAssertEqual(check, .resolved)
+    XCTAssertEqual(wordStorage[0], lastBase + object)
+    withdrawLinkClosureBindings(
+      handles: handleStorage, order: UnsafeBufferPointer(stepStorage), modules: &table)
+    XCTAssertEqual(table.count, 0)
+    func round(_ repetitions: Int) -> Duration {
+      ContinuousClock().measure {
+        for _ in 0..<repetitions {
+          guard cycle() else {
+            XCTFail("a repeated resolution cycle did not resolve exactly")
+            return
+          }
+        }
+      }
+    }
+    let early = round(30)
+    for _ in 0..<8 { _ = round(30) }
+    let late = round(30)
+    XCTAssertEqual(table.count, 0)
+    XCTAssertLessThan(late, early * 4 + .milliseconds(50))
+  }
 }

@@ -50,14 +50,19 @@ let package = Package(
     .executableTarget(
       name: "tarwin-image-compose",
       dependencies: [
-        "TarwinImage", "TarwinImageLink",
+        "TarwinImage", "TarwinImageHost", "TarwinImageLink",
         .product(name: "TarbootSet", package: "tarboot"),
       ]),
-    // Hosted artifact-file access shared by the signing and verification
-    // commands. The proof libraries stay independent of file-system IO.
+    // Hosted artifact-file access shared by the signing, composition and
+    // verification commands. The proof libraries stay independent of
+    // file-system IO; this target is the file boundary over them.
     .target(
       name: "TarwinImageHost",
-      dependencies: [.product(name: "KCore", package: "kcore")]),
+      dependencies: [
+        "TarwinImage", "TarwinImageLink",
+        .product(name: "KCore", package: "kcore"),
+        .product(name: "TarbootSet", package: "tarboot"),
+      ]),
     // Hosted verifier command implementation, separated from process entry so
     // release fixtures exercise the exact command behavior in tests.
     .target(

@@ -80,6 +80,11 @@ public struct PciFunctionEvidence: Equatable {
   /// offset and PME states. Nil means the capability list or version was
   /// malformed; `powerStates` then fails closed to D0 rather than guessing.
   public let powerFacts: PciPowerFacts?
+  /// Function-level reset evidence decoded during enumeration. The
+  /// exclusive-bus bit is topology composition and is always clear in this
+  /// per-function probe; `MachineInventory.pciResetRoutes` publishes the
+  /// complete routes.
+  public let resetRoutes: PciResetRoutes?
   /// The function can signal PME from some state.
   public let wakeCapable: Bool
   /// The ACS capability register, nil when the function has none.
@@ -107,7 +112,8 @@ public struct PciFunctionEvidence: Equatable {
     function: PciFunction, segment: UInt16, subsystem: UInt32 = 0, isBridge: Bool = false,
     secondaryBus: UInt8? = nil, portType: PciPortType, bars: [PciMemoryBar] = [],
     interruptPin: UInt8 = 0, powerStates: UInt8 = DevicePowerState.d0.bit,
-    powerFacts: PciPowerFacts? = nil, wakeCapable: Bool = false, acsCapability: UInt16? = nil,
+    powerFacts: PciPowerFacts? = nil, resetRoutes: PciResetRoutes? = nil,
+    wakeCapable: Bool = false, acsCapability: UInt16? = nil,
     acsControl: UInt16 = 0,
     securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList(),
     svaFacts: PciSvaConfigurationFacts? = nil,
@@ -124,6 +130,7 @@ public struct PciFunctionEvidence: Equatable {
     self.interruptPin = interruptPin
     self.powerStates = powerStates
     self.powerFacts = powerFacts
+    self.resetRoutes = resetRoutes
     self.wakeCapable = wakeCapable
     self.acsCapability = acsCapability
     self.acsControl = acsControl
@@ -231,6 +238,10 @@ public func probePciFunction<A: PciEnumerationAccess>(
   }
   let powerStates = powerFacts?.busSupported ?? DevicePowerState.d0.bit
   let wake = powerFacts.map { $0.pmeSupport != 0 } ?? false
+  let resetRoutes = PciResetRoutes.discover(exclusiveBus: false) { offset in
+    let word = read(&access, offset)
+    return word == 0xffff_ffff ? nil : word
+  }
   var portType = PciPortType.conventional
   var hotplugSlotFacts: PciHotPlugSlotFacts?
   if status & 0x10 != 0, status != 0xffff {
@@ -319,7 +330,7 @@ public func probePciFunction<A: PciEnumerationAccess>(
   return PciFunctionEvidence(
     function: function, segment: segment, subsystem: subsystem, isBridge: header == 1,
     secondaryBus: secondary, portType: portType, bars: bars, interruptPin: pin,
-    powerStates: powerStates, powerFacts: powerFacts, wakeCapable: wake,
+    powerStates: powerStates, powerFacts: powerFacts, resetRoutes: resetRoutes, wakeCapable: wake,
     acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security,
     svaFacts: svaFacts, svaDiscoveryRejection: svaRejection,
     hotplugSlotFacts: hotplugSlotFacts)
@@ -407,4 +418,52 @@ public func pciIsolationGroups(
     if let x = byRequester[a], let y = byRequester[b] { union(x, y) }
   }
   return (0..<functions.count).map { find($0) }
+}
+
+/// Whether a secondary-bus reset of the bridge directly above each function
+/// disturbs only functions of that function's own IOMMU group. `groups` is
+/// the answer of `pciIsolationGroups` for the same walk. The computation is
+/// one bottom-up pass over the parent tree: a bridge remembers whether every
+/// function below it has one group, and the function admits the bus route
+/// only when that uniform group is its own.
+func pciResetExclusiveBuses(
+  _ functions: [PciFunctionEvidence], groups: [Int]
+) -> [Bool] {
+  guard functions.count == groups.count, !functions.isEmpty else { return [] }
+  var children = [[Int]](repeating: [], count: functions.count)
+  for (index, evidence) in functions.enumerated() {
+    let parent = evidence.function.parent
+    if parent >= 0, parent < index { children[parent].append(index) }
+  }
+
+  var descendantGroup = [Int?](repeating: nil, count: functions.count)
+  var descendantMixed = [Bool](repeating: false, count: functions.count)
+  func include(_ candidate: Int, into group: inout Int?, mixed: inout Bool) {
+    if let existing = group {
+      if existing != candidate { mixed = true }
+    } else {
+      group = candidate
+    }
+  }
+  for index in stride(from: functions.count - 1, through: 0, by: -1) {
+    var group: Int?
+    var mixed = false
+    for child in children[index] {
+      include(groups[child], into: &group, mixed: &mixed)
+      if descendantMixed[child] {
+        mixed = true
+      } else if let nested = descendantGroup[child] {
+        include(nested, into: &group, mixed: &mixed)
+      }
+    }
+    descendantGroup[index] = group
+    descendantMixed[index] = mixed
+  }
+
+  return functions.enumerated().map { index, evidence in
+    let parent = evidence.function.parent
+    guard parent >= 0, parent < index, functions[parent].isBridge, !descendantMixed[parent]
+    else { return false }
+    return descendantGroup[parent] == groups[index]
+  }
 }

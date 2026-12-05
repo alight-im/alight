@@ -154,6 +154,8 @@ case .refused(let refusal):
   case .systemImage: stop(1, "\(systemPath) holds no published system snapshot")
   case .base(let index):
     stop(1, "\(bases[index]) is not a volume the system image extends")
+  case .deltaBaseLimit:
+    stop(1, "choose at most \(TrainWindow.capacity) delta base volumes")
   case .bootSet(let slot):
     stop(1, "a device would refuse the boot set for slot \(slot == .a ? "A" : "B")")
   case .kernelImage(let slot):
