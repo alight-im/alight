@@ -85,12 +85,10 @@ final class RunnerTests: XCTestCase {
       XCTFail("the child report did not parse")
       return
     }
-    XCTAssertEqual(
-      (
-        parsed.outcome.status, parsed.outcome.summary, parsed.outcome.rows,
-        parsed.durationMicroseconds
-      ),
-      (.pass, "summary with\nnewline", rows, 987))
+    XCTAssertEqual(parsed.outcome.status, .pass)
+    XCTAssertEqual(parsed.outcome.summary, "summary with\nnewline")
+    XCTAssertEqual(parsed.outcome.rows, rows)
+    XCTAssertEqual(parsed.durationMicroseconds, 987)
   }
 
   func testMalformedChildReportIsRefused() {
