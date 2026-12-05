@@ -674,6 +674,21 @@ func memoryByteWritten(
   return ok
 }
 
+/// The MemoryInfo v1 record of one object through the generic `Object.info`
+/// call, or nil when the call does not produce exactly that record.
+func memoryInformation(_ kernel: inout Kernel, _ memory: Handle) -> MemoryInfo? {
+  var storage = InlineArray<48, UInt8>(repeating: 0)
+  var result: MemoryInfo? = nil
+  withUnsafeMutableBytes(of: &storage) { bytes in
+    guard let written = try? kernel.objectInfo(
+      memory, topic: MemoryInfo.topic, version: 1, out: bytes),
+      written == UInt64(bytes.count)
+    else { return }
+    result = MemoryInfo(wire: UnsafeRawBufferPointer(bytes))
+  }
+  return result
+}
+
 /// Section 31 "Memory": memory objects over the kernel's pool. Creation,
 /// the zero fill, writes and reads across a page boundary, range and size
 /// refusals, resize, shared and copy-on-write slices, locking, and rights
@@ -692,6 +707,24 @@ func memoryChecks(_ kernel: inout Kernel, kernelAddress: UInt64) -> UInt64 {
     for byte in bytes where byte != 0 { readsZero = false }
   }
   guard readsZero else { return 101 }
+  // The object owner's MemoryInfo answers through generic Object.info: its
+  // size, options, nonzero identity and lack of a parent are exact. The
+  // driver-only cache operation and contiguous allocation are refused for
+  // this unentitled process, and an unknown option is invalid.
+  guard let parentInformation = memoryInformation(&kernel, memory),
+    parentInformation.size == 8192, parentInformation.options == .resizable,
+    parentInformation.objectId != 0, parentInformation.parentId == 0
+  else { return 121 }
+  guard refusal({ () throws(TesseraError) in
+    try kernel.memorySetCachePolicy(memory, policy: .writeCombining)
+  }) == .notEntitled,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.memoryCreate(size: 4096, options: .contiguous)
+    }) == .notEntitled,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.memoryCreate(size: 4096, options: MemoryOptions(rawValue: 1 << 5))
+    }) == .invalidArgument
+  else { return 122 }
   // Written bytes come back exactly, across the page boundary, and the
   // pages neither side of the written seam keep their zeros.
   var pattern = InlineArray<64, UInt8>(repeating: 0)
@@ -761,6 +794,10 @@ func memoryChecks(_ kernel: inout Kernel, kernelAddress: UInt64) -> UInt64 {
   // above is the parent's byte at 8160, the slice's at 4064.
   guard let shared = try? kernel.memorySlice(memory, offset: 4096, length: 4096, options: .shared)
   else { return 107 }
+  guard let sharedInformation = memoryInformation(&kernel, shared),
+    sharedInformation.size == 4096, sharedInformation.parentId == parentInformation.objectId,
+    sharedInformation.objectId != parentInformation.objectId
+  else { return 123 }
   guard memoryByte(&kernel, shared, 4064) == UInt8(truncatingIfNeeded: 3) else { return 108 }
   // Write through the slice, read back through the parent.
   guard memoryByteWritten(&kernel, shared, 0, 0x5a),

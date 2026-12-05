@@ -94,6 +94,43 @@ final class VirtFaultDirectorTests: XCTestCase {
     return share
   }
 
+  /// Find CPU consumers landing in the test consumer's fixed hash bucket at
+  /// the given share-table capacity. The search uses the index's observable
+  /// chain length rather than duplicating its hash function.
+  private func collidingCPUConsumers(capacity: Int, count: Int) -> [VirtConsumer] {
+    var records = [VirtShareRecord](repeating: VirtShareRecord(), count: capacity)
+    var state = VirtShareIndexState()
+    var found: [VirtConsumer] = []
+    records.withUnsafeMutableBufferPointer { buffer in
+      let index = VirtShareIndex(records: buffer, state: &state)
+      guard index.insert(
+        backingID, consumer: consumer, virtualAddress: 0x1000,
+        write: false, execute: false) != nil
+      else { return }
+      var serial: UInt64 = 10
+      var virtualAddress: UInt64 = 0x2000
+      while found.count < count && serial < 100_000 {
+        if serial != consumer.addressSpace {
+          let candidate = VirtConsumer.cpu(addressSpace: serial)
+          let before = index.consumerChainProbeCount(consumer)
+          if let handle = index.insert(
+            backingID, consumer: candidate, virtualAddress: virtualAddress,
+            write: false, execute: false)
+          {
+            if index.consumerChainProbeCount(consumer) == before + 1 {
+              found.append(candidate)
+            } else {
+              _ = index.remove(handle)
+            }
+          }
+        }
+        serial += 1
+        virtualAddress += 0x1000
+      }
+    }
+    return found
+  }
+
   func testCopyOnWriteFaultRevokesEveryConsumerBeforeCopyAndPublishesPrivateFrame() {
     withDirector { director in
       let device = VirtConsumer.deviceTranslatedAccess(device: 3, pasid: 7, addressSpace: 9)
@@ -879,4 +916,43 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertNil(director.handoffs.snapshot(of: copiedID))
     }
   }
+
+  func testDropConsumerIsOneExactChainPassUnderCollisionFanout() {
+    let targetCount = 32
+    let foreignCount = 64
+    let capacity = targetCount + foreignCount
+    withDirector(shareCapacity: capacity) { director in
+      for index in 0..<targetCount {
+        _ = admit(
+          director, kind: .resident, virtualAddress: UInt64(0x10_000 + index * 0x1000),
+          write: index == 0)
+      }
+      let foreign = collidingCPUConsumers(capacity: capacity, count: foreignCount)
+      XCTAssertEqual(foreign.count, foreignCount)
+      for (index, foreignConsumer) in foreign.enumerated() {
+        _ = admit(
+          director, kind: .resident, consumer: foreignConsumer,
+          virtualAddress: UInt64(0x200_000 + index * 0x1000), write: false)
+      }
+
+      // Every foreign consumer was chosen in the target's hash bucket and
+      // inserted after the target's translations, so the exact chain is a
+      // foreign prefix followed by every target relation. Repeating head
+      // scans would multiply that prefix by every target removed; correct
+      // teardown pays the chain once.
+      let chainNodes = director.shares.consumerChainProbeCount(consumer)
+      XCTAssertEqual(chainNodes, targetCount + foreignCount)
+      XCTAssertEqual(director.dropConsumer(consumer), targetCount)
+      XCTAssertEqual(director.consumerTeardownProbeCount(), chainNodes)
+      XCTAssertEqual(director.shares.activeCount(), foreignCount)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, foreignCount)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
+      if let firstForeign = foreign.first {
+        XCTAssertNotNil(
+          director.shares.lookup(
+            backingID, consumer: firstForeign, virtualAddress: 0x200_000))
+      }
+    }
+  }
+
 }

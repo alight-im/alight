@@ -119,16 +119,26 @@ or renamed it, or the mirror export itself is inconsistent. That push must
 not pass green through the omission of its broken dependents, so detection
 fails the run and names the package and the missing dependency instead. The
 allow list rather than the push diff is the oracle, so the verdict holds on
-the everything-dirty fallback paths where no diff exists.
+every everything-dirty fallback, whatever its cause. One fallback is
+deliberate even when a diff exists: a push that deletes or renames any
+`Package.swift` removes the current-checkout graph node that would map the
+deletion back to its package and reverse-close over the dependents the removal
+may have broken, so detection treats every covered package as dirty rather than
+risking a green run that exercises none of them.
 
 Matrix filtering also fails closed rather than converting automation defects
 into no-work passes. A missing detector output or malformed matrix entry
 fails the run; in particular the `tests` boolean is required so a build
 cannot silently lose its test step. A matrix package whose own manifest is
 absent is a detection or export failure even when that package sits outside
-the mirror boundary. Duplicate Linux artifact names and a product set wider
-than the workflow's explicit upload fanout are refused before one binary can
-overwrite another or a product can be built with no artifact upload.
+the mirror boundary. An unsupported Linux runner/architecture pair, a cache
+slug shared by two packages or a release-product name outside the artifact
+and shell-word contract is refused before a leg can strand in a runner queue,
+one package's incremental objects can be restored into another or a product
+can break artifact and file naming. Duplicate Linux artifact names and a
+product set wider than the workflow's explicit upload fanout are refused
+before one binary can overwrite another or a product can be built with no
+artifact upload.
 
 The dependency boundary currently keeps Cairn out of the Linux build and
 binary-artifact matrices even though its source is published, and the

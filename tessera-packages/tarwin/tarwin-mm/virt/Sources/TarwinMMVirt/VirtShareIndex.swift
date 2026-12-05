@@ -50,6 +50,10 @@ public struct VirtShareIndexState {
   /// collection. This is diagnostic scale evidence for bounded collection;
   /// completion proofs must not move this counter.
   public fileprivate(set) var lastRevocationTargetProbeCount = 0
+  /// Consumer-chain nodes inspected by the most recent scoped removal. This
+  /// is diagnostic scale evidence that wholesale teardown is one exact-chain
+  /// pass rather than a repeated head scan.
+  public fileprivate(set) var lastConsumerRemovalProbeCount = 0
   public init() {}
 }
 
@@ -499,9 +503,9 @@ public struct VirtShareIndex: ~Copyable {
   }
 
   /// Remove and return one live relation of a consumer, or nil when none is
-  /// left. Wholesale teardown repeats this exact-chain operation and can
-  /// unpublish backing once per returned entry, which a count-only bulk
-  /// removal could not do safely.
+  /// left. This is one exact-chain removal. Wholesale teardown uses the
+  /// visiting `removeAll` form instead: repeating this head scan for every
+  /// target would multiply unrelated collision fan-out by the target count.
   public borrowing func removeFirst(consumer: VirtConsumer) -> VirtShareEntry? {
     guard let bucket = consumerBucket(consumer) else { return nil }
     var slot = records[bucket].consumerBucketHead
@@ -531,6 +535,7 @@ public struct VirtShareIndex: ~Copyable {
     consumer: VirtConsumer, virtualBase: UInt64, virtualSize: UInt64,
     scope: VirtRevocationScope, _ visit: (VirtShareEntry) -> Void
   ) -> Int {
+    state.pointee.lastConsumerRemovalProbeCount = 0
     guard scope != .none, virtualSize != 0,
       virtualBase <= UInt64.max - virtualSize,
       let bucket = consumerBucket(consumer)
@@ -564,14 +569,21 @@ public struct VirtShareIndex: ~Copyable {
       }
       slot = next
     }
+    state.pointee.lastConsumerRemovalProbeCount = seen
     return count
   }
 
+  /// Consumer-chain nodes inspected by the most recent scoped removal. A
+  /// wholesale teardown is asymptotically exact when this is one chain pass:
+  /// target removals plus at most the bucket's collision fan-out, never that
+  /// fan-out multiplied by the number of removed translations.
+  public borrowing func consumerRemovalProbeCount() -> Int {
+    state.pointee.lastConsumerRemovalProbeCount
+  }
+
   /// Remove every relation of a consumer whose translations have already
-  /// been invalidated wholesale. Returns the entries removed; callers that
-  /// need per-entry backing handoff use `removeFirst` or the visiting form
-  /// instead. Removal follows the exact consumer chain and stores the next
-  /// link before unlinking.
+  /// been invalidated wholesale. Returns the entries removed. Removal follows
+  /// the exact consumer chain once and stores the next link before unlinking.
   public borrowing func removeAll(consumer: VirtConsumer) -> Int {
     removeAll(
       consumer: consumer, virtualBase: 0, virtualSize: UInt64.max,

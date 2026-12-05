@@ -1,6 +1,8 @@
 import KCore
 import Tarboot
+import TarwinBoot
 import TarwinImage
+import TarwinImageLink
 
 // The staged handoff is a firmware stand-in, not a second boot chain. These
 // proofs keep its artifacts in the shape tarboot publishes: a structurally
@@ -34,6 +36,9 @@ public enum StagedBootSetRejection: Error, Equatable, Sendable {
   /// substituting another image would make the staged handoff evidence for a
   /// boot that cannot happen.
   case kernelMismatch
+  /// The archive fails the complete inventory, canonical configuration or
+  /// native-image proof the independent boot-set verifier reports.
+  case verification(BootSetVerificationRejection)
 }
 
 private func stagedMemberName(_ path: StaticString) -> StagedBytes {
@@ -118,6 +123,47 @@ public struct StagedBootSet: Sendable {
     self.archive = archive
     self.kernel = kernel
   }
+}
+
+/// A boot-set archive admitted for staging only after both proofs the
+/// handoff depends on have passed: the kernel member is exactly the image
+/// being installed, and the complete archive verifies under the boot-set
+/// artifact verifier for the target and installation driver policy.
+public struct VerifiedStagedBootSet: Sendable {
+  public let staged: StagedBootSet
+  public let verification: BootSetVerification
+
+  public init(
+    archive: [UInt8], kernelImage: [UInt8], architecture: KernelImageArchitecture,
+    driverNames: [String]
+  ) throws(StagedBootSetRejection) {
+    let verified: BootSetVerification
+    do {
+      verified = try verifyBootSetArtifact(
+        archive, architecture: architecture, driverNames: driverNames)
+    } catch let rejection {
+      throw .verification(rejection)
+    }
+    staged = try StagedBootSet(archive: archive, kernelImage: kernelImage)
+    verification = verified
+  }
+}
+
+/// Populate the TBIB fields tarboot takes from the admitted boot-set
+/// configuration rather than from independent host copies. The kernel's
+/// command options are the canonical configuration's admitted word, the
+/// debug-image security bit is its signed debug flag with every other
+/// security bit left as platform evidence, and the slot encoding is the
+/// configuration's selected boot path.
+public func bootInfoForVerifiedStagedBootSet(
+  _ initial: BootInfo, bootSet: VerifiedStagedBootSet
+) -> BootInfo {
+  var info = initial
+  info.options = bootSet.verification.kernelOptions
+  let debugImage = bootSet.verification.flags & debugImageBootFlag != 0
+  info.security = (info.security & ~UInt8(2)) | (debugImage ? 2 : 0)
+  info.slot = bootSet.verification.slot
+  return info
 }
 
 /// Pages reserved for the x64 exact identity map: root, directory-pointer,

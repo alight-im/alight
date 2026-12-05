@@ -58,9 +58,10 @@ let package = Package(
     .target(
       name: "TarwinImageStage",
       dependencies: [
-        "TarwinImage",
+        "TarwinImage", "TarwinImageLink",
         .product(name: "KCore", package: "kcore"),
         .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
     // Hosted: stages a kernel image into a flat memory image the way tarboot
     // hands it off, for booting a linked kernel under an emulator.
@@ -81,6 +82,7 @@ let package = Package(
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarbootSet", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
       path: "tests/TarwinImageLinkTests",

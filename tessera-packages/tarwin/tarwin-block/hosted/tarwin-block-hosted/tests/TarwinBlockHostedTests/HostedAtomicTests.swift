@@ -38,7 +38,7 @@ final class HostedAtomicTests: XCTestCase {
     XCTAssertEqual(device.atomicUnit, UInt32(unit))
     var st = stat()
     XCTAssertEqual(stat(HostedAtomicJournal.path(forImage: path), &st), 0)
-    XCTAssertEqual(st.st_size, off_t((unit + 1) * HostedBlockDevice.blockBytes))
+    XCTAssertEqual(st.st_size, off_t((unit + 2) * HostedBlockDevice.blockBytes))
 
     let driver = HostedBlockDriver(device: device)
     XCTAssertEqual(driver.limits.atomicUnit, UInt32(unit))
@@ -107,6 +107,136 @@ final class HostedAtomicTests: XCTestCase {
     XCTAssertThrowsError(try HostedBlockDevice.open(path: path)) { error in
       XCTAssertEqual(error as? HostedDiskError, .io(ELOOP))
     }
+  }
+
+  /// A regular foreign file of a plausible journal size is foreign data too.
+  /// Before the identity trailer existed its garbage first block was
+  /// indistinguishable from a torn transaction header, so the image opened
+  /// with an atomic unit backed by the foreign file. Authentication now
+  /// fails closed instead.
+  func testOpenRefusesARegularForeignJournalFile() throws {
+    let path = dir + "/foreign-regular.img"
+    try {
+      _ = try HostedBlockDevice.create(path: path, blocks: 16)
+    }()
+    let journalPath = HostedAtomicJournal.path(forImage: path)
+    #if os(macOS)
+    let fd = Darwin.open(journalPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+    #else
+    let fd = Glibc.open(journalPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+    #endif
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    let garbage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: 3 * HostedBlockDevice.blockBytes, alignment: 16)
+    defer { garbage.deallocate() }
+    for index in garbage.indices { garbage[index] = UInt8(truncatingIfNeeded: index &* 17 &+ 3) }
+    XCTAssertTrue(HostedAtomicJournal.writeFully(fd, .init(garbage), at: 0))
+    close(fd)
+
+    XCTAssertThrowsError(try HostedBlockDevice.open(path: path)) { error in
+      XCTAssertEqual(error as? HostedDiskError, .badGeometry)
+    }
+  }
+
+  /// Version-1 sidecars had no identity trailer. One with an intact header
+  /// whose unit exactly matches its file size remains readable: recovery is
+  /// performed first, then the file is extended in place with the immutable
+  /// identity block and behaves as the current format.
+  func testLegacyJournalIsRecoveredAndMigrated() throws {
+    let path = dir + "/legacy.img"
+    let unit = 4
+    let lba: UInt64 = 8
+    try {
+      _ = try HostedBlockDevice.create(path: path, blocks: 64)
+    }()
+    let journalPath = HostedAtomicJournal.path(forImage: path)
+    #if os(macOS)
+    let fd = Darwin.open(journalPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+    #else
+    let fd = Glibc.open(journalPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+    #endif
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    let journalBytes = HostedAtomicJournal.legacyJournalBlocks(UInt32(unit))
+      * UInt64(HostedBlockDevice.blockBytes)
+    XCTAssertEqual(ftruncate(fd, off_t(journalBytes)), 0)
+    let interrupted = unitBuffer(unit, seed: 73)
+    defer { interrupted.deallocate() }
+    XCTAssertTrue(
+      HostedAtomicJournal.writeFully(
+        fd, .init(interrupted), at: off_t(HostedBlockDevice.blockBytes)))
+    let header = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: HostedBlockDevice.blockBytes, alignment: 16)
+    defer { header.deallocate() }
+    HostedAtomicJournal.writeHeaderBlock(
+      into: header, unit: UInt32(unit), state: HostedAtomicJournal.committed, lba: lba,
+      generation: 9, dataCRC: HostedCRC32.checksum(.init(interrupted)))
+    XCTAssertTrue(HostedAtomicJournal.writeFully(fd, .init(header), at: 0))
+    close(fd)
+
+    let device = try HostedBlockDevice.open(path: path)
+    XCTAssertEqual(device.atomicUnit, UInt32(unit))
+    var st = stat()
+    XCTAssertEqual(stat(journalPath, &st), 0)
+    XCTAssertEqual(st.st_size, off_t((unit + 2) * HostedBlockDevice.blockBytes))
+    let readback = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: interrupted.count, alignment: 4096)
+    defer { readback.deallocate() }
+    XCTAssertTrue(device.read(lba, into: readback))
+    XCTAssertEqual(Array(readback), Array(interrupted))
+
+    let replacement = unitBuffer(unit, seed: 101)
+    defer { replacement.deallocate() }
+    XCTAssertTrue(device.writeAtomic(0, from: .init(replacement)))
+    XCTAssertTrue(device.read(0, into: readback))
+    XCTAssertEqual(Array(readback), Array(replacement))
+  }
+
+  /// Migration extends the legacy file before rewriting the identity block,
+  /// so a crash can leave a partially written trailer behind. The intact
+  /// legacy header is still the authentication for retrying that migration;
+  /// the partial trailer is never trusted or mistaken for transaction data.
+  func testInterruptedLegacyMigrationIsRetried() throws {
+    let path = dir + "/legacy-interrupted.img"
+    let unit = 2
+    try {
+      _ = try HostedBlockDevice.create(path: path, blocks: 32)
+    }()
+    let journalPath = HostedAtomicJournal.path(forImage: path)
+    #if os(macOS)
+    let fd = Darwin.open(journalPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+    #else
+    let fd = Glibc.open(journalPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+    #endif
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    let blockBytes = HostedBlockDevice.blockBytes
+    let legacyBytes = HostedAtomicJournal.legacyJournalBlocks(UInt32(unit)) * UInt64(blockBytes)
+    XCTAssertEqual(ftruncate(fd, off_t(legacyBytes)), 0)
+    let header = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
+    defer { header.deallocate() }
+    HostedAtomicJournal.writeHeaderBlock(
+      into: header, unit: UInt32(unit), state: HostedAtomicJournal.clean, lba: 0,
+      generation: 4, dataCRC: 0)
+    XCTAssertTrue(HostedAtomicJournal.writeFully(fd, .init(header), at: 0))
+    // The crash shape: the file has already grown into the identity block,
+    // but only part of that block was written before the interruption.
+    let partialBytes = 137
+    XCTAssertEqual(ftruncate(fd, off_t(legacyBytes + UInt64(partialBytes))), 0)
+    let partial = UnsafeMutableRawBufferPointer.allocate(byteCount: partialBytes, alignment: 16)
+    defer { partial.deallocate() }
+    for index in partial.indices { partial[index] = UInt8(truncatingIfNeeded: index &* 13 &+ 5) }
+    XCTAssertTrue(HostedAtomicJournal.writeFully(fd, .init(partial), at: off_t(legacyBytes)))
+    close(fd)
+
+    let device = try HostedBlockDevice.open(path: path)
+    XCTAssertEqual(device.atomicUnit, UInt32(unit))
+    var st = stat()
+    XCTAssertEqual(stat(journalPath, &st), 0)
+    XCTAssertEqual(
+      st.st_size,
+      off_t(HostedAtomicJournal.journalBlocks(UInt32(unit)) * UInt64(blockBytes)))
+    let written = unitBuffer(unit, seed: 29)
+    defer { written.deallocate() }
+    XCTAssertTrue(device.writeAtomic(0, from: .init(written)))
   }
 
   func testWriteAtomicRefusesBadShapeAndReadOnly() throws {

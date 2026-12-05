@@ -164,6 +164,40 @@ import Testing
   #expect(kernelFrameControl == nil)
 }
 
+@Test func trapFrameCarriesExactLazyVectorTrapEvidence() {
+  #expect(X64TrapLayout.xfdError == 240)
+  #expect(X64TrapLayout.xfdError < X64TrapLayout.xsave)
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0)
+  guard let frame = X64TrapFrame(bytes: storage) else {
+    Issue.record("frame init")
+    return
+  }
+  storage.baseAddress!.storeBytes(of: UInt64(1), toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
+  storage.baseAddress!.storeBytes(of: UInt64(7), toByteOffset: X64TrapLayout.vector, as: UInt64.self)
+  storage.baseAddress!.storeBytes(
+    of: x64XFDAMXDataComponentMask, toByteOffset: X64TrapLayout.xfdError, as: UInt64.self)
+  let captured = frame.extendedFeatureDisableError
+  let disposition = frame.disposition(copyFaults: .empty)
+  #expect(captured == x64XFDAMXDataComponentMask)
+  #expect(disposition == .enableExtendedVector(.amx))
+
+  storage.baseAddress!.storeBytes(
+    of: UInt64(1) << 17, toByteOffset: X64TrapLayout.xfdError, as: UInt64.self)
+  let configurationOnly = frame.disposition(copyFaults: .empty)
+  #expect(configurationOnly == .userFault(.floatingPointAccess))
+
+  storage.baseAddress!.storeBytes(of: UInt64(14), toByteOffset: X64TrapLayout.vector, as: UInt64.self)
+  let wrongVector = frame.extendedFeatureDisableError
+  #expect(wrongVector == nil)
+  storage.baseAddress!.storeBytes(of: UInt64(7), toByteOffset: X64TrapLayout.vector, as: UInt64.self)
+  storage.baseAddress!.storeBytes(of: UInt64(0), toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
+  let kernelEntry = frame.extendedFeatureDisableError
+  #expect(kernelEntry == nil)
+}
+
 @Test func trapFramePreservesDeliveredFREDEventEvidence() {
   let storage = UnsafeMutableRawBufferPointer.allocate(
     byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment)
