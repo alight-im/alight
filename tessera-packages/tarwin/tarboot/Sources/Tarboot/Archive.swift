@@ -84,6 +84,15 @@ func archivePath<S: ByteSource>(_ s: S, start: UInt64, length: UInt64) -> Bool {
   return componentAllowed(s, start: component, length: end - component)
 }
 
+/// Whether one byte string is a valid TIRA member path: UTF-8 scalars only,
+/// nonempty components, no NUL or backslash, no drive-letter prefix and no
+/// `.` or `..` component. Producers use the same rule the archive scan
+/// enforces before writing a member rather than discovering a malformed
+/// archive only after its bytes exist.
+public func validBootArchivePath<N: ByteSource>(_ name: N) -> Bool {
+  name.byteCount() > 0 && archivePath(name, start: 0, length: name.byteCount())
+}
+
 func comparePaths<S: ByteSource, T: ByteSource>(
   _ a: S, pa: UInt64, na: UInt64, b: T, pb: UInt64, nb: UInt64
 ) -> Int32 {

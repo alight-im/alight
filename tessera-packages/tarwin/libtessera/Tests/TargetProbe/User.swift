@@ -701,8 +701,11 @@ func memoryInformation(_ kernel: inout Kernel, _ memory: Handle) -> MemoryInfo? 
 /// ports: the rings live in the pinned frames of one memory object, the
 /// kernel stamps the ring header when the port is published, and packets
 /// the process posts land in the completion ring as ring records, oldest
-/// first, in the record encoding of Appendix A. Refusals: a memory handle
-/// that is not memory, a second pin while one lives, a misaligned offset.
+/// first, in the record encoding of Appendix A. A signal wait written to
+/// the submission ring is armed without a kernel entry, completes when the
+/// object is later signalled, and an already-signalled object completes in
+/// the ring turn itself. Refusals: a memory handle that is not memory, a
+/// second pin while one lives, a misaligned offset.
 /// Nothing here may sleep: every wait polls or names an instant that has
 /// passed. Returns the number of the first check that failed, or zero.
 func ringPortChecks(_ kernel: inout Kernel, passed: UInt64) -> UInt64 {
@@ -765,6 +768,7 @@ func ringPortChecks(_ kernel: inout Kernel, passed: UInt64) -> UInt64 {
   var posted = false
   var popped = false
   var emptied = false
+  var ringSignals = false
   if let atomic = UnsafePointer<Atomic<UInt32>>(bitPattern: UInt(ringBase)) {
     let words = UnsafeBufferPointer(start: atomic, count: Int(length) / 4)
     if var endpoint = RingEndpoint(fresh: words, completion: true, producer: false),
@@ -808,9 +812,64 @@ func ringPortChecks(_ kernel: inout Kernel, passed: UInt64) -> UInt64 {
           if case .wait = endpoint.pop(into: &spare) { emptied = true }
         }
       }
+
+      // A wait written to the submission ring never enters the kernel.
+      // The first waits for a clear event and completes only after
+      // Object.signal's call-return settlement; the second finds the event
+      // still signalled and completes in the ring turn itself. Both read
+      // back as Signal records through the completion ring.
+      let signal = Signals(rawValue: 1 << 26)
+      var armed = false
+      var delivered = false
+      var immediate = false
+      if let event = try? kernel.eventCreate(),
+        var submissions = SubmissionRing(fresh: words)
+      {
+        func pair(_ record: RingRecord, _ index: Int) -> UInt64 {
+          UInt64(record.words[index]) | UInt64(record.words[index + 1]) << 32
+        }
+        func completionIsSignal(_ record: RingRecord, _ key: UInt64) -> Bool {
+          pair(record, 0) == key && record.words[2] == 0 && record.words[6] == 1
+            && pair(record, 8) == UInt64(signal.rawValue) && pair(record, 14) >= passed
+        }
+        var entriesBefore = kernel.gate.entries
+        if (try? submissions.objectWaitAsync(
+          event, signals: signal, options: .once, key: 0x6161)) != nil,
+          kernel.gate.entries == entriesBefore,
+          refusal({ () throws(TesseraError) in try kernel.portFlush(port) }) == .ok
+        {
+          var none = RingRecord()
+          if case .wait = endpoint.pop(into: &none) { armed = true }
+        }
+        if armed,
+          refusal({ () throws(TesseraError) in
+            try kernel.objectSignal(event, set: signal, clear: Signals(rawValue: 0))
+          }) == .ok,
+          refusal({ () throws(TesseraError) in try kernel.portFlush(port) }) == .ok
+        {
+          var first = RingRecord()
+          if case .transferred = endpoint.pop(into: &first) {
+            delivered = completionIsSignal(first, 0x6161)
+          }
+        }
+        entriesBefore = kernel.gate.entries
+        if delivered,
+          (try? submissions.objectWaitAsync(
+            event, signals: signal, options: .once, key: 0x6162)) != nil,
+          kernel.gate.entries == entriesBefore,
+          refusal({ () throws(TesseraError) in try kernel.portFlush(port) }) == .ok
+        {
+          var second = RingRecord()
+          if case .transferred = endpoint.pop(into: &second) {
+            immediate = completionIsSignal(second, 0x6162)
+          }
+        }
+        ringSignals = armed && delivered && immediate
+        _ = try? kernel.handleClose(event)
+      }
     }
   }
-  guard posted, popped, emptied else { return 135 }
+  guard posted, popped, emptied, ringSignals else { return 135 }
 
   // The port dies before its memory: closing both names in that order is
   // the lifetime section 10.5 gives the pin. The kernel settles the

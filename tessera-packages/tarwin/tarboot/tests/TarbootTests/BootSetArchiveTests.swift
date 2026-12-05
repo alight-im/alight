@@ -1,3 +1,4 @@
+import Foundation
 import KCore
 import Tarboot
 import TarbootSet
@@ -166,5 +167,58 @@ private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> Boo
       #expect(packed > megabytes << 20)
       print("packBootSetArchive: \(packed) bytes in \(elapsed)")
     }
+  }
+
+  private func writeMemberFiles(
+    _ members: [BootSetMember], in directory: URL
+  ) throws -> [BootSetFileMember] {
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var files: [BootSetFileMember] = []
+    for member in members {
+      let file = directory.appendingPathComponent(member.path.replacing("/", with: "_"))
+      try Data(member.bytes).write(to: file)
+      files.append(BootSetFileMember(path: member.path, file: file.path))
+    }
+    return files
+  }
+
+  /// File-backed packing streams the same bytes into exactly the same TIRA
+  /// archive as the in-memory producer, including across BLAKE3 chunk
+  /// boundaries, and atomically replaces a previous artifact.
+  @Test func filePackingIsByteIdenticalAndReplacesTheDestination() throws {
+    var members = fullSet()
+    var kernelBytes = [UInt8]()
+    kernelBytes.reserveCapacity(3 * 1024 * 1024 + 17)
+    for index in 0..<(3 * 1024 * 1024 + 17) {
+      kernelBytes.append(UInt8((index * 37 + 11) & 0xff))
+    }
+    members[0].bytes = kernelBytes
+    let expected = try packCompleteBootSetArchive(members, driverNames: ["drivers/nvme"])
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = try writeMemberFiles(members, in: directory)
+    let output = directory.appendingPathComponent("BOOT.TIR")
+    try Data([0xaa, 0xbb]).write(to: output)
+
+    let bytes = try packCompleteBootSetArchiveFiles(
+      files, driverNames: ["drivers/nvme"], to: output.path)
+    let written = try Data(contentsOf: output)
+    #expect(bytes == UInt64(expected.count))
+    #expect([UInt8](written) == expected)
+  }
+
+  @Test func filePackingRefusesAReaderInvalidPathBeforeWriting() throws {
+    var members = fullSet()
+    members.append(BootSetMember(path: "../kernel", bytes: [1]))
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = try writeMemberFiles(members, in: directory)
+    let output = directory.appendingPathComponent("BOOT.TIR")
+    #expect(throws: BootSetArchiveFileError.archive(.invalidPath("../kernel"))) {
+      try packBootSetArchiveFiles(files, to: output.path)
+    }
+    #expect(!FileManager.default.fileExists(atPath: output.path))
   }
 }

@@ -581,4 +581,101 @@ final class HostedDeepTimerMachineTests: XCTestCase {
       XCTAssertEqual(log.timerCount(for: 1), 1)
     }
   }
+
+  // MARK: Coalescing and tickless machine evidence
+
+  /// Section 17.2 rule 1 coalesces timers within their slack to minimize
+  /// wake-ups, and rule 3 has no periodic tick: on the machine this means
+  /// one comparator interrupt delivers every timer whose deadline the
+  /// closing window has passed, delivery never happens before the window
+  /// closes even when the deadline itself has already passed, and once the
+  /// batch is drained the comparator stays disarmed no matter how far the
+  /// counter runs. Three one-shot boot timers whose interactive-slack
+  /// windows all intersect prove the whole contract end to end: exactly one
+  /// interrupt, three cookies in one batch, silence afterwards.
+  func testCoalescedTimersDrainInOneInterruptAndTheMachineNeverTicks() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: 0)))
+    let log = InterruptLog()
+    machine.setInterruptHandler { interrupt in log.add(cpu: interrupt.cpu, source: interrupt.source) }
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { page.deallocate() }
+    let clock = try XCTUnwrap(makeClock(page: page))
+    let storage = try XCTUnwrap(LaneStorage(laneIdentitiesBase: 11, utcIdentity: 101))
+
+    try machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      var hardware = HostedDeadlineTimerHardware(machine: machine)
+      let counter = hardware.readCounter()
+      let snapshot = clock.pointee.withKernelClocks(counter: counter) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+
+      // Interactive tolerance caps slack at one millisecond. The three
+      // deadlines sit inside the first timer's window, so the earliest
+      // closing window is the first timer's and every deadline has passed
+      // when it closes.
+      let first = 10 * second
+      let millisecond: UInt64 = 1_000_000
+      _ = try XCTUnwrap(
+        storage.lane.pointee.arm(
+          on: .boot, deadline: first, clock: clocks, counter: counter,
+          tolerance: .interactive, cookie: 71))
+      _ = try XCTUnwrap(
+        storage.lane.pointee.arm(
+          on: .boot, deadline: first + millisecond / 2, clock: clocks, counter: counter,
+          tolerance: .interactive, cookie: 72))
+      _ = try XCTUnwrap(
+        storage.lane.pointee.arm(
+          on: .boot, deadline: first + 9 * millisecond / 10, clock: clocks, counter: counter,
+          tolerance: .interactive, cookie: 73))
+
+      // The comparator programs the earliest closing window, not the
+      // earliest deadline: coalescing defers delivery into the slack.
+      XCTAssertEqual(
+        storage.lane.pointee.replanComparator(clock: clocks, hardware: &hardware),
+        .armed(counter: first + millisecond, changed: true, uncertain: false))
+
+      // The counter crosses all three deadlines one tick before the window
+      // closes. No interrupt may fire: delivery earlier than the closing
+      // window is exactly the wake-up coalescing exists to avoid.
+      machine.advanceCounter(by: first + millisecond - 1)
+      machine.pollInterrupts()
+      XCTAssertEqual(log.timerCount(for: 0), 0,
+        "deadlines passing inside their slack never wake the machine early")
+
+      machine.advanceCounter(by: 1)
+      machine.pollInterrupts()
+      XCTAssertEqual(log.timerCount(for: 0), 1,
+        "one interrupt at the closing window, never one per timer")
+
+      var expirations = Array(
+        repeating: DeepTimerExpiration(domain: .boot, expiration: TimerExpiration(
+          cookie: 0, expirations: 0, firedAt: 0, more: false)),
+        count: 4)
+      let service = expirations.withUnsafeMutableBufferPointer { output in
+        unsafe storage.lane.pointee.serviceComparatorInterrupt(
+          clock: clocks, hardware: &hardware, into: output)
+      }
+      XCTAssertEqual(service.drained, 3,
+        "the single wake-up delivers every timer the window covers")
+      XCTAssertEqual(expirations[0].expiration.cookie, 71)
+      XCTAssertEqual(expirations[1].expiration.cookie, 72)
+      XCTAssertEqual(expirations[2].expiration.cookie, 73)
+      XCTAssertEqual(expirations[0].expiration.firedAt, first + millisecond)
+      XCTAssertEqual(expirations[2].expiration.firedAt, first + millisecond,
+        "every coalesced timer is delivered at the one wake-up instant")
+      XCTAssertEqual(
+        service.update, .idle(cancelled: false, uncertain: false),
+        "nothing remains armed: the comparator is off, not re-programmed")
+
+      // Rule 3: with no deadline source published there is no periodic
+      // tick. However far the counter runs, no further timer interrupt can
+      // be delivered to this CPU.
+      machine.advanceCounter(by: 60 * second)
+      machine.pollInterrupts()
+      machine.advanceCounter(by: 60 * second)
+      machine.pollInterrupts()
+      XCTAssertEqual(log.timerCount(for: 0), 1,
+        "an idle machine never ticks after the batch is drained")
+    }
+  }
 }

@@ -156,9 +156,9 @@ private func bootBlake3Parent(
     0, 64, root ? 4 | 8 : 4)
 }
 
-private func bootBlake3ChunkCV<S: ByteSource>(
-  _ bytes: S, offset: UInt64, length: UInt64,
-  chunk: UInt64, root: Bool
+private func bootBlake3ChunkCV(
+  length: UInt64, chunk: UInt64, root: Bool,
+  byteAt: (UInt64) -> UInt8
 ) -> BootBlake3CV? {
   guard length <= 1024 else { return nil }
   var cv = bootBlake3InitialCV()
@@ -168,7 +168,7 @@ private func bootBlake3ChunkCV<S: ByteSource>(
     let blockLength = min(UInt64(64), length - consumed)
     var words = InlineArray<16, UInt32>(repeating: 0)
     for byteIndex in 0..<Int(blockLength) {
-      let byte = UInt32(bytes.byteAt(offset + consumed + UInt64(byteIndex)))
+      let byte = UInt32(byteAt(consumed + UInt64(byteIndex)))
       words[byteIndex / 4] |= byte << UInt32((byteIndex & 3) * 8)
     }
     let message = BootBlake3Block(
@@ -212,6 +212,100 @@ private func bootBlake3Push(
   return true
 }
 
+private func bootBlake3Digest(_ cv: BootBlake3CV) -> InlineArray<32, UInt8> {
+  var digest = InlineArray<32, UInt8>(repeating: 0)
+  var words = InlineArray<8, UInt32>(repeating: 0)
+  words[0] = cv.w0
+  words[1] = cv.w1
+  words[2] = cv.w2
+  words[3] = cv.w3
+  words[4] = cv.w4
+  words[5] = cv.w5
+  words[6] = cv.w6
+  words[7] = cv.w7
+  for wordIndex in 0..<8 {
+    for byteIndex in 0..<4 {
+      digest[wordIndex * 4 + byteIndex] = UInt8(
+        truncatingIfNeeded: words[wordIndex] >> UInt32(byteIndex * 8))
+    }
+  }
+  return digest
+}
+
+/// Incremental BLAKE3-256 over bytes whose length is not known before they
+/// arrive. The state is fixed storage: one partial 1024-byte chunk plus the
+/// same right-to-left chaining-value frontier as the one-shot archive digest.
+/// No input-sized copy, allocation or recursion is needed, so firmware and
+/// hosted producers hash exactly the bytes they write or verify.
+public struct BootBlake3Stream {
+  private var scratch = BootBlake3Scratch()
+  private var chunkBytes = InlineArray<1024, UInt8>(repeating: 0)
+  private var chunkLength = 0
+  private var completedChunks: UInt64 = 0
+  private var finished = false
+  private var failed = false
+
+  public init() {}
+
+  /// Compress the delayed full chunk only after another input byte proves it
+  /// is not the input's final chunk. BLAKE3 gives the final chunk different
+  /// root treatment, so a full chunk cannot be sealed merely because it filled.
+  private mutating func sealFullChunk() -> Bool {
+    guard chunkLength == 1024 else { return false }
+    let bytes = chunkBytes
+    guard
+      let cv = bootBlake3ChunkCV(
+        length: 1024, chunk: completedChunks, root: false,
+        byteAt: { bytes[Int($0)] }),
+      bootBlake3Push(&scratch, cv: cv, chunk: completedChunks)
+    else { return false }
+    completedChunks += 1
+    chunkLength = 0
+    return true
+  }
+
+  /// Append bytes in arrival order. False means the representable input
+  /// length was exceeded or the stream was already finished; the stream then
+  /// remains failed rather than producing a partial digest as if it were the
+  /// digest of the complete input.
+  public mutating func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    guard !finished, !failed else { return false }
+    var position = 0
+    while position < bytes.count {
+      if chunkLength == 1024, !sealFullChunk() {
+        failed = true
+        return false
+      }
+      let count = min(1024 - chunkLength, bytes.count - position)
+      for index in 0..<count { chunkBytes[chunkLength + index] = bytes[position + index] }
+      chunkLength += count
+      position += count
+    }
+    return true
+  }
+
+  /// Finish the input and return its BLAKE3-256 digest. Calling this more
+  /// than once, or after a failed append, produces no digest because either
+  /// use would obscure whether the complete byte stream was hashed exactly
+  /// once.
+  public mutating func finish() -> InlineArray<32, UInt8>? {
+    guard !finished, !failed else { return nil }
+    finished = true
+    guard
+      var cv = bootBlake3ChunkCV(
+        length: UInt64(chunkLength), chunk: completedChunks,
+        root: completedChunks == 0,
+        byteAt: { chunkBytes[Int($0)] })
+    else { return nil }
+    while scratch.count > 0 {
+      scratch.count -= 1
+      cv = bootBlake3Parent(
+        scratch.nodes[scratch.count], cv, root: scratch.count == 0)
+    }
+    return bootBlake3Digest(cv)
+  }
+}
+
 /// BLAKE3-256 of bytes exposed through the archive `ByteSource` interface.
 ///
 /// The extent must already have been bounds-checked by the caller. Hashing is
@@ -231,8 +325,8 @@ public func bootBlake3<S: ByteSource>(
   if chunks > 1 {
     for chunk in 0..<(chunks - 1) {
       guard let cv = bootBlake3ChunkCV(
-        bytes, offset: offset + chunk * 1024, length: 1024,
-        chunk: chunk, root: false),
+        length: 1024, chunk: chunk, root: false,
+        byteAt: { bytes.byteAt(offset + chunk * 1024 + $0) }),
         bootBlake3Push(&scratch, cv: cv, chunk: chunk)
       else {
         scratch.count = 0
@@ -244,8 +338,8 @@ public func bootBlake3<S: ByteSource>(
   let last = chunks - 1
   let lastLength = length - last * 1024
   guard var cv = bootBlake3ChunkCV(
-    bytes, offset: offset + last * 1024, length: lastLength,
-    chunk: last, root: chunks == 1)
+    length: lastLength, chunk: last, root: chunks == 1,
+    byteAt: { bytes.byteAt(offset + last * 1024 + $0) })
   else {
     scratch.count = 0
     return nil
@@ -256,23 +350,7 @@ public func bootBlake3<S: ByteSource>(
       scratch.nodes[scratch.count], cv, root: scratch.count == 0)
   }
 
-  var words = InlineArray<8, UInt32>(repeating: 0)
-  words[0] = cv.w0
-  words[1] = cv.w1
-  words[2] = cv.w2
-  words[3] = cv.w3
-  words[4] = cv.w4
-  words[5] = cv.w5
-  words[6] = cv.w6
-  words[7] = cv.w7
-  var digest = InlineArray<32, UInt8>(repeating: 0)
-  for wordIndex in 0..<8 {
-    for byteIndex in 0..<4 {
-      digest[wordIndex * 4 + byteIndex] = UInt8(
-        truncatingIfNeeded: words[wordIndex] >> UInt32(byteIndex * 8))
-    }
-  }
-  return digest
+  return bootBlake3Digest(cv)
 }
 
 /// BLAKE3 `derive_key`, 32-byte output, for bounded boot material. This is
