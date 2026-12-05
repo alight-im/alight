@@ -503,4 +503,83 @@ final class JobTreeTests: XCTestCase {
       XCTAssertTrue(tree.remove(child))
     }
   }
+
+  /// Tarwin §9.1 and §13.13: kernel memory allocated on a job's behalf is
+  /// charged to the job and consumes the same memory ceiling as process
+  /// footprint, exactly and atomically across the whole ancestry.
+  func testKernelMemoryChargesConsumeTheSameCeilingAsFootprintAtomically() {
+    graph { tree, ids in
+      var narrow = ceiling
+      narrow.footprint = 100
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: narrow)!
+      let grand = tree.create(header(ids, child, TarwinKind.job), under: child, policy: narrow)!
+      XCTAssertEqual(tree.usage(grand)?.kernelMemory, 0)
+
+      XCTAssertFalse(tree.chargeKernelMemory(grand, bytes: 0))
+      XCTAssertTrue(tree.chargeKernelMemory(grand, bytes: 60))
+      XCTAssertEqual(tree.usage(grand)?.kernelMemory, 60)
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, 60)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 60)
+
+      // Charges and process footprints share one headroom: the process can
+      // grow only into what the charges left, and charges only into what the
+      // footprint left.
+      let member = tree.attach(header(ids, grand, TarwinKind.process), to: grand)!
+      XCTAssertFalse(tree.resizeFootprint(member, to: 41))
+      XCTAssertTrue(tree.resizeFootprint(member, to: 40))
+      XCTAssertFalse(tree.chargeKernelMemory(grand, bytes: 1))
+      XCTAssertTrue(tree.unchargeKernelMemory(grand, bytes: 60))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+      XCTAssertTrue(tree.resizeFootprint(member, to: 41))
+
+      // A charge that fits the job's own ceiling but not an ancestor's
+      // charges nothing anywhere.
+      var rootNarrow = ceiling
+      rootNarrow.footprint = 75
+      XCTAssertTrue(tree.tighten(tree.root, to: rootNarrow))
+      XCTAssertFalse(tree.chargeKernelMemory(grand, bytes: 35))
+      XCTAssertEqual(tree.usage(grand)?.kernelMemory, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+      XCTAssertTrue(tree.chargeKernelMemory(grand, bytes: 34))
+      XCTAssertEqual(tree.usage(grand)?.kernelMemory, 34)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 34)
+    }
+  }
+
+  /// A charge's destruction edge is exact even after the job is killed and
+  /// emptied: uncharging never depends on job state, removal is refused while
+  /// any charge stands, and a stale key can neither charge nor uncharge.
+  func testKernelMemoryOutlivesKillAndGatesJobRemovalExactly() {
+    graph { tree, ids in
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      XCTAssertTrue(tree.chargeKernelMemory(child, bytes: 512))
+      XCTAssertTrue(tree.kill(child))
+      XCTAssertFalse(tree.chargeKernelMemory(child, bytes: 1), "a killed job admits no new charge")
+      XCTAssertFalse(tree.remove(child), "charged kernel memory keeps the job non-empty")
+      XCTAssertTrue(tree.unchargeKernelMemory(child, bytes: 512))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+      XCTAssertTrue(tree.remove(child))
+      XCTAssertFalse(tree.unchargeKernelMemory(child, bytes: 1))
+      XCTAssertFalse(tree.chargeKernelMemory(child, bytes: 1))
+    }
+  }
+
+  /// Charges near the integer edge are exact: nothing wraps, and JobInfo's
+  /// residentBytes is the §13.13 footprint including charged kernel memory.
+  func testKernelMemoryChargingIsExactAtTheIntegerEdgeAndInJobInfo() {
+    graph { tree, ids in
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let member = tree.attach(header(ids, child, TarwinKind.process), to: child)!
+      XCTAssertTrue(tree.resizeFootprint(member, to: .max - 4))
+      XCTAssertTrue(tree.chargeKernelMemory(child, bytes: 4))
+      XCTAssertFalse(tree.chargeKernelMemory(child, bytes: 1))
+      XCTAssertFalse(tree.resizeFootprint(member, to: .max - 3))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 4)
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, .max - 4)
+      let info = tree.infoValues(child, cpuTime: 0)!
+      XCTAssertEqual(info.residentBytes, .max)
+      XCTAssertTrue(tree.unchargeKernelMemory(child, bytes: 4))
+      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)!.residentBytes, .max - 4)
+    }
+  }
 }

@@ -47,7 +47,6 @@ public struct X64StageOneWalker: Sendable {
   private static let dirty: UInt64 = 1 << 6
   private static let pageSize: UInt64 = 1 << 7
   private static let noExecute: UInt64 = 1 << 63
-
   private func canonical(_ va: UInt64) -> Bool {
     let used: UInt64 = configuration.levels == 4 ? 48 : 57
     let sign = (va >> (used - 1)) & 1
@@ -60,10 +59,24 @@ public struct X64StageOneWalker: Sendable {
     return entry & physicalMask & ~UInt64(0xfff)
   }
 
-  private func reservedPhysicalBits(in entry: UInt64) -> UInt64 {
+  private func reservedEntryBits(in entry: UInt64) -> UInt64 {
     let all = (UInt64(1) << 52) - 1
     let allowed = (UInt64(1) << UInt64(configuration.physicalBits)) - 1
     return entry & (all ^ allowed) & ~UInt64(0xfff)
+  }
+
+  /// The output base of a leaf. In a large leaf bit 12 is the PAT selector,
+  /// not the lowest physical-address bit; the remaining bits below the leaf
+  /// size are reserved zero. Cache policy does not alter the translation,
+  /// so PAT itself is accepted and otherwise left uninterpreted.
+  private func leafBase(in entry: UInt64, shift: UInt64, large: Bool) -> UInt64? {
+    let physical = physicalAddress(in: entry)
+    guard large else { return physical }
+    let lowMask = (UInt64(1) << shift) - 1
+    let belowAddress = lowMask & ~UInt64(0xfff)
+    let reservedLow = belowAddress & ~(UInt64(1) << 12)
+    guard entry & reservedLow == 0 else { return nil }
+    return physical & ~lowMask
   }
 
   private func mark<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
@@ -101,7 +114,7 @@ public struct X64StageOneWalker: Sendable {
     var entryHosts = InlineArray<5, UInt64>(repeating: 0)
     var entryAddresses = InlineArray<5, UInt64>(repeating: 0)
     var leafLevel = -1
-    var leafEntry: UInt64 = 0
+    var leafBaseAddress: UInt64 = 0
 
     var table = rootIntermediateAddress
     var level = Int(configuration.levels) - 1
@@ -124,7 +137,7 @@ public struct X64StageOneWalker: Sendable {
       guard entry & Self.present != 0 else {
         return .fault(.stage1Missing(virtualAddress))
       }
-      guard reservedPhysicalBits(in: entry) == 0,
+      guard reservedEntryBits(in: entry) == 0,
         configuration.nxe || entry & Self.noExecute == 0
       else {
         return .fault(.stage1Reserved(virtualAddress))
@@ -137,14 +150,11 @@ public struct X64StageOneWalker: Sendable {
       let largeLeaf = level > 0 && level <= 2 && entry & Self.pageSize != 0
       let leaf = level == 0 || largeLeaf
       if leaf {
-        if largeLeaf {
-          let lowMask = (UInt64(1) << shift) - 1
-          guard physicalAddress(in: entry) & lowMask == 0 else {
-            return .fault(.stage1Reserved(virtualAddress))
-          }
+        guard let base = leafBase(in: entry, shift: shift, large: largeLeaf) else {
+          return .fault(.stage1Reserved(virtualAddress))
         }
         leafLevel = level
-        leafEntry = entry
+        leafBaseAddress = base
         break
       }
       guard entry & Self.pageSize == 0 else {
@@ -211,7 +221,7 @@ public struct X64StageOneWalker: Sendable {
 
     let shift = UInt64(12 + 9 * leafLevel)
     let offsetMask = (UInt64(1) << shift) - 1
-    let ipa = physicalAddress(in: leafEntry) + (virtualAddress & offsetMask)
+    let ipa = leafBaseAddress + (virtualAddress & offsetMask)
     switch stage2.translate(intermediateAddress: ipa, operation: operation) {
     case .missing:
       return .fault(.stage2Missing(ipa))

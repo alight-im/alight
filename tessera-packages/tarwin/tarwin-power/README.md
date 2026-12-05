@@ -650,10 +650,17 @@ that cluster's committed application and never invents a new thermal state.
 `processExited(_:)` removes the zones, poll entries and pressure
 subscriptions of a process that exited.
 
-When the composition pins a `ThermalPressureBroadcaster` with the space,
-the same serialized evaluation publishes the visible band to that fan-out
-after enforcement. Registration and unregistration go through
-`registerThermalPressureSubscriber` and
+When the composition pins a `KernelPowerPage` with the space, the same
+serialized evaluation asks the machine-facing composition for the
+machine-wide CPU throttle after enforcement and revises that page before
+the pressure fan-out. `powerThermalCPUThrottle` borrows the completed
+propagation table so the composition can weigh clusters by topology; an
+out-of-range answer is clamped to the ABI's fail-closed 100 percent, while
+a missing or stale service baseline makes the revision publish nothing
+without weakening enforcement. When the composition pins a
+`ThermalPressureBroadcaster` with the space, the same serialized evaluation
+then publishes the visible band to that fan-out. Registration and
+unregistration go through `registerThermalPressureSubscriber` and
 `unregisterThermalPressureSubscriber`; publication only links subscribers
 into the pending ring. `drainThermalPressure(limit:send:)` runs outside the
 thermal lock under the broadcaster's own leaf lock, offers the newest state
@@ -689,11 +696,14 @@ visible to readers.
 handle tables and resource directory; its propagation cases prove the
 machine-wide frequency-before-enforcement order and the positive-evidence
 escalation, and its fan-out cases prove newest-state pressure delivery,
-coalescing, backpressure retry, exact owner teardown and unregistration.
-Its benchmarks hold a sample, a state read, a registration with its
-removal, evaluation/application and the firmware-poll kernel path level
-from 16 to 4,096 zones. Nothing composes the space into a kernel yet,
-and no `Thermal` driver exists to feed the service.
+coalescing, backpressure retry, exact owner teardown and unregistration;
+its PowerInfo case proves that the enforced revision preserves the service's
+battery, supply, time, draw and GPU fields. Its benchmarks hold a sample,
+a state read, a registration with its removal, evaluation/application and
+the firmware-poll kernel path level from 16 to 4,096 zones. `power-kernel`
+composes the space with a pinned propagation table, optional pressure
+broadcaster and optional power page; no platform kernel composition feeds
+it a `Thermal` driver yet.
 
 The polling calls (§10.5 rule 2, bank `0x10920`, PW-112) are over
 `KernelPowerPolicySpace`, the kernel's owner of the `Power` resource's
@@ -912,5 +922,7 @@ composition's pinned page memory, under a leaf lock of its own.
 through the real handle tables, resource directory and writer: the service
 facts land on the page with the kernel's clock, a thermal revision's band
 and throttle survive the next publication, out-of-range fields publish
-nothing, and only the Power resource holder publishes. Nothing composes
-the page memory or the publication hook into a kernel yet.
+nothing, and only the Power resource holder publishes. `power-kernel` now
+composes the page with the thermal space when both are pinned, but no
+platform kernel composition wires the real page memory or publication hook
+into a machine yet.

@@ -26,8 +26,10 @@ Files at the top:
   share a grouped build job and its incremental object tree, while upload
   still publishes one `<product>-linux-<arch>` artifact per product; an
   incremental run does not carry artifacts for packages it did not build.
-  A `.github`-only push uses MeshScale as a smoke input rather than fanning
-  out the full matrix. `release.yml` makes a tagged binary release of one
+  A push touching `.github` uses the first available smoke package among
+  MeshScale, `tarwin-image`, Tarwin packaging and Cairn, falling back to
+  every package when none exists, so validation cannot pass as a silent
+  no-op. `release.yml` makes a tagged binary release of one
   published package on demand, after registered validation, reproducible
   scratch builds and exact asset verification pass. Its checkouts, artifact
   transfers and idempotent publication step retry once across transient

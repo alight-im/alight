@@ -30,10 +30,27 @@ it is cut, not rotated weekly; until a train is certified the file says so in
 its heading. Keep every claim there tied to source changes and validation
 actually performed, the same standard as the weekly notes.
 
-### Train package and metadata records
+### Train release layout and metadata records
 
-Release automation ships a train as the reproducible `TPK1` package archive
-produced by `tarwin-package-pack pack`. Beside it,
+Release automation ships a train as the self-contained layout produced by
+`tarwin-package-pack release`: the reproducible `TPK1` package archive
+`train.tpk`, its canonical `TRM1` metadata `train.trm`, the deterministic
+bootable recovery image `recovery.img`, the exact authenticated recovery
+boot-set pair (`recovery.tir` with `recovery.sig`) and the canonical `TRL1`
+inventory `release.trl`. The inventory binds the train and security versions
+plus the size and whole-object SHA-256 of those five artifacts, so a mirror
+can detect a missing, truncated or substituted artifact before validating the
+large image. Staging the same authenticated input twice produces the same
+bytes for every artifact and the inventory on every host.
+
+`tarwin-package-pack releasecheck` authenticates the train and recovery pair
+from the layout, validates the recovery image byte for byte against the
+authenticated pair, requires every deterministic artifact to reproduce from
+the authenticated extraction and rejects foreign objects other than the
+`.DS_Store` and `._*` metadata names macOS adds to browsed or copied
+directories. The fixed namespace means a stale or unrelated file beside the
+train fails release validation instead of being published unnoticed.
+
 `tarwin-package-pack metadata` writes the canonical `TRM1` release metadata
 record: the train and security versions, target system root, kernel and
 system-call-table digests, package size and digest, and every image edition's
@@ -46,8 +63,8 @@ archive index. `tarwin-package-pack metacheck` byte-compares a served
 archive/metadata pair, so reproduction is part of release validation. `TRM1`
 binds digests only; authenticating the train's signers against enrolled roots
 remains `tarwin-package-check`'s contract. `TARWIN-CHANGES.md` stays the
-human-readable release record and `TRM1` the machine-read artifact record;
-neither replaces the other.
+human-readable release record, `TRM1` the machine-read update record and
+`TRL1` the machine-read layout inventory; each serves a distinct contract.
 
 - **`RELEASE.md`** describes actual changes for the release week, not a
   cumulative changelog. Keep claims tied to source changes and validation
@@ -86,11 +103,16 @@ push touched the package, while giving the full Linux matrix a standing
 verdict on environmental drift — toolchain, runner-image and dependency-host
 changes — outside any individual push.
 
-A change confined to `.github` is not package source and does not fan out the
-full matrix. The workflow removes those paths from the package input and adds
-MeshScale as a smoke input, so the push still exercises `ci.yml`'s detection,
-build, test, release-binary and artifact-upload path without charging every
-package for an infrastructure edit.
+`.github` is not package source. The workflow removes those paths from the
+package input and, whenever a pushed diff includes them, adds the first
+available smoke package in this order: `infrastructure/meshscale`,
+`tessera-packages/tarwin/tarwin-image`, `tessera-packages/tarwin/packaging`
+or `infrastructure/cairn-swift`. If the checkout carries none of them,
+detection deliberately treats every package as dirty. Either outcome still
+exercises `ci.yml`'s detection, build, test, release-binary and
+artifact-upload path; an infrastructure edit can never pass green because a
+missing smoke package matched nothing. When a smoke package exists, package
+changes outside `.github` keep their normal dirty closure alongside it.
 
 The open-source mirror publishes binary releases only through the manual
 `.github/workflows/release.yml` workflow. The person running it supplies a

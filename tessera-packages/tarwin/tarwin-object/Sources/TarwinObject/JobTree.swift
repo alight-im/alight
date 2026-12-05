@@ -114,6 +114,12 @@ public struct ProcessKey: Equatable {
 public struct JobUsage: Equatable {
   public fileprivate(set) var processes: UInt32 = 0
   public fileprivate(set) var footprint: UInt64 = 0
+  /// Kernel memory charged to this job or any job beneath it on behalf of the
+  /// objects it owns (Tarwin §9.1 "its owning job (for accounting)", §13.13).
+  /// It is not process footprint: object lifetime is handle ownership, not the
+  /// lifetime of whichever process created the object, so process teardown
+  /// never moves it. It consumes the same memory ceiling as footprint does.
+  public fileprivate(set) var kernelMemory: UInt64 = 0
 }
 
 /// Snapshot used for JobInfo production. CPU time is supplied by the scheduler
@@ -601,9 +607,13 @@ public struct JobTree: ~Copyable {
     let parentId = node.parent.map { jobs[$0].id } ?? 0
     let terminal = effectivelyKilled(job.slot)
     let state: UInt32 = terminal ? (node.usage.processes == 0 ? 2 : 1) : 0
+    // §13.13: the footprint a job is limited and reported on includes the
+    // kernel memory charged to it. The sum cannot overflow: every charge
+    // proved the total no larger than a limit, itself at most UInt64.max.
     return JobInfoValues(
       jobId: node.id, parentJobId: parentId, processCount: node.directProcesses,
-      childJobCount: node.childJobs, state: state, residentBytes: node.usage.footprint,
+      childJobCount: node.childJobs, state: state,
+      residentBytes: node.usage.footprint + node.usage.kernelMemory,
       cpuTime: cpuTime)
   }
 
@@ -711,8 +721,14 @@ public struct JobTree: ~Copyable {
           job,
           { i in
             let used = jobs[i].usage.footprint
+            let kernel = jobs[i].usage.kernelMemory
             let limit = jobs[i].limits!.footprint
-            return !jobs[i].killed && used <= limit && delta <= limit - used
+            // Overflow-free form of footprint + kernelMemory + delta <= limit.
+            // Kernel memory charged beneath this job consumes the same ceiling:
+            // a job whose objects hold most of its memory limit has that much
+            // less headroom for its processes' footprints (§11.1, §13.13).
+            return !jobs[i].killed && delta <= limit && used <= limit - delta
+              && kernel <= limit - delta - used
           })
       else { return false }
       _ = walk(job) {
@@ -728,6 +744,54 @@ public struct JobTree: ~Copyable {
     members[process.slot].footprint = amount
     return true
   }
+  /// Charge kernel memory allocated on this job's behalf — the objects it
+  /// owns and the fixed storage their handles and registries occupy — against
+  /// its memory ceiling and every ancestor's (Tarwin §9.1, §13.13; §13.10
+  /// "Kernel memory is charged to the job on whose behalf it is allocated").
+  /// The charge is atomic over the whole ancestry: either every ancestor
+  /// admits it or nothing is charged. It is refused in a killed subtree and
+  /// for a zero size, so exact pairing with `unchargeKernelMemory` never
+  /// depends on a charge that did not happen. Cost is the ancestry depth, as
+  /// for every tree accounting operation; no unrelated job is visited.
+  @_semantics("tarwin.context.any")
+  public func chargeKernelMemory(_ job: JobKey, bytes: UInt64) -> Bool {
+    guard valid(job), bytes != 0 else { return false }
+    guard
+      walk(
+        job.slot,
+        { i in
+          let footprint = jobs[i].usage.footprint
+          let kernel = jobs[i].usage.kernelMemory
+          let limit = jobs[i].limits!.footprint
+          return !jobs[i].killed && bytes <= limit && footprint <= limit - bytes
+            && kernel <= limit - bytes - footprint
+        })
+    else { return false }
+    _ = walk(job.slot) {
+      jobs[$0].usage.kernelMemory += bytes
+      return true
+    }
+    return true
+  }
+
+  /// Exact reversal of one successful `chargeKernelMemory` of the same size on
+  /// the same job. The pairing contract is the object's destruction edge: the
+  /// final releaser uncharges exactly what creation charged, even after the
+  /// job was killed or emptied, so this never refuses on state — only a
+  /// generation-stale key or a zero size is no charge at all. Subtraction
+  /// cannot underflow because every charge added exactly these bytes to every
+  /// ancestor this walk visits and removal of the job is refused while any
+  /// charge stands.
+  @_semantics("tarwin.context.any")
+  public func unchargeKernelMemory(_ job: JobKey, bytes: UInt64) -> Bool {
+    guard valid(job), bytes != 0 else { return false }
+    _ = walk(job.slot) {
+      jobs[$0].usage.kernelMemory -= bytes
+      return true
+    }
+    return true
+  }
+
   /// Observerless compatibility form. This detach never consumes a Dead
   /// transition's exactly-once publication: a killed job it leaves empty
   /// stays publishable, so a later observer-carrying kill or detach still
@@ -799,8 +863,14 @@ public struct JobTree: ~Copyable {
   }
   @_semantics("tarwin.context.any")
   public func remove(_ job: JobKey) -> Bool {
+    // A job whose objects still hold charged kernel memory is not empty even
+    // when no process or child remains: the charges' destruction edges name
+    // this job and would underflow a recycled slot's accounting. Footprint
+    // reaches zero exactly when the last process detaches; naming both zero
+    // tests makes the empty-leaf rule explicit rather than inherited.
     guard valid(job), job != root, jobs[job.slot].usage.processes == 0,
-      jobs[job.slot].firstChild == -1
+      jobs[job.slot].firstChild == -1, jobs[job.slot].usage.kernelMemory == 0,
+      jobs[job.slot].usage.footprint == 0
     else { return false }
     if let parent = jobs[job.slot].parent {
       let previous = jobs[job.slot].prevSibling
