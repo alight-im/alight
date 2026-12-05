@@ -31,6 +31,10 @@ name: CI
 #   (`swift:` image tags are mutable) and split per purpose, so a debug
 #   build never restores release objects or vice versa and a container
 #   image update can never hand a stale object tree to a new compiler.
+#   Exact keys also carry the run and attempt because cache entries are
+#   immutable: every run saves the incremental tree it leaves behind as a
+#   new generation, the prefix restore key selects the newest prior one,
+#   and a poisoned generation can never occupy the same key forever.
 # - Environmental failures are isolated from verdicts: the push's base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
@@ -334,7 +338,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ${{ matrix.pkg.path }}/.build
-          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
+          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build
         working-directory: ${{ matrix.pkg.path }}
@@ -415,7 +419,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build ${{ matrix.bin.product }}
         working-directory: ${{ matrix.bin.path }}

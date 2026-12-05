@@ -17,8 +17,10 @@ public enum SensorKind: UInt32, Equatable, Hashable, Sendable {
   case linearAcceleration = 7
   case rotationVector = 8
   case stepCounter = 9
+  case stepDetector = 10
   case temperature = 11
   case humidity = 12
+  case heartRate = 13
   case hinge = 14
 }
 
@@ -44,7 +46,8 @@ extension SensorKind {
     case .accelerometer, .gyroscope, .magnetometer, .gravity, .linearAcceleration:
       return .vector3F32
     case .rotationVector: return .quaternionF32
-    case .barometer, .ambientLight, .proximity, .temperature, .humidity, .stepCounter, .hinge:
+    case .barometer, .ambientLight, .proximity, .temperature, .humidity, .stepCounter,
+      .stepDetector, .heartRate, .hinge:
       return .scalarF32
     }
   }
@@ -59,6 +62,7 @@ enum SensorUsage {
   static let proximity: UInt16 = 0x12
   static let pressure: UInt16 = 0x31
   static let humidity: UInt16 = 0x32
+  static let heartRateSensor: UInt16 = 0x16
   static let temperature: UInt16 = 0x33
   static let ambientLight: UInt16 = 0x41
   static let accelerometer3D: UInt16 = 0x73
@@ -68,6 +72,7 @@ enum SensorUsage {
   static let compass3D: UInt16 = 0x83
   static let deviceOrientation: UInt16 = 0x8a
   static let pedometer: UInt16 = 0xb4
+  static let stepDetection: UInt16 = 0xb5
   static let hingeAngleSensor: UInt16 = 0xe4
 
   // Common fields of an input report.
@@ -96,8 +101,10 @@ enum SensorUsage {
   static let magneticFluxX: UInt16 = 0x485
   static let humanPresence: UInt16 = 0x4b1
   static let humanProximityRange: UInt16 = 0x4b2
+  static let heartRate: UInt16 = 0x4b8
   static let illuminance: UInt16 = 0x4d1
   static let stepCount: UInt16 = 0x594
+  static let stepType: UInt16 = 0x597
   static let hingeAngle: UInt16 = 0x5e1
 
   // A data field's usage with a modifier in its top four bits names a
@@ -124,6 +131,10 @@ enum SensorUsage {
   static let powerStandbyWithWake: UInt16 = 0x853
   static let powerOff: UInt16 = 0x855
   static let powerLast: UInt16 = 0x855
+
+  // The footstep types a step detector reports.
+  static let stepTypeFirst: UInt16 = 0x990
+  static let stepTypeLast: UInt16 = 0x992
 }
 
 /// Values of the Unit item the driver understands. A sensor whose field

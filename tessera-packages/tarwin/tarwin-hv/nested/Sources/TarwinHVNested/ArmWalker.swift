@@ -248,7 +248,7 @@ public struct ArmStageOneWalker: Sendable {
 
     if leafEntry & Self.accessFlag == 0 {
       guard configuration.accessFlagUpdate else {
-        return .fault(.stage1Permission(virtualAddress, operation))
+        return .fault(.stage1AccessState(virtualAddress, operation))
       }
     }
 

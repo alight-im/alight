@@ -86,7 +86,8 @@ public struct BlockSlot: ~Copyable {
   var turn = BlockLinks()
   /// Largest end LBA in this operation's range subtree.
   var reach: UInt64 = 0
-  /// Neighbours in acceptance order across the whole device.
+  /// Neighbours in acceptance order across the whole device while scheduled;
+  /// neighbours in terminal-release order once port-backed device work ends.
   var before: Int32 = -1
   var after: Int32 = -1
   /// Next slot with the same ID bucket, or the next empty slot.
@@ -176,6 +177,11 @@ public struct BlockQueue: ~Copyable {
   var lastFlush: Int32 = -1
   var firstReplay: Int32 = -1
   var lastReplay: Int32 = -1
+  /// Port-backed operations whose device work is terminal but whose pins or
+  /// completion reservation are still held. These slots reuse the acceptance
+  /// links they no longer occupy, oldest terminal first.
+  var firstTerminal: Int32 = -1
+  var lastTerminal: Int32 = -1
   /// §20.2 throttle accounting: the blocks each side completed while the
   /// other side had work on the device, over a window of recent work.
   /// Foreground is UserInitiated and above — the classes that bypass.
@@ -445,18 +451,11 @@ public struct BlockQueue: ~Copyable {
     return ticket(at: index)
   }
 
-  /// Remove an operation from scheduling without discarding its client-facing
-  /// slot identity. Port-backed operations use this while terminal status,
-  /// pinned buffers and the completion reservation are retired.
-  mutating func forget(_ id: UInt64) {
-    guard let index = index(of: id) else { return }
-    unschedule(at: index)
-  }
-
   /// Count a terminal device transfer in the share window. This is
   /// deliberately separate from removing the operation: port-backed
-  /// operations stay scheduler-visible until DMA retirement, while the
-  /// device bandwidth was already consumed by the completion being accounted.
+  /// operations leave scheduling here but keep their slots for DMA
+  /// retirement, while the device bandwidth was already consumed by the
+  /// completion being accounted.
   ///
   /// A transfer counts only if the other side had work on the device at
   /// some time while it was in flight: present when it was issued, arrived

@@ -34,15 +34,20 @@ carry a hub.
 Kinds served: accelerometer, gyroscope, magnetometer, barometer, ambient
 light (illuminance), proximity (a range, or presence only), gravity,
 linear acceleration, step counter (a pedometer's count of steps since its
-reset), hinge (the interior angle of a foldable's two panels), rotation
-vector (device orientation as a quaternion), temperature and humidity.
+reset), step detector, heart rate, hinge (the interior angle of a
+foldable's two panels), rotation vector (device orientation as a
+quaternion), temperature and humidity.
 Samples are single-precision values in m/s², rad/s, µT, hPa, lux, cm, °C,
-percent, steps and radians; a hinge in degrees, as the usage tables write
-it, is radians here, as every angular quantity is. Temperatures in kelvin
-or degrees Fahrenheit are shifted into degrees Celsius at any unit
+percent, steps, beats a minute and radians; a hinge in degrees, as the
+usage tables write it, is radians here, as every angular quantity is. A
+step detector's sample is always one: the HID report carries the kind of
+footstep, while the service's kind carries only that a step was detected.
+Temperatures in kelvin or degrees Fahrenheit are shifted into degrees
+Celsius at any unit
 exponent, and a resolution, being a width rather than a value, is scaled
 but never shifted. A step count in a unit that is not a plain count is
-not served.
+not served, nor is a heart rate in an overridden unit: the usage tables
+do not allow one.
 
 A sensor that stamps its own samples has them placed on the system clock
 by those stamps, so the samples of a batch are as far apart as they were
@@ -58,8 +63,8 @@ hub that holds feature reports as a device does and rounds intervals.
 `ThroughputTests.swift` prints the cost of a report, a configuration and a
 bring-up, and checks that a report costs no more after a million others.
 
-The usage and unit numbers are from the HID Sensor Usages tables as the
-author knows them. No emulator available here has a HID sensor hub, and no
+The usage and unit numbers are those of HID Usage Tables 1.6's Sensors
+page. No emulator available here has a HID sensor hub, and no
 descriptor captured from a real one is in the tests: the fixture is
 written from the tables' own example layout. Nothing holds the driver to
 real hardware.
@@ -69,8 +74,8 @@ real hardware.
 - The bus bindings: `drivers/i2c-hid` (`I2CHIDSensorDevice`) and
   `drivers/usb` (`UsbHIDSensorDriver`) hand a hub to this package and
   register `SensorsFamily`.
-- Inclinometers (the sensor service has no kind for a tilt meter), step
-  detectors, activity and device-position sensors, heart rate, the colour
-  channels of a light sensor.
+- Inclinometers (the sensor service has no kind for a tilt meter), activity
+  and device-position sensors, significant motion, orientation beyond the
+  rotation vector, and the colour channels of a light sensor.
 - The sensor service's side: permissions and rate limits for applications
   (DeviceKit.md 13.3 item 4).

@@ -168,14 +168,20 @@ public enum SensorHubFixture {
   public static let pedometerReport: UInt8 = 5
   public static let hingeReport: UInt8 = 6
   public static let temperatureReport: UInt8 = 7
+  public static let stepDetectionReport: UInt8 = 8
+  public static let heartRateReport: UInt8 = 9
 
   /// A hub of the sensors of a foldable handheld: a linear accelerometer
   /// (report 4: X, Y, Z in hundredths of a g, as the accelerometer of
   /// `hub` writes them), a pedometer (report 5: a 32-bit step count), a
-  /// hinge (report 6: the angle in tenths of a degree) and a temperature
+  /// hinge (report 6: the angle in tenths of a degree), a temperature
   /// sensor (report 7: hundredths of `temperatureUnit`, kelvin unless the
-  /// test asks otherwise). None has a feature report.
-  public static func wearable(temperatureUnit: Int64 = 0x0100_0100) -> [UInt8] {
+  /// test asks otherwise), a step detector (report 8: one footstep type)
+  /// and a heart-rate sensor (report 9: beats a minute). None has a
+  /// feature report.
+  public static func wearable(
+    temperatureUnit: Int64 = 0x0100_0100, heartRateUnit: Int64 = 0
+  ) -> [UInt8] {
     var d = HIDDescriptorWriter()
     d.usagePage(0x20)
     d.usage(0x01)
@@ -220,6 +226,22 @@ public enum SensorHubFixture {
     d.range(-32767, 32767)
     d.size(16)
     d.unit(temperatureUnit, exponent: -2)
+    d.input()
+    d.end()
+
+    d.reportID(Int64(stepDetectionReport))
+    d.usage(0xb5)
+    d.collection(0x00)
+    d.selectors(0x597, [0x990, 0x991, 0x992], input: true)
+    d.end()
+
+    d.reportID(Int64(heartRateReport))
+    d.usage(0x16)
+    d.collection(0x00)
+    d.usage(0x4b8)
+    d.range(0, 0xffff)
+    d.size(16)
+    d.unit(heartRateUnit)
     d.input()
     d.end()
 

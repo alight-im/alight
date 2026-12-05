@@ -1202,6 +1202,14 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(
       invoke(&provider, TarwinCall.memoryReserve, [page, page, UInt64.max]).status,
       syscallStatus(1, 1))
+    // A huge but well-formed alignment cannot be satisfied in the ordinary
+    // user region. Rounding the drawn start toward it must fail as resource
+    // exhaustion, never trap in overflowing arithmetic.
+    context.placementDraws = [0]
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryReserve, [page, UInt64(1) << 63, 0]).status,
+      syscallStatus(30, 1))
+    XCTAssertTrue(context.placementDraws.isEmpty)
   }
 
   func testRetiredBindingRetriesAfterPinIsReleased() {

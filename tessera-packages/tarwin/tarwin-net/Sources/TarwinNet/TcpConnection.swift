@@ -352,6 +352,35 @@ private struct TcpReferenceHoldSlab: ~Copyable {
   func removeAll() { withHolds { $0.removeAll() } }
 }
 
+/// The room a connection writes one segment into before handing it on
+/// (decision NET-109, a step of the kernel-profile conversion program in
+/// WORKER.md). The memory is fixed at creation and never grown, sized from
+/// the connection's path to the largest emission request the sending path can
+/// make: the maximum-size IP/TCP header plus the largest of the path MSS, an
+/// active open's conservative Fast Open payload and a segmentation
+/// superframe's concatenated payload. The hosted growing `TcpSegmentScratch`
+/// is retired; once the whole connection slab is owner-supplied this memory
+/// is the layout's scratch range.
+private struct TcpSegmentScratchSlab: ~Copyable {
+  private let bytes: UnsafeMutableRawBufferPointer
+
+  init(byteCount: Int) {
+    precondition(byteCount > 0, "segment scratch capacity out of range")
+    bytes = .allocate(byteCount: byteCount, alignment: 8)
+  }
+
+  deinit {
+    bytes.deallocate()
+  }
+
+  /// Exactly `room` bytes of the fixed memory. A larger request is a sizing
+  /// proof failure in the connection, not input and never a reason to grow.
+  func slice(room: Int) -> UnsafeMutableRawBufferPointer {
+    precondition(room >= 0 && room <= bytes.count, "segment emission exceeds fixed scratch")
+    return UnsafeMutableRawBufferPointer(rebasing: bytes[..<room])
+  }
+}
+
 /// Receive half of one connection over slab storage (decision NET-105, the
 /// first step of the kernel-profile conversion program in WORKER.md). The
 /// reassembly is `TcpReassembly` exactly; the ring bytes and run words it
@@ -486,8 +515,10 @@ public struct TcpConnection: ~Copyable {
   private var crossed: TcpPeerSyn?
   private let output = TcpOutputSlab()
   private var corkUntil: UInt64?
-  /// Where each segment is written before it is handed on.
-  private var segmentRoom = TcpSegmentScratch()
+  /// Where each segment is written before it is handed on. The capacity is
+  /// fixed from the path at creation; emission bounds are proved against it
+  /// rather than the storage growing to meet a mistake.
+  private let segmentRoom: TcpSegmentScratchSlab
   /// Sources with bytes not yet acknowledged, oldest first, and the
   /// owner's report of their release (decision NET-077). Acknowledgment is
   /// cumulative, so sources finish in the order they were written.
@@ -763,6 +794,19 @@ public struct TcpConnection: ~Copyable {
     var probePending: Bool
   }
   private var emptyCloseProof: EmptyCloseProof?
+  /// Bytes of fixed emission scratch this path can ever ask for. Ordinary
+  /// payload is bounded by the path MSS, an active open's SYN payload by the
+  /// conservative RFC 7413 limit and a segmentation superframe by the frame
+  /// cap less the maximum headers. The request adds the maximum IP/TCP
+  /// header before it knows how many option bytes the segment will actually use.
+  private static func segmentScratchBytes(path: TcpPath) -> Int {
+    let header = path.headerLength(optionBytes: tcpOptionLimit)
+    let fastOpenPayload = path.ip == 20 ? 536 : 1220
+    let frameCap = min(path.tcpSegmentationFrameBytes, 65_535)
+    let segmentedPayload = path.tcpSegmentationFrameBytes > 0 ? max(0, frameCap - path.ip - 60) : 0
+    return header + max(max(path.mss, fastOpenPayload), segmentedPayload)
+  }
+
   /// Supply a private per-connection timestamp offset to offer timestamps.
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
@@ -783,6 +827,7 @@ public struct TcpConnection: ~Copyable {
     mpSendBase = initialSequence &+ 1
     roundSeq = initialSequence
     self.path = path
+    segmentRoom = TcpSegmentScratchSlab(byteCount: Self.segmentScratchBytes(path: path))
     next = initialSequence
     una = initialSequence
     capacity = receiveBytes
@@ -827,6 +872,7 @@ public struct TcpConnection: ~Copyable {
         swsMss: min(Int(peer.mss ?? UInt16(path.ip == 20 ? 536 : 1220)), path.mss))
     else { return nil }
     self.path = path
+    segmentRoom = TcpSegmentScratchSlab(byteCount: Self.segmentScratchBytes(path: path))
     self.capacity = capacity
     self.timestampOffset = timestampOffset
     retryLimit = 5
@@ -1188,11 +1234,8 @@ public struct TcpConnection: ~Copyable {
   private mutating func withSegmentRoom<R>(
     _ room: Int, _ body: (inout TcpConnection, UnsafeMutableRawBufferPointer) -> R
   ) -> R {
-    var held = TcpSegmentScratch()
-    swap(&held, &segmentRoom)
-    let result = held.with(room: room) { body(&self, $0) }
-    swap(&held, &segmentRoom)
-    return result
+    let storage = segmentRoom.slice(room: room)
+    return body(&self, storage)
   }
   /// Hand on a segment with no payload whose options `write` puts
   /// together. False when `write` refuses, the options do not fit or

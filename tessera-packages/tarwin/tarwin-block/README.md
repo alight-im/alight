@@ -22,14 +22,17 @@ change blocks) that find the operations overlapping a range without visiting
 the rest, a count on each operation of the earlier conflicting operations it
 waits for and of the later ones waiting on it, one ready tree per hardware
 queue and ready level whose leftmost node is the oldest unblocked operation,
-the flushes in order, and the pending replays in order. Accepting, issuing and
+the flushes in order, the pending replays in order, and terminal port work in
+release order. Accepting, issuing and
 completing an operation cost a few tree levels plus the operations whose
 blocks it overlaps; a restart and a removal visit each scheduled operation
 once. Per-queue state lives in the slab too, so a slab holds at least one slot
 per hardware queue. `PortBlockQueue` reserves each completion-port operation with the
 block operation's ID as its attachment, so `cancel` finds the slot through the
 ID index and then compares the whole token; its cost does not follow the slab
-(`testCancelCostDoesNotGrowWithTheStandingOperations`).
+(`testCancelCostDoesNotGrowWithTheStandingOperations`). The same benchmark
+drains each operation through `releaseTerminal`: terminal slots are already
+linked oldest-first, so the drain needs no caller-held IDs or slab scan.
 
 `SchedulerModelTests` holds the ordering rule written as a full rescan and
 checks, on random workloads over several queues, depths and class mixes with
@@ -79,9 +82,9 @@ Geometry and feature limits gate flush, FUA, discard, zero, atomic-unit and whol
 
 ## Client completion ports
 
-`PortBlockQueue` binds the driver scheduler to one-shot LibTessera I/O packets. Submission reserves a credit on the caller's retained port before exposing work to the driver. Backpressure returns no request ID. Dispatch and driver reply validation use the same queue and epoch. An accepted reply ends the operation's hardware-queue occupancy and range ordering immediately; the slot then carries only terminal status, pinned-buffer retirement and the port reservation, so finished work cannot block the device while client buffers are being retired. Only a successful buffer retirement releases the credit into the port. Out-of-order driver replies stay ordered per client object on its port. Port closure discards packets, not outstanding DMA.
+`PortBlockQueue` binds the driver scheduler to one-shot LibTessera I/O packets. Submission reserves a credit on the caller's retained port before exposing work to the driver. Backpressure returns no request ID. Dispatch and driver reply validation use the same queue and epoch. An accepted reply ends the operation's hardware-queue occupancy and range ordering immediately; the slot then carries only terminal status, pinned-buffer retirement and the port reservation, so finished work cannot block the device while client buffers are being retired. Only a successful buffer retirement releases the credit into the port. Out-of-order driver replies stay ordered per client object on its port. Port closure discards packets, not outstanding DMA. `releaseTerminal` releases the oldest terminal operation without knowing its ID; a failed buffer retirement reports `retry` and leaves that operation, its pins and its credit intact.
 
-When draining a failed backend, stop publication first. Do not replay finished or cancelled operations. A failed drain or failed buffer retirement retains the pending references for retry. Remaining operations replay after an epoch change; permanent removal delivers DeviceLost at the public ABI. Integration still needs the kernel's real port-object lookup, locks, pinning and wakeup providers.
+When draining a failed backend, stop publication first. Do not replay finished or cancelled operations. A failed drain or failed buffer retirement retains the pending references for retry. Remaining operations replay after an epoch change; permanent removal marks every live operation DeviceLost and `releaseTerminal` drains those terminal operations in order at the public ABI. Integration still needs the kernel's real port-object lookup, locks, pinning and wakeup providers.
 
 ## Request and completion events
 

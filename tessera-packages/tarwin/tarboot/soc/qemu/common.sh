@@ -132,7 +132,7 @@ python3 "$here/overlay.py" "$set/overlay.dtbo"
 pack_set() { # name, slot (A, B or recovery), security version, [kernel image], [flags]
   printf '{"flags":[%s],"kernelOptions":[],"securityVersion":%s,"slot":"%s"}' "${5:-}" "$3" "$2" \
     > "$set/boot.json"
-  "$pack" "$set/$1.TIR" kernel="${4:-$set/kernel}" boot.json="$set/boot.json" \
+  "$pack" "$set/$1.TIR" --complete --driver drivers/nvme kernel="${4:-$set/kernel}" boot.json="$set/boot.json" \
     tessera.init="$set/tessera.init" devicekit.manager="$set/devicekit.manager" \
     LibTessera="$set/LibTessera" system.trfs.root="$set/system.trfs.root" \
     drivers/nvme="$set/nvme" dtoverlays/boot-test="$set/overlay.dtbo"

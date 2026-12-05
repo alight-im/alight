@@ -10,8 +10,9 @@ import TarwinDeviceKit
 /// kind's samples: m/s² (accelerometer, gravity, linear acceleration),
 /// rad/s (gyroscope), µT (magnetometer), hPa (barometer), lux (ambient
 /// light), cm (proximity), °C (temperature), percent (humidity), steps
-/// (step counter), radians (hinge); a rotation vector is a unit quaternion
-/// (x, y, z, w).
+/// (step counter), beats a minute (heart rate), radians (hinge); a step
+/// detector's sample is one for each detected step; a rotation vector is
+/// a unit quaternion (x, y, z, w).
 public struct SensorInfo: Equatable, Sendable {
   /// The sensor's index in its hub: what `configure` takes and samples carry.
   public let index: Int
