@@ -18,6 +18,8 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     public var bulk = false
     /// A second format, Motion-JPEG.
     public var mjpeg = true
+    /// A frame-based format, H.264.
+    public var h264 = false
     /// Whether the terminals have controls.
     public var controls = true
     /// Whether the control interface has a status endpoint.
@@ -57,12 +59,15 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     public var width: Int
     public var height: Int
     public var mjpeg: Bool
-    public init(format: UInt8, frame: UInt8, width: Int, height: Int, mjpeg: Bool) {
+    /// A frame-based compressed format; exclusive with `mjpeg`.
+    public var h264: Bool
+    public init(format: UInt8, frame: UInt8, width: Int, height: Int, mjpeg: Bool, h264: Bool = false) {
       self.format = format
       self.frame = frame
       self.width = width
       self.height = height
       self.mjpeg = mjpeg
+      self.h264 = h264
     }
   }
 
@@ -126,6 +131,9 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       Mode(format: 1, frame: 2, width: 320, height: 240, mjpeg: false),
     ]
     if options.mjpeg { list.append(Mode(format: 2, frame: 1, width: 640, height: 480, mjpeg: true)) }
+    if options.h264 {
+      list.append(Mode(format: 3, frame: 1, width: 640, height: 480, mjpeg: false, h264: true))
+    }
     return list
   }
 
@@ -172,9 +180,23 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       formats += [11, 0x24, 6, 2, 1, 1, 1, 0, 0, 0, 0]
       formats += frame(7, 1, 640, 480, Self.mjpegMost)
     }
+    if options.h264 {
+      // A frame-based format (Frame Based Payload 3.1.1): the H.264
+      // GUID, one frame size, one picture a frame of no fixed length.
+      formats += [28, 0x24, 0x10, 3, 1, 0x48, 0x32, 0x36, 0x34]
+      formats += [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
+      formats += [16, 1, 0, 0, 0, 0, 1]
+      // Its frame (3.1.2): the line size takes the greatest frame size's
+      // place, and the interval count sits before it.
+      var d: [UInt8] = [UInt8(26 + 4 * Self.intervals.count), 0x24, 0x11, 1, 0]
+      d += le16(640) + le16(480) + le32(2_000_000) + le32(40_000_000)
+      d += le32(Int(Self.intervals[0])) + [UInt8(Self.intervals.count)] + le32(0)
+      for interval in Self.intervals { d += le32(Int(interval)) }
+      formats += d
+    }
     // Colour matching, which a host may pass over.
     formats += [6, 0x24, 0x0d, 1, 1, 4]
-    let count = options.mjpeg ? 2 : 1
+    let count = 1 + (options.mjpeg ? 1 : 0) + (options.h264 ? 1 : 0)
     let header = 13 + count
     var input: [UInt8] = [UInt8(header), 0x24, 1, UInt8(count)]
     input += le16(header + formats.count) + [0x81, 0, 3, 0, options.status ? 1 : 0, 0, 1]
@@ -232,10 +254,23 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   // MARK: Frames
 
   static let mjpegMost = 12_000
+  static let h264Most = 8_000
 
   /// The bytes of frame `number` (from one) of a mode: what a host that
   /// delivers the frame whole has to deliver.
   public static func frame(_ number: Int, mode: Mode) -> [UInt8] {
+    if mode.h264 {
+      // One picture's bitstream, the start code of its first unit first,
+      // shorter or longer as compressed frames are.
+      var bytes: [UInt8] = [0, 0, 0, 1, 0x65]
+      let count = 1200 + number * 977 % 3500
+      var seed = UInt32(truncatingIfNeeded: number) &* 2_654_435_761
+      for _ in 0..<count {
+        seed = seed &* 1_664_525 &+ 1_013_904_223
+        bytes.append(UInt8(seed >> 24))
+      }
+      return bytes
+    }
     if mode.mjpeg {
       var bytes: [UInt8] = [0xff, 0xd8]
       let count = 3000 + number * 977 % 5000
@@ -267,7 +302,8 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     func le32(_ value: Int) -> [UInt8] {
       [UInt8(value & 0xff), UInt8(value >> 8 & 0xff), UInt8(value >> 16 & 0xff), UInt8(value >> 24 & 0xff)]
     }
-    let frameBytes = mode.mjpeg ? Self.mjpegMost : mode.width * mode.height * 2
+    let frameBytes =
+      mode.h264 ? Self.h264Most : mode.mjpeg ? Self.mjpegMost : mode.width * mode.height * 2
     let payload: Int
     if options.bulk {
       payload = options.bulkPayloadBytes

@@ -237,3 +237,6 @@ let jpeg = CameraStreamFormat(pixel: .mjpeg, width: 640, height: 480, interval: 
 let smallMode = SimulatedCamera.Mode(format: 1, frame: 1, width: 160, height: 120, mjpeg: false)
 let largeMode = SimulatedCamera.Mode(format: 1, frame: 2, width: 320, height: 240, mjpeg: false)
 let jpegMode = SimulatedCamera.Mode(format: 2, frame: 1, width: 640, height: 480, mjpeg: true)
+let compressed = CameraStreamFormat(pixel: .h264, width: 640, height: 480, interval: 333_333)
+let compressedMode = SimulatedCamera.Mode(
+  format: 3, frame: 1, width: 640, height: 480, mjpeg: false, h264: true)

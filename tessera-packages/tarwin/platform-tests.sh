@@ -606,6 +606,78 @@ else
         echo "live recovery probe: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)" >&2
     fi
 fi
+
+# The recovery boot set probe is the boot-chain integration of recovery
+# itself: a signed BOOT-RECOVERY set whose kernel is the recovery program is
+# verified, measured and entered by tarboot's real SoC payload on QEMU's
+# virt machines under section 6.6, after the same kernel booted as slot A's
+# serves nobody, and the recovery wire is then driven over the machine's
+# serial port through status, diagnostics, repair, restore, erase, reinstall
+# and restart, with the device state read out of the emulator's memory
+# rather than trusted from the tool's output. It runs one machine per ISA
+# (aarch64 or rv64), so beside the emulators it needs swtpm, python3, an
+# OpenSSL that signs ML-DSA-65, the Embedded Swift toolchain tarboot builds
+# with and for rv64 a QEMU new enough that its SBI firmware offers landing
+# pads and shadow stacks (10.x and later ship one; TARBOOT_SBI naming a
+# firmware image overrides that requirement). All of it is machine-local
+# harness equipment: absence is reported, never failed.
+recovery_set_tools=yes
+for tool in swtpm python3 timeout nice; do
+    if ! have "$tool"; then
+        recovery_set_tools=
+    fi
+done
+recovery_set_openssl=$(command -v "${OPENSSL:-openssl}" 2>/dev/null || true)
+if [ -z "$recovery_set_openssl" ] || ! "$recovery_set_openssl" list -signature-algorithms 2>/dev/null | grep -q ML-DSA-65; then
+    recovery_set_tools=
+fi
+if [ -z "$recovery_set_tools" ]; then
+    echo "recovery boot set probe: not run on this host (swtpm, python3, timeout, nice or an ML-DSA-65 OpenSSL is not on PATH)" >&2
+else
+    recovery_set_archs=
+    recovery_set_missing=
+    for recovery_set_arch in aarch64 rv64; do
+        case " $guest_archs " in
+            *" $recovery_set_arch "*) ;;
+            *) continue ;;
+        esac
+        case $recovery_set_arch in
+            aarch64) recovery_set_target=aarch64-none-none-elf ;;
+            rv64) recovery_set_target=riscv64-none-none-eabi ;;
+        esac
+        if ! embedded_swift_capable "$recovery_set_target"; then
+            recovery_set_missing="$recovery_set_missing $recovery_set_arch(embedded)"
+            continue
+        fi
+        if [ "$recovery_set_arch" = rv64 ] && [ -z "${TARBOOT_SBI:-}" ]; then
+            recovery_set_qemu_major=$(qemu-system-riscv64 --version 2>/dev/null | sed -n 's/^QEMU emulator version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+            case ${recovery_set_qemu_major:-0} in
+                ''|*[!0-9]*) recovery_set_qemu_major=0 ;;
+            esac
+            if [ "$recovery_set_qemu_major" -lt 10 ]; then
+                recovery_set_missing="$recovery_set_missing rv64(sbi)"
+                continue
+            fi
+        fi
+        recovery_set_archs="$recovery_set_archs $recovery_set_arch"
+    done
+    recovery_set_archs=${recovery_set_archs# }
+    recovery_set_missing=${recovery_set_missing# }
+    if [ -n "$recovery_set_missing" ]; then
+        echo "recovery boot set probe: not run for $recovery_set_missing on this host (swiftc cannot compile that ISA's Embedded Swift target, or the rv64 firmware is too old for landing pads and shadow stacks)" >&2
+    fi
+    if [ -z "$recovery_set_archs" ]; then
+        echo "recovery boot set probe: not run on this host (no QEMU system emulator for aarch64 or rv64)" >&2
+    elif embedded_toolchain; then
+        for recovery_set_arch in $recovery_set_archs; do
+            mkdir -p "$out/recovery-set-build-$recovery_set_arch"
+            ( export RECOVERY_PROBE_SCRATCH="$out/recovery-set-build-$recovery_set_arch"
+              run_script_embedded "$root/tarwin-panic/recovery/RecoveryBootSet/run.sh" "$recovery_set_arch" )
+        done
+    else
+        echo "recovery boot set probe: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)" >&2
+    fi
+fi
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"

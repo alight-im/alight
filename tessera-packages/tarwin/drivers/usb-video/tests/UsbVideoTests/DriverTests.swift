@@ -123,6 +123,44 @@ final class DriverTests: XCTestCase {
     try checkFrames(.init(), jpeg, jpegMode)
   }
 
+  func testH264FramesOfVaryingLengthArriveWhole() throws {
+    var options = SimulatedCamera.Options()
+    options.h264 = true
+    let rig = try Rig(options)
+    let description = try XCTUnwrap(try rig.start().first)
+    XCTAssertEqual(
+      description.modes.last,
+      CameraModeDescription(
+        pixel: .h264, width: 640, height: 480, intervals: .discrete(SimulatedCamera.intervals)))
+    try checkFrames(options, compressed, compressedMode)
+    options.bulk = true
+    try checkFrames(options, compressed, compressedMode)
+  }
+
+  func testH264FramesThatGoWrongAreDroppedAndTheNextOnesStillArrive() throws {
+    var options = SimulatedCamera.Options()
+    options.h264 = true
+    let rig = try Rig(options)
+    // A compressed frame has no fixed shape, so the faults that cost it
+    // are the ones the payload stream itself carries: the camera's error
+    // mark and a header that is no header. Bytes that never arrive inside
+    // a frame cannot be told apart from a shorter picture.
+    rig.camera.faults[2] = .errorBit
+    rig.camera.faults[4] = .badHeader
+    try rig.start()
+    try rig.stream(compressed)
+    XCTAssertTrue(try rig.run(turns: 40_000) { rig.client.taken.count >= 3 })
+    // Frames 1, 3 and 5 arrived whole, in order; what was wrong is not
+    // there.
+    for (frame, number) in zip(rig.client.taken, [1, 3, 5]) {
+      XCTAssertTrue(
+        frame.bytes == SimulatedCamera.frame(number, mode: compressedMode), "frame \(number)")
+    }
+    let state = try XCTUnwrap(rig.driver.cameraState(0))
+    XCTAssertEqual(state.counters.framesDropped, 2)
+    rig.assertClean()
+  }
+
   func testEveryRevisionOfTheClassNegotiatesWithItsOwnParameters() throws {
     for version: UInt16 in [0x0100, 0x0110, 0x0150] {
       var options = SimulatedCamera.Options()

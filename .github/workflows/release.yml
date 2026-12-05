@@ -1,10 +1,12 @@
 name: Release
 
-# A tagged binary release for one package, run by hand: pick the package
+# A tagged binary release for one package is run by hand: pick the package
 # path (one of releaseProducts in .github/scripts/detect_dirty.swift) and a
 # tag; the workflow builds every release product of that package — macOS on
 # xcode-27, Linux in the Swift container — and creates the GitHub release
-# with the binaries attached.
+# with the binaries attached. When this workflow or its scripts change, the
+# same file also runs the release automation's regression suite without
+# entering the publication path.
 #
 # Day-to-day binaries do not come from here: every push already uploads the
 # latest builds as Actions artifacts (ci.yml's `binaries-*` jobs). This
@@ -18,7 +20,13 @@ name: Release
 #   of after the whole build matrix has run;
 # - the plan first runs the release automation's fixture regression suite, so
 #   a validator that stopped refusing bad input cannot be used to publish a
-#   release merely because the workflow itself still parses;
+#   release merely because the workflow itself still parses. Changes to the
+#   workflow or its scripts also run that suite on pushes and pull requests,
+#   so a regression is caught where it lands instead of at the next tag;
+# - only a manual dispatch can enter the release path: the push and
+#   pull-request triggers above are automation validation only, while write
+#   permission is confined to the final publication job rather than being
+#   available to every compile and test step;
 # - stored release notes are validated before the matrix starts; Tarwin
 #   releases cite the exact train section named by the tag instead of using
 #   generated notes that omit the release record;
@@ -77,16 +85,49 @@ on:
       tag:
         description: "Release tag, e.g. meshscale-26.11.4"
         required: true
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
 
+# Publication itself elevates its own job to contents: write. Every other
+# job only checks out source and uses the artifact service, so the default
+# token stays read-only even while release compilation executes it.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ inputs.package }}
+  group: release-${{ github.event_name }}-${{ inputs.package || github.ref }}
 
 jobs:
+  automation-test:
+    name: Release automation regression tests
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-noble
+    timeout-minutes: 10
+    steps:
+      # Same transient-checkout isolation as the release path: the push or
+      # pull request must test the automation, not mistake one dropped network
+      # response for a regression in it.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
+      - name: Regression-test the release automation
+        run: bash .github/scripts/test_release_scripts.sh
+
   plan:
     name: Release plan
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     container: swift:6.4.2-noble
     timeout-minutes: 10
@@ -136,6 +177,7 @@ jobs:
 
   validate-linux:
     name: Validate release behavior (Linux)
+    if: github.event_name == 'workflow_dispatch'
     needs: plan
     runs-on: ubuntu-24.04
     container: swift:6.4.2-noble
@@ -170,6 +212,7 @@ jobs:
 
   validate-macos:
     name: Validate release behavior (macOS)
+    if: github.event_name == 'workflow_dispatch'
     needs: plan
     runs-on: xcode-27
     timeout-minutes: 90
@@ -206,7 +249,7 @@ jobs:
   build-macos:
     name: ${{ matrix.bin.product }} (macOS)
     needs: [plan, validate-linux, validate-macos]
-    if: needs.plan.outputs.macos != '[]'
+    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.macos != '[]'
     runs-on: xcode-27
     timeout-minutes: 90
     strategy:
@@ -264,7 +307,7 @@ jobs:
   build-linux:
     name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
     needs: [plan, validate-linux, validate-macos]
-    if: needs.plan.outputs.linux != '[]'
+    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble
     timeout-minutes: 90
@@ -320,7 +363,9 @@ jobs:
   release:
     name: Tag ${{ inputs.tag }}
     needs: [plan, validate-linux, validate-macos, build-macos, build-linux]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

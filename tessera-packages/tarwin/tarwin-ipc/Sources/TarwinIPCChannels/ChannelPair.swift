@@ -254,6 +254,39 @@ public struct ChannelPair: ~Copyable {
     return token.name
   }
 
+  /// Transport-only room check for the kernel's privileged startup write.
+  /// It is a reservation only for an exclusively owned, unpublished bootstrap
+  /// peer in the serialized boot chain: no other writer can change the queue
+  /// before publication. Handle authorization remains the caller's separate
+  /// exact-batch preflight.
+  public func canSendStartup(from end: ChannelEnd, byteCount: Int, handleCount: Int) -> Bool {
+    canSend(from: end, byteCount: byteCount, handleCount: handleCount)
+  }
+
+  /// Publish the startup write with kernel authority. Unlike a user write,
+  /// the already narrowed startup capabilities do not need Transfer in the
+  /// source table; they are still unique, live and consumed exactly once.
+  /// Signal publication is the same queue-committed transition as `send`.
+  public mutating func sendKernelStartup(
+    from end: ChannelEnd, _ bytes: UnsafeRawBufferPointer,
+    names: UnsafeBufferPointer<UInt64>, table: inout HandleTable,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ChannelStatus {
+    let result: ChannelStatus
+    switch end {
+    case .a:
+      result = unsafe toB.writeKernel(
+        bytes, names: names, from: &table, invalidate: invalidate, retire: retire)
+    case .b:
+      result = unsafe toA.writeKernel(
+        bytes, names: names, from: &table, invalidate: invalidate, retire: retire)
+    }
+    unsafe refresh(notify)
+    return result
+  }
+
   /// notify runs under the pair lock for every end whose signal bits the
   /// operation changed, so object waiters observe the mutation in FIFO order
   /// with respect to registration. It enqueues registry work and never

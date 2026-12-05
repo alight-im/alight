@@ -35,11 +35,18 @@ name: CI
 #   (`swift:` image tags are mutable) and split per purpose, so a debug
 #   build never restores release objects or vice versa and a container
 #   image update can never hand a stale object tree to a new compiler.
-#   Exact keys also carry the run and attempt because cache entries are
-#   immutable: every run saves the incremental tree it leaves behind as a
-#   new generation, restore prefers the newest generation with the same
-#   dependency resolution and only then falls back across resolutions, and
-#   a poisoned generation can never occupy the same key forever.
+#   Cache generations carry a fingerprint of the package and its local
+#   dependency closure. Restore prefers the newest generation with exactly
+#   that fingerprint, then any generation for the same package and toolchain,
+#   and a successful build saves only when the input had no generation or a
+#   corrupted restore had to be rebuilt. Each save uses a unique primary key
+#   because cache entries are immutable, so a rebuilt generation supersedes
+#   the poisoned one in later prefix restores instead of occupying one exact
+#   key forever. A package whose external dependency resolution is not pinned
+#   by its own `Package.resolved` disables same-input reuse rather than
+#   letting a floating upstream release hide inside the cache. Cache restore
+#   and save are explicitly non-normative: a cache-service outage or partial
+#   failed-compile tree can never red-mark or poison a sound push.
 # - Environmental failures are isolated from verdicts: the push's base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
@@ -289,6 +296,105 @@ jobs:
               return dependencies
           }
 
+          func dependencyClosure(_ package: String) -> [String] {
+              var seen = Set<String>()
+              var stack = [package]
+              while let current = stack.popLast() {
+                  if !seen.insert(current).inserted { continue }
+                  if FileManager.default.fileExists(
+                      atPath: current + "/Package.swift") {
+                      stack.append(contentsOf: localDependencies(current))
+                  }
+              }
+              return seen.sorted()
+          }
+
+          func standardOutput(_ arguments: [String], input: String? = nil) -> String? {
+              let process = Process()
+              process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+              process.arguments = arguments
+              let output = Pipe()
+              process.standardOutput = output
+              process.standardError = FileHandle.nullDevice
+              let inputPipe = Pipe()
+              if input != nil { process.standardInput = inputPipe }
+              do {
+                  try process.run()
+              } catch {
+                  return nil
+              }
+              if let input {
+                  inputPipe.fileHandleForWriting.write(Data(input.utf8))
+                  inputPipe.fileHandleForWriting.closeFile()
+              }
+              let data = output.fileHandleForReading.readDataToEndOfFile()
+              process.waitUntilExit()
+              guard process.terminationStatus == 0 else { return nil }
+              return String(decoding: data, as: UTF8.self)
+          }
+
+          func sha256(_ text: String) -> String {
+              guard let output = standardOutput(["sha256sum"], input: text),
+                    let digest = output.split(separator: " ").first
+              else {
+                  fatalError("sha256sum did not produce a cache fingerprint")
+              }
+              return String(digest)
+          }
+
+          var cacheKeys: [String: String] = [:]
+          var treeHashes: [String: String] = [:]
+
+          func cacheKey(for package: String) -> String {
+              if let cached = cacheKeys[package] { return cached }
+              let closure = dependencyClosure(package)
+              var inputs: [String] = []
+              for path in closure {
+                  let tree: String
+                  if let cached = treeHashes[path] {
+                      tree = cached
+                  } else {
+                      guard let resolved = standardOutput([
+                          "git", "rev-parse", "HEAD:" + path,
+                      ])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !resolved.isEmpty
+                      else {
+                          fatalError("cannot fingerprint checkout tree \(path)")
+                      }
+                      tree = resolved
+                      treeHashes[path] = resolved
+                  }
+                  inputs.append(path + "=" + tree)
+              }
+              // `Package.resolved` at the package root pins every external
+              // dependency in the closure. Without it, a floating upstream
+              // release is an input the tree hashes cannot see. An
+              // interpolated local dependency path is invisible to the static
+              // closure for the same reason. Both disable exact reuse while
+              // the restore fallback still keeps the incremental benefit.
+              let pinned = FileManager.default.fileExists(
+                  atPath: package + "/Package.resolved")
+              var hasExternalDependencies = false
+              var hasDynamicDependencies = false
+              for path in closure {
+                  guard let contents = try? String(
+                      contentsOfFile: path + "/Package.swift", encoding: .utf8)
+                  else { continue }
+                  if contents.contains(".package") && contents.contains("url:") {
+                      hasExternalDependencies = true
+                  }
+                  if contents.contains(".package") && contents.contains("\\(") {
+                      hasDynamicDependencies = true
+                  }
+              }
+              if hasDynamicDependencies || (!pinned && hasExternalDependencies) {
+                  inputs.append("unfingerprinted-resolution=" + UUID().uuidString)
+              }
+              let key = sha256(inputs.joined(separator: "\n") + "\n")
+              cacheKeys[package] = key
+              return key
+          }
+
           func missingDependencies(_ package: String) -> [String] {
               var missing = Set<String>()
               var seen = Set<String>()
@@ -409,7 +515,9 @@ jobs:
                   let path = entry["path"] as? String ?? ""
                   let missing = missingDependencies(path)
                   if missing.isEmpty {
-                      complete.append(entry)
+                      var completeEntry = entry
+                      completeEntry["cacheKey"] = cacheKey(for: path)
+                      complete.append(completeEntry)
                   } else {
                       omitted[path] = missing
                   }
@@ -472,12 +580,16 @@ jobs:
         run: |
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+      - id: cache-restore
+        uses: actions/cache/restore@v6
+        # Cache is only an optimisation: an outage in the cache service must
+        # slow the leg, never decide whether the push is sound.
+        continue-on-error: true
         with:
           path: ${{ matrix.pkg.path }}/.build
-          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}-
+            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-
             v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build
         working-directory: ${{ matrix.pkg.path }}
@@ -496,6 +608,7 @@ jobs:
           if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
             echo "failure matches a corrupted incremental cache;" \
               "rebuilding once from a clean tree" >&2
+            touch "$RUNNER_TEMP/cache-rebuild"
             rm -rf .build
             swift build
           elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
@@ -524,6 +637,7 @@ jobs:
           if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
             echo "failure matches a corrupted incremental cache;" \
               "retesting once from a clean tree" >&2
+            touch "$RUNNER_TEMP/cache-rebuild"
             rm -rf .build
             swift test
           elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
@@ -534,6 +648,31 @@ jobs:
           else
             exit 1
           fi
+
+      - id: cache-generation
+        env:
+          MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
+          RESTORE_PREFIX: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-
+        run: |
+          same_input=0
+          case "$MATCHED" in
+            "$RESTORE_PREFIX"*) same_input=1 ;;
+          esac
+          save=1
+          if [ "$same_input" -eq 1 ] &&
+             [ ! -f "$RUNNER_TEMP/cache-rebuild" ]; then
+            save=0
+          fi
+          echo "save=$save" >> "$GITHUB_OUTPUT"
+      - name: Save the build cache
+        if: success() && steps.cache-generation.outputs.save == '1'
+        uses: actions/cache/save@v6
+        # A cache write after a green build is useful to later runs but is no
+        # part of this run's verdict.
+        continue-on-error: true
+        with:
+          path: ${{ matrix.pkg.path }}/.build
+          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   binaries-linux:
     name: ${{ matrix.bin.name }} binaries (Linux ${{ matrix.bin.arch }})
@@ -562,12 +701,14 @@ jobs:
         run: |
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+      - id: cache-restore
+        uses: actions/cache/restore@v6
+        continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}-
+            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-
             v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build release products
         working-directory: ${{ matrix.bin.path }}
@@ -576,6 +717,7 @@ jobs:
         run: |
           set -o pipefail
           build_all_from_clean_tree() {
+            touch "$RUNNER_TEMP/cache-rebuild" || return 1
             rm -rf .build || return 1
             for rebuild in $PRODUCTS; do
               swift build -c release --product "$rebuild" || return 1
@@ -650,6 +792,28 @@ jobs:
             bash .github/scripts/validate_binary.sh \
               "out/$product" "linux-${{ matrix.bin.arch }}"
           done
+      - id: cache-generation
+        env:
+          MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
+          RESTORE_PREFIX: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-
+        run: |
+          same_input=0
+          case "$MATCHED" in
+            "$RESTORE_PREFIX"*) same_input=1 ;;
+          esac
+          save=1
+          if [ "$same_input" -eq 1 ] &&
+             [ ! -f "$RUNNER_TEMP/cache-rebuild" ]; then
+            save=0
+          fi
+          echo "save=$save" >> "$GITHUB_OUTPUT"
+      - name: Save the release cache
+        if: success() && steps.cache-generation.outputs.save == '1'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ matrix.bin.path }}/.build
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
       # Artifact upload is retried once after a backoff: the upload crosses
       # the network twice the build never does, and a transient outage here
       # would otherwise red-mark a leg whose compile and validation both

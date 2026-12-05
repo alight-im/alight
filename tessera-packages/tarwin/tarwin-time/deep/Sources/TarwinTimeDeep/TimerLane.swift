@@ -878,4 +878,215 @@ public struct DeepTimerLane: ~Copyable {
   /// The compare word this lane believes is currently programmed.
   @_semantics("tarwin.context.any")
   public var programmedComparator: UInt64? { tickless.programmed }
+
+  // MARK: Interrupt-safe forms
+  //
+  // A lane is a per-CPU object whose only cross-context contention is
+  // same-CPU: thread-context mutation against comparator-interrupt service.
+  // Masking interrupts is therefore the complete mutual exclusion for one
+  // serialized lane operation on its owning CPU. Each form below masks
+  // before the mutation or hardware access begins and restores the exact
+  // caller token only after the whole mutation-and-replan critical section
+  // ends, including when the mutation itself is refused. An interrupt that
+  // fired instead would otherwise drain, republish and reprogram the same
+  // lane underneath the interrupted mutation, after which the mutation
+  // resumed with stale queue, center and comparator state. Remote-CPU
+  // publishers still use the remote-kick evidence of
+  // `deepRemoteComparatorNeed`; masking never serializes two CPUs. The
+  // unmasked forms remain for callers that already hold outer interrupt
+  // exclusion, and the interrupt-service passes themselves need no mask
+  // because interrupt entry is already the masked context.
+
+  /// Interrupt-safe form of `armAndReplan`: `mask` runs before the queue
+  /// mutation and `restore` runs with the exact ticket only after the
+  /// comparator program completes. The restore happens even when arming is
+  /// refused, because the mask has already run by then.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    on domain: DeepDeadlineDomain, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    cookie: UInt64, wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<DeepTimerKey?> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return armAndReplan(
+      on: domain, deadline: deadline, clock: clock, counter: counter,
+      hardware: &hardware, tolerance: tolerance, slack: slack, cookie: cookie,
+      wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `armPeriodicAndReplan` with the same masking
+  /// contract as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    on domain: DeepDeadlineDomain, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64,
+    wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<DeepTimerKey?> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return armPeriodicAndReplan(
+      on: domain, first: first, period: period, clock: clock, counter: counter,
+      hardware: &hardware, tolerance: tolerance, slack: slack, cookie: cookie,
+      wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `rearmAndReplan` with the same masking contract
+  /// as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return rearmAndReplan(
+      key, deadline: deadline, clock: clock, counter: counter,
+      hardware: &hardware, tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `rearmPeriodicAndReplan` with the same masking
+  /// contract as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return rearmPeriodicAndReplan(
+      key, first: first, period: period, clock: clock, counter: counter,
+      hardware: &hardware, tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `cancelAndReplan` with the same masking contract
+  /// as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return cancelAndReplan(key, clock: clock, counter: counter, hardware: &hardware)
+  }
+
+  /// Interrupt-safe form of `publishDeadlineSourceAndReplan` with the same
+  /// masking contract as `armAndReplanInterrupts`. This is the form an
+  /// external source owner executing on the lane's CPU uses when its
+  /// publication can race the comparator interrupt.
+  @_semantics("tarwin.context.any")
+  public mutating func publishDeadlineSourceAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepDeadlineKey, publication: DeepDeadlinePublication,
+    clock: SystemClocks, hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return publishDeadlineSourceAndReplan(
+      key, publication: publication, clock: clock, hardware: &hardware)
+  }
+
+  /// Interrupt-safe form of `unregisterDeadlineSourceAndReplan` with the
+  /// same masking contract as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func unregisterDeadlineSourceAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepDeadlineKey, clock: SystemClocks, hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unregisterDeadlineSourceAndReplan(key, clock: clock, hardware: &hardware)
+  }
+
+  /// Interrupt-safe comparator replanning for idle entry and clock
+  /// transitions: the center sample, the fire-now decision and the one-shot
+  /// program are one masked critical section, so a comparator interrupt
+  /// cannot consume or reprogram the compare word between the sample and
+  /// the program.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func replanComparatorInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    clock: SystemClocks, hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTicklessUpdate {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return replanComparator(clock: clock, hardware: &hardware)
+  }
+
+  /// Interrupt-safe publication refresh after resume, hardware loss or a
+  /// serialized clock transition. Both queue publications are recomputed
+  /// inside one masked section so interrupt service never observes one
+  /// queue's new publication beside the other's stale one.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func refreshPublicationsInterrupts(
+    clock: SystemClocks, counter: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Bool {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return refreshPublications(clock: clock, counter: counter)
+  }
+
+  /// Interrupt-safe bounded drain for thread-context consumers such as
+  /// sleep admission. The batch read and both republications are inside the
+  /// masked section, so the comparator interrupt cannot interleave its own
+  /// drain into the same queue positions.
+  // Invariant: as `takeExpirationBatch`; the caller vouches the whole
+  // output buffer is writable.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func takeExpirationBatchInterrupts(
+    clock: SystemClocks, counter: UInt64,
+    into output: UnsafeMutableBufferPointer<DeepTimerExpiration>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Int {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unsafe takeExpirationBatch(clock: clock, counter: counter, into: output)
+  }
+
+  /// Interrupt-safe form of `migrateTimersAndReplan`. The mask covers the
+  /// preflight, every destructive export and import, both republications
+  /// and the destination comparator program on the calling CPU. Masking is
+  /// the same-CPU half of the migration serialization only: the source
+  /// lane's own CPU is offline or separately quiescent exactly as the
+  /// unmasked form already requires, because one CPU's mask never excludes
+  /// another CPU.
+  // Invariant: as `migrateTimersAndReplan`.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    from source: inout DeepTimerLane, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware,
+    into output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<DeepTimerMigrationBatch> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unsafe migrateTimersAndReplan(
+      from: &source, clock: clock, counter: counter, hardware: &hardware, into: output)
+  }
+
+  /// Interrupt-safe comparator disarm. The program-cancel pair is masked
+  /// so a firing interrupt cannot consume the one-shot state between the
+  /// lane's belief update and the hardware write.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func disarmComparatorInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Bool {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return disarmComparator(hardware: &hardware)
+  }
 }
