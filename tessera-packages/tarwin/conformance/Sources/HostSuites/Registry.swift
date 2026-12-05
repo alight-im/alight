@@ -487,6 +487,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "HostedIOChecksTests", relatedCases: storageCases + networkCases + syscallCases,
     additionalSuites: ["network", "system-calls"], requirements: [.apple]),
   HostSuiteEntry(
+    script: "integration.hosted-io-preflight", suite: "boot-update",
+    path: "conformance/hosted-e2e/check.sh",
+    relatedCases: ["boot.recovery", "storage.trfs-format-reference"],
+    additionalSuites: ["storage"], requirements: [.apple]),
+  HostSuiteEntry(
     "integration.tarwind-hosted", suite: "system-calls", package: "conformance/tarwind-hosted",
     filter: "HostedConformanceTests", relatedCases: syscallCases + deviceCases,
     additionalSuites: ["devices"], requirements: [.apple]),

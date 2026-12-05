@@ -89,6 +89,31 @@ final class HostedDiskTests: XCTestCase {
       }, file)
   }
 
+  /// A boot's swap discard is not dropped at the hosted media boundary:
+  /// TRFS's advisory discard reaches the file-backed block device, whose
+  /// punched or zeroed blocks then read as zeros.
+  func testSwapDiscardReachesHostedBlockDevice() throws {
+    let path = dir + "/swap.trfs"
+    let disk = try HostedTrfsDisk.openData(path: path, blocks: 128)
+    let extent = try XCTUnwrap(disk.withVolume { volume in
+      Array("swap".utf8).withUnsafeBytes { volume.openExtent(in: 1, nameBytes: $0, sectors: 4) }
+    })
+    let filled = [UInt8](repeating: 0xa5, count: 4096)
+    XCTAssertTrue(filled.withUnsafeBytes { bytes in
+      disk.withVolume { volume in volume.writeExtent(extent, sector: 0, from: bytes) }
+    })
+
+    let stage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { stage.deallocate() }
+    let store = try XCTUnwrap(TrfsSwapStore(extent: extent, slotBytes: 4096, staging: stage))
+    XCTAssertTrue(disk.withVolume { store.discardAll(on: $0) })
+
+    let out = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
+    defer { out.deallocate() }
+    XCTAssertTrue(disk.device.read(extent.first, into: out))
+    XCTAssertTrue(out.allSatisfy { $0 == 0 }, "the hosted device still holds the old boot's frame")
+  }
+
   func testDamagedImageIsNeverReformatted() throws {
     let path = dir + "/bad.trfs"
     _ = try HostedBlockDevice.create(path: path, blocks: 64)

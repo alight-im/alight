@@ -1,5 +1,6 @@
 #!/bin/sh
-# Execute the real aarch64 user-copy instruction sequences on QEMU.
+# Execute the real aarch64 user-copy instruction sequences on QEMU: byte
+# shapes, user-permission translation, PAN evidence and exact fault fixups.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -36,6 +37,10 @@ if [ "$status" -ne 0 ]; then
   echo "qemu user-copy probe exited with status $status" >&2
   exit 1
 fi
-grep -Fx 'AARCH64-USER-COPY-SHAPES' "$out/qemu.log" >/dev/null
+grep -Fx 'AARCH64-USER-COPY-FAULTS' "$out/qemu.log" >/dev/null
+if grep -Fq 'AARCH64-USER-COPY-DISPATCH-FAILED' "$out/qemu.log"; then
+  echo "aarch64 user-copy probe reported dispatch failure" >&2
+  exit 1
+fi
 
-echo "aarch64 user copies: byte order, alignment shapes and fail-closed arithmetic passed"
+echo "aarch64 user copies: shapes, PAN user permissions and exact fault fixups passed"

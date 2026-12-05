@@ -85,7 +85,7 @@ private func tarwinRoot() -> URL {
   }
 }
 
-@Test func qemuIntegrationScriptsAreRegisteredAsScriptsNotSwiftFilters() {
+@Test func qemuIntegrationScriptsAreRegisteredAsScriptsNotSwiftFilters() throws {
   let scripts = hostSuiteEntries.filter {
     if case .script(let path) = $0.execution { return path.hasPrefix("conformance/") }
     return false
@@ -104,7 +104,7 @@ private func tarwinRoot() -> URL {
     "integration.qemu-dump-guest", "integration.qemu-stop-guest",
     "integration.qemu-boot-guest", "integration.qemu-syscalls-guest",
     "integration.qemu-network-guest", "integration.metal-hosted",
-    "platform.composition-boundaries", "boot.w0-boundaries",
+    "integration.hosted-io-preflight", "platform.composition-boundaries", "boot.w0-boundaries",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })
@@ -120,6 +120,9 @@ private func tarwinRoot() -> URL {
   #expect(scripts.contains { $0.suite == "hypervisor" })
   #expect(scripts.contains { $0.suite == "storage" })
   #expect(scripts.contains { $0.suite == "gpu" && $0.requirements.contains(.metal) })
+  let hostedIO = try #require(scripts.first { $0.id == "integration.hosted-io-preflight" })
+  #expect(hostedIO.requirements == [.apple])
+  #expect(!hostedIO.requirements.contains(.qemu))
 }
 
 // Every conformance-owned check script is a runner entry. The scripts are

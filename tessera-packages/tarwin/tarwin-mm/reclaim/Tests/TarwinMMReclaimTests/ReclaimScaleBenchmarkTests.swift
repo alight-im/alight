@@ -787,4 +787,84 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 6)
   }
 
+  /// Measure pool-wide compressed aging with the same live population held in
+  /// a small and a much larger shard geometry. Aging must visit live blocks
+  /// through their age lists; free shard bytes and free slot capacity are not
+  /// work. Setup is outside the timed region and each timed epoch republishes
+  /// the same one-segment directory record.
+  private func measurePoolCompressedAging(population: Int, shards: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var storage = [UInt8](repeating: 0, count: shards * 4096)
+      var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecords = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positions = [Int](repeating: 0, count: shards)
+      var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+      var elapsed: UInt64?
+      var agedPages: UInt64 = 0
+      storage.withUnsafeMutableBufferPointer { storageBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+            positions.withUnsafeMutableBufferPointer { positionBuffer in
+              directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+                guard
+                  var segment = CompressedSegment(
+                    identity: 12100 + UInt64(shards), storage: storageBuffer,
+                    slots: slotBuffer, shards: shardBuffer,
+                    shardPositions: positionBuffer)
+                else {
+                  XCTFail("pool-aging pool refused fixed storage")
+                  return
+                }
+                var directory = CompressedPoolDirectory(records: directoryBuffer)
+                guard let segmentIndex = directory.register(capacity: UInt32(shards * 4096))
+                else {
+                  XCTFail("pool-aging directory refused registration")
+                  return
+                }
+                var table = ReclaimTestTable()
+                let frame = compressibleFrame(UInt8(0x40 + UInt8(shards & 0xf)))
+                for _ in 0..<population {
+                  guard segment.store(frame, tagged: false, table: &table) != nil else {
+                    XCTFail("pool-aging benchmark capacity is too small for its population")
+                    return
+                  }
+                }
+
+                let iterations = 24
+                var finalReport = PoolCompressedAgingReport()
+                let start = Self.nanoseconds()
+                for _ in 0..<iterations {
+                  finalReport = executeCompressedPoolAgingEpoch(
+                    directory: &directory,
+                    withPoolSegment: { index, body in
+                      guard index == segmentIndex else { return false }
+                      body(&segment)
+                      return true
+                    })
+                }
+                elapsed = (Self.nanoseconds() - start) / UInt64(iterations)
+                agedPages = finalReport.compressedPagesAged
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, agedPages == UInt64(population) else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testPoolCompressedAgingCostDoesNotGrowWithFreeShardCapacity() {
+    _ = measurePoolCompressedAging(population: 200, shards: 4)
+    let small = measurePoolCompressedAging(population: 200, shards: 4)
+    let large = measurePoolCompressedAging(population: 200, shards: 32)
+    print(
+      "pool compressed aging of 200 live blocks: \(small) ns in 4 shards, "
+        + "\(large) ns in 32")
+    XCTAssertLessThan(large, small * 4)
+  }
+
 }

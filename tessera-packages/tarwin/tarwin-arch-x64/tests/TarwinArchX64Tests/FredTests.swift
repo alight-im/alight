@@ -130,8 +130,18 @@ import Testing
   #expect(config.interruptStackLevel == 2)
   #expect(config.rawValue & 0xfff == 0x440)
   #expect(X64FREDConfiguration(rawValue: config.rawValue) == config)
-  #expect(X64FREDConfiguration(rawValue: config.rawValue | 1) == nil)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | 1) != nil)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | 2) != nil)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | 8) != nil)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | 4) == nil)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | 0x10) == nil)
+  #expect(X64FREDConfiguration(rawValue: config.rawValue | 0x20) == nil)
   #expect(X64FREDConfiguration(rawValue: config.rawValue | (UInt64(1) << 11)) == nil)
+  guard let live = X64FREDConfiguration(rawValue: config.rawValue | 2 | 8) else {
+    Issue.record("live configuration")
+    return
+  }
+  #expect(live.currentStackLevel == 2 && live.decrementsShadowStack)
   #expect(X64FREDConfiguration(entryPoint: entry, redzone64ByteFrames: 8, interruptStackLevel: 0) == nil)
   #expect(X64FREDConfiguration(entryPoint: entry, redzone64ByteFrames: 0, interruptStackLevel: 4) == nil)
   #expect(X64FREDConfiguration(entryPoint: entry + 1, redzone64ByteFrames: 0, interruptStackLevel: 0) == nil)
