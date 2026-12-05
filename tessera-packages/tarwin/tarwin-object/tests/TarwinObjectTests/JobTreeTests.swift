@@ -22,6 +22,42 @@ private func graph(_ body: (borrowing JobTree, borrowing KoidSource) -> Void) {
   let tree = JobTree(jobs: jobs, members: members, root: root, limits: ceiling)!
   body(tree, source)
 }
+
+private func childJobAdmitted(footprint: UInt64) -> Bool {
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 2)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  defer {
+    jobs.deinitialize()
+    members.deinitialize()
+    jobs.deallocate()
+    members.deallocate()
+  }
+  let source = KoidSource()
+  let root = ObjectHeader(source: source, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+  let tree = JobTree(jobs: jobs, members: members, root: root, limits: ceiling)!
+  var narrow = ceiling
+  narrow.footprint = footprint
+  guard tree.tighten(tree.root, to: narrow) else { return false }
+  return tree.create(
+    ObjectHeader(source: source, ownerJob: root.koid, kind: TarwinKind.job, maximumRights: 0)!,
+    under: tree.root, policy: narrow) != nil
+}
+
+private func minimumChildJobAdmissionFootprint() -> UInt64 {
+  var refused: UInt64 = 0
+  var admitted: UInt64 = 1 << 20
+  while refused + 1 < admitted {
+    let middle = refused + (admitted - refused) / 2
+    if childJobAdmitted(footprint: middle) {
+      admitted = middle
+    } else {
+      refused = middle
+    }
+  }
+  return admitted
+}
 private func largeGraph(_ body: (borrowing JobTree, borrowing KoidSource) -> Void) {
   let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 8)
   let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 8)
@@ -638,5 +674,16 @@ final class JobTreeTests: XCTestCase {
       XCTAssertEqual(tree.infoValues(child, cpuTime: 0)!.residentBytes, childResident - 4)
       XCTAssertEqual(tree.infoValues(tree.root, cpuTime: 0)?.residentBytes, .max - 4)
     }
+  }
+
+  /// The admission boundary is the behavioral evidence that a child job's
+  /// object header is part of its kernel-memory charge: one byte less than
+  /// the header-plus-registry occupation refuses creation, while that exact
+  /// size admits it. The sizes come from the live layouts, so the test moves
+  /// with the object representation instead of fixing a number.
+  func testChildJobAdmissionBoundaryIncludesTheObjectHeader() {
+    XCTAssertEqual(
+      minimumChildJobAdmissionFootprint(),
+      UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride))
   }
 }

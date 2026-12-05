@@ -51,6 +51,21 @@ public struct KernelTaskContext<M: CallMachine> {
   }
 }
 
+extension KernelTaskContext {
+  /// Copy user input through the calling machine's fault-recoverable
+  /// accessor. Several provider boundaries use byte input; keeping the copy
+  /// here ties every one to the same user range and architecture primitive.
+  // Invariant: `destination` is the provider's kernel scratch; the user
+  // address goes only to the machine's fault-recoverable accessors.
+  @_semantics("tarwin.context.any")
+  public mutating func readBytes(
+    from address: UInt64, into destination: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    unsafe copyBytesFromUser(
+      from: address, into: destination, range: machine.userRange, primitive: machine.copy)
+  }
+}
+
 extension KernelTaskContext: CurrentProcessContext {
   public mutating func withCaller<R>(
     _ body: (inout ProcessExecution, borrowing JobTree) -> R

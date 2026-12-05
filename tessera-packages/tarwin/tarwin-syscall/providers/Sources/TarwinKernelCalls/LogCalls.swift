@@ -32,17 +32,9 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
   public mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    for index in destination.indices {
-      var bytes = InlineArray<8, UInt8>(repeating: 0)
-      let copied = withUnsafeMutableBytes(of: &bytes) { raw in
-        unsafe context.readBytes(from: address + UInt64(index) * 8, into: raw)
-      }
-      guard copied else { return false }
-      var word: UInt64 = 0
-      for byte in 0..<8 { word |= UInt64(bytes[byte]) << UInt64(byte * 8) }
-      unsafe destination[index] = word
+    unsafe copyTailWordsThroughBytes(from: address, into: destination) { from, bytes in
+      unsafe context.readBytes(from: from, into: bytes)
     }
-    return true
   }
 
   private static func error(_ code: UInt32) -> CallResult {

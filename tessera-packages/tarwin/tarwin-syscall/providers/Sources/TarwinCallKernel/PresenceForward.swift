@@ -127,14 +127,6 @@ extension KernelTaskContext where M: PresenceCallMachine {
     }
   }
 
-  // Invariant: `destination` is this call's kernel scratch; the user
-  // address goes only to the machine's fault-recoverable accessors.
-  @_semantics("tarwin.context.any")
-  private func read(_ address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool {
-    unsafe copyBytesFromUser(
-      from: address, into: destination, range: machine.userRange, primitive: machine.copy)
-  }
-
   @_semantics("tarwin.context.any")
   private func inRange(_ address: UInt64, _ count: UInt64) -> Bool {
     userBufferInRange(address, count, machine.userRange.lowerBound, machine.userRange.upperBound)
@@ -201,7 +193,7 @@ extension KernelTaskContext: PresenceContext where M: PresenceCallMachine {
       unsafe tokenAddress = words[5]
     case TarwinCall.pickerPresent:
       let copied = withUnsafeMutableBytes(of: &request.options) { raw in
-        unsafe read(words[2], into: raw)
+        unsafe readBytes(from: words[2], into: raw)
       }
       guard copied else { return .invalidArgument }
       for index in request.options.indices {
@@ -247,7 +239,7 @@ extension KernelTaskContext: PresenceContext where M: PresenceCallMachine {
     }
     if tokenAddress != 0 {
       let copied = withUnsafeMutableBytes(of: &request.token) { raw in
-        unsafe read(tokenAddress, into: raw)
+        unsafe readBytes(from: tokenAddress, into: raw)
       }
       guard copied else { return .invalidArgument }
     }
