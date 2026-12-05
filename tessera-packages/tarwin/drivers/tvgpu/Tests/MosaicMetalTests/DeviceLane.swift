@@ -10,14 +10,14 @@ private struct CountingInterrupt: TvGpuCompletionInterruptHook {
 }
 
 private func laneTestNegotiation(
-  commandCapacity: Int = 64, receiptCapacity: Int = 64
+  client: UInt64 = 5, commandCapacity: Int = 64, receiptCapacity: Int = 64
 ) -> TvGpuQueueNegotiation? {
   guard let capabilities = TvGpuParavirtualCapabilities(
     device: 31, slotEpoch: 7, features: TvGpuParavirtualFeature.validMask,
     maximumCommandCapacity: 65_536, maximumReceiptCapacity: 65_536)
   else { return nil }
   return TvGpuQueueNegotiation.negotiate(
-    capabilities: capabilities, client: 5, context: 44, profileVersion: 1,
+    capabilities: capabilities, client: client, context: 44, profileVersion: 1,
     requestedFeatures: 0, commandCapacity: commandCapacity,
     receiptCapacity: receiptCapacity)
 }
@@ -479,6 +479,307 @@ final class MetalDeviceLaneTests: XCTestCase {
     // Let any erroneously admitted Metal work finish, then prove no pixel moved.
     Thread.sleep(forTimeInterval: 0.2)
     XCTAssertEqual(pixels(rig.target), sentinel)
+  }
+}
+
+private struct MetalServiceRig: ~Copyable {
+  var channel: TvGpuPresentationChannel
+  var service: MosaicMetalDeviceServiceLane<CountingInterrupt>
+  let fixture: LaneRingFixture
+  let target: any MTLTexture
+
+  func deallocate() { fixture.deallocate() }
+}
+
+extension MetalDeviceLaneTests {
+  private func makeServiceRig(
+    _ gpu: any MTLDevice, queue: any MTLCommandQueue
+  ) -> MetalServiceRig? {
+    guard let fixture = LaneRingFixture.make(), let negotiation = laneTestNegotiation(),
+      let guest = TvGpuGuestEndpoint.initialize(
+        commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        negotiation: negotiation),
+      let deviceEndpoint = TvGpuDeviceEndpoint(
+        openingCommandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        negotiation: negotiation),
+      let target = makeTarget(gpu),
+      let device = MetalSurfaceDevice(grant: grant, queue: queue, target: target),
+      let channel = TvGpuPresentationChannel(
+        grant: grant, endpoint: guest,
+        commandScratch: fixture.guestCommandScratch,
+        receiptScratch: fixture.guestReceiptScratch),
+      let lane = MosaicMetalDeviceLane(
+        device: device, endpoint: deviceEndpoint,
+        identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+        commandScratch: fixture.laneCommandScratch,
+        completionScratch: fixture.laneCompletionScratch,
+        executionClock: { 0 }),
+      let page = TvGpuDoorbellPage(negotiation: negotiation, pageBytes: 4096),
+      let service = MosaicMetalDeviceServiceLane(
+        doorbell: page, lane: lane, interrupt: CountingInterrupt())
+    else { return nil }
+    return MetalServiceRig(channel: channel, service: service, fixture: fixture, target: target)
+  }
+
+  private func pumpServiceRendered(_ rig: inout MetalServiceRig) -> MetalSurfaceCommand? {
+    let limit = ContinuousClock.now + .seconds(5)
+    while ContinuousClock.now < limit {
+      _ = rig.service.service { _ in nil }
+      switch rig.channel.pollEvent() {
+      case .rendered(let command):
+        return command
+      case .failed, .rejected:
+        return nil
+      case .empty, .released:
+        Thread.sleep(forTimeInterval: 0.001)
+      }
+    }
+    return nil
+  }
+
+  func testServiceDoorbellEdgeExecutesAndBoundInterruptPublishesInOrder() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeServiceRig(gpu, queue: queue) else {
+      XCTFail("service rig rejected")
+      return
+    }
+    defer { rig.deallocate() }
+
+    let command = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff80_4020),
+        canRead: { _ in false }))
+    XCTAssertEqual(rig.service.accessDoorbell(.store, offset: 0, bytes: 4), .edge)
+    let first = rig.service.service { _ in nil }
+    XCTAssertTrue(first.consumedEdge)
+    XCTAssertEqual(first.command, .accepted)
+
+    let rendered = try XCTUnwrap(pumpServiceRendered(&rig), "Metal render never completed")
+    XCTAssertEqual(rendered, command)
+    XCTAssertEqual(rig.service.withInterrupt { $0.raises }, 1)
+    XCTAssertEqual(
+      pixels(rig.target),
+      Array(repeating: [0x20, 0x40, 0x80, 0xff] as [UInt8], count: 3072).flatMap { $0 })
+
+    XCTAssertNotNil(rig.service.sample(by: 9, command: command))
+    rig.service.holdForCopy()
+    rig.service.endCopy()
+    XCTAssertEqual(
+      rig.service.publishRelease(by: 9, epoch: 7, serial: command.serial), .published)
+    XCTAssertEqual(rig.service.withInterrupt { $0.raises }, 2)
+    XCTAssertEqual(rig.channel.pollEvent(), .released(command))
+    XCTAssertTrue(rig.channel.reusable)
+    XCTAssertNil(rig.service.outstanding)
+  }
+
+  func testServiceConsumesRingPositionsWithoutADoorbellEdge() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeServiceRig(gpu, queue: queue) else {
+      XCTFail("service rig rejected")
+      return
+    }
+    defer { rig.deallocate() }
+
+    let command = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff00_00ff),
+        canRead: { _ in false }))
+    let first = rig.service.service { _ in nil }
+    XCTAssertFalse(first.consumedEdge)
+    XCTAssertEqual(first.command, .accepted)
+    XCTAssertEqual(try XCTUnwrap(pumpServiceRendered(&rig)), command)
+    XCTAssertEqual(rig.service.withInterrupt { $0.raises }, 1)
+    XCTAssertEqual(
+      rig.service.publishRelease(by: 9, epoch: 7, serial: command.serial), .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .released(command))
+  }
+
+  func testInvalidServiceDoorbellStoreQuarantinesAndFailsRingedCommandExactly() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeServiceRig(gpu, queue: queue) else {
+      XCTFail("service rig rejected")
+      return
+    }
+    defer { rig.deallocate() }
+    prepareSentinel(rig.target, 0xa5)
+    let sentinel = pixels(rig.target)
+
+    let command = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff80_4020),
+        canRead: { _ in false }))
+    XCTAssertEqual(rig.service.accessDoorbell(.store, offset: 4, bytes: 4), .violation)
+    XCTAssertFalse(rig.service.doorbellOpen)
+    XCTAssertTrue(rig.service.isQuarantined)
+    XCTAssertEqual(rig.service.accessDoorbell(.store, offset: 0, bytes: 4), .fault)
+    XCTAssertEqual(rig.service.withInterrupt { $0.raises }, 1)
+    XCTAssertEqual(rig.channel.pollEvent(), .failed(command))
+    XCTAssertTrue(rig.channel.isRetired)
+
+    Thread.sleep(forTimeInterval: 0.1)
+    XCTAssertEqual(pixels(rig.target), sentinel)
+    XCTAssertEqual(rig.service.service { _ in nil }.command, .empty)
+    let report = try XCTUnwrap(
+      rig.service.withLane { $0.takeFaultReport() },
+      "doorbell protocol violation produced no fault report")
+    XCTAssertEqual(report.kind, .transportCorruption)
+    XCTAssertEqual(report.scope, .command)
+    XCTAssertEqual(report.serial, command.serial)
+  }
+
+  func testServicePowerDownStopsDoorbellAndFailsRingedCommandExactly() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeServiceRig(gpu, queue: queue) else {
+      XCTFail("service rig rejected")
+      return
+    }
+    defer { rig.deallocate() }
+
+    let command = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff00_ffff),
+        canRead: { _ in false }))
+    XCTAssertEqual(rig.service.powerDown(recoveryPossible: true), .published)
+    XCTAssertEqual(rig.service.powerDown(recoveryPossible: true), .empty)
+    XCTAssertFalse(rig.service.doorbellOpen)
+    XCTAssertTrue(rig.service.isQuarantined)
+    XCTAssertEqual(rig.service.accessDoorbell(.store, offset: 0, bytes: 4), .fault)
+    XCTAssertEqual(rig.service.withInterrupt { $0.raises }, 1)
+    XCTAssertEqual(rig.channel.pollEvent(), .failed(command))
+    XCTAssertEqual(rig.service.service { _ in nil }.command, .empty)
+
+    let report = try XCTUnwrap(
+      rig.service.withLane { $0.takeFaultReport() },
+      "power loss produced no fault report")
+    XCTAssertEqual(report.kind, .powerLoss)
+    XCTAssertEqual(report.scope, .command)
+    XCTAssertEqual(report.serial, command.serial)
+    XCTAssertTrue(report.recoveryPossible)
+    XCTAssertEqual(
+      rig.service.withLane { $0.performanceCounters(performanceEntitled: true)?.powerTransitions },
+      1)
+  }
+
+  func testServiceDoorbellAndLaneOfDifferentNegotiationsDoNotCompose() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard let fixture = LaneRingFixture.make(), let negotiation = laneTestNegotiation(),
+      let deviceEndpoint = TvGpuDeviceEndpoint.initialize(
+        commandMemory: fixture.commandBuffer, receiptMemory: fixture.receiptBuffer,
+        negotiation: negotiation),
+      let target = makeTarget(gpu),
+      let device = MetalSurfaceDevice(grant: grant, queue: queue, target: target),
+      let lane = MosaicMetalDeviceLane(
+        device: device, endpoint: deviceEndpoint,
+        identity: TvGpuLaneIdentity(adapter: 31, queue: 41)!,
+        commandScratch: fixture.laneCommandScratch,
+        completionScratch: fixture.laneCompletionScratch,
+        executionClock: { 0 }),
+      let other = laneTestNegotiation(client: 6),
+      let page = TvGpuDoorbellPage(negotiation: other, pageBytes: 4096)
+    else {
+      XCTFail("mismatched service fixture rejected")
+      return
+    }
+    defer { fixture.deallocate() }
+    if let _ = MosaicMetalDeviceServiceLane(
+      doorbell: page, lane: lane, interrupt: CountingInterrupt())
+    {
+      XCTFail("a doorbell from another negotiation composed with the Metal lane")
+    }
+  }
+
+  func testServiceSurfaceRebindKeepsDoorbellAndExecutesOnFreshTarget() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeServiceRig(gpu, queue: queue) else {
+      XCTFail("service rig rejected")
+      return
+    }
+    defer { rig.deallocate() }
+
+    let first = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 1, deadline: .max - 1, operation: .clear(0xff00_00ff),
+        canRead: { _ in false }))
+    XCTAssertEqual(rig.service.service { _ in nil }.command, .accepted)
+    XCTAssertEqual(try XCTUnwrap(pumpServiceRendered(&rig)), first)
+    XCTAssertEqual(
+      rig.service.publishRelease(by: 9, epoch: 7, serial: first.serial), .published)
+    XCTAssertEqual(rig.channel.pollEvent(), .released(first))
+
+    let replacementTarget = try XCTUnwrap(makeTarget(gpu, width: 2, height: 2))
+    let replacementGrant = try XCTUnwrap(MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 16))
+    XCTAssertTrue(rig.channel.rebindSurface(grant: replacementGrant))
+    XCTAssertTrue(rig.service.rebindSurface(grant: replacementGrant, target: replacementTarget))
+    XCTAssertTrue(rig.service.doorbellOpen)
+
+    let command = try XCTUnwrap(
+      rig.channel.present(
+        by: 5, epoch: 7, now: 2, deadline: .max - 1, operation: .clear(0xff80_4020),
+        canRead: { _ in false }))
+    XCTAssertEqual(command.serial, first.serial + 1)
+    XCTAssertEqual(rig.service.accessDoorbell(.store, offset: 0, bytes: 4), .edge)
+    XCTAssertEqual(rig.service.service { _ in nil }.command, .accepted)
+    XCTAssertEqual(try XCTUnwrap(pumpServiceRendered(&rig)), command)
+    XCTAssertEqual(pixels(replacementTarget, width: 2, height: 2), [
+      0x20, 0x40, 0x80, 0xff,
+      0x20, 0x40, 0x80, 0xff,
+      0x20, 0x40, 0x80, 0xff,
+      0x20, 0x40, 0x80, 0xff,
+    ])
+  }
+
+  private func serviceNanoseconds(
+    from start: ContinuousClock.Instant, to end: ContinuousClock.Instant
+  ) -> UInt64 {
+    let components = (end - start).components
+    return UInt64(components.seconds) &* 1_000_000_000
+      &+ UInt64(components.attoseconds / 1_000_000_000)
+  }
+
+  /// A hosted Metal service pass runs on doorbell and completion edges. With
+  /// no new ring evidence it remains a fixed-state check, not a scan of the
+  /// lane's transport or GPU history.
+  func testServicePassCostDoesNotGrowAtScale() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let queue = try XCTUnwrap(gpu.makeCommandQueue())
+    guard var rig = makeServiceRig(gpu, queue: queue) else {
+      XCTFail("service rig rejected")
+      return
+    }
+    defer { rig.deallocate() }
+
+    let iterations = 50_000
+    let batch = 5_000
+    var batchTimes: [UInt64] = []
+    var emptyPasses = 0
+    var start = ContinuousClock.now
+    for iteration in 0..<iterations {
+      let poll = rig.service.service { _ in nil }
+      if !poll.consumedEdge, poll.command == .empty, poll.completion == .empty {
+        emptyPasses &+= 1
+      }
+      if (iteration + 1) % batch == 0 {
+        let end = ContinuousClock.now
+        batchTimes.append(serviceNanoseconds(from: start, to: end))
+        start = end
+      }
+    }
+    XCTAssertEqual(emptyPasses, iterations)
+    let half = batchTimes.count / 2
+    guard let first = batchTimes[..<half].min(), let second = batchTimes[half...].min()
+    else { return XCTFail("benchmark produced no comparable batches") }
+    print("MosaicMetal service empty-pass batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      second, first * 3,
+      "Metal service-pass minimum batch cost grew from \(first) to \(second) ns")
   }
 }
 #endif

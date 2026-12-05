@@ -43,6 +43,10 @@ uint8_t th_mach_descriptor_type(const void *bytes) {
   return descriptor.type;
 }
 
+int th_mach_receive_guarded_option(void) {
+  return MACH_RCV_GUARDED_DESC;
+}
+
 void th_mach_write_ool_descriptor(void *bytes, const th_mach_ool_descriptor *source) {
   mach_msg_ool_descriptor_t descriptor;
   memset(&descriptor, 0, sizeof(descriptor));
@@ -61,6 +65,29 @@ void th_mach_read_ool_descriptor(const void *bytes, th_mach_ool_descriptor *resu
   result->size = descriptor.size;
   result->deallocate = descriptor.deallocate;
   result->copy = descriptor.copy;
+  result->type = descriptor.type;
+}
+
+void th_mach_write_guarded_port_descriptor(void *bytes,
+    const th_mach_guarded_port_descriptor *source) {
+  mach_msg_guarded_port_descriptor_t descriptor;
+  memset(&descriptor, 0, sizeof(descriptor));
+  descriptor.context = source->context;
+  descriptor.name = source->name;
+  descriptor.flags = source->flags;
+  descriptor.disposition = source->disposition;
+  descriptor.type = source->type;
+  memcpy(bytes, &descriptor, sizeof(descriptor));
+}
+
+void th_mach_read_guarded_port_descriptor(const void *bytes,
+    th_mach_guarded_port_descriptor *result) {
+  mach_msg_guarded_port_descriptor_t descriptor;
+  memcpy(&descriptor, bytes, sizeof(descriptor));
+  result->context = descriptor.context;
+  result->name = descriptor.name;
+  result->flags = descriptor.flags;
+  result->disposition = descriptor.disposition;
   result->type = descriptor.type;
 }
 

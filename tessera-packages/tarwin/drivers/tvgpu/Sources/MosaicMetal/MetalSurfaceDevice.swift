@@ -44,6 +44,10 @@
     private var target: any MTLTexture
     private var issued: UInt64 = 0, submitted: MetalSurfaceCommand?, buffer: (any MTLCommandBuffer)?
     private var delivered = false, retired = false, composing = false
+    /// Terminal execution state of this registration. Internal to the module
+    /// so the ring lane treats revocation or GPU failure as quarantine rather
+    /// than admitting later ring bytes into a dead device.
+    var isRetired: Bool { retired }
     public init?(grant: MosaicGrant, queue: any MTLCommandQueue, target: any MTLTexture) {
       guard Self.compatible(target, grant, queue.device), target.usage.contains(.renderTarget),
         !target.isFramebufferOnly

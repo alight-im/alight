@@ -145,13 +145,20 @@ public struct HostPort: ~Copyable, Sendable {
   public enum Kind: Sendable { case receive, send, sendOnce }
   public let rawName: UInt32
   public let kind: Kind
+  public let guardContext: UInt64?
 
-  public init(adopting rawName: UInt32, kind: Kind) {
+  public init(adopting rawName: UInt32, kind: Kind, guardContext: UInt64? = nil) {
     self.rawName = rawName
     self.kind = kind
+    self.guardContext = guardContext
   }
   public static func receive() throws -> HostPort {
     throw HostError("mach_port_allocate unsupported", code: ENOSYS)
+  }
+  public static func guardedReceive(
+    context: UInt64, strict: Bool = false, immovable: Bool = false
+  ) throws -> HostPort {
+    throw HostError("mach_port_construct unsupported", code: ENOSYS)
   }
   public borrowing func makeSend() throws -> HostPort {
     throw HostError("mach_port_insert_right unsupported", code: ENOSYS)

@@ -19,11 +19,18 @@ public struct HostPort: ~Copyable, Sendable {
   public let rawName: UInt32
   /// The owned right's disposition.
   public let kind: Kind
+  /// The guard context needed to destroy or move a guarded receive right.
+  /// Unguarded rights have no context.
+  public let guardContext: UInt64?
 
   /// Adopts an existing right reference; the caller must relinquish ownership.
-  public init(adopting rawName: UInt32, kind: Kind) {
+  /// A receive right made or received with a guard must carry its context so
+  /// destruction uses the guarded destruction call rather than raising a
+  /// guard exception.
+  public init(adopting rawName: UInt32, kind: Kind, guardContext: UInt64? = nil) {
     self.rawName = rawName
     self.kind = kind
+    self.guardContext = guardContext
   }
 
   /// Allocates an empty receive right in this task.
@@ -32,6 +39,34 @@ public struct HostPort: ~Copyable, Sendable {
     let result = mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &name)
     guard result == KERN_SUCCESS else { throw HostError("mach_port_allocate", code: result) }
     return HostPort(adopting: name, kind: .receive)
+  }
+
+  /// Allocates an empty receive right guarded by `context`. The same context
+  /// is required to destroy the right or move it through a guarded port
+  /// descriptor. Strict guarding hides the context from context-querying
+  /// callers; immovable construction prevents the receive right from moving
+  /// out of this task at all.
+  public static func guardedReceive(
+    context: UInt64, strict: Bool = false, immovable: Bool = false
+  ) throws -> HostPort {
+    var options = mach_port_options_t()
+    var flags = UInt32(MPO_CONTEXT_AS_GUARD)
+    if strict { flags |= UInt32(MPO_STRICT) }
+    if immovable { flags |= UInt32(MPO_IMMOVABLE_RECEIVE) }
+    options.flags = flags
+    var name: mach_port_t = 0
+    let result = mach_port_construct(mach_task_self_, &options,
+      mach_port_context_t(context), &name)
+    guard result == KERN_SUCCESS else { throw HostError("mach_port_construct", code: result) }
+    return HostPort(adopting: name, kind: .receive, guardContext: context)
+  }
+
+  /// Moves the owned right name out of this owner without releasing it. Only
+  /// the Mach move operation taking over the right may call this.
+  consuming func moveOwnership() -> UInt32 {
+    let name = rawName
+    discard self
+    return name
   }
 
   /// Creates one independently owned send reference to this receive right.
@@ -44,10 +79,21 @@ public struct HostPort: ~Copyable, Sendable {
 
   deinit {
     if kind == .receive {
-      _ = mach_port_mod_refs(mach_task_self_, rawName, MACH_PORT_RIGHT_RECEIVE, -1)
+      releaseHostReceiveRight(rawName, guardContext: guardContext)
     } else {
       _ = mach_port_deallocate(mach_task_self_, rawName)
     }
+  }
+}
+
+/// Releases one receive-right reference with its guard context when the port
+/// is guarded. A guarded receive right cannot be removed through the ordinary
+/// reference-count operation without raising a guard exception.
+func releaseHostReceiveRight(_ name: UInt32, guardContext: UInt64?) {
+  if let guardContext {
+    _ = mach_port_destruct(mach_task_self_, name, 0, mach_port_context_t(guardContext))
+  } else {
+    _ = mach_port_mod_refs(mach_task_self_, name, MACH_PORT_RIGHT_RECEIVE, -1)
   }
 }
 

@@ -21,14 +21,16 @@ name: CI
 # chain can start. The weekly full matrix is the whole-tree backstop. Pull
 # requests still receive an independent verdict for their own merge commit.
 #
-# The one push exception is `.github` itself. Workflow and detection-script
-# changes are the machinery every later verdict depends on, so waiting for the
-# next hourly batch would leave the mirror without prompt evidence exactly
-# when that evidence machinery changed. Those pushes validate their own exact
-# event range. Detection strips `.github` inputs and injects one bounded smoke
-# package, so the fast feedback does not reopen the one-matrix-per-mirror-
-# backport flood the batching design rejects; when the same push also carries
-# source changes, the ordinary dirty-package closure validates those too.
+# The one push exception is CI machinery itself: `.github` plus
+# `GITHUB_MIRROR_ALLOW_LIST.txt`. Workflow, detection-script and
+# mirror-boundary changes are the machinery every later verdict depends on,
+# so waiting for the next hourly batch would leave the mirror without prompt
+# evidence exactly when that evidence machinery changed. Those pushes validate
+# their own exact event range. Detection strips those infrastructure inputs
+# and injects one bounded smoke package, so the fast feedback does not reopen
+# the one-matrix-per-mirror-backport flood the batching design rejects; when
+# the same push also carries source changes, the ordinary dirty-package
+# closure validates those too.
 # Push runs are deliberately never validation-base checkpoints: their ranges
 # are event-local fast feedback rather than the scheduled chain's batched
 # whole-mirror evidence.
@@ -158,6 +160,9 @@ name: CI
 #   means this validation range deleted or renamed the dependency — or the
 #   export itself is inconsistent — and filtering the broken dependents out of
 #   every matrix would let that range pass green, so detection fails the run.
+#   The allow-list itself is that boundary oracle: an unreadable or entryless
+#   file cannot reclassify anything safely, so it fails detection rather than
+#   becoming an empty boundary that omits broken packages.
 # - Matrix filtering fails closed rather than converting detector or wiring
 #   defects into no-work passes: absent matrix outputs, malformed entries and
 #   a matrix package whose own manifest is missing are detection failures.
@@ -192,6 +197,7 @@ on:
   push:
     paths:
       - '.github/**'
+      - 'GITHUB_MIRROR_ALLOW_LIST.txt'
   workflow_dispatch:
     inputs:
       full:
@@ -872,12 +878,13 @@ jobs:
           BEFORE: ${{ steps.validation-base.outputs.before }}
           AFTER: ${{ github.sha }}
         run: |
-          # Infrastructure under `.github` is not package source. Treating it
-          # as package input makes every one-line workflow or script adjustment
-          # fan out into the complete matrix when validation ranges already
-          # arrive hourly. Strip it, but add one mirrored package with release
-          # products as a smoke input when infrastructure changed so the run
-          # still exercises the build, test, binary and upload steps it defines.
+          # Infrastructure under `.github` and the mirror allow-list are not
+          # package source. Treating them as package input makes every one-line
+          # workflow, script or boundary adjustment fan out into the complete
+          # matrix when validation ranges already arrive hourly. Strip them,
+          # but add one mirrored package with release products as a smoke input
+          # when infrastructure changed so the run still exercises the build,
+          # test, binary and upload steps it defines.
           all="$RUNNER_TEMP/all-changed-files"
           files="$RUNNER_TEMP/changed-files"
           deleted="$RUNNER_TEMP/deleted-files"
@@ -897,7 +904,8 @@ jobs:
               "$BEFORE" "$AFTER" > "$all"
             git diff --no-renames --name-only --diff-filter=D \
               "$BEFORE" "$AFTER" > "$deleted"
-            awk '$0 !~ /^\.github\//' "$all" > "$files"
+            awk '$0 !~ /^\.github\// && $0 != "GITHUB_MIRROR_ALLOW_LIST.txt"' \
+              "$all" > "$files"
             if grep -qE '(^|/)Package\.swift$' "$deleted"; then
               # The detector scans the checkout at the tested revision. Once a
               # package's manifest is gone, the files deleted with it belong
@@ -909,7 +917,8 @@ jobs:
                 "dependency-graph node; detection falls back to every" \
                 "package dirty"
               swift .github/scripts/detect_dirty.swift
-            elif grep -q '^\.github/' "$all"; then
+            elif grep -q '^\.github/' "$all" ||
+               grep -qx 'GITHUB_MIRROR_ALLOW_LIST.txt' "$all"; then
               # The smoke input must name a package this checkout actually
               # carries: one that does not exist belongs to no package, so
               # detection would find nothing dirty and an infrastructure
@@ -1224,13 +1233,17 @@ jobs:
           // be filtered out of every matrix instead of failing. The allow-list
           // is the boundary oracle rather than the range diff so the verdict
           // holds on the everything-dirty fallback paths too, where no diff
-          // exists. An absent allow-list carries no boundary information and
-          // reclassifies nothing.
+          // exists. An absent or unreadable allow-list is a broken mirror
+          // contract rather than an empty boundary: treating it as empty
+          // would reclassify genuine breakage as deliberate omission and let
+          // a range deleting the file pass green.
           func mirrorAllowList() -> [String] {
               guard let contents = try? String(
                   contentsOfFile: "GITHUB_MIRROR_ALLOW_LIST.txt",
                   encoding: .utf8)
-              else { return [] }
+              else {
+                  fatalError("GITHUB_MIRROR_ALLOW_LIST.txt is missing or unreadable; the mirror boundary cannot be proved")
+              }
               var entries: [String] = []
               for rawLine in contents.split(separator: "\n") {
                   let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -1239,6 +1252,9 @@ jobs:
                       .first.map(String.init), !entry.isEmpty
                   else { continue }
                   entries.append(entry)
+              }
+              if entries.isEmpty {
+                  fatalError("GITHUB_MIRROR_ALLOW_LIST.txt declares no mirror boundary entries")
               }
               return entries
           }

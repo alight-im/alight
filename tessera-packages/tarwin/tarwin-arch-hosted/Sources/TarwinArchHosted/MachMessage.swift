@@ -55,6 +55,59 @@ public struct HostMachPortDescriptor: Sendable {
   }
 }
 
+/// Guard flags carried by a guarded port descriptor.
+public struct HostMachPortGuardFlags: OptionSet, Sendable {
+  public let rawValue: UInt16
+  public init(rawValue: UInt16) { self.rawValue = rawValue }
+  /// The receive right is marked immovable in the receiving task.
+  public static let immovableReceive = HostMachPortGuardFlags(rawValue: 1)
+  /// The sender asserted that the receive right was unguarded. Mach also uses
+  /// this bit in flight while a guarded right is being moved; receiving an
+  /// immovable right clears it again.
+  public static let unguardedOnSend = HostMachPortGuardFlags(rawValue: 2)
+}
+
+/// One guarded receive right carried beside the inline bytes of a complex
+/// Mach message. Mach supports these descriptors only as destructive receive
+/// right moves; ordinary copy-send port transfer remains the non-destructive
+/// port descriptor path.
+public struct HostMachGuardedPortDescriptor: Sendable {
+  /// The borrowed receive-right name used while the message is being sent.
+  public let name: UInt32
+  /// The guard context unlocking the right in the sender, or zero when the
+  /// sender is asserting that the right is unguarded.
+  public let context: UInt64
+  /// The guard-transfer flags supplied to Mach.
+  public let flags: HostMachPortGuardFlags
+
+  private init(name: UInt32, context: UInt64, flags: HostMachPortGuardFlags) {
+    self.name = name
+    self.context = context
+    self.flags = flags
+  }
+
+  /// Prepares the destructive move of a receive right. A guarded right may
+  /// move only into an immovable guarded receive right in the receiver; an
+  /// unguarded right may move either movably or into an immovable receiver.
+  static func movingReceive(
+    _ receive: borrowing HostPort, immovableReceive: Bool
+  ) throws -> HostMachGuardedPortDescriptor {
+    guard receive.kind == .receive else {
+      throw HostError("mach guarded port descriptor", code: EINVAL)
+    }
+    var flags: HostMachPortGuardFlags = []
+    if immovableReceive { flags.insert(.immovableReceive) }
+    if let context = receive.guardContext {
+      guard immovableReceive else {
+        throw HostError("mach guarded port descriptor", code: EINVAL)
+      }
+      return HostMachGuardedPortDescriptor(name: receive.rawName, context: context, flags: flags)
+    }
+    flags.insert(.unguardedOnSend)
+    return HostMachGuardedPortDescriptor(name: receive.rawName, context: 0, flags: flags)
+  }
+}
+
 /// One out-of-line byte range carried beside the inline bytes of a complex
 /// Mach message.
 ///
@@ -108,6 +161,7 @@ public struct HostMachOutOfLineDescriptor: Sendable {
 /// carries it.
 public enum HostMachDescriptor: Sendable {
   case port(HostMachPortDescriptor)
+  case guardedPort(HostMachGuardedPortDescriptor)
   case outOfLine(HostMachOutOfLineDescriptor)
 }
 
@@ -220,6 +274,7 @@ public final class HostMachReceivedMemory: @unchecked Sendable {
 /// One descriptor received in a complex Mach message, in message order.
 public enum HostMachReceivedDescriptor: Sendable {
   case port(HostMachReceivedPort)
+  case guardedPort(HostMachReceivedPort)
   case outOfLine(HostMachReceivedMemory)
 }
 
@@ -235,10 +290,19 @@ public final class HostMachReceivedPort: @unchecked Sendable {
   private var name: UInt32
   /// The right kind Mach delivered to this task.
   public let kind: Kind
+  /// The guard context Mach supplied for a guarded receive right.
+  public let guardContext: UInt64?
+  /// The guard flags Mach supplied with a guarded port descriptor.
+  public let guardFlags: HostMachPortGuardFlags?
 
-  fileprivate init(adopting rawName: UInt32, kind: Kind) {
+  fileprivate init(
+    adopting rawName: UInt32, kind: Kind,
+    guardContext: UInt64? = nil, guardFlags: HostMachPortGuardFlags? = nil
+  ) {
     name = rawName
     self.kind = kind
+    self.guardContext = guardContext
+    self.guardFlags = guardFlags
   }
 
   /// Whether the right has been adopted or closed.
@@ -270,7 +334,8 @@ public final class HostMachReceivedPort: @unchecked Sendable {
     case .send: portKind = .send
     case .sendOnce: portKind = .sendOnce
     }
-    return HostPort(adopting: right, kind: portKind)
+    let receivedGuardContext = guardFlags?.contains(.immovableReceive) == true ? guardContext : nil
+    return HostPort(adopting: right, kind: portKind, guardContext: receivedGuardContext)
   }
 
   private func take() -> UInt32? {
@@ -285,7 +350,8 @@ public final class HostMachReceivedPort: @unchecked Sendable {
   private func release(_ right: UInt32) {
     #if os(macOS)
     if kind == .receive {
-      _ = mach_port_mod_refs(mach_task_self_, right, MACH_PORT_RIGHT_RECEIVE, -1)
+      let receivedGuardContext = guardFlags?.contains(.immovableReceive) == true ? guardContext : nil
+      releaseHostReceiveRight(right, guardContext: receivedGuardContext)
     } else {
       _ = mach_port_deallocate(mach_task_self_, right)
     }
@@ -461,13 +527,15 @@ public final class HostPortSet: @unchecked Sendable {
   public func receiveComplex(
     maximumPayloadBytes: Int, maximumPortDescriptors: Int,
     maximumOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
+    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false,
+    acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     try HostMachTransport.receiveComplex(
       rawPort: rawName, maximumPayloadBytes: maximumPayloadBytes,
       maximumPortDescriptors: maximumPortDescriptors,
       maximumOutOfLineDescriptors: maximumOutOfLineDescriptors,
-      timeoutMilliseconds: timeoutMilliseconds, auditSender: auditSender)
+      timeoutMilliseconds: timeoutMilliseconds, auditSender: auditSender,
+      acceptGuardedPortDescriptors: acceptGuardedPortDescriptors)
   }
 
   deinit {
@@ -570,6 +638,38 @@ public enum HostMachTransport {
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
   }
 
+  /// Sends a receive right away in a guarded port descriptor. The move is
+  /// destructive once local validation has passed: success gives the receive
+  /// right to the message's receiver, while Mach consumes the moved right
+  /// atomically even when the send itself fails. The caller never retains a
+  /// second ownership path.
+  ///
+  /// A right created with `HostPort.guardedReceive` may move only with
+  /// `immovableReceive`; Mach's valid flag encodings do not offer a movable
+  /// transfer of a guarded receive right. An unguarded right may move plainly
+  /// or become an immovable guarded receive right in the receiver.
+  public static func sendMovingReceive(
+    payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    receive: consuming HostPort, immovableReceive: Bool = false,
+    timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    guard destination.kind == .send, receive.kind == .receive else {
+      throw HostError("mach guarded receive move", code: KERN_INVALID_RIGHT)
+    }
+    let descriptor = try HostMachGuardedPortDescriptor.movingReceive(
+      receive, immovableReceive: immovableReceive)
+    let bodyBytes = try validatedSendBodyBytes(
+      payloadBytes: payload.count, descriptors: [.guardedPort(descriptor)])
+    _ = receive.moveOwnership()
+    let status = sendRaw(
+      payload: payload, descriptors: [.guardedPort(descriptor)], bodyBytes: bodyBytes, id: id,
+      destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
+      timeoutMilliseconds: timeoutMilliseconds)
+    guard status == KERN_SUCCESS else {
+      throw HostError("mach guarded receive move", code: status)
+    }
+  }
+
   /// Sends a request and waits for its response in one `mach_msg` call.
   ///
   /// Correlating the response is the caller's protocol: the returned message
@@ -609,14 +709,15 @@ public enum HostMachTransport {
     requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     try callComplex(
       requestPayload: requestPayload, id: id, to: destination, replyOn: replyPort,
       descriptors: portDescriptors.map(HostMachDescriptor.port),
       maximumReplyPayloadBytes: maximumReplyPayloadBytes,
       maximumReplyPortDescriptors: maximumReplyPortDescriptors,
-      timeoutMilliseconds: timeoutMilliseconds)
+      timeoutMilliseconds: timeoutMilliseconds,
+      acceptGuardedPortDescriptors: acceptGuardedPortDescriptors)
   }
 
   /// Sends a complex request carrying descriptors in order and waits for its
@@ -626,7 +727,7 @@ public enum HostMachTransport {
     replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
     maximumReplyOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     guard destination.kind == .send, replyPort.kind == .receive else {
       throw HostError("mach message call port", code: KERN_INVALID_RIGHT)
@@ -645,6 +746,7 @@ public enum HostMachTransport {
         reply: replyPort.rawName)
       var options = MACH_SEND_MSG | MACH_RCV_MSG
       if timeoutMilliseconds != nil { options |= MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT }
+      if acceptGuardedPortDescriptors { options |= Int32(th_mach_receive_guarded_option()) }
       let result = mach_msg(
         header(packet), options, size, UInt32(packet.count), replyPort.rawName,
         mach_msg_timeout_t(timeoutMilliseconds ?? 0), machNullPort)
@@ -652,7 +754,8 @@ public enum HostMachTransport {
       return try parseReceived(
         packet, audit: false, maximumPayloadBytes: maximumReplyPayloadBytes,
         maximumPortDescriptors: maximumReplyPortDescriptors,
-        maximumOutOfLineDescriptors: maximumReplyOutOfLineDescriptors)
+        maximumOutOfLineDescriptors: maximumReplyOutOfLineDescriptors,
+        acceptGuardedPortDescriptors: acceptGuardedPortDescriptors)
     }
   }
 
@@ -780,20 +883,23 @@ public enum HostMachTransport {
   public static func receiveComplex(
     on port: borrowing HostPort, maximumPayloadBytes: Int, maximumPortDescriptors: Int,
     maximumOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
+    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false,
+    acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     guard port.kind == .receive else { throw HostError("mach message receive port", code: KERN_INVALID_RIGHT) }
     return try receiveComplex(
       rawPort: port.rawName, maximumPayloadBytes: maximumPayloadBytes,
       maximumPortDescriptors: maximumPortDescriptors,
       maximumOutOfLineDescriptors: maximumOutOfLineDescriptors,
-      timeoutMilliseconds: timeoutMilliseconds, auditSender: auditSender)
+      timeoutMilliseconds: timeoutMilliseconds, auditSender: auditSender,
+      acceptGuardedPortDescriptors: acceptGuardedPortDescriptors)
   }
 
   static func receiveComplex(
     rawPort: UInt32, maximumPayloadBytes: Int, maximumPortDescriptors: Int,
     maximumOutOfLineDescriptors: Int,
-    timeoutMilliseconds: UInt32?, auditSender: Bool
+    timeoutMilliseconds: UInt32?, auditSender: Bool,
+    acceptGuardedPortDescriptors: Bool
   ) throws -> HostMachMessage {
     let bodyBytes = try validatedReceiveBodyBytes(
       payloadBytes: maximumPayloadBytes, portDescriptorCount: maximumPortDescriptors,
@@ -804,6 +910,7 @@ public enum HostMachTransport {
       var options = MACH_RCV_MSG
       if timeoutMilliseconds != nil { options |= MACH_RCV_TIMEOUT }
       if auditSender { options |= Int32(MACH_RCV_TRAILER_AUDIT) << 24 }
+      if acceptGuardedPortDescriptors { options |= Int32(th_mach_receive_guarded_option()) }
       let result = mach_msg(
         header(packet), options, 0, UInt32(packet.count), rawPort,
         mach_msg_timeout_t(timeoutMilliseconds ?? 0), machNullPort)
@@ -811,7 +918,8 @@ public enum HostMachTransport {
       return try parseReceived(
         packet, audit: auditSender, maximumPayloadBytes: maximumPayloadBytes,
         maximumPortDescriptors: maximumPortDescriptors,
-        maximumOutOfLineDescriptors: maximumOutOfLineDescriptors)
+        maximumOutOfLineDescriptors: maximumOutOfLineDescriptors,
+        acceptGuardedPortDescriptors: acceptGuardedPortDescriptors)
     }
   }
 
@@ -844,6 +952,7 @@ public enum HostMachTransport {
       let bytes: Int
       switch descriptor {
       case .port: bytes = th_mach_port_descriptor_bytes()
+      case .guardedPort: bytes = th_mach_guarded_port_descriptor_bytes()
       case .outOfLine: bytes = th_mach_ool_descriptor_bytes()
       }
       let (next, overflow) = descriptorTotal.addingReportingOverflow(bytes)
@@ -948,6 +1057,15 @@ public enum HostMachTransport {
             disposition: port.transfer.rawValue, type: UInt32(MACH_MSG_PORT_DESCRIPTOR))
           packet.storeBytes(of: descriptor, toByteOffset: offset, as: mach_msg_port_descriptor_t.self)
           offset += th_mach_port_descriptor_bytes()
+        case .guardedPort(let guarded):
+          var descriptor = th_mach_guarded_port_descriptor()
+          descriptor.context = guarded.context
+          descriptor.name = guarded.name
+          descriptor.flags = guarded.flags.rawValue
+          descriptor.disposition = UInt8(MACH_MSG_TYPE_MOVE_RECEIVE)
+          descriptor.type = UInt8(MACH_MSG_GUARDED_PORT_DESCRIPTOR)
+          th_mach_write_guarded_port_descriptor(packet.baseAddress!.advanced(by: offset), &descriptor)
+          offset += th_mach_guarded_port_descriptor_bytes()
         case .outOfLine(let memory):
           var descriptor = th_mach_ool_descriptor()
           descriptor.address = memory.address
@@ -972,12 +1090,14 @@ public enum HostMachTransport {
 
   private enum ReceivedDescriptorRecord {
     case port(name: UInt32, kind: HostMachReceivedPort.Kind)
+    case guardedPort(name: UInt32, context: UInt64, flags: HostMachPortGuardFlags)
     case memory(address: mach_vm_address_t, bytes: Int, copy: HostMachOutOfLineDescriptor.Copy)
   }
 
   private static func parseReceived(
     _ packet: UnsafeMutableRawBufferPointer, audit: Bool, maximumPayloadBytes: Int,
-    maximumPortDescriptors: Int?, maximumOutOfLineDescriptors: Int?
+    maximumPortDescriptors: Int?, maximumOutOfLineDescriptors: Int?,
+    acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     let head = header(packet)
     let message = head.pointee
@@ -997,6 +1117,7 @@ public enum HostMachTransport {
     let isComplex = message.msgh_bits & MACH_MSGH_BITS_COMPLEX != 0
     let countBytes = MemoryLayout<mach_msg_body_t>.size
     let portDescriptorBytes = th_mach_port_descriptor_bytes()
+    let guardedPortDescriptorBytes = th_mach_guarded_port_descriptor_bytes()
     let memoryDescriptorBytes = th_mach_ool_descriptor_bytes()
     var payloadOffset = headerBytes
     var receivedRecords: [ReceivedDescriptorRecord] = []
@@ -1035,6 +1156,22 @@ public enum HostMachTransport {
           receivedRecords.append(.port(name: descriptor.name, kind: rightKind))
           portCount += 1
           payloadOffset += portDescriptorBytes
+        case UInt32(MACH_MSG_GUARDED_PORT_DESCRIPTOR):
+          guard acceptGuardedPortDescriptors, portCount < maximumPortDescriptors,
+            payloadOffset + guardedPortDescriptorBytes <= size
+          else { throw invalid() }
+          var descriptor = th_mach_guarded_port_descriptor()
+          th_mach_read_guarded_port_descriptor(packet.baseAddress!.advanced(by: payloadOffset), &descriptor)
+          guard UInt32(descriptor.type) == UInt32(MACH_MSG_GUARDED_PORT_DESCRIPTOR),
+            descriptor.disposition == UInt8(MACH_MSG_TYPE_PORT_RECEIVE),
+            descriptor.name != machNullPort, descriptor.name != mach_port_t.max,
+            descriptor.flags != 0, descriptor.flags & ~UInt16(0x3) == 0
+          else { throw invalid() }
+          receivedRecords.append(.guardedPort(
+            name: descriptor.name, context: descriptor.context,
+            flags: HostMachPortGuardFlags(rawValue: descriptor.flags)))
+          portCount += 1
+          payloadOffset += guardedPortDescriptorBytes
         case UInt32(MACH_MSG_OOL_DESCRIPTOR):
           guard memoryCount < maximumOutOfLineDescriptors,
             payloadOffset + memoryDescriptorBytes <= size
@@ -1114,6 +1251,11 @@ public enum HostMachTransport {
         let port = HostMachReceivedPort(adopting: name, kind: kind)
         ports.append(port)
         descriptors.append(.port(port))
+      case .guardedPort(let name, let context, let flags):
+        let port = HostMachReceivedPort(
+          adopting: name, kind: .receive, guardContext: context, guardFlags: flags)
+        ports.append(port)
+        descriptors.append(.guardedPort(port))
       case .memory(let address, let bytes, let copy):
         let range = HostMachReceivedMemory(adopting: address, bytes: bytes, copy: copy)
         memory.append(range)
@@ -1177,7 +1319,8 @@ public final class HostPortSet: @unchecked Sendable {
   public func receiveComplex(
     maximumPayloadBytes: Int, maximumPortDescriptors: Int,
     maximumOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
+    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false,
+    acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message receive unsupported", code: ENOSYS)
   }
@@ -1224,6 +1367,13 @@ public enum HostMachTransport {
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
   }
+  public static func sendMovingReceive(
+    payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    receive: consuming HostPort, immovableReceive: Bool = false,
+    timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    throw HostError("mach guarded receive move unsupported", code: ENOSYS)
+  }
   public static func callSimple(
     requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, maximumReplyPayloadBytes: Int,
@@ -1235,7 +1385,7 @@ public enum HostMachTransport {
     requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message call unsupported", code: ENOSYS)
   }
@@ -1244,7 +1394,7 @@ public enum HostMachTransport {
     replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
     maximumReplyOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message call unsupported", code: ENOSYS)
   }
@@ -1257,7 +1407,8 @@ public enum HostMachTransport {
   public static func receiveComplex(
     on port: borrowing HostPort, maximumPayloadBytes: Int, maximumPortDescriptors: Int,
     maximumOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
+    timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false,
+    acceptGuardedPortDescriptors: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message receive unsupported", code: ENOSYS)
   }

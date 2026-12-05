@@ -810,11 +810,16 @@ func controller() -> Never {
     note("idle.empty.state", idleDeepState)
     note("idle.empty.predicted.ns", .max)
 
+    // Placement is made exact rather than incidental: while the wake is
+    // placed only the next processor is online, then every processor is
+    // restored before the controller itself sleeps.
+    let normalCPU = (home + 1) % cpuCount
+    for cpu in 0..<cpuCount { setOnline(cpu, cpu == normalCPU) }
     start(2, qos: SchedClass.normal, mode: Mode.nap)
-    let normalCPU = resident(2)
+    for cpu in 0..<cpuCount { setOnline(cpu, true) }
+    guard resident(2) == normalCPU else { fail(0x87) }
     rest(5 * millisecond)
-    guard normalCPU != home,
-      scheduler.processorCounts(normalCPU)?.onProcessor == 0,
+    guard scheduler.processorCounts(normalCPU)?.onProcessor == 0,
       idleLastState[normalCPU] == idleMediumState,
       idleLastToleranceNS[normalCPU] == idleNormalTolerance,
       idleLastPredictionNS[normalCPU] != .max,
@@ -824,26 +829,23 @@ func controller() -> Never {
     note("idle.normal.predicted.ns", idleLastPredictionNS[normalCPU])
     guard case .removed = scheduler.remove(2) else { fail(0x83) }
 
+    let interactiveCPU = (home + 2) % cpuCount
+    for cpu in 0..<cpuCount { setOnline(cpu, cpu == interactiveCPU) }
     start(3, qos: SchedClass.interactive, mode: Mode.nap)
-    let interactiveCPU = resident(3)
+    for cpu in 0..<cpuCount { setOnline(cpu, true) }
+    guard resident(3) == interactiveCPU else { fail(0x88) }
     rest(5 * millisecond)
-    guard interactiveCPU != home,
-      scheduler.processorCounts(interactiveCPU)?.onProcessor == 0,
+    guard scheduler.processorCounts(interactiveCPU)?.onProcessor == 0,
       idleLastState[interactiveCPU] == idleShallowState,
       idleLastToleranceNS[interactiveCPU] == idleInteractiveTolerance,
       idleLastPredictionNS[interactiveCPU] != .max,
       idleLastPredictionNS[interactiveCPU] <= 10_000 * millisecond
     else { fail(0x84) }
-    // At least one processor never held the controller or either sleeper;
+    // The remaining processor never held the controller or either sleeper;
     // it is still taking the deep state while the interactive resident
     // holds its own processor to the shallow one.
-    var untouched = -1
-    for cpu in 0..<cpuCount
-      where cpu != home && cpu != normalCPU && cpu != interactiveCPU
-    {
-      untouched = cpu
-    }
-    guard untouched >= 0, idleLastState[untouched] == idleDeepState else { fail(0x85) }
+    let untouched = (home + 3) % cpuCount
+    guard idleLastState[untouched] == idleDeepState else { fail(0x85) }
     note("idle.interactive.state", idleShallowState)
     note("idle.interactive.predicted.ns", idleLastPredictionNS[interactiveCPU])
     note("idle.plans", idlePlans[interactiveCPU])

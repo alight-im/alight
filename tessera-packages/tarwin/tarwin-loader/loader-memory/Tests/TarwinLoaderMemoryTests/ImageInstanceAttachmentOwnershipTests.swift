@@ -417,6 +417,50 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
     XCTAssertEqual(state.pointee.populatedPages, 0)
   }
 
+  // Withdrawal after detach belongs only to the detach that removed the
+  // instance's last process. A process that left while another remained must
+  // not keep instance-wide rollback authority in its stale mapping value.
+  func testANonLastDetachedMappingCannotWithdrawSharedCode() throws {
+    let segment = try codeSegment()
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let state = UnsafeMutablePointer<ImageCodeState>.allocate(capacity: 1)
+    state.initialize(to: ImageCodeState())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 2)
+    attachments.initialize(repeating: ImageAttachment())
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    frame.initialize(repeating: 0)
+    defer {
+      frame.deallocate()
+      attachments.deallocate()
+      state.deallocate()
+    }
+
+    let firstSlot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: state, attachments: attachments))
+    let secondSlot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: state, attachments: attachments))
+    var first = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: firstSlot, frame: frame,
+      machine: OwnershipMachine()))
+    var second = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: secondSlot, frame: frame,
+      machine: OwnershipMachine()))
+
+    XCTAssertTrue(first.publishCodePage(pageRVA: segment.rva, frame: frame))
+    XCTAssertFalse(first.detach())
+    first.withdraw()
+    XCTAssertNotNil(state.pointee.object)
+    XCTAssertEqual(state.pointee.populatedPages, 1)
+
+    XCTAssertTrue(second.detach())
+    second.withdraw()
+    XCTAssertNil(state.pointee.object)
+    XCTAssertEqual(state.pointee.populatedPages, 0)
+  }
+
   // The frame that verification proved is the only frame publication may
   // write into the code object. A same-sized foreign frame is neither
   // published nor cleared as rollback scratch.

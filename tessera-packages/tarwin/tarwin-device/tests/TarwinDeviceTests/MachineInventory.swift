@@ -574,6 +574,12 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertTrue(Array(device.mmio).isEmpty)
     XCTAssertEqual(
       inventory.withheld.filter { $0.reason == .overlap }.map(\.location), [location])
+    let group = try XCTUnwrap(device.group)
+    guard case .attach(let plan) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("covered IORT requester has no attachment plan") }
+    XCTAssertEqual(plan.unit, .iort(unit: unit))
+    XCTAssertEqual(plan.requesters, [0])
   }
 
   /// The ACPI form of the device-tree stream rules: two requesters firmware
@@ -728,6 +734,12 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertTrue(Array(device.mmio).isEmpty)
     XCTAssertEqual(
       inventory.withheld.filter { $0.reason == .overlap }.map(\.location), [location])
+    let group = try XCTUnwrap(device.group)
+    guard case .attach(let plan) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("covered VT-d requester has no attachment plan") }
+    XCTAssertEqual(plan.unit, .vtd(unit: 48))
+    XCTAssertEqual(plan.requesters, [0])
   }
 
   /// INCLUDE_PCI_ALL covers ordinary endpoints without merging their
@@ -819,6 +831,12 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertTrue(Array(device.mmio).isEmpty)
     XCTAssertEqual(
       inventory.withheld.filter { $0.reason == .overlap }.map(\.location), [location])
+    let group = try XCTUnwrap(device.group)
+    guard case .attach(let plan) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("covered IVRS requester has no attachment plan") }
+    XCTAssertEqual(plan.unit, .ivrs(unit: 48))
+    XCTAssertEqual(plan.requesters, [0])
   }
 
   /// AMD IOMMU aliases are device-table identities: requesters firmware
@@ -1427,6 +1445,204 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(inventory.iommuTranslations[badLocation])
     XCTAssertNotNil(try XCTUnwrap(inventory.device(goodLocation)).group)
     XCTAssertNotNil(inventory.iommuTranslations[goodLocation])
+  }
+
+  /// The translated stream, never the bus/device/function number, is what
+  /// the unit attaches; aliases name that one stream exactly once.
+  func testDeviceTreePciAttachmentPlanUsesTranslatedStreamNotRequesterNumber() throws {
+    let rows = interruptCellsBE(0, 31, 0x8000, 0x10)
+      + interruptCellsBE(0x10, 31, 0x8000, 0x10)
+    let (_, host) = try deviceTreeHost(iommuRows: rows)
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 2)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let shared = try XCTUnwrap(inventory.device(pci(0, 2)))
+    let group = try XCTUnwrap(first.group)
+    XCTAssertEqual(group, shared.group)
+    guard case .map(let nexus) = host.iommu else { return XCTFail("host lost its iommu-map") }
+    let controller = try XCTUnwrap(nexus.rows.first?.controllerNode)
+    guard case .attach(let plan) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("covered device-tree stream has no attachment plan") }
+    XCTAssertEqual(plan.unit, .deviceTree(controllerNode: controller))
+    XCTAssertEqual(plan.requesters, [0x8000])
+    XCTAssertEqual(plan.members, [pci(0, 0), pci(0, 2)])
+  }
+
+  /// The trusted unit owner reduces direct specifiers for its own binding;
+  /// the composition joins every scalar stream a member may use and keeps
+  /// repeated aliases unique.
+  func testDirectDeviceTreeSpecifiersComposeScalarRequesterAttachments() throws {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("iommu@fd800000")
+    tree.prop("compatible", Array("arm,smmu-v3\0".utf8))
+    tree.prop("phandle", interruptCellsBE(31))
+    tree.prop("#iommu-cells", interruptCellsBE(1))
+    tree.end()
+    tree.begin("first@9000000")
+    tree.prop("compatible", Array("vendor,first\0".utf8))
+    tree.prop("iommus", interruptCellsBE(31, 0x4000, 31, 0x4001))
+    tree.end()
+    tree.begin("second@9010000")
+    tree.prop("compatible", Array("vendor,second\0".utf8))
+    tree.prop("iommus", interruptCellsBE(31, 0x4001))
+    tree.end()
+    tree.end()
+
+    let blob = tree.blob()
+    let nodes = try XCTUnwrap(firmwarePlatformNodes(blob))
+    let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let interruptMaps = try XCTUnwrap(FirmwareInterruptMapSet(blob))
+    let iommus = try XCTUnwrap(FirmwareIommuSet(blob))
+    let firmware = nodes.map {
+      MachineFirmwareDevice(
+        deviceTree: $0, source: blob, controllers: controllers, interruptMaps: interruptMaps)
+    }
+    func node(_ name: String) throws -> FirmwarePlatformNode {
+      try XCTUnwrap(nodes.first { String(decoding: $0.path, as: UTF8.self).hasSuffix(name) })
+    }
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: firmware, hosts: [], deviceTreeIommus: iommus, access: &sim,
+      stableIdentity: identities())
+    let firstLocation = DeviceLocation.firmware(try node("first@9000000").node)
+    let secondLocation = DeviceLocation.firmware(try node("second@9010000").node)
+    let unitNode = try node("iommu@fd800000")
+    let first = try XCTUnwrap(inventory.device(firstLocation))
+    let second = try XCTUnwrap(inventory.device(secondLocation))
+    let group = try XCTUnwrap(first.group)
+    XCTAssertEqual(group, second.group)
+
+    guard case .refuse(let opaqueRefusal) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("opaque direct specifiers attached without unit evidence") }
+    XCTAssertEqual(opaqueRefusal.opaqueSpecifiers.count, 3)
+
+    let attachments = MachineIommuAttachmentSet(inventory: inventory) { _, cells in
+      cells.count == 1 ? cells[0] : nil
+    }
+    guard case .attach(let plan) = attachments.decision(forGroup: group)
+    else { return XCTFail("decoded direct specifiers have no attachment plan") }
+    XCTAssertEqual(plan.unit, .deviceTree(controllerNode: unitNode.node))
+    XCTAssertEqual(plan.requesters, [0x4000, 0x4001])
+    XCTAssertEqual(plan.members, [firstLocation, secondLocation])
+  }
+
+  /// Refusal ownership is exact: a member with no translation evidence,
+  /// the exact opaque specifier and every conflicting unit are reported
+  /// together instead of guessing a partial attachment.
+  func testIommuAttachmentRefusalOwnsMissingOpaqueAndMixedUnitEvidence() throws {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("iommu-a@fd800000")
+    tree.prop("compatible", Array("arm,smmu-v3\0".utf8))
+    tree.prop("phandle", interruptCellsBE(31))
+    tree.prop("#iommu-cells", interruptCellsBE(1))
+    tree.end()
+    tree.begin("iommu-b@fd820000")
+    tree.prop("compatible", Array("arm,smmu-v3\0".utf8))
+    tree.prop("phandle", interruptCellsBE(32))
+    tree.prop("#iommu-cells", interruptCellsBE(1))
+    tree.end()
+    tree.begin("missing@9000000")
+    tree.prop("compatible", Array("vendor,missing\0".utf8))
+    tree.end()
+    tree.begin("opaque@9010000")
+    tree.prop("compatible", Array("vendor,opaque\0".utf8))
+    tree.prop("iommus", interruptCellsBE(31, 0x5000))
+    tree.end()
+    tree.begin("mixed@9020000")
+    tree.prop("compatible", Array("vendor,mixed\0".utf8))
+    tree.prop("iommus", interruptCellsBE(31, 0x4000, 32, 0x4000))
+    tree.end()
+    tree.end()
+
+    let blob = tree.blob()
+    let nodes = try XCTUnwrap(firmwarePlatformNodes(blob))
+    let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let interruptMaps = try XCTUnwrap(FirmwareInterruptMapSet(blob))
+    let iommus = try XCTUnwrap(FirmwareIommuSet(blob))
+    var firmware = nodes.map {
+      MachineFirmwareDevice(
+        deviceTree: $0, source: blob, controllers: controllers, interruptMaps: interruptMaps)
+    }
+    for index in firmware.indices where firmware[index].memory.isEmpty && !firmware[index].kernelOwned {
+      firmware[index].dmaGroup = 9
+    }
+    func node(_ name: String) throws -> FirmwarePlatformNode {
+      try XCTUnwrap(nodes.first { String(decoding: $0.path, as: UTF8.self).hasSuffix(name) })
+    }
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: firmware, hosts: [], deviceTreeIommus: iommus, access: &sim,
+      stableIdentity: identities())
+    let missingLocation = DeviceLocation.firmware(try node("missing@9000000").node)
+    let opaqueLocation = DeviceLocation.firmware(try node("opaque@9010000").node)
+    let firstUnit = try node("iommu-a@fd800000").node
+    let secondUnit = try node("iommu-b@fd820000").node
+    let missing = try XCTUnwrap(inventory.device(missingLocation))
+    let group = try XCTUnwrap(missing.group)
+    let attachments = MachineIommuAttachmentSet(inventory: inventory) { _, cells in
+      cells == [0x5000] ? nil : cells.first
+    }
+    guard case .refuse(let refusal) = attachments.decision(forGroup: group)
+    else { return XCTFail("a mixed uncovered group received an attachment plan") }
+    XCTAssertEqual(refusal.missingTranslations, [missingLocation])
+    XCTAssertEqual(
+      refusal.opaqueSpecifiers,
+      [MachineIommuOpaqueSpecifier(member: opaqueLocation, controllerNode: firstUnit, cells: [0x5000])])
+    XCTAssertEqual(
+      refusal.units, [.deviceTree(controllerNode: firstUnit), .deviceTree(controllerNode: secondUnit)])
+    XCTAssertTrue(refusal.mixedUnits)
+  }
+
+  /// Composition is one pass over the machine and later group lookup is
+  /// direct, neither a scan per group nor work that grows with hot-plug
+  /// history.
+  func testIommuAttachmentCompositionAndLookupBenchmarkScales() throws {
+    func machine(_ count: Int) throws -> (MachineInventory, UInt64) {
+      var sim = SimMachine()
+      let firmware = (1...count).map { firmwareDevice(UInt64($0), "/device\($0)") }
+      let inventory = try enumerateMachine(
+        firmware: firmware, hosts: [], access: &sim, stableIdentity: identities())
+      return (inventory, try XCTUnwrap(inventory.devices.last?.group))
+    }
+    func composeTime(_ count: Int) throws -> UInt64 {
+      let (inventory, _) = try machine(count)
+      let start = Self.nanoseconds()
+      let attachments = MachineIommuAttachmentSet(inventory: inventory)
+      let elapsed = Self.nanoseconds() - start
+      XCTAssertEqual(attachments.groups.count, count)
+      return elapsed
+    }
+    _ = try composeTime(64)
+    let smallCompose = try (0..<3).map { _ in try composeTime(256) }.min()!
+    let largeCompose = try (0..<3).map { _ in try composeTime(4096) }.min()!
+    print("iommu attachment composition benchmark: \(smallCompose) ns at 256, \(largeCompose) ns at 4096")
+    XCTAssertLessThanOrEqual(
+      largeCompose, smallCompose * 16 * 4 + 5_000_000, "composition grew faster than the machine")
+
+    let (smallInventory, smallGroup) = try machine(256)
+    let (largeInventory, largeGroup) = try machine(4096)
+    let smallSet = MachineIommuAttachmentSet(inventory: smallInventory)
+    let largeSet = MachineIommuAttachmentSet(inventory: largeInventory)
+    func lookupTime(_ set: MachineIommuAttachmentSet, _ group: UInt64) -> UInt64 {
+      var found = 0
+      let start = Self.nanoseconds()
+      for _ in 0..<1000 where set.decision(forGroup: group) != nil { found += 1 }
+      let elapsed = Self.nanoseconds() - start
+      XCTAssertEqual(found, 1000)
+      return elapsed / 1000
+    }
+    let smallLookup = lookupTime(smallSet, smallGroup)
+    let largeLookup = lookupTime(largeSet, largeGroup)
+    print("iommu attachment lookup benchmark: \(smallLookup) ns at 256, \(largeLookup) ns at 4096")
+    XCTAssertLessThanOrEqual(
+      largeLookup, smallLookup * 4 + 500, "group lookup grew with unrelated devices")
   }
 
   func testMissingOrRepeatedStableIdentityIsRefused() {

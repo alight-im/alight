@@ -142,6 +142,10 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   /// serial once; every later operation proves it again because the value can
   /// outlive the attachment it was made for.
   private let attachmentGeneration: UInt64
+  /// Whether this value's own detach removed the instance's last attachment.
+  /// Only that detach may use the released generation to unload the instance;
+  /// a process that left while others remain has no instance-wide authority.
+  private var detachedUnloadAuthority = false
   public let attachment: Int
   public let codeRVA: UInt64
   public let codePages: UInt64
@@ -212,7 +216,8 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   /// element gives a stale mapping instance-wide authority.
   private var withdrawAuthority: Bool {
     liveAttachment
-      || (attachments[attachment].space == nil && attachments[attachment].owner == nil
+      || (detachedUnloadAuthority && attachments[attachment].space == nil
+        && attachments[attachment].owner == nil
         && attachments[attachment].reservation == attachmentGeneration)
   }
 
@@ -394,7 +399,10 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
       _ = space.pointee.unmapRange(base: start, size: bytes)
       machine.revokeTranslations(space: space, base: start, size: bytes)
     }
-    return ImageInstanceAttachments.release(attachment, state: state, attachments: attachments)
+    let last = ImageInstanceAttachments.release(
+      attachment, state: state, attachments: attachments)
+    detachedUnloadAuthority = last
+    return last
   }
 }
 
