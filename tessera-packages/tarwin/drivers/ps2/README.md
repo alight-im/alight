@@ -57,7 +57,7 @@ hardware that is not HID is translated to HID).
   header with the forbidden absolute-mode bit resynchronizes the decoder.
   A broken packet resynchronizes the decoder, and sleep or a device reset
   first reports every contact and button up. ALPS protocol versions 1, 2,
-  3, 4, 5 and 6 are detected by their E6, E7 and EC reports, the model
+  3, 4, 5, 6 and 7 are detected by their E6, E7 and EC reports, the model
   signature table and the command-mode firmware response. Versions 1 and 2
   have their tapping and absolute-mode knocks selected. Version 3's
   Pinnacle and Rushmore generations are distinguished, their trackstick
@@ -68,18 +68,26 @@ hardware that is not HID is translated to HID).
   5 reads its Dolphin electrode counts through the command-mode geometry
   query, derives its coordinate range and bitmap widths from them and
   selects absolute packets with its stream and rate sequence; version 6
-  uses its monitor-mode register write. Bare pass-through PS/2 packets are
-  dropped whole. Versions 1, 2 and 6 become a one-contact precision
-  touchpad with pressure; versions 3, 4 and 5 become two-contact ones,
-  the exact position followed by the bounding-box corner their
-  semi-multi-touch bitmaps give the second contact. Version 4 spreads one
+  uses its monitor-mode register write. Version 7 reads its sensor pitch
+  registers, writes its mode register and decodes the two positions of its
+  TWO and MULTI packets, tracking contact identities by nearest position;
+  its NEW discontinuity packets are ignored, its false-positive maximum
+  second position is dropped, and a clickpad's button-area bits count
+  contacts rather than becoming right and middle buttons. Bare pass-through
+  PS/2 packets are dropped whole. Versions 1, 2 and 6 become a one-contact
+  precision touchpad with pressure; versions 3, 4, 5 and 7 become
+  two-contact ones, the exact position followed by the bounding-box corner
+  their semi-multi-touch bitmaps give the second contact in versions 3
+  through 5, or the nearest-position tracked second contact in version 7.
+  Version 4 spreads one
   bitmap over three packets and keeps the last whole bitmap in force
   while the next one assembles. Version 5's bitmap packet is one compressed
-  palm image whose X profile runs opposite its sensor coordinates. The
-  pressure hysteresis is the tip switch in versions 1, 2 and 6, while
-  versions 3, 4 and 5 use nonzero pressure as the contact itself. Versions
-  1, 2, 3, 5 and 6 keep the last position through a release; version 4
-  uses the position in the release packet. The hardware tap is the pressure
+  palm image whose X profile runs opposite its sensor coordinates. Version
+  7 carries no pressure; contact presence itself is the tip. The pressure
+  hysteresis is the tip switch in versions 1, 2 and 6, while versions 3,
+  4 and 5 use nonzero pressure as the contact itself. Versions 1, 2, 3, 5,
+  6 and 7 keep the last position through a release; version 4 uses the
+  position in the release packet. The hardware tap is the pressure
   the firmware means by it, a tap becoming a drag inserts the zero-pressure
   break the hardware omits, and a model's hardware wheel is its signed
   relative wheel field. DualPoint stick movement packets are not contacts,
@@ -109,7 +117,7 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: ALPS protocol versions 7 and later, ALPS models whose
+Not implemented: ALPS protocol versions 8 and later, ALPS models whose
 pass-through traffic is interleaved into absolute packets (such touchpads
 work as plain mice), and the Synaptics, Cypress, Elantech or ALPS
 pass-through pointing stick as a second device.

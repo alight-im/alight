@@ -799,6 +799,25 @@ public final class I8042Controller {
         yBitmapBits: 11)
     }
 
+    // Version 7 is named by the command-mode firmware response rather
+    // than a fixed model signature. Its register base is Rushmore's, its
+    // packet form carries two tracked positions, and firmware other than
+    // the BA generation is a clickpad whose button-area bits add to the
+    // contact count instead of naming right and middle buttons.
+    if ec[0] == 0x88, (ec[1] & 0xf0) == 0xb0 || (ec[1] & 0xf0) == 0xc0 {
+      return PS2ALPSTouchpadInfo(
+        protocolVersion: 7,
+        deviceID: UInt32(e7[0]) << 16 | UInt32(e7[1]) << 8 | UInt32(e7[2]),
+        firmwareVersion: UInt32(ec[0]) << 16 | UInt32(ec[1]) << 8 | UInt32(ec[2]),
+        byte0: 0x48,
+        mask0: 0x48,
+        hasDualPoint: alpsV3ProbeTrackstick(port, registerBase: 0xc2c0),
+        xMaximum: 0xfff,
+        yMaximum: 0x7ff,
+        usesButtonPad: ec[1] != 0xba)
+    }
+
+
     // Version 3 devices share no fixed E7 signature. The command-mode
     // response names Pinnacle (88-07-90 through 88-07-9d) and Rushmore
     // (88-08-xx); both use the same packet framing with different bitmap
@@ -1081,6 +1100,27 @@ public final class I8042Controller {
     try send(port, [0xf3, 0x64, 0xf4])
   }
 
+  /// Selects version 7 absolute mode. The two resolution registers are
+  /// read even though the HID surface stays in sensor units: the firmware
+  /// expects the whole geometry conversation before its mode register is
+  /// changed. 0xc2c4 bit 1 is the absolute-mode bit.
+  private func alpsV7Start(_ port: PS2Port) throws(DriverError) {
+    try alpsV3EnterCommandMode(port)
+    do throws(DriverError) {
+      _ = try alpsV3ReadRegister(port, 0xc2d9)
+      _ = try alpsV3ReadRegister(port, 0xc397)
+      _ = try alpsV3ReadRegister(port, 0xc398)
+      try alpsV3WriteRegister(port, 0xc2c9, 0x64)
+      let mode = try alpsV3ReadRegister(port, 0xc2c4)
+      try alpsV3WriteCurrentRegister(port, mode | 0x02)
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      throw error
+    }
+    try alpsV3ExitCommandMode(port)
+    try send(port, [0xf4])
+  }
+
   /// Selects whether commands pass through a DualPoint device to its
   /// stick. The device may answer with as many as three bytes; they are
   /// command noise and are discarded, as the hardware expects.
@@ -1166,8 +1206,8 @@ public final class I8042Controller {
   /// Puts a touchpad in absolute mode. Versions 1 and 2 use the
   /// four-disable knock followed by enable; poll mode keeps motion out of
   /// the rest of bring-up, and stream mode is restored afterwards. Versions
-  /// 3, 4 and 6 use their register command modes, and version 5 uses its
-  /// stream and rate sequence.
+  /// 3, 4, 6 and 7 use their register command modes, and version 5 uses
+  /// its stream and rate sequence.
   private func alpsStart(_ port: PS2Port, _ info: PS2ALPSTouchpadInfo) throws(DriverError) {
     if info.protocolVersion == 3 {
       try alpsV3Start(port, info)
@@ -1183,6 +1223,10 @@ public final class I8042Controller {
     }
     if info.protocolVersion == 6 {
       try alpsV6Start(port)
+      return
+    }
+    if info.protocolVersion == 7 {
+      try alpsV7Start(port)
       return
     }
     if info.hasPassThrough { try alpsPassthrough(port, enable: true) }

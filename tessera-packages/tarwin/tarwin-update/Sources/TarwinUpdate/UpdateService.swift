@@ -73,7 +73,9 @@ public enum TrainDownloadRefusal: Equatable, Sendable {
   /// The source ended before the size the manifest signs.
   case truncated(TrainArtifact)
   /// The bytes received do not have the digest the manifest signs. The
-  /// artifact's progress is discarded; the next step fetches it again.
+  /// artifact's progress is discarded; the next step asks for the manifest
+  /// and its signature again before fetching anything, because the damage
+  /// is also what a republication of the source looks like (UP-070).
   case corrupt(TrainArtifact)
   /// The transport claimed more bytes than it was given room for.
   case transportFault(TrainArtifact)
@@ -132,6 +134,21 @@ public struct TrainDownload {
   public private(set) var persistedPrefixBytes = 0
   /// The authenticated manifest, once the signature has been checked.
   public private(set) var manifest: TrainManifest? = nil
+  /// The digest of the authenticated manifest's record, taken when it was
+  /// accepted. A revalidating step compares the served record against it:
+  /// equality means the train was not replaced and the artifacts already
+  /// verified are still bound by it (UP-070).
+  var heldManifestDigest = Digest256.zero
+  /// The next step re-fetches the manifest and its signature before taking
+  /// the artifact up again: the corruption or truncation the last step
+  /// reported is what a republication of the source looks like as well, and
+  /// a train replaced under this download is served once, not `refetches`
+  /// times against the old manifest's digests (UP-070).
+  var revalidating = false
+  /// The artifact whose refusal started the revalidation; when the served
+  /// manifest is the one already held, the transfer continues at it with
+  /// every artifact before it kept.
+  var resumeArtifact: TrainArtifact = .bootSet
 
   /// Nil when `staging` cannot hold even a manifest and its signature.
   public init?(staging: UnsafeMutableRawBufferPointer) {
@@ -196,6 +213,22 @@ public struct TrainDownload {
     edition = nil
     unconfirmed = false
     persistedPrefixBytes = 0
+    revalidating = false
+    heldManifestDigest = .zero
+  }
+
+  /// Answer a post-manifest artifact's refusal by revalidating the train
+  /// before anything is fetched again (UP-070): the bytes of a train the
+  /// source replaced never match the manifest this download holds, so
+  /// fetching the artifact again without asking whether the train is still
+  /// the one published would cost the whole artifact for every refetch and
+  /// never succeed. The manifest stays in `manifest`, so the round counts
+  /// the refusal as one to recover from rather than dropping the download;
+  /// the next step fetches the manifest and its signature first.
+  private mutating func revalidateAfter(_ refused: TrainArtifact) {
+    revalidating = true
+    resumeArtifact = refused
+    begin(.manifest)
   }
 
   private static let checkpointMagic: UInt64 = 0x5043_4454  // "TDCP"
@@ -211,9 +244,20 @@ public struct TrainDownload {
     guard bytes.count >= trainDownloadCheckpointBytes else { return false }
     let delta: Bool
     if case .delta = edition { delta = true } else { delta = false }
+    // A revalidation that has not overwritten the staged manifest yet is
+    // recorded as the artifact it answers, with the high bit set: the bytes
+    // before it are whole and verified, so the continuation revalidates the
+    // train and then costs only that artifact (UP-070). A revalidation
+    // already inside the manifest or the signature is recorded as it
+    // stands, which no continuation takes up, as one taken before the
+    // manifest was authenticated is.
+    let cleanRevalidation = revalidating && artifact == .manifest && received == 0
     putLittle(bytes, at: 0, count: 4, value: Self.checkpointMagic)
     putLittle(bytes, at: 4, count: 1, value: Self.checkpointRevision)
-    putLittle(bytes, at: 5, count: 1, value: UInt64(artifact.rawValue))
+    putLittle(
+      bytes, at: 5, count: 1,
+      value: UInt64((cleanRevalidation ? resumeArtifact : artifact).rawValue)
+        | (cleanRevalidation ? 0x80 : 0))
     putLittle(bytes, at: 6, count: 1, value: delta ? 1 : 0)
     putLittle(bytes, at: 7, count: 1, value: done ? 1 : 0)
     putLittle(bytes, at: 8, count: 8, value: received)
@@ -255,10 +299,17 @@ public struct TrainDownload {
       littleWord(checkpoint, at: 0, count: 4) == Self.checkpointMagic,
       littleWord(checkpoint, at: 4, count: 1) == Self.checkpointRevision,
       SHA256.hash(UnsafeRawBufferPointer(rebasing: checkpoint[0..<192]))
-        == Digest256(checkpoint, at: 192),
-      let stage = TrainArtifact(rawValue: UInt8(littleWord(checkpoint, at: 5, count: 1))),
+        == Digest256(checkpoint, at: 192)
+    else { return }
+    // The high bit of the artifact marks a revalidation that had not
+    // overwritten the staged manifest yet (UP-070): what follows is the
+    // artifact it answered, and the continuation revalidates the train
+    // before fetching it again.
+    let stageBits = littleWord(checkpoint, at: 5, count: 1)
+    guard let stage = TrainArtifact(rawValue: UInt8(stageBits & 0x7f)),
       stage == .bootSet || stage == .bootSetSignature || stage == .delta
     else { return }
+    let resumingRevalidation = (stageBits & 0x80) != 0
     let size = littleWord(checkpoint, at: 16, count: 8)
     guard size > 0, size <= UInt64(trainSignatureCapacity) else { return }
     let bytes = UnsafeRawBufferPointer(rebasing: staging[0..<trainManifestBytes])
@@ -294,11 +345,18 @@ public struct TrainDownload {
     manifest = decoded
     held = root
     edition = delta ? .delta(from: root) : .wholeImage
-    artifact = stage
+    // A revalidating record was written before the staged manifest was
+    // overwritten, so it has no bytes of its own taken: the artifact it
+    // answers is fetched only after the manifest is asked again, which
+    // `heldManifestDigest` still compares against what is staged.
+    revalidating = resumingRevalidation
+    resumeArtifact = stage
+    artifact = resumingRevalidation ? .manifest : stage
     received = taken
     hash = state
     done = finished
     unconfirmed = true
+    heldManifestDigest = SHA256.hash(bytes)
     persistedPrefixBytes = region(stage).lowerBound + Int(taken)
   }
 
@@ -525,8 +583,18 @@ public struct TrainDownload {
         restart()
         return .refused(.stagingTooSmall)
       }
+      // The record's digest is held before anything else is: a step that
+      // revalidates after a refusal compares the served record against it
+      // (UP-070). When it is the record already held, the train was not
+      // replaced and the artifacts verified before the refused one are
+      // still bound by its digests, so the transfer continues at the
+      // refused artifact; when it is another, the train under way is the
+      // one the source publishes now and every artifact is fetched for it.
+      let unchanged = revalidating && SHA256.hash(bytes) == heldManifestDigest
+      heldManifestDigest = SHA256.hash(bytes)
       manifest = decoded
-      begin(.bootSet)
+      revalidating = false
+      begin(unchanged ? resumeArtifact : .bootSet)
     }
     guard let manifest else {
       restart()
@@ -537,12 +605,12 @@ public struct TrainDownload {
         &transport, base: region(.bootSet).lowerBound, limit: manifest.bootSetSize,
         chunk: chunk, exact: true)
       {
-        if case .refused = stop { begin(.bootSet) }
+        if case .refused = stop { revalidateAfter(.bootSet) }
         return stop
       }
       let sum = hash
       guard sum.finish() == manifest.bootSetDigest else {
-        begin(.bootSet)
+        revalidateAfter(.bootSet)
         return .refused(.corrupt(.bootSet))
       }
       begin(.bootSetSignature)
@@ -552,12 +620,12 @@ public struct TrainDownload {
         &transport, base: region(.bootSetSignature).lowerBound,
         limit: manifest.bootSetSignatureSize, chunk: chunk, exact: true)
       {
-        if case .refused = stop { begin(.bootSetSignature) }
+        if case .refused = stop { revalidateAfter(.bootSetSignature) }
         return stop
       }
       let sum = hash
       guard sum.finish() == manifest.bootSetSignatureDigest else {
-        begin(.bootSetSignature)
+        revalidateAfter(.bootSetSignature)
         return .refused(.corrupt(.bootSetSignature))
       }
       begin(.delta)
@@ -566,12 +634,12 @@ public struct TrainDownload {
       &transport, base: region(.delta).lowerBound, limit: manifest.deltaSize, chunk: chunk,
       exact: true)
     {
-      if case .refused = stop { begin(.delta) }
+      if case .refused = stop { revalidateAfter(.delta) }
       return stop
     }
     let sum = hash
     guard sum.finish() == manifest.deltaDigest else {
-      begin(.delta)
+      revalidateAfter(.delta)
       return .refused(.corrupt(.delta))
     }
     done = true
