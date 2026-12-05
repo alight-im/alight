@@ -17,9 +17,11 @@ import TarwinObject
 /// A machine makes one value for a ring turn. The observer and timer spaces
 /// are pinned kernel storage that outlive the turn; like the machine's other
 /// ring backends, this value is a copyable arrangement of pointers and owner
-/// values rather than owner of object state. Registration and object
-/// resolution still happen against the submitting process's handle table
-/// exactly as the two object backends specify.
+/// values rather than owner of object state. The timer machine is the one the
+/// port notifications already carry, so one backend cannot schedule timer
+/// work and port wakeups through two different machine contexts. Registration
+/// and object resolution still happen against the submitting process's handle
+/// table exactly as the two object backends specify.
 @safe
 public struct KernelObjectRingBackend<
   Machine: TimerCallMachine,
@@ -28,10 +30,9 @@ public struct KernelObjectRingBackend<
 >: PortRingBackend, PortNotifications {
   private let observers: UnsafePointer<KernelObserverSpace>
   private let timers: UnsafePointer<KernelTimerSpace>
-  private let machine: Machine
   public var channels: Channels
   public var calls: Calls
-  public var notifications: KernelPortNotifications<Machine>
+  private var notifications: KernelPortNotifications<Machine>
 
   /// `observers` and `timers` are the kernel's pinned spaces, alive for
   /// every turn that can use this backend.
@@ -39,12 +40,11 @@ public struct KernelObjectRingBackend<
   // backend uses the object space of the pinned space it is given.
   public init(
     observers: UnsafePointer<KernelObserverSpace>, timers: UnsafePointer<KernelTimerSpace>,
-    machine: Machine, channels: Channels, calls: Calls,
+    channels: Channels, calls: Calls,
     notifications: KernelPortNotifications<Machine>
   ) {
     unsafe self.observers = observers
     unsafe self.timers = timers
-    self.machine = machine
     self.channels = channels
     self.calls = calls
     self.notifications = notifications
@@ -72,7 +72,7 @@ public struct KernelObjectRingBackend<
     wake: Bool, key: UInt64, table: inout HandleTable, at now: UInt64,
     port: UInt64, queue: inout CompletionPort
   ) -> TimerArmResult {
-    unsafe KernelRingTimers(timers: timers, machine: machine).setTimer(
+    unsafe KernelRingTimers(timers: timers, machine: notifications.machine).setTimer(
       process: process, object: object, first: first, period: period, slack: slack,
       wake: wake, key: key, table: table, at: now, port: port, queue: &queue)
   }

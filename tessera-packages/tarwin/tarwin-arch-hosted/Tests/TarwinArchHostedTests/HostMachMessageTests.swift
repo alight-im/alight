@@ -155,6 +155,50 @@ final class HostMachMessageTests: XCTestCase {
     XCTAssertEqual(loopback.payload, answer)
   }
 
+  func testOutOfLineMemoryTransfersExactBytesInDescriptorOrder() throws {
+    let service = try HostPort.receive()
+    let receive = try HostPort.receive()
+    let send = try receive.makeSend()
+    let payload: [UInt8] = [5, 6, 7, 8]
+    let bytes: [UInt8] = [0, 9, 1, 8, 2, 7, 3, 6]
+    let source = UnsafeMutableRawPointer.allocate(byteCount: bytes.count, alignment: 1)
+    defer { source.deallocate() }
+    bytes.withUnsafeBytes { source.copyMemory(from: $0.baseAddress!, byteCount: bytes.count) }
+    let memoryDescriptor = try HostMachOutOfLineDescriptor.copying(
+      UnsafeRawBufferPointer(start: source, count: bytes.count))
+    let portDescriptor = try HostMachPortDescriptor.makingSend(service)
+    try payload.withUnsafeBytes {
+      try HostMachTransport.sendComplex(
+        payload: $0, id: 94, to: send,
+        descriptors: [.outOfLine(memoryDescriptor), .port(portDescriptor)],
+        timeoutMilliseconds: 1_000)
+    }
+
+    let message = try HostMachTransport.receiveComplex(
+      on: receive, maximumPayloadBytes: 4, maximumPortDescriptors: 1,
+      maximumOutOfLineDescriptors: 1, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(message.payload, payload)
+    XCTAssertEqual(message.ports.count, 1)
+    XCTAssertEqual(message.outOfLineMemory.count, 1)
+    XCTAssertEqual(message.descriptors.count, 2)
+    guard case .outOfLine(let memory) = message.descriptors[0] else {
+      XCTFail("first descriptor must be out-of-line memory")
+      return
+    }
+    guard case .port = message.descriptors[1] else {
+      XCTFail("second descriptor must be a port")
+      return
+    }
+    XCTAssertTrue(memory === message.outOfLineMemory[0])
+    XCTAssertEqual(memory.bytes, bytes.count)
+    XCTAssertEqual(memory.copy, .physical)
+    XCTAssertEqual(try memory.copyBytes(), bytes)
+    memory.close()
+    memory.close()
+    XCTAssertTrue(memory.isSpent)
+    XCTAssertThrowsError(try memory.copyBytes())
+  }
+
   func testUnadoptedReceivedPortClosesExactlyOnce() throws {
     let service = try HostPort.receive()
     let serviceSend = try service.makeSend()

@@ -103,9 +103,13 @@ values must fit u32):
 Carry the **whole dictionary** on a libxpc-capable transport, not just its
 `tw.shmem` value. Do not pass it to `XPCDeviceChannel.sendSharedMemory`, which
 would discard the endpoint/configuration metadata, or serialize it as Data.
-Foundation NSXPC `[String: Data]` alone cannot carry XPC shmem objects; the app's
-transport adapter must provide a bulk-message path and attach acknowledgment.
-No transport listener or service is installed by this package.
+`XPCDeviceChannel.send(object:)` carries the dictionary through the channel's
+`tw.object` wrapper with its nested shmem intact; set the receiving channel's
+`onObject` to call `host.attach` synchronously. XPC message ordering then makes
+later open/configure/start frames reach the host only after the attach handler
+has run, and their status replies are the command-level acknowledgment.
+Foundation NSXPC `[String: Data]` alone cannot carry XPC shmem objects. No
+transport listener or service is installed by this package.
 
 Stop, close, and completed drain release managed links on both sides. Explicit
 `host.detach(endpoint)` and `shutdown()` also stop hardware before dropping views.

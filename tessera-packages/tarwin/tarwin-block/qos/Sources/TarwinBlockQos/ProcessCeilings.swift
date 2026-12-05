@@ -7,17 +7,21 @@
 /// invariants. A slot with `process == 0` is empty; for an empty slot
 /// `next` is the next empty slot. For a live slot `next` and `previous` are
 /// its hash-bucket chain, with `previous == -1` at the bucket head.
+/// `terminating` is the condemned-process bit of lifecycle's scheduler/I/O
+/// policy: once set it remains set until the exact teardown removal, because
+/// a job standing never returns from terminate to run.
 public struct BlockQosCeilingSlot {
   var process: UInt64 = 0
   var ioCeiling: UInt8 = 0
+  var terminating = false
   var next: Int32 = -1
   var previous: Int32 = -1
 
   public init() {}
 }
 
-/// The fixed-capacity projection of every live process's job I/O ceiling
-/// for section 20.2. Lifecycle publication writes it (`apply`), process
+/// The fixed-capacity projection of process job I/O ceilings for section
+/// 20.2. Lifecycle publication writes it (`apply`), process
 /// teardown removes it (`remove`), and block submission reads it through
 /// `BlockQosProcessThreading`. It is a separate directory because the
 /// scheduler's running-thread answer names the execution context, while the
@@ -29,7 +33,12 @@ public struct BlockQosCeilingSlot {
 /// object slot. Removal is therefore exact: a stale lifecycle publication
 /// cannot lower or raise a future process. Publication of a process that
 /// already has a ceiling updates that ceiling even when the table is full;
-/// fullness refuses only the admission of a new process projection.
+/// fullness refuses only the admission of a new process projection. A
+/// publication whose lifecycle policy is terminating makes the projection
+/// unauthenticated at once rather than leaving the condemned process
+/// runnable-looking for the bounded interval before teardown removal; the
+/// projection itself remains so that exact removal still erases exactly one
+/// level-state generation.
 ///
 /// Every mutation and lookup is a hash-bucket operation in caller-pinned
 /// storage. No operation scans the process table or the system's process
@@ -43,7 +52,8 @@ public struct BlockQosProcessCeilings: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<BlockQosCeilingSlot>
   private let buckets: UnsafeMutableBufferPointer<Int32>
   private var vacantHead: Int32 = -1
-  /// Live process projections. Public because capacity admission is part of
+  /// Admitted process projections, including terminating ones awaiting
+  /// exact teardown removal. Public because capacity admission is part of
   /// the fixed-storage contract a composition validates at boot.
   public private(set) var count = 0
 
@@ -69,6 +79,7 @@ public struct BlockQosProcessCeilings: ~Copyable {
     for index in buckets.indices { unsafe buckets[index] = -1 }
     for index in slots.indices {
       unsafe slots[index].ioCeiling = 0
+      unsafe slots[index].terminating = false
       unsafe slots[index].previous = -1
       unsafe slots[index].next = index + 1 < slots.count ? Int32(index + 1) : -1
     }
@@ -104,26 +115,31 @@ public struct BlockQosProcessCeilings: ~Copyable {
     return nil
   }
 
-  /// The current I/O ceiling projection of `process`, or nil when lifecycle
-  /// has not published one (or has already removed it). Unknown is not the
-  /// top of the scale: enforcement has no authenticated job ceiling then,
-  /// so the threading adapter reports no thread snapshot at all.
+  /// The current I/O ceiling projection of `process` for new work, or nil
+  /// when lifecycle has not published one, has condemned the process or has
+  /// already removed it. Unknown is not the top of the scale: enforcement
+  /// has no authenticated job ceiling then, so the threading adapter reports
+  /// no thread snapshot at all.
   public func ceiling(forProcess process: UInt64) -> UInt8? {
     guard process != 0, let index = slot(of: process) else { return nil }
+    if unsafe slots[index].terminating { return nil }
     return unsafe slots[index].ioCeiling
   }
 
-  /// Publish `process`'s current ceiling. Updating an existing projection
-  /// always succeeds; admitting a new one needs an empty slot. False means
-  /// the process ID was zero or fixed storage was full, and nothing was
-  /// changed. The value is the inherited job ceiling already computed by
-  /// the job tree/lifecycle publication; this directory never walks the job
-  /// tree on a submission path.
+  /// Publish `process`'s current ceiling and terminating bit. Updating an
+  /// existing projection always succeeds; admitting a new one needs an empty
+  /// slot. False means the process ID was zero or fixed storage was full,
+  /// and nothing was changed. The ceiling is the inherited job ceiling
+  /// already computed by the job tree/lifecycle publication; this directory
+  /// never walks the job tree on a submission path. Terminating is sticky
+  /// until removal: a terminate standing is one-way, so a later stale or
+  /// misordered nonterminal publication cannot reauthenticate the process.
   @discardableResult
-  public mutating func apply(ioCeiling: UInt8, process: UInt64) -> Bool {
+  public mutating func apply(ioCeiling: UInt8, process: UInt64, terminating: Bool = false) -> Bool {
     guard process != 0 else { return false }
     if let existing = slot(of: process) {
       unsafe slots[existing].ioCeiling = ioCeiling
+      if terminating { unsafe slots[existing].terminating = true }
       return true
     }
     guard vacantHead >= 0 else { return false }
@@ -133,6 +149,7 @@ public struct BlockQosProcessCeilings: ~Copyable {
     let oldHead = unsafe buckets[bucket]
     unsafe slots[index].process = process
     unsafe slots[index].ioCeiling = ioCeiling
+    unsafe slots[index].terminating = terminating
     unsafe slots[index].next = oldHead
     unsafe slots[index].previous = -1
     if oldHead >= 0 { unsafe slots[Int(oldHead)].previous = Int32(index) }
@@ -158,6 +175,7 @@ public struct BlockQosProcessCeilings: ~Copyable {
     if next >= 0 { unsafe slots[Int(next)].previous = previous }
     unsafe slots[index].process = 0
     unsafe slots[index].ioCeiling = 0
+    unsafe slots[index].terminating = false
     unsafe slots[index].previous = -1
     unsafe slots[index].next = vacantHead
     vacantHead = Int32(index)
@@ -226,13 +244,15 @@ public struct BlockQosProcessThreading<Context: BlockQosExecutionContext & ~Copy
   /// the count of admitted projections, not historical publications.
   public var processCount: Int { ceilings.count }
 
-  /// Publish or replace the job I/O ceiling of one live process. False is
-  /// fixed-capacity refusal (or process ID zero) and means the composition
-  /// must not let that process's mediated block submissions authenticate a
-  /// ceiling it does not have.
+  /// Publish or replace the job I/O ceiling and terminating bit of one
+  /// process. False is fixed-capacity refusal (or process ID zero) and means
+  /// the composition must not let that process's mediated block submissions
+  /// authenticate a ceiling it does not have. A terminating publication
+  /// unauthenticates new client work immediately; kernel-internal teardown
+  /// work still uses the issuer rule's documented threadless fallback.
   @discardableResult
-  public mutating func apply(ioCeiling: UInt8, process: UInt64) -> Bool {
-    ceilings.apply(ioCeiling: ioCeiling, process: process)
+  public mutating func apply(ioCeiling: UInt8, process: UInt64, terminating: Bool = false) -> Bool {
+    ceilings.apply(ioCeiling: ioCeiling, process: process, terminating: terminating)
   }
 
   /// Remove the process projection after its generation's lifecycle
@@ -244,9 +264,11 @@ public struct BlockQosProcessThreading<Context: BlockQosExecutionContext & ~Copy
 
   /// One fresh enforcement snapshot. If either half is absent there is no
   /// authenticated thread report: an execution context without a process, or
-  /// a process without a published ceiling, must not inherit a stale or
-  /// default ceiling. Kernel-internal issuer paths use their documented
-  /// volume fallback only where the composition has no thread at all.
+  /// a process without a published ceiling, or one lifecycle has condemned,
+  /// must not inherit a stale or default ceiling. Kernel-internal issuer
+  /// paths use their documented volume fallback only where the composition
+  /// has no authenticated thread at all, which includes teardown work still
+  /// running after the terminating policy arrived.
   public mutating func threadReport() -> BlockQosThreadReport? {
     guard let execution = context.executionReport(),
       let ceiling = ceilings.ceiling(forProcess: execution.process)

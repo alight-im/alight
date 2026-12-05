@@ -88,9 +88,14 @@ Do not retain a `FrameView` or its payload beyond that call.
 XPC messages are dictionaries: `tw.frame` is XPC data containing exactly one
 frame. `tw.shmem` is an XPC shared-memory object, sent via `sendSharedMemory` and
 delivered via `onSharedMemory`; the receiving family negotiates the region layout
-and lifetime. No pointer values are transmitted. XPC ping handling is independent
-of UI event processing and answers on the high-QoS receive queue in every family.
-No agent or service listener is installed by this package.
+and lifetime. `tw.object` is a whole nested XPC dictionary, sent via
+`send(object:)` and delivered via `onObject`; family envelopes use it when their
+metadata must stay attached to a nested shmem object. Because XPC preserves
+message order on a connection, a receiver that handles `onObject` synchronously
+has applied that publication before it handles later frames. No pointer values
+are transmitted. XPC ping handling is independent of UI event processing and
+answers on the high-QoS receive queue in every family. No agent or service
+listener is installed by this package.
 
 On the main actor create `HIDEventTranslator(channel:)`; call `setFocused(true)`
 only for the focused guest view. Forward its NSEvents using `translate`, providing

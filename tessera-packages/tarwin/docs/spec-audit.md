@@ -1,4 +1,192 @@
 # Tarwin specification audit
+Round 147, first increment, at 17459: fold the Tarwin-affecting landed
+changes of 17411 to 17459. They are 17412 (memory-protection changes now
+scope translation revocation to the permission actually withdrawn:
+`TranslationRevocation` carries `all` for frames leaving pages, `write`
+for copy-on-write sharing, `execute` and `writeOrExecute` for protection
+changes, and the user-translation revocation of an object's pages dispatches
+to exactly the remove, write-revoke, execute-revoke or combined form over
+every frame sharer, so a protection change no longer strips permissions it
+preserves; section 13), 17414 (swap write-out joins the virt director's
+backing-transfer epochs in depth: `VirtSwapHandoff` composes tarwin-mm's
+owner-aware compressed-to-swap conversion with the `.swapOut` transfer
+machine so that once conversion begins no fault may newly publish the
+compressed block, already published consumers are proven gone in the
+director's fixed bounded revocation quanta, and the completion or
+cancellation edge finishes exactly the transfer whose mutation was
+attempted, with `readyForMutation` the only truth the memory mechanism may
+act on; section 13), 17415 (kernel-runtime measurements on a DICE machine
+are committed as one domain-separated secure-element derivation before the
+matching TCG event is appended, recorded in the package as SE-085: the
+derivation input is exactly the domain string `Tarwin DICE kernel
+measurement 1`, the one-byte PCR number and the event digest, derivation
+precedes the log append because the secure element is documented as
+already containing the measurement, the public chain must advance exactly
+once to `SHA-256(previous chain || SHA-256(input))`, an uncertain
+derivation stops the log and a post-derivation proof failure is terminal
+`measurementFailed`; sections 6 and 25), 17418 (`platform-tests.sh` boots
+tarwin-arch-x64's WiredInterruptProbe beside its aarch64 and rv64
+counterparts, completing the wired-interrupt execution matrix: the IOAPIC
+select/data programming routes COM1's IRQ4 wire through the production
+Entry.S frame path with mask, unmask and edge evidence on QEMU's q35
+machine; sections 5 and 34), 17419 (one execution slice is measured once
+for both execution-time owners: `CPUWorkIntervalAccountingMachine` charges
+the process/thread CPU clock to the scheduling-context subject — the
+lender during synchronous-IPC donation — and the WorkInterval owner the
+architectural worker, both ends of the slice using the same counter values
+so nested adapters cannot charge scheduler accounting work differently to
+the two clocks, with a mismatched pair, nested open, counter regression or
+owner refusal latched as failed rather than dropped or double-charged;
+section 12), 17420 (the aarch64 instruction-cache probe's boot assembly is
+corrected so the line-crossing republication probe executes rather than
+dying before its evidence; sections 5 and 34), 17421 (the rv64 probe
+builds compile with the explicit landing-pad label scheme beside the
+Zicfilp experimental extension, so probe and kernel objects carry the
+forward-edge pads the machine enforces rather than whichever labels a
+compiler default emits; section 25), 17422 (the rv64 kernel-profile gate
+compiles with `-mcf-branch-label-scheme=unlabeled` and machine-proves the
+forward edge in the objects: with Zicfilp enforcement on in S-mode every
+function another object can name must begin with `lpad`, the machine
+outliner is disabled because at -Osize it moves a whole small function,
+pad included, into an outlined body and leaves the entry as a plain jump
+an indirect caller cannot land on, and the backward edge remains unchecked
+because this Swift compiler does not emit the Zicfiss assistance
+instructions, as AR-050 already records; section 25), 17425 (tarboot's
+loader image inspection regains parity with the kernel loader's RELRO
+evidence: `ImageRelroCursor` validates every PT_GNU_RELRO header's
+complete load containment before exposing any, requires the Tessera
+profile's ascending disjoint image-address order so validation merges the
+ranges with the already ordered PT_LOAD table in one linear pass, and
+keeps the byte ranges distinct from page permissions; section 7), 17429
+(the NVMe QEMU evidence gains the multi-queue fixture: a second I/O queue
+pair with its own private PRP list page is composed, writes publish
+through both per-hardware-queue A.4 ring pairs before either completion
+queue is polled, each completion must carry its own wire queue into its
+own reply ring, a device-wide flush on queue zero completes through that
+lane and every backing byte outside the written sectors is checked
+unchanged — device-model evidence for queue creation, routing and
+independent completion, not a booted driver or physical parallelism proof;
+sections 20 and 34), 17431 (the TCP connection objects themselves move
+into the table's owner memory, recorded in the package as NET-115:
+`TcpConnectionObjectTable` formats one aligned object slot per flow-table
+slot in caller storage, initializes a moved-in connection in place, moves
+it back out on removal and destroys live occupants at teardown, so the
+hosted table allocates only that object storage and the flow-index words;
+sections 8 and 21), 17433 (x64 gains VT-d interrupt-remapping cold start:
+the architectural register encodings, extended-capability admission of
+queued invalidation, interrupt remapping and extended interrupt mode, and
+the exact cold-transition readback ordering over caller-owned pinned table
+memory, with a RemappedInterruptProbe executing the programming on QEMU;
+sections 18 and 34), 17434 (the hosted zoned sidecar's power-loss contract
+is proven against the real files: a torn newest record copy falls back to
+the older acknowledged state while the control plane keeps accepting
+mutations, a torn older copy costs nothing, both copies torn — or a torn
+header, a truncated file, a foreign file or a symlink at the sidecar path
+— fail closed rather than strip the image's zoned identity, the newer
+generation wins regardless of copy index and a write pointer outside its
+zone is not a valid copy however intact its checksum; section 20), 17436
+(USB mass-storage claiming scans every logical unit of an interface once:
+INQUIRY per unit from zero to the GET MAX LUN maximum, reporting
+direct-access disks, devices of other peripheral types and absent units,
+refusing a device whose unit count escapes the transport's four-bit field,
+transport-generic over Bulk-Only pipes and per-unit UAS, with the
+simulated devices multi-unit and the tests scanning five-unit Bulk-Only
+and multi-unit UAS devices through the real xHCI core; section 20), 17439
+(translation-shootdown target CPUs gain the package-boundary remote half
+of the rendezvous, recorded in the package as SY-045: service samples the
+exact owed mailbox ticket rather than the coordinator's active word,
+performs the local architecture invalidation before acknowledgment, leaves
+a refusal unacknowledged, requires the newest exact ticket, makes a
+generation superseded during service explicit uncertainty rather than
+retry evidence, and masks across sampling, invalidation and acknowledgment
+in the interrupt-safe form; sections 13 and 15), 17441 (the hosted panic
+composition uses the hosted platform's real persistent error store through
+`HostedPanicStores`, recorded in the package as PN-072: the duplicate
+test-model ERST interpreter is removed, so section 30 hosted evidence
+covers the production firmware-store boundary end to end — panic mirror,
+loss of the reserved RAM, next-boot collection by a newly booted machine
+on the same reset domain, foreign records, full stores and hung firmware;
+sections 30 and 34), 17449 (ACPI IVRS PCI enumeration composes AMD IOMMU
+coverage into machine inventory, recorded in the package as DV-153:
+`FirmwareIvrsSet` validates and indexes the complete immutable table once
+with the conservative shape of the per-requester reader, structural
+failure is representable evidence whose every translation is `malformed`,
+duplicated or overlapping endpoint claims are ambiguous only for the
+doubly covered requester, endpoint coverage normalizes once into disjoint
+rows for bounded binary search per IVHD block, legacy and extended
+descriptions of one unit must agree, requesters firmware delivers under
+one `(unit, device-table index)` pair alias into one inseparable group,
+and the indexed resolver is vector-tested against the per-requester
+reader; section 19), 17451 (the hosted conformance registry gains
+`boot.soft-reboot`: production soft-reboot sequencing over hosted virtual
+CPUs — canonical boot-set and linked-kernel admission, PCR 12 measurement
+through the hosted TPM, termination, device and process quiesce, exact
+slot-try consumption, secondary-processor holding, handoff acceptance and
+services-budget accounting without firmware reset, all through the
+production tarwin-update and tarwin-boot paths; sections 29 and 34), 17452
+(the TRFS server keeps appends atomic through the kernel mount: scatter
+buffers and memory-object bytes are first gathered into the mount's
+contiguous bounce and sent as one write whose offset remains the
+`UInt64.max` server-atomic append sentinel, and an append the bounce and
+wire stage cannot carry as one request fails out of range before the
+server is asked, so no prefix publishes and no other append can
+interleave between pieces; sections 8 and 21),
+17453 (measured-boot verification binds the log to the live machine,
+recorded in the package as BO-127: `verifyMeasuredBootLog` walks the
+pinned log exactly once requiring exactly one boot-set measurement of the
+handed bytes on PCR 8 followed by exactly one boot-configuration
+measurement on PCR 9 with the developer-mode statement absent or exactly
+once directly behind it, then replays PCRs 8 and 9 from their zero initial
+values over the complete log and requires each to equal the live read of
+the same register, because replay alone authenticates nothing — a
+substituted log replays to substituted values; section 6), 17454 (the
+wake-source space lends its pinned registry and rollback scratch to a
+whole-sleep dispatcher for exactly one serialized pass, recorded in the
+package as PW-145: `armForSleep(token:through:)` runs the caller operation
+under the wake-source lock with both pinned objects together, so a
+packet-wake routing table arms the registry without duplicating pinned
+scratch or bypassing the space's serialization, and the ordinary
+per-source arm is implemented through the same boundary; section 26),
+17456 (the section 6 end-to-end fixtures never enter the real compile
+queue from a test that is itself running in one of its jobs: the fixture
+queue executes the fake Swift products directly, so a fixture build fails
+immediately instead of waiting for a queue slot its parent job can never
+release; sections 6 and 34), 17458 (linkage
+validation now ties relocation slots to the immutable ELF sections that
+receive them: import, runtime and dispatch slots are the contiguous
+zero-initialized slots of `.tirimport`, feature records exactly the bytes
+of `.tirfeat`, dispatch data fields in `.data.rel.ro`, every one
+file-backed at the same displacement by both its writable PT_LOAD and its
+PT_GNU_RELRO, and no foreign relocation table may write the `.tirimport`
+header or slots; section 7), and 17459 (`platform-tests.sh` now boots the
+aarch64 instruction-cache republication probe, wiring the corrected probe
+of 17420 into the platform gate beside the x64 wired-interrupt probe of
+17418; sections 5 and 34).
+
+Sequences 17411, 17416, 17417, 17424, 17426, 17427, 17428, 17430, 17432,
+17435, 17437, 17438, 17440, 17443, 17444, 17445, 17446, 17448, 17450 and
+17455 are KiOS work with no Tarwin implementation change in their landed
+paths. Sequences 17413, 17442, 17423 and 17457 are mirror-audit,
+continuous-integration release automation, release documentation and
+mirror-metadata work outside the Tarwin implementation. Sequence 17447 is
+this audit system's own previous landing. Sequences after 17459 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the coverage evidence
+update and the implementation-decision copies are recorded in their own
+files.
+
+Decision-log integrity repaired in this increment: BO-127 is adapted from
+`tarwin-boot/decisions.md`, SY-045 is copied from
+`tarwin-sync/decisions.md`, PN-072 is copied from
+`tarwin-panic/decisions.md`, SE-085 is copied from
+`tarwin-security/decisions.md`, PW-145 is copied from
+`tarwin-power/decisions.md`, and DV-153 and NET-115 are adapted from the
+tarwin-device and tarwin-net package records into the central three-column
+form. The tarwin-time TS numbering collision recorded in round 122 and the
+distinct colliding identifiers AR-045, RC-014, SY-001 and SY-028 still
+require implementer renumbering, including the TS-182 collision carried
+forward from the previous increment.
+
 Round 146, first increment, at 17410: fold the Tarwin-affecting landed
 changes of 17368 to 17410. They are 17369 (the verifier command's
 implementation moved behind process entry into `TarwinImageVerify`, so

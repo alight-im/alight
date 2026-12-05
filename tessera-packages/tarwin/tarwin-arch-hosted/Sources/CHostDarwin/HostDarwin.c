@@ -25,6 +25,45 @@ int th_kevent(int fd, const struct kevent *changes, int nchanges,
   return kevent(fd, changes, nchanges, events, nevents, timeout);
 }
 
+size_t th_mach_port_descriptor_bytes(void) {
+  return sizeof(mach_msg_port_descriptor_t);
+}
+
+size_t th_mach_ool_descriptor_bytes(void) {
+  return sizeof(mach_msg_ool_descriptor_t);
+}
+
+size_t th_mach_guarded_port_descriptor_bytes(void) {
+  return sizeof(mach_msg_guarded_port_descriptor_t);
+}
+
+uint8_t th_mach_descriptor_type(const void *bytes) {
+  mach_msg_type_descriptor_t descriptor;
+  memcpy(&descriptor, bytes, sizeof(descriptor));
+  return descriptor.type;
+}
+
+void th_mach_write_ool_descriptor(void *bytes, const th_mach_ool_descriptor *source) {
+  mach_msg_ool_descriptor_t descriptor;
+  memset(&descriptor, 0, sizeof(descriptor));
+  descriptor.address = (void *)(uintptr_t)source->address;
+  descriptor.deallocate = source->deallocate;
+  descriptor.copy = source->copy;
+  descriptor.type = MACH_MSG_OOL_DESCRIPTOR;
+  descriptor.size = (mach_msg_size_t)source->size;
+  memcpy(bytes, &descriptor, sizeof(descriptor));
+}
+
+void th_mach_read_ool_descriptor(const void *bytes, th_mach_ool_descriptor *result) {
+  mach_msg_ool_descriptor_t descriptor;
+  memcpy(&descriptor, bytes, sizeof(descriptor));
+  result->address = (uint64_t)(uintptr_t)descriptor.address;
+  result->size = descriptor.size;
+  result->deallocate = descriptor.deallocate;
+  result->copy = descriptor.copy;
+  result->type = descriptor.type;
+}
+
 kern_return_t hcatch_hosted_exception_raise(mach_port_t port, mach_port_t thread,
     mach_port_t task, int exception, hosted_exception_data_t code,
     mach_msg_type_number_t count) {
