@@ -28,6 +28,15 @@ public protocol KernelAddressTranslations {
   func settle(
     slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
   ) -> PageFaultDisposition
+  /// `settle` with exact evidence of whether the requested publication is
+  /// present afterward. Coordination wrappers use this rather than treating
+  /// every `.resume` as a published translation: a stale outcome may correctly
+  /// resume only to fault again, and committing it would make the reverse
+  /// translation index describe a translation the tables do not hold.
+  @_semantics("tarwin.context.any")
+  func settleReporting(
+    slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
+  ) -> PageFaultSettlement
   /// Collect the access evidence hardware left in the address space's
   /// tables into the object space, clearing it for the next aging epoch.
   /// `.unchanged` is correct where the address space has no processor-walked
@@ -83,12 +92,23 @@ public struct NoAddressTranslations: KernelAddressTranslations {
   public func settle(
     slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
   ) -> PageFaultDisposition {
+    settleReporting(slot: slot, outcome, objects: objects).disposition
+  }
+  @_semantics("tarwin.context.any")
+  public func settleReporting(
+    slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
+  ) -> PageFaultSettlement {
     switch outcome {
-    case .exception(let exception): return .exception(exception)
-    case .copyFault(let exception): return .copyFault(exception)
-    case .waitForMemory: return .waitForMemory
-    case .kernelPanic(let panic): return .kernelPanic(panic)
-    case .publish: return .tablesRefused
+    case .exception(let exception):
+      return PageFaultSettlement(disposition: .exception(exception), publicationPresent: false)
+    case .copyFault(let exception):
+      return PageFaultSettlement(disposition: .copyFault(exception), publicationPresent: false)
+    case .waitForMemory:
+      return PageFaultSettlement(disposition: .waitForMemory, publicationPresent: false)
+    case .kernelPanic(let panic):
+      return PageFaultSettlement(disposition: .kernelPanic(panic), publicationPresent: false)
+    case .publish:
+      return PageFaultSettlement(disposition: .tablesRefused, publicationPresent: false)
     }
   }
   @_semantics("tarwin.context.any")
@@ -280,10 +300,17 @@ extension KernelTranslationSpace: KernelAddressTranslations where Tables: ~Copya
   public func settle(
     slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
   ) -> PageFaultDisposition {
+    settleReporting(slot: slot, outcome, objects: objects).disposition
+  }
+
+  @_semantics("tarwin.context.any")
+  public func settleReporting(
+    slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
+  ) -> PageFaultSettlement {
     guard attached(slot) else {
-      return NoAddressTranslations().settle(slot: slot, outcome, objects: objects)
+      return NoAddressTranslations().settleReporting(slot: slot, outcome, objects: objects)
     }
-    return translations[slot].settle(outcome, objects: objects, memory: &tables[slot])
+    return translations[slot].settleReporting(outcome, objects: objects, memory: &tables[slot])
   }
 
   @_semantics("tarwin.context.any")

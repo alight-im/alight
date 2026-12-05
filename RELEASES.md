@@ -172,8 +172,17 @@ left behind is removed under its temporary name before replacement
 streaming starts — never by recursive namespace removal, so damage or
 interference that placed a directory there is a refusal rather than the
 deletion of unrelated objects — and an alias synchronizes its temporary
-object before rename. Because these guarantees belong to the final medium
-rather than to one staging copy, a train can also be published directly
+object before rename. One publication directory admits one hosted
+publisher at a time: the sink holds an exclusive advisory lock of the
+publication directory itself for its whole life, opening it — and creating
+it when the first publication has not made it yet — rather than any lock
+file, so the exclusion adds no object a server of the tree could mistake
+for train content. A directory another hosted publisher holds, or a volume
+that cannot take the lock, refuses every publication operation: without
+mutual exclusion two publishers can interleave withdrawals and replacement
+renames into a train neither one wrote. Because these guarantees belong
+to the final medium rather than to one staging copy, a train can also be
+published directly
 into `\EFI\TARWIN\TRAIN` on writable FAT recovery or removable media
 through the same temporary-then-rename ordering; FAT has no hard links, so
 an alias copies the already ended object through the same path. Withdrawal

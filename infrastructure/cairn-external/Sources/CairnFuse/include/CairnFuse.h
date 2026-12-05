@@ -125,6 +125,9 @@ cairn_fuse_session_t cairn_fuse_mount(const cairn_fuse_ops *ops, void *context,
  * flight after this returns. */
 void cairn_fuse_unmount(cairn_fuse_session_t session);
 
+/* Reserves disk space without extending the visible file size. */
+int cairn_linux_reserve_space(int descriptor, off_t offset, off_t length);
+
 /* Linux xattr calls used by the backing store; glibc does not expose
  * sys/xattr.h through Swift's Glibc module. */
 ssize_t cairn_linux_getxattr(const char *path, const char *name, void *value,

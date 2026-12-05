@@ -6,6 +6,9 @@
  * forwards to the Swift callback table `cairn_fuse_mount` recorded.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define FUSE_USE_VERSION 31
 
 #if defined(__has_include) && !__has_include(<fuse3/fuse_lowlevel.h>)
@@ -19,6 +22,7 @@
 #endif
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -454,6 +458,10 @@ void cairn_fuse_unmount(cairn_fuse_session_t session) {
   fuse_session_destroy(session->session);
   fuse_opt_free_args(&session->args);
   free(session);
+}
+
+int cairn_linux_reserve_space(int descriptor, off_t offset, off_t length) {
+  return fallocate(descriptor, FALLOC_FL_KEEP_SIZE, offset, length);
 }
 
 ssize_t cairn_linux_getxattr(const char *path, const char *name, void *value,
