@@ -40,6 +40,20 @@ public func virtBackingKey(of identity: MemoryBackingIdentity, object: MemoryObj
   }
 }
 
+/// Complete coordination identity of one memory-owner backing identity. The
+/// backing key is what equality and reverse-index ownership use; the object
+/// evidence and logical page document the entry through which the serialized
+/// memory owner reached that storage. Compositions that already hold a
+/// memory-owner backing snapshot use this single bridge rather than
+/// reimplementing object evidence or typed storage keying.
+public func virtBackingIdentity(
+  of identity: MemoryBackingIdentity, object: MemoryObjectHandle, page: Int
+) -> VirtBackingIdentity {
+  VirtBackingIdentity(
+    object: virtObjectEvidence(object), page: page,
+    backing: virtBackingKey(of: identity, object: object, page: page))
+}
+
 /// Transparent large-page evidence of the memory owner, proved through the
 /// address space's own promotion scan rather than a second population walk:
 /// a proof already establishes the aligned extent inside one uniform mapping,
@@ -107,7 +121,6 @@ public func virtMemoryFaultLookup(
   let pageSize = addressSpace.pageSize
   let pageBase = address - address % pageSize
   let page = Int((info.objectOffset + (pageBase - info.base)) / pageSize)
-  let objectEvidence = virtObjectEvidence(info.object)
   guard let backing = objects.backingIdentity(of: info.object, page: page),
     let objectInfo = objects.info(info.object)
   else {
@@ -161,8 +174,7 @@ public func virtMemoryFaultLookup(
       token: backing.leaseToken, physical: backing.leasePhysical,
       write: backing.leaseWritable, dirty: backing.leaseDirty)
   }
-  let key = virtBackingKey(of: backing, object: info.object, page: page)
-  let identity = VirtBackingIdentity(object: objectEvidence, page: page, backing: key)
+  let identity = virtBackingIdentity(of: backing, object: info.object, page: page)
   let largePage = virtLargePageEvidence(at: address, in: addressSpace, objects: objects)
   return .mapping(
     VirtMappingSnapshot(

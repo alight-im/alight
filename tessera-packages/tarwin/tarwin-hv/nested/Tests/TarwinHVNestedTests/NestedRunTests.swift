@@ -106,6 +106,61 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(state.executed, 1)
   }
 
+  func testEnterGuestReservesItsBudgetBeforeInnerExecution() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    // Two inner instructions: one ordinary instruction and the hypercall its
+    // hypervisor intercepts. Two quanta are the enterGuest itself and that
+    // ordinary instruction alone, so the hypercall must never execute.
+    memory.writeInstruction(0x4000, .move(register: 0, value: 1))
+    memory.writeInstruction(0x4010, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: stage2, memory: memory, hardware: &hardware,
+      instructionBudget: 2)
+
+    XCTAssertEqual(result, .exit(.budget))
+    XCTAssertEqual(state.pc, 0, "the inner work never reached an exit that completes enterGuest")
+    XCTAssertEqual(state.executed, 0)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4010)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), NestedExitCause.budget)
+  }
+
+  func testReflectedNestedWorkLeavesExactlyTheUnspentBudget() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    memory.writeInstruction(0x4000, .move(register: 0, value: 1))
+    memory.writeInstruction(0x4010, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: stage2, memory: memory, hardware: &hardware,
+      instructionBudget: 4)
+
+    // enterGuest, the inner move and the inner hypercall consume three of
+    // four quanta. The last is the outer hypervisor's own hypercall, which
+    // therefore runs rather than stopping at the budget boundary.
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(state.pc, 32)
+    XCTAssertEqual(state.executed, 2)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4020)
+  }
+
   func testOuterInterceptWinsAndEnterGuestIsNotSkipped() {
     var (memory, stage2) = makeIdentityMachine()
     memory.writeInstruction(0, .enterGuest)

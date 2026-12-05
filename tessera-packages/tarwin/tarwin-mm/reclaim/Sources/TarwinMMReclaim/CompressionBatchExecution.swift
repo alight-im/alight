@@ -21,6 +21,22 @@ import TarwinMM
 /// unbounded sweep.
 public func compressionBatchExecutionLimit() -> UInt32 { 32 }
 
+/// Completion port of the backing-transfer epoch revocation proved before
+/// one compression attempt. `backingBefore` is the exact memory-owner backing
+/// snapshot taken before revocation and copying; `compressed` is whether the
+/// object mutation replaced it. The port answers true when it completed that
+/// replacement or cancelled the unperformed mutation exactly. A false answer
+/// is a coordination invariant failure: the batch records it and stops rather
+/// than reusing or abandoning backing ownership state it can no longer trust.
+/// The backing snapshot is nil only when the object entry itself cannot be
+/// classified, in which case no transfer port could have admitted the page.
+public typealias CompressionTransferFinish = (
+  _ object: MemoryObjectHandle,
+  _ page: Int,
+  _ backingBefore: MemoryBackingIdentity?,
+  _ compressed: Bool
+) -> Bool
+
 /// What one bounded compression batch did. Counts are logical resident pages,
 /// not compressed bytes: selection and stopping are in pages because one
 /// page's work is bounded by the architecture page geometry while its
@@ -46,6 +62,11 @@ public struct CompressionBatchReport: Equatable, Sendable {
   /// frame. Nothing is attempted in that state: scratch geometry is a
   /// composition invariant, not a per-candidate failure.
   public var scratchTooSmall: Bool = false
+  /// Backing-transfer completion or cancellation calls that refused after
+  /// revocation succeeded. This is coordination-invariant evidence rather
+  /// than candidate failure; a successful compression in the same batch still
+  /// counts as compressed because the object mutation genuinely happened.
+  public var transferFinishRefusals: UInt32 = 0
 
   public init() {}
 }
@@ -56,7 +77,9 @@ public struct CompressionBatchReport: Equatable, Sendable {
 public func compressionBatchWorkRemains(
   _ report: CompressionBatchReport, budget: UInt32
 ) -> Bool {
-  if budget == 0 || report.failed != 0 || report.scratchTooSmall { return false }
+  if budget == 0 || report.failed != 0 || report.scratchTooSmall
+    || report.transferFinishRefusals != 0
+  { return false }
   let effective = budget < compressionBatchExecutionLimit() ? budget : compressionBatchExecutionLimit()
   return report.attempted == effective && !report.exhaustedCandidates
 }
@@ -132,7 +155,8 @@ public func executeCompressionBatch<H: MatchTable>(
   blocks: UInt32,
   frameScratch: UnsafeMutableBufferPointer<UInt8>,
   table: inout H,
-  revokeTranslations: PageTranslationRevoke
+  revokeTranslations: PageTranslationRevoke,
+  finishTransfer: CompressionTransferFinish = { _, _, _, _ in true }
 ) -> CompressionBatchReport {
   var report = CompressionBatchReport()
   let untaggedBytes64 = frameBytes(UInt64(space.pageSize), tagged: false)
@@ -155,6 +179,7 @@ public func executeCompressionBatch<H: MatchTable>(
       break
     }
     report.attempted += 1
+    let backingBefore = space.backingIdentity(of: candidate.handle, page: candidate.page)
     guard revokeTranslations(candidate.handle, candidate.page..<(candidate.page + 1)) else {
       report.failed += 1
       break
@@ -184,8 +209,11 @@ public func executeCompressionBatch<H: MatchTable>(
       if compressedTagged { report.tagged += 1 }
     } else {
       report.failed += 1
-      break
     }
+    if !finishTransfer(candidate.handle, candidate.page, backingBefore, compressed) {
+      report.transferFinishRefusals += 1
+    }
+    if !compressed || report.transferFinishRefusals != 0 { break }
   }
 
   // Absolute accounting after the batch, not a delta per mechanism attempt:

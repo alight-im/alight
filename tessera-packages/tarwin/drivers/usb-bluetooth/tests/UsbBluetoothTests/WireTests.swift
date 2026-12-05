@@ -56,7 +56,7 @@ final class WireTests: XCTestCase {
     XCTAssertNotNil(BluetoothFragment(record: good))
     // Each change makes it something the format does not define.
     var unknownKind = good
-    unknownKind.words[0] = unknownKind.words[0] & ~0xff | 3
+    unknownKind.words[0] = unknownKind.words[0] & ~0xff | 9
     XCTAssertNil(BluetoothFragment(record: unknownKind))
     var empty = good
     empty.words[0] &= ~0xff00

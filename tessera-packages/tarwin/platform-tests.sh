@@ -634,6 +634,13 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/Firmware
 # shape as the architecture probes beside them, but enter idle through the
 # production power ports the kernel composition uses.
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/tests/Aarch64IdleProbe/run.sh" aarch64-none-none-elf
+# The aarch64 hard-lockup watchdog source is the PMUv3 analogue of the x64
+# and rv64 counter probes below: discovery, exact programming, overflow
+# delivery through the real vector entry, claim restart, priority-band
+# delivery and disarm all boot on QEMU's virt machine. The probe is
+# assembly-only and reports a processor model without an overflow-capable
+# cycle counter through its own NOT RUN boundary.
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/HardLockupProbe/run.sh"
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ContextSwitchProbe/run.sh"
@@ -648,11 +655,15 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPA2Tran
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MTEProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEStateProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEFirstUseProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVEStateProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVEFirstUseProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SecondaryEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SpeculationEntryProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ProcessorAdmissionProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/TLBIRangeProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserFaultProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
@@ -707,6 +718,12 @@ run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelEntryProbe/run
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserFaultProbe/run.sh"
+# The rv64 system-call entry probe completes the user-boundary matrix beside
+# aarch64 and x64: four real ecalls capture their integer evidence file,
+# composition answers return through frame a0...a3 and floating-point and
+# vector state survive every crossing. A QEMU without Zicfilp and Zicfiss
+# reports the probe's own NOT RUN boundary.
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"

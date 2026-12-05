@@ -25,6 +25,8 @@ public enum BluetoothPacketKind: UInt8, Sendable {
   /// in the same pipe, travels as data too; its header has the same
   /// length and the same place for the packet's length.
   case data = 2
+  /// Either way: synchronous data (SCO and eSCO voice).
+  case synchronous = 3
   /// Controller to service.
   case event = 4
 
@@ -33,6 +35,7 @@ public enum BluetoothPacketKind: UInt8, Sendable {
     switch self {
     case .command: return 3
     case .data: return 4
+    case .synchronous: return 3
     case .event: return 2
     }
   }
@@ -44,6 +47,7 @@ public enum BluetoothPacketKind: UInt8, Sendable {
     let start = header.startIndex
     switch self {
     case .command: return 3 + Int(header[header.index(start, offsetBy: 2)])
+    case .synchronous: return 3 + Int(header[header.index(start, offsetBy: 2)])
     case .event: return 2 + Int(header[header.index(start, offsetBy: 1)])
     case .data:
       return 4 + Int(header[header.index(start, offsetBy: 2)])
@@ -56,6 +60,7 @@ public enum BluetoothPacketKind: UInt8, Sendable {
     switch self {
     case .command: return 3 + 255
     case .data: return 4 + 65535
+    case .synchronous: return 3 + 255
     case .event: return 2 + 255
     }
   }

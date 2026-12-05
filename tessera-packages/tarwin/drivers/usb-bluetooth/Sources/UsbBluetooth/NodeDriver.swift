@@ -215,6 +215,17 @@ public final class UsbBluetoothTransportEndpoint: BluetoothTransportEndpoint {
     if let error = gone(phase) { return .failure(error) }
     return .success(())
   }
+
+  public func selectVoice(setting: Int) -> Result<Void, DriverError> {
+    var refusal: DriverError?
+    let phase = core.turn { driver in
+      if let error = driver.selectVoice(setting: setting) { refusal = error }
+      return driver.service()
+    }
+    if let refusal { return .failure(refusal) }
+    if let error = gone(phase) { return .failure(error) }
+    return .success(())
+  }
 }
 
 /// The driver of one Bluetooth controller's node. The process's port loop
@@ -307,23 +318,28 @@ public final class UsbBluetoothNodeDriver: Driver {
       found = UsbBluetoothFunction(
         device: usb.device.descriptor, configuration: usb.device.configuration, interface: number)
     }
-    guard let function = found else {
+    guard var function = found else {
       return .failure(.unsupported("the node describes no Bluetooth controller"))
     }
     // The session has to reach where commands go and the three endpoints.
+    // The voice interface the node does not reach is not the driver's:
+    // the controller is driven without voice, as one that has none.
     switch usb.scope {
     case .device: break
     case .interfaces(let reach):
-      guard function.commandRecipient == .interface, function.interfaces.isSubset(of: reach)
+      guard function.commandRecipient == .interface, reach.contains(function.interface)
       else { return .failure(.unsupported("the node does not reach the controller")) }
+      if let voice = function.voice, !reach.contains(voice.number) {
+        function = function.droppingVoice()
+      }
     }
 
     let memory: UsbBluetoothSessionMemory
-    switch environment.sessionMemory(regionBytes: configuration.regionBytes) {
+    switch environment.sessionMemory(regionBytes: configuration.regionBytes(function: function)) {
     case .failure(let error): return .failure(error)
     case .success(let granted): memory = granted
     }
-    guard memory.region.count >= configuration.regionBytes,
+    guard memory.region.count >= configuration.regionBytes(function: function),
       let client = UsbDeviceRingClient(ring: memory.ring.words)
     else {
       environment.released()
@@ -381,7 +397,13 @@ public final class UsbBluetoothNodeDriver: Driver {
     }
     let endpoint = UsbBluetoothTransportEndpoint(
       core: core,
-      description: BluetoothTransportDescription(dataPacketBytes: registration.dataPacketBytes))
+      description: BluetoothTransportDescription(
+        dataPacketBytes: registration.dataPacketBytes,
+        voice: registration.voiceSettings.isEmpty
+          ? nil
+          : BluetoothVoiceDescription(
+            settings: registration.voiceSettings,
+            packetBytes: BluetoothPacketKind.synchronous.largestPacketBytes)))
     if usb.device.configuration.remoteWakeup {
       context.setProperty(key: "power.wakeCapable", value: .bool(true))
     }

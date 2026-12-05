@@ -522,14 +522,19 @@ echo "== verify_reproducible_build.sh input hardening =="
 # harness covers the refusal paths that decide whether those builds ever
 # mean anything: bad invocations, path traversal and a dependency closure
 # that omits the release package must all be rejected before any compile.
+make_repro_checkout() {
+    checkout=$1
+    mkdir -p "$checkout/some/pkg"
+    printf '// fixture\n' > "$checkout/some/pkg/Package.swift"
+    git init -q "$checkout"
+    git -C "$checkout" config user.email fixture@example.invalid
+    git -C "$checkout" config user.name fixture
+    git -C "$checkout" add some/pkg/Package.swift 2>/dev/null
+    git -C "$checkout" commit -q -m fixture
+}
+
 repro="$work/repro-checkout"
-mkdir -p "$repro/some/pkg"
-printf '// fixture\n' > "$repro/some/pkg/Package.swift"
-git init -q "$repro"
-git -C "$repro" config user.email fixture@example.invalid
-git -C "$repro" config user.name fixture
-git -C "$repro" add some/pkg/Package.swift 2>/dev/null
-git -C "$repro" commit -q -m fixture
+make_repro_checkout "$repro"
 
 check "missing arguments rejected as usage" 2 \
     bash -c "cd '$repro' && bash '$scripts/verify_reproducible_build.sh' some/pkg"
@@ -625,7 +630,8 @@ chmod +x "$reprobin/swift"
 run_repro() {
     mode=$1
     output=$2
-    (cd "$repro" && PATH="$reprobin:$PATH" \
+    checkout=${3:-$repro}
+    (cd "$checkout" && PATH="$reprobin:$PATH" \
         UNCONTROLLED_CI_VALUE=runner-detail RELEASE_PATHS=some/pkg \
         bash "$scripts/verify_reproducible_build.sh" \
         some/pkg "$mode" "$output")
@@ -663,6 +669,31 @@ expect_in "path refusal names reproducibility" "not reproducible"
 check "inherited PATH embedding rejected" 1 \
     run_repro pathvar "$work/repro-pathvar"
 expect_in "PATH refusal names reproducibility" "not reproducible"
+
+# Neither fixture ever exists as a filesystem link: the entries are written
+# straight into the temporary repository index. That keeps the harness itself
+# free of links while proving the release export refuses the committed object
+# types that can carry source from outside the tag.
+link_repro="$work/repro-link-checkout"
+make_repro_checkout "$link_repro"
+link_object=$(printf '../outside-source' \
+    | git -C "$link_repro" hash-object -w --stdin)
+git -C "$link_repro" update-index --add \
+    --cacheinfo "120000,$link_object,some/pkg/linked-source"
+git -C "$link_repro" commit -q -m 'add linked source' 2>/dev/null
+check "symbolic link in release export rejected" 1 \
+    run_repro constant "$work/repro-linked" "$link_repro"
+expect_in "link refusal names the non-regular object" "non-regular object"
+
+submodule_repro="$work/repro-submodule-checkout"
+make_repro_checkout "$submodule_repro"
+submodule_commit=$(git -C "$submodule_repro" rev-parse HEAD)
+git -C "$submodule_repro" update-index --add \
+    --cacheinfo "160000,$submodule_commit,some/pkg/submodule"
+git -C "$submodule_repro" commit -q -m 'add submodule' 2>/dev/null
+check "submodule in release export rejected" 1 \
+    run_repro constant "$work/repro-submodule" "$submodule_repro"
+expect_in "submodule refusal names the non-regular object" "non-regular object"
 
 echo "== detect_dirty.swift --release-info =="
 

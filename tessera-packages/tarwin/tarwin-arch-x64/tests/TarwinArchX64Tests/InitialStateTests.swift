@@ -94,6 +94,7 @@ private func x64InitialTestTranslation(paBits: UInt8 = 48) -> X64UserTranslation
   #expect(word(X64TrapLayout.ss) == X64SegmentLayout.userData)
   #expect(word(X64TrapLayout.fromUser) == 1)
   #expect(word(X64TrapLayout.xsave) == 0)
+  #expect(word(X64TrapLayout.xsave + 24) == 0x1f80)
   #expect(word(X64TrapLayout.xsave + 512) == 0)
 }
 

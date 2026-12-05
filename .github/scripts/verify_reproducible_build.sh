@@ -16,7 +16,10 @@
 # commit, and that promise is empty when the build embeds paths, host details,
 # timestamps, object ordering or other nondeterminism nobody checked — so a
 # release whose two independent builds differ is refused here rather than
-# after publication.
+# after publication. Symbolic links and submodule entries are refused before
+# extraction too: a link can point at runner state outside the tagged export,
+# while a submodule does not carry its source bytes in the commit being
+# released.
 #
 # Usage: verify_reproducible_build.sh <package-path> <product> [output-file]
 # RELEASE_PATHS must carry the package and its local dependency closure, one
@@ -88,6 +91,29 @@ done <<<"$RELEASE_PATHS"
 if [ "$package_listed" -ne 1 ]; then
     echo "RELEASE_PATHS does not include the release package $package" >&2
     exit 2
+fi
+
+# Inspect the committed object types before tar materialises the export. Git
+# carries symbolic links as blobs and submodules as commit entries: either can
+# make SwiftPM read source outside the tagged export even though every path in
+# RELEASE_PATHS itself is safely checkout-relative. Only regular file blobs
+# may enter the reproducibility proof.
+export_objects=$(git -C "$repo_root" ls-tree -r "$commit" \
+    -- "${release_paths[@]}") || {
+    echo "could not inspect the tagged export's object types" >&2
+    exit 1
+}
+if ! printf '%s\n' "$export_objects" | awk '
+    NF == 0 { next }
+    $1 !~ /^100[0-7][0-7][0-7]$/ || $2 != "blob" {
+        print "release export carries a non-regular object: " $0
+        bad = 1
+    }
+    END { exit bad }
+' >&2; then
+    echo "symbolic links, submodules and other non-regular objects cannot" \
+        "be rebuilt from the tagged commit alone" >&2
+    exit 1
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/tarwin-reproducible-build.XXXXXX")

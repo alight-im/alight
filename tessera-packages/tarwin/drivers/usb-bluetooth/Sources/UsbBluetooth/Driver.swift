@@ -28,11 +28,21 @@ public struct UsbBluetoothConfiguration: Equatable, Sendable {
   public var laneBytes = 8192
   /// Entries of the stream's rings.
   public var streamBacklog = 256
+  /// Isochronous transfers of either direction kept on the bus while
+  /// voice runs.
+  public var voiceLanes = 2
+  /// Service intervals one voice transfer covers.
+  public var voiceIntervals = 8
   public init() {}
 
-  /// How large the session's transfer region has to be.
-  public var regionBytes: Int {
-    UsbBluetoothLayout.lanes + (receiveLanes + transmitLanes) * laneBytes
+  /// How large the session's transfer region has to be for `function`:
+  /// the pipes, and the voice lanes sized for the largest packet the
+  /// controller's voice settings carry.
+  public func regionBytes(function: UsbBluetoothFunction) -> Int {
+    let voicePacket = function.voice?.largestPacketBytes ?? 0
+    let lane = 4 * voiceIntervals + voiceIntervals * voicePacket
+    return UsbBluetoothLayout.lanes + (receiveLanes + transmitLanes) * laneBytes
+      + 2 * voiceLanes * lane
   }
 }
 
@@ -47,6 +57,12 @@ enum UsbBluetoothLayout {
 /// What the driver registers for the controller.
 public struct UsbBluetoothRegistration: Equatable, Sendable {
   public let dataPacketBytes: Int
+  /// The voice settings' bandwidths, smallest first; empty without voice.
+  public let voiceSettings: [Int]
+  public init(dataPacketBytes: Int, voiceSettings: [Int] = []) {
+    self.dataPacketBytes = dataPacketBytes
+    self.voiceSettings = voiceSettings
+  }
 }
 
 public enum UsbBluetoothEvent: Equatable, Sendable {
@@ -114,7 +130,8 @@ public final class UsbBluetoothDriver {
   // MARK: USB requests
 
   private enum Kind: UInt64 {
-    case command = 1, events, receive, transmit, clearHalt, cancel
+    case command = 1, events, receive, transmit, clearHalt, cancel, voiceInterface
+    case voiceReceive, voiceTransmit
   }
   private static func tag(_ kind: Kind, _ index: Int = 0) -> UInt64 {
     kind.rawValue << 56 | UInt64(index)
@@ -122,8 +139,10 @@ public final class UsbBluetoothDriver {
   private enum Request {
     case control(UsbSetup, length: UInt16)
     case transfer(endpoint: UInt8, offset: UInt32, length: UInt32, tag: UInt64)
+    case isochronous(endpoint: UInt8, offset: UInt32, length: UInt32, packets: UInt32, table: UInt32, tag: UInt64)
     case clearHalt(UInt8)
     case cancel(UInt8)
+    case setInterface(UInt8, alternate: UInt8)
   }
   /// Requests the USB ring had no room for, oldest first from `outboxHead`.
   private var outbox: [Request] = []
@@ -150,6 +169,7 @@ public final class UsbBluetoothDriver {
   private enum Pipe: Equatable {
     case events
     case data(lane: Int)
+    case voice(lane: Int)
   }
   private let receiveBytes: Int
   private let eventBytes: Int
@@ -172,9 +192,38 @@ public final class UsbBluetoothDriver {
   private var owed: [Owed] = []
   private var owedHead = 0
 
+  // MARK: Voice
+
+  /// The settings in the order the service indexes them, smallest
+  /// bandwidth first.
+  private let voiceSettings: [UsbBluetoothFunction.VoiceInterface.Setting]
+  /// The setting the service last asked for, zero being off.
+  private var voiceAsked = 0
+  /// The alternate on the bus, zero when the interface has no bandwidth.
+  private var voiceAlternate: UInt8 = 0
+  /// A set-interface is on the bus, bringing this alternate.
+  private var voiceBusy = false
+  private var voicePending: UInt8 = 0
+  /// Which round of lanes the tags name: a change of setting retires the
+  /// transfers of the one before, whose late completions are not the new
+  /// lanes'.
+  private var voiceGeneration = 0
+  private var voiceReceiveBusy: [Bool]
+  private var voiceTransmitBusy: [Bool]
+  /// Synchronous bytes of the service's packets that wait for the pipe:
+  /// whole packets in order, the stream's bytes exactly. Synchronous data
+  /// has no flow control; more than fits is lost as it arrives.
+  private var voiceOutHeld: [UInt8] = []
+  /// Whole packets in flight on each transmit lane, by lane.
+  private var voiceOutFlight: [Int]
+  /// The bytes of the input pipe that are not yet a whole packet.
+  private var voiceInHeld: [UInt8] = []
+  /// How many bytes of outgoing voice the pipe holds at most.
+  private var voiceHeldLimit: Int
+
   /// `client` and `region` are the driver's ends of a `UsbDevice` session
   /// that reaches the function, the region at least
-  /// `configuration.regionBytes` long. `stream` is the transport's fresh
+  /// `configuration.regionBytes(function:)` long. `stream` is the transport's fresh
   /// ring pair, of which the driver takes the submissions and produces
   /// the completions.
   public init?(
@@ -191,7 +240,10 @@ public final class UsbBluetoothDriver {
       configuration.laneBytes <= UsbHostLimits.transferBytes, packet > 0,
       configuration.laneBytes >= packet, eventPacket > 0,
       eventPacket <= UsbBluetoothLayout.eventBytes, configuration.streamBacklog >= 1,
-      region.count >= configuration.regionBytes,
+      configuration.voiceLanes >= 1, configuration.voiceLanes <= 4,
+      configuration.voiceIntervals >= 1,
+      configuration.voiceIntervals <= UsbHostLimits.isochronousPackets,
+      region.count >= configuration.regionBytes(function: function),
       let requests = RingEndpoint(fresh: stream, completion: false, producer: false),
       let events = RingEndpoint(fresh: stream, completion: true, producer: true)
     else { return nil }
@@ -211,6 +263,12 @@ public final class UsbBluetoothDriver {
     receiveBusy = .init(repeating: false, count: configuration.receiveLanes)
     transmitLength = .init(repeating: 0, count: configuration.transmitLanes)
     freeTransmit = Array((0..<configuration.transmitLanes).reversed())
+    voiceSettings = function.voice?.settings.sorted(by: { $0.packetBytes < $1.packetBytes }) ?? []
+    voiceReceiveBusy = .init(repeating: false, count: configuration.voiceLanes)
+    voiceTransmitBusy = .init(repeating: false, count: configuration.voiceLanes)
+    voiceOutFlight = .init(repeating: 0, count: configuration.voiceLanes)
+    let largest = voiceSettings.last?.packetBytes ?? 0
+    voiceHeldLimit = 4 * configuration.voiceLanes * configuration.voiceIntervals * max(1, largest)
   }
 
   // MARK: Entry points
@@ -222,7 +280,8 @@ public final class UsbBluetoothDriver {
     guard state == .idle else { return result }
     state = .running
     let registration = UsbBluetoothRegistration(
-      dataPacketBytes: min(configuration.laneBytes, BluetoothPacketKind.data.largestPacketBytes))
+      dataPacketBytes: min(configuration.laneBytes, BluetoothPacketKind.data.largestPacketBytes),
+      voiceSettings: voiceSettings.map(\.packetBytes))
     self.registration = registration
     result.events.append(.ready(registration))
     submitIdle()
@@ -258,6 +317,12 @@ public final class UsbBluetoothDriver {
     send(.cancel(function.dataIn.address))
     send(.cancel(function.dataOut.address))
     send(.cancel(function.events.address))
+    if let voice = function.voice {
+      for setting in voice.settings {
+        send(.cancel(setting.input.address))
+        send(.cancel(setting.output.address))
+      }
+    }
     flush(&result)
     return result
   }
@@ -287,6 +352,12 @@ public final class UsbBluetoothDriver {
           tag: Self.tag(.command))
       case .transfer(let endpoint, let offset, let length, let tag):
         step = client.transfer(endpoint: endpoint, offset: offset, length: length, tag: tag)
+      case .isochronous(let endpoint, let offset, let length, let packets, let table, let tag):
+        step = client.isochronous(
+          endpoint: endpoint, offset: offset, length: length, packets: packets, table: table,
+          tag: tag)
+      case .setInterface(let interface, let alternate):
+        step = client.setInterface(interface, alternate: alternate, tag: Self.tag(.voiceInterface))
       case .clearHalt(let endpoint):
         step = client.clearHalt(endpoint: endpoint, tag: Self.tag(.clearHalt, Int(endpoint)))
       case .cancel(let endpoint):
@@ -323,6 +394,23 @@ public final class UsbBluetoothDriver {
     lost += (waitingData == nil ? 0 : 1) + (resend.count - resendHead)
     lost += transmitLength.count(where: { $0 > 0 })
     counters.packetsLost += UInt64(lost)
+    // Voice: the stream's bytes and what is in flight on the lanes.
+    var voiceLost = voiceOutFlight.reduce(0, +)
+    var scan = 0
+    while scan + 3 <= voiceOutHeld.count {
+      let length = 3 + Int(voiceOutHeld[scan + 2])
+      guard scan + length <= voiceOutHeld.count else { break }
+      scan += length
+      voiceLost += 1
+    }
+    counters.packetsLost += UInt64(voiceLost)
+    voiceOutHeld.removeAll(keepingCapacity: true)
+    voiceInHeld.removeAll(keepingCapacity: true)
+    for lane in voiceOutFlight.indices { voiceOutFlight[lane] = 0 }
+    for lane in voiceReceiveBusy.indices { voiceReceiveBusy[lane] = false }
+    for lane in voiceTransmitBusy.indices { voiceTransmitBusy[lane] = false }
+    voiceBusy = false
+    voiceAlternate = 0
     commandBusy = false
     waitingCommand = nil
     waitingData = nil
@@ -363,6 +451,9 @@ public final class UsbBluetoothDriver {
       }
       if state == .running { submitIdle() }
     case .cancel: break
+    case .voiceInterface: voiceInterfaceCompleted(completion, &result)
+    case .voiceReceive: voiceReceiveCompleted(completion, lane: index, &result)
+    case .voiceTransmit: voiceTransmitCompleted(completion, lane: index, &result)
     }
   }
 
@@ -550,6 +641,7 @@ public final class UsbBluetoothDriver {
   /// Sends the packets that wait for their pipes.
   private func submitWaiting() {
     guard state == .running else { return }
+    submitVoice()
     if !commandBusy, let command = waitingCommand {
       waitingCommand = nil
       submitCommand(command)
@@ -567,6 +659,235 @@ public final class UsbBluetoothDriver {
       waitingData = nil
       submitData(data, lane: lane)
     }
+  }
+
+
+  // MARK: Voice
+
+  /// The service chose a voice setting: zero is off, otherwise an index
+  /// into the registration's settings. Refused when the controller has no
+  /// voice interface or the setting is not one of them.
+  public func selectVoice(setting: Int) -> DriverError? {
+    guard let voice = function.voice, !voiceSettings.isEmpty else {
+      return .invalidRequest("the controller has no voice")
+    }
+    guard setting >= 0, setting <= voiceSettings.count else {
+      return .invalidRequest("not a voice setting")
+    }
+    _ = voice
+    voiceAsked = setting
+    return nil
+  }
+
+  /// The setting in force or being put on the bus, when voice is active:
+  /// the one `voiceAlternate` names or the interface change will bring.
+  private var voiceCurrentSetting: UsbBluetoothFunction.VoiceInterface.Setting? {
+    voiceSettings.first { $0.alternate == voiceAlternate }
+  }
+
+  // The voice lanes follow the bulk lanes in the transfer region. A lane
+  // is its packet table, then the frames' bytes; the stride is sized for
+  // the largest packet any setting carries, so a change of setting does
+  // not move them.
+  private func voiceLaneBytes() -> Int {
+    let packet = max(1, voiceSettings.last?.packetBytes ?? 0)
+    return 4 * configuration.voiceIntervals + configuration.voiceIntervals * packet
+  }
+  private func voiceBase() -> Int {
+    UsbBluetoothLayout.lanes + (configuration.receiveLanes + configuration.transmitLanes)
+      * configuration.laneBytes
+  }
+  private func voiceReceiveTable(_ lane: Int) -> UInt32 {
+    UInt32(voiceBase() + lane * voiceLaneBytes())
+  }
+  private func voiceTransmitTable(_ lane: Int) -> UInt32 {
+    UInt32(voiceBase() + (configuration.voiceLanes + lane) * voiceLaneBytes())
+  }
+  private func voiceData(_ table: UInt32) -> UInt32 {
+    table + UInt32(4 * configuration.voiceIntervals)
+  }
+
+  /// Puts the voice interface where the service asked, and the lanes of
+  /// an active setting on the bus.
+  private func submitVoice() {
+    guard state == .running, function.voice != nil else { return }
+    if !voiceBusy {
+      let wanted: UInt8 = voiceAsked == 0 ? 0 : voiceSettings[voiceAsked - 1].alternate
+      if wanted != voiceAlternate {
+        voiceBusy = true
+        voicePending = wanted
+        voiceGeneration += 1
+        if let voice = function.voice {
+          send(.setInterface(voice.number, alternate: wanted))
+        }
+        // The lanes belong to the setting that is leaving: what was in
+        // flight never reaches the controller. Their completions, when
+        // they arrive, are of another generation and are dropped.
+        var lost = 0
+        for lane in voiceTransmitBusy.indices where voiceTransmitBusy[lane] {
+          lost += max(1, voiceOutFlight[lane])
+        }
+        if lost > 0 {
+          counters.packetsLost += UInt64(lost)
+          for _ in 0..<lost { owed.append(.lost(.synchronous)) }
+        }
+        voiceInHeld.removeAll(keepingCapacity: true)
+        for lane in voiceReceiveBusy.indices { voiceReceiveBusy[lane] = false }
+        for lane in voiceTransmitBusy.indices {
+          voiceTransmitBusy[lane] = false
+          voiceOutFlight[lane] = 0
+        }
+        return
+      }
+    }
+    guard let setting = voiceCurrentSetting else { return }
+    for lane in voiceReceiveBusy.indices where !voiceReceiveBusy[lane] {
+      voiceReceiveBusy[lane] = true
+      let table = voiceReceiveTable(lane)
+      let packet = Int(setting.input.maxPacketBytes)
+      for frame in 0..<configuration.voiceIntervals {
+        _ = region.setWord(UInt32(packet), at: table + UInt32(4 * frame))
+      }
+      send(
+        .isochronous(
+          endpoint: setting.input.address, offset: voiceData(table),
+          length: UInt32(configuration.voiceIntervals * packet),
+          packets: UInt32(configuration.voiceIntervals), table: table,
+          tag: Self.tag(.voiceReceive, lane | voiceGeneration << 8)))
+    }
+    for lane in voiceTransmitBusy.indices where !voiceTransmitBusy[lane] {
+      submitVoiceOut(lane, setting)
+    }
+  }
+
+  /// Fills one frame per interval with whole synchronous packets, never
+  /// straddling one across frames: what a frame does not take waits for
+  /// the next. A lane with nothing to send carries empty frames, so the
+  /// pipe never has a gap the controller would hear.
+  private func submitVoiceOut(_ lane: Int, _ setting: UsbBluetoothFunction.VoiceInterface.Setting) {
+    voiceTransmitBusy[lane] = true
+    let table = voiceTransmitTable(lane)
+    let data = voiceData(table)
+    let packet = Int(setting.output.maxPacketBytes)
+    var written = 0
+    var frames = 0
+    var whole = 0
+    while frames < configuration.voiceIntervals {
+      // The packets in the stream, whole: each ends where its header says.
+      var count = 0
+      var scan = written
+      while scan < voiceOutHeld.count, scan + 3 <= voiceOutHeld.count {
+        let length = 3 + Int(voiceOutHeld[scan + 2])
+        guard scan + length <= voiceOutHeld.count, count + length <= packet else { break }
+        count += length
+        scan += length
+      }
+      _ = region.setWord(UInt32(count), at: table + UInt32(4 * frames))
+      if count > 0 {
+        let part = Array(voiceOutHeld[written..<written + count])
+        _ = region.write(offset: data + UInt32(written), part)
+        written += count
+      }
+      frames += 1
+    }
+    // Whole packets among the bytes in flight, for the loss report.
+    var scan = 0
+    while scan + 3 <= written {
+      let length = 3 + Int(voiceOutHeld[scan + 2])
+      guard scan + length <= written else { break }
+      scan += length
+      whole += 1
+    }
+    voiceOutFlight[lane] = whole
+    if written > 0 { voiceOutHeld.removeFirst(written) }
+    send(
+      .isochronous(
+        endpoint: setting.output.address, offset: data, length: UInt32(written),
+        packets: UInt32(configuration.voiceIntervals), table: table,
+        tag: Self.tag(.voiceTransmit, lane | voiceGeneration << 8)))
+  }
+
+  private func voiceInterfaceCompleted(_ completion: UsbRingCompletion, _ result: inout UsbBluetoothService) {
+    guard voiceBusy else { return }
+    voiceBusy = false
+    guard completion.status == .completed else {
+      if completion.status != .cancelled {
+        return fail(.hardware(0, "the voice interface would not switch"), &result)
+      }
+      return
+    }
+    // One change is on the bus at a time: what it carried is what the
+    // interface is now.
+    voiceAlternate = voicePending
+    submitVoice()
+  }
+
+  private func voiceReceiveCompleted(
+    _ completion: UsbRingCompletion, lane: Int, _ result: inout UsbBluetoothService
+  ) {
+    guard lane >> 8 == voiceGeneration else { return }
+    let lane = lane & 0xff
+    guard lane < voiceReceiveBusy.count, voiceReceiveBusy[lane] else { return }
+    if completion.status == .cancelled {
+      voiceReceiveBusy[lane] = false
+      return submitVoice()
+    }
+    // The pipe is a stream, as the bulk one is: packets end where their
+    // headers say. Every frame's bytes are at their own place in the
+    // buffer, a packet's room apart whether the frame filled it or not;
+    // a frame the bus lost is a hole in the sound, not in the stream.
+    guard let setting = voiceCurrentSetting else {
+      voiceReceiveBusy[lane] = false
+      return submitVoice()
+    }
+    let packet = Int(setting.input.maxPacketBytes)
+    var damaged = false
+    let table = voiceReceiveTable(lane)
+    let data = voiceData(table)
+    for frame in 0..<configuration.voiceIntervals {
+      guard let word = region.word(at: table + UInt32(4 * frame)),
+        let outcome = UsbRingPacket(word: word)
+      else { damaged = true; break }
+      switch outcome.status {
+      case .completed:
+        if outcome.transferred > 0,
+          let bytes = region.read(
+            offset: data + UInt32(frame * packet), count: min(outcome.transferred, packet))
+        {
+          voiceInHeld += bytes
+        }
+      case .cancelled: break
+      default:
+        // What the frame carried is not known: nothing of it enters the
+        // stream, and the hole is counted.
+        if outcome.transferred > 0 { damaged = true }
+      }
+    }
+    if damaged { counters.receiveErrors += 1 }
+    voiceReceiveBusy[lane] = extract(.synchronous, from: &voiceInHeld, frees: .voice(lane: lane))
+    submitVoice()
+  }
+
+  private func voiceTransmitCompleted(
+    _ completion: UsbRingCompletion, lane: Int, _ result: inout UsbBluetoothService
+  ) {
+    guard lane >> 8 == voiceGeneration else { return }
+    let lane = lane & 0xff
+    guard lane < voiceTransmitBusy.count, voiceTransmitBusy[lane] else { return }
+    voiceTransmitBusy[lane] = false
+    let flight = voiceOutFlight[lane]
+    voiceOutFlight[lane] = 0
+    switch completion.status {
+    case .completed:
+      counters.synchronousPacketsSent += UInt64(flight)
+    default:
+      // A failure, or a suspend's cancellation: these bytes never reach
+      // the controller, and voice that is late is worth nothing, so they
+      // are lost rather than sent after the gap. One report per packet.
+      counters.packetsLost += UInt64(max(1, flight))
+      for _ in 0..<max(1, flight) { owed.append(.lost(.synchronous)) }
+    }
+    submitVoice()
   }
 
   // MARK: The stream
@@ -605,6 +926,18 @@ public final class UsbBluetoothDriver {
             counters.packetsLost += 1
             owed.append(.lost(.data))
           }
+        case .synchronous:
+          // Synchronous data has no flow control: the pipe takes what it
+          // holds and the rest is lost as it arrives. Bytes wait whole,
+          // so a frame never carries part of a packet.
+          if packet.bytes.count <= BluetoothPacketKind.synchronous.largestPacketBytes,
+            voiceOutHeld.count + packet.bytes.count <= voiceHeldLimit
+          {
+            voiceOutHeld += packet.bytes
+          } else {
+            counters.packetsLost += 1
+            owed.append(.lost(.synchronous))
+          }
         case .event: break
         }
       }
@@ -639,10 +972,10 @@ public final class UsbBluetoothDriver {
           next = end
         }
         owedHead += 1
-        if kind == .event {
-          counters.eventsReceived += 1
-        } else {
-          counters.dataPacketsReceived += 1
+        switch kind {
+        case .event: counters.eventsReceived += 1
+        case .synchronous: counters.synchronousPacketsReceived += 1
+        default: counters.dataPacketsReceived += 1
         }
         switch frees {
         case .events:
@@ -650,6 +983,9 @@ public final class UsbBluetoothDriver {
           freed = true
         case .data(let lane):
           receiveBusy[lane] = false
+          freed = true
+        case .voice(let lane):
+          voiceReceiveBusy[lane] = false
           freed = true
         case nil: break
         }

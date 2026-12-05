@@ -225,6 +225,18 @@ if grep -q notrack "$out/disassembly"; then
 fi
 test "$(grep -c xsave64 "$out/disassembly")" -ge 4
 test "$(grep -c xrstor64 "$out/disassembly")" -ge 4
+# Machine-context initialization gives standard-form XRSTOR the architectural
+# reset MXCSR value even though its zero XSTATE_BV initializes the SSE
+# registers themselves.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+start = text.index('tarwin_x64_context_init:')
+end = text.index('/* Process-boundary form of the machine-context switch.', start)
+body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
+if 'movl $TARWIN_X64_MXCSR_RESET, TARWIN_X64_CONTEXT_XSAVE_MXCSR(%rdi)' not in body:
+    raise SystemExit('context initialization does not seed reset MXCSR for XRSTOR')
+PY
 # The mask-exact lazy-state primitives pass the complete 64-bit mask through
 # EDX:EAX rather than truncating optional components above bit 31.
 python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'

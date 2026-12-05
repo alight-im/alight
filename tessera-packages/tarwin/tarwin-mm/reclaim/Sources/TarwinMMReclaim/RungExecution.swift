@@ -42,6 +42,9 @@ public struct PoolCompressionRungReport: Equatable, Sendable {
   public var poolCapacityExhausted = false
   /// The directory named a segment the composition does not hold.
   public var segmentMissing = false
+  /// Backing-transfer completion or cancellation refusals across all batches.
+  /// These are coordination invariant failures, never candidate refusals.
+  public var transferFinishRefusals: UInt64 = 0
 
   public init() {}
 
@@ -62,7 +65,8 @@ public func executePoolCompressionRung<H: MatchTable>(
   frameScratch: UnsafeMutableBufferPointer<UInt8>,
   table: inout H,
   withPoolSegment: PoolSegmentAccess,
-  revokeTranslations: PageTranslationRevoke
+  revokeTranslations: PageTranslationRevoke,
+  finishTransfer: CompressionTransferFinish = { _, _, _, _ in true }
 ) -> PoolCompressionRungReport {
   var report = PoolCompressionRungReport()
   report.assigned = pages
@@ -74,7 +78,8 @@ public func executePoolCompressionRung<H: MatchTable>(
     let batch = unsafe executePoolCompressionBatch(
       space: space, directory: &directory, coldThreshold: coldThreshold,
       blocks: budget, frameScratch: frameScratch, table: &table,
-      withPoolSegment: withPoolSegment, revokeTranslations: revokeTranslations)
+      withPoolSegment: withPoolSegment, revokeTranslations: revokeTranslations,
+      finishTransfer: finishTransfer)
     report.batches += 1
     report.attempted += UInt64(batch.attempted)
     report.compressed += UInt64(batch.compressed)
@@ -85,9 +90,11 @@ public func executePoolCompressionRung<H: MatchTable>(
     report.scratchTooSmall = batch.scratchTooSmall
     report.poolCapacityExhausted = batch.poolCapacityExhausted
     report.segmentMissing = batch.segmentMissing
+    report.transferFinishRefusals += UInt64(batch.transferFinishRefusals)
 
     if batch.failed != 0 || batch.scratchTooSmall || batch.poolCapacityExhausted
-      || batch.segmentMissing || batch.exhaustedCandidates || batch.compressed == 0
+      || batch.segmentMissing || batch.transferFinishRefusals != 0
+      || batch.exhaustedCandidates || batch.compressed == 0
     { break }
   }
   return report

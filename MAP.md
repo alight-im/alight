@@ -51,7 +51,13 @@ Files at the top:
   current-checkout graph node that would map the deletion back to its package
   and reverse-close over the dependents the removal may have broken, so
   detection treats every covered package as dirty rather than risking a green
-  run that exercises none of them. Matrix filtering itself fails closed:
+  run that exercises none of them. Rename detection stays off in the
+  validation diff itself: a cross-package move is a deletion plus an
+  addition, so the package whose tree lost the file and its reverse
+  dependency closure cannot go unbuilt. Object type changes stay in the
+  diff as well, because replacing a source file or manifest with a symlink,
+  submodule or another object type removes or changes a compile input rather
+  than being no work. Matrix filtering itself fails closed:
   a missing detector output, a malformed entry, an unsupported Linux
   runner/architecture pair, a cache slug shared by two packages, a matrix
   package whose own manifest is absent, a release-product name outside the
@@ -72,8 +78,17 @@ Files at the top:
   rebuild even when the failed restore still reported a same-input matched
   key. Cache restore and save failures never decide the run's verdict, and
   a compile failure with incremental-cache corruption signatures is rebuilt
-  once from a clean tree. The weekly full matrix and a full manual dispatch
-  have no validation base and therefore detect every package, giving
+  once from a clean tree. Every run is independent: no concurrency group
+  retires a queued or in-flight validation, matrix fan-out bounds only how
+  many legs run at once, and every job carries a bounded timeout. Transient
+  network loss is isolated from source verdicts rather than ignored:
+  checkouts and artifact uploads retry once, compile and test failures with
+  SwiftPM dependency-fetch outage signatures retry once, and validation-base
+  fetches are bounded and retried before an everything-dirty fallback is
+  accepted. A genuine resolution or compile failure either matches no outage
+  signature or fails the retry exactly as before. The weekly full matrix and
+  a full manual dispatch have no validation base and therefore detect every
+  package, giving
   environmental drift in otherwise undisturbed packages a full-matrix verdict
   that belongs to no range wherever their dependency closure is mirrored.
   Runs upload the dirty registered release products' Linux binaries as
@@ -91,8 +106,8 @@ Files at the top:
   detection falls back to every package. `release.yml` makes a tagged binary
   release of one published package on demand, after registered validation,
   reproducible scratch builds in scrubbed, deliberately varied environments
-  pinned to the commit's `SOURCE_DATE_EPOCH` and exact asset verification
-  pass. Planning
+  pinned to the commit's `SOURCE_DATE_EPOCH` and exact verification of
+  executable format, machine architecture and assets pass. Planning
   resolves every validation filter to a test target or suite type the tagged
   checkout declares, so a renamed or phantom suite fails the plan before any
   build starts. Its plan refuses any local dependency in the release export

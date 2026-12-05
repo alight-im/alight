@@ -141,8 +141,11 @@ long_entry:
     jne feature_absent_exit
 
     /* Initialize the incoming thread context. The separate extended XSAVE
-       images are zero: their zero XSTATE_BV headers make the first XRSTOR
-       produce architectural initial state in every component. */
+       images are zero except for reset MXCSR at legacy byte 24: zero
+       XSTATE_BV initializes every component, while standard-form XRSTOR still
+       consumes MXCSR from memory even when the SSE component bit is clear. */
+    movl $0x1f80, xsave_b+24(%rip)
+    movl $0x1f80, xsave_c+24(%rip)
     lea context_b(%rip), %rdi
     lea stack_b_top(%rip), %rsi
     lea probe_thread(%rip), %rdx
@@ -188,6 +191,8 @@ long_entry:
     lea pass_message(%rip), %rsi
     call write_serial
 
+    /* xsave_c's reset MXCSR was seeded before the ordinary experiment; only
+       the integer machine context is initialized here. */
     lea context_c(%rip), %rdi
     lea stack_c_top(%rip), %rsi
     lea process_thread(%rip), %rdx
