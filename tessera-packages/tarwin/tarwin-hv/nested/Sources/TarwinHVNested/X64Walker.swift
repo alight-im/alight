@@ -28,9 +28,12 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
 
 /// A long-mode x64 stage-one walker. It supports four- and five-level paging,
 /// 4 KiB, 2 MiB and 1 GiB leaves, NX, SMEP/SMAP, CR0.WP and hardware A/D
-/// updates. Accessed state is published for every entry used to reach a leaf,
-/// including when the leaf then permission-faults; dirty state is published
-/// only for a write the walker permits. Bits the architecture leaves to
+/// updates. When hardware updates are disabled, a valid permitted access
+/// instead reports access state until software marks every hierarchical
+/// accessed entry and, for a write, the leaf dirty entry. Accessed state is
+/// published for every entry used to reach a leaf, including when the leaf
+/// then permission-faults; dirty state is published only for a write the
+/// walker permits. Bits the architecture leaves to
 /// software stay software bits; a reserved physical-address bit or NX with
 /// NXE clear is a walk fault.
 public struct X64StageOneWalker: Sendable {
@@ -208,6 +211,27 @@ public struct X64StageOneWalker: Sendable {
       }
     case .read:
       break
+    }
+
+    if !configuration.accessAndDirtyBits {
+      // With hardware access-state management off, a valid permitted access
+      // still cannot use a walk whose accessed state is clear. x64 carries
+      // accessed state in every table entry, unlike the leaf-only state of
+      // aarch64 and rv64, so the software-managed refusal is hierarchical.
+      // Dirty state is the leaf's and is required only of a write. The fault
+      // is access state, not permission: the guest hypervisor marks the
+      // entries in its own walker and retries the unchanged access.
+      var depth = Int(configuration.levels) - 1
+      while depth >= leafLevel {
+        if entries[depth] & Self.accessed == 0 {
+          return .fault(.stage1AccessState(virtualAddress, operation))
+        }
+        if depth == 0 { break }
+        depth -= 1
+      }
+      if operation == .write, entries[leafLevel] & Self.dirty == 0 {
+        return .fault(.stage1AccessState(virtualAddress, operation))
+      }
     }
 
     if configuration.accessAndDirtyBits, operation == .write,

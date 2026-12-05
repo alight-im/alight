@@ -157,3 +157,7 @@ referenced, as with `MacDisplayOutput`, so the host must retain it.
 Run `swift test` on macOS 26 or later in a logged-in window session with a
 Metal device, or `swift run mac-display-demo` for the standalone Mosaic
 sample. The demo uses local quota and fence adapters; it does not run Tarwin.
+`DisplayScaleBenchmarkTests` measures the per-frame presentation lifecycle,
+generation-invalidation discard, XPC wire encode/decode and rejection, stale
+frame validation and unchanged-mode refresh across one hundred thousand
+iterations each and rejects any cost growth with frame history.

@@ -22,6 +22,130 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, canonical macOS ZIP64 transport archives and read-only uncompressed UDIF release disk images whose deterministic MBR-partitioned FAT payload carries exactly the six release artifacts followed by `release.trl`, with noncanonical transport, partition, filesystem and root-namespace bytes rejected before the extracted layout receives the same installation validation as `releasecheck`, and served-mirror validation through the device's HTTP range transport; packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive and kernel authentication through the tool processes, with repeated archive composition and envelope attachment byte-identical and refusals on standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 18293–18364
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation and harness evidence landed after the previous
+supplement without changing the release-blocked status. Documentation-only
+folds in the same sequence range are not listed as implementation evidence.
+
+- Boot, processor and platform evidence: the x64 APX context probe uses a
+  64 KiB XSAVE image because the APX component can follow a large AMX tile
+  component, and the root gate now wires that probe: R16...R31 state survives
+  complete extended switches through architectural standard-format XSAVE
+  images, a first-entered thread sees zeroed architectural state and the
+  process-boundary form runs where IBPB is enumerated, with absence of APX or
+  XSAVE component 19 explicit non-evidence. aarch64 translation composition
+  decodes monotonic FEAT_HAFDBS evidence and enables only hardware
+  access-flag update when the machine intersection proves it; dirty-state
+  update remains deliberately clear because no dirty-state contract is
+  admitted, while software access evidence remains the exact fallback. Core
+  topology duplicate-heart validation reuses output storage as a bounded
+  open-addressed index, keeping boot composition proportional to processor
+  count at the §32 ceiling. x64 secondary startup now admits one trampoline
+  page as composition evidence (BO-139) and the transport-specific startup
+  drives consume exactly the admitted trampoline and wakeup-mailbox artifacts
+  (BO-140), with cross-transport substitution refused before any doorbell.
+  The UEFI composed-kernel boot is no longer aarch64-only: the monitor stage
+  reader recognises x64 program counters, `TARBOOT_ARCH` selects aarch64,
+  x64 or rv64, x64 requires host-processor evidence through KVM where the
+  host offers it and rv64 requires Secure-Boot-enforcing firmware. These are
+  still emulator/boot-chain development gates, not physical acceptance.
+- Memory, scheduler and lifecycle evidence: volatile purge production now
+  carries certified atomic overshoot. A purge batch never starts another
+  object after crossing its page assignment, the indivisible object that
+  crossed it counts as genuine production toward the pass goal and production
+  beyond that certified unit remains clamped as mechanism-defect evidence;
+  mechanisms without indivisible multi-page units retain the older
+  ask-clamped arithmetic. User page-table removal prunes empty radix subtrees
+  by a depth-first fixed-array descent, cutting wholly covered subtrees at
+  their top and releasing boundary tables after their children, so sparse
+  removal cost follows existing tables rather than the length of the empty
+  hole. Deferred lifecycle standing and footprint work runs inside one
+  object-space read epoch with exact live-generation validation (TA-021), so
+  a recycled fixed task-space slot cannot redirect queued work to a later
+  process. LibTessera target-probe dispatch was reshaped to avoid a coroutine
+  access allocation and unbalanced mutating-access chain; this restores
+  allocation-free embedded compilation evidence without changing call
+  ownership semantics.
+- IPC, loader and image evidence: blocking `Channel.call` is scored as its
+  own operand-selected restart primitive (EX-219). A zero port word selects
+  the blocking form; reply or peer close is the operation result, deadline
+  expiry is Timeout, cancellation is Cancelled where no reply raced it,
+  reasonless wake re-collects and an already claimed completion remains
+  exactly once. Loader memory ownership now covers pinned state as well as
+  byte buffers: image-instance cache backing, instance and process state,
+  attachment tables, immutable file bytes, final protection plans, staging
+  and page frames are pairwise disjoint for load, unload and rollback before
+  mutation. Hosted image admission validates `.tirinit` as canonical
+  `(priority, function index)` records naming valid tagged local function
+  entries; completed loads expose final initializer addresses only after
+  relocation, RELRO sealing and trap-site rewriting, with group invocation
+  ordered by the resolver's dependency-first input order and execution left
+  to the correct process or loading thread through the checked indirect
+  call.
+- Device, input, storage and virtual-machine evidence: machine inventory now
+  carries validated MSI/MSI-X geometry from the enumeration transaction,
+  including exact empty evidence for a valid function with neither capability
+  and exact rejection evidence for malformed or duplicated capability data,
+  so vector allocation does not rescan mutable configuration space. Hosted
+  PCI Express slot control treats even an unchanged register value as a
+  hot-plug command and actuates requested slot power when the command's time
+  completes rather than when the control bits are written. The ALPS PS/2
+  decoder handles interleaved stick packets and DualPoint button merging:
+  bare pass-through movement is never touch, DualPoint versions 1, 2 and 6
+  merge stick and pad button state, version 6's nonexistent middle bit is
+  noise, and ambiguous six-byte interleavings are held until the following
+  byte proves the framing. tvmm virtio-fs stopped-state snapshots are exact
+  only while no FUSE session-owned state exists; queue state round-trips into
+  a same-shape device before INIT or after DESTROY/reset, while initialized
+  sessions, retained pre-effect frames, live DAX translations, wrong shapes
+  and trailing bytes refuse capture or restore. The UFS qtest provisioning
+  mode requires bounded UNMAP and WRITE SAME support, transports NDOB zeroing
+  and a private-list UNMAP through the production completion path, compares
+  exact command-page bytes and QEMU SCSI traces and checks adjacent backing
+  bytes; QEMU 11.1 decodes WRITE SAME but its NDOB transfer length is zero,
+  so its scsi-hd model completes the command without writing media and
+  backend zeroing is explicitly not claimed there.
+- Power, energy and diagnostics evidence: kernel energy attribution state is
+  failable composition evidence (PW-155), requiring the pinned koid table to
+  have exactly the ledger's account capacity before any process account can
+  index it. rv64 performance counters now have bare-metal firmware evidence
+  (OB-126): a QEMU virt hart enters supervisor mode, the production
+  `RvPmuSupervisor` uses the firmware performance-monitoring extension, and
+  the probe proves system and thread cycle/instruction counting, privilege
+  filtering, thread-session stopping, one sample per counter period and a
+  stopped counter staying still. Traps are distinguished from wrong counts.
+  This is emulator firmware evidence, not physical performance acceptance.
+- Packaging, update and staged-image evidence: `TARWIN-CHANGES.md` validation
+  refuses control bytes other than tab and line-ending carriage return, and
+  the delete byte, as `nonTextBytes` at their line (UP-072); tabs, CRLF
+  endings and non-ASCII text remain text. `tarwin-image-stage` verifies a
+  boot-set archive through a bounded file window and copies it into the
+  sparse memory image in bounded chunks, recomputing BLAKE3 over the copied
+  stream to close the post-verification mutation window while incremental
+  SHA-256 produces the exact PCR 8 archive and PCR 9 configuration
+  measurements; neither the archive nor the output image needs an
+  archive-sized resident staging array. The macOS release disk-image work of
+  18334 is already folded in §36 below: it is canonical transport evidence
+  only, not a seventh inventoried release artifact or installation trust.
+- Conformance and integration-harness evidence: hosted limits conformance
+  now proves the 1,048,576-handle creator-selected per-process maximum through
+  production job-width resolution, backing admission and handle-table
+  installation, including whole refusal one beyond the boundary, exact exit
+  drainage and concurrent owners. The root platform gate wires previously
+  unwired user-mode evidence for aarch64 counter grants, rv64 cache-block
+  maintenance and timer/counter state, x64 APX context and user control-flow
+  state, plus the aarch64 UEFI transfer probe beside x64 and rv64. It also
+  runs additional block QoS and hosted synchronization suites. Boundary-report
+  tests now assert the exact composition and W0 report paths. The rv64
+  package-local conformance aggregate remains a developer entry point rather
+  than a duplicate root gate, and rtc/usb/KMetal address/fence hosted driver
+  suites whose NativeDriverKit dependency graph cannot compile on macOS are
+  explicit missing evidence rather than Tarwin failures. Harness wiring does
+  not itself mean every probe ran on every host; missing equipment remains
+  `not run` evidence.
+
 ### Landed evidence supplement: sequences 18265–18292
 
 The table above remains the milestone summary; this supplement records the

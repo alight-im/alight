@@ -1258,29 +1258,36 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   let job = Handle(raw: inheritedJob())
 
   // 0. The kernel's bootstrap channel carries the process's one Startup
-  // message. Decoding it yields the executable node and the launch Memory;
-  // the Memory's strict launch record then yields the process's arguments.
+  // message. Decoding it yields the executable node and the launch and
+  // entitlement Memory objects; their strict records then yield the
+  // process's arguments and its binary-searchable entitlement set.
   var original = Handle.invalid
   var launch = Handle.invalid
+  var entitlements = Handle.invalid
   var startupPassed = false
-  var startupBytes = InlineArray<64, UInt8>(repeating: 0)
-  var startupHandles = InlineArray<2, Handle>(repeating: .invalid)
+  var startupBytes = InlineArray<72, UInt8>(repeating: 0)
+  var startupHandles = InlineArray<3, Handle>(repeating: .invalid)
   var launchCopy = InlineArray<4096, UInt8>(repeating: 0)
+  var entitlementOffsets = InlineArray<4, UInt32>(repeating: 0)
   withUnsafeMutableBytes(of: &startupBytes) { messageBytes in
     withUnsafeMutableBytes(of: &startupHandles) { handleBytes in
       let handles = handleBytes.bindMemory(to: Handle.self)
       guard let startup = try? kernel.startupMessage(
         bootstrap, bytes: messageBytes, handles: handles),
-        startup.entryCount == 2, startup.flags.rawValue == 0,
+        startup.entryCount == 3, startup.flags.rawValue == 0,
         startup.appId == 0, startup.processId != 0, startup.jobId != 0,
         let executable = startup.handle(.executable), let launchHandle = startup.handle(.launch),
+        let entitlementHandle = startup.handle(.entitlements),
         let launchDescription = try? kernel.handleInfo(launchHandle),
+        let entitlementDescription = try? kernel.handleInfo(entitlementHandle),
         launchDescription.rights
           == Rights(rawValue: Rights.inspect.rawValue | Rights.read.rawValue),
+        entitlementDescription.rights == launchDescription.rights,
         startup.handle(.stdOut) == nil
       else { return }
       original = executable
       launch = launchHandle
+      entitlements = entitlementHandle
       var argumentMarks: UInt64 = 0
       let argumentsRead = withUnsafeMutableBytes(of: &launchCopy) { copy -> Bool in
         guard let arguments = try? kernel.processArguments(startup: startup, bytes: copy),
@@ -1292,11 +1299,31 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
         }
         return argumentMarks == 3
       }
-      startupPassed = argumentsRead
+      // The launch bytes are dead once their view has been checked; the one
+      // page-sized copy buffer is reused for the equally page-sized set.
+      let entitlementsRead = withUnsafeMutableBytes(of: &launchCopy) { copy -> Bool in
+        withUnsafeMutableBytes(of: &entitlementOffsets) { rawOffsets -> Bool in
+          let offsets = rawOffsets.bindMemory(to: UInt32.self)
+          guard let set = try? kernel.entitlementSet(
+            startup: startup, bytes: copy, offsets: offsets),
+            set.count == 2,
+            set.contains(Script.bytes(Script.powerWakeEntitlement)),
+            set.contains(Script.bytes(Script.realtimeEntitlement)),
+            !set.contains(Script.bytes(Script.missingEntitlement))
+          else { return false }
+          guard let value = set.value(Script.bytes(Script.powerWakeEntitlement)),
+            value.count == 1, value[0] == 1
+          else { return false }
+          if set.value(Script.bytes(Script.realtimeEntitlement)) != nil { return false }
+          return true
+        }
+      }
+      startupPassed = argumentsRead && entitlementsRead
     }
   }
-  guard startupPassed, original.isValid, launch.isValid,
+  guard startupPassed, original.isValid, launch.isValid, entitlements.isValid,
     refusal({ () throws(TesseraError) in try kernel.handleClose(launch) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(entitlements) }) == .ok,
     refusal({ () throws(TesseraError) in try kernel.handleClose(bootstrap) }) == .ok
   else { stop(19) }
 

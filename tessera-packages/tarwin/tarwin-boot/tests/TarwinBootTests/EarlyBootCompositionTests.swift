@@ -2853,7 +2853,7 @@ private func admitCompositionACPIInventoryOnly(
   }
   #expect(
     failure == .composition(
-      .x64StartupTransportMismatch(
+      .startupTransportMismatch(
         required: .x64InitSipiSipi, presented: .x64AcpiWakeupMailbox))
       && sends == 0 && composition.secondaryStartupReport == nil)
 }
@@ -2931,8 +2931,300 @@ private func admitCompositionACPIInventoryOnly(
   }
   #expect(
     failure == .composition(
-      .x64StartupTransportMismatch(
+      .startupTransportMismatch(
         required: .x64AcpiWakeupMailbox, presented: .x64InitSipiSipi))
       && composition.secondaryStartupReport == nil)
   #expect(mailbox.loadUnaligned(fromByteOffset: 0, as: UInt64.self) == 0)
+}
+
+
+private func armStartupController(
+  _ inventory: [FirmwareProcessor], states: inout [UInt8],
+  body: (inout CPUStartupController) -> Void
+) {
+  inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
+        bootHardwareID: 0)
+      else { return }
+      body(&controller)
+    }
+  }
+}
+
+private func rvStartupController(
+  _ inventory: [FirmwareProcessor], states: inout [UInt8],
+  body: (inout CPUStartupController) -> Void
+) {
+  inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
+        bootHardwareID: 0)
+      else { return }
+      body(&controller)
+    }
+  }
+}
+
+private func admitCompositionDeviceTreeInventoryFamily(
+  _ family: ProcessorFamily,
+  fixture: CompositionFixture,
+  into composition: inout EarlyBootComposition,
+  scratch: CompositionDeviceTreeInventoryScratch
+) -> EarlyBootCompositionFailure? {
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      compositionDeviceTreeMemory(), family: family, into: scratch.storage,
+      map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  return failure
+}
+
+@Test func psciDriveStartsSecondariesThroughExactlyOneMonitorCallEach() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(
+    admitCompositionDeviceTreeInventoryFamily(
+      .arm64, fixture: fixture, into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var calls: [[UInt64]] = []
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveAArch64PSCIStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0x2a,
+      invoke: { x0, x1, x2, x3 in
+        calls.append([x0, x1, x2, x3])
+        return 0
+      },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+
+  // The one secondary carries hardware identity 1 in immutable inventory
+  // order; the boot processor 0 is never doorbelled.
+  #expect(report?.enteredSecondaryCount == 1 && composition.secondaryStartupReport == report)
+  #expect(calls == [[AArch64PSCIStartTransaction.cpuOnSMC64FunctionID, 1, 0x80000, 0x2a]])
+}
+
+@Test func psciDriveRefusesAnX64ControllerBeforeAnyMonitorCall() throws {
+  // The x64 machine's controller validates against its own machine
+  // completely; reaching for the aarch64 drive surface is still exact
+  // pre-machine evidence rather than a doorbell through the wrong
+  // architecture's mechanism.
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch)
+      == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var calls = 0
+  var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveAArch64PSCIStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(
+      .startupTransportMismatch(required: .psciCPUOn, presented: .x64InitSipiSipi))
+      && calls == 0 && composition.secondaryStartupReport == nil)
+}
+
+@Test func psciDriveWithoutTheMechanismNeverReachesTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(
+    admitCompositionDeviceTreeInventoryFamily(
+      .arm64, fixture: fixture, into: &composition, scratch: scratch) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var calls = 0
+  var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveAArch64PSCIStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(.psciNotAdmitted)
+      && calls == 0 && composition.secondaryStartupReport == nil)
+
+  // The refusal is pre-machine and consumes nothing: admitting the
+  // mechanism afterwards still reaches the one drive attempt.
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveAArch64PSCIStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _ in 0 },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+  #expect(report?.enteredSecondaryCount == 1)
+}
+
+@Test func sbiHartDriveStartsHartsThroughExactlyOneECALLEach() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(
+    admitCompositionDeviceTreeInventoryFamily(
+      .rv64, fixture: fixture, into: &composition, scratch: scratch) == nil)
+  guard case .success = composition.admitRV64SBIHSM(invoke: { _, _, _ in
+    (error: 0, value: 1)
+  }) else {
+    Issue.record("HSM probe admission refused on a present machine")
+    return
+  }
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var calls: [[UInt64]] = []
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveRV64SBIHartStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0x2a,
+      invoke: { a0, a1, a2, a6, a7 in
+        calls.append([a0, a1, a2, a6, a7])
+        return 0
+      },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .rv64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+
+  // The one secondary carries hart identity 1 in immutable inventory
+  // order; the boot hart 0 is never doorbelled.
+  #expect(report?.enteredSecondaryCount == 1 && composition.secondaryStartupReport == report)
+  #expect(
+    calls == [[
+      1, 0x80000, 0x2a,
+      RV64SBIHartStartTransaction.hartStartFunctionID,
+      RV64SBIHartStartTransaction.hsmExtensionID,
+    ]])
+}
+
+@Test func sbiHartDriveRefusesAnX64ControllerBeforeAnyECALL() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(fixture: fixture, into: &composition, scratch: acpiScratch)
+      == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var calls = 0
+  var failure: SecondaryStartupCompositionFailure<RV64SBIHartStartFailure>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveRV64SBIHartStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(
+      .startupTransportMismatch(required: .sbiHartStart, presented: .x64InitSipiSipi))
+      && calls == 0 && composition.secondaryStartupReport == nil)
+}
+
+@Test func sbiHartDriveWithoutTheProbeNeverReachesTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(
+    admitCompositionDeviceTreeInventoryFamily(
+      .rv64, fixture: fixture, into: &composition, scratch: scratch) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var calls = 0
+  var failure: SecondaryStartupCompositionFailure<RV64SBIHartStartFailure>?
+  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveRV64SBIHartStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil },
+      kernelEntryEvidence: { _ in false },
+      now: { 0 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(.sbiHSMNotAdmitted)
+      && calls == 0 && composition.secondaryStartupReport == nil)
+
+  // The refusal is pre-machine and consumes nothing: probing the
+  // mechanism present afterwards still reaches the one drive attempt.
+  guard case .success = composition.admitRV64SBIHSM(invoke: { _, _, _ in
+    (error: 0, value: 1)
+  }) else {
+    Issue.record("HSM probe admission refused after the pre-machine refusal")
+    return
+  }
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveRV64SBIHartStartup(
+      controller: &controller,
+      entryPoint: 0x80000,
+      contextID: 0,
+      invoke: { _, _, _, _, _ in 0 },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .rv64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+  #expect(report?.enteredSecondaryCount == 1)
 }

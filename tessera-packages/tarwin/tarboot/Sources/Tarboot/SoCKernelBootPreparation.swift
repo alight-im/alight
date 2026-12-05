@@ -12,8 +12,9 @@ import TarwinBoot
 /// the extent the kernel receives as the tree: a tree `openDeviceTree` wrote
 /// at its base, and behind it the room the boot set's overlays may grow it
 /// into (the block names the base; the tree's header gives its length). The pinned inventory must cover those three
-/// objects (the tree may be covered by its outward-rounded page extent) and
-/// every other firmware or tarboot allocation before placement begins.
+/// objects piecewise across adjacent pinned extents (the tree may be covered by
+/// its outward-rounded page extent) and every other firmware or tarboot
+/// allocation before placement begins.
 /// `panicRecord` is the panic record region, when the platform has one
 /// (decision BO-081): whole pages inside `reservations`, which keeps the
 /// kernel's placement off it, published in the map with its own type.
@@ -144,10 +145,17 @@ private func exclusionCovers(
   _ exclusions: UnsafeBufferPointer<SoCMemorySpan>, _ span: SoCMemorySpan
 ) -> Bool {
   guard validSoCSpan(span) else { return false }
+  // Coverage is extent-covering proof, as BO-101 requires of handoff
+  // ownership: adjacent pinned allocations may split an object at allocation
+  // boundaries. The sorted disjoint input makes a running covered end exact;
+  // any gap before the object's end is missing ownership evidence.
+  var covered = span.base
   let end = spanEnd(span)
   for exclusion in exclusions {
-    if spanEnd(exclusion) <= span.base { continue }
-    return exclusion.base <= span.base && end <= spanEnd(exclusion)
+    if spanEnd(exclusion) <= covered { continue }
+    if exclusion.base > covered { return false }
+    covered = max(covered, spanEnd(exclusion))
+    if covered >= end { return true }
   }
   return false
 }

@@ -114,9 +114,13 @@ public actor ReplicationNode {
     vote = state.vote
     snapshot = state.snapshot
     if let snapshot { members = snapshot.members }
-    let entries = try await log.entries(after: snapshot?.index ?? .zero)
-    lastIndex = entries.last?.index ?? snapshot?.index ?? .zero
-    members = entries.last(where: { $0.members != nil })?.members ?? members
+    // The log stores its tip in the same durable batches that append,
+    // truncate or compact entries. Recovery is therefore constant in the
+    // retained log's length; logs written before that metadata existed are
+    // migrated by `position()` with one compatibility scan.
+    let position = try await log.position()
+    lastIndex = position.index
+    members = position.members ?? members
     commitIndex = try await readAppliedIndex()
     appliedIndex = commitIndex
 
@@ -404,11 +408,12 @@ public actor ReplicationNode {
     try await log.append(contentsOf: entriesToAppend)
     if truncated {
       // A conflict can remove the entry that carried the current membership.
-      // Only that rare path needs the retained log's membership history; a
-      // heartbeat or ordinary contiguous append must not reread the whole log.
-      let retained = try await log.entries(after: snapshot?.index ?? .zero)
-      lastIndex = retained.last?.index ?? snapshot?.index ?? .zero
-      members = retained.last(where: { $0.members != nil })?.members ?? snapshot?.members ?? group.members
+      // `truncate` has already rolled the durable position back atomically;
+      // reading that record keeps even this rare path from scanning the log a
+      // second time in the consensus state machine.
+      let position = try await log.position()
+      lastIndex = position.index
+      members = position.members ?? snapshot?.members ?? group.members
     } else if let accepted = entries.last {
       if accepted.index > lastIndex { lastIndex = accepted.index }
       for entry in entries where entry.index > lastIndexBeforeAppend && entry.index > (snapshot?.index ?? .zero) {
@@ -490,7 +495,7 @@ public actor ReplicationNode {
     snapshotPairs.sort { $0.key.lexicographicallyPrecedes($1.key) }
     try await database.replaceAll(with: snapshotPairs)
     let replacement = ReplicationSnapshot(index: index, term: indexTerm, members: buffer.members)
-    try await log.store(snapshot: replacement)
+    try await log.install(snapshot: replacement)
     snapshot = replacement
     members = newMembers
     lastIndex = index

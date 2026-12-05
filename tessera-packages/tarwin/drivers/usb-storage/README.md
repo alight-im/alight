@@ -107,6 +107,30 @@ the supported VPD page list, the LBPU flag and positive descriptor and LBA
 limits before advertising discard. One request emits one bounded descriptor
 without rounding or replay; it does not promise that reads return zero.
 
+`USBMassStorageNodeDriver` is the DeviceKit driver of a mass-storage
+interface's node (class 8, subclass 6, Bulk-Only protocol 0x50 or UAS
+protocol 0x62). It connects the node's `UsbDevice` endpoint, opens the
+ring session over memory the driver runtime grants, scans the interface's
+logical units — every unit of a Bulk-Only interface, the first of a UAS
+one, since multi-unit UAS discovery (REPORT LUNS) and per-unit channels
+over one session are not written yet — and registers each served unit
+with the kernel block layer through `USBMassStorageEnvironment`, the seam
+the driver runtime implements: session memory, the session pump (the
+clock, and the wait that tells the USB host the ring has news and parks
+the worker on the session's signal), the per-unit block-device
+registration with its ring pair, epoch and pinned-page access, the
+completion-ring signal to the kernel, and the final release. The driver
+itself is portable: `blockRingSignalled()` is what the process's port
+loop calls when the kernel posts requests, and the worker inside it
+executes one request at a time across all of the interface's units,
+because the SCSI contract is serialized. Suspend is refused while a
+command is in flight and otherwise only closes the tap: nothing of the
+driver is on the bus between commands, and the USB host suspends the link
+itself when the controller sleeps. Stop and removal close the session,
+which ends a command in flight with its transfers cancelled — never
+replayed, as everywhere in this package — and wait the worker out before
+the rings' memory can be reused.
+
 `USBBlockService` accepts the existing A.4 block records on queue zero. Up to
 32 pinned vectors and 1 MiB of data are allowed per request. Every vector is
 validated before USB I/O; CPU mappings remain pinned for the serialized

@@ -1645,29 +1645,70 @@ public func kernelStart() -> UInt64 {
   }
   guard launchWritten else { fail("LIBTESSERA-PROBE-FAILED startup memory write\n") }
 
+  // The process's entitlement Memory is the second startup object. Its two
+  // entries are in the strict sorted order the lookup relies on: one valued
+  // wake entitlement and one realtime entitlement that is present without a
+  // value. The bytes are wire format v1 outside a channel message.
+  guard let entitlementBinding = startupContext.memory.reserveBinding(options: 0),
+    let entitlementObject = startupContext.memory.objects.create(kind: .anonymous, pages: 1)
+  else { fail("LIBTESSERA-PROBE-FAILED entitlement memory\n") }
+  startupContext.memory.attachReservedObject(entitlementBinding, object: entitlementObject)
+  var entitlementBytes = InlineArray<104, UInt8>(repeating: 0)
+  func putEntitlementWord(
+    _ value: UInt64, at offset: Int, into bytes: inout InlineArray<104, UInt8>
+  ) {
+    for index in 0..<8 {
+      bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (8 * index))
+    }
+  }
+  func putEntitlementText(
+    _ text: StaticString, at offset: Int, into bytes: inout InlineArray<104, UInt8>
+  ) {
+    for index in 0..<text.utf8CodeUnitCount { bytes[offset + index] = text.utf8Start[index] }
+  }
+  putEntitlementWord(2, at: 0, into: &entitlementBytes)
+  putEntitlementWord(18, at: 8, into: &entitlementBytes)
+  putEntitlementText("tessera.power.wake", at: 16, into: &entitlementBytes)
+  putEntitlementWord(1, at: 40, into: &entitlementBytes)
+  putEntitlementWord(1, at: 48, into: &entitlementBytes)
+  entitlementBytes[56] = 1
+  putEntitlementWord(23, at: 64, into: &entitlementBytes)
+  putEntitlementText("tessera.thread.realtime", at: 72, into: &entitlementBytes)
+  // The second entry's absent-value word at byte 96 is already zero.
+  guard let entitlementMinted = startupContext.mintMemory(
+    rights: TarwinRights.inspect | TarwinRights.read),
+    startupContext.memory.publishBinding(entitlementBinding, koid: entitlementMinted.koid)
+  else { fail("LIBTESSERA-PROBE-FAILED entitlement publication\n") }
+  let entitlementWritten = withUnsafeBytes(of: &entitlementBytes) { bytes in
+    startupContext.writeMemoryObject(entitlementObject, offset: 0, from: bytes)
+  }
+  guard entitlementWritten else { fail("LIBTESSERA-PROBE-FAILED entitlement write\n") }
+
   // The private bootstrap channel and its one startup message. End B is the
-  // process's first handle; the executable node and launch Memory are moved
-  // out of its not-yet-running table with kernel authority, exactly once,
-  // and the channel delivers them back as its initial capabilities.
+  // process's first handle; the executable node and startup Memory objects
+  // are moved out of its not-yet-running table with kernel authority,
+  // exactly once, and the channel delivers them back as initial capabilities.
   guard let bootstrapSlot = channels[0].create(ownerJob: process.pointee.job)
   else { fail("LIBTESSERA-PROBE-FAILED bootstrap channel\n") }
   let bootstrapEnds = channels[0].ends(of: bootstrapSlot)
   guard let identity = StartupIdentity(
     flags: 0, app: 0, process: process.pointee.koid, job: process.pointee.job)
   else { fail("LIBTESSERA-PROBE-FAILED startup identity\n") }
-  var startupTags = InlineArray<2, UInt32>(repeating: 0)
+  var startupTags = InlineArray<3, UInt32>(repeating: 0)
   startupTags[0] = 14  // StartupTag.executable
   startupTags[1] = 8  // StartupTag.launch
-  var startupBytes = InlineArray<64, UInt8>(repeating: 0)
+  startupTags[2] = 7  // StartupTag.entitlements
+  var startupBytes = InlineArray<72, UInt8>(repeating: 0)
   let startupSize = withUnsafeMutableBytes(of: &startupBytes) { bytes in
     withUnsafeBytes(of: &startupTags) { tagBytes in
       identity.encode(tags: tagBytes.bindMemory(to: UInt32.self), into: bytes)
     }
   }
-  guard startupSize == 64 else { fail("LIBTESSERA-PROBE-FAILED startup encoding\n") }
-  var startupNames = InlineArray<2, UInt64>(repeating: 0)
+  guard startupSize == 72 else { fail("LIBTESSERA-PROBE-FAILED startup encoding\n") }
+  var startupNames = InlineArray<3, UInt64>(repeating: 0)
   startupNames[0] = name
   startupNames[1] = launchMinted.handle
+  startupNames[2] = entitlementMinted.handle
   var bootstrapName: UInt64 = 0
   var startupWritten = false
   process.pointee.withTable(
@@ -1681,7 +1722,7 @@ public func kernelStart() -> UInt64 {
       withUnsafeBytes(of: &startupNames) { nameBytes in
         channels[0].withPair(bootstrapEnds.a) { pair in
           pair.sendKernelStartup(
-            from: .a, UnsafeRawBufferPointer(rebasing: messageBytes[..<64]),
+            from: .a, UnsafeRawBufferPointer(rebasing: messageBytes[..<72]),
             names: nameBytes.bindMemory(to: UInt64.self), table: &table,
             invalidate: { retirement.invalidate($0) }, retire: { retirement.retire($0) },
             notify: { _ in })
