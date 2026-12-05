@@ -8,6 +8,8 @@ public enum X64TrapLayout {
   public static let r12 = 96, r13 = 104, r14 = 112, r15 = 120
   public static let rip = 128, rflags = 136, cs = 144, ss = 152
   public static let error = 160, vector = 168, cr2 = 176, fromUser = 184
+  public static let fred = 192, fredEventInfo = 200, fredEventData = 208
+  public static let fredCS = 216
   public static let xsave = 256
   public static let xsaveBytes = 1024
   public static let iretTail = 1280
@@ -97,6 +99,37 @@ public struct X64TrapFrame: ~Copyable {
   public var isUserException: Bool { loadWord(X64TrapLayout.fromUser) == 1 }
   @_semantics("tarwin.context.any")
   public var isSyscall: Bool { vector == X64TrapLayout.syscallVector }
+
+  /// Whether entry arrived through FRED rather than legacy IDT/SYSCALL
+  /// delivery. When true, the two following properties are the complete
+  /// architectural evidence needed for the matching ERETU/ERETS transition.
+  @_semantics("tarwin.context.any")
+  public var usesFRED: Bool { loadWord(X64TrapLayout.fred) == 1 }
+
+  /// The complete SS/event-information word exactly as FRED delivered it,
+  /// fail-closed through the architectural decoder. Its low sixteen bits are
+  /// also the interrupted SS selector exposed by `stackSegment`.
+  @_semantics("tarwin.context.any")
+  public var fredEventInfo: X64FREDEventInfo? {
+    guard usesFRED else { return nil }
+    return X64FREDEventInfo(rawValue: loadWord(X64TrapLayout.fredEventInfo))
+  }
+
+  /// FRED event data, such as the page-fault address or debug status the
+  /// architecture binds to the event, preserved independently of later
+  /// control/debug-register mutation.
+  @_semantics("tarwin.context.any")
+  public var fredEventData: UInt64? {
+    usesFRED ? loadWord(X64TrapLayout.fredEventData) : nil
+  }
+
+  /// The complete CS word FRED delivered, including the interrupted stack
+  /// level and wait-for-endbranch state. `codeSegment` remains the selector.
+  @_semantics("tarwin.context.any")
+  public var fredCS: X64FREDCS? {
+    guard usesFRED else { return nil }
+    return X64FREDCS(rawValue: loadWord(X64TrapLayout.fredCS))
+  }
 
   /// Update the four syscall result registers exactly as §10.2 requires:
   /// rax status, rdx detail, rsi and rdi values.  No other frame mutation is

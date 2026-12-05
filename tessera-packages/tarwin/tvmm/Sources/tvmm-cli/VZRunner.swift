@@ -26,6 +26,26 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
   }
 
   func configuration() throws -> VZVirtualMachineConfiguration {
+    // Refuse the machine controls this backend cannot honour rather than
+    // booting a machine silently different from the invocation. VZ owns CPU
+    // lifetime beyond its initial vCPUs and owns feature exposure, has no
+    // virtio-pmem model or stopped-state snapshot interface, cannot enter a
+    // Tarwin boot set, and exposes neither a sized virtio-fs DAX window nor
+    // tvmm's host socket-directory service. A maximum equal to the boot CPU
+    // count and a zero DAX window need no support beyond what VZ already has.
+    var unsupported: [String] = []
+    if let maximum = spec.maximumVcpus, maximum > spec.vcpus { unsupported.append("--max-vcpus") }
+    if spec.cpuFeatures != nil { unsupported.append("--cpu-features") }
+    if spec.bootSet != nil { unsupported.append("--boot-set") }
+    if spec.snapshots != nil { unsupported.append("--snapshots") }
+    if spec.restore != nil { unsupported.append("--restore") }
+    if spec.sockets != nil { unsupported.append("--sockets") }
+    if let window = spec.shareWindowMiB, window != 0 { unsupported.append("--share-window-mib") }
+    if spec.persistentMemory != nil { unsupported.append("--pmem") }
+    guard unsupported.isEmpty else {
+      throw UsageError(unsupported.joined(separator: ", ") + " need the KVM backend")
+    }
+
     let config = VZVirtualMachineConfiguration()
     config.cpuCount = spec.vcpus
     config.memorySize = spec.memoryMiB << 20

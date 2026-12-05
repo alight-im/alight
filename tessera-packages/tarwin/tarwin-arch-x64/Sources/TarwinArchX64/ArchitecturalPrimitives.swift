@@ -205,7 +205,7 @@
   @_semantics("tarwin.context.any")
   @unsafe public func x64PublishThreadStack(
     top stackTop: UInt64, supervisorShadowToken: UInt64, tss: UnsafeMutableRawPointer,
-    la57: Bool = false
+    la57: Bool = false, fred: Bool = false
   ) -> Bool {
     guard X64MachineContextLayout.validStackTop(stackTop),
       x64CanonicalKernelAddress(stackTop, la57: la57),
@@ -221,8 +221,14 @@
       }
     }
     // RSP0 of this CPU's task state segment, at byte 4: where an interrupt
-    // gate without IST puts the frame of an entry from user code.
+    // gate without IST puts the frame of an entry from user code. On a FRED
+    // machine IA32_FRED_RSP0 is the corresponding ring-3 event stack; both
+    // architectural publications name the same incoming thread stack.
     unsafe tss.storeBytes(of: stackTop, toByteOffset: 4, as: UInt64.self)
+    if fred {
+      x64WriteMSR(X64FREDMSR.rsp0, stackTop)
+      guard x64MSR(X64FREDMSR.rsp0) == stackTop else { return false }
+    }
     unsafe word.pointee = stackTop
     unsafe perCPUControlWord(X64PerCPULayout.syscallStackTop)?.pointee = stackTop
     return true

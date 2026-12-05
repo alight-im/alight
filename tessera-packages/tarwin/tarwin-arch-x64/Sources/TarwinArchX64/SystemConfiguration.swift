@@ -57,6 +57,8 @@ public func x64SyscallEntryValid(_ entry: UInt64, la57: Bool = false) -> Bool {
   @_extern(c, "tarwin_x64_ltr") private func ltr(_ selector: UInt64)
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_reload_kernel_segments") private func reloadSegments(_ code: UInt64, _ data: UInt64)
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_fred_entrypoint_user_address") private func fredUserEntrypointAddress() -> UInt64
 
   /// Install the caller-serialized fixed GDT, reload flat segments and load
   /// the TSS. Storage must remain pinned forever after this operation.
@@ -80,6 +82,47 @@ public func x64SyscallEntryValid(_ entry: UInt64, la57: Bool = false) -> Bool {
     guard pointer.count >= 10, let base = pointer.baseAddress else { return false }
     lidt(UInt64(UInt(bitPattern: base)))
     return true
+  }
+
+
+  /// Enable FRED on this CPU with Tarwin's single-level event-stack model.
+  /// Every event is configured for stack level zero because the entry's
+  /// per-CPU exception stack and nesting count already provide Tarwin §8.3's
+  /// bounded nested-event discipline; RSP1...RSP3 are architectural zero and
+  /// are never selected. `initialStackTop` is the kernel stack used for the
+  /// first ring-3 event before the composition publishes thread stacks.
+  ///
+  /// The caller must have machine-wide CPUID evidence for FRED, run with
+  /// interrupts masked, and serialize this with every other event/return
+  /// transition on this CPU. The entry point is the linked assembly object's
+  /// exact architectural address; a link that did not preserve its required
+  /// 4 KiB alignment is refused instead of half-enabling the machine.
+  @_semantics("tarwin.context.any")
+  public func x64ConfigureFRED(initialStackTop: UInt64, la57: Bool = false) -> Bool {
+    let entry = fredUserEntrypointAddress()
+    guard X64MachineContextLayout.validStackTop(initialStackTop),
+      x64CanonicalKernelAddress(initialStackTop, la57: la57),
+      let configuration = X64FREDConfiguration(
+        entryPoint: entry, redzone64ByteFrames: 0, interruptStackLevel: 0, la57: la57),
+      configuration.userEntryPoint == entry
+    else { return false }
+
+    x64WriteMSR(X64FREDMSR.config, configuration.rawValue)
+    x64WriteMSR(X64FREDMSR.stackLevels, 0)
+    x64WriteMSR(X64FREDMSR.rsp0, initialStackTop)
+    x64WriteMSR(X64FREDMSR.rsp1, 0)
+    x64WriteMSR(X64FREDMSR.rsp2, 0)
+    x64WriteMSR(X64FREDMSR.rsp3, 0)
+    guard x64MSR(X64FREDMSR.config) == configuration.rawValue,
+      x64MSR(X64FREDMSR.stackLevels) == 0,
+      x64MSR(X64FREDMSR.rsp0) == initialStackTop,
+      x64MSR(X64FREDMSR.rsp1) == 0,
+      x64MSR(X64FREDMSR.rsp2) == 0,
+      x64MSR(X64FREDMSR.rsp3) == 0
+    else { return false }
+
+    x64WriteControl4(x64ReadControl4() | X64FREDControl.cr4Bit)
+    return x64ReadControl4() & X64FREDControl.cr4Bit != 0
   }
 
   /// Configure architectural SYSCALL entry. This does not publish per-CPU

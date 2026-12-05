@@ -184,12 +184,14 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
       guard let slot, let feature, let value = slot.slot.value(in: feature, base: base) else {
         return nil
       }
-      return Double(value) * slot.scale
+      return Double(value) * slot.scale + slot.offset
     }
     let first = sensor.channels[0]
-    var minimum = read(sensor.rangeMinimum) ?? Double(first.slot.minimum) * first.scale
-    var maximum = read(sensor.rangeMaximum) ?? Double(first.slot.maximum) * first.scale
-    var resolution = read(sensor.resolution) ?? first.scale
+    var minimum = read(sensor.rangeMinimum) ?? Double(first.slot.minimum) * first.scale + first.offset
+    var maximum = read(sensor.rangeMaximum) ?? Double(first.slot.maximum) * first.scale + first.offset
+    // A resolution is a width, not a value: no shift applies to it.
+    var resolution = read(sensor.resolution).map { $0 - (sensor.resolution?.offset ?? 0) }
+      ?? first.scale
     if sensor.binary { (minimum, maximum, resolution) = (0, 1, 1) }
     var shortest: UInt64 = 0
     var longest: UInt64 = 0
@@ -216,7 +218,7 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
   /// The number of counts that is nearest `amount`, inside the field's range.
   private static func counts(_ amount: Double, _ slot: ScaledSlot, atLeast floor: Int64) -> Int64 {
     let low = max(slot.slot.minimum, floor)
-    let wanted = amount / slot.scale
+    let wanted = (amount - slot.offset) / slot.scale
     guard wanted.isFinite, wanted < Double(slot.slot.maximum) else { return slot.slot.maximum }
     return max(low, min(slot.slot.maximum, Int64(wanted.rounded())))
   }
@@ -310,7 +312,7 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
         guard let slot, let held, let value = slot.slot.value(in: held, base: base) else {
           return 0
         }
-        return Self.whole(Double(value) * slot.scale * unit)
+        return Self.whole((Double(value) * slot.scale + slot.offset) * unit)
       }
       let setting = SensorSetting(
         enabled: true, intervalMicroseconds: read(sensor.interval, 1),
@@ -380,7 +382,8 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
         counters.ignored += 1
         return .failure(.noValue)
       }
-      values[position] = sensor.binary ? (raw != 0 ? 0 : 1) : Float(Double(raw) * channel.scale)
+      values[position] = sensor.binary
+        ? (raw != 0 ? 0 : 1) : Float(Double(raw) * channel.scale + channel.offset)
     }
     var stamp = timestampNanoseconds
     if let slot = sensor.timestamp, let raw = slot.slot.raw(in: bytes, base: base) {

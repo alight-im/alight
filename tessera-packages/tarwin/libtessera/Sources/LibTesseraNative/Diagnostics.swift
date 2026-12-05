@@ -63,20 +63,24 @@ public struct SessionInfo: Equatable, Sendable {
 extension LibTessera {
   // MARK: Log
 
-  /// Writes one record. Subsystem and category are at most 64 bytes, the
-  /// message at most 4 KiB; a longer message is cut, never refused, so a
-  /// log line cannot fail its caller over its length.
+  /// Writes one record. Subsystem, category and message are UTF-8 strings;
+  /// subsystem and category are at most 64 bytes, the message at most 4 KiB.
+  /// A longer message is cut at a scalar boundary, never refused, so a log
+  /// line cannot fail its caller over its length.
   public mutating func logWrite(
     _ level: LogLevel, subsystem: UnsafeRawBufferPointer, category: UnsafeRawBufferPointer,
     message: UnsafeRawBufferPointer
   ) throws(TesseraError) {
     guard subsystem.count <= 64, category.count <= 64 else { throw TesseraError(.nameTooLong) }
+    guard wireValidUTF8(subsystem), wireValidUTF8(category),
+      let messageCount = wireUTF8PrefixCount(message, maximumCount: 4096)
+    else { throw TesseraError(.invalidArgument) }
     _ = try callWide(
       TarwinCall.logWrite, count: 7,
       (
         UInt64(level.rawValue), address(subsystem.baseAddress), UInt64(subsystem.count),
         address(category.baseAddress), UInt64(category.count), address(message.baseAddress),
-        UInt64(min(message.count, 4096)), 0, 0, 0, 0, 0
+        UInt64(messageCount), 0, 0, 0, 0, 0
       ))
   }
 
@@ -85,7 +89,7 @@ extension LibTessera {
   /// Whether anyone is recording `category`. Check before building
   /// arguments: a disabled category then costs one call and nothing else.
   public mutating func traceEnabled(category: UnsafeRawBufferPointer) -> Bool {
-    guard category.count <= 64 else { return false }
+    guard category.count <= 64, wireValidUTF8(category) else { return false }
     let r = gate.enter(
       number: TarwinCall.traceEnabled,
       registers: CallRegisters(address(category.baseAddress), UInt64(category.count)))
@@ -96,6 +100,9 @@ extension LibTessera {
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer,
     arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
   ) throws(TesseraError) {
+    guard wireValidUTF8(category), wireValidUTF8(name) else {
+      throw TesseraError(.invalidArgument)
+    }
     _ = try call(
       TarwinCall.traceBegin, address(category.baseAddress), UInt64(category.count),
       address(name.baseAddress), UInt64(name.count), address(arguments.baseAddress),
@@ -103,6 +110,7 @@ extension LibTessera {
   }
 
   public mutating func traceEnd(category: UnsafeRawBufferPointer) throws(TesseraError) {
+    guard wireValidUTF8(category) else { throw TesseraError(.invalidArgument) }
     _ = try call(TarwinCall.traceEnd, address(category.baseAddress), UInt64(category.count))
   }
 
@@ -110,6 +118,9 @@ extension LibTessera {
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer,
     arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
   ) throws(TesseraError) {
+    guard wireValidUTF8(category), wireValidUTF8(name) else {
+      throw TesseraError(.invalidArgument)
+    }
     _ = try call(
       TarwinCall.traceInstant, address(category.baseAddress), UInt64(category.count),
       address(name.baseAddress), UInt64(name.count), address(arguments.baseAddress),
@@ -119,6 +130,9 @@ extension LibTessera {
   public mutating func traceCounter(
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, value: Int64
   ) throws(TesseraError) {
+    guard wireValidUTF8(category), wireValidUTF8(name) else {
+      throw TesseraError(.invalidArgument)
+    }
     _ = try call(
       TarwinCall.traceCounter, address(category.baseAddress), UInt64(category.count),
       address(name.baseAddress), UInt64(name.count), UInt64(bitPattern: value))
@@ -129,6 +143,9 @@ extension LibTessera {
     category: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer, flowId: UInt64,
     phase: FlowPhase
   ) throws(TesseraError) {
+    guard wireValidUTF8(category), wireValidUTF8(name) else {
+      throw TesseraError(.invalidArgument)
+    }
     _ = try call(
       TarwinCall.traceFlow, address(category.baseAddress), UInt64(category.count),
       address(name.baseAddress), UInt64(name.count), flowId, UInt64(phase.rawValue))

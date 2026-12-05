@@ -164,6 +164,69 @@ public enum SensorHubFixture {
     return d.bytes
   }
 
+  public static let linearReport: UInt8 = 4
+  public static let pedometerReport: UInt8 = 5
+  public static let hingeReport: UInt8 = 6
+  public static let temperatureReport: UInt8 = 7
+
+  /// A hub of the sensors of a foldable handheld: a linear accelerometer
+  /// (report 4: X, Y, Z in hundredths of a g, as the accelerometer of
+  /// `hub` writes them), a pedometer (report 5: a 32-bit step count), a
+  /// hinge (report 6: the angle in tenths of a degree) and a temperature
+  /// sensor (report 7: hundredths of `temperatureUnit`, kelvin unless the
+  /// test asks otherwise). None has a feature report.
+  public static func wearable(temperatureUnit: Int64 = 0x0100_0100) -> [UInt8] {
+    var d = HIDDescriptorWriter()
+    d.usagePage(0x20)
+    d.usage(0x01)
+    d.collection(0x01)
+
+    d.reportID(Int64(linearReport))
+    d.usage(0x7c)
+    d.collection(0x00)
+    d.usage(0x453)
+    d.usage(0x454)
+    d.usage(0x455)
+    d.range(-32767, 32767)
+    d.size(16, count: 3)
+    d.unit(0x1a, exponent: -2)
+    d.input()
+    d.end()
+
+    d.reportID(Int64(pedometerReport))
+    d.usage(0xb4)
+    d.collection(0x00)
+    d.usage(0x594)
+    d.range(0, 0x7fff_ffff)
+    d.size(32)
+    d.unit(0)
+    d.input()
+    d.end()
+
+    d.reportID(Int64(hingeReport))
+    d.usage(0xe4)
+    d.collection(0x00)
+    d.usage(0x5e1)
+    d.range(0, 3600)
+    d.size(16)
+    d.unit(0x14, exponent: -1)
+    d.input()
+    d.end()
+
+    d.reportID(Int64(temperatureReport))
+    d.usage(0x33)
+    d.collection(0x00)
+    d.usage(0x434)
+    d.range(-32767, 32767)
+    d.size(16)
+    d.unit(temperatureUnit, exponent: -2)
+    d.input()
+    d.end()
+
+    d.end()
+    return d.bytes
+  }
+
   public static func little(_ value: Int, bytes count: Int) -> [UInt8] {
     (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
   }

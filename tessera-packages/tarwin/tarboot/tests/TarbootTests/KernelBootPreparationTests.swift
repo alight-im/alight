@@ -106,7 +106,7 @@ private func withPreparedKernelResult(
                     driverNames: drivers,
                     scratch: scratch,
                     digestScratch: &digestScratch,
-                    allowedKernelOptions: 0,
+                    allowedKernelOptions: { 0 },
                     flagBit: { _ in nil },
                     archiveSignature: { bytes in
                       events.append("signature")

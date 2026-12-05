@@ -15,6 +15,11 @@ public struct FirmwareProcessor {
   /// caller supplied enough scratch to hold them.
   public static let maximumCount = 4096
   public static var empty: Self { .init(hardwareID: 0, acpiUID: nil) }
+
+  public init(hardwareID: UInt64, acpiUID: UInt32?) {
+    self.hardwareID = hardwareID
+    self.acpiUID = acpiUID
+  }
 }
 
 /// Validate caller-owned scratch before a parser looks at firmware bytes.

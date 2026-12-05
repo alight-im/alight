@@ -137,6 +137,12 @@ private func secondaryShape(_ opcode: UInt8) -> (modrm: Bool, immediate: Immedia
 public func stackInstruction(
   code: ArraySlice<UInt8>, at index: Int, address: UInt64
 ) -> StackInstruction? {
+  if index + 4 <= code.endIndex,
+    (code[index] == 0xf2 || code[index] == 0xf3),
+    code[index + 1] == 0x0f, code[index + 2] == 0x01, code[index + 3] == 0xca
+  {
+    return StackInstruction(length: 4, effect: .leave)  // ERETS / ERETU
+  }
   var cursor = index
   // Architectural limit on one instruction.
   let limit = min(code.endIndex, index + 15)

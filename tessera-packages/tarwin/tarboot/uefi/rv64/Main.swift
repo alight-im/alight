@@ -210,9 +210,10 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
       driverNames: UnsafeBufferPointer(driverName),
       authenticationScratch: scratch,
       digestScratch: &digestScratch,
-      // Section 6.3: what the signature verified just before allows. The mask
-      // is the same for every signer class, so it needs no verified signer.
-      allowedKernelOptions: allowedBootKernelOptions(signer: nil),
+      // Section 6.3: what the signature verified just before allows. The
+      // closure runs at configuration parsing, after verification, when the
+      // signer class is known; an unverified set parses nothing.
+      allowedKernelOptions: { allowedBootKernelOptions(signer: signer) },
       flagBit: { name in bootFlagBit(name, signer: signer) },
       archiveSignature: { archive, signature in
         guard let sizes = bootSignatureAuthenticationBufferSizes(envelope: signature),
