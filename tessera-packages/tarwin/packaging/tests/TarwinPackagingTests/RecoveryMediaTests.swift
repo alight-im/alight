@@ -1154,6 +1154,40 @@ final class RecoveryMediaTests: XCTestCase {
     }
   }
 
+  func testTrainReleaseLayoutRecoveryImagesMatchStandaloneArtifacts() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    let standaloneRoot = temporaryMediaRoot().deletingLastPathComponent()
+    defer {
+      try? FileManager.default.removeItem(at: output.deletingLastPathComponent())
+      try? FileManager.default.removeItem(at: standaloneRoot)
+    }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+
+    let archive = try XCTUnwrap(FileManager.default.contents(atPath: input.archive))
+    let signature = try XCTUnwrap(FileManager.default.contents(atPath: input.signature))
+    let recoveryBootSet = (archive: [UInt8](archive), signature: [UInt8](signature))
+    let volume = standaloneRoot.appendingPathComponent("volume.img")
+    let disk = standaloneRoot.appendingPathComponent("disk.img")
+    try stageRecoveryVolumeImage(
+      from: fixture.publication, output: volume.path, recoveryBootSet: recoveryBootSet)
+    try stageRecoveryDiskImage(
+      from: fixture.publication, output: disk.path, recoveryBootSet: recoveryBootSet,
+      systemRoot: fixture.targetRoot)
+
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: volume.path),
+      FileManager.default.contents(
+        atPath: output.appendingPathComponent(trainReleaseRecoveryImageObjectName).path))
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: disk.path),
+      FileManager.default.contents(
+        atPath: output.appendingPathComponent(trainReleaseRecoveryDiskImageObjectName).path))
+  }
+
   func testATamperedReleaseArtifactIsRejectedByItsInventory() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -1197,6 +1231,59 @@ final class RecoveryMediaTests: XCTestCase {
       XCTAssertEqual(
         error as? TrainReleaseLayoutError,
         .artifactMismatch(trainReleaseRecoveryImageObjectName))
+    }
+  }
+
+  func testANonreproducedReleaseDiskImageIsRejectedEvenWhenItsInventoryMatches() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let staged = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+    let volumeURL = output.appendingPathComponent(trainReleaseRecoveryImageObjectName)
+    let volumeSize = try XCTUnwrap(
+      FileManager.default.attributesOfItem(atPath: volumeURL.path)[.size] as? NSNumber)
+    let diskURL = output.appendingPathComponent(trainReleaseRecoveryDiskImageObjectName)
+    // The GPT recovery partition begins at 1 MiB. Mutating the same otherwise
+    // unallocated tail byte the bare-volume reproduction check uses proves the
+    // disk artifact is byte-exact rather than merely a valid GPT and FAT shape.
+    try mutateReleaseObject(
+      output, trainReleaseRecoveryDiskImageObjectName,
+      offset: UInt64(1024 * 1024) + volumeSize.uint64Value - 1)
+    let diskBytes = try XCTUnwrap(FileManager.default.contents(atPath: diskURL.path))
+    var inventory = staged.inventory
+    inventory.recoveryDiskImage = TrainReleaseObjectInventory(
+      size: UInt64(diskBytes.count), digest: sha256([UInt8](diskBytes)))
+    try Data(encodeTrainReleaseInventory(inventory)).write(
+      to: output.appendingPathComponent(trainReleaseInventoryObjectName))
+
+    XCTAssertThrowsError(try validateReleaseFixture(fixture: fixture, input: input, output: output)) {
+      error in
+      XCTAssertEqual(
+        error as? TrainReleaseLayoutError,
+        .artifactMismatch(trainReleaseRecoveryDiskImageObjectName))
+    }
+  }
+
+  func testAReleaseInventoryWithAnUnknownFormatVersionIsRejected() throws {
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    let empty = TrainReleaseObjectInventory(size: 0, digest: .zero)
+    var bytes = encodeTrainReleaseInventory(
+      TrainReleaseInventory(
+        train: train, securityVersion: 7, package: empty, metadata: empty,
+        recoveryImage: empty, recoveryDiskImage: empty, recoveryArchive: empty,
+        recoverySignature: empty))
+    bytes[4] = 0
+    let trailer = digestBytes(sha256(Array(bytes.dropLast(trainReleaseInventoryTrailerBytes))))
+    bytes.replaceSubrange(
+      (bytes.count - trainReleaseInventoryTrailerBytes)..<bytes.count, with: trailer)
+
+    XCTAssertThrowsError(try decodeTrainReleaseInventory(bytes)) { error in
+      guard case TrainReleaseLayoutError.malformedInventory = error else {
+        return XCTFail("expected malformedInventory, got \(error)")
+      }
     }
   }
 

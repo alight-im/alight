@@ -509,6 +509,57 @@ final class PowerScaleBenchmarkTests: XCTestCase {
       "wake-source sleep-program cost grew from \(small) to \(large) ns per batch when capacity grew")
   }
 
+  /// Resume owes platform disarm only for sources that armed. Disabled or
+  /// deselected registrations may remain live in the table in any number;
+  /// their presence must not make every resume or serialized recovery retry
+  /// scan them. The measured operation is a refusing disarm, which leaves the
+  /// one armed source linked for the next recovery pass exactly as the kernel
+  /// recovery path does.
+  func testWakeSourceResumeDisarmCostDoesNotGrowWithUnarmedRegistrations() {
+    func measure(_ unarmed: Int) -> UInt64 {
+      withWakeSources(unarmed + 1) { registry in
+        let armed = registry.register(owner: 1, device: 2, kind: .interrupt, pattern: nil)
+        XCTAssertNotEqual(armed, 0)
+        for index in 0..<unarmed {
+          let owner = UInt64(index + 2)
+          let id = registry.register(
+            owner: owner, device: UInt64(index + 3), kind: .interrupt, pattern: nil)
+          XCTAssertNotEqual(id, 0)
+          XCTAssertTrue(registry.setEnabled(owner: owner, id: id, enabled: false))
+        }
+        var scratchStorage = [UInt64](repeating: 0, count: registry.count)
+        return scratchStorage.withUnsafeMutableBufferPointer { scratch in
+          XCTAssertTrue(
+            registry.armForSleep(
+              token: 1, scratch: scratch, arm: { _, _ in true }, disarm: { _, _ in }))
+          var failures = 0
+          let measured = Self.batches(iterations: 4_000, batch: 1_000) { _ in
+            if registry.disarmForSleep(token: 1, disarm: { _, _ in false }) {
+              failures &+= 1
+            }
+          }
+          XCTAssertEqual(failures, 0)
+          var disarmed = 0
+          XCTAssertTrue(
+            registry.disarmForSleep(token: 1) { _, _ in
+              disarmed &+= 1
+              return true
+            })
+          XCTAssertEqual(disarmed, 1)
+          return measured.min()!
+        }
+      }
+    }
+    let small = measure(16)
+    let large = measure(4_096)
+    print(
+      "wake-source resume-disarm quiet batches (ns per 1000): 16 unarmed=\(small), 4096 unarmed=\(large)"
+    )
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "wake-source resume-disarm cost grew from \(small) to \(large) ns per batch as unarmed registrations grew")
+  }
+
   /// A refusal by the first platform arm rolls back only the armed prefix. It
   /// must stop immediately rather than walking unrelated later registrations:
   /// failure cost is proportional to work already performed, not table occupancy.

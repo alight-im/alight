@@ -291,10 +291,12 @@ boot-set pair into the self-contained directory release automation ships:
 - `train.tpk`, the canonical TPK1 package archive;
 - `train.trm`, the canonical TRM1 release metadata reproduced from it;
 - `recovery.img`, the deterministic bootable FAT recovery volume image;
+- `recovery-disk.img`, the deterministic GPT-partitioned physical recovery
+  disk image carrying that same volume as its EFI System Partition;
 - `recovery.tir` and `recovery.sig`, the exact authenticated recovery boot-set
-  pair inside that image; and
+  pair inside those images; and
 - `release.trl`, a canonical TRL1 inventory binding the train and security
-  version plus the size and whole-object SHA-256 of the five artifacts.
+  version plus the size and whole-object SHA-256 of the six artifacts.
 
 ```
 tarwin-package-pack release --package <archive> --output <release-directory> \
@@ -315,20 +317,21 @@ reopening the input path after validation; because TPK1 is canonical those are
 the same bytes without a time-of-check/time-of-use gap. The recovery boot-set
 pair is copied from the bytes that authenticated, not reread from their input
 paths. All output is written below a temporary sibling and moved into place
-only after every artifact and the inventory are complete. A TRL1 inventory is
-small and canonical (its format is documented at the top of
-`TrainReleaseLayout.swift`); its own trailing SHA-256 makes a tampered
+only after every artifact and the inventory are complete. A TRL1 inventory
+(format version 2) is small and canonical (its format is documented at the top
+of `TrainReleaseLayout.swift`); its own trailing SHA-256 makes a tampered
 inventory self-evident, while its whole-object digests bind the larger
 artifacts before validation.
 
 `releasecheck` needs only the release directory plus installation trust: the
-recovery pair authenticates from the layout itself, the recovery image is
-validated byte for byte against that authenticated pair and train, the package
-authenticates as an installable train, and every deterministic artifact must
-reproduce byte for byte from the authenticated extraction: a merely equivalent
-foreign FAT geometry, object order or archive spelling is not the release
-artifact. Foreign objects reject the layout, except `.DS_Store` and
-`._*` metadata names macOS itself adds when a directory is browsed or copied.
+recovery pair authenticates from the layout itself, the recovery volume and
+physical disk images are validated byte for byte against that authenticated
+pair and train, the package authenticates as an installable train, and every
+deterministic artifact must reproduce byte for byte from the authenticated
+extraction: a merely equivalent foreign FAT geometry, GPT layout, object order
+or archive spelling is not the release artifact. Foreign objects reject the
+layout, except `.DS_Store` and `._*` metadata names macOS itself adds when a
+directory is browsed or copied.
 The exact namespace is otherwise fixed, so release automation cannot
 accidentally ship a stale or unrelated file beside the train. Staging one
 input twice produces the same bytes for every artifact and the inventory on
@@ -416,7 +419,8 @@ for the reproducible raw FAT recovery artifact,
 `stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage`
 for the GPT-partitioned physical recovery artifact,
 `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the complete
-self-contained release layout and its canonical inventory codec,
+self-contained release layout carrying both recovery image forms and its
+canonical inventory codec,
 plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact, and
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,

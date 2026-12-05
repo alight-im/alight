@@ -112,9 +112,14 @@ final class PS2Core: Sendable {
         controller: state.controller, port: port, writer: try environment.inputStream(port: port))
       var properties = [String: PropertyValue]()
       for (key, value) in driver.device.nodeProperties { properties[key] = value }
+      let name = switch kind {
+      case .keyboard: "keyboard"
+      case .mouse: "mouse"
+      case .synapticsTouchpad: "touchpad"
+      }
       let node = try context.publish(
         child: NodeDescriptionInput(
-          name: kind == .keyboard ? "keyboard" : "mouse", busLocalAddress: [port.rawValue],
+          name: name, busLocalAddress: [port.rawValue],
           properties: properties)
       ).get()
       state.epochs += 1

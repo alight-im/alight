@@ -20,7 +20,18 @@ hardware that is not HID is translated to HID).
   and report one bit per Keyboard/Keypad usage, so any number of held keys
   is reported; lights are the HID output report. Mice report five buttons,
   16-bit relative X and Y and a wheel; the wheel and five-button packet
-  forms are switched on when the mouse has them.
+  forms are switched on when the mouse has them. Synaptics touchpads are
+  detected before the IntelliMouse forms: their sliced queries read the
+  model, firmware, capabilities, resolution and coordinate range, absolute
+  mode is selected with width reporting, high rate and firmware gestures
+  off, and the six-byte new or old absolute packets become a native HID
+  precision touchpad. Contacts carry pressure, palm width, positions with
+  the sensor's Y axis inverted, the touch hysteresis the firmware expects,
+  the clickpad and wired buttons, and the contact count. Advanced-gesture
+  firmware's half-resolution packets supply the second contact; image
+  sensors use their firmware finger count. A broken packet resynchronizes
+  the decoder, and sleep or a device reset first reports every contact and
+  button up.
 - A device that announces itself again (plugged in, or reset by a brown-out)
   is brought up again; held keys are released and lights put back. When it
   is no longer the same kind, `received` says `.replaced`.
@@ -46,8 +57,9 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: vendor touchpad protocols (such touchpads work as plain
-mice).
+Not implemented: other vendor touchpad protocols (ALPS, Elantech, Cypress
+and their pass-through devices; such touchpads work as plain mice), and the
+Synaptics pass-through pointing stick as a second device.
 
 ## Tests
 

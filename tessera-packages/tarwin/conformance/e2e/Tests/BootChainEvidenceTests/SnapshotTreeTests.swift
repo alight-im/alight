@@ -37,6 +37,11 @@ import Testing
     let script = harness.appendingPathComponent("snapshot-tree.sh")
     try FileManager.default.copyItem(
       at: packageRoot.appendingPathComponent("snapshot-tree.sh"), to: script)
+    // A selective snapshot always carries the harness compile-queue helper,
+    // so the fixture tree holds it at its production relative place.
+    try FileManager.default.copyItem(
+      at: packageRoot.deletingLastPathComponent().appendingPathComponent("swiftq.sh"),
+      to: root.appendingPathComponent("tessera-packages/tarwin/conformance/swiftq.sh"))
     try write("# fixture ledger\n", at: harness.appendingPathComponent("boundaries.tsv"))
     let cleanup: () throws -> Void = {
       try? FileManager.default.removeItem(at: root)

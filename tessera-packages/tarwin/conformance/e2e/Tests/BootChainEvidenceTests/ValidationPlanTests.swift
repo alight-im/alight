@@ -65,6 +65,11 @@ import Testing
         at: packageRoot.appendingPathComponent(name),
         to: harness.appendingPathComponent(name))
     }
+    // toolchain.sh sources the compile-queue helper beside the harness's
+    // parent, exactly where the production tree holds it.
+    try FileManager.default.copyItem(
+      at: packageRoot.deletingLastPathComponent().appendingPathComponent("swiftq.sh"),
+      to: root.appendingPathComponent("tessera-packages/tarwin/conformance/swiftq.sh"))
     // The matrix's owner runner is represented by a script that records its
     // invocation and passes; no machine starts in these tests.
     try write(

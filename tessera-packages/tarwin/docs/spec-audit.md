@@ -1,4 +1,104 @@
 # Tarwin specification audit
+Round 145, first increment, at 17367: fold the Tarwin-affecting landed
+changes of 17333 to 17367. They are 17333 (hosted zoned-block restart
+loopbacks now prove the replay cases end to end: after a completion is lost
+behind durable media state, the replayed sequential write is acknowledged at
+the same write pointer without advancing it twice, and the replayed zone
+action carries the same action byte-exactly before the medium's idempotent
+control state accepts it; section 20), 17335 (the hosted Mach transport's
+send-size admission was corrected: Mach carries no separate inline payload
+length and requires the total message size at its four-byte user-wire
+granularity, so representable payloads are copied exactly but a size whose
+total is not so aligned is refused locally rather than padded or truncated;
+sections 10 and 34), 17337 (`platform-tests.sh` now runs the host unit
+suites of 66 kernel primitive, platform and file-system packages beside the
+existing package-loop evidence; section 34), 17338 (TCP listener promotion
+became owner-memory exact, recorded centrally as NET-114:
+`TcpListener.inputPromoting` takes a nonescaping composition factory for the
+promoted connection, `TcpFastOpenAuthority` carries only issue/valid
+operations over composition-owned key memory, hosted allocation moves to
+`TcpListenerHosted.swift`, a factory refusal leaves an ordinary handshake
+retryable, and Fast Open memory exists before the SYN/ACK so no peer is
+answered into a half-established connection; sections 8 and 21), 17340
+(virtio-vsock transmit ownership became definite like network and balloon
+ownership: endpoint, feature, operation and shape admission happen in the
+device, `.wait` is pre-transfer backpressure, the device retains a validated
+descriptor head and immutable packet snapshot, retries it before younger
+work, publishes nothing while waiting and treats reset as cancellation;
+section 24), 17343 (x64 gained wired IOAPIC interrupt routing: pin admission
+preserves firmware polarity and trigger, direct and remappable redirection
+formats remain distinct, live programming writes the low dword masked before
+the high dword and readback ignores only delivery/remote-IRR state, while
+the QEMU COM1 probe takes masked and unmasked edge delivery through the
+production interrupt-entry frame; sections 18 and 34), 17348 (rv64 processor
+publication gained BO-126's SBI HSM presence admission: exactly one
+base-extension probe ECALL carries the architectural argument order, refusal
+or absence is exact unconsumed evidence, a present answer is admitted
+one-shot, and publication or startup over `.sbiHartStart` without it fails
+before any machine-visible transition; section 6), 17350 (the hosted macOS
+scanout boundary gained a cross-process XPC/IOSurface transport over an
+already authenticated connection: version-1 dictionaries carry frames,
+presentation, mode, removal,
+timing and generation-seed messages, scanout surfaces are bounded nonplanar
+BGRA8, malformed dictionaries are dropped before output or GPU state,
+connection loss discards exactly unacknowledged offered frames, and a stale
+or replayed driver mode returns a generation seed that makes the scanout
+republish past it; sections 22 and 36), 17353 (the virtio and tvgpu driver
+host suites joined `platform-tests.sh`, with tvgpu's MosaicMetal cases
+conditional on Metal; section 34), 17354 (rv64 SBI feature admission now
+treats bit 31 or any higher reserved bit of the specification-version word
+as malformed firmware evidence rather than as a large major version;
+section 5), 17358 (the memory-pressure thread now composes owner-aware
+LZ4-to-zstd recompression batches: an aging epoch starts one bounded quantum
+of at most 32 owner conversions, a full prior quantum continues without
+waiting for another epoch, conversion failure stops the batch rather than
+reselecting the same owner, exact attempt/conversion/failure evidence is
+published, and continuation work neither spins inside one memory-lock hold
+nor is abandoned; section 13), 17360 (the aarch64 written-instruction cache
+primitive gained a QEMU execution probe that writes real A64 code across a
+cache-line boundary, executes stale instructions, republishes exact and
+narrow unaligned ranges through production cache maintenance and rejects
+empty or overflowing ranges before any maintenance; sections 5 and 34),
+17363 (hosted gate calls gained `GateReplyPort`: after a receive-phase
+failure or malformed arrival the kernel's answer may still be owed to the
+send-once right, so the receiving port is retired and reallocated lazily
+rather than allowing a late answer to masquerade as the next call's reply;
+send-phase failure owes no answer and keeps the port; sections 10 and 36),
+and 17364 (machine clock-refresh targets gained the package-boundary service
+recorded centrally as TS-183: sample the exact owed ticket, refresh the
+target CPU's lane and architectural comparator from the already published
+clock, acknowledge only after that repair, leave a missing snapshot
+unacknowledged, report a superseded ticket as explicit uncertainty and mask
+the interrupt-safe form across ticket sampling, publication repair,
+programming and acknowledgment; section 17).
+
+Sequences 17339, 17344, 17346 and 17355 are Tarwin test, documentation or
+harness corrections with no lasting production semantic change in this
+interval: 17339 repairs the loader closure probe fixture build, 17344 is a
+hosted Mach ownership comment correction, and 17346's rv64 probe codegen
+flag was reverted as invalid at 17355. They add no separate implementation
+evidence beyond the loader probe evidence already audited.
+
+Sequences 17334, 17336, 17341, 17342, 17345, 17349, 17351, 17352, 17356,
+17359, 17361, 17362, 17366 and 17367 are KiOS work with no Tarwin
+implementation change in their landed paths. Sequence 17357 is shared
+KwiftDB storage work outside Tarwin. Sequence 17347 is mirror and repository
+metadata automation. Sequence 17365 is this audit system's own previous
+landing. Sequences from 17368 remain unaudited. Run here: nothing; every
+fold is read-only source evidence. No status word changed. No specification
+text changed; the coverage evidence update and the implementation-decision
+repair are recorded in their own files.
+
+Decision-log integrity repaired in this increment: NET-114 and BO-126 are
+copied or adapted from their package rows, and the target-CPU clock-refresh
+service is recorded centrally as TS-183. That service arrived as TS-182 in
+`tarwin-time/decisions.md`, but central TS-182 already names the rendezvous
+decision after the earlier renumbering; the package copy still uses the
+divergent spelling because that path is outside this lane's owned paths.
+The tarwin-time TS numbering collision recorded in round 122 and the
+distinct colliding identifiers AR-045, RC-014, SY-001 and SY-028 still
+require implementer renumbering, now including this fresh TS-182 collision.
+
 Round 144, first increment, at 17332: fold the Tarwin-affecting landed
 changes of 17291 to 17332. They are 17294 (the TRFS namespace and volume
 core now compile with strict memory safety checking beside TRFSBlock,
@@ -7183,6 +7283,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §5 Hardware requirements — Partial
 
+- Folded at 17360 (the changes of 17354 and 17360; read, not run), §5.1 and
+  §5.2. rv64 processor-feature admission now rejects bit 31 or any higher
+  reserved bit in the SBI specification-version word instead of treating that
+  malformed firmware evidence as a large major version. The aarch64
+  written-instruction cache primitive now has one-CPU QEMU execution evidence:
+  the probe executes stale A64 instructions, rewrites a line-crossing body,
+  republishes exact narrow and unaligned byte ranges through the production
+  `armSynchronizeInstructionCache` primitive and rejects empty or overflowing
+  ranges before cache maintenance. This is emulator evidence on one cache
+  implementation, not physical-cache, multiprocessor or complete loader
+  acceptance evidence. No status change.
+
 - Folded at 16204 (the change of 16183; read, not run), §5.2's hosted
   development boundary. The hosted package now declares the macOS 26 floor in
   its manifest and fills entropy through Darwin's non-failing kernel entropy
@@ -7819,6 +7931,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composed entropy fill. Status unchanged.
 
 ### §6 Boot — Partial
+
+- Folded at 17348 (the change of 17348, BO-126; read, not run), §6.7. rv64
+  publication over the SBI HSM `hart_start` transport is now gated on machine
+  presence evidence read at admission. Exactly one base-extension
+  `sbi_probe_extension` ECALL carries the HSM identifier in a0, the probe
+  function in a6 and the base extension in a7; a nonzero error word or a
+  successful zero value is exact failure evidence and consumes nothing because
+  the probe is read-only, while a nonzero presence value is admitted one-shot.
+  Publication or the secondary-startup drive over `.sbiHartStart` without that
+  artifact fails before any machine-visible transition. This closes the
+  mechanism-presence half of BO-125's doorbell composition; it is host-tested
+  composition evidence, not physical SBI firmware or complete CPU bring-up
+  acceptance. No status change.
 
 - Folded at 17235 (the change of 17226; read, not run), §6.5 with §29
   and §34. The hosted `boot.rollback` conformance case drives production
@@ -9500,6 +9625,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §8 The Swift kernel profile — Partial
 
+- Folded at 17338 (the change of 17338, NET-114; read, not run), §8.1.
+  `TcpListener` joins the allocation-free network compile set. Promotion
+  memory is now supplied through a nonescaping composition factory rather
+  than allocated by the listener, Fast Open authority is reduced to
+  issue/valid operations over composition-owned key memory, and the hosted
+  compatibility surface allocates per-connection slabs outside the profile.
+  The checker holds the listener allocation-free for all three targets. The
+  pump/worker owner graph, MPTCP pipe, Ethernet link and endpoint mailboxes
+  remain outside the complete kernel-profile conversion, so the network
+  module as a whole is still not embedded-kernel evidence. No status change.
+
 - Folded at 16204 (the changes of 16162, 16169, 16179, 16187 and 16196; read,
   not run), §8.1. Platform testing now wires the portable kernel-profile
   checks and the remaining subsystem gates rather than leaving them as
@@ -11012,6 +11148,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     this is still Mechanism rather than a running kernel path.
 
 ### §10 System calls — Mechanism
+
+- Folded at 17363 (the changes of 17335 and 17363; read, not run), hosted
+  user-mode evidence. The hosted Mach transport now refuses a send whose
+  total message size is not representable at Mach's four-byte user-wire
+  granularity: because the wire carries no separate inline payload length,
+  padding would become payload rather than transport alignment. Complex port
+  ownership remains exact after the correction. `GateReplyPort` then makes
+  gate reply ownership exact across failure: a receive-phase timeout,
+  interruption, death or malformed arrival retires the receive right because
+  the kernel may still owe it an answer indistinguishable from a later reply;
+  a send-phase failure owes none and keeps the port. This is real macOS
+  transport mechanism evidence, not yet the complete composed Tarwin
+  system-call gate or target acceptance. No status change.
 
 - Folded at 17235 (the change of 17230; read, not run), hosted user-mode
   evidence for HS-004's gate shape. `HostMachTransport` now owns simple
@@ -13355,6 +13504,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   linked-kernel lazy-vector/composition gaps of the section stand.
   Status unchanged.
 ### §13 Virtual memory — Mechanism
+
+- Folded at 17358 (the change of 17358; read, not run), §13.6. The memory-
+  pressure thread now invokes the owner-aware recompression executor rather
+  than only the pool-side maintenance shape. An aging epoch starts one bounded
+  quantum of at most 32 complete LZ4-to-zstd owner conversions; when that
+  quantum fills without exhausting cold candidates, the next pressure step
+  continues the maintenance without waiting for another epoch. Conversion
+  failure stops the batch because owner-aware selection has no cursor past a
+  still-compressed failure, exact attempted/recompressed/failed evidence is
+  returned, footprint changes are republished, and continuation state is held
+  outside the memory lock rather than spinning inside it. Host mechanism and
+  scale evidence only; no linked-kernel pressure loop ran. No status change.
 
 - Folded at 16204 (the changes of 16165 and 16192; read, not run), §13.8 and
   §13.11. `HostedMemoryTagging` joins tarwin-mm's tag rules to the hosted
@@ -16067,6 +16228,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §17 Time and timers — Partial
 
+- Folded at 17364 (the change of 17364, recorded centrally as TS-183; read,
+  not run), §17.2. The target-CPU half of a machine clock refresh is now one
+  package operation. It samples the exact owed ticket, refreshes that CPU's
+  lane and architectural comparator from the already published clock and only
+  then acknowledges the ticket. A missing clock snapshot remains
+  unacknowledged, a ticket superseded during service is explicit uncertainty
+  rather than completion evidence for either generation, and the interrupt-
+  safe form masks across ticket sampling, lane repair, comparator programming
+  and acknowledgment. This removes the three-call composition hole in the
+  rendezvous, but no architectural multi-CPU clock correction ran here. No
+  status change.
+
 - Folded at 16204 (the changes of 16175 and 16179; read, not run), §17.2.
   Scheduler timer wakes preserve the owed deadline for section 12.11 latency
   accounting, while the deep-timekeeping module and instantiation objects are
@@ -16712,6 +16885,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   or "precise". The status stays Partial.
 
 ### §18 Interrupts, exceptions and traps — Partial
+
+- Folded at 17343 (the change of 17343; read, not run), §18.1 and §18.2.
+  x64 wired interrupts now have architectural IOAPIC routing mechanism:
+  firmware pin polarity and trigger are preserved, direct and interrupt-
+  remappable redirection formats remain distinct, the remappable form names
+  its VT-d entry rather than copying vector or destination facts into the
+  IOAPIC dword, and live indirect-register programming writes the low dword
+  masked, then the high dword, then the final low dword so a half-updated
+  route is never unmasked. Readback ignores only the architecturally live
+  delivery and remote-IRR bits; masking and direct EOIs are separately
+  validated. The QEMU COM1 probe uses the direct form because it owns no
+  remapping unit and proves masked non-delivery, later edge delivery through
+  the production interrupt-entry frame, mask-in-handler behavior and a second
+  independent delivery. The probe script is present but not wired into the
+  root platform gate in this interval; no physical IOAPIC or VT-d routing
+  acceptance is claimed. No status change.
 
 - Folded at 16204 (the change of 16203; read, not run), §18.4. The x64 FRED
   integration preserves architectural event evidence independently of later
@@ -19208,6 +19397,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   section's enumeration/composition gaps stand. Status unchanged.
 ### §20 Storage — Partial
 
+- Folded at 17333 (the change of 17333; read, not run), §20.1. The hosted
+  zoned-block loopback now exercises restart replay end to end. After the
+  original epoch's completion is dropped behind durable media state, a
+  replayed sequential write is acknowledged at the same write pointer without
+  advancing it twice and preserves both command identity and payload; a
+  replayed zone action is byte-exact and the medium's idempotent control
+  state accepts it without inventing a repeated operation. This is new host
+  evidence for existing restart machinery, not a production zoned-block
+  semantic change or physical-media evidence. No status change.
+
 - Folded at 16204 (the changes of 16163, 16176, 16190 and 16197; read, not
   run), §20.1 and §20.3. Virtio-block multi-queue establishment reaches the
   MMIO transport; the hosted block driver validates scatter/gather shape,
@@ -19864,6 +20063,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rescans, as ST-078 records. Status unchanged.
 
 ### §21 Networking — Partial
+
+- Folded at 17338 (the change of 17338, NET-114; read, not run), §21.1.
+  Passive TCP promotion is now memory-ownership exact. `inputPromoting`
+  receives a composition factory for the promoted connection; a nil factory
+  commits nothing, so ordinary completion can be retried, while Fast Open
+  promotion memory exists before the SYN/ACK is emitted because the peer
+  cannot otherwise be prevented from completing a connection the listener
+  failed to create. Fast Open cookie authority is owner policy over fixed key
+  memory rather than listener-owned storage, and hosted allocation is confined
+  to `TcpListenerHosted.swift`. These are transport mechanism and profile
+  compile evidence; production TCP/IP acceptance remains open. No status
+  change.
 
 - Folded at 16204 (the changes of 16163 and 16196; read, not run), §21.4 and
   §21.6. Virtio-net MMIO multi-queue establishment uses the specified queue
@@ -21002,6 +21213,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   still absent from the linked kernel, no live packet filter or TCP Fast
   Open exchange ran on a target, and §21 remains Partial.
 ### §22 GPU and accelerator support — Partial
+
+- Folded at 17350 (the change of 17350; read, not run), §22.2 and the hosted
+  display boundary. The macOS scanout path now has a cross-process transport
+  over an already accepted and authenticated XPC connection. Version-1
+  dictionaries carry frame, presentation, mode, removal, timing and
+  generation-seed messages; frame IOSurfaces must be bounded nonplanar BGRA8
+  scanout geometry, malformed dictionaries are dropped before touching output
+  or GPU state, missing or stale generations are discarded so backing drains,
+  and connection loss discards exactly the driver frames still waiting for
+  scanout acknowledgement. When the GPU refuses a mode as stale or replayed,
+  the driver returns its generation seed and the scanout advances a live or
+  replacement output beyond it before republishing the unchanged physical
+  mode. This is hosted user-mode wire mechanism, not native display service,
+  physical scanout or guest graphics acceptance. No status change.
 
 - Folded at 16204 (the change of 16170; read, not run), §22.1. Device-local
   aperture registration, physical Memory object creation, kernel-object minting
@@ -22358,6 +22583,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   remain unproven end to end.
 
 ### §24 The reference virtual machine monitor — Partial
+
+- Folded at 17340 (the change of 17340; read, not run), §24.2 and §24.3.
+  virtio-vsock transmit ownership is now definite. The device validates the
+  packet facts it can judge without connection state — source and destination
+  CID shape, negotiated stream/seqpacket type, operation range and payload or
+  flag shape — while unknown types still produce the mandatory RST reply. A
+  backend `.wait` is pre-transfer backpressure: the device retains the
+  validated descriptor head plus an immutable packet snapshot copied before
+  the first attempt, retries it before younger work, publishes no used entry
+  while waiting and treats reset as cancellation. Only `.completed` transfers
+  ownership exactly once. This is host device-model mechanism; no machine
+  wiring or live guest service uses it yet. No status change.
 
 - Folded at 16161 (the changes of 15948, 16119, 16144 and 16161; read, not
   run), §24.4. tvmm snapshots now include virtio-iommu control state and
@@ -29494,6 +29731,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   status change.
 
 ### §34 Conformance and performance — Gap
+
+- Folded at 17360 (the changes of 17337, 17339, 17343, 17346, 17353, 17355
+  and 17360; read, not run), §34.1. `platform-tests.sh` now runs 28 driver
+  host suites including virtio and tvgpu, 66 kernel primitive/platform/file-
+  system package suites and the existing 17 nested kernel, TRFS-reference,
+  reference-VMM and device-model suites; tvgpu's MosaicMetal cases remain
+  conditional on Metal, while drivers/rtc, drivers/usb and the kmetal-driver
+  packages remain excluded by the macOS-platform-floor conflict. The x64
+  wired-interrupt and aarch64 instruction-cache probes are executable target
+  evidence but are not wired into the root platform gate in this interval.
+  The loader probe fixture build was repaired, and the medium-anywhere rv64
+  codegen flag landed and was reverted inside the interval, leaving no net
+  probe contract change. No accepted §34 suite, physical-machine row or
+  performance gate is claimed. No status change.
 
 - Folded at 16204 (the changes of 16162, 16168, 16169, 16173, 16187, 16189,
   16198 and 16202; read, not run), §34. Platform testing now wires every

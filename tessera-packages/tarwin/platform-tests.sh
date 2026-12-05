@@ -942,9 +942,10 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SchedulingP
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh" riscv64-none-none-eabi
 
 if have_swiftq; then
-    for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
-        run_swiftq swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
-    done
+    # The hosted architecture is host-only support rather than a kernel
+    # package; the kernel sweep below runs each kernel package exactly once.
+    run_swiftq swift test --package-path "$root/tarwin-arch-hosted" \
+        --scratch-path "$out/host-tarwin-arch-hosted"
     # The loader split suites are portable host boot-chain integration rather
     # than macOS-only evidence: they resolve image closures, place their
     # memory and verify the W0 root and install chain on every host the
@@ -1113,18 +1114,20 @@ if have_swiftq; then
             --scratch-path "$out/host-kernel-$kernel_scratch"
     done
 
-    # Kernel sub-package and user-mode VMM unit integration: the split
-    # packages of the kernel primitives (IPC large messages, memory
+    # Kernel sub-package, user-mode driver and VMM unit integration: the
+    # split packages of the kernel primitives (IPC large messages, memory
     # reclamation and virtualization, IPv6 and TCP, probe compilation and
     # verification, scheduler energy, randomness, syscall channel, edge and
     # wait-donation paths, trace debug-image and Perfetto export and the TRFS
-    # external reference) plus the reference VMM and its device models all
-    # carry portable host suites over their production implementations. The
-    # aggregate package tests above do not reach these targets: their own
-    # suites are the host component evidence for the paths the boots exercise.
-    # The kmetal-driver address and fence packages are absent for the same
-    # NativeDriverKit platform-floor conflict as drivers/rtc above.
+    # external reference), the KMetal driver contract, plus the reference VMM
+    # and its device models all carry portable host suites over their
+    # production implementations. The aggregate package tests above do not
+    # reach these targets: their own suites are the host component evidence
+    # for the paths the boots exercise. The kmetal-driver address and fence
+    # packages are absent for the same NativeDriverKit platform-floor
+    # conflict as drivers/rtc above.
     for unit_package in \
+        tarwin-gpu/kmetal-driver \
         tarwin-ipc/large \
         tarwin-mm/reclaim \
         tarwin-mm/virt \
@@ -1522,7 +1525,6 @@ elif [ "$(uname -s)" = Darwin ]; then
     # hosted integration probes rather than product packages.
     for hosted_package in \
         tarboot/tests/SecureElement:secure-element \
-        tarwin-arch-hosted:arch \
         tarwin-block/hosted/tarwin-block-hosted:block \
         tarwin-hv/nested:hv-nested \
         tarwin-loader/hosted/TarwinLoaderHosted:loader \

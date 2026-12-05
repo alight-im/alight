@@ -64,6 +64,8 @@ public enum PS2DeviceKind: Equatable, Sendable {
   /// A mouse and its packet form: plain, with a wheel, or with a wheel and
   /// two more buttons.
   case mouse(wheel: Bool, extraButtons: Bool)
+  /// A Synaptics touchpad in its native absolute mode.
+  case synapticsTouchpad(PS2SynapticsTouchpadInfo)
 }
 
 public enum PS2Limits {
@@ -412,6 +414,141 @@ public final class I8042Controller {
     backlog.append((port, byte ?? 0xff))
   }
 
+  /// A command in the sliced form advanced pointing devices understand:
+  /// scaling 1:1, then four SET_RESOLUTION pairs carrying the command two
+  /// bits at a time, most significant first.
+  private func slicedCommand(_ port: PS2Port, _ value: UInt8) throws(DriverError) {
+    var bytes: [UInt8] = [0xe6]
+    for shift in stride(from: 6, through: 0, by: -2) {
+      bytes += [0xe8, value >> UInt8(shift) & 3]
+    }
+    try send(port, bytes)
+  }
+
+  /// One three-byte touchpad query. A short answer is no answer: the bytes
+  /// cannot be told from input that arrived meanwhile.
+  private func synapticsQuery(_ port: PS2Port, _ query: UInt8) throws(DriverError) -> [UInt8] {
+    try slicedCommand(port, query)
+    let answer = try send(port, [0xe9], expecting: 3)
+    guard answer.count == 3 else { throw .deviceNotResponding }
+    return answer
+  }
+
+  private func synapticsQueryValue(_ port: PS2Port, _ query: UInt8) throws(DriverError) -> UInt32 {
+    let answer = try synapticsQuery(port, query)
+    return UInt32(answer[0]) << 16 | UInt32(answer[1]) << 8 | UInt32(answer[2])
+  }
+
+  /// The identification probe: four plain resolutions of zero, then GET_INFO.
+  /// A Synaptics answers with 0x47 in the middle byte; an ordinary mouse's
+  /// resolution byte is never that.
+  private func synapticsDetected(_ port: PS2Port) throws(DriverError) -> Bool {
+    for _ in 0..<4 { try send(port, [0xe8, 0]) }
+    let answer = try send(port, [0xe9], expecting: 3)
+    return answer.count == 3 && answer[1] == 0x47
+  }
+
+  /// Reads every property the firmware offers, exactly in the order the
+  /// touchpad expects the queries to be made.
+  private func synapticsHardware(_ port: PS2Port) throws(DriverError) -> PS2SynapticsTouchpadInfo {
+    let identity = try synapticsQueryValue(port, 0)
+    guard identity & 0xff00 == 0x4700 else { throw .unsupported("not a Synaptics touchpad") }
+    let model = try synapticsQueryValue(port, 3)
+    let firmware = try synapticsQueryValue(port, 0x0a)
+    let major = Int(identity & 0x0f)
+    let fullVersion = major << 8 | Int(identity >> 16 & 0xff)
+
+    var board: UInt32 = 0
+    var capabilities10: UInt32 = 0
+    if fullVersion >= 0x705 {
+      let modes = try synapticsQuery(port, 1)
+      board = UInt32(modes[0] & 0xfc) << 6 | UInt32(modes[1])
+      if modes[0] & 2 != 0 { capabilities10 = try synapticsQueryValue(port, 0x10) }
+    }
+
+    var capabilities = try synapticsQueryValue(port, 2)
+    // Firmware before 7.5 had the submodel fixed at 0x47. Without the
+    // extended bit every other capability is undefined rather than false.
+    if fullVersion < 0x705, capabilities >> 8 & 0xff != 0x47 {
+      throw .unsupported("touchpad capabilities are not valid")
+    }
+    if capabilities & 1 << 23 == 0 { capabilities = 0 }
+    var extended: UInt32 = 0
+    var extended0c: UInt32 = 0
+    let queries = Int(capabilities >> 20 & 7)
+    if queries >= 1, let value = try? synapticsQueryValue(port, 9) {
+      extended = value
+      if extended >> 12 & 0x0f > 8 { extended &= ~UInt32(0xf000) }
+    }
+    if queries >= 4, let value = try? synapticsQueryValue(port, 0x0c) { extended0c = value }
+
+    var xResolution = 0, yResolution = 0
+    var xMinimum = 0, xMaximum = 0, yMinimum = 0, yMaximum = 0
+    if major >= 4 {
+      if let resolution = try? synapticsQuery(port, 8),
+        resolution[0] != 0, resolution[1] & 0x80 != 0, resolution[2] != 0
+      {
+        xResolution = Int(resolution[0])
+        yResolution = Int(resolution[2])
+      }
+      if queries >= 5, extended0c & 1 << 17 != 0,
+        let maximums = try? synapticsQuery(port, 0x0d)
+      {
+        xMaximum = Int(maximums[0]) << 5 | Int(maximums[1] & 0x0f) << 1
+        yMaximum = Int(maximums[2]) << 5 | Int(maximums[1] & 0xf0) >> 3
+      }
+      if extended0c & 1 << 13 != 0, queries >= 7 || fullVersion == 0x801,
+        let minimums = try? synapticsQuery(port, 0x0f)
+      {
+        xMinimum = Int(minimums[0]) << 5 | Int(minimums[1] & 0x0f) << 1
+        yMinimum = Int(minimums[2]) << 5 | Int(minimums[1] & 0xf0) >> 3
+      }
+    }
+
+    return PS2SynapticsTouchpadInfo(
+      identity: identity, model: model, firmware: firmware, board: board,
+      capabilities: capabilities, extendedCapabilities: extended,
+      capabilities0c: extended0c, capabilities10: capabilities10,
+      xResolution: xResolution, yResolution: yResolution,
+      xMinimum: xMinimum, xMaximum: xMaximum, yMinimum: yMinimum, yMaximum: yMaximum)
+  }
+
+  /// Puts the touchpad in absolute mode at its high rate, with the width
+  /// bits of extended firmware and without firmware tap gestures: contacts
+  /// are the input service's to interpret. Advanced-gesture firmware is
+  /// asked for its second-contact packets with the model-3 command.
+  private func synapticsStart(_ port: PS2Port, _ info: PS2SynapticsTouchpadInfo) throws(DriverError) {
+    var mode: UInt8 = 0x80 | 0x40
+    if info.majorVersion >= 4 { mode |= 0x04 }
+    if info.hasExtendedCapabilities { mode |= 0x01 }
+    try slicedCommand(port, mode)
+    try send(port, [0xf3, 0x14])
+    if info.hasAdvancedGestureMode {
+      try slicedCommand(port, 3)
+      try send(port, [0xf3, 0xc8])
+    }
+  }
+
+  private func synapticsRelativeMode(_ port: PS2Port) throws(DriverError) {
+    try slicedCommand(port, 0)
+    try send(port, [0xf3, 0x14])
+  }
+
+  /// Detects and starts a Synaptics touchpad. Nil is both no touchpad and a
+  /// touchpad whose native mode cannot be started; such a device is then
+  /// served as the relative mouse it still emulates.
+  private func synapticsTouchpad(_ port: PS2Port) throws(DriverError) -> PS2SynapticsTouchpadInfo? {
+    guard try synapticsDetected(port) else { return nil }
+    do throws(DriverError) {
+      let info = try synapticsHardware(port)
+      try synapticsStart(port, info)
+      return info
+    } catch {
+      try? synapticsRelativeMode(port)
+      return nil
+    }
+  }
+
   /// Resets and identifies whatever is on `port` and sets it reporting.
   /// Input already taken from the controller is normally an old device's
   /// and is dropped with it. `preservingInput` is for a wake or resume
@@ -445,20 +582,25 @@ public final class I8042Controller {
       identities[port] = identity.count == 2 ? UInt16(identity[0]) << 8 | UInt16(identity[1]) : 0
     case 0x00, 0x03, 0x04:
       try send(port, [0xf6])
-      // The wheel and five-button forms are unlocked by sample-rate
-      // sequences; the identity then says which form the mouse took.
-      try send(port, [0xf3, 200, 0xf3, 100, 0xf3, 80])
-      var form = try send(port, [0xf2], expecting: 1).first ?? 0
-      if form == 3 {
-        try send(port, [0xf3, 200, 0xf3, 200, 0xf3, 80])
-        form = try send(port, [0xf2], expecting: 1).first ?? 0
+      if let touchpad = try synapticsTouchpad(port) {
+        devices[port] = .synapticsTouchpad(touchpad)
+        identities[port] = touchpad.product
+      } else {
+        // The wheel and five-button forms are unlocked by sample-rate
+        // sequences; the identity then says which form the mouse took.
+        try send(port, [0xf3, 200, 0xf3, 100, 0xf3, 80])
+        var form = try send(port, [0xf2], expecting: 1).first ?? 0
+        if form == 3 {
+          try send(port, [0xf3, 200, 0xf3, 200, 0xf3, 80])
+          form = try send(port, [0xf2], expecting: 1).first ?? 0
+        }
+        guard form == 0 || form == 3 || form == 4 else {
+          throw .unsupported("pointing device speaks no known packet form")
+        }
+        try send(port, [0xf3, 100, 0xe8, 3, 0xe6])
+        devices[port] = .mouse(wheel: form != 0, extraButtons: form == 4)
+        identities[port] = UInt16(form)
       }
-      guard form == 0 || form == 3 || form == 4 else {
-        throw .unsupported("pointing device speaks no known packet form")
-      }
-      try send(port, [0xf3, 100, 0xe8, 3, 0xe6])
-      devices[port] = .mouse(wheel: form != 0, extraButtons: form == 4)
-      identities[port] = UInt16(form)
     default:
       throw .unsupported("unknown device on the keyboard controller")
     }
@@ -571,6 +713,15 @@ public final class I8042Controller {
                 // Asking for the identity stops a mouse reporting.
                 kept = try send(port, [0xf2], expecting: 1).first.map(UInt16.init) == identities[port]
                 if kept { try send(port, [0xf4]) }
+              case .synapticsTouchpad(let information):
+                // Native mode does not change the pass-through identity:
+                // the touchpad is still itself only when every firmware
+                // query answers the same. Restarting the mode is idempotent.
+                if try synapticsDetected(port), (try? synapticsHardware(port)) == information {
+                  kept = true
+                  try synapticsStart(port, information)
+                  try send(port, [0xf4])
+                }
               }
             } catch {
               guard error == .deviceNotResponding else { throw error }

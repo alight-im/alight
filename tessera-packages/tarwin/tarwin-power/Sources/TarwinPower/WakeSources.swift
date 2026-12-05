@@ -174,6 +174,10 @@ public struct WakeSourceSlot {
   /// Intrusive live-registration list used by arming and audit so those
   /// operations do not inspect empty fixed slots.
   fileprivate var activePrevious: Int = -1, activeNext: Int = -1
+  /// Intrusive armed-for-sleep list. Resume and rollback follow only the
+  /// registrations whose platform operations still have to be undone, never
+  /// unrelated live registrations that were disabled or deselected.
+  fileprivate var armedPrevious: Int = -1, armedNext: Int = -1
   /// Intrusive owner hash chain used by process teardown. The chain contains
   /// only live registrations; unrelated empty slots are never visited.
   fileprivate var ownerPrevious: Int = -1, ownerNext: Int = -1
@@ -193,8 +197,9 @@ public struct WakeSourceSlot {
 /// IDs carry a slot generation, so activation, enable/disable and owner
 /// unregister are direct-index operations in interrupt context. Process
 /// teardown, suspend arming and audit follow an intrusive live-registration
-/// list rather than empty capacity. Registration copies patterns inline and
-/// no operation allocates.
+/// list rather than empty capacity, while resume disarm and rollback follow
+/// an intrusive armed list rather than live registrations that never armed.
+/// Registration copies patterns inline and no operation allocates.
 public struct WakeSourceRegistry: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<WakeSourceSlot>
   private let ownerBuckets: UnsafeMutableBufferPointer<Int>
@@ -202,6 +207,7 @@ public struct WakeSourceRegistry: ~Copyable {
   private let stride: UInt64
   private var freeHead: Int = -1
   private var activeHead: Int = -1, activeTail: Int = -1
+  private var armedHead: Int = -1, armedTail: Int = -1
   public private(set) var count: Int = 0
   public var limit: Int { slots.count }
 
@@ -225,6 +231,7 @@ public struct WakeSourceRegistry: ~Copyable {
     for i in 0..<slots.count {
       guard slots[i].generation == 0, slots[i].nextFree == 0, slots[i].source == nil,
         slots[i].activePrevious == -1, slots[i].activeNext == -1,
+        slots[i].armedPrevious == -1, slots[i].armedNext == -1,
         slots[i].ownerPrevious == -1, slots[i].ownerNext == -1,
         slots[i].devicePrevious == -1, slots[i].deviceNext == -1,
         slots[i].armedToken == 0, !slots[i].dropAfterDisarm
@@ -287,6 +294,34 @@ public struct WakeSourceRegistry: ~Copyable {
     }
     slots[slot].activePrevious = -1
     slots[slot].activeNext = -1
+  }
+
+  private mutating func linkArmed(_ slot: Int) {
+    slots[slot].armedPrevious = armedTail
+    slots[slot].armedNext = -1
+    if armedTail >= 0 {
+      slots[armedTail].armedNext = slot
+    } else {
+      armedHead = slot
+    }
+    armedTail = slot
+  }
+
+  private mutating func unlinkArmed(_ slot: Int) {
+    let previous = slots[slot].armedPrevious
+    let next = slots[slot].armedNext
+    if previous >= 0 {
+      slots[previous].armedNext = next
+    } else {
+      armedHead = next
+    }
+    if next >= 0 {
+      slots[next].armedPrevious = previous
+    } else {
+      armedTail = previous
+    }
+    slots[slot].armedPrevious = -1
+    slots[slot].armedNext = -1
   }
 
   private func ownerBucket(_ owner: UInt64) -> Int {
@@ -559,6 +594,7 @@ public struct WakeSourceRegistry: ~Copyable {
       guard source.arms else { continue }
       if arm(source, token) {
         slots[current].armedToken = token
+        linkArmed(current)
         scratch[armed] = source.id
         armed += 1
       } else {
@@ -573,6 +609,7 @@ public struct WakeSourceRegistry: ~Copyable {
         else { continue }
         disarm(source, token)
         slots[rollback].armedToken = 0
+        unlinkArmed(rollback)
       }
       return false
     }
@@ -580,21 +617,25 @@ public struct WakeSourceRegistry: ~Copyable {
   }
 
   /// Disarm exactly the registrations still marked for this suspend token.
-  /// A false platform result leaves that registration marked so the serialized
-  /// recovery path retries it rather than losing track of armed hardware; a
-  /// successful disarm also completes any process teardown deferred while the
-  /// machine was suspended. Registration order is not a power dependency and
-  /// the operations are independent, so no scratch storage is needed here.
+  /// A false platform result leaves that registration marked and linked so
+  /// the serialized recovery path retries it rather than losing track of
+  /// armed hardware; a successful disarm also completes any process teardown
+  /// deferred while the machine was suspended. The intrusive armed list keeps
+  /// resume proportional to the platform operations still owed rather than to
+  /// unrelated live registrations that were never armed. Registration order
+  /// is not a power dependency and the operations are independent, so no
+  /// scratch storage is needed here.
   public mutating func disarmForSleep(
     token: UInt64, disarm: (WakeSource, UInt64) -> Bool
   ) -> Bool {
     var complete = true
-    var slot = activeHead
+    var slot = armedHead
     while slot >= 0 {
       let current = slot
-      let next = slots[current].activeNext
+      let next = slots[current].armedNext
       if slots[current].armedToken == token, let source = slots[current].source {
         if disarm(source, token) {
+          unlinkArmed(current)
           slots[current].armedToken = 0
           if slots[current].dropAfterDisarm {
             retireSlot(current)
