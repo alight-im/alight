@@ -610,7 +610,9 @@ nice -n 10 swift test -j 2 --filter 'TarwinIPCTests\.ServiceWaiterTests'
 `check-embedded.sh` compiles the package and the kernel modules it depends on
 as freestanding Embedded Swift with allocation disabled, for AArch64, x86-64
 and RV64. A change that type-checks on the host but cannot enter the kernel
-image fails there.
+image fails there. `large/check-embedded.sh` does the same for
+`TarwinIPCLarge` and the memory-manager kernel modules it joins, so the
+copy-on-write composition is held to the freestanding boundary as well.
 
 ## Benchmarks
 

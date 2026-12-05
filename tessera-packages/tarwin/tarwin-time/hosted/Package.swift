@@ -12,6 +12,7 @@ let package = Package(
   products: [.library(name: "TarwinTimeHosted", targets: ["TarwinTimeHosted"])],
   dependencies: [
     .package(path: ".."),
+    .package(path: "../deep"),
     .package(path: "../../tarwin-arch-hosted"),
     // Tests only: the kernel's timer objects, slept through here.
     .package(path: "../../tarwin-ipc"),
@@ -23,6 +24,7 @@ let package = Package(
       name: "TarwinTimeHosted",
       dependencies: [
         .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinTimeDeep", package: "deep"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
       ]),
     .testTarget(

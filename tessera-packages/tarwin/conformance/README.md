@@ -344,7 +344,11 @@ the separate Arm, x64 and RV64 debug kernels. Each boots, submits both operation
 fixed mailbox and private monitor serial relay, consumes the two receipts separately and
 returns to its own kernel. After the render receipt, Mosaic pins the guest frame during its
 copy to a separate offscreen backbuffer. The release receipt comes from that copy's completion;
-the Mac verifies every pixel of both textures. Requires the compositor from I/O v5 (main 3628).
+the Mac verifies every pixel of both textures. The script captures each target's relay
+transcript and requires positive evidence rather than exit status alone: the pixel-exact
+pass line of both operations and the guest-relay device line must be present, and no line
+may report the run NOT VERIFIED, so a boot that exits zero without relaying both passes
+fails exactly as a refused run does. Requires the compositor from I/O v5 (main 3628).
 The relay supplies a test clock sample and a prebound grant; it does not establish production
 transport, a display latch, a host picker, signed W1 boot or W4/W11 acceptance.
 

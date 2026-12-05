@@ -19,6 +19,84 @@ private func octal(_ b: ArraySlice<UInt8>) throws -> UInt64 {
   return digits.reduce(0) { $0 * 8 + UInt64($1 - 48) }
 }
 
+/// The 12-byte size field of one header. When the first byte's high bit is
+/// set the field is base-256 binary big-endian (the encoding writers use for
+/// sizes the eleven octal digits cannot carry); the first byte is then the
+/// positive marker exactly, because no size a u64 can hold uses the value
+/// bits below it, and a negative size is damage.
+private func fieldSize(_ b: ArraySlice<UInt8>) throws -> UInt64 {
+  guard let first = b.first else { throw VolumeError.invalidMedia }
+  if first & 0x80 == 0 { return try octal(b) }
+  guard first == 0x80 else { throw VolumeError.invalidMedia }
+  var value: UInt64 = 0
+  for byte in b.dropFirst() {
+    guard value <= UInt64.max >> 8 else { throw VolumeError.invalidMedia }
+    value = value << 8 | UInt64(byte)
+  }
+  return value
+}
+
+/// One record of a PAX extended header's payload: `<len> <key>=<value>\n`
+/// where len is the decimal length of the whole record, itself included.
+/// The keys this server honors are path, linkpath and size; keywords the
+/// volume does not model (times, ownership, vendor metadata) are ignored as
+/// the standard requires, except GNU.sparse, which changes how the file's
+/// bytes are laid out and so cannot be served truthfully.
+private func paxRecords(
+  _ payload: [UInt8]
+) throws -> (path: [UInt8]?, linkpath: [UInt8]?, size: UInt64?) {
+  var path: [UInt8]?, linkpath: [UInt8]?, size: UInt64?
+  var at = 0
+  while at < payload.count {
+    var length = 0, digits = 0
+    while at + digits < payload.count, (48...57).contains(payload[at + digits]) {
+      // More digits than a bounded payload can ever use is damage, never
+      // arithmetic: unchecked decimal accumulation could overflow first.
+      guard digits < 9 else { throw VolumeError.invalidMedia }
+      length = length * 10 + Int(payload[at + digits] - 48)
+      digits += 1
+    }
+    guard digits > 0, at + digits < payload.count, payload[at + digits] == 32,
+      length >= digits + 3, length <= payload.count - at
+    else { throw VolumeError.invalidMedia }
+    let record = payload[(at + digits + 1)..<(at + length - 1)]
+    guard payload[at + length - 1] == 10, let equal = record.firstIndex(of: 61),
+      equal > record.startIndex
+    else { throw VolumeError.invalidMedia }
+    let key = Array(record[..<equal]), value = Array(record[(equal + 1)...])
+    if key.starts(with: Array("GNU.sparse".utf8)) { throw VolumeError.invalidMedia }
+    switch key {
+    case Array("path".utf8):
+      guard path == nil else { throw VolumeError.invalidMedia }
+      path = value
+    case Array("linkpath".utf8):
+      guard linkpath == nil else { throw VolumeError.invalidMedia }
+      linkpath = value
+    case Array("size".utf8):
+      guard size == nil, !value.isEmpty, value.allSatisfy({ (48...57).contains($0) })
+      else { throw VolumeError.invalidMedia }
+      var parsed: UInt64 = 0
+      for digit in value {
+        guard parsed <= (UInt64.max - 9) / 10 else { throw VolumeError.invalidMedia }
+        parsed = parsed * 10 + UInt64(digit - 48)
+      }
+      size = parsed
+    default:
+      break
+    }
+    at += length
+  }
+  return (path, linkpath, size)
+}
+
+/// The NUL-terminated long name or link target of a GNU `L` or `K` entry.
+private func gnuString(_ payload: [UInt8]) throws -> [UInt8] {
+  guard let nul = payload.firstIndex(of: 0), nul > payload.startIndex,
+    payload[(nul + 1)...].allSatisfy({ $0 == 0 })
+  else { throw VolumeError.invalidMedia }
+  return Array(payload[..<nul])
+}
+
 private func text(_ field: ArraySlice<UInt8>) throws -> [UInt8] {
   let bytes = field.prefix { $0 != 0 }
   guard field.dropFirst(bytes.count).allSatisfy({ $0 == 0 }) else { throw VolumeError.invalidMedia }
@@ -52,10 +130,13 @@ private func hardLinkPath(_ input: [UInt8]) throws -> [UInt8] {
   return out
 }
 
-/// Read-only uncompressed POSIX ustar files, directories and links. Build
-/// the whole namespace, including hard-link aliases, before admitting the
-/// mount. Never extract to a host path; reads address only offsets in the
-/// same immutable media snapshot.
+/// Read-only uncompressed POSIX ustar files, directories and links, with
+/// the PAX extended-header (`x` per-file and consumed `g` global entries)
+/// and GNU long-name/long-link (`L`/`K`) extensions real writers emit for
+/// names, link targets and sizes the fixed header fields cannot carry, and
+/// base-256 binary sizes. Build the whole namespace, including hard-link
+/// aliases, before admitting the mount. Never extract to a host path;
+/// reads address only offsets in the same immutable media snapshot.
 public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
   public let root: UInt64 = 1
   public static var maxNameBytes: UInt32 { 255 }
@@ -79,6 +160,10 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
     var explicit = Set<UInt64>()
     var offset: UInt64 = 0
     var headers = 0
+    // Per-file overrides carried by extension entries (`x` PAX records and
+    // the GNU `L`/`K` long strings) that precede the header they describe.
+    var paxPath: [UInt8]?, paxLink: [UInt8]?, paxSize: UInt64?
+    var gnuName: [UInt8]?, gnuLink: [UInt8]?
     while true {
       let b = try read(offset, 512)
       offset += 512
@@ -94,7 +179,7 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
       guard headers <= 65536 else { throw VolumeError.tooLarge }
       let type = b[156]
       guard b[257..<265].elementsEqual([117, 115, 116, 97, 114, 0, 48, 48]),
-        [0, 48, 49, 50, 53].contains(type)
+        [0, 48, 49, 50, 53, 76, 75, 103, 120].contains(type)
       else { throw VolumeError.invalidMedia }
       var linkTarget: [UInt8]?
       var hardTarget: [UInt8]?
@@ -108,17 +193,69 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
       var sum: UInt64 = 8 * 32
       for i in b.indices where !(148..<156).contains(i) { sum += UInt64(b[i]) }
       guard try octal(b[148..<156]) == sum else { throw VolumeError.invalidMedia }
-      let size = try octal(b[124..<136])
-      let directory = type == 53
+      let size = try fieldSize(b[124..<136])
+      // The bound precedes the rounding: a size near the top of u64 would
+      // overflow the padding arithmetic before any media bound could reject
+      // it.
+      guard size <= length - offset else { throw VolumeError.invalidMedia }
       let padded = (size + 511) & ~511
-      guard !(directory || type == 49 || type == 50) || size == 0, padded <= length - offset else {
-        throw VolumeError.invalidMedia
+      guard padded <= length - offset else { throw VolumeError.invalidMedia }
+      if type == 120 || type == 103 || type == 76 || type == 75 {
+        // An extension entry carries no namespace member of its own. Its
+        // payload is bounded like every other metadata read: a path cannot
+        // exceed the namespace's own limits, so a larger extension is damage.
+        guard size <= 1 << 20 else { throw VolumeError.invalidMedia }
+        let payload = size == 0 ? [] : try read(offset, Int(size))
+        offset += padded
+        switch type {
+        case 120:
+          let records = try paxRecords(payload)
+          if let value = records.path {
+            guard paxPath == nil else { throw VolumeError.invalidMedia }
+            paxPath = value
+          }
+          if let value = records.linkpath {
+            guard paxLink == nil else { throw VolumeError.invalidMedia }
+            paxLink = value
+          }
+          if let value = records.size {
+            guard paxSize == nil else { throw VolumeError.invalidMedia }
+            paxSize = value
+          }
+        case 103:
+          // A global extended header names nothing a read-only volume
+          // models; it is consumed so the entries after it line up.
+          break
+        case 76:
+          guard gnuName == nil else { throw VolumeError.invalidMedia }
+          gnuName = try gnuString(payload)
+        default:
+          guard gnuLink == nil else { throw VolumeError.invalidMedia }
+          gnuLink = try gnuString(payload)
+        }
+        continue
       }
+      let effectiveSize = paxSize ?? size
+      guard effectiveSize <= length - offset else { throw VolumeError.invalidMedia }
+      let effectivePadded = (effectiveSize + 511) & ~511
+      if type == 50, let target = paxLink ?? gnuLink { linkTarget = target }
+      if type == 49, let target = paxLink ?? gnuLink { hardTarget = target }
+      defer {
+        paxPath = nil
+        paxLink = nil
+        paxSize = nil
+        gnuName = nil
+        gnuLink = nil
+      }
+      let directory = type == 53
+      guard !(directory || type == 49 || type == 50) || effectiveSize == 0,
+        effectivePadded <= length - offset
+      else { throw VolumeError.invalidMedia }
       if type == 49 { hardTarget = try hardLinkPath(hardTarget ?? []) }
       let prefix = try text(b[345..<500])
       let leaf = try text(b[0..<100])
       guard !leaf.isEmpty else { throw VolumeError.invalidName }
-      var path = prefix.isEmpty ? leaf : prefix + [47] + leaf
+      var path = paxPath ?? gnuName ?? (prefix.isEmpty ? leaf : prefix + [47] + leaf)
       if directory && path.last == 47 { path.removeLast() }
       if path == [46], directory {
         guard explicit.insert(1).inserted else { throw VolumeError.invalidMedia }
@@ -150,7 +287,7 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
           let hard = end && type == 49
           nodes.append(
             ArchiveNode(
-              id: id, name: name, size: dir || link || hard ? 0 : Int(size), directory: dir,
+              id: id, name: name, size: dir || link || hard ? 0 : Int(effectiveSize), directory: dir,
               data: dir || link || hard ? 0 : offset, target: link ? linkTarget : nil)
           )
           children[key] = id
@@ -163,7 +300,7 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
         }
         parent = id
       }
-      offset += padded
+      offset += effectivePadded
     }
     // Hard links are aliases inside the archive namespace. Resolve them only
     // after the whole namespace exists: the target may precede or follow the
