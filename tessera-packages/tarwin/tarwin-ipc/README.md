@@ -42,6 +42,17 @@ response output or at the head of its end of the channel. A kernel implements
 has a complete one. `Service.reply` for a transaction the direct table does
 not hold goes through `BlockingChannelCall.replyQueued`.
 
+The call's operand validation is one rule in both forms and in the ring
+parameter block (section 10.5 carries the same system call):
+`ChannelCallParameters.operandsAreIndexable` (`PortSubmissions.swift`)
+bounds the response capacities to what kernel storage indexes and requires
+a nonempty handle array's address to be eight-aligned, because the kernel
+reads and writes handle arrays as words. An empty array performs no access,
+so its address is never examined. A misaligned array is malformed input:
+the system call refuses it with `InvalidArgument` before any user memory is
+captured and a ring record completes with it; nothing is sent and no
+completion is owed.
+
 The scheduler is reached only through the three protocols in
 `Sources/TarwinIPCChannels/DirectSwitch.swift`. `SchedulerBridge.swift`
 conforms `TarwinSched.BootstrapCPU` to them; the tests also run the same code

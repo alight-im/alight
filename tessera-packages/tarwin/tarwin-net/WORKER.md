@@ -433,13 +433,25 @@ kernel-profile list plus its forms:
    Open SYN payload and segmentation-superframe payload). It never grows;
    a request beyond it is a sizing proof failure, and the hosted growing
    `TcpSegmentScratch` wrapper is retired.
-6. The multipath plane has growing queues of its own — `mpMappings`
+6. ~~The multipath plane has growing queues of its own — `mpMappings`
    (MpMappingQueue) and `mpEvents` (MpSubflowEventQueue) — which need the
-   same slab treatment: mapping records are bounded by the data in flight
-   (one per emitted mapping, and mappings once bound never change), event
-   records drain every pass, so both cap cleanly; their exact caps are
-   fixed when their step is written, the same way the flight cap was.
-   Slab layout grows these sections in the same NET-104 shape.
+   same slab treatment~~ LANDED (NET-110): `MpMappingSlab` holds the
+   subflow's bound mappings over words fixed at creation at the layout's
+   `mappingRecords` (128, one per first-transmission flight record —
+   acknowledgments free mappings with the flights they rode, so a full
+   ring is the same backpressure a full flight ring is, and first
+   transmissions probe it before committing sequence space). A session
+   scheduler that cannot assign a chunk holds it, exactly the
+   backpressure the owner-supplied layout means. `MpSubflowEventSlab`
+   holds the subflow's reports for its session over words fixed at
+   creation at the layout's `mpEventCapacity`, sized to several undrained
+   input passes; composition drains after every pass, so a full ring
+   means the session has stopped reading a subflow it must treat as
+   failed, and the refused fact is dropped. `TcpConnectionLayout` grows
+   the `mappingWords` and `eventWords` sections in the same NET-104
+   shape. The growing `MpMappingQueue`/`MpSubflowEventQueue` wrappers no
+   longer reach the connection; deleting them is part of the later
+   LegacyArrayForms retirement.
 6. Array-form emission/input adapters in LegacyArrayForms stay hosted —
    the kernel profile speaks `TcpEmission`/`TcpArrival` directly, which
    the file already does internally.

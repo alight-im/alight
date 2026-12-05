@@ -87,7 +87,7 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     #expect(layout.deviceTreeReservedBytes - 100 < page)
     let tables = try #require(layout.architectureTableOffset)
     #expect(tables == layout.deviceTreeOffset + layout.deviceTreeReservedBytes)
-    #expect(layout.bytes == tables + 6 * page)
+    #expect(layout.bytes == tables + stagedX64IdentityTablePages * page)
     #expect(layout.pages * page == layout.bytes)
   }
 
@@ -104,5 +104,68 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     #expect(layout.firmwareStandinOffset == nil)
     #expect(layout.deviceTreeOffset == layout.bootSetOffset + page)
     #expect(layout.architectureTableOffset == nil)
+  }
+
+  /// The x64 transition map is exact: entered bytes translate to themselves,
+  /// while memory outside them has no translation even when a coarse 2 MiB
+  /// page would have rounded it in. A fully covered aligned 2 MiB run still
+  /// uses one large page.
+  @Test func x64IdentityTablesMapOnlyTheEnteredExtents() throws {
+    let tableBase: UInt64 = 0x40_0000
+    let handoff: Range<UInt64> = 0x10_0000..<0x10_3000
+    let kernel: Range<UInt64> = 0x20_0000..<0x40_0000
+    let tables = try #require(
+      StagedX64IdentityTables(tableBase: tableBase, handoff: handoff, kernel: kernel))
+    let addressMask: UInt64 = 0x000f_ffff_ffff_f000
+
+    func entry(at physical: UInt64, index: UInt64) -> UInt64 {
+      let at = Int(physical - tableBase + index * 8)
+      var value: UInt64 = 0
+      for byte in 0..<8 { value |= UInt64(tables.bytes[at + byte]) << (byte * 8) }
+      return value
+    }
+    func translate(_ address: UInt64) -> UInt64? {
+      let root = entry(at: tableBase, index: address >> 39 & 511)
+      guard root & 1 != 0 else { return nil }
+      let pointers = entry(at: root & addressMask, index: address >> 30 & 511)
+      guard pointers & 1 != 0 else { return nil }
+      let directory = entry(at: pointers & addressMask, index: address >> 21 & 511)
+      guard directory & 1 != 0 else { return nil }
+      if directory & 0x80 != 0 {
+        return (directory & 0x000f_ffff_ffe0_0000) + (address & 0x1f_ffff)
+      }
+      let small = entry(at: directory & addressMask, index: address >> 12 & 511)
+      guard small & 1 != 0 else { return nil }
+      return (small & addressMask) + (address & 0xfff)
+    }
+
+    #expect(translate(handoff.lowerBound) == handoff.lowerBound)
+    #expect(translate(handoff.upperBound - 1) == handoff.upperBound - 1)
+    #expect(translate(handoff.upperBound) == nil)
+    #expect(translate(handoff.upperBound + 4096) == nil)
+    #expect(translate(kernel.lowerBound) == kernel.lowerBound)
+    #expect(translate(kernel.upperBound - 1) == kernel.upperBound - 1)
+    #expect(translate(kernel.upperBound) == nil)
+  }
+
+  /// Two disjoint extents can each cross a 2 MiB boundary without covering a
+  /// whole aligned block. The reserved table extent still covers the four
+  /// edge page tables their exact small-page map needs.
+  @Test func x64IdentityTablesCoverTheWorstEdgeTableShape() throws {
+    let first: Range<UInt64> = 0x10_0000..<0x38_0000
+    let second: Range<UInt64> = 0x4010_0000..<0x4038_0000
+    let tables = try #require(
+      StagedX64IdentityTables(tableBase: 0x40_0000, handoff: first, kernel: second))
+
+    func hasPresentEntry(page: UInt64) -> Bool {
+      let at = Int(page * 4096)
+      for index in 0..<512 {
+        var value: UInt64 = 0
+        for byte in 0..<8 { value |= UInt64(tables.bytes[at + index * 8 + byte]) << (byte * 8) }
+        if value & 1 != 0 { return true }
+      }
+      return false
+    }
+    #expect((6..<10).allSatisfy { hasPresentEntry(page: UInt64($0)) })
   }
 }

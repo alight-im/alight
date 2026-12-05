@@ -6,7 +6,8 @@ import PackageDescription
 // volumes and protected state (`tarwin-update`, `tarwin-boot`, `trfs`) and the
 // previous kernel's panic record (`tarwin-trace`). It is a package of its own
 // so that `TarwinPanic` keeps depending on nothing but `kcore` (decisions
-// PN-001, PN-044, PN-052).
+// PN-001, PN-044, PN-052); exact panic-evidence reading comes from the
+// sibling record composition.
 let package = Package(
   name: "TarwinPanicRecovery",
   platforms: [.macOS("26.0")],
@@ -17,6 +18,7 @@ let package = Package(
   ],
   dependencies: [
     .package(name: "TarwinPanic", path: ".."),
+    .package(name: "TarwinPanicRecord", path: "../record"),
     .package(path: "../../tarwin-boot"),
     .package(path: "../../tarwin-trace"),
     .package(path: "../../tarwin-update"),
@@ -27,6 +29,7 @@ let package = Package(
       name: "TarwinPanicRecovery",
       dependencies: [
         .product(name: "TarwinPanic", package: "TarwinPanic"),
+        .product(name: "TarwinPanicRecord", package: "TarwinPanicRecord"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),

@@ -129,17 +129,5 @@ public struct PanicRecordTails: Equatable, Sendable {
 /// tails to read. The two tails are the record's last two sections, so they
 /// are found from the per-CPU sections' stated lengths, one step per CPU.
 public func panicRecordTails(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> PanicRecordTails? {
-  let length = panicSize(capacity, get)
-  guard length != 0 else { return nil }
-  var at = PanicLayout.header + PanicLayout.causeRecordBytes
-  while at < length, get(at) != 3 {
-    guard let payload = panicTLVLength(length, at: at, get) else { return nil }
-    at += 5 + payload
-  }
-  guard at < length, let log = panicTLVLength(length, at: at, get) else { return nil }
-  let trace = at + 5 + log
-  guard trace < length, get(trace) == 4, let traceBytes = panicTLVLength(length, at: trace, get)
-  else { return nil }
-  return PanicRecordTails(
-    logOffset: at + 5, logBytes: log, traceOffset: trace + 5, traceBytes: traceBytes)
+  validatePanicRecord(capacity, get)?.tails
 }
