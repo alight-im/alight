@@ -1675,9 +1675,12 @@ final class RecoveryMediaTests: XCTestCase {
     process.standardOutput = pipe
     process.standardError = pipe
     try process.run()
+    // Drain the pipe while the child runs so a verbose failure cannot
+    // deadlock against a full pipe buffer; EOF arrives when the child exits.
+    let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
     guard process.terminationStatus == 0 else {
-      let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+      let output = String(decoding: outputData, as: UTF8.self)
       XCTFail("\(tool) \(arguments) failed with \(process.terminationStatus): \(output)")
       throw FixtureFailure.invalid
     }

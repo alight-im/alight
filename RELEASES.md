@@ -339,9 +339,13 @@ caches are split by purpose and keyed by architecture, a content fingerprint
 of the compiler, linker, Swift runtime modules, clang resources and system
 package inventory, and a fingerprint of the package's local dependency
 closure. Because `swift:` image tags are mutable even when their version text
-is not, the content fingerprint is the toolchain input. Restore prefers the
-newest generation for exactly that input and then any generation for the same
-package and toolchain.
+is not, the content fingerprint is the toolchain input. Toolchain symlinks
+contribute their target text plus the content of a live readable target, so a
+dangling or looping link cannot break the probe merely by being dereferenced.
+If the probe still cannot prove the fingerprint, the leg compiles cold with
+caching disabled: the cache is an optimisation, never the revision's verdict.
+When the probe succeeds, restore prefers the newest generation for exactly
+that input and then any generation for the same package and toolchain.
 An unchanged input does not save a duplicate generation. When a package has
 external dependency resolution that its own `Package.resolved` does not pin,
 or a manifest interpolates a local dependency path the static graph cannot

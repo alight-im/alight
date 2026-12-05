@@ -96,9 +96,14 @@ Files at the top:
   fingerprint of the compiler, linker, Swift runtime modules, clang resources
   and system package inventory, and a fingerprint of the package's local
   dependency closure. The content fingerprint rather than the mutable `swift:`
-  image tag is the toolchain input. An unchanged input reuses its newest
-  generation without saving a duplicate; a changed input may seed from the
-  newest generation for the same package and toolchain.
+  image tag is the toolchain input. Toolchain symlinks contribute their target
+  text plus the content of a live readable target, so a dangling or looping
+  link cannot break the probe merely by being dereferenced. If the probe still
+  cannot prove the fingerprint, the leg compiles cold with caching disabled:
+  the cache is an optimisation, never the revision's verdict. When the probe
+  succeeds, an unchanged input reuses its newest generation without saving a
+  duplicate; a changed input may seed from the newest generation for the same
+  package and toolchain.
   When external dependency resolution is not pinned in the checkout, or a
   manifest interpolates a local dependency path the static graph cannot
   fingerprint,
