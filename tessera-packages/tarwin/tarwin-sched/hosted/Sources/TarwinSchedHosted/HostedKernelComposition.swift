@@ -53,6 +53,16 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// rule while virtual CPUs are running.
   private let storage: PinnedKernelSchedulerStorage
 
+  /// The entry address secondary CPUs are started at. It names the
+  /// composition's pinned kernel memory, as the trampoline's physical
+  /// address names kernel memory on hardware: the value only has to be
+  /// aligned, unique and stable for the kernel's lifetime, which the
+  /// pinned storage's base is.
+  public let secondaryEntryAddress: UInt64
+
+  /// The rendezvous arriving secondaries write themselves into.
+  private let rendezvous: SecondaryBootRendezvous
+
   /// Compose the hosted machine's scheduler. Nil when the machine and its
   /// scheduler tables disagree, the feature and efficiency vectors do not
   /// have exactly one entry per CPU, the owner's clocks cannot read the
@@ -88,45 +98,70 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
         machine: { cpu in Platform.machine(on: cpu) })
     }
     guard let scheduler = composed else { return nil }
+
+    // Declare the kernel entry firmware sends started CPUs to before any
+    // start can be requested, exactly as the trampoline is in place before
+    // the first `CPU_ON` on hardware. The entry's first kernel code is the
+    // CPU's own rendezvous write (section 6.7); only then does the CPU
+    // become the scheduler's idle context. The closure intentionally
+    // retains the pinned storage, so it cannot be released under a running
+    // CPU, and it does not retain the composition: the machine's entry
+    // table keeps it for the machine's lifetime either way.
+    guard let base = storage.bytes.baseAddress else { return nil }
+    let entry = UInt64(UInt(bitPattern: base))
+    let rendezvous = SecondaryBootRendezvous(cpuCount: machine.cpuCount)
+    guard machine.declareSecondaryEntry(at: entry, { context in
+      _ = storage
+      rendezvous.arrive(cpu: Int(truncatingIfNeeded: context))
+      scheduler.idle()
+    })
+    else { return nil }
+
     self.scheduler = scheduler
     self.threadsPerCPU = threadsPerCPU
     self.timerSlotsPerCPU = timerSlotsPerCPU
     self.waitEdges = waitEdges
     self.storage = storage
+    self.secondaryEntryAddress = entry
+    self.rendezvous = rendezvous
   }
 
-  /// Start one virtual CPU entering the scheduler's idle context. The CPU
-  /// starts with interrupts masked, exactly as the hosted machine's section
-  /// 6.6 entry state requires. The returned thread handle is evidence that
-  /// the CPU is already online; its body never returns while the kernel is
-  /// running. The closure intentionally retains the pinned storage, so it
-  /// cannot be released under a running CPU.
+  /// Start every secondary processor through the machine's start firmware
+  /// (Tarwin.md section 6.7). Each start is one asynchronous firmware call:
+  /// it returns once firmware has accepted it, and the CPU arrives at the
+  /// entry some time later, in parallel with the others and with the boot
+  /// CPU. Nothing here waits for an arrival — boot learns of arrivals from
+  /// the rendezvous through `awaitSecondaryArrivals`, never from the start
+  /// calls, exactly as on hardware. The boot processor is not started here
+  /// because it is already the kernel entry context; it composes boot state
+  /// and then enters `scheduler.idle()` itself.
+  ///
+  /// Must run on a CPU of the machine, as the firmware call must; a caller
+  /// executing for no CPU reads firmware's own refusal in the answers
+  /// rather than a composed one. The answers are exact per-CPU evidence in
+  /// CPU order: a CPU firmware refused or failed is boot's evidence for
+  /// continuing without it, and the others are started regardless.
   @discardableResult
-  public func startCPU(_ cpu: Int) -> HostedCPUThread? {
-    guard cpu >= 0, cpu < scheduler.cpuCount else { return nil }
-    let scheduler = self.scheduler
-    let storage = self.storage
-    return Owner.machine.start(cpu: cpu) {
-      _ = storage
-      scheduler.idle()
-    }
-  }
-
-  /// Start every secondary processor. The boot processor is not started
-  /// here because it is already the kernel entry context; it composes boot
-  /// state and then enters `scheduler.idle()` itself. An empty result is
-  /// success on a uniprocessor. Nil is a boot-fatal CPU-start failure; a
-  /// CPU already started by the same boot attempt remains in the scheduler
-  /// idle loop and the machine owner treats the failed boot as terminal.
-  @discardableResult
-  public func startSecondaryCPUs() -> [HostedCPUThread]? {
-    var started: [HostedCPUThread] = []
-    started.reserveCapacity(max(scheduler.cpuCount - 1, 0))
-    guard scheduler.cpuCount > 1 else { return started }
+  public func startSecondaryCPUs() -> [SecondaryCPUStart] {
+    var starts: [SecondaryCPUStart] = []
+    guard scheduler.cpuCount > 1 else { return starts }
+    starts.reserveCapacity(scheduler.cpuCount - 1)
     for cpu in 1..<scheduler.cpuCount {
-      guard let thread = startCPU(cpu) else { return nil }
-      started.append(thread)
+      let status = Owner.machine.startCPU(cpu, entry: secondaryEntryAddress, context: UInt64(cpu))
+      if status == .success { rendezvous.expect(cpu: cpu) }
+      starts.append(SecondaryCPUStart(cpu: cpu, status: status))
     }
-    return started
+    return starts
+  }
+
+  /// Wait until every CPU firmware accepted a start for has recorded its
+  /// own arrival at the kernel entry, or until the machine counter passes
+  /// `deadline` ticks. This is boot's rendezvous read: the evidence is what
+  /// the arriving CPUs wrote, in the order they wrote it, and a CPU missing
+  /// past the deadline is one boot continues without. Firmware's `success`
+  /// answer is never arrival evidence, and neither is the CPU's power
+  /// state: the entry write is the only exact fact, as on hardware.
+  public func awaitSecondaryArrivals(deadline: UInt64) -> SecondaryArrivalEvidence {
+    rendezvous.waitForArrivals(deadline: deadline, counter: { Owner.machine.counter() })
   }
 }

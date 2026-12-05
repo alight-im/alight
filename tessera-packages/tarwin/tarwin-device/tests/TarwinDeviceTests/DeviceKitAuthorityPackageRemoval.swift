@@ -1,6 +1,12 @@
 import TarwinDeviceKit
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private func packageEntry(
   name: String = "NvmeX", offers: [String] = ["Block"],
   matches: [MatchDictionary]? = nil, processModel: DriverProcessModel = .perDevice
@@ -320,5 +326,171 @@ final class RemovalSequencingTests: XCTestCase {
       return XCTFail("the failure was not recorded")
     }
     XCTAssertEqual(text.count, 256)
+  }
+
+  private func removalPlan(
+    root: UInt64, ordering: RemovalOrdering = .orderly
+  ) -> HardwareRemovalPlan {
+    let registry = registryWithTree()
+    return HardwareRemovalPlan(
+      root: root, ordering: ordering,
+      script: registry.removalScript(root: root, ordering: ordering))
+  }
+
+  func testRemovalBatchRunsIndependentSubtreesConcurrentlyWithGlobalTokens() {
+    var batch = try! XCTUnwrap(
+      HardwareRemovalBatchExecution(removals: [
+        removalPlan(root: 2), removalPlan(root: 5, ordering: .surprise),
+      ]))
+    let calls = batch.start()
+    XCTAssertEqual(calls.count, 2)
+    XCTAssertEqual(calls[0].root, 2)
+    XCTAssertEqual(calls[0].step, .prepareForRemoval(node: 3))
+    XCTAssertEqual(calls[1].root, 5)
+    XCTAssertEqual(calls[1].step, .stopRemoved(node: 5))
+    XCTAssertNotEqual(calls[0].generation, calls[1].generation)
+    // Starting again is an inventory of the live calls, not duplicated work.
+    XCTAssertEqual(batch.start(), calls)
+
+    guard case .issued(let second) = batch.complete(calls[0], result: .success(())) else {
+      return XCTFail("the first subtree did not advance")
+    }
+    XCTAssertEqual(second.root, 2)
+    XCTAssertEqual(second.step, .prepareForRemoval(node: 4))
+    XCTAssertEqual(batch.outstandingCalls, [second, calls[1]])
+    XCTAssertEqual(
+      batch.complete(calls[1], result: .success(())),
+      .subtreeFinished(root: 5))
+    XCTAssertFalse(batch.finished)
+
+    var current = second
+    while true {
+      switch batch.complete(current, result: .success(())) {
+      case .issued(let next): current = next
+      case .finished:
+        XCTAssertTrue(batch.finished)
+        XCTAssertEqual(batch.completedCount, 7)
+        XCTAssertTrue(batch.failures.isEmpty)
+        XCTAssertEqual(batch.executions[0].completedCount, 6)
+        XCTAssertEqual(batch.executions[1].completedCount, 1)
+        return
+      case .subtreeFinished(let root):
+        return XCTFail("unexpected extra subtree completion for \(root)")
+      case .rejected(let rejection):
+        return XCTFail("an exact batch completion was rejected: \(rejection)")
+      }
+    }
+  }
+
+  func testRemovalBatchRetriesTransportLossAndRejectsStaleAnswers() {
+    var batch = try! XCTUnwrap(
+      HardwareRemovalBatchExecution(removals: [
+        removalPlan(root: 2), removalPlan(root: 5, ordering: .surprise),
+      ]))
+    let calls = batch.start()
+    let first = calls[0]
+    let retry = try! XCTUnwrap(batch.retry(first))
+    XCTAssertEqual(retry.root, first.root)
+    XCTAssertEqual(retry.step, first.step)
+    XCTAssertNotEqual(retry.generation, first.generation)
+    XCTAssertEqual(
+      batch.complete(first, result: .success(())),
+      .rejected(.staleCall))
+    XCTAssertEqual(batch.outstandingCalls[0], retry)
+    XCTAssertEqual(
+      batch.complete(
+        HardwareRemovalBatchCall(
+          generation: retry.generation, root: 5, step: .stopRemoved(node: 5)),
+        result: .success(())),
+      .rejected(.unknownCall))
+    XCTAssertEqual(batch.completedCount, 0)
+    // The exact retried call still advances its own subtree.
+    guard case .issued(let next) = batch.complete(retry, result: .success(())) else {
+      return XCTFail("the exact retried batch call was not accepted")
+    }
+    XCTAssertEqual(next.step, .prepareForRemoval(node: 4))
+  }
+
+  func testRemovalBatchFailuresCarryTheirExactSubtreeAndDoNotVetoPeers() {
+    var batch = try! XCTUnwrap(
+      HardwareRemovalBatchExecution(removals: [
+        removalPlan(root: 2), removalPlan(root: 5, ordering: .surprise),
+      ]))
+    let calls = batch.start()
+    guard case .issued = batch.complete(
+      calls[0], result: .failure(.deviceNotResponding))
+    else { return XCTFail("a failed preparation vetoed its subtree") }
+    XCTAssertEqual(batch.failures.count, 1)
+    XCTAssertEqual(batch.failures.first?.root, 2)
+    XCTAssertEqual(batch.failures.first?.step, .prepareForRemoval(node: 3))
+    XCTAssertEqual(batch.failures.first?.error, .deviceNotResponding)
+    XCTAssertEqual(
+      batch.complete(calls[1], result: .success(())),
+      .subtreeFinished(root: 5))
+    XCTAssertFalse(batch.finished)
+  }
+
+  func testRemovalBatchRejectsDuplicateRootsAndEmptyScriptsFinishImmediately() {
+    let empty = HardwareRemovalPlan(root: 99, ordering: .orderly, script: [])
+    var batch = try! XCTUnwrap(HardwareRemovalBatchExecution(removals: [empty]))
+    XCTAssertTrue(batch.finished)
+    XCTAssertEqual(batch.start(), [])
+    XCTAssertNil(
+      HardwareRemovalBatchExecution(removals: [
+        removalPlan(root: 2), removalPlan(root: 2),
+      ]))
+    XCTAssertNil(
+      HardwareRemovalBatchExecution(removals: [
+        removalPlan(root: 2),
+        HardwareRemovalPlan(root: 99, ordering: .surprise, script: [.stopRemoved(node: 3)]),
+      ]))
+  }
+
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
+  private func wideRemovalBatch(_ subtrees: UInt64, scriptLength: Int)
+    -> HardwareRemovalBatchExecution
+  {
+    let removals = (UInt64(1)...subtrees).map { root in
+      HardwareRemovalPlan(
+        root: root, ordering: .surprise,
+        script: (0..<scriptLength).map { .stopRemoved(node: root &* 1_000 &+ UInt64($0)) })
+    }
+    var batch = HardwareRemovalBatchExecution(removals: removals)!
+    _ = batch.start()
+    return batch
+  }
+
+  private func measureRemovalCompletion(population: UInt64, iterations: Int) -> UInt64 {
+    var batch = wideRemovalBatch(population, scriptLength: iterations + 2)
+    var call = batch.outstandingCalls[0]
+    let start = Self.nanoseconds()
+    for _ in 0..<iterations {
+      guard case .issued(let next) = batch.complete(call, result: .success(())) else {
+        XCTFail("the benchmark subtree ended early")
+        return 0
+      }
+      call = next
+    }
+    return Self.nanoseconds() - start
+  }
+
+  func testRemovalBatchCompletionCostDoesNotGrowWithUnrelatedSubtrees() {
+    let iterations = 128
+    // Warm both shapes before measuring; shared-builder noise dwarfs one
+    // short sample, while the comparison still catches a scan of unrelated
+    // independent removals.
+    _ = measureRemovalCompletion(population: 16, iterations: 16)
+    _ = measureRemovalCompletion(population: 2_048, iterations: 16)
+    let small = measureRemovalCompletion(population: 16, iterations: iterations)
+    let large = measureRemovalCompletion(population: 2_048, iterations: iterations)
+    print("removal batch completion benchmark: \(small) ns beside 16, \(large) ns beside 2,048 for \(iterations) completions")
+    XCTAssertLessThanOrEqual(
+      large, small * 4 + 2_000_000,
+      "batch completion cost grew toward a scan of unrelated removal subtrees")
   }
 }

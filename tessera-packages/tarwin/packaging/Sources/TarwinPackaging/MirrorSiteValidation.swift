@@ -105,7 +105,8 @@ private func authenticateMirrorSiteSource(
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   do {
-    let contents = try extractTrainPackage(path: source.packagePath, directory: extraction.path)
+    let contents = try extractTrainPackage(
+      path: source.packagePath, directory: extraction.path, durable: false)
     let train = try validate(extraction)
     try checkArchiveHeader(contents: contents, report: train)
     let metadata = try deriveTrainReleaseMetadata(contents: contents) { entry in

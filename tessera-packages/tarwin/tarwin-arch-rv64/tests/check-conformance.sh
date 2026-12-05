@@ -74,7 +74,7 @@ mkdir "$out/logs" "$out/results"
 # can run with no input. The order here is compile/link evidence before
 # machine-code profile evidence and finally the linked-image depth evidence.
 {
-  for file in check-embedded.sh check-entry-assembly.sh check-kernel-profile.sh check-stack-depth.sh; do
+  for file in check-compile-queue.sh check-embedded.sh check-entry-assembly.sh check-kernel-profile.sh check-stack-depth.sh; do
     if [ -f "$here/$file" ]; then
       name=${file#check-}
       name=${name%.sh}

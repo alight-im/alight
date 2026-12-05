@@ -88,16 +88,53 @@ public struct KernelKeyring: ~Copyable {
 
   /// Whether `bytes` is disjoint from the pinned backing storage whose
   /// slots, key material and wrapped forms this keyring borrows. The keyring
-  /// and the security service use the proof before serializing into caller
-  /// memory; false means no valid disjointness evidence, never proof that an
-  /// overlap exists.
+  /// and the security service use the proof before accepting caller memory as
+  /// an input, output or scratch object; false means no valid disjointness
+  /// evidence, never proof that an overlap exists.
   public func storageIsDisjoint(from bytes: UnsafeRawBufferPointer) -> Bool {
+    storageRegionIsDisjoint(bytes.baseAddress, bytes.count)
+  }
+
+  /// Whether one address interval is disjoint from the pinned backing. This
+  /// is the keyring's uniform isolation rule for caller-supplied byte
+  /// storage: backing bytes are never an input, output or scratch object of
+  /// an operation whose contract treats them as caller memory.
+  private func storageRegionIsDisjoint(_ base: UnsafeRawPointer?, _ count: Int) -> Bool {
     let (byteCount, overflow) = slots.count.multipliedReportingOverflow(
       by: MemoryLayout<KeyringSlot>.stride)
     guard !overflow else { return false }
     return memoryRegionsDisjoint(
       UnsafeRawPointer(slots.baseAddress), byteCount,
+      base, count)
+  }
+
+  private func workByteCount(_ work: UnsafeMutableBufferPointer<Int32>) -> Int? {
+    let (byteCount, overflow) = work.count.multipliedReportingOverflow(
+      by: MemoryLayout<Int32>.stride)
+    return overflow ? nil : byteCount
+  }
+
+  func workIsDisjoint(
+    _ work: UnsafeMutableBufferPointer<Int32>, from bytes: UnsafeRawBufferPointer
+  ) -> Bool {
+    guard let count = workByteCount(work) else { return false }
+    return memoryRegionsDisjoint(
+      UnsafeRawPointer(work.baseAddress), count,
       bytes.baseAddress, bytes.count)
+  }
+
+  func workIsDisjoint(
+    _ work: UnsafeMutableBufferPointer<Int32>, from output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let count = workByteCount(work) else { return false }
+    return memoryRegionsDisjoint(
+      UnsafeRawPointer(work.baseAddress), count,
+      UnsafeRawPointer(output.baseAddress), output.count)
+  }
+
+  func storageIsDisjoint(fromWork work: UnsafeMutableBufferPointer<Int32>) -> Bool {
+    guard let count = workByteCount(work) else { return false }
+    return storageRegionIsDisjoint(UnsafeRawPointer(work.baseAddress), count)
   }
 
   // MARK: Slots
@@ -184,10 +221,14 @@ public struct KernelKeyring: ~Copyable {
   /// Move key bytes into the keyring. `material` is exactly the class's
   /// length and is erased whether or not the key is accepted: after this
   /// call the only copy is the keyring's. Nil when the keyring is full or
-  /// the bytes do not suit the class.
+  /// the bytes do not suit the class. Storage overlapping the keyring's
+  /// backing is not a caller copy at all: it is refused before the erasing
+  /// boundary is entered, so the refusal cannot erase keyring state.
   public mutating func install(
     material source: UnsafeMutableRawBufferPointer, as keyClass: KeyringKeyClass
   ) -> UInt64? {
+    guard storageRegionIsDisjoint(UnsafeRawPointer(source.baseAddress), source.count)
+    else { return nil }
     defer { eraseSecretBytes(source) }
     guard source.count == keyClass.byteCount, let index = take(keyClass) else { return nil }
     for byte in 0..<source.count { slots[index].material[byte] = source[byte] }
@@ -215,11 +256,13 @@ public struct KernelKeyring: ~Copyable {
   /// Derive a new key of class `keyClass` from a derivation key and a
   /// context. The same parent, class and context always give the same key;
   /// changing any of them gives an unrelated one. Nil when the parent is not
-  /// a usable derivation key or the keyring is full.
+  /// a usable derivation key, the keyring is full or the context overlaps
+  /// the keyring's backing storage.
   public mutating func derive(
     from parent: UInt64, context: UnsafeRawBufferPointer, as keyClass: KeyringKeyClass
   ) -> UInt64? {
-    guard let parentIndex = readyIndex(of: parent, .derivation), let index = take(keyClass)
+    guard storageIsDisjoint(from: context),
+      let parentIndex = readyIndex(of: parent, .derivation), let index = take(keyClass)
     else { return nil }
     var label = keyClass.rawValue
     let derived = withUnsafeBytes(of: &label) { label in
@@ -299,11 +342,12 @@ public struct KernelKeyring: ~Copyable {
   }
 
   /// Unwrap `wrapped` into a new key of class `keyClass`. Nil when the bytes
-  /// were not wrapped as that class under that wrapping key, or were changed.
+  /// were not wrapped as that class under that wrapping key, were changed or
+  /// overlap the keyring's backing storage.
   public mutating func unwrap(
     _ wrapped: UnsafeRawBufferPointer, under wrappingKey: UInt64, as keyClass: KeyringKeyClass
   ) -> UInt64? {
-    guard wrapped.count == Self.wrappedByteCount(keyClass),
+    guard wrapped.count == Self.wrappedByteCount(keyClass), storageIsDisjoint(from: wrapped),
       let wrappingIndex = readyIndex(of: wrappingKey, .wrapping), let index = take(keyClass)
     else { return nil }
     let unwrapped = withClassWrappingKey(wrappingIndex, keyClass) { effective in
@@ -321,12 +365,14 @@ public struct KernelKeyring: ~Copyable {
 
   /// Hold a wrapped key without its wrapping key: the form a per-user key
   /// has before the user's credential is presented. The key is locked and
-  /// no operation works on it until `unlock`. Nil when the keyring is full
-  /// or `wrapped` is not the wrapped length of the class.
+  /// no operation works on it until `unlock`. Nil when the keyring is full,
+  /// `wrapped` is not the wrapped length of the class or it overlaps the
+  /// keyring's backing storage.
   public mutating func installLocked(
     wrapped: UnsafeRawBufferPointer, as keyClass: KeyringKeyClass
   ) -> UInt64? {
-    guard wrapped.count == Self.wrappedByteCount(keyClass), let index = take(keyClass)
+    guard wrapped.count == Self.wrappedByteCount(keyClass), storageIsDisjoint(from: wrapped),
+      let index = take(keyClass)
     else { return nil }
     for byte in 0..<wrapped.count { slots[index].wrapped[byte] = wrapped[byte] }
     slots[index].state = slotLocked
@@ -382,32 +428,45 @@ public struct KernelKeyring: ~Copyable {
   }
 
   /// Write the 32-byte HMAC-SHA-256 tag of `message` under an
-  /// authentication key.
+  /// authentication key. Message and tag storage must be disjoint from each
+  /// other and from the keyring's backing; false writes nothing.
   public func authenticate(
     _ message: UnsafeRawBufferPointer, with key: UInt64,
     into tag: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard tag.count == 32, let index = readyIndex(of: key, .authentication) else { return false }
+    guard tag.count == 32, outputDisjoint(from: message, into: tag),
+      storageIsDisjoint(from: message), storageIsDisjoint(from: UnsafeRawBufferPointer(tag)),
+      let index = readyIndex(of: key, .authentication)
+    else { return false }
     return hmacSHA256(
       key: UnsafeRawBufferPointer(material(index, 32)), message: message, into: tag)
   }
 
   /// Write the 64-byte Ed25519 signature of `message` under a signing key.
+  /// Message and signature storage must be disjoint from each other and
+  /// from the keyring's backing; false writes nothing.
   public func sign(
     _ message: UnsafeRawBufferPointer, with key: UInt64,
     into signature: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard signature.count == 64, let index = readyIndex(of: key, .signing) else { return false }
+    guard signature.count == 64, outputDisjoint(from: message, into: signature),
+      storageIsDisjoint(from: message),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(signature)),
+      let index = readyIndex(of: key, .signing)
+    else { return false }
     return withEd25519SigningKey(seed: UnsafeRawBufferPointer(material(index, 32))) {
       $0.sign(message, into: signature)
     } ?? false
   }
 
-  /// Write the 32-byte public key of a signing key.
+  /// Write the 32-byte public key of a signing key. The output must be
+  /// outside the keyring's backing; false writes nothing.
   public func copyPublicKey(
     of key: UInt64, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard output.count == 32, let index = readyIndex(of: key, .signing) else { return false }
+    guard output.count == 32, storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
+      let index = readyIndex(of: key, .signing)
+    else { return false }
     return withEd25519SigningKey(seed: UnsafeRawBufferPointer(material(index, 32))) {
       $0.copyPublicKey(into: output)
     } ?? false
@@ -417,25 +476,43 @@ public struct KernelKeyring: ~Copyable {
   /// (at most 255 bytes) with a post-quantum signing key. `random` is 32
   /// fresh random bytes (hedged signing) or zeros (deterministic). `work`
   /// is a pinned area of `mldsa65SeedSigningWorkCount` words, erased before
-  /// this returns.
+  /// this returns. Inputs may overlap one another, but each input is proved
+  /// disjoint from the output and work, output and work are disjoint, and
+  /// none overlaps the keyring backing; an overlap refusal writes neither
+  /// output nor work.
   public func signPostQuantum(
     _ message: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer, with key: UInt64,
     random: UnsafeRawBufferPointer, into signature: UnsafeMutableRawBufferPointer,
     work: UnsafeMutableBufferPointer<Int32>
   ) -> Bool {
-    guard let index = readyIndex(of: key, .postQuantumSigning) else { return false }
+    guard outputDisjoint(from: message, into: signature),
+      outputDisjoint(from: context, into: signature),
+      outputDisjoint(from: random, into: signature),
+      storageIsDisjoint(from: message), storageIsDisjoint(from: context),
+      storageIsDisjoint(from: random),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(signature)),
+      storageIsDisjoint(fromWork: work),
+      workIsDisjoint(work, from: message), workIsDisjoint(work, from: context),
+      workIsDisjoint(work, from: random), workIsDisjoint(work, from: signature),
+      let index = readyIndex(of: key, .postQuantumSigning)
+    else { return false }
     return mldsa65Sign(
       seed: UnsafeRawBufferPointer(material(index, 32)), message: message, context: context,
       random: random, into: signature, work: work)
   }
 
   /// Write the 1952-byte ML-DSA-65 public key of a post-quantum signing
-  /// key. `work` is a pinned area of `mldsa65SigningWorkCount` words.
+  /// key. `work` is a pinned area of `mldsa65SigningWorkCount` words. Output
+  /// and work are proved disjoint from one another and the keyring backing
+  /// before key generation; an overlap refusal writes neither output nor work.
   public func copyPostQuantumPublicKey(
     of key: UInt64, into output: UnsafeMutableRawBufferPointer,
     work: UnsafeMutableBufferPointer<Int32>
   ) -> Bool {
-    guard let index = readyIndex(of: key, .postQuantumSigning) else { return false }
+    guard storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
+      storageIsDisjoint(fromWork: work), workIsDisjoint(work, from: output),
+      let index = readyIndex(of: key, .postQuantumSigning)
+    else { return false }
     return mldsa65GenerateKey(
       seed: UnsafeRawBufferPointer(material(index, 32)), publicKey: output, secretKey: nil,
       work: work)
@@ -475,10 +552,11 @@ public struct KernelKeyring: ~Copyable {
   /// measurement digest, a purpose string or both); a blob sealed under one
   /// context never opens under another. `output` is exactly the plaintext
   /// length plus 32 and receives the ciphertext followed by the tag; it
-  /// carries no key material and may be stored anywhere. False when the key
-  /// is not a usable sealing key, the nonce is not 16 bytes, the output is
-  /// the wrong length, any input byte interval overlaps the output or the
-  /// output overlaps the keyring's pinned backing.
+  /// carries no key material and may be stored anywhere outside the keyring's
+  /// pinned backing. False when the key is not a usable sealing key, the
+  /// nonce is not 16 bytes, the output is the wrong length, any input byte
+  /// interval overlaps the output or any input or output byte interval
+  /// overlaps the keyring's pinned backing.
   public func seal(
     _ plaintext: UnsafeRawBufferPointer, with key: UInt64,
     nonce: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
@@ -489,7 +567,8 @@ public struct KernelKeyring: ~Copyable {
       outputDisjoint(from: plaintext, into: output),
       outputDisjoint(from: nonce, into: output),
       outputDisjoint(from: context, into: output),
-      storageIsDisjoint(from: UnsafeRawBufferPointer(output))
+      storageIsDisjoint(from: plaintext), storageIsDisjoint(from: nonce),
+      storageIsDisjoint(from: context), storageIsDisjoint(from: UnsafeRawBufferPointer(output))
     else { return false }
     var subkeys = InlineArray<64, UInt8>(repeating: 0)
     let derived = withUnsafeMutableBytes(of: &subkeys) { subkeys in
@@ -525,8 +604,9 @@ public struct KernelKeyring: ~Copyable {
   /// in constant time before one plaintext byte is written: on any refusal —
   /// an unusable key, a wrong length, a changed byte of the ciphertext or
   /// tag, a different nonce or context, an input byte interval overlapping
-  /// the output or the output overlapping the keyring's pinned backing —
-  /// `output` is never touched. False on every refusal.
+  /// the output or any input or output byte interval overlapping the
+  /// keyring's pinned backing — `output` is never touched. False on every
+  /// refusal.
   public func open(
     _ sealed: UnsafeRawBufferPointer, with key: UInt64,
     nonce: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
@@ -537,7 +617,8 @@ public struct KernelKeyring: ~Copyable {
       outputDisjoint(from: sealed, into: output),
       outputDisjoint(from: nonce, into: output),
       outputDisjoint(from: context, into: output),
-      storageIsDisjoint(from: UnsafeRawBufferPointer(output))
+      storageIsDisjoint(from: sealed), storageIsDisjoint(from: nonce),
+      storageIsDisjoint(from: context), storageIsDisjoint(from: UnsafeRawBufferPointer(output))
     else { return false }
     let payloadBytes = sealed.count - 32
     var subkeys = InlineArray<64, UInt8>(repeating: 0)

@@ -15,13 +15,24 @@ public let devicePublicKeyByteCount = 32 + mldsa65PublicKeyByteCount
 extension KernelKeyring {
   /// Sign `message` with both halves of a device key. `random` is 32 fresh
   /// random bytes; `work` is a pinned area of `mldsa65SeedSigningWorkCount`
-  /// words. On failure `signature` holds no signature.
+  /// words. On failure `signature` holds no signature. Inputs may overlap one
+  /// another, but no input may overlap the signature or work scratch, the
+  /// signature and scratch are disjoint, and none may overlap the keyring's
+  /// pinned backing; such a refusal occurs before either half is attempted.
   public func signAsDevice(
     _ message: UnsafeRawBufferPointer, classical: UInt64, postQuantum: UInt64,
     random: UnsafeRawBufferPointer, into signature: UnsafeMutableRawBufferPointer,
     work: UnsafeMutableBufferPointer<Int32>
   ) -> Bool {
-    guard signature.count == deviceSignatureByteCount else { return false }
+    guard signature.count == deviceSignatureByteCount,
+      outputDisjoint(from: message, into: signature),
+      outputDisjoint(from: random, into: signature),
+      storageIsDisjoint(from: message), storageIsDisjoint(from: random),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(signature)),
+      storageIsDisjoint(fromWork: work),
+      workIsDisjoint(work, from: message), workIsDisjoint(work, from: random),
+      workIsDisjoint(work, from: signature)
+    else { return false }
     let signed =
       sign(message, with: classical, into: .init(rebasing: signature[0..<64]))
       && signPostQuantum(
@@ -31,15 +42,23 @@ extension KernelKeyring {
     return signed
   }
 
-  /// Write the device's public signing identity.
+  /// Write the device's public signing identity. Output and work scratch are
+  /// proved disjoint from one another and the keyring's pinned backing before
+  /// either half is attempted; on failure `output` holds no public identity.
   public func copyDevicePublicKey(
     classical: UInt64, postQuantum: UInt64, into output: UnsafeMutableRawBufferPointer,
     work: UnsafeMutableBufferPointer<Int32>
   ) -> Bool {
-    guard output.count == devicePublicKeyByteCount else { return false }
-    return copyPublicKey(of: classical, into: .init(rebasing: output[0..<32]))
+    guard output.count == devicePublicKeyByteCount,
+      storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
+      storageIsDisjoint(fromWork: work), workIsDisjoint(work, from: output)
+    else { return false }
+    let copied =
+      copyPublicKey(of: classical, into: .init(rebasing: output[0..<32]))
       && copyPostQuantumPublicKey(
         of: postQuantum, into: .init(rebasing: output[32...]), work: work)
+    if !copied { for i in 0..<output.count { output[i] = 0 } }
+    return copied
   }
 }
 

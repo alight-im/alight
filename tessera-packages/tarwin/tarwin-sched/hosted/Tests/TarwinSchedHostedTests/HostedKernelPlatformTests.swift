@@ -6,7 +6,7 @@ import TarwinTime
 import TarwinTimeDeep
 import XCTest
 
-private struct HostedWorkIntervalSlice: Equatable {
+struct HostedWorkIntervalSlice: Equatable {
   var thread: UInt64
   var fromCounter: UInt64
   var toCounter: UInt64
@@ -14,7 +14,7 @@ private struct HostedWorkIntervalSlice: Equatable {
   var capacity: UInt32
 }
 
-private final class HostedWorkIntervalSliceLog: @unchecked Sendable {
+final class HostedWorkIntervalSliceLog: @unchecked Sendable {
   private let lock = NSLock()
   private var storage: [HostedWorkIntervalSlice] = []
 
@@ -33,7 +33,7 @@ private final class HostedWorkIntervalSliceLog: @unchecked Sendable {
   }
 }
 
-private final class HostedKernelPlatformFixture: @unchecked Sendable {
+final class HostedKernelPlatformFixture: @unchecked Sendable {
   let machine: HostedMachine
   let tables: HostedKernelSchedulerTables
   let records: UnsafeMutableBufferPointer<KernelSchedulerThread>
@@ -681,7 +681,6 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertNotNil(composition.scheduler.processorCounts(0))
     XCTAssertNotNil(composition.scheduler.processorCounts(1))
     XCTAssertNil(composition.scheduler.processorCounts(2))
-    XCTAssertNil(composition.startCPU(2))
 
     let resident = try XCTUnwrap(fixture.machine.run(cpu: 0) {
       XCTAssertTrue(composition.scheduler.create(thread: 7, qos: SchedClass.interactive))

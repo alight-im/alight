@@ -121,6 +121,7 @@ func rootFileVolumeImageGeometry(fileSizes: [UInt64]) -> RecoveryVolumeImageGeom
 final class RecoveryVolumeImageFile: MutableVolumeMedia {
   let byteCount: UInt64
   private let file: FileHandle
+  private let path: String
   private let lock = NSLock()
   private var closed = false
 
@@ -130,6 +131,7 @@ final class RecoveryVolumeImageFile: MutableVolumeMedia {
       let file = FileHandle(forUpdatingAtPath: path)
     else { return nil }
     self.file = file
+    self.path = path
     self.byteCount = byteCount
     do {
       try file.truncate(atOffset: byteCount)
@@ -149,6 +151,7 @@ final class RecoveryVolumeImageFile: MutableVolumeMedia {
       let byteCount = try? file.seekToEnd()
     else { return nil }
     self.file = file
+    self.path = path
     self.byteCount = byteCount
   }
 
@@ -189,10 +192,7 @@ final class RecoveryVolumeImageFile: MutableVolumeMedia {
   func flush() -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    do {
-      try file.synchronize()
-      return true
-    } catch { return false }
+    return synchronizeAtomicFileSystemObject(URL(fileURLWithPath: path))
   }
 }
 
@@ -487,8 +487,9 @@ func stageRecoveryVolumeImage(
   guard !FileManager.default.fileExists(atPath: finalImage.path) else {
     throw TrainRecoveryMediaError.outputConflict(output)
   }
-  do { try FileManager.default.moveItem(at: staging, to: finalImage) }
-  catch { throw TrainRecoveryMediaError.unwritable(output) }
+  guard moveAtomicOutputIntoPlace(staging: staging, final: finalImage) else {
+    throw TrainRecoveryMediaError.unwritable(output)
+  }
   moved = true
 }
 

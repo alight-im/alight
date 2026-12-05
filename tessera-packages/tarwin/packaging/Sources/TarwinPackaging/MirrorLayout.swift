@@ -221,11 +221,12 @@ private func stageTrainMirrorLayout(
   var moved = false
   defer { if !moved { try? FileManager.default.removeItem(at: staging) } }
 
-  let contents = try extractTrainPackage(path: package, directory: staging.path)
+  let contents = try extractTrainPackage(path: package, directory: staging.path, durable: false)
   let report = try validate(staging)
   try checkArchiveHeader(contents: contents, report: report)
-  do { try FileManager.default.moveItem(at: staging, to: finalRoot) }
-  catch { throw TrainMirrorLayoutError.unwritable(output) }
+  guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {
+    throw TrainMirrorLayoutError.unwritable(output)
+  }
   moved = true
   let bytes = contents.entries.reduce(UInt64(0)) { $0 + $1.size }
   return TrainMirrorLayoutReport(
