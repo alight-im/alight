@@ -174,6 +174,14 @@ func inspectLayout(
   { return nil }
   let programs = start..<end
   guard r.validSectionInventory(programs: programs) else { return nil }
+  let structural = InspectedImage(
+    entry: entry, notes: notes, programHeaders: programs, loaderRecords: nil)
+  // PT_GNU_RELRO is image structure, not a hint installation may reinterpret:
+  // malformed ordering, coverage or file displacement fails the same immutable
+  // image before signature admission or any loader record is consumed.
+  guard ImageRelroCursor(structural, file: bytes, addressLimit: addressLimit) != nil else {
+    return nil
+  }
   let records: Range<Int>?
   switch r.findMetadataSection(".tirload", programs: programs, unloaded: false) {
   case .invalid: return nil
@@ -185,6 +193,8 @@ func inspectLayout(
   }
   let image = InspectedImage(
     entry: entry, notes: notes, programHeaders: programs, loaderRecords: records)
+  // BO-033's boot-loader half: a malformed TLS template is refused here rather
+  // than when a thread block is reserved.
   guard validTesseraProgramHeaders(image, file: bytes, addressLimit: addressLimit)
   else { return nil }
   return image

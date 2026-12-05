@@ -98,7 +98,15 @@ stale-epoch completions of either queue refused. `HostedZoneTests` exercises
 the zoned medium itself: durable state across close/open, sequential write
 pointer advancement, byte-exact lost-completion replay without a double
 advance, refusal of gaps, rewrites and cross-zone writes, write-zero
-pointer accounting and finish/reset reuse. `HostedZoneLoopbackTests` wires
+pointer accounting and finish/reset reuse. `HostedZoneRecoveryTests` proves
+the sidecar's power-loss contract against the real files: a torn newest
+record copy falls back to the older acknowledged state and the control
+plane keeps accepting mutations, a torn older copy costs nothing, both
+copies torn — or a torn header, a truncated file, a foreign file or a
+symlink at the sidecar path — fail closed rather than strip the image's
+zoned identity, the newer generation wins regardless of copy index and a
+write pointer outside its zone is not a valid copy however intact its
+checksum. `HostedZoneLoopbackTests` wires
 the same zoned device through the real scheduler, ring pair and service,
 proving zone actions arrive in their payload state, a full zone refuses a
 wire-shaped write, reset returns it to empty and the zone can then be

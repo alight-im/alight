@@ -3795,61 +3795,66 @@ public struct NetworkTunnel {
   }
 }
 
-// MARK: - Connection table owner (growing form over FlowTable.swift)
+// MARK: - Connection table hosted storage owner
 
-/// The connections of a pump while it still allocates: the slots, the ids
-/// and the demultiplexing index are a `FlowTable` in words this owns, and
-/// the connections sit beside it, one per slot.
+/// The hosted owner of a converted connection object table. The primitive
+/// table places every live `TcpConnection` directly in one fixed slot of
+/// owner memory; this class only allocates that memory and the flow index's
+/// words for the hosted composition. No per-connection heap box remains.
 public final class ConnectionTable {
-  private final class Slot {
-    var connection: TcpConnection?
-    init() { connection = nil }
-  }
-  private let slots: [Slot]
-  /// The `FlowTable`: bounded by `capacity`, so by the same fixed kernel
-  /// memory fact as the slots.
-  private var words: [UInt64]
+  private let objectStorage: UnsafeMutableRawBufferPointer
+  private let flowWords: UnsafeMutableBufferPointer<UInt64>
+  private let objects: TcpConnectionObjectTable
   public let capacity: Int
-  public var count: Int { Int(words[0]) }
+  public var count: Int { objects.count }
 
   /// `key` keys the demultiplexing hash; the owner draws it from its
   /// entropy source so peers cannot aim tuples at one probe run.
   public init(capacity: Int, key: (UInt64, UInt64) = (0, 0)) {
     precondition(capacity > 0)
+    guard let needed = TcpConnectionObjectTable.storageWords(capacity: capacity),
+      let objectBytes = TcpConnectionObjectTable.objectBytes(capacity: capacity)
+    else { preconditionFailure("connection table capacity out of range") }
+    let objectStorage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<TcpConnection>.alignment)
+    let flowWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard
+      let objects = TcpConnectionObjectTable(
+        formatting: objectStorage, flowWords: flowWords, capacity: capacity, key: key)
+    else {
+      flowWords.deallocate()
+      objectStorage.deallocate()
+      preconditionFailure("connection table storage does not meet its own layout")
+    }
     self.capacity = capacity
-    slots = (0..<capacity).map { _ in Slot() }
-    guard let needed = FlowTable.storageWords(capacity: capacity) else {
-      preconditionFailure("connection table capacity out of range")
-    }
-    words = [UInt64](repeating: 0, count: needed)
-    words.withUnsafeMutableBufferPointer {
-      _ = FlowTable(formatting: $0, capacity: capacity, key: key)!
-    }
+    self.objectStorage = objectStorage
+    self.flowWords = flowWords
+    self.objects = objects
   }
 
-  private func withFlows<R>(_ body: (FlowTable) -> R) -> R {
-    words.withUnsafeMutableBufferPointer { body(FlowTable(attaching: $0)!) }
+  deinit {
+    objects.removeAll()
+    flowWords.deallocate()
+    objectStorage.deallocate()
   }
 
   /// Move a connection in. Nil means the table is full or the tuple is
   /// already registered — tuple collisions are never silently merged.
   public func insert(_ connection: consuming TcpConnection) -> UInt64? {
-    guard let id = withFlows({ $0.insert(TcpFlow(path: connection.path)) })
-    else { return nil }
-    slots[Int(id & 0xffff_ffff)].connection = consume connection
-    return id
+    objects.insert(consume connection)
   }
 
   /// Move a connection out by id. Stale ids (slot reused since) yield nil.
   public func remove(_ id: UInt64) -> TcpConnection?? {
-    guard let slot = withFlows({ $0.remove(id) }) else { return nil }
-    return slots[slot].connection.take()
+    guard let removed = objects.remove(id) else { return nil }
+    let connection: TcpConnection? = removed
+    return connection
   }
 
   /// Flow lookup for input demux. This is the receive fast path: one exact
   /// hash lookup, never a scan whose cost grows with unrelated connections.
   public func find(_ flow: TcpFlow) -> UInt64? {
-    withFlows { $0.find(flow) }
+    objects.find(flow)
   }
 
   /// Tuple lookup for hosted callers; conversion to the indexed flow is inline.
@@ -3863,20 +3868,17 @@ public final class ConnectionTable {
   /// removal needs the id and the table — do it outside.
   @discardableResult
   public func withConnection<T>(_ id: UInt64, _ body: (inout TcpConnection) -> T) -> T? {
-    guard let slot = withFlows({ $0.slot(of: id) }) else { return nil }
-    return body(&slots[slot].connection!)
+    objects.withConnection(id, body)
   }
 
   /// Live ids in slot order, for timer-driven pump cycles. Snapshot: the
   /// owner re-validates each id at use since mutations may interleave.
   public func liveIds() -> [UInt64] {
-    withFlows { flows in
-      var out: [UInt64] = []
-      for slot in 0..<capacity {
-        if let id = flows.id(atSlot: slot) { out.append(id) }
-      }
-      return out
+    var out: [UInt64] = []
+    for slot in 0..<capacity {
+      if let id = objects.id(atSlot: slot) { out.append(id) }
     }
+    return out
   }
 }
 

@@ -69,6 +69,25 @@ the active pipes, performs a UAS logical-unit reset and clears endpoint halts;
 failure of that recovery detaches the transport. Concurrent multi-LUN or
 multi-command queueing remains outside this boot transport.
 
+`USBMassStorageUnits` scans the logical units of a multi-LUN interface —
+a card reader, a composite stick with a CD-ROM emulation unit — once when
+the interface is claimed. Every unit from zero to the maximum GET MAX LUN
+returns is asked for its INQUIRY answer and nothing more: a direct-access
+block device, a device of another peripheral type, or nothing there (the
+no-device peripheral qualifier, or even INQUIRY refused with ILLEGAL
+REQUEST). A device that STALLs GET MAX LUN has unit zero only, and one
+reporting sixteen or more units is outside the transport's four-bit unit
+field and refused rather than truncated. The scan is transport-generic:
+Bulk-Only units are scanned through `USBMassStorageUnits(pipes:interface:)`
+directly, and a UAS composition scans through per-unit transports, since
+each UAS transport carries its unit in every information unit. Each
+direct-access unit is then brought up as a `USBDisk` of its own; whether
+it has a medium and what its geometry is remains the disk's own bring-up.
+The SCSI command contract stays serialized across all of an interface's
+units: the one worker the interface's composition is built around owns
+every disk it makes, so two units never have a command on the wire at
+once.
+
 `USBDisk` probes a LUN and its geometry. It supports read/write (10 and 16),
 SYNCHRONIZE CACHE, and FUA only if reported. It never retries an ambiguous
 write or exposes partial read data. Media changes invalidate the cached
@@ -98,7 +117,10 @@ swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(com
 The package test checks CBW/CSW framing, stalls, media changes and bad grants,
 runs Bulk-Only and UAS disks through the real xHCI core on the register-level
 simulated controller, including SuperSpeed UAS streams and high-speed
-stream-less operation, and drives the same disk through the ring session
+stream-less operation, scans a five-unit Bulk-Only device (two direct-access
+units with media of their own, an empty unit, a unit of another device type
+and one that refuses even INQUIRY) and a multi-unit UAS device, and drives
+the same disk through the ring session
 transport: probe, reads and writes, a removal that detaches the transport
 and a host that stops answering. UAS is driven through the ring host at
 SuperSpeed with streams and at high speed without them, including automatic

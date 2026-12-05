@@ -28,6 +28,14 @@ private final class ShootdownFixture {
     states.advanced(by: cpu).pointee.acknowledge(ticket)
   }
 
+  func requested(_ cpu: Int) -> UInt64 {
+    states.advanced(by: cpu).pointee.requestedTicket()
+  }
+
+  func completed(_ cpu: Int) -> UInt64 {
+    states.advanced(by: cpu).pointee.completedTicket()
+  }
+
   func deallocate() {
     for i in 0..<count {
       references.baseAddress!.advanced(by: i).deinitialize(count: 1)
@@ -74,6 +82,14 @@ final class TranslationShootdownTests: XCTestCase {
     XCTAssertEqual(broadcasts, [ticket])
     XCTAssertEqual(locals, [])
     XCTAssertEqual(ipis, [])
+    XCTAssertEqual(fixture.completed(2), ticket)
+    var spuriousInvalidations = 0
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in
+        spuriousInvalidations += 1
+        return true
+      }), .none)
+    XCTAssertEqual(spuriousInvalidations, 0)
     XCTAssertEqual(shootdown.completion(), .idle)
   }
 
@@ -440,6 +456,217 @@ final class TranslationShootdownTests: XCTestCase {
     ])
   }
 
+  /// Target service is the complete IPI receiver half: it invalidates the
+  /// exact ticket before its acknowledgment can become completion evidence.
+  func testTargetServiceInvalidatesBeforeAcknowledgment() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    var events: [String] = []
+    let targets = [0, 2]
+    let result = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { ticket in
+          events.append("local\(ticket)")
+          return true
+        },
+        sendIpi: { cpu, ticket in
+          events.append("ipi\(cpu):\(ticket)")
+          return true
+        })
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+
+    let outcome = shootdown.serveTarget(on: 2) { serviceTicket in
+      XCTAssertLessThan(fixture.completed(2), serviceTicket)
+      events.append("invalidate\(serviceTicket)")
+      return true
+    }
+    XCTAssertEqual(outcome, .acknowledged(ticket: ticket))
+    XCTAssertEqual(events, [
+      "local\(ticket)", "ipi2:\(ticket)", "invalidate\(ticket)",
+    ])
+    XCTAssertEqual(shootdown.completion(), .complete(ticket))
+  }
+
+  /// A target with no owed ticket does not run architecture invalidation, and
+  /// a malformed CPU index is distinct evidence rather than a silent no-op.
+  func testTargetServiceWithoutARequestDoesNotInvalidate() {
+    let fixture = ShootdownFixture(2)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    var invalidations = 0
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 1, invalidate: { _ in
+        invalidations += 1
+        return true
+      }), .none)
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in
+        invalidations += 1
+        return true
+      }), .invalid)
+    XCTAssertEqual(invalidations, 0)
+  }
+
+  /// An architecture refusal is not completion evidence. The same ticket
+  /// remains owed and can be served after the machine owner repairs the cause.
+  func testTargetServiceFailureLeavesTheTicketOwed() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [2]
+    let result = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+
+    var attempts = 0
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in
+        attempts += 1
+        return false
+      }), .invalidationFailed(ticket: ticket))
+    XCTAssertEqual(shootdown.completion(), .pending(ticket))
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in
+        attempts += 1
+        return true
+      }), .acknowledged(ticket: ticket))
+    XCTAssertEqual(attempts, 2)
+    XCTAssertEqual(shootdown.completion(), .complete(ticket))
+  }
+
+  /// A retry can supersede an abandoned ticket reentrantly while its target is
+  /// inside the architecture invalidation. The stale ticket is explicit
+  /// uncertainty and the newer request still has to be served exactly.
+  func testTargetServiceReportsASupersededTicketWithoutAcknowledgingRetry() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [2]
+    let abandoned = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in false })
+    }
+    XCTAssertEqual(abandoned, .failed)
+    let abandonedTicket = fixture.requested(2)
+    XCTAssertEqual(abandonedTicket & 1, 1)
+
+    var retry: TranslationShootdownStart?
+    let outcome = shootdown.serveTarget(on: 2) { serviceTicket in
+      guard serviceTicket == abandonedTicket else { return true }
+      retry = targets.withUnsafeBufferPointer { targetBuffer in
+        unsafe shootdown.begin(
+          initiatingCpu: 0,
+          targets: targetBuffer,
+          broadcastAvailable: false,
+          broadcastInvalidate: { _ in true },
+          localInvalidate: { _ in true },
+          sendIpi: { _, _ in true })
+      }
+      return true
+    }
+    XCTAssertEqual(outcome, .superseded(ticket: abandonedTicket))
+    guard case .pending(let retryTicket)? = retry else {
+      XCTFail("retry \(String(describing: retry))")
+      return
+    }
+    XCTAssertEqual(fixture.requested(2), retryTicket)
+    XCTAssertLessThan(fixture.completed(2), retryTicket)
+    XCTAssertEqual(shootdown.completion(), .pending(retryTicket))
+
+    XCTAssertEqual(
+      shootdown.serveTarget(on: 2, invalidate: { _ in true }),
+      .acknowledged(ticket: retryTicket))
+    XCTAssertEqual(shootdown.completion(), .complete(retryTicket))
+  }
+
+  /// The interrupt-safe receiver masks the complete sample/invalidate/
+  /// acknowledge edge and restores only after completion evidence exists.
+  func testTargetServiceInterruptsAcknowledgesBeforeRestoring() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    let targets = [2]
+    let result = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+    var events: [String] = []
+    let outcome = shootdown.serveTargetInterrupts(
+      on: 2,
+      invalidate: { serviceTicket in
+        events.append("invalidate\(serviceTicket)")
+        return true
+      },
+      mask: {
+        events.append("mask")
+        return 91
+      },
+      restore: { token in
+        events.append("restore\(token)")
+        XCTAssertEqual(shootdown.completion(), .complete(ticket))
+      })
+    XCTAssertEqual(outcome, .acknowledged(ticket: ticket))
+    XCTAssertEqual(events, ["mask", "invalidate\(ticket)", "restore91"])
+  }
+
   /// Reference-type owner for the noncopyable coordinator so the escaping
   /// benchmark closure captures only the owner. Destruction order is exact:
   /// the coordinator dies before the CPU mailboxes and pinned target scratch.
@@ -479,8 +706,9 @@ final class TranslationShootdownTests: XCTestCase {
         broadcastAvailable: false,
         broadcastInvalidate: { _ in true },
         localInvalidate: { _ in true },
-        sendIpi: { cpu, ticket in
-          self.fixture.acknowledge(cpu, ticket: ticket)
+        sendIpi: { cpu, _ in
+          _ = self.coordinator.pointee.serveTarget(on: cpu, invalidate: { _ in true })
+          return true
         })
       if case .complete = result { return true }
       return false

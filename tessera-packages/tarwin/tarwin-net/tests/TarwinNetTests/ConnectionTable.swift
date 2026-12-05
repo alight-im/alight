@@ -85,6 +85,32 @@ final class ConnectionTableTests: XCTestCase {
     XCTAssertEqual(table.liveIds(), [b])
   }
 
+  func testObjectTableUsesOnlyCallerStorageAcrossAttach() {
+    let capacity = 2
+    let wordCount = TcpConnectionObjectTable.storageWords(capacity: capacity)!
+    let byteCount = TcpConnectionObjectTable.objectBytes(capacity: capacity)!
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: byteCount, alignment: MemoryLayout<TcpConnection>.alignment)
+    guard
+      let formatted = TcpConnectionObjectTable(
+        formatting: objects, flowWords: words, capacity: capacity, key: (7, 9))
+    else {
+      objects.deallocate()
+      words.deallocate()
+      return XCTFail("owner storage did not format")
+    }
+    let first = formatted.insert(connection(port: 5000))!
+    XCTAssertEqual(
+      TcpConnectionObjectTable(attaching: objects, flowWords: words)?.withConnection(first) {
+        $0.state
+      }, .idle)
+    formatted.removeAll()
+    XCTAssertEqual(formatted.count, 0)
+    objects.deallocate()
+    words.deallocate()
+  }
+
   func testMtuDifferenceDoesNotRekey() {
     // TcpTuple drops mtu/hops: same tuple, different path properties, is one identity.
     let pathA = TcpPath(

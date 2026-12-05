@@ -4,21 +4,47 @@ import UsbHost
 import UsbSimulation
 import XCTest
 
+/// What one logical unit of the simulated device is.
+enum SimulatedStorageUnit {
+  /// A direct-access block device of this many 512-byte blocks.
+  case directAccess(blocks: Int)
+  /// INQUIRY answers with the no-device peripheral qualifier and type.
+  case absent
+  /// INQUIRY answers as a connected device of another peripheral type.
+  case otherDevice(UInt8)
+  /// Even INQUIRY is refused with ILLEGAL REQUEST, the other shape a unit
+  /// that is not there can take.
+  case refusing
+}
+
 /// A Bulk-Only SCSI disk behind the simulated xHCI controller. The model
-/// checks the transport's phases itself and keeps the medium in memory.
+/// checks the transport's phases itself and keeps one medium per unit in
+/// memory. A command that fails records ILLEGAL REQUEST sense for the unit,
+/// which REQUEST SENSE then reports once.
 final class SimulatedMassStorage: SimulatedUsbDevice {
   static let blockBytes = 512
-  private var medium: [UInt8]
+  let units: [SimulatedStorageUnit]
+  private var media: [Int: [UInt8]] = [:]
+  private var senseKeys: [Int: UInt8] = [:]
   private var phase: Phase = .idle
   private enum Phase {
     case idle
     case inputData(tag: UInt32, bytes: [UInt8], transferBytes: Int)
-    case outputData(tag: UInt32, cdb: [UInt8], bytes: [UInt8], transferBytes: Int)
+    case outputData(tag: UInt32, lun: Int, cdb: [UInt8], bytes: [UInt8], transferBytes: Int)
     case status(tag: UInt32, status: UInt8, residue: Int)
   }
 
-  init(blocks: Int = 128) {
-    medium = [UInt8](repeating: 0, count: blocks * Self.blockBytes)
+  convenience init(blocks: Int = 128) {
+    self.init(units: [.directAccess(blocks: blocks)])
+  }
+
+  init(units: [SimulatedStorageUnit]) {
+    self.units = units
+    for (index, unit) in units.enumerated() {
+      if case .directAccess(let blocks) = unit {
+        media[index] = [UInt8](repeating: 0, count: blocks * Self.blockBytes)
+      }
+    }
     super.init(
       speed: .high,
       configurations: [
@@ -49,7 +75,7 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         noteProtocolError("GET MAX LUN with length \(setup.length)")
         return .stall
       }
-      return .data([0])
+      return .data([UInt8(units.count - 1)])
     case (0x21, 0xff):
       guard setup.length == 0, data.isEmpty else {
         noteProtocolError("a bulk-only reset with a data stage")
@@ -71,10 +97,16 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
     [0x55, 0x53, 0x42, 0x53] + little(tag) + little(UInt32(residue)) + [status]
   }
 
-  private func command(_ cdb: [UInt8], inputLength: Int) -> (bytes: [UInt8], status: UInt8) {
+  private func command(_ cdb: [UInt8], inputLength: Int, lun: Int) -> (bytes: [UInt8], status: UInt8) {
+    func failed() -> (bytes: [UInt8], status: UInt8) {
+      senseKeys[lun] = 5
+      return ([], 1)
+    }
+    let unit = units[lun]
     switch cdb[0] {
     case 0x12:  // INQUIRY
       if cdb[1] & 1 != 0 {
+        guard case .directAccess = unit else { return failed() }
         switch cdb[2] {
         case 0:
           return (Array([0, 0, 0, 2, 0xb0, 0xb2].prefix(inputLength)), 0)
@@ -88,24 +120,34 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         case 0xb2:
           return (Array([0, 0xb2, 0, 4, 0, 0x80, 0, 0].prefix(inputLength)), 0)
         default:
-          return ([], 1)
+          return failed()
         }
       }
+      if case .refusing = unit { return failed() }
       var answer = [UInt8](repeating: 0, count: 36)
+      switch unit {
+      case .directAccess: answer[0] = 0
+      case .absent: answer[0] = 0x7f
+      case .otherDevice(let type): answer[0] = type
+      case .refusing: break
+      }
       answer[2] = 5
       answer[3] = 2
       answer[4] = 31
       answer.replaceSubrange(8..<16, with: Array("TARWIN  ".utf8))
       answer.replaceSubrange(16..<32, with: Array("XHCI DISK       ".utf8))
       return (Array(answer.prefix(inputLength)), 0)
-    case 0x03:  // REQUEST SENSE: no sense data outstanding.
+    case 0x03:  // REQUEST SENSE: the key the unit last recorded, taken once.
       var sense = [UInt8](repeating: 0, count: 18)
       sense[0] = 0x70
+      sense[2] = senseKeys.removeValue(forKey: lun) ?? 0
       sense[7] = 10
       return (Array(sense.prefix(inputLength)), 0)
     case 0x1a:  // MODE SENSE(6), all pages, DBD: header only in four bytes.
+      guard case .directAccess = unit else { return failed() }
       return (Array([3, 0, 0, 0].prefix(inputLength)), 0)
     case 0x25:  // READ CAPACITY(10)
+      guard case .directAccess = unit, let medium = media[lun] else { return failed() }
       var answer = [UInt8](repeating: 0, count: 8)
       let last = medium.count / Self.blockBytes - 1
       for i in 0..<4 { answer[i] = UInt8(truncatingIfNeeded: last >> ((3 - i) * 8)) }
@@ -113,15 +155,16 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
       answer[6] = UInt8(Self.blockBytes >> 8)
       return (Array(answer.prefix(inputLength)), 0)
     case 0x28:  // READ(10)
-      guard cdb.count >= 10 else { return ([], 1) }
+      guard case .directAccess = unit, let medium = media[lun], cdb.count >= 10
+      else { return failed() }
       let lba = big(cdb[2..<6])
       let count = big(cdb[7..<9])
       let start = lba * Self.blockBytes
       let end = start + count * Self.blockBytes
-      guard end <= medium.count, inputLength == count * Self.blockBytes else { return ([], 1) }
+      guard end <= medium.count, inputLength == count * Self.blockBytes else { return failed() }
       return (Array(medium[start..<end]), 0)
     default:
-      return ([], 1)
+      return failed()
     }
   }
 
@@ -138,30 +181,40 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         UInt32(data[8]) | UInt32(data[9]) << 8 | UInt32(data[10]) << 16 | UInt32(data[11]) << 24)
       let input = data[12] & 0x80 != 0
       let length = Int(data[14] & 0x1f)
-      guard data[13] == 0, (1...16).contains(length) else {
-        noteProtocolError("a command wrapper for another unit or command length")
+      let lun = Int(data[13] & 0x0f)
+      guard data[13] & 0xf0 == 0, (1...16).contains(length) else {
+        noteProtocolError("a command wrapper with reserved bits or command length")
+        return .stall
+      }
+      guard lun < units.count else {
+        noteProtocolError("a command wrapper for unit \(lun) of \(units.count)")
         return .stall
       }
       let cdb = Array(data[15..<15 + length])
       if input {
-        let answer = command(cdb, inputLength: transferBytes)
+        let answer = command(cdb, inputLength: transferBytes, lun: lun)
         if answer.bytes.isEmpty, transferBytes != 0 {
           phase = .status(tag: tag, status: 1, residue: transferBytes)
         } else {
           phase = .inputData(tag: tag, bytes: answer.bytes, transferBytes: transferBytes)
         }
       } else if transferBytes == 0 {
-        let good = cdb[0] == 0 || cdb[0] == 0x35
+        let unit = units[lun]
+        let direct: Bool
+        if case .directAccess = unit { direct = true } else { direct = false }
+        let good = direct && (cdb[0] == 0 || cdb[0] == 0x35)
+        if !good { senseKeys[lun] = 5 }
         phase = .status(tag: tag, status: good ? 0 : 1, residue: 0)
       } else {
-        guard cdb[0] == 0x2a || cdb[0] == 0x42 else {
+        guard cdb[0] == 0x2a || cdb[0] == 0x42, case .directAccess = units[lun] else {
+          senseKeys[lun] = 5
           phase = .status(tag: tag, status: 1, residue: transferBytes)
           return .ack
         }
-        phase = .outputData(tag: tag, cdb: cdb, bytes: [], transferBytes: transferBytes)
+        phase = .outputData(tag: tag, lun: lun, cdb: cdb, bytes: [], transferBytes: transferBytes)
       }
       return .ack
-    case .outputData(let tag, let cdb, var bytes, let transferBytes):
+    case .outputData(let tag, let lun, let cdb, var bytes, let transferBytes):
       bytes += data
       guard bytes.count <= transferBytes else {
         noteProtocolError("more data-out bytes than the command wrapper declared")
@@ -169,7 +222,7 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         return .stall
       }
       if bytes.count < transferBytes {
-        phase = .outputData(tag: tag, cdb: cdb, bytes: bytes, transferBytes: transferBytes)
+        phase = .outputData(tag: tag, lun: lun, cdb: cdb, bytes: bytes, transferBytes: transferBytes)
         return .ack
       }
       var status: UInt8 = 0
@@ -178,8 +231,8 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         let count = big(cdb[7..<9])
         let start = lba * Self.blockBytes
         let end = start + count * Self.blockBytes
-        if count * Self.blockBytes == bytes.count, end <= medium.count {
-          medium.replaceSubrange(start..<end, with: bytes)
+        if count * Self.blockBytes == bytes.count, end <= media[lun, default: []].count {
+          media[lun]?.replaceSubrange(start..<end, with: bytes)
         } else {
           status = 1
         }
@@ -196,12 +249,13 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
         let count = big(bytes[16..<20])
         let start = lba * Self.blockBytes
         let end = start + count * Self.blockBytes
-        if end <= medium.count {
-          medium.replaceSubrange(start..<end, with: repeatElement(0, count: end - start))
+        if end <= media[lun, default: []].count {
+          media[lun]?.replaceSubrange(start..<end, with: repeatElement(0, count: end - start))
         } else {
           status = 1
         }
       }
+      if status != 0 { senseKeys[lun] = 5 }
       phase = .status(tag: tag, status: status, residue: 0)
       return .ack
     default:
@@ -224,8 +278,9 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
       return .data(Array(bytes.prefix(moved)))
     case .status(let tag, let status, let residue):
       guard length == 13 else {
-        noteProtocolError("a status transfer of \(length) bytes")
-        phase = .idle
+        // The command ended without its data phase: the host's data-in
+        // transfer is answered with a STALL, as a device does, and the
+        // status follows once the host has cleared the halt.
         return .stall
       }
       phase = .idle
@@ -254,12 +309,15 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
   private var phase: Phase = .idle
   private enum Phase {
     case idle
-    case inputData(tag: UInt16, cdb: [UInt8], transferBytes: Int)
+    case inputData(tag: UInt16, lun: UInt8, cdb: [UInt8], transferBytes: Int)
     case outputData(tag: UInt16, cdb: [UInt8], bytes: [UInt8], transferBytes: Int)
   }
 
-  init(blocks: Int = 128, speed: UsbSpeed = .superSpeed, unitAttention: Bool = false) {
+  let maximumLUN: UInt8
+
+  init(blocks: Int = 128, speed: UsbSpeed = .superSpeed, unitAttention: Bool = false, maximumLUN: UInt8 = 0) {
     self.unitAttention = unitAttention
+    self.maximumLUN = maximumLUN
     medium = [UInt8](repeating: 0, count: blocks * Self.blockBytes)
     streamed = speed.usesSuperSpeedEndpointCompanions
     func endpoint(_ address: UInt8, pipe: UInt8) -> SimulatedEndpoint {
@@ -323,9 +381,16 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
     phase = .idle
   }
 
-  private func command(_ cdb: [UInt8], inputLength: Int) -> (bytes: [UInt8], status: UInt8) {
+  private func command(
+    _ cdb: [UInt8], inputLength: Int, lun: UInt8
+  ) -> (bytes: [UInt8], status: UInt8) {
     switch cdb[0] {
     case 0x12:  // INQUIRY
+      if lun != 0 {
+        var absent = [UInt8](repeating: 0, count: 36)
+        absent[0] = 0x7f
+        return (Array(absent.prefix(inputLength)), 0)
+      }
       if cdb[1] & 1 != 0 {
         switch cdb[2] {
         case 0:
@@ -408,12 +473,18 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
       switch data[0] {
       case 1:
         guard data.count == 32, data[4] == 0, data[5] == 0, data[6] == 0,
-          data[8...15].elementsEqual([0, 0, 0, 0, 0, 0, 0, 0])
+          data[8] == 0, data[9] <= maximumLUN,
+          data[10...15].elementsEqual([0, 0, 0, 0, 0, 0])
         else {
           noteProtocolError("a malformed command IU")
           return .stall
         }
+        let lun = data[9]
         let cdb = Array(data[16..<32])
+        if lun != 0, cdb[0] != 0x12 {
+          finish(1, tag: tag)
+          return .ack
+        }
         switch dataShape(cdb) {
         case .none:
           if cdb[0] == 0, unitAttention {
@@ -423,7 +494,7 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
             finish(cdb[0] == 0 || cdb[0] == 0x35 ? 0 : 1, tag: tag)
           }
         case .input(let bytes):
-          phase = .inputData(tag: tag, cdb: cdb, transferBytes: bytes)
+          phase = .inputData(tag: tag, lun: lun, cdb: cdb, transferBytes: bytes)
           if !streamed { queue(ready(6, tag: tag), tag: tag) }
         case .output(let bytes):
           phase = .outputData(tag: tag, cdb: cdb, bytes: [], transferBytes: bytes)
@@ -512,7 +583,7 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
     }
     guard endpoint == 0x82 else { return .stall }
     switch phase {
-    case .inputData(let tag, let cdb, let transferBytes):
+    case .inputData(let tag, let lun, let cdb, let transferBytes):
       guard stream == self.stream(for: tag) else {
         noteProtocolError("data-in on stream \(stream) for tag \(tag)")
         return .stall
@@ -522,7 +593,7 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
         phase = .idle
         return .stall
       }
-      let answer = command(cdb, inputLength: transferBytes)
+      let answer = command(cdb, inputLength: transferBytes, lun: lun)
       finish(answer.status, tag: tag)
       return .data(answer.bytes)
     default:
