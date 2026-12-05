@@ -1,4 +1,170 @@
 # Tarwin specification audit
+Round 126, first increment, at 16614: fold the Tarwin-affecting landed
+changes of 16556 to 16614. They are 16556 (the hosted Metal driver treating
+an empty imported-placement list as a valid opaque black frame, matching an
+empty guest composition, and refusing a live private scanout backing as an
+import source through a weak live-backing index rather than letting scanout
+memory alias a later copy target; sections 22 and 34), 16559 (early-boot
+composition switching to the deep handoff-ownership admission: firmware-table
+structural prefixes are proved aligned and backed piecewise by suitable
+firmware or reserved entries without being dereferenced, the framebuffer is
+the exact aperture or absent and never usable memory, a nonzero panic-record
+pointer is the base of a panic-record extent, and the block, map, boot set,
+kernel reservation, framebuffer, event log, firmware-table prefixes and panic
+record are pairwise independent physical objects in one allocation-free
+memory-map pass; section 6), 16561 (hosted memory entries gaining XNU
+purgeable objects: object-wide nonvolatile, volatile and empty state is read
+and set through a mapping with the needed access, setting empty discards the
+contents at once, a later empty report is the section 13.8 memory-loss
+evidence, purge control of a non-purgeable object fails and Linux fails
+closed because Mach memory entries do not exist there; sections 13 and 34),
+16567 (an explicit process termination request preserving exactly the
+claimant presented to the once-only exit edge rather than letting the
+terminal job gate rewrite a concurrent exit, direct kill, crash or jetsam
+claim after the fact, recorded centrally as PT-005; section 11), 16569
+(usb-serial remote wakeup: line activity or a modem-line change of a
+function advertising remote wakeup resumes the suspended device,
+the driver's own transfer restart follows that device wake rather than a
+later host resume, and the serial wake event and wake-capable node are
+declared; sections 19 and 26), 16571 (epoch reclamation gaining
+interrupt-safe retirement and advancement forms that mask only around gate
+ownership and the bounded epoch-step/chain-cut critical section, restore the
+exact ticket before reclaim callbacks and preserve the oldest-first bounded
+batch, recorded centrally as SY-038; section 15), 16574 (catalog-built
+BLAKE3 page-index nodes carried in shared image state, pinned with process
+image resources and consumed by installer code page-in, whose population
+writes the advanced machine state back to the image resources; the Embedded
+installer probe specializes the allocation-free composition; sections 7 and
+13), 16575 (multipath TCP mapping and event planes converted to fixed slabs:
+128 mapping records probe before sequence-space commitment and share flight
+backpressure, event rings fixed at connection creation are drained after
+every input pass and a full one means the session has stopped reading a
+subflow it must treat as failed, recorded centrally as NET-110; section 21),
+16577 (x64 image staging installing an exact four-level identity map of only
+the handoff objects and kernel extent, using 2 MiB pages only for aligned
+blocks wholly inside one extent and small pages at edges so no hole or
+unrelated memory is rounded into the map; sections 6 and 7), 16580 (panic
+evidence exported only after canonical exact validation: one
+`PanicRecordValidation` projection replaces repeated fixed-format walks,
+recovery accepts a previous record only when its committed structure, CPU
+sections and complete log and trace tails all validate, malformed tails mean
+absence while the accepted export remains exactly the committed bytes, and
+the recovery benchmark pins bounded read cost; recorded centrally as OB-111
+and PN-069; sections 28 and 30), 16581 (`Channel.call` operand validation
+made one rule across blocking, asynchronous and ring forms: a nonempty
+handle array must be eight-aligned, response capacities must be
+kernel-indexable, an empty array's address is never examined, and misaligned
+input is refused before capture or completed without a send or owed
+completion; sections 10 and 16), 16584 (hosted attestation-challenge
+conformance over the hosted machine's TPM: tarboot's production SoC
+measurement extends PCRs 8 and 9 and the exact log is verified against live
+registers, while wrong digests, registers, truncated logs and developer-mode
+claims are refused, kernel measurement transitions are admitted only in
+order through the production TPM backend, a premature statement never
+reaches the quote backend, and the challenge binds nonce, measurement
+catalog, installation facts and the DICE chain with readiness ended by
+failure and soft reboot; sections 6, 25 and 34), 16585 (bootable recovery
+media authenticating a separately signed recovery boot set under the same
+enrolled roots, revocation state, trust policy, driver inventory and
+security floor as the train package, admitting only signed recovery
+selection in slot 2, staging atomically beside the authenticated train and
+checking the exact medium namespace byte for byte; sections 6, 29 and 30),
+16586 (hosted block QoS restart replay keeping the classes stamped at
+submission even when the process projection is removed before recovery,
+resolving each payload grant again under the new epoch, refusing the old
+driver's late completion and retiring both operations through the completion
+port; sections 20 and 34),
+16587 (tarboot's handoff composition carrying the machine-kept panic-record
+region as map type 9, requiring offset 208 to be zero or exactly its base,
+publishing the region even when no previous record exists so the entered
+kernel has somewhere to write one, and atomically refusing outside,
+overlapping or unowned regions; sections 6 and 30), 16588 (KMetal texture
+destruction closing the client reference at once so no new work is admitted
+while memory and the table slot drain behind GPU uses, CPU mappings and
+compositor sampling before reuse; section 22), 16590 (sealed-storage seal
+and open refusing overlapping input and output intervals before parsing or
+writing, while merely end-to-start touching intervals remain valid and the
+lower-level keyring repeats the proof, recorded centrally as SE-075;
+sections 9 and 25), 16591 (conformance shell validators sharing one compile
+discipline: every Swift compile, SwiftPM build or test is submitted through
+`swiftq`, QEMU, debuggers and already-built witnesses remain ordinary child
+processes, and a validator without the queue reports missing harness
+evidence and stops before compiling rather than bypassing the machine-wide
+limit; section 34), 16592 (release reproducibility removing linker-generated
+nondeterminism at its source: link-time debug-symbol entries that would
+record object paths are stripped, macOS links omit the otherwise random
+LC_UUID, and two independent release exports validate byte-identical while
+the binary still runs and codesign verification passes; section 29), 16593
+(`platform-tests.sh` completing the hosted integration sweep with the
+secure-element root, nested-virtualization and observation packages beside
+the existing production hosted machine, pager, loader, syscall gate,
+scheduler, clock, security, counter, block, network and file-system
+integration on the real host kernel; section 34), 16599 (recovery-media
+authentication completed by verifying the recovery kernel image's own note-2
+signature under the same signer class as the recovery boot-set archive, as
+tarboot does before installing an image, and by rejecting symlinked media
+directories rather than following them; sections 6, 29 and 30), 16601
+(hosted Metal frame paths indexing the state they use: duplicate imported
+backing rejection is a surface-ID set, compositor copy and hit retention are
+reference counted as compositions are acquired and retired, and neither
+frame path scans idle surfaces, outputs or imports, with scale-benchmark
+evidence; sections 22 and 34), 16602 (the x64 nested stage-one walker
+publishing accessed state for every entry used once a leaf is reached, even
+when the leaf or hierarchical permission check then faults, while dirty
+state is published only after a write the walker permits; section 23), 16604
+(fault-revocation completion proved through exact scoped backing-consumer
+counts maintained by the handoff ledger rather than by walking sharing
+fan-out again, with bounded target collection keeping probe-count scale
+evidence and scoped write-upgrade completion proved while read-only fan-out
+remains; section 13), 16605 (early-boot composition binding UEFI
+runtime-service admission to the immutable handoff root before memory
+inventory: the system-table address is never caller supplied, validation is
+total and one-shot inside caller-pinned physical memory, boot services are
+never read, inventory before the artifact is exact refusal evidence and a
+raw handoff with no root has exact absence evidence, recorded centrally as
+BO-111; sections 4 and 6), 16609 (usb-net remote wakeup: network input to a
+function whose configuration advertises remote wakeup resumes the suspended
+adapter and the driver's own transfer restart follows the device's wake
+rather than a later host resume; sections 19 and 26), 16611 (the tvmm
+virtio-net model implementing exact TCP/IPv4 and TCP/IPv6 transmit
+segmentation offload: feature dependencies and ECN authorization are
+enforced, the replicated-header length is parsed from the packet rather than
+trusted, negotiated GUEST_HDRLEN must agree with it, checksum metadata and
+segment size cross the link boundary with the whole superframe, and UDP,
+fragmentation and indeterminate shapes remain unsupported; sections 21 and
+24), 16612 (the aarch64 bare-metal user-fault probe entering EL0 in the VHE
+host regime and proving undefined-instruction, unmapped-read, unmapped-write
+and instruction-fetch faults through the real lower-AArch64 synchronous
+vector, exact user SP, ELR, SPSR, TPIDR, syndrome, fault address and scalar
+frames, dispatcher skipping and exact register-state resumption across the
+round trips; sections 10, 11, 18 and 34) and 16614 (the x64 user-copy probe
+mapping user-permission pages, proving SMAP itself faults with AC clear and
+that copies succeed only through the AC bracket, then faulting every exported
+load8, store8, copyin and copyout access label through the real vector entry
+so the published fixup returns failure with AC clear instead of panicking or
+looping; sections 10, 25 and 34). Sequence 16568 is a merged repetition of
+the loader feature-byte binding work whose rebased revision lists no
+remaining file change. Sequences 16579 and 16600 are this audit's own
+landings and have no implementation change. Sequences 16557, 16560, 16562,
+16563, 16564, 16566, 16570, 16572, 16573, 16576, 16583, 16589, 16594, 16595,
+16596, 16598, 16603, 16607, 16610 and 16613 are KiOS work with no Tarwin
+implementation change in their landed paths; 16558 and 16606 are KwiftDB
+work in swift-packages; 16582 and 16597 are Cairn infrastructure. Sequence
+16565 is repository mirror documentation; 16578 and 16608 are CI metadata.
+Sequences from 16615 remain unaudited. Run here: nothing; every fold is
+read-only source evidence. No status word changed. No specification text
+changed; the implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: PT-005, SY-038, PN-069,
+OB-111 and SE-075 are copied verbatim from their package rows. BO-111 is
+copied from the tarwin-boot bullet and recast as a table row with its reason
+stated from the composition contract. NET-110, cited by the tarwin-net
+README, WORKER and AUDIT narratives but never before written into this log,
+is composed here from those three statements of the same slab behavior. The
+tarwin-time TS numbering collision recorded in round 122 and distinct
+colliding identifiers AR-045, RC-014, SY-001 and SY-028 still require
+implementer renumbering.
+
 Round 125, first increment, at 16588: repair the execution-decision gap
 recorded in round 124. `decisions.md` now carries EX-124 through EX-195
 and EX-201 through EX-210 copied verbatim from

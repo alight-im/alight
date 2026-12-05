@@ -84,9 +84,10 @@ run_probe() {
 # compiler is part of the machine-local harness: a host Swift installation
 # without the embedded standard library of the target cannot produce evidence,
 # so capability is probed here instead of misreporting the kernel check as
-# failed. When EMBEDDED_SWIFTC names the capable compiler, a small generated
-# shim gives the probe's literal `swiftc` lookup that compiler and the
-# compiler's own bin directory supplies its companion Clang and LLD.
+# failed. For Embedded Swift execution, generated shims give each probe's
+# literal tool lookups the selected compiler and its companions;
+# toolchain-manager proxies and split LLVM installations are resolved once
+# below.
 embedded_capability_aarch64=
 embedded_capability_x64=
 embedded_capability_rv64=
@@ -131,12 +132,86 @@ embedded_swift_capable() {
     [ "$capability" = yes ]
 }
 
+# Some execution harnesses require a bin directory carrying the compiler's
+# companions (`swift`, `clang` and `ld.lld`) beside `swiftc`. A toolchain
+# manager commonly makes `swiftc` a proxy instead, and Xcode does not carry
+# `ld.lld` beside its Clang at all. Resolve the compiler's own toolchain and
+# the host's LLVM tools once, then materialize ordinary executable shims in
+# the harness temporary directory; no probe has to know which toolchain
+# manager or LLVM installation the host uses.
+embedded_toolchain_state=
+embedded_toolchain_dir=
+embedded_toolchain_swift=
+embedded_toolchain_swiftc=
+embedded_toolchain_clang=
+embedded_toolchain_ld_lld=
+
+embedded_toolchain() {
+    if [ -z "$embedded_toolchain_state" ]; then
+        embedded_toolchain_state=no
+        compiler=${EMBEDDED_SWIFTC:-swiftc}
+        compiler_path=$(command -v "$compiler" 2>/dev/null || true)
+        if [ -n "$compiler_path" ]; then
+            compiler_bin=$(CDPATH= cd -- "$(dirname -- "$compiler_path")" && pwd)
+            toolchain_bin=$compiler_bin
+            resources=$("$compiler_path" -print-target-info 2>/dev/null | sed -n 's/.*"runtimeResourcePath": "\(.*\)".*/\1/p')
+            if [ -n "$resources" ] && [ -x "$resources/../../bin/swiftc" ]; then
+                toolchain_bin=$(CDPATH= cd -- "$resources/../../bin" && pwd)
+            fi
+            embedded_toolchain_swiftc=$compiler_path
+            embedded_toolchain_swift=$toolchain_bin/swift
+            if [ ! -x "$embedded_toolchain_swift" ]; then
+                embedded_toolchain_swift=$(command -v swift 2>/dev/null || true)
+            fi
+            embedded_toolchain_clang=$toolchain_bin/clang
+            if [ ! -x "$embedded_toolchain_clang" ]; then
+                embedded_toolchain_clang=
+                if llvm_tool clang; then
+                    embedded_toolchain_clang=$(command -v clang 2>/dev/null || true)
+                fi
+            fi
+            embedded_toolchain_ld_lld=$toolchain_bin/ld.lld
+            if [ ! -x "$embedded_toolchain_ld_lld" ]; then
+                embedded_toolchain_ld_lld=
+                if llvm_tool ld.lld; then
+                    embedded_toolchain_ld_lld=$(command -v ld.lld 2>/dev/null || true)
+                fi
+            fi
+            if [ -n "$embedded_toolchain_swift" ] && [ -n "$embedded_toolchain_swiftc" ] &&
+                [ -n "$embedded_toolchain_clang" ] && [ -n "$embedded_toolchain_ld_lld" ]; then
+                shimdir=$out/embedded-toolchain-shims
+                mkdir -p "$shimdir"
+                printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_SWIFT" "$@"' >"$shimdir/swift"
+                printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC" "$@"' >"$shimdir/swiftc"
+                printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_CLANG" "$@"' >"$shimdir/clang"
+                printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD" "$@"' >"$shimdir/ld.lld"
+                chmod +x "$shimdir/swift" "$shimdir/swiftc" "$shimdir/clang" "$shimdir/ld.lld"
+                embedded_toolchain_dir=$shimdir
+                embedded_toolchain_state=yes
+            fi
+        fi
+    fi
+    [ "$embedded_toolchain_state" = yes ]
+}
+
 run_script_embedded() {
     script=$1
     shift
     compiler=${EMBEDDED_SWIFTC:-swiftc}
     compiler_path=$(command -v "$compiler" 2>/dev/null || true)
     host_swiftc=$(command -v swiftc 2>/dev/null || true)
+    if embedded_toolchain; then
+        ( export TARWIN_EMBEDDED_SWIFTC="$embedded_toolchain_swiftc"
+          export TARWIN_EMBEDDED_TOOLCHAIN_SWIFT="$embedded_toolchain_swift"
+          export TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC="$embedded_toolchain_swiftc"
+          export TARWIN_EMBEDDED_TOOLCHAIN_CLANG="$embedded_toolchain_clang"
+          export TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD="$embedded_toolchain_ld_lld"
+          PATH="$embedded_toolchain_dir:$PATH"
+          export PATH
+          if [ -z "${SWIFT_TOOLCHAIN:-}" ]; then export SWIFT_TOOLCHAIN="$embedded_toolchain_dir"; fi
+          run_script "$script" "$@" )
+        return "$?"
+    fi
     if [ "$compiler_path" = "$host_swiftc" ]; then
         run_script "$script" "$@"
         return 0
@@ -147,6 +222,7 @@ run_script_embedded() {
     chmod +x "$shimdir/swiftc"
     compiler_bin=$(CDPATH= cd -- "$(dirname -- "$compiler_path")" && pwd)
     ( export TARWIN_EMBEDDED_SWIFTC="$compiler_path" PATH="$shimdir:$compiler_bin:$PATH"
+      if [ -z "${SWIFT_TOOLCHAIN:-}" ]; then export SWIFT_TOOLCHAIN="$compiler_bin"; fi
       run_script "$script" "$@" )
 }
 
@@ -344,6 +420,7 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserFaultProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SyscallEntryProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/APTrampolineProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
@@ -500,6 +577,28 @@ run_guest_script "$root/conformance/check-security-guest.sh"
 run_guest_script "$root/conformance/check-trace-guest.sh"
 run_guest_script "$root/conformance/check-network-guest.sh"
 run_guest_script "$root/conformance/check-loader-guest.sh"
+
+# The read-only storage guest is the monitor-harness disk boot beneath the
+# adapter-scored Storage suite: on each ISA it enters the debug guest through
+# the real stage-two monitor and verifies both an intact TRFS page and the
+# rejection of a tampered payload. The script names all three ISAs
+# unconditionally, so it gates on the host covering every emulator and
+# embedded target. Its harness polls a bounded serial capture, so it needs
+# nice but not the timeout command the conformance guest plans use.
+if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have nice; then
+    if embedded_toolchain; then
+        select_embedded_archs aarch64 x64 rv64
+        if [ -z "$embedded_missing_archs" ]; then
+            run_script_embedded "$root/conformance/check-storage-guest.sh"
+        else
+            echo "storage guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+        fi
+    else
+        echo "storage guest: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)" >&2
+    fi
+else
+    echo "storage guest: not run on this host (not all three QEMU system emulators or nice are on PATH)" >&2
+fi
 run_guest_script "$root/conformance/check-storage-suite-guest.sh"
 
 # The machine-clock preemption bound is its own diagnostic because it needs

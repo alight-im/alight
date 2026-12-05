@@ -1,6 +1,7 @@
 import Foundation
 import TarbootSet
 import TarwinBoot
+import TarwinFAT
 import TarwinUpdate
 import TarwinUpdateAuthority
 import XCTest
@@ -605,6 +606,212 @@ final class RecoveryMediaTests: XCTestCase {
       original,
       FileManager.default.contents(
         atPath: output.appendingPathComponent("EFI/TARWIN/BOOT-RECOVERY.TIR").path))
+  }
+
+  func testBootableVolumeImageStagesAndValidatesEndToEnd() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+
+    let staged = try stageBootableRecoveryVolumeImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(staged.bootSet.kernelDigest, input.kernel)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+
+    let report = try validateBootableRecoveryVolumeImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, image: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(report.train.systemRoot, fixture.targetRoot)
+    XCTAssertEqual(report.bootSet.kernelDigest, input.kernel)
+  }
+
+  func testBootableVolumeImageBytesAreReproducible() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let first = temporaryMediaRoot().appendingPathComponent("first.img")
+    let second = temporaryMediaRoot().appendingPathComponent("second.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: first.deletingLastPathComponent().deletingLastPathComponent())
+      try? FileManager.default.removeItem(
+        at: second.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    for output in [first, second] {
+      _ = try stageBootableRecoveryVolumeImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, output: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    }
+
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: first.path),
+      FileManager.default.contents(atPath: second.path))
+  }
+
+  func testATamperedVolumeImageObjectIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryVolumeImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    let volume = try FatFileSystem(medium)
+    let efi = try volume.lookup(parent: volume.root, name: Array("EFI".utf8))
+    let tarwin = try volume.lookup(parent: efi, name: Array("TARWIN".utf8))
+    let file = try volume.lookup(parent: tarwin, name: Array("BOOT-RECOVERY.TIR".utf8))
+    var byte = try volume.read(file, offset: 0, count: 1)
+    byte[0] ^= 0xff
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: byte), 1)
+    try volume.sync()
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryVolumeImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainRecoveryMediaError,
+        .objectMismatch("EFI/TARWIN/BOOT-RECOVERY.TIR"))
+    }
+  }
+
+  func testAForeignObjectInTheVolumeNamespaceIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryVolumeImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    let volume = try FatFileSystem(medium)
+    let efi = try volume.lookup(parent: volume.root, name: Array("EFI".utf8))
+    let tarwin = try volume.lookup(parent: efi, name: Array("TARWIN".utf8))
+    let extra = try volume.create(parent: tarwin, name: Array("EXTRA.BIN".utf8), directory: false)
+    XCTAssertEqual(try volume.write(extra, offset: 0, bytes: [9]), 1)
+    try volume.sync()
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryVolumeImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainRecoveryMediaError,
+        .unexpectedObject("EFI/TARWIN/EXTRA.BIN"))
+    }
+  }
+
+  func testVolumeGeometrySelectsTheFormatItsPayloadRequires() throws {
+    let small = try XCTUnwrap(recoveryVolumeImageGeometry(fileSizes: [1024, 2048]))
+    XCTAssertEqual(small.format, .fat16)
+    let large = try XCTUnwrap(
+      recoveryVolumeImageGeometry(fileSizes: [
+        trainRecoveryMediaMaximumFileBytes, trainRecoveryMediaMaximumFileBytes,
+      ]))
+    XCTAssertEqual(large.format, .fat32)
+  }
+
+  func testADirtyVolumeImageIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryVolumeImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    let boot = try XCTUnwrap(medium.read(at: 0, count: 512))
+    let reserved = Int(boot[14]) | Int(boot[15]) << 8
+    let fatSectors = Int(boot[22]) | Int(boot[23]) << 8
+    for copy in 0..<2 {
+      let entry = UInt64((reserved + copy * fatSectors) * 512 + 2)
+      XCTAssertTrue(medium.write(at: entry, bytes: [0xff, 0x3f]))
+    }
+    XCTAssertTrue(medium.flush())
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryVolumeImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      guard case .invalidVolumeImage = error as? TrainRecoveryMediaError else {
+        XCTFail("unexpected error: \(error)")
+        return
+      }
+    }
+  }
+
+  func testBootableVolumeImageStagingRefusesToOverwriteAnExistingImage() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery.img")
+    try FileManager.default.createDirectory(
+      at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data([1]).write(to: output)
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+
+    XCTAssertThrowsError(
+      try stageBootableRecoveryVolumeImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, output: output.path,
+        authority: fixture.authority,
+        authenticateRecovery: recoveryAuthentication(
+          targetRoot: fixture.targetRoot, kernel: input.kernel))
+    ) { error in
+      XCTAssertEqual(error as? TrainRecoveryMediaError, .outputConflict(output.path))
+    }
+    XCTAssertEqual(FileManager.default.contents(atPath: output.path), Data([1]))
   }
 
   func testRecoveryMediaStagingBenchmark() throws {

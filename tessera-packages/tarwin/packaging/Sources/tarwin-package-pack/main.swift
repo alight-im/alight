@@ -43,6 +43,18 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack bootimage --package <archive> --output <volume-image>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack bootimagecheck --package <archive> --image <volume-image>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -87,7 +99,7 @@ var arguments = Array(CommandLine.arguments.dropFirst())
 guard let mode = arguments.first,
   [
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
-    "mediacheck", "bootmedia", "bootmediacheck",
+    "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -98,6 +110,7 @@ var package: String?
 var directory: String?
 var metadataPath: String?
 var mediaPath: String?
+var imagePath: String?
 var recoveryBootSetPath: String?
 var recoverySignaturePath: String?
 var drivers: [String] = []
@@ -117,6 +130,7 @@ while !arguments.isEmpty {
   case "--directory": directory = value
   case "--metadata": metadataPath = value
   case "--media": mediaPath = value
+  case "--image": imagePath = value
   case "--recovery-boot-set": recoveryBootSetPath = value
   case "--recovery-signature": recoverySignaturePath = value
   case "--boot-driver": drivers.append(value)
@@ -224,6 +238,22 @@ do {
       try validateBootableRecoveryMedia(
         package: package, recoveryBootSet: recoveryBootSetPath,
         recoverySignature: recoverySignaturePath, media: mediaPath,
+        options: validationOptions()))
+  case "bootimage":
+    guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printBootableReport(
+      try stageBootableRecoveryVolumeImage(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, output: output,
+        options: validationOptions()))
+  case "bootimagecheck":
+    guard let package, let imagePath, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printBootableReport(
+      try validateBootableRecoveryVolumeImage(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, image: imagePath,
         options: validationOptions()))
   default: usage()
   }
