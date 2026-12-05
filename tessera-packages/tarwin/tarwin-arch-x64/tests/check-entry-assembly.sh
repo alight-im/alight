@@ -237,6 +237,51 @@ body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
 if 'movl $TARWIN_X64_MXCSR_RESET, TARWIN_X64_CONTEXT_XSAVE_MXCSR(%rdi)' not in body:
     raise SystemExit('context initialization does not seed reset MXCSR for XRSTOR')
 PY
+# Both machine-context switch forms preserve PKRU while CR4.PKE is active:
+# the outgoing register is read before the XSAVE handoff and the incoming
+# register is published after XRSTOR, before control reaches the new thread.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+for name, tail in (
+    ('tarwin_x64_context_switch:', '/* Process-boundary form of the complete eager-vector switch.'),
+    ('tarwin_x64_context_switch_xsave:', '/* Standalone ordinary floating-point/vector copies'),
+):
+    start = text.index(name)
+    end = text.index(tail, start)
+    body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
+    body = [line for line in body if line]
+    for required in (
+        'rdpkru', 'mov %rax, TARWIN_X64_CONTEXT_PKRU(%rdi)',
+        'mov TARWIN_X64_CONTEXT_PKRU(%rsi), %rax', 'wrpkru'):
+        if required not in body:
+            raise SystemExit(name + ' is missing PKRU preservation step ' + required)
+    if body.count('rdpkru') != 1 or body.count('wrpkru') != 1:
+        raise SystemExit(name + ' does not transfer PKRU exactly once')
+    if not (body.index('rdpkru') < body.index('xsave64 TARWIN_X64_CONTEXT_XSAVE(%rdi)' if name == 'tarwin_x64_context_switch:' else 'xsave64 (%r9)')
+            < body.index('xrstor64 TARWIN_X64_CONTEXT_XSAVE(%rsi)' if name == 'tarwin_x64_context_switch:' else 'xrstor64 (%r10)')
+            < body.index('wrpkru')):
+        raise SystemExit(name + ' orders PKRU around the machine transition incorrectly')
+    if body.count('test $0x400000, %eax') < 2:
+        raise SystemExit(name + ' does not gate both PKRU instructions on CR4.PKE')
+PY
+# Kernel entry derives CR4.PKE exactly from CPUID.(7,0):ECX[3]. The bit is
+# activated only when enumerated; no user-image exposure decision is hidden
+# in this per-CPU control transition.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+start = text.index('tarwin_x64_kernel_entry:')
+end = text.index('lea tarwin_x64_boot_stack_top(%rip), %rsp', start)
+body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
+body = [line for line in body if line]
+sequence = ('mov %ecx, %eax', 'and $0x8, %eax', 'shl $19, %eax', 'or %eax, %esi')
+for instruction in sequence:
+    if instruction not in body:
+        raise SystemExit('kernel entry is missing CR4.PKE derivation step ' + instruction)
+if not any(body[index:index + len(sequence)] == list(sequence) for index in range(len(body) - len(sequence) + 1)):
+    raise SystemExit('kernel entry does not derive CR4.PKE as one exact instruction sequence')
+PY
 # The mask-exact lazy-state primitives pass the complete 64-bit mask through
 # EDX:EAX rather than truncating optional components above bit 31.
 python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
@@ -289,7 +334,7 @@ start = text.index('tarwin_x64_context_switch_xsave:')
 end = text.index('/* Standalone ordinary floating-point/vector copies', start)
 body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
 body = [line for line in body if line]
-for required in ('cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8', 'cmp $TARWIN_X64_XSAVE_EAGER_APX_MASK, %r8', 'cmp $TARWIN_X64_XSAVE_EAGER_AVX512_APX_MASK, %r8', 'xsave64 (%r9)', 'xrstor64 (%r10)', 'rstorssp (%rcx)', 'saveprevssp', 'ret'):
+for required in ('cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8', 'cmp $TARWIN_X64_XSAVE_EAGER_APX_MASK, %r8', 'cmp $TARWIN_X64_XSAVE_EAGER_AVX512_APX_MASK, %r8', 'xsave64 (%r9)', 'xrstor64 (%r10)', 'rdpkru', 'wrpkru', 'rstorssp (%rcx)', 'saveprevssp', 'ret'):
     if required not in body:
         raise SystemExit('extended context switch is missing ' + required)
 if not (body.index('xsave64 (%r9)') < body.index('mov TARWIN_X64_CONTEXT_RSP(%rsi), %rsp') < body.index('xrstor64 (%r10)') < body.index('rstorssp (%rcx)')):

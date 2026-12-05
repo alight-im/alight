@@ -3444,6 +3444,93 @@ tarwin_aarch64_cache_clean_poc:
     dsb sy
     ret
 
+/* CTR_EL0 discovery for cache geometry.  DminLine is implementation
+ * evidence; no cache-line size is guessed in software.
+ */
+.balign 16
+.globl tarwin_aarch64_read_ctr
+tarwin_aarch64_read_ctr:
+    bti c
+    mrs x0, ctr_el0
+    ret
+
+/* Data-cache maintenance of [x0, x0 + x1) to the point of coherency.  The
+ * caller has validated a nonempty non-overflowing range and, for invalidate,
+ * whole-line ownership against CTR_EL0.DminLine.  Each wrapper selects the
+ * architectural operation and enters the common geometry sequence: align the
+ * first address down to the discovered data-cache line stride, count every
+ * line through the last byte, maintain the lines in ascending order and put
+ * one system DSB before and after the loop.  The leading barrier closes the
+ * window in which a CPU write or device-completion access could otherwise
+ * pass maintenance; the trailing barrier makes completion system-visible
+ * before the composition's next device access or CPU read.  A zero byte
+ * count is only a defensive assembly boundary and performs no operation.
+ */
+.balign 16
+.globl tarwin_aarch64_cache_clean_poc_range
+tarwin_aarch64_cache_clean_poc_range:
+    bti c
+    mov x2, #0
+    b tarwin_aarch64_cache_range_common
+
+.balign 16
+.globl tarwin_aarch64_cache_flush_poc_range
+tarwin_aarch64_cache_flush_poc_range:
+    bti c
+    mov x2, #1
+    b tarwin_aarch64_cache_range_common
+
+.balign 16
+.globl tarwin_aarch64_cache_invalidate_poc_range
+tarwin_aarch64_cache_invalidate_poc_range:
+    bti c
+    mov x2, #2
+    b tarwin_aarch64_cache_range_common
+
+.balign 16
+tarwin_aarch64_cache_range_common:
+    cbz x1, 9f
+    mrs x3, ctr_el0
+    ubfx x3, x3, #16, #4          /* DminLine, log2 words */
+    add x3, x3, #2                /* words to bytes */
+    mov x4, #1
+    lsl x4, x4, x3                /* data-cache maintenance stride */
+    sub x9, x4, #1
+    bic x5, x0, x9                /* first touched line */
+    sub x6, x1, #1
+    add x6, x0, x6                /* last byte; caller proved no overflow */
+    sub x6, x6, x5
+    lsr x6, x6, x3
+    add x7, x6, #1                /* touched line count */
+    dsb sy
+    cmp x2, #0
+    b.eq 1f
+    cmp x2, #1
+    b.eq 2f
+
+    mov x6, x7
+3:  dc ivac, x5
+    add x5, x5, x4
+    subs x6, x6, #1
+    b.ne 3b
+    b 8f
+
+1:  mov x6, x7
+4:  dc cvac, x5
+    add x5, x5, x4
+    subs x6, x6, #1
+    b.ne 4b
+    b 8f
+
+2:  mov x6, x7
+5:  dc civac, x5
+    add x5, x5, x4
+    subs x6, x6, #1
+    b.ne 5b
+
+8:  dsb sy
+9:  ret
+
 /* Synchronize instruction bytes in [x0, x0 + x1) for execution.  The caller
  * has validated a nonzero non-overflowing range; the zero-count branch is
  * only a defensive boundary for an assembly-only caller.  CTR_EL0's IminLine

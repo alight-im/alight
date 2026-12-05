@@ -6,6 +6,7 @@ import Testing
   #expect(X64MachineContextLayout.stackPointer == 48)
   #expect(X64MachineContextLayout.instructionPointer == 56)
   #expect(X64MachineContextLayout.shadowToken == 64)
+  #expect(X64MachineContextLayout.pkru == 72)
   #expect(X64MachineContextLayout.xsave == 128)
   #expect(X64MachineContextLayout.xsave + X64MachineContextLayout.xsaveBytes == X64MachineContextLayout.size)
   #expect(X64MachineContextLayout.alignment == 64)

@@ -298,20 +298,24 @@ public struct X64UserTranslation: ~Copyable {
   /// mapping-time snapshot.
   @_semantics("tarwin.context.any")
   public mutating func insertCached(
-    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
+    protectionKey: UInt8 = 0
   ) -> Bool {
     guard userVirtualValid(virtual) else { return false }
     let leaf = x64UserPageCached(
-      physical, paBits: paBits, write: write, execute: execute, cachePolicy: cachePolicy)
+      physical, paBits: paBits, write: write, execute: execute, cachePolicy: cachePolicy,
+      protectionKey: protectionKey)
     guard leaf != 0 else { return false }
     return root.insert(virtual: virtual, physical: physical, leaf: leaf)
   }
 
   @_semantics("tarwin.context.any")
-  public mutating func insert(virtual: UInt64, physical: UInt64, write: Bool, execute: Bool) -> Bool
-  {
+  public mutating func insert(
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, protectionKey: UInt8 = 0
+  ) -> Bool {
     insertCached(
-      virtual: virtual, physical: physical, write: write, execute: execute, cachePolicy: .writeBack)
+      virtual: virtual, physical: physical, write: write, execute: execute, cachePolicy: .writeBack,
+      protectionKey: protectionKey)
   }
 
   /// Insert one transparent 2 MiB or 1 GiB user leaf.  The virtual and
@@ -322,7 +326,7 @@ public struct X64UserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertLargeCached(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy, level: X64LargePageLevel
+    cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, protectionKey: UInt8 = 0
   ) -> Bool {
     let size = level.bytes
     guard userVirtualRangeValid(virtual, bytes: size), virtual & (size - 1) == 0,
@@ -330,7 +334,7 @@ public struct X64UserTranslation: ~Copyable {
     else { return false }
     let leaf = x64UserLargePageCached(
       physical, paBits: paBits, write: write, execute: execute, cachePolicy: cachePolicy,
-      level: level)
+      level: level, protectionKey: protectionKey)
     guard leaf != 0 else { return false }
     return root.insert(
       virtual: virtual, physical: physical, leaf: leaf, targetLevel: level.rawValue)
@@ -339,11 +343,12 @@ public struct X64UserTranslation: ~Copyable {
   /// Default write-back form of insertLargeCached.
   @_semantics("tarwin.context.any")
   public mutating func insertLarge(
-    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, level: X64LargePageLevel
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, level: X64LargePageLevel,
+    protectionKey: UInt8 = 0
   ) -> Bool {
     insertLargeCached(
       virtual: virtual, physical: physical, write: write, execute: execute,
-      cachePolicy: .writeBack, level: level)
+      cachePolicy: .writeBack, level: level, protectionKey: protectionKey)
   }
 
   /// Read a 2 MiB or 1 GiB leaf through the walk for composition audit.  An

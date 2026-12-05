@@ -9,6 +9,7 @@ public enum EarlyBootOutcome: Equatable {
   /// The kernel's channel machinery could not make the pair.
   case noSpace
   /// The child end could not be installed as the process's initial handle.
+  /// Both ends of the unpublished pair were closed again.
   case installFailed
   /// The service index or process identity passed to the boot sequence is
   /// not one it can start. Nothing was written; nothing was consumed.
@@ -52,13 +53,16 @@ public protocol EarlyBootMachine {
   /// The transport that writes through `peer`.
   func writer(for peer: End) -> Write
   /// Give the suspended process its initial and only handle (Tarwin
-  /// section 11.2 step 1). False when the process's table cannot take it;
-  /// the composition then never starts the process and ends it instead,
-  /// which closes whatever it holds.
+  /// section 11.2 step 1). False when the process's table cannot take it.
+  /// The operation is atomic: false means the process does not hold `child`,
+  /// which therefore remains kernel-held for the boot sequence to close.
+  /// The composition then never starts the process and ends it instead,
+  /// which closes whatever it does hold.
   mutating func installInitial(_ child: End, of process: UInt64) -> Bool
   /// Close a kernel-held end that was never consumed into a startup
-  /// message: the write side of a failed boot attempt, or the peer end of
-  /// a service no other service is wired to hold.
+  /// message: either side of a pair whose initial-handle installation
+  /// failed, the write side of a later failed boot attempt, or the peer
+  /// end of a service no other service is wired to hold.
   mutating func closeKernelEnd(_ end: End)
 }
 
@@ -105,6 +109,7 @@ public enum EarlyServiceBoot {
     guard service < services.count, process != 0 else { return .unwired }
     guard let pair = machine.makePair() else { return .noSpace }
     guard machine.installInitial(pair.child, of: process) else {
+      machine.closeKernelEnd(pair.child)
       machine.closeKernelEnd(pair.peer)
       return .installFailed
     }
