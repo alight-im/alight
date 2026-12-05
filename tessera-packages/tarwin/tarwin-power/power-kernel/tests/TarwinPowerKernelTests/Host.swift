@@ -102,8 +102,12 @@ final class Host: @unchecked Sendable {
   enum ThermalStep: Equatable {
     case program(UInt32)
     case enforce(UInt32)
+    case observed
   }
   private(set) var thermalSteps: [ThermalStep] = []
+  private(set) var thermalObservations: [
+    (evaluation: ThermalZoneEvaluation, at: UInt64, infoPublications: Int)
+  ] = []
   private(set) var thermalEnforcements: [UInt32: ThermalPressureDecision] = [:]
   var firmwareTemperatures: [UInt64: Int] = [:]
   var firmwareTemperature: Int?
@@ -776,6 +780,15 @@ final class Host: @unchecked Sendable {
         if let decision = target.latest { throttle = max(throttle, decision.cpuThrottlePercent) }
       }
       return throttle
+    }
+    func powerThermalEvaluationApplied(_ evaluation: ThermalZoneEvaluation, at now: UInt64) {
+      host.record {
+        if $0.recording {
+          $0.thermalSteps.append(.observed)
+          $0.thermalObservations.append(
+            (evaluation: evaluation, at: now, infoPublications: $0.infoPublications))
+        }
+      }
     }
     func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int? {
       host.record {

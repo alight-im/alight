@@ -465,7 +465,7 @@ private final class MirrorSourceMemory {
 /// Validate a mirror against the authenticated extraction of one validated
 /// package: every object of both slots and every edition, each fetched
 /// through the device's transport and compared byte for byte.
-private func validateExtractedMirror(
+func validateExtractedMirror(
   extraction: URL, report: TrainPublicationReport,
   host: String, port: UInt16, prefix: String
 ) throws -> TrainMirrorReport {

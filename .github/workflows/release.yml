@@ -88,7 +88,9 @@ name: Release
 #   the release container's private copy of it on the machine that runs the
 #   download; their dynamic dependency closure is inspected before upload and
 #   again after the artifact round-trip so a toolchain runtime library cannot
-#   re-enter as a hidden runtime requirement. macOS binaries are likewise
+#   re-enter as a hidden runtime requirement, and any ELF RPATH or RUNPATH is
+#   refused because a single-file download has no portable library search path.
+#   macOS binaries are likewise
 #   inspected on their builder and may dynamically reference only system
 #   libraries, never a toolchain, Homebrew or package-manager installation
 #   the single-file download does not carry;

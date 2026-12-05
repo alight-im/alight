@@ -1,3 +1,4 @@
+import Foundation
 import Synchronization
 import TarwinArchHostedMachine
 import TarwinIPC
@@ -180,8 +181,10 @@ private struct HostedLimitSnapshotTransfers: ChannelPageTransfers {
   mutating func releaseCopyOnWrite(_ token: UInt64) {}
 }
 
-private final class HostedLimitAtomicFlag: @unchecked Sendable {
-  var value = false
+/// The result of a body running on a started virtual CPU, published with
+/// release ordering for the thread that joins it.
+private final class HostedLimitCPUResult: @unchecked Sendable {
+  let value = Atomic<Bool>(false)
 }
 
 /// Runs two bodies as two virtual CPUs of the machine at once: the second on
@@ -193,12 +196,16 @@ private func concurrentCPUPair(
   first: @escaping @Sendable () -> Bool,
   second: @escaping @Sendable () -> Bool
 ) -> (Bool, Bool)? {
-  let secondResult = HostedLimitAtomicFlag()
-  guard let thread = machine.start(cpu: 1, { secondResult.value = second() }) else { return nil }
+  let secondResult = HostedLimitCPUResult()
+  guard
+    let thread = machine.start(cpu: 1, {
+      secondResult.value.store(second(), ordering: .releasing)
+    })
+  else { return nil }
   let firstResult = machine.run(cpu: 0, first)
   thread.join()
   guard let firstResult else { return nil }
-  return (firstResult, secondResult.value)
+  return (firstResult, secondResult.value.load(ordering: .acquiring))
 }
 
 /// Attaches a fresh producer endpoint over memory whose header states
@@ -542,73 +549,90 @@ func makeChannelHandleLimitCase() -> HostedCase {
   }
 }
 
-/// Runs `body` with one production channel queue over storage for exactly
-/// `messages` queue entries and one handle table. The grant storage is the
-/// production shape even when the case carries no handles; it remains
-/// uninitialized because grants exist only while messages are queued. The
-/// queue is closed and every byte of initialized storage is torn down before
-/// the answer returns, so cleanup is exercised rather than asserted.
-private func withHostedLimitChannelQueue<T>(
-  messages: Int, byteCapacity: Int,
-  _ body: (inout ChannelQueue, inout HandleTable) -> T
-) -> T? {
-  guard messages > 0, byteCapacity > 0 else { return nil }
-  let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: messages)
-  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCapacity, alignment: 8)
-  let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: messages * 64)
-  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
-  lengths.initialize(repeating: ChannelSize())
-  payload.initializeMemory(as: UInt8.self, repeating: 0)
-  guard var table = HandleTable(storage: cells, salt: 33) else {
-    cells.deallocate()
-    grants.deallocate()
-    payload.deallocate()
-    lengths.deinitialize()
-    lengths.deallocate()
-    return nil
+/// One production channel queue and handle table behind the caller-owned
+/// lock the kernel composition is specified to hold. The grant storage is
+/// the production shape even when the case carries no handles; it remains
+/// uninitialized because grants exist only while messages are queued. Every
+/// operation below takes the same lock, so concurrent virtual CPUs exercise
+/// one bounded mechanism rather than independent queues that could hide an
+/// overcommit. Teardown closes the receiver and drains both object owners,
+/// so cleanup is exercised rather than asserted.
+private final class HostedLimitChannelQueueHarness: @unchecked Sendable {
+  private let lengths: UnsafeMutableBufferPointer<ChannelSize>
+  private let payload: UnsafeMutableRawBufferPointer
+  private let grants: UnsafeMutableBufferPointer<ObjectGrant>
+  private let cells: UnsafeMutableBufferPointer<HandleCell>
+  private let lock = NSLock()
+  private var table: HandleTable
+  private var queue: ChannelQueue
+
+  init?(messages: Int, byteCapacity: Int) {
+    guard messages > 0, byteCapacity > 0 else { return nil }
+    lengths = .allocate(capacity: messages)
+    payload = .allocate(byteCount: byteCapacity, alignment: 8)
+    grants = .allocate(capacity: messages * 64)
+    cells = .allocate(capacity: 1)
+    lengths.initialize(repeating: ChannelSize())
+    payload.initializeMemory(as: UInt8.self, repeating: 0)
+    guard let table = HandleTable(storage: cells, salt: 33),
+      let queue = ChannelQueue(lengths: lengths, bytes: payload, grants: grants)
+    else { return nil }
+    self.table = table
+    self.queue = queue
   }
-  guard var queue = ChannelQueue(lengths: lengths, bytes: payload, grants: grants) else {
+
+  deinit {
+    queue.closeReceiver(retire: { _ in })
+    table.drain { _ in }
     cells.deinitialize()
     cells.deallocate()
     grants.deallocate()
     payload.deallocate()
     lengths.deinitialize()
     lengths.deallocate()
-    return nil
   }
-  let result = body(&queue, &table)
-  queue.closeReceiver(retire: { _ in })
-  table.drain { _ in }
-  cells.deinitialize()
-  cells.deallocate()
-  grants.deallocate()
-  payload.deallocate()
-  lengths.deinitialize()
-  lengths.deallocate()
-  return result
+
+  var count: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return queue.count
+  }
+
+  var usedBytes: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return queue.usedBytes
+  }
+
+  func writeOne(_ byte: UInt8) -> ChannelStatus {
+    lock.lock()
+    defer { lock.unlock() }
+    var byte = byte
+    let names = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    return withUnsafeBytes(of: &byte) { bytes in
+      queue.write(
+        bytes, names: names, from: &table, invalidate: { _ in }, retire: { _ in })
+    }
+  }
+
+  func readOne() -> (ChannelStatus, UInt8?) {
+    lock.lock()
+    defer { lock.unlock() }
+    var output: UInt8 = 0
+    var size = ChannelSize()
+    let names = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
+    let status = withUnsafeMutableBytes(of: &output) { bytes in
+      queue.read(into: bytes, names: names, to: &table, size: &size)
+    }
+    return (status, status == .ok && size.bytes == 1 ? output : nil)
+  }
 }
 
-private func writeOneQueueByte(
-  _ queue: inout ChannelQueue, table: inout HandleTable, _ byte: UInt8
-) -> ChannelStatus {
-  var byte = byte
-  let names = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
-  return withUnsafeBytes(of: &byte) { bytes in
-    queue.write(
-      bytes, names: names, from: &table, invalidate: { _ in }, retire: { _ in })
-  }
-}
-
-private func readOneQueueByte(
-  _ queue: inout ChannelQueue, table: inout HandleTable
-) -> (ChannelStatus, UInt8?) {
-  var output: UInt8 = 0
-  var size = ChannelSize()
-  let names = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
-  let status = withUnsafeMutableBytes(of: &output) { bytes in
-    queue.read(into: bytes, names: names, to: &table, size: &size)
-  }
-  return (status, status == .ok && size.bytes == 1 ? output : nil)
+/// Shared atomics for the two-CPU limit probes. The class wrapper is the
+/// sendable owner; the atomics themselves provide the ordering.
+private final class HostedLimitConcurrencyState: @unchecked Sendable {
+  let ready = Atomic<Int>(0)
+  let finished = Atomic<Int>(0)
 }
 
 /// Sequential queue-depth evidence: exactly `depth` one-byte messages enter
@@ -617,46 +641,63 @@ private func readOneQueueByte(
 private func channelQueueDepthEvidence(depth: Int) -> (Bool, Bool, Bool) {
   // One spare payload byte keeps the byte quota open when the message-count
   // boundary is reached, so the refusal measured here is the depth itself.
-  withHostedLimitChannelQueue(messages: depth, byteCapacity: depth + 1) { queue, table in
-    var filled = true
-    for index in 0..<depth {
-      if writeOneQueueByte(&queue, table: &table, UInt8(index & 0xff)) != .ok {
-        filled = false
-        break
-      }
+  guard let harness = HostedLimitChannelQueueHarness(
+    messages: depth, byteCapacity: depth + 1)
+  else { return (false, false, false) }
+  for index in 0..<depth {
+    guard harness.writeOne(UInt8(index & 0xff)) == .ok else { return (false, false, false) }
+  }
+  guard harness.writeOne(0xee) == .shouldWait else { return (true, false, false) }
+  var exactOrder = true
+  for index in 0..<depth {
+    let read = harness.readOne()
+    if read.0 != .ok || read.1 != UInt8(index & 0xff) {
+      exactOrder = false
+      break
     }
-    guard filled else { return (false, false, false) }
-    guard writeOneQueueByte(&queue, table: &table, 0xee) == .shouldWait else {
-      return (true, false, false)
-    }
-    var exactOrder = true
-    for index in 0..<depth {
-      let read = readOneQueueByte(&queue, table: &table)
-      if read.0 != .ok || read.1 != UInt8(index & 0xff) {
-        exactOrder = false
-        break
-      }
-    }
-    let cleaned = exactOrder && queue.count == 0 && queue.usedBytes == 0
-    return (true, true, cleaned)
-  } ?? (false, false, false)
+  }
+  let cleaned = exactOrder && harness.count == 0 && harness.usedBytes == 0
+  return (true, true, cleaned)
 }
 
-/// Fills one independent queue to the boundary on a virtual CPU. Leaving
-/// scope closes the receiver, so the concurrent cleanup row is the helper's
-/// completed teardown rather than a separate constant.
-private func fillChannelQueueAtBoundary(depth: Int, byte: UInt8) -> Bool {
-  withHostedLimitChannelQueue(messages: depth, byteCapacity: depth + 1) { queue, table in
-    for _ in 0..<depth {
-      guard writeOneQueueByte(&queue, table: &table, byte) == .ok else { return false }
+/// One actor in the shared-queue concurrency measurement. Both actors start
+/// together, write until the same queue refuses, prove that the refusal is
+/// the exact full boundary before either releases anything, then release
+/// what they admitted together.
+private func channelQueueConcurrentActor(
+  _ harness: HostedLimitChannelQueueHarness, state: HostedLimitConcurrencyState,
+  depth: Int, byte: UInt8
+) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  var mine = 0
+  while true {
+    switch harness.writeOne(byte) {
+    case .ok:
+      mine &+= 1
+    case .shouldWait:
+      let full = harness.count == depth && harness.usedBytes == depth
+      state.finished.wrappingAdd(1, ordering: .releasing)
+      while state.finished.load(ordering: .acquiring) < 2 {}
+      var released = true
+      for _ in 0..<mine {
+        if harness.readOne().0 != .ok {
+          released = false
+          break
+        }
+      }
+      return full && released
+    default:
+      // Unexpected evidence must fail the case, not leave the peer spinning
+      // behind the no-release barrier.
+      state.finished.wrappingAdd(1, ordering: .releasing)
+      return false
     }
-    return queue.count == depth
-      && writeOneQueueByte(&queue, table: &table, byte ^ 0xff) == .shouldWait
-  } ?? false
+  }
 }
 
 private func channelQueueConstructionAccepted(messages: Int) -> Bool {
-  withHostedLimitChannelQueue(messages: messages, byteCapacity: 1) { _, _ in true } ?? false
+  HostedLimitChannelQueueHarness(messages: messages, byteCapacity: 1) != nil
 }
 
 /// One queue-depth limit case. The default and the creator-selected option
@@ -684,20 +725,30 @@ private func makeChannelQueueLimitCase(option: Bool) -> HostedCase {
     }
 
     var concurrentUse = false
-    if boundaryAccepted {
+    var concurrentCleanup = false
+    if boundaryAccepted,
+      let harness = HostedLimitChannelQueueHarness(messages: depth, byteCapacity: depth + 1)
+    {
+      let state = HostedLimitConcurrencyState()
       let concurrent = concurrentCPUPair(
         machine,
-        first: { fillChannelQueueAtBoundary(depth: depth, byte: 1) },
-        second: { fillChannelQueueAtBoundary(depth: depth, byte: 2) })
+        first: {
+          channelQueueConcurrentActor(harness, state: state, depth: depth, byte: 1)
+        },
+        second: {
+          channelQueueConcurrentActor(harness, state: state, depth: depth, byte: 2)
+        })
       concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+      concurrentCleanup = concurrentUse && harness.count == 0 && harness.usedBytes == 0
     }
 
     let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
-      && machine.frameFaultCount == 0
+      && concurrentCleanup && machine.frameFaultCount == 0
     if !boundaryAccepted { failures.append("boundary") }
     if !beyondRejected { failures.append("beyond-admitted") }
     if !rejectionWhole { failures.append("rejection-not-whole") }
     if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
     rows.append("rule\tmaximum")
     rows.append("unit\tmessages-per-channel")
     rows.append("boundary-accepted\t\(depth)")
@@ -708,7 +759,7 @@ private func makeChannelQueueLimitCase(option: Bool) -> HostedCase {
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
-    rows.append("concurrent-cleanup\tcomplete")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
     rows.append(
       "limit-behavior\tqueue-\(suffix)\t\(passed ? "completed-passed" : "completed-failed")")
     if passed {
@@ -764,19 +815,68 @@ private func portCapacityBeyondLimitRefused() -> Bool {
   return !beyond.postUser() && !beyond.reserve() && beyond.pending == 0 && beyond.available == 0
 }
 
-private func fillPortCreditsAtBoundary() -> Bool {
-  var credits = PortCredits(capacity: 65_536, pending: 0, available: 0)
-  for _ in 0..<65_536 {
-    guard credits.postUser() else { return false }
+/// One port's production credit accounting behind the caller-owned lock the
+/// kernel port composition holds. As with the channel queue, concurrent
+/// virtual CPUs share this one bounded mechanism rather than independent
+/// credit pools.
+private final class HostedLimitPortCreditsHarness: @unchecked Sendable {
+  private let lock = NSLock()
+  private var credits = PortCredits(capacity: 65_536, pending: 0, available: 0)
+
+  var population: UInt64 {
+    lock.lock()
+    defer { lock.unlock() }
+    return UInt64(credits.pending) + UInt64(credits.available)
   }
-  return credits.available == 65_536 && !credits.postUser() && !credits.reserve()
+
+  func postUser() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return credits.postUser()
+  }
+
+  func reserve() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return credits.reserve()
+  }
+
+  func take() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return credits.take()
+  }
+}
+
+/// One actor in the shared-port measurement. Both actors start together,
+/// post until the same port refuses, verify while nothing has been released
+/// that the population is exactly the boundary and a kernel reservation is
+/// refused too, then release what they admitted together.
+private func portCreditsConcurrentActor(
+  _ harness: HostedLimitPortCreditsHarness, state: HostedLimitConcurrencyState
+) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  var mine = 0
+  while harness.postUser() { mine &+= 1 }
+  let exactFullBoundary = harness.population == 65_536 && !harness.reserve()
+  state.finished.wrappingAdd(1, ordering: .releasing)
+  while state.finished.load(ordering: .acquiring) < 2 {}
+  var released = true
+  for _ in 0..<mine {
+    if !harness.take() {
+      released = false
+      break
+    }
+  }
+  return exactFullBoundary && released
 }
 
 /// `limits.port-packets`: the 65,536 pending-user-packet port maximum
 /// through the production port credit accounting. The boundary fills exactly,
 /// the next user packet and kernel reservation are both refused whole, a
-/// capacity one deeper accepts nothing, and simultaneous independent ports
-/// on separate virtual CPUs exercise the same boundary.
+/// capacity one deeper accepts nothing, and simultaneous actors on separate
+/// virtual CPUs fill and drain one shared port without overcommit.
 func makePortPacketLimitCase() -> HostedCase {
   HostedCase(
     key: "limits.port-packets", suite: HostedSuiteName.limits,
@@ -793,20 +893,25 @@ func makePortPacketLimitCase() -> HostedCase {
     let beyondRejected = fullRefusal && portCapacityBeyondLimitRefused()
 
     var concurrentUse = false
+    var concurrentCleanup = false
     if boundaryAccepted {
+      let harness = HostedLimitPortCreditsHarness()
+      let state = HostedLimitConcurrencyState()
       let concurrent = concurrentCPUPair(
         machine,
-        first: fillPortCreditsAtBoundary,
-        second: fillPortCreditsAtBoundary)
+        first: { portCreditsConcurrentActor(harness, state: state) },
+        second: { portCreditsConcurrentActor(harness, state: state) })
       concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+      concurrentCleanup = concurrentUse && harness.population == 0
     }
 
     let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
-      && machine.frameFaultCount == 0
+      && concurrentCleanup && machine.frameFaultCount == 0
     if !boundaryAccepted { failures.append("boundary") }
     if !beyondRejected { failures.append("beyond-admitted") }
     if !rejectionWhole { failures.append("rejection-not-whole") }
     if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
     rows.append("rule\tmaximum")
     rows.append("unit\tpending-user-packets-per-port")
     rows.append("boundary-accepted\t65536")
@@ -817,7 +922,7 @@ func makePortPacketLimitCase() -> HostedCase {
     rows.append("concurrent-actors\t2")
     rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
     rows.append("concurrent-overcommit\tnone")
-    rows.append("concurrent-cleanup\tcomplete")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
     rows.append(
       "limit-behavior\tport-packets\t\(passed ? "completed-passed" : "completed-failed")")
     if passed {

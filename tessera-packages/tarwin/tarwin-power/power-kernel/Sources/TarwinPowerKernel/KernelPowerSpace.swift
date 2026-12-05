@@ -154,6 +154,17 @@ public protocol PowerCallMachine: CallMachine {
   func powerThermalCPUThrottle(
     round: ThermalPropagationRound, decisions: UnsafePointer<ThermalPropagationTable>
   ) -> UInt32
+  /// One evaluation has become the state in force, completed machine-wide
+  /// frequency and scheduler enforcement, and finished its PowerInfo and
+  /// pressure publications. This is the exact observation point for the
+  /// composition's thermal kernel-log deduplication and trace evidence.
+  /// Called with the thermal lock held; a firmware poll makes this report
+  /// before announcing the poll timer's next deadline, and either path makes
+  /// it before releasing the lock, so this is a bounded non-sleeping report
+  /// that never reenters the thermal space. The evaluation must not be
+  /// copied into unbounded composition storage or used to alter enforcement
+  /// here; it has already been applied.
+  func powerThermalEvaluationApplied(_ evaluation: ThermalZoneEvaluation, at now: UInt64)
   /// Read the current temperature of one firmware thermal zone, in
   /// millidegrees Celsius, or nil when its sensor is unavailable. `zone` is
   /// the registry identifier answered by `registerFirmwareZone` and `owner`
@@ -297,6 +308,8 @@ extension PowerCallMachine {
   /// No thermal poll timer: firmware zones are never read until the
   /// composition programs one, and the evaluations still fail closed.
   public func powerThermalPollDeadlineChanged(_ deadline: UInt64) {}
+  /// Observability is composition policy; enforcement is complete either way.
+  public func powerThermalEvaluationApplied(_ evaluation: ThermalZoneEvaluation, at now: UInt64) {}
 }
 
 extension PowerCallMachine {

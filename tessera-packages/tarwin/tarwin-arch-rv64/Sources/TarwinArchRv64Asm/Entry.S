@@ -1446,6 +1446,17 @@ tarwin_rv64_write_stimecmp:
 tarwin_rv64_read_time:
     csrr a0, time
     ret
+/* scounteren access for the user counter grant of sections 10.4 and 17.1.
+   The register is writable without a trap exactly because Sscounterenw is in
+   the mandatory admission closure; the write itself carries no policy. */
+.globl tarwin_rv64_read_scounteren
+tarwin_rv64_read_scounteren:
+    csrr a0, scounteren
+    ret
+.globl tarwin_rv64_write_scounteren
+tarwin_rv64_write_scounteren:
+    csrw scounteren, a0
+    ret
 /* Byte length of one architectural vector register on this hart. The boot
    composition reads it on every hart and requires one uniform value before
    SMP publication; machine contexts carry the value as migration evidence. */

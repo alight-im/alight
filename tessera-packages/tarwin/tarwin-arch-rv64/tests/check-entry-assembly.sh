@@ -57,6 +57,8 @@ for symbol in \
   tarwin_rv64_install_percpu_base \
   tarwin_rv64_read_tp \
   tarwin_rv64_write_stimecmp \
+  tarwin_rv64_read_scounteren \
+  tarwin_rv64_write_scounteren \
   tarwin_rv64_fence_i \
   tarwin_rv64_mask_interrupts \
   tarwin_rv64_restore_interrupts \

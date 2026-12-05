@@ -96,9 +96,11 @@ public struct PowerTransitionObservation: ~Copyable {
 }
 
 /// The thermal log deduplication state of one kernel thermal space. Pin one
-/// beside that space; `reportEvaluation` is called only under the thermal
-/// lock, after the evaluation has become the state in force and the machine's
-/// governors have been refreshed.
+/// beside that space; `reportEvaluation` is the composition's consumer of the
+/// thermal space's `powerThermalEvaluationApplied` machine hook, called only
+/// under the thermal lock after the evaluation has become the state in force,
+/// machine-wide enforcement has completed and process-visible publications are
+/// installed.
 public struct PowerThermalObservation {
   private var logged = ThermalLogState()
 

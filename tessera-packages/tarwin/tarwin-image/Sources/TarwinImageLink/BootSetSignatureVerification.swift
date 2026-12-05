@@ -1,3 +1,4 @@
+import KCore
 import Tarboot
 import TarwinImage
 import TarwinSecurity
@@ -75,8 +76,8 @@ private enum AuthenticationOutcome {
 /// canonical immutable TRV1 member. The returned signer class is enrollment
 /// evidence, not signer-policy admission: release tooling still decides which
 /// classes may authorize a particular installation.
-public func verifyBootSetDetachedSignature(
-  archive: [UInt8], envelope: [UInt8], revocations: [UInt8], at: Int64,
+public func verifyBootSetDetachedSignature<S: ByteSource>(
+  archive: S, envelope: [UInt8], revocations: [UInt8], at: Int64,
   enrolledRoots: [BootSetEnrolledRoot]
 ) throws(BootSetSignatureVerificationRejection) -> BootSignerClass {
   guard !enrolledRoots.isEmpty else { throw .noEnrolledRoots }
@@ -96,59 +97,57 @@ public func verifyBootSetDetachedSignature(
     return memory
   }
 
-  let outcome = archive.withUnsafeBytes { archiveBytes in
-    envelope.withUnsafeBytes { envelopeBytes in
-      guard let sizes = bootSignatureAuthenticationBufferSizes(envelope: envelopeBytes)
-      else { return AuthenticationOutcome.malformedEnvelope }
+  let outcome = envelope.withUnsafeBytes { envelopeBytes in
+    guard let sizes = bootSignatureAuthenticationBufferSizes(envelope: envelopeBytes)
+    else { return AuthenticationOutcome.malformedEnvelope }
 
-      let buffers = [
-        sizes.ed25519LeafCertificateBytes,
-        sizes.mldsa65LeafCertificateBytes,
-        sizes.rootCertificateBytes,
-        sizes.ed25519LeafSubjectBytes,
-        sizes.mldsa65LeafSubjectBytes,
-        sizes.chainWorkBytes,
-        sizes.chainWorkBytes,
-        bootSetSigningTranscriptBytes,
-      ].map(scratch)
-      let mldsaWork = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2048)
-      mldsaWork.initialize(repeating: 0)
-      defer {
-        for buffer in buffers { buffer.deallocate() }
-        mldsaWork.deallocate()
-      }
+    let buffers = [
+      sizes.ed25519LeafCertificateBytes,
+      sizes.mldsa65LeafCertificateBytes,
+      sizes.rootCertificateBytes,
+      sizes.ed25519LeafSubjectBytes,
+      sizes.mldsa65LeafSubjectBytes,
+      sizes.chainWorkBytes,
+      sizes.chainWorkBytes,
+      bootSetSigningTranscriptBytes,
+    ].map(scratch)
+    let mldsaWork = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2048)
+    mldsaWork.initialize(repeating: 0)
+    defer {
+      for buffer in buffers { buffer.deallocate() }
+      mldsaWork.deallocate()
+    }
 
-      return revocations.withUnsafeBytes { revocationBytes in
-        guard let revocationList = RevocationWireList(revocationBytes) else {
-          return AuthenticationOutcome.malformedRevocationList
-        }
-        var digestScratch = BootBlake3Scratch()
-        let signer = verifyBootSetArchiveSignature(
-          archive: BootSetBytes(bytes: archiveBytes),
-          envelope: envelopeBytes,
-          revocations: revocationList,
-          at: at,
-          transcriptScratch: buffers[7],
-          digestScratch: &digestScratch,
-          workspace: BootSignatureAuthenticationWorkspace(
-            ed25519LeafCertificate: buffers[0],
-            mldsa65LeafCertificate: buffers[1],
-            rootCertificate: buffers[2],
-            ed25519LeafSubject: buffers[3],
-            mldsa65LeafSubject: buffers[4],
-            chainWorkA: buffers[5],
-            chainWorkB: buffers[6],
-            mldsaWork: mldsaWork)
-        ) { root in
-          for enrolledRoot in enrolledRoots
-          where enrolledRootMatches(root, enrolledRoot.certificate) {
-            return enrolledRoot.signerClass
-          }
-          return nil
-        }
-        guard let signer else { return AuthenticationOutcome.authenticationRefused }
-        return AuthenticationOutcome.authenticated(signer)
+    return revocations.withUnsafeBytes { revocationBytes in
+      guard let revocationList = RevocationWireList(revocationBytes) else {
+        return AuthenticationOutcome.malformedRevocationList
       }
+      var digestScratch = BootBlake3Scratch()
+      let signer = verifyBootSetArchiveSignature(
+        archive: archive,
+        envelope: envelopeBytes,
+        revocations: revocationList,
+        at: at,
+        transcriptScratch: buffers[7],
+        digestScratch: &digestScratch,
+        workspace: BootSignatureAuthenticationWorkspace(
+          ed25519LeafCertificate: buffers[0],
+          mldsa65LeafCertificate: buffers[1],
+          rootCertificate: buffers[2],
+          ed25519LeafSubject: buffers[3],
+          mldsa65LeafSubject: buffers[4],
+          chainWorkA: buffers[5],
+          chainWorkB: buffers[6],
+          mldsaWork: mldsaWork)
+      ) { root in
+        for enrolledRoot in enrolledRoots
+        where enrolledRootMatches(root, enrolledRoot.certificate) {
+          return enrolledRoot.signerClass
+        }
+        return nil
+      }
+      guard let signer else { return AuthenticationOutcome.authenticationRefused }
+      return AuthenticationOutcome.authenticated(signer)
     }
   }
 
@@ -158,6 +157,18 @@ public func verifyBootSetDetachedSignature(
   case .authenticationRefused: throw .authenticationRefused
   case .authenticated(let signer): return signer
   }
+}
+
+/// The in-memory convenience form of detached boot-set signature
+/// verification. Hosted artifact tools use the byte-source form so
+/// authentication remains bounded when the archive itself is large.
+public func verifyBootSetDetachedSignature(
+  archive: [UInt8], envelope: [UInt8], revocations: [UInt8], at: Int64,
+  enrolledRoots: [BootSetEnrolledRoot]
+) throws(BootSetSignatureVerificationRejection) -> BootSignerClass {
+  try verifyBootSetDetachedSignature(
+    archive: BootSetArrayBytes(bytes: archive), envelope: envelope, revocations: revocations,
+    at: at, enrolledRoots: enrolledRoots)
 }
 
 /// Why boot kernel-image authentication cannot report a signer.
@@ -186,7 +197,6 @@ public enum BootKernelSignatureVerificationRejection: Error, Equatable, Sendable
 }
 
 private enum BootKernelAuthenticationOutcome {
-  case kernelMemberUnavailable
   case malformedKernelImage
   case malformedRevocationList
   case authenticationRefused
@@ -205,8 +215,8 @@ private enum BootKernelAuthenticationOutcome {
 /// boots only when it is the class that signed the boot set. `at` is the
 /// caller's independently trusted Unix instant and `revocations` the train's
 /// canonical immutable TRV1 member.
-public func verifyBootKernelImageSignature(
-  archive: [UInt8], architecture: KernelImageArchitecture,
+public func verifyBootKernelImageSignature<S: ByteSource>(
+  archive: S, architecture: KernelImageArchitecture,
   revocations: [UInt8], at: Int64,
   enrolledRoots: [BootSetEnrolledRoot]
 ) throws(BootKernelSignatureVerificationRejection) -> BootSignerClass {
@@ -227,18 +237,14 @@ public func verifyBootKernelImageSignature(
     return memory
   }
 
-  let outcome = archive.withUnsafeBytes { archiveBytes in
-    let member = Array("kernel".utf8).withUnsafeBytes { name in
-      findBootMember(
-        BootSetBytes(bytes: archiveBytes), name: BootSetBytes(bytes: name))
-    }
-    guard member.validArchive, member.found, member.compression == 0,
-      member.offset <= UInt64(Int.max), member.size <= UInt64(Int.max),
-      member.offset <= UInt64(archive.count), member.size <= UInt64(archive.count) - member.offset
-    else { return BootKernelAuthenticationOutcome.kernelMemberUnavailable }
-    let lower = Int(member.offset)
-    let upper = lower + Int(member.size)
-    let kernel = UnsafeRawBufferPointer(rebasing: archiveBytes[lower..<upper])
+  let member = Array("kernel".utf8).withUnsafeBytes { name in
+    findBootMember(archive, name: BootSetBytes(bytes: name))
+  }
+  guard member.validArchive, member.found, member.compression == 0,
+    let kernelBytes = bootSetSourceBytes(archive, offset: member.offset, size: member.size)
+  else { throw .kernelMemberUnavailable }
+
+  let outcome = kernelBytes.withUnsafeBytes { kernel in
     guard
       let image = Tarboot.inspectELF(
         kernel, target: architecture.machine, addressLimit: kernelImageByteLimit,
@@ -299,10 +305,22 @@ public func verifyBootKernelImageSignature(
   }
 
   switch outcome {
-  case .kernelMemberUnavailable: throw .kernelMemberUnavailable
   case .malformedKernelImage: throw .malformedKernelImage
   case .malformedRevocationList: throw .malformedRevocationList
   case .authenticationRefused: throw .authenticationRefused
   case .authenticated(let signer): return signer
   }
+}
+
+/// The in-memory convenience form of boot kernel-image authentication. The
+/// byte-source form copies only the bounded kernel member into contiguous
+/// image-inspection storage, never the whole archive.
+public func verifyBootKernelImageSignature(
+  archive: [UInt8], architecture: KernelImageArchitecture,
+  revocations: [UInt8], at: Int64,
+  enrolledRoots: [BootSetEnrolledRoot]
+) throws(BootKernelSignatureVerificationRejection) -> BootSignerClass {
+  try verifyBootKernelImageSignature(
+    archive: BootSetArrayBytes(bytes: archive), architecture: architecture,
+    revocations: revocations, at: at, enrolledRoots: enrolledRoots)
 }
