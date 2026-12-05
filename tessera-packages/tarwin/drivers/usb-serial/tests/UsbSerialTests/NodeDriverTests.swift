@@ -627,6 +627,48 @@ final class NodeDriverTests: XCTestCase {
     }
   }
 
+  /// A PL256x chip is one device whose ports come up together: each port
+  /// gets its own session, child node and UART reset, and bytes on one do
+  /// not enter another's stream.
+  func testAPL256XServesEveryPortOnItsOwnNode() async throws {
+    let bench = try Bench(chip: SimulatedPL256X(ports: 2))
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    XCTAssertEqual(bench.manager.children.count, 2)
+    XCTAssertEqual(bench.manager.registrations.count, 2)
+    XCTAssertEqual(bench.bus.opened, 2)
+    XCTAssertEqual(
+      bench.manager.children.compactMap { $0.input.properties["usb.interfaceNumber"]?.numeric }
+        .sorted(),
+      [0, 1])
+    let chip = try XCTUnwrap(bench.bus.device as? SimulatedPL256X)
+    XCTAssertEqual(chip.ports.map(\.resets), [1, 1])
+    XCTAssertTrue(chip.ports.allSatisfy { $0.line.bitsPerSecond == 9600 })
+
+    let clientB = try XCTUnwrap(bench.environment.clients.dropFirst().first)
+    let outgoing = pattern(900, seed: 33)
+    let incoming = pattern(700, seed: 34)
+    chip.receive(incoming, port: 1)
+    var sent = 0
+    XCTAssertTrue(
+      bench.run(turns: 8000) {
+        sent += clientB.send(Array(outgoing[sent...]))
+        return chip.ports[1].sent.count == outgoing.count && clientB.received.count == incoming.count
+      })
+    XCTAssertEqual(chip.ports[1].sent, outgoing)
+    XCTAssertEqual(clientB.received, incoming)
+    XCTAssertEqual(chip.ports[0].sent, [])
+
+    clientB.request(
+      .setLineCoding(
+        SerialLineCoding(bitsPerSecond: 24_000_000, dataBits: 8, parity: .none, stopBits: .one),
+        tag: 6))
+    XCTAssertTrue(bench.run { clientB.replies[6] != nil })
+    XCTAssertEqual(clientB.replies[6], .done)
+    XCTAssertEqual(chip.ports[1].line.bitsPerSecond, 24_000_000)
+    XCTAssertEqual(chip.ports[0].line.bitsPerSecond, 9600)
+    bench.assertClean()
+  }
+
   func testAMultiPortChipsInterfaceNodesAreNotTheDrivers() async throws {
     let bench = try Bench(chip: SimulatedFTDIMulti(ports: 2, highSpeed: true), interface: 1)
     let probed = await bench.driver.probe(node: bench.manager.info)

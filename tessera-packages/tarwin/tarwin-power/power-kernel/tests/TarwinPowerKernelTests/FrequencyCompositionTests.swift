@@ -39,6 +39,16 @@ private final class PromptCPUs: FrequencyActuatorCPUs, @unchecked Sendable {
   func prompt(cpu: Int) -> Bool { true }
 }
 
+private struct RecordingObserver: FrequencyWriteObserver {
+  private(set) var cpus: [Int] = []
+  private(set) var frequencies: [UInt64] = []
+
+  mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    cpus.append(cpu)
+    frequencies.append(hz)
+  }
+}
+
 /// Governors stand in pinned storage exactly as a kernel composition keeps
 /// them. The access is the scheduler boundary: in a kernel this is where
 /// the cluster's dispatch lock is taken.
@@ -85,12 +95,15 @@ private final class FrequencyFixture {
   let access: GovernorAccess
   let composition: Composition
 
-  init?(cpuCount: Int = 2, clusterCPUs: [Int] = [0, 1]) {
+  init?(
+    cpuCount: Int = 2, clusterCPUs: [Int] = [0, 1],
+    coordination: FrequencyCoordination = .everyCPU
+  ) {
     clusters = .allocate(capacity: 1)
     clusters.initializeElement(
       at: 0,
       to: FrequencyClusterDescription(
-        pointStart: 0, pointCount: Self.points.count, coordination: .everyCPU))
+        pointStart: 0, pointCount: Self.points.count, coordination: coordination))
     cpuClusters = .allocate(capacity: cpuCount)
     cpuClusters.initialize(repeating: Actuator.noCluster)
     for cpu in clusterCPUs {
@@ -266,56 +279,119 @@ final class FrequencyCompositionTests: XCTestCase {
 
   func testAcceptedFrequencyWritesReachTheEnergyBoundaryOnTheirOwnCPU() throws {
     let fixture = try XCTUnwrap(FrequencyFixture())
-    var boundaries: [Int] = []
+    var cpu0 = RecordingObserver()
+    var cpu1 = RecordingObserver()
 
     let application = fixture.composition.programThermalFrequency(
-      cluster: 0, evaluation: evaluation(.nominal), now: 80,
-      frequencyChanged: { boundaries.append($0) }
+      cluster: 0, evaluation: evaluation(.nominal), now: 80, observer: &cpu0
     ) { governor, programMaximum in
       ThermalClusterPressure.program(
         evaluation: evaluation(.nominal), governor: &governor, programMaximum: programMaximum)
     }
 
     XCTAssertNotNil(application)
-    XCTAssertEqual(boundaries, [0], "the synchronous write is CPU 0's frequency boundary")
+    XCTAssertEqual(cpu0.cpus, [0])
     XCTAssertEqual(
-      fixture.composition.applyPendingFrequency(cpu: 1) { boundaries.append($0) }, .applied)
-    XCTAssertEqual(boundaries, [0, 1], "the remote CPU crosses the boundary only when its register accepts")
+      cpu0.frequencies, [2_000_000_000],
+      "the synchronous write is CPU 0's exact certified-frequency boundary")
+    XCTAssertEqual(cpu1.frequencies, [])
     XCTAssertEqual(
-      fixture.composition.applyPendingFrequency(cpu: 1) { boundaries.append($0) }, .current)
-    XCTAssertEqual(boundaries, [0, 1], "already-current hardware is not a frequency change")
+      fixture.composition.applyPendingFrequency(cpu: 1, observer: &cpu1), .applied)
+    XCTAssertEqual(cpu1.cpus, [1])
+    XCTAssertEqual(
+      cpu1.frequencies, [2_000_000_000],
+      "the remote CPU crosses the boundary only when its register accepts")
+    XCTAssertEqual(
+      fixture.composition.applyPendingFrequency(cpu: 1, observer: &cpu1), .current)
+    XCTAssertEqual(cpu1.frequencies, [2_000_000_000], "already-current hardware is not a frequency change")
   }
 
   func testRefusedAndRemoteOnlyRequestsDoNotCrossTheCallingCPUsEnergyBoundary() throws {
     let fixture = try XCTUnwrap(FrequencyFixture(cpuCount: 3))
-    var boundaries: [Int] = []
+    var caller = RecordingObserver()
 
+    // Start from the nominal thermal maximum so the policy ceiling's own
+    // rounded point is the frequency under test rather than the governor's
+    // initial conservative thermal cap.
+    XCTAssertNotNil(program(fixture, band: .nominal, now: 85))
+    XCTAssertEqual(fixture.actuatorPointer.pointee.applyPending(cpu: 1), .applied)
     fixture.port.refusing = [0]
     let refused = fixture.composition.frequencyCeiling(
-      cluster: 0, hertz: 1_700_000_000, now: 90,
-      frequencyChanged: { boundaries.append($0) }
+      cluster: 0, hertz: 1_700_000_000, now: 90, observer: &caller
     ) { governor, ceiling, programMaximum in
       governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
     }
     XCTAssertEqual(refused, .actuatorRefused)
-    XCTAssertEqual(boundaries, [], "a refused register write is not a frequency change")
+    XCTAssertEqual(caller.frequencies, [], "a refused register write is not a frequency change")
 
     fixture.port.refusing = []
     fixture.cpus.current = 2
     let result = fixture.composition.frequencyCeiling(
-      cluster: 0, hertz: 1_700_000_000, now: 100,
-      frequencyChanged: { boundaries.append($0) }
+      cluster: 0, hertz: 1_700_000_000, now: 100, observer: &caller
     ) { governor, ceiling, programMaximum in
       governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
     }
     XCTAssertEqual(result, .applied)
-    XCTAssertEqual(boundaries, [], "an undriven calling CPU only publishes the request")
+    XCTAssertEqual(caller.frequencies, [], "an undriven calling CPU only publishes the request")
 
+    var cpu0 = RecordingObserver()
+    var cpu1 = RecordingObserver()
     XCTAssertEqual(
-      fixture.composition.applyPendingFrequency(cpu: 0) { boundaries.append($0) }, .applied)
+      fixture.composition.applyPendingFrequency(cpu: 0, observer: &cpu0), .applied)
     XCTAssertEqual(
-      fixture.composition.applyPendingFrequency(cpu: 1) { boundaries.append($0) }, .applied)
-    XCTAssertEqual(boundaries, [0, 1])
+      fixture.composition.applyPendingFrequency(cpu: 1, observer: &cpu1), .applied)
+    XCTAssertEqual(cpu0.cpus, [0])
+    XCTAssertEqual(cpu1.cpus, [1])
+    XCTAssertEqual(cpu0.frequencies, [1_500_000_000])
+    XCTAssertEqual(cpu1.frequencies, [1_500_000_000])
+  }
+
+  func testASharedFrequencyWriteReachesEveryMemberThroughComposition() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture(coordination: .anyCPU))
+    var cpu0 = RecordingObserver()
+    var cpu1 = RecordingObserver()
+
+    let application = fixture.composition.programThermalFrequency(
+      cluster: 0, evaluation: evaluation(.nominal), now: 70, observer: &cpu0
+    ) { governor, programMaximum in
+      ThermalClusterPressure.program(
+        evaluation: evaluation(.nominal), governor: &governor, programMaximum: programMaximum)
+    }
+    let outcome = try XCTUnwrap(application)
+    XCTAssertEqual(outcome.ceilingHz, 2_000_000_000)
+    XCTAssertTrue(outcome.actuatorAccepted)
+    XCTAssertEqual(cpu0.cpus, [0])
+    XCTAssertEqual(cpu0.frequencies, [2_000_000_000])
+    XCTAssertEqual(fixture.port.value(0), 20)
+    XCTAssertEqual(fixture.port.value(1), 0)
+
+    // CPU 1 made no register write: the shared write changed its frequency,
+    // and its composition pass is the first point where its own accounting
+    // may observe that fact.
+    XCTAssertEqual(
+      fixture.composition.applyPendingFrequency(cpu: 1, observer: &cpu1), .current)
+    XCTAssertEqual(cpu1.cpus, [1])
+    XCTAssertEqual(cpu1.frequencies, [2_000_000_000])
+    XCTAssertEqual(fixture.port.value(1), 0)
+  }
+
+  func testEnergyFrequencyActuatorJoinsSchedulerWritesToTheObserver() throws {
+    let fixture = try XCTUnwrap(FrequencyFixture())
+    var hardware = EnergyFrequencyActuator(
+      actuator: fixture.actuatorPointer.pointee, observer: RecordingObserver())
+
+    XCTAssertNotNil(hardware.requestFrequency(cluster: 0, hz: 1_000_000_000, now: 110))
+    XCTAssertEqual(hardware.observer.cpus, [0])
+    XCTAssertEqual(hardware.observer.frequencies, [1_000_000_000])
+    XCTAssertEqual(fixture.port.value(0), 10)
+    XCTAssertEqual(fixture.port.value(1), 0)
+
+    XCTAssertEqual(hardware.applyPending(cpu: 1), .applied)
+    XCTAssertEqual(hardware.observer.cpus, [0, 1])
+    XCTAssertEqual(hardware.observer.frequencies, [1_000_000_000, 1_000_000_000])
+    XCTAssertEqual(fixture.port.value(1), 10)
+    XCTAssertEqual(hardware.applyPending(cpu: 1), .current)
+    XCTAssertEqual(hardware.observer.cpus, [0, 1])
   }
 
   private func measurePolicyCeiling(cpuCount: Int) -> Double {

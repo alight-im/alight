@@ -1147,6 +1147,43 @@ final class RecoveryMediaTests: XCTestCase {
         targetRoot: fixture.targetRoot, kernel: input.kernel))
   }
 
+  private func materializeMacOSArchiveFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    archive: URL, output: URL
+  ) throws -> TrainReleaseLayoutReport {
+    try materializeMacOSTrainReleaseArchive(
+      path: archive.path, output: output.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
+  private func materializeMacOSDiskImageFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    image: URL, output: URL
+  ) throws -> TrainReleaseLayoutReport {
+    try materializeMacOSTrainReleaseDiskImage(
+      path: image.path, output: output.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
+  private func assertMaterializedReleaseMatches(
+    _ materialized: URL, release: URL, report: TrainReleaseLayoutReport,
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256)
+  ) throws {
+    for name in trainReleaseLayoutObjectNames + [trainReleaseInventoryObjectName] {
+      XCTAssertEqual(
+        FileManager.default.contents(atPath: materialized.appendingPathComponent(name).path),
+        FileManager.default.contents(atPath: release.appendingPathComponent(name).path),
+        name)
+    }
+    let validated = try validateReleaseFixture(fixture: fixture, input: input, output: materialized)
+    XCTAssertEqual(validated, report)
+  }
+
   private func stageReleaseBundleFixture(
     fixture: RecoveryPackageFixture,
     input: (directory: URL, archive: String, signature: String, kernel: Digest256),
@@ -1435,6 +1472,85 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(validated.train.systemRoot, fixture.targetRoot)
   }
 
+  func testMacOSArchiveMaterializesItsAuthenticatedReleaseLayout() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let archive = parent.appendingPathComponent("release.zip")
+    let materialized = parent.appendingPathComponent("materialized", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let releaseReport = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+
+    let report = try materializeMacOSArchiveFixture(
+      fixture: fixture, input: input, archive: archive, output: materialized)
+    XCTAssertEqual(report, releaseReport)
+    try assertMaterializedReleaseMatches(
+      materialized, release: release, report: report, fixture: fixture, input: input)
+  }
+
+  func testATamperedMacOSArchiveMaterializesNoReleaseLayout() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let archive = parent.appendingPathComponent("release.zip")
+    let materialized = parent.appendingPathComponent("materialized", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+
+    let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: archive.path))
+    try handle.seek(toOffset: 59)
+    let byte = try XCTUnwrap(try handle.read(upToCount: 1))
+    try handle.seek(toOffset: 59)
+    try handle.write(contentsOf: Data([byte[0] ^ 0xff]))
+    try handle.synchronize()
+    try handle.close()
+
+    XCTAssertThrowsError(
+      try materializeMacOSArchiveFixture(
+        fixture: fixture, input: input, archive: archive, output: materialized)
+    ) { error in
+      XCTAssertEqual(
+        error as? MacOSReleaseArchiveError,
+        .entryChecksumMismatch(trainReleasePackageObjectName))
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: materialized.path))
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: parent.path).filter {
+        $0.hasPrefix(".tarwin-output-")
+      }, [])
+  }
+
+  func testMacOSArchiveMaterializationRefusesAnExistingReleaseLayout() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let archive = parent.appendingPathComponent("release.zip")
+    let materialized = parent.appendingPathComponent("materialized", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+    try FileManager.default.createDirectory(at: materialized, withIntermediateDirectories: false)
+
+    XCTAssertThrowsError(
+      try materializeMacOSArchiveFixture(
+        fixture: fixture, input: input, archive: archive, output: materialized)
+    ) { error in
+      XCTAssertEqual(error as? TrainReleaseLayoutError, .outputConflict(materialized.path))
+    }
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: materialized.path), [])
+  }
+
   func testMacOSArchiveBytesAreReproducible() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -1549,6 +1665,62 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(validated.release.inventory, staged.release.inventory)
     XCTAssertEqual(validated.imageBytes, staged.imageBytes)
     XCTAssertEqual(validated.release.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testMacOSDiskImageMaterializesItsAuthenticatedReleaseLayout() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let image = parent.appendingPathComponent("release.dmg")
+    let materialized = parent.appendingPathComponent("materialized", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    let releaseReport = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+
+    let report = try materializeMacOSDiskImageFixture(
+      fixture: fixture, input: input, image: image, output: materialized)
+    XCTAssertEqual(report, releaseReport)
+    try assertMaterializedReleaseMatches(
+      materialized, release: release, report: report, fixture: fixture, input: input)
+  }
+
+  func testATamperedMacOSDiskImageMaterializesNoReleaseLayout() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let image = parent.appendingPathComponent("release.dmg")
+    let materialized = parent.appendingPathComponent("materialized", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+
+    let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: image.path))
+    try handle.seek(toOffset: 0)
+    let byte = try XCTUnwrap(try handle.read(upToCount: 1))
+    try handle.seek(toOffset: 0)
+    try handle.write(contentsOf: Data([byte[0] ^ 0xff]))
+    try handle.synchronize()
+    try handle.close()
+
+    XCTAssertThrowsError(
+      try materializeMacOSDiskImageFixture(
+        fixture: fixture, input: input, image: image, output: materialized)
+    ) { error in
+      guard case MacOSReleaseDiskImageError.malformedImage = error else {
+        return XCTFail("expected malformedImage, got \(error)")
+      }
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: materialized.path))
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: parent.path).filter {
+        $0.hasPrefix(".tarwin-output-")
+      }, [])
   }
 
   func testMacOSDiskImageBytesAreReproducible() throws {

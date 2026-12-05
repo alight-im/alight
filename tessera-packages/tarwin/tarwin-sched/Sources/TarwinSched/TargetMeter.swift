@@ -389,6 +389,12 @@ public struct SchedulerTargetMachine<Machine: SchedulerMachine & ~Copyable, Cloc
   public mutating func enterIdle(state: Int?) { machine.enterIdle(state: state) }
 
   @_semantics("tarwin.context.any")
+  public mutating func settleEnergy() { machine.settleEnergy() }
+
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyChanged() { machine.frequencyChanged() }
+
+  @_semantics("tarwin.context.any")
   public mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {
     machine.endCPUAccounting(executing: executing, charging: charging)
   }

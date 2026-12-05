@@ -11,6 +11,8 @@
 
 ## Fixed
 
+- The QUIC replication fixture reserves loopback UDP ports through SwiftNIO instead of Darwin's `sockaddr_in6`, so the Linux CI test build uses the same portable socket implementation as the transport rather than failing on Apple-only C types.
+
 - The QUIC transport tests generate their loopback P-256 root and server certificates in Swift when the test process starts, so end-to-end TLS coverage no longer depends on committed private-key material, expiring PEM fixtures or a shell regeneration script.
 
 - Range scans now stream through the same bounded merge as `scanEach` instead of materializing every version in the range before sorting it, and scan/verification block reads use the separate scan cache rather than evicting hot point-read blocks.

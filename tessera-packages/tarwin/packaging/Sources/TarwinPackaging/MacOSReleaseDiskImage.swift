@@ -729,3 +729,60 @@ func validateMacOSTrainReleaseDiskImage(
     medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
   return MacOSReleaseDiskImageReport(release: report, imageBytes: medium.byteCount)
 }
+
+/// Materialize a canonical macOS UDIF release disk image as its release
+/// layout. The image's container, partition, FAT volume and object namespace
+/// are validated while it is copied into a private sibling of `output`; that
+/// exact tree then authenticates end to end and the canonical disk geometry
+/// is checked against its authenticated inventory before the tree is
+/// synchronized and renamed into place.
+@discardableResult
+public func materializeMacOSTrainReleaseDiskImage(
+  path: String, output: String, options: TrainPublicationValidationOptions
+) throws -> TrainReleaseLayoutReport {
+  guard let medium = RecoveryVolumeImageFile(updatingAt: path) else {
+    throw MacOSReleaseDiskImageError.unreadable(path)
+  }
+  defer { try? medium.close() }
+  let range = try validateMacOSUDIFContainer(medium: medium, path: path)
+  return try materializeValidatedReleaseTree(
+    output: output,
+    extract: {
+      try validateMacOSDiskVolumeAndExtract(
+        medium: medium, mediaBytes: range.mediaBytes, extraction: $0)
+    },
+    validate: {
+      let report = try validateTrainReleaseLayout(release: $0, options: options)
+      try checkMacOSDiskImageGeometry(
+        medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
+      return report
+    })
+}
+
+/// Disk-image materialization with an already composed authority and recovery
+/// authentication boundary.
+@discardableResult
+func materializeMacOSTrainReleaseDiskImage(
+  path: String, output: String, authority: TrainPackageAuthority,
+  securityFloor: UInt64 = 0, authenticateRecovery: RecoveryBootSetAuthentication
+) throws -> TrainReleaseLayoutReport {
+  guard let medium = RecoveryVolumeImageFile(updatingAt: path) else {
+    throw MacOSReleaseDiskImageError.unreadable(path)
+  }
+  defer { try? medium.close() }
+  let range = try validateMacOSUDIFContainer(medium: medium, path: path)
+  return try materializeValidatedReleaseTree(
+    output: output,
+    extract: {
+      try validateMacOSDiskVolumeAndExtract(
+        medium: medium, mediaBytes: range.mediaBytes, extraction: $0)
+    },
+    validate: {
+      let report = try validateTrainReleaseLayout(
+        release: $0, authority: authority, securityFloor: securityFloor,
+        authenticateRecovery: authenticateRecovery)
+      try checkMacOSDiskImageGeometry(
+        medium: medium, mediaBytes: range.mediaBytes, inventory: report.inventory)
+      return report
+    })
+}

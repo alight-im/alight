@@ -490,6 +490,64 @@ final class BridgeTests: XCTestCase {
     }
   }
 
+  /// A PL256x port is driven through its own interface number: its UART
+  /// reset and line requests reach that port only, direct rates reach the
+  /// family's ceiling, and its interrupt status stays the port's own.
+  func testPL256XFourthPort() throws {
+    let rig = try BridgeRig(SimulatedPL256X(), interface: 3)
+    XCTAssertEqual(rig.function.dialect, .pl2303(.mp))
+    XCTAssertTrue(rig.function.reportsSignals)
+    let registration = try XCTUnwrap(try rig.start())
+    XCTAssertEqual(rig.events, [.ready(registration)])
+    let port = rig.chip.ports[3]
+    XCTAssertEqual(port.resets, 1)
+    XCTAssertTrue(port.enabled)
+    XCTAssertEqual(port.line.bitsPerSecond, 9600)
+
+    let outgoing = pattern(2500, seed: 41)
+    let incoming = pattern(1800, seed: 42)
+    rig.chip.receive(incoming, port: 3)
+    var sent = 0
+    XCTAssertTrue(
+      try rig.run(turns: 10_000) {
+        sent += rig.client.send(Array(outgoing[sent...]))
+        return port.sent.count == outgoing.count && rig.client.received.count == incoming.count
+      })
+    XCTAssertEqual(port.sent, outgoing)
+    XCTAssertEqual(rig.client.received, incoming)
+
+    var tag: UInt32 = 1
+    for rate: UInt32 in [300, 115_200, 12_000_000, 24_000_000] {
+      XCTAssertEqual(try rig.set(coding(rate), tag: tag), .done, "\(rate)")
+      XCTAssertEqual(port.line.bitsPerSecond, rate)
+      tag += 1
+    }
+    XCTAssertEqual(try rig.set(coding(24_000_001), tag: tag), .unsupported)
+    XCTAssertEqual(port.line.bitsPerSecond, 24_000_000)
+
+    rig.client.request(.setControlLines([.dataTerminalReady, .requestToSend], tag: 20))
+    XCTAssertTrue(try rig.run { rig.client.replies[20] != nil })
+    XCTAssertEqual(rig.client.replies[20], .done)
+    XCTAssertTrue(port.line.dataTerminalReady)
+    XCTAssertTrue(port.line.requestToSend)
+
+    for (index, other) in rig.chip.ports.enumerated() where index != 3 {
+      XCTAssertEqual(other.sent, [], "port \(index)")
+      XCTAssertFalse(other.enabled, "port \(index)")
+      XCTAssertEqual(other.resets, 0, "port \(index)")
+    }
+
+    rig.chip.setInputs(.init(dataSetReady: true, ring: true, carrier: true), port: 3)
+    XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.signals.last, [.dataSetReady, .carrierDetect, .ringIndicator])
+    port.lineErrors = 0x04 | 0x20 | 0x40
+    XCTAssertTrue(try rig.run { rig.client.signals.count >= 2 })
+    XCTAssertEqual(
+      rig.client.signals.last,
+      [.dataSetReady, .carrierDetect, .breakReceived, .parityError, .overrun])
+    rig.assertClean()
+  }
+
   func testAChipThatRefusesItsBringUpIsGivenUp() throws {
     let rig = try BridgeRig(SimulatedCP210x())
     rig.chip.tamper = { _ in .stall }

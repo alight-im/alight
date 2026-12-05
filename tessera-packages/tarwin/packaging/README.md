@@ -453,6 +453,41 @@ inventory imply the same deterministic FAT geometry, partition table and disk
 length. Finder metadata or any other write cannot therefore be accepted as a
 Tarwin release image.
 
+## Materializing macOS transports
+
+The two macOS transports are convenient to move, but installation automation
+consumes the release layout. Unpacking either one with a general-purpose host
+tool would separate transport decoding from the installation-trust validation
+that gives the bytes meaning. `macosarchivematerialize` and
+`macosimagematerialize` close that return path: they decode the canonical
+transport into a private sibling of the caller's output, validate that exact
+tree end to end as a release layout, synchronize it and rename it into place
+only after authentication succeeds.
+
+```
+tarwin-package-pack macosarchivematerialize --release-archive <zip> --output <release-directory> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack macosimagematerialize --release-disk-image <release.dmg> --output <release-directory> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+Archive materialization enforces the same canonical ZIP64 spelling and entry
+CRCs as `macosarchivecheck` while writing the private tree. Disk-image
+materialization enforces the same canonical UDIF, MBR, FAT, object-namespace
+and inventory-implied geometry checks as `macosimagecheck`. In both cases the
+output path must not already exist; malformed, tampered or unauthentic input
+leaves no operator-visible release directory and removes its private staging
+tree. Because the result is the authenticated layout itself, it can be
+checked again with `releasecheck`, packed into either transport byte-for-byte
+by the canonical staging operations, or used directly by installation
+automation without trusting the transport channel or host unpacker.
+
 ## Release bundles
 
 Release CI ships the install layout and its two macOS transports as one
@@ -874,9 +909,13 @@ for the GPT-partitioned physical recovery artifact,
 self-contained release layout carrying both recovery image forms and its
 canonical inventory codec,
 `stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for
-the macOS-native ZIP64 transport of that layout,
+the macOS-native ZIP64 transport of that layout, plus
+`materializeMacOSTrainReleaseArchive` for atomically returning that transport
+to its authenticated layout,
 `stageMacOSTrainReleaseDiskImage` and `validateMacOSTrainReleaseDiskImage`
-for the attachable read-only UDIF transport of that layout,
+for the attachable read-only UDIF transport of that layout, plus
+`materializeMacOSTrainReleaseDiskImage` for the same authenticated
+materialization path,
 `stageTrainReleaseBundle` and `validateTrainReleaseBundle` for the atomic
 layout/ZIP64/UDIF release family and its mixed-artifact validation,
 plus `packTrainPublication`, `verifyTrainPackage` and

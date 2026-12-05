@@ -8,8 +8,9 @@ bridge chips most adapters and boards are built on, which speak their
 makers' requests instead: Silicon Labs CP210x, FTDI's single-port chips
 (FT8U232AM, FT232B, FT232R, FT232H, FT-X and the single-port HP
 generation), FTDI's
-multi-port C, H, HP and automotive HA generations, WCH CH340/CH341 and
-Prolific's single-port PL2303 family. Decisions PD-073 to PD-077 and
+multi-port C, H, HP and automotive HA generations, WCH CH340/CH341,
+Prolific's single-port PL2303 family and the multi-port PL2533/PL2543/
+PL2565 family. Decisions PD-073 to PD-077 and
 PD-114 to PD-117 record what the specifications leave open.
 
 - `SerialPort` (its own target) is the `Serial` family as a driver registers
@@ -34,7 +35,11 @@ PD-114 to PD-117 record what the specifications leave open.
   bytes at the head of every packet are taken out of the bytes and turned
   into modem signals and line errors; a CH34x tells its input lines on its
   interrupt endpoint.
-  FTDI's channelled generations (the FT2232C, FT2232H and FT4232H, the
+  Prolific's multi-port PL256x chips keep the PL2303's class-shaped line
+  coding and control-line requests, address every request to one port's
+  interface, reset that port through their vendor UART-reset request as it
+  opens, and take direct rates to 24 Mbit/s. FTDI's channelled generations
+  (the FT2232C, FT2232H and FT4232H, the
   single-port FT232H with them, the FT2233HP/FT4233HP, FT2232HP/FT4232HP,
   FT233HP/FT232HP and the automotive FT4232HA) address every request to one
   port: the channel, one more than the port's interface number, is the
@@ -87,8 +92,8 @@ PD-114 to PD-117 record what the specifications leave open.
   before each, and can stall, hold its output, burst input and raise
   SERIAL_STATE notifications split over packets.
   `SimulatedCP210x` (one or two ports), `SimulatedFTDI` (the legacy
-  FT8U232AM, full and high speed), `SimulatedCH340` and `SimulatedPL2303`
-  model the bridge chips
+  FT8U232AM, full and high speed), `SimulatedCH340`, `SimulatedPL2303` and
+  `SimulatedPL256X` (two or four ports) model the bridge chips
   from their makers' documents: each works out the line from the divisors
   and registers it is given, refuses bytes before it is brought up, and
   journals line changes the same way.
@@ -106,8 +111,8 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
-- The multi-port PL256x family, bridges sold under another vendor and
-  product than the chip maker's, and the other PSTN models.
+- Bridges sold under another vendor and product than the chip maker's, and
+  the other PSTN models.
 - Break on a bridge chip (it is a level the driver would have to time, and
   the port has no timer), and a CP210x's input lines (it has to be asked;
   it does not tell).

@@ -496,4 +496,29 @@ final class EnergyAccountingMachineTests: XCTestCase {
       XCTAssertEqual(usage.cpu.microjoules, 0)
     }
   }
+
+  /// The actuator's observer form carries the accepted control point's
+  /// frequency itself: the accounting boundary does not re-read a possibly
+  /// stale binding value.
+  func testAcceptedWriteFrequencyIsTheAccountingBoundaryEvidence() throws {
+    try withModels { models in
+      let lanes = RunLedger(accountCount: 1, cpuCount: 1)
+      let app = try XCTUnwrap(lanes.ledger.openProcess(at: 0))
+      var machine = EnergyAccountingMachine(
+        machine: RecordingMachine(), binding: TableBinding(accounts: [5: app]), runs: lanes.runs,
+        models: models, cpu: 0)
+
+      machine.beginCPUAccounting(executing: 5, charging: 5)
+      machine.binding.now = 1_000_000_000
+      machine.frequencyWriteAccepted(cpu: 0, hz: 200)
+      machine.binding.now = 2_000_000_000
+      machine.endCPUAccounting(executing: 5, charging: 5)
+
+      XCTAssertFalse(machine.energyAccountingFailed)
+      let usage = try XCTUnwrap(lanes.ledger.close(app))
+      XCTAssertEqual(usage.runtimeNs, 2_000_000_000)
+      XCTAssertEqual(usage.cpu.microjoules, 8_000_000)
+      XCTAssertEqual(usage.unmodelledNs, 0)
+    }
+  }
 }
