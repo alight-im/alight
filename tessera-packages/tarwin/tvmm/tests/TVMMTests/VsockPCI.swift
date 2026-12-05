@@ -188,10 +188,13 @@ private func writeVsockBytes(_ host: VsockPort, _ address: UInt64, _ contents: [
       == .waitForHost)
   #expect(host.transmitAttempts == 1 && host.txPackets.isEmpty)
 
+  let mutated = vsockPacket(source: 3, destination: 2, payload: Array(repeating: 0x55, count: 32))
+  writeVsockBytes(host, 1024, mutated)
   host.transmitAnswer = .completed
   #expect(
     VirtioVsock.transfer(
-      segments: segments, queue: 1, host: host, guestCid: 3, seqpacketAccepted: false)
+      segments: segments, queue: 1, host: host, guestCid: 3, seqpacketAccepted: false,
+      packetOverride: packet)
       == .complete(0))
   #expect(host.transmitAttempts == 2 && host.txPackets == [packet])
 }
@@ -232,7 +235,7 @@ private func writeVsockBytes(_ host: VsockPort, _ address: UInt64, _ contents: [
       == .invalid)
 }
 
-@Test func virtioVsockPciRetainsPostedRxBuffersUntilTheSwitchIsReady() throws {
+@Test func virtioVsockPciRetriesRetainedHeadsWithTheirExactBytes() throws {
   let host = VsockPort()
   let device = try #require(
     VirtioVsock(queueSize: 4, vectors: 5, guestCid: 3, seqpacket: true, host: host))
@@ -276,6 +279,32 @@ private func writeVsockBytes(_ host: VsockPort, _ address: UInt64, _ contents: [
   #expect(vword(host.bytes, 264, 4) == UInt64(packet.count))
   #expect(Array(host.bytes[2048..<(2048 + packet.count)]) == packet)
   #expect(host.line)
+
+  // One readable TX descriptor at guest byte 3000. The switch's first refusal
+  // consumes nothing, even though the still-uncompleted driver memory may then
+  // be overwritten and its descriptor rewritten.
+  let txPacket = vsockPacket(source: 3, destination: 2, payload: Array(0..<32))
+  writeVsockBytes(host, 3000, txPacket)
+  host.put(512, 3000, 8)
+  host.put(520, UInt64(txPacket.count), 4)
+  host.put(524, 0, 2)
+  host.put(642, 1, 2)
+  host.transmitAnswer = .wait
+  #expect(put(4100, 2, 1))
+  #expect(host.transmitAttempts == 1 && host.txPackets.isEmpty)
+  #expect(host.waiting.last?.0 == 1 && host.waiting.last?.1 == true)
+  #expect(host.load16Acquire(770) == 0)
+
+  let mutated = vsockPacket(source: 3, destination: 2, payload: Array(repeating: 0x55, count: 32))
+  writeVsockBytes(host, 3000, mutated)
+  writeVsockBytes(host, 3500, mutated)
+  host.put(512, 3500, 8)
+  host.put(520, UInt64(mutated.count), 4)
+  host.transmitAnswer = .completed
+  #expect(device.resume(queue: 1))
+  #expect(host.transmitAttempts == 2 && host.txPackets == [txPacket])
+  #expect(host.load16Acquire(770) == 1)
+  #expect(vword(host.bytes, 772, 4) == 0 && vword(host.bytes, 776, 4) == 0)
 }
 
 private func vsockTimerNanoseconds() -> UInt64 {

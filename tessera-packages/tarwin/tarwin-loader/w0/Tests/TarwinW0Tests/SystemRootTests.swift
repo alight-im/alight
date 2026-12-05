@@ -18,7 +18,7 @@ final class SystemRootTests: XCTestCase {
       repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0), count: 54)
     var work = [Int32](repeating: 0, count: 2048), msg = [UInt8](repeating: 0, count: 1024)
     func policy(debug: Bool) -> W0Policy {
-      W0Policy(machine: ElfMachine.aarch64, baselineSupported: true, trustedUTC: 1_795_268_738,
+      W0Policy(machine: TarwinLoader.ElfMachine.aarch64, baselineSupported: true, trustedUTC: 1_795_268_738,
         train: (26, 11, 1), tir: (26, 11, 2), addressLimit: 1 << 32, securityFloor: 1, slot: 0,
         debugEmulator: debug)
     }

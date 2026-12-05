@@ -1,6 +1,7 @@
 import TarwinABI
 import TarwinSyscall
 import TarwinSyscallEdge
+import TarwinSyscallExact
 import XCTest
 
 final class BlockingEdgeTests: XCTestCase {

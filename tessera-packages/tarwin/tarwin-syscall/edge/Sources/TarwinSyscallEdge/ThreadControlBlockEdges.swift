@@ -1,3 +1,5 @@
+import TarwinSyscallExact
+
 /// Exact thread-control-block edges of Tarwin section 11.3 and TVISA section
 /// 19. The kernel's Thread.create input is an address, so the address-side
 /// validation is independent of the TCB's mutable contents. The content

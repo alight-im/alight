@@ -1,3 +1,5 @@
+import TarwinSyscallExact
+
 /// Exact argument-wire edges of the process and job calls of Tarwin section
 /// 11 and LibTessera section 11. These validators are independent of the
 /// production providers: they describe what the wire itself admits, while

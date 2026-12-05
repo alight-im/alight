@@ -31,9 +31,15 @@ That isolation is validation infrastructure, not part of the measurement:
 a crash or hang in one kernel path becomes that case's failed capture and
 cannot destroy or prevent the remaining evidence. `--timeout` is the
 per-case wall-clock bound; `--in-process` remains for a debugger that
-deliberately wants direct execution. The driver writes `<key>.log` captures
-plus the `hosted-conformance.tsv` index into the output directory (which
-must not already exist) and exits 0 only when every executed case passed.
+deliberately wants direct execution. The driver creates the output directory
+(which must not already exist) before the first case runs, writes each
+`<key>.log` capture as that case completes and finishes the run with the
+`hosted-conformance.tsv` index, so completed evidence survives an interrupted
+driver and output mistakes do not consume a validation run first. Because keys
+and suite names are both TSV fields and capture path components, the writer
+refuses tokens outside its machine alphabet and duplicate capture names rather
+than corrupting or overwriting evidence. It exits 0 only when every executed
+case passed.
 
 Implemented suites so far:
 

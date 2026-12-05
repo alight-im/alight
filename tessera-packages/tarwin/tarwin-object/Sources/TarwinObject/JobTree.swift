@@ -66,7 +66,7 @@ public struct JobLimits: Equatable, Sendable {
       && handlesPerProcess <= other.handlesPerProcess && footprint <= other.footprint
       && cpuShare <= other.cpuShare && realtimeWithin && maxQos <= other.maxQos
       && jetsamBand <= other.jetsamBand && ioRank <= other.ioRank
-      && entitlements & ~other.entitlements == 0 && denials & ~other.denials == 0
+      && entitlements & ~other.entitlements == 0 && other.denials & ~denials == 0
       && (!other.killOnClose || killOnClose)
   }
 
@@ -772,26 +772,18 @@ public struct JobTree: ~Copyable {
     currentWithoutRealtime.realtimeLimitPpb = nil
     guard requested.withinCeiling(currentWithoutRealtime) else { return false }
 
-    // Realtime nil means inheritance rather than a concrete width. It may be
-    // kept or replaced by a cap, but an existing cap may never be removed:
-    // that would be a loosening even when an ancestor currently masks it.
-    let realtimeWithinStored: Bool
-    switch (limits.realtimeLimitPpb, stored.realtimeLimitPpb) {
-    case (nil, nil): realtimeWithinStored = true
-    case (nil, .some(_)): realtimeWithinStored = false
-    case let (.some(new), .some(old)): realtimeWithinStored = new <= old
-    case (.some(_), nil): realtimeWithinStored = true
-    }
-    guard realtimeWithinStored else { return false }
-
-    // A newly stated cap is still constrained by the ancestry above this
-    // job. Root has no ancestor constraint.
-    if let requestedCap = limits.realtimeLimitPpb, let parentSlot = jobs[job.slot].parent {
-      let parentKey = JobKey(
-        slot: parentSlot, generation: jobs[parentSlot].generation, id: jobs[parentSlot].id)
-      if let ancestorCap = policy(parentKey)?.realtimeLimitPpb, requestedCap > ancestorCap {
-        return false
-      }
+    // Realtime nil is the normalized inheritance form, not an omission that
+    // silently rewrites the record. A job whose stored policy states a cap
+    // therefore cannot reset that axis to inheritance: even when an ancestor
+    // currently masks the stored cap, removing it would be a loosening of the
+    // job's own replacement policy. An explicit cap is validated against the
+    // current effective ceiling, exactly like the concrete axes above; that
+    // effective value already includes both this job's stored cap and every
+    // ancestor cap.
+    if let requestedCap = limits.realtimeLimitPpb {
+      guard requestedCap <= (current.realtimeLimitPpb ?? .max) else { return false }
+    } else if stored.realtimeLimitPpb != nil {
+      return false
     }
     jobs[job.slot].limits = limits
     return true

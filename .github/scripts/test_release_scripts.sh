@@ -82,6 +82,14 @@ zero_file() {
     dd if=/dev/zero of="$1" bs=1 count="$2" 2>/dev/null
 }
 
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
 macho_thin() {
     # macho_thin <output> <cputype-hex>: thin Mach-O magic, cputype,
     # executable filetype and padding.
@@ -579,8 +587,21 @@ echo "== check_release_artifacts.sh =="
 # extra, corrupt or unplanned content alike.
 artifact_dist="$work/artifact-dist"
 mkdir -p "$artifact_dist"
+
+write_builder_digest() {
+    artifact=$1
+    printf '%s  %s\n' "$(file_sha256 "$artifact_dist/$artifact")" "$artifact" \
+        > "$artifact_dist/$artifact.sha256"
+}
+
+write_builder_digests() {
+    write_builder_digest tool-macos-arm64
+    write_builder_digest tool-linux-x86_64
+}
+
 macho_thin "$artifact_dist/tool-macos-arm64" "0c000001"
 elf "$artifact_dist/tool-linux-x86_64" "0200" "3e00"
+write_builder_digests
 chmod -x "$artifact_dist/tool-linux-x86_64"
 pair_json='["tool-macos-arm64","tool-linux-x86_64"]'
 
@@ -602,6 +623,15 @@ else
     failures=$((failures + 1))
     echo "FAIL executable bit restored after the artifact round-trip"
 fi
+if [ ! -e "$artifact_dist/tool-macos-arm64.sha256" ] \
+    && [ ! -e "$artifact_dist/tool-linux-x86_64.sha256" ] \
+    && ! grep -Fq '.sha256' "$artifact_dist/checksums.txt"; then
+    passes=$((passes + 1))
+    echo "ok   builder digest sidecars leave the publication set"
+else
+    failures=$((failures + 1))
+    echo "FAIL builder digest sidecars leave the publication set"
+fi
 
 # The accepted fixture is now polluted by its own checksums.txt; rebuild a
 # clean dist for every refusal case so only the pinned defect is present.
@@ -610,6 +640,7 @@ refuse_dist() {
     mkdir -p "$artifact_dist"
     macho_thin "$artifact_dist/tool-macos-arm64" "0c000001"
     elf "$artifact_dist/tool-linux-x86_64" "0200" "3e00"
+    write_builder_digests
 }
 
 refuse_dist
@@ -625,7 +656,38 @@ check "unplanned extra artifact refused" 1 \
 expect_in "count mismatch is reported" "does not match planned count"
 
 refuse_dist
+rm "$artifact_dist/tool-linux-x86_64.sha256"
+check "missing builder digest refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "missing digest is named" "missing builder digest"
+
+refuse_dist
+printf 'not a digest\n' > "$artifact_dist/tool-linux-x86_64.sha256"
+check "malformed builder digest refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "malformed digest says so" "malformed or bound to another artifact"
+
+refuse_dist
+printf '%s  %s\n' \
+    0000000000000000000000000000000000000000000000000000000000000000 \
+    tool-linux-x86_64 > "$artifact_dist/tool-linux-x86_64.sha256"
+check "artifact differing from its builder digest refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "digest mismatch says so" "does not match builder digest"
+
+refuse_dist
+printf '%s  %s\n' "$(file_sha256 "$artifact_dist/tool-linux-x86_64")" \
+    tool-macos-arm64 > "$artifact_dist/tool-linux-x86_64.sha256"
+check "builder digest bound to another artifact refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "wrong binding says so" "malformed or bound to another artifact"
+
+refuse_dist
 printf 'not a binary' > "$artifact_dist/tool-linux-x86_64"
+check "transfer-corrupt artifact refused before content validation" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "transfer corruption names digest mismatch" "does not match builder digest"
+write_builder_digest tool-linux-x86_64
 check "corrupt artifact refused by content revalidation" 1 \
     bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
 expect_in "corruption refusal names ELF" "not an ELF"
@@ -642,8 +704,15 @@ check "empty plan refused" 1 \
     bash "$scripts/check_release_artifacts.sh" "$artifact_dist" '[]'
 expect_in "empty plan says so" "promised no binaries"
 
+check "non-portable planned artifact name refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" \
+    '["../tool-linux-x86_64"]'
+expect_in "portable-name refusal says so" "portable artifact contract"
+
 refuse_dist
 mv "$artifact_dist/tool-linux-x86_64" "$artifact_dist/tool-linux-armv7"
+rm "$artifact_dist/tool-linux-x86_64.sha256"
+write_builder_digest tool-linux-armv7
 check "artifact without a known platform suffix refused" 1 \
     bash "$scripts/check_release_artifacts.sh" "$artifact_dist" \
     '["tool-macos-arm64","tool-linux-armv7"]'
@@ -798,6 +867,10 @@ check "constant independent builds accepted" 0 \
 expect_in "accepted proof says reproducible" "is reproducible"
 check "verified binary copied to its output" 0 \
     test -f "$work/repro-constant"
+printf '%s  %s\n' "$(file_sha256 "$work/repro-constant")" repro-constant \
+    > "$work/repro-constant.expected-sha256"
+check "builder digest sidecar binds the staged bytes to their artifact name" 0 \
+    cmp -s "$work/repro-constant.expected-sha256" "$work/repro-constant.sha256"
 
 check "Linux-shaped reproducible build accepted" 0 \
     run_repro arguments "$work/repro-arguments" "$repro" linux

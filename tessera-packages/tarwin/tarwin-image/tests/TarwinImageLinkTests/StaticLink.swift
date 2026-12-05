@@ -19,6 +19,11 @@ struct StaticLink {
   var readOnlyBytes = 128
   /// Pointer slots in `.data.rel.ro`.
   var relocatedSlots = 600
+  /// Exact `.data.rel.ro` input bytes when a test needs a fixed initial word.
+  var relocatedContent: [UInt8]? = nil
+  /// RELRO native binding sections of a non-kernel image.
+  var tirImportContent: [UInt8]? = nil
+  var tirFeatureContent: [UInt8]? = nil
   var dataSlots = 16
   var zeroFillBytes: UInt64 = 20000
   /// File-backed and zero-filled thread-local template bytes for non-kernel
@@ -54,6 +59,8 @@ struct StaticLink {
   var codeAt: UInt64 { page }
   var readOnlyAt: UInt64 { 2 * page }
   var relocatedAt: UInt64 { 3 * page }
+  var tirImportAt: UInt64 { relocatedAt + UInt64(relocatedSlots * 8) }
+  var tirFeatureAt: UInt64 { tirImportAt + UInt64(tirImportContent?.count ?? 0) }
   var dataAt: UInt64 { (relocatedAt + UInt64(relocatedSlots * 8) + 2 * page - 1) / page * page }
   var zeroFillAt: UInt64 { dataAt + UInt64(dataSlots * 8) }
   var dynamicAt: UInt64 { (zeroFillAt + zeroFillBytes + 2 * page) / page * page }
@@ -108,7 +115,15 @@ struct StaticLink {
     // Slots hold junk at link time, as with RELA: the addend is authoritative.
     add(
       ".data.rel.ro", type: 1, flags: 3, address: relocatedAt,
-      content: [UInt8](repeating: 0xee, count: relocatedSlots * 8))
+      content: relocatedContent ?? [UInt8](repeating: 0xee, count: relocatedSlots * 8))
+    if let tirImportContent {
+      add(".tirimport", type: 1, flags: 3, address: tirImportAt, content: tirImportContent)
+    }
+    if let tirFeatureContent {
+      add(
+        ".tirfeat", type: 1, flags: 3, address: tirFeatureAt, content: tirFeatureContent,
+        alignment: 1)
+    }
     add(
       ".data", type: 1, flags: 3, address: dataAt,
       content: [UInt8](repeating: 0x11, count: dataSlots * 8))

@@ -61,6 +61,65 @@ final class RunnerTests: XCTestCase {
       try writeEvidence(results: [result], identity: identity, directory: directory))
   }
 
+  func testIncrementalEvidenceWriterPublishesCapturesBeforeTheIndex() throws {
+    let kase = HostedCase(key: "test.incremental", suite: "test", title: "t") { _ in
+      .passed("unreachable")
+    }
+    let result = HostedCaseResult(kase: kase, outcome: .passed("fine"), durationMicroseconds: 1)
+    let identity = HostedEvidenceIdentity(collection: UUID().uuidString, arch: "x64", build: "test")
+    let directory = NSTemporaryDirectory() + "/hosted-conformance-test-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    var writer = try HostedEvidenceWriter(directory: directory)
+    let capture = try writer.writeCapture(identity: identity, result: result)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: capture))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: directory + "/hosted-conformance.tsv"))
+    let index = try writer.finish(identity: identity)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: index))
+  }
+
+  func testEvidenceWriterRefusesAKeyThatEscapesItsDirectory() throws {
+    let kase = HostedCase(key: "../escape", suite: "test", title: "t") { _ in
+      .passed("unreachable")
+    }
+    let result = HostedCaseResult(kase: kase, outcome: .passed("fine"), durationMicroseconds: 1)
+    let identity = HostedEvidenceIdentity(collection: UUID().uuidString, arch: "x64", build: "test")
+    let directory = NSTemporaryDirectory() + "/hosted-conformance-test-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    var writer = try HostedEvidenceWriter(directory: directory)
+    XCTAssertThrowsError(try writer.writeCapture(identity: identity, result: result))
+  }
+
+  func testEvidenceWriterRefusesASuiteThatInjectsARow() throws {
+    let kase = HostedCase(key: "test.suite-injection", suite: "test\ninjected", title: "t") { _ in
+      .passed("unreachable")
+    }
+    let result = HostedCaseResult(kase: kase, outcome: .passed("fine"), durationMicroseconds: 1)
+    let identity = HostedEvidenceIdentity(collection: UUID().uuidString, arch: "x64", build: "test")
+    let directory = NSTemporaryDirectory() + "/hosted-conformance-test-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    var writer = try HostedEvidenceWriter(directory: directory)
+    XCTAssertThrowsError(try writer.writeCapture(identity: identity, result: result))
+  }
+
+  func testEvidenceWriterRefusesADuplicateCaptureKey() throws {
+    let kase = HostedCase(key: "test.duplicate", suite: "test", title: "t") { _ in
+      .passed("unreachable")
+    }
+    let result = HostedCaseResult(kase: kase, outcome: .passed("fine"), durationMicroseconds: 1)
+    let identity = HostedEvidenceIdentity(collection: UUID().uuidString, arch: "x64", build: "test")
+    let directory = NSTemporaryDirectory() + "/hosted-conformance-test-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: directory) }
+    var writer = try HostedEvidenceWriter(directory: directory)
+    try writer.writeCapture(identity: identity, result: result)
+    XCTAssertThrowsError(try writer.writeCapture(identity: identity, result: result))
+    let caseCollidingKase = HostedCase(key: "TEST.DUPLICATE", suite: "test", title: "t") { _ in
+      .passed("unreachable")
+    }
+    let caseCollidingResult = HostedCaseResult(
+      kase: caseCollidingKase, outcome: .passed("fine"), durationMicroseconds: 1)
+    XCTAssertThrowsError(try writer.writeCapture(identity: identity, result: caseCollidingResult))
+  }
+
   func testRegistryKeysAreUniqueAndCarryAcceptanceNames() {
     var seen: Set<String> = []
     for kase in allHostedCases() {

@@ -83,7 +83,7 @@ final class KernelInstallTests: XCTestCase {
     var work = [Int32](repeating: 0, count: 2048)
     var message = [UInt8](repeating: 0, count: 1024)
     let policy = W0Policy(
-      machine: ElfMachine.aarch64, baselineSupported: true, trustedUTC: 1_795_237_613,
+      machine: TarwinLoader.ElfMachine.aarch64, baselineSupported: true, trustedUTC: 1_795_237_613,
       train: (26, 11, 1), tir: (26, 11, 2), addressLimit: 1 << 32, securityFloor: 1,
       slot: 0, debugEmulator: true)
 

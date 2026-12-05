@@ -5,6 +5,8 @@
 // types are carried unchanged. The host switch owns connection state and credit
 // policy; the device validates the wire envelope, prevents source-CID spoofing
 // and never consumes or publishes a descriptor across atomic host backpressure.
+// A refused transmit is pre-transfer ownership, so its exact packet bytes are
+// retained rather than reinterpreted from memory the driver still owns.
 public enum VsockIoAnswer: Equatable {
   case completed, wait
 }
@@ -149,14 +151,25 @@ public struct VirtioVsock {
   }
 
   private static func transmit(
-    segments: [Segment], host: any VsockHost, guestCid: UInt64, seqpacketAccepted: Bool
+    segments: [Segment], host: any VsockHost, guestCid: UInt64, seqpacketAccepted: Bool,
+    packetOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     guard let total = checked(segments, writable: false), total >= headerLength else {
       return .invalid
     }
     return host.withPinnedPayload(segments) {
-      guard let packet = gatherDeviceRequest(segments, host.readByte),
-        UInt64(packet.count) == total,
+      let packet: [UInt8]
+      if let packetOverride {
+        guard UInt64(packetOverride.count) == total else { return .invalid }
+        packet = packetOverride
+      } else {
+        guard let gathered = gatherDeviceRequest(segments, host.readByte),
+          UInt64(gathered.count) == total
+        else { return .invalid }
+        packet = gathered
+        snapshot?(gathered)
+      }
+      guard
         validPacket(
           packet, guestCid: guestCid, transmittedByGuest: true,
           seqpacketAccepted: seqpacketAccepted)
@@ -194,7 +207,8 @@ public struct VirtioVsock {
   /// cannot atomically accept or supply a complete unit.
   static func transfer(
     segments: [Segment], queue: Int, host: any VsockHost, guestCid: UInt64,
-    seqpacketAccepted: Bool
+    seqpacketAccepted: Bool, packetOverride: [UInt8]? = nil,
+    snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     switch queue {
     case 0:
@@ -204,7 +218,8 @@ public struct VirtioVsock {
     case 1:
       return transmit(
         segments: segments, host: host, guestCid: guestCid,
-        seqpacketAccepted: seqpacketAccepted)
+        seqpacketAccepted: seqpacketAccepted, packetOverride: packetOverride,
+        snapshot: snapshot)
     case 2:
       return event(segments: segments, host: host)
     default:
@@ -244,6 +259,10 @@ private final class VsockBackend: VirtioPCIBackend {
   let guestCid: UInt64
   weak var function: VirtioPCIFunction?
   var pumps: [Int: QueuePump] = [:]
+  /// The exact packet bytes of a transmit head retained behind switch
+  /// backpressure. The uncompleted chain is still driver-owned and may be
+  /// overwritten, so the retry must never reread those bytes.
+  var retainedPackets: [Int: [UInt8]] = [:]
   var master = false
   var seqpacketAccepted = false
   var ram: GuestAperture { host.ram }
@@ -274,6 +293,9 @@ private final class VsockBackend: VirtioPCIBackend {
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps.removeAll()
+    // Reset is the cancellation point of pre-transfer backpressure: no packet
+    // moved to the switch, so these snapshots are dropped with the queue pumps.
+    retainedPackets.removeAll()
     if seqpacketAccepted { host.guestAccepted(seqpacket: false) }
     seqpacketAccepted = false
     return true
@@ -299,10 +321,20 @@ private final class VsockBackend: VirtioPCIBackend {
     var delivered = true
     let result = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: {
-        VirtioVsock.transfer(
-          segments: $0, queue: queue, host: host, guestCid: guestCid,
-          seqpacketAccepted: seqpacketAccepted)
+      attempt: { segments in
+        var gathered: [UInt8]?
+        let transfer = VirtioVsock.transfer(
+          segments: segments, queue: queue, host: host, guestCid: guestCid,
+          seqpacketAccepted: seqpacketAccepted, packetOverride: retainedPackets[queue],
+          snapshot: { gathered = $0 })
+        if queue == 1 {
+          if transfer == .waitForHost {
+            if retainedPackets[queue] == nil { retainedPackets[queue] = gathered }
+          } else {
+            retainedPackets[queue] = nil
+          }
+        }
+        return transfer
       },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump

@@ -243,6 +243,32 @@ private func inputWithInitializers(
   return input
 }
 
+private func wireLE(_ value: UInt64, _ bytes: Int) -> [UInt8] {
+  (0..<bytes).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private func wireText(_ string: String) -> [UInt8] {
+  wireLE(UInt64(string.utf8.count), 2) + Array(string.utf8)
+}
+
+/// Serialize the input `.tirload` evidence of a static link. Its relative
+/// table is normally empty: tarwin-image-link is the single producer of that
+/// table from `.rela.dyn`.
+private func tld1Directory(_ tables: [(bytes: [UInt8], count: UInt32)]) -> [UInt8] {
+  var position = 16 + 16 * tables.count
+  let total = position + tables.reduce(0) { $0 + $1.bytes.count }
+  var out = Array("TLD1".utf8)
+  out += wireLE(UInt64(tables.count == 9 ? 2 : 1), 2) + wireLE(UInt64(tables.count), 2)
+  out += wireLE(UInt64(total), 4) + wireLE(0, 4)
+  for table in tables {
+    out += wireLE(UInt64(position), 4) + wireLE(UInt64(table.bytes.count), 4)
+    out += wireLE(UInt64(table.count), 4) + wireLE(0, 4)
+    position += table.bytes.count
+  }
+  for table in tables { out += table.bytes }
+  return out
+}
+
 /// Read one section's exact bytes from an ELF64 image, for comparing the
 /// producer's metadata with what the consumer's section inventory sees.
 private func sectionBytes(_ image: [UInt8], named wanted: String) -> [UInt8]? {
@@ -284,6 +310,62 @@ private func sectionBytes(_ image: [UInt8], named wanted: String) -> [UInt8]? {
   return nil
 }
 
+/// Link the native-binding fixture as the framework role that is permitted
+/// non-relative loader records.
+private func linkNativeBindingInput(_ input: StaticLink) throws -> LinkedKernelImage {
+  var described = metadata(input.architecture)
+  described.role = .systemFramework
+  return try linkKernelImage(
+    input.bytes(), architecture: input.architecture, metadata: described)
+}
+
+/// A static x64 framework link carrying exact input evidence for one data
+/// import, one runtime entry, one dispatch set, one feature byte and one TLD1
+/// v2 dispatch data field. The input `.tirload` names the same image RVAs the
+/// converter preserves, so no evidence is rewritten or inferred from names.
+private func nativeBindingInput(relativeRecords: Bool = false) -> StaticLink {
+  var input = StaticLink(architecture: .x64)
+  let tag: UInt32 = 0x1234
+  input.code = initializerCode(.x64, tags: [tag, tag])
+
+  var importContent = [UInt8](repeating: 0, count: 16 + 3 * 8)
+  put32(1, into: &importContent, at: 4)
+  put32(1, into: &importContent, at: 8)
+  put32(1, into: &importContent, at: 12)
+  input.tirImportContent = importContent
+  input.tirFeatureContent = [0]
+
+  let fallback = input.codeAt + 16
+  var relocated = [UInt8](repeating: 0xee, count: input.relocatedSlots * 8)
+  put64(fallback, into: &relocated, at: 8)
+  input.relocatedContent = relocated
+
+  let runtimeSlot = input.tirImportAt + 16
+  let dispatchSlot = runtimeSlot + 8
+  let dataImportSlot = dispatchSlot + 8
+  let dispatchField = input.relocatedAt + 8
+
+  var imports = wireLE(dataImportSlot, 8) + [1, 1] + [UInt8](repeating: 0, count: 16)
+  imports += wireLE(0, 4) + wireText("framework") + wireText("object")
+  var dispatch = wireLE(dispatchSlot, 8) + wireLE(UInt64(tag), 4) + wireLE(2, 2)
+  dispatch += wireLE(input.codeAt + 32, 8) + wireLE(1, 2) + wireText("avx2")
+  dispatch += wireLE(fallback, 8) + wireLE(0, 2)
+  let relativeBytes = relativeRecords ? wireLE(input.relocatedAt, 8) : []
+  let tables: [(bytes: [UInt8], count: UInt32)] = [
+    (relativeBytes, relativeRecords ? 1 : 0),
+    ([], 0),
+    (imports, 1),
+    (wireLE(runtimeSlot, 8) + wireLE(0x50, 2), 1),
+    (dispatch, 1),
+    ([], 0),
+    (wireLE(0, 4), 1),
+    (wireLE(input.tirFeatureAt, 8) + wireText("avx2"), 1),
+    (wireLE(dispatchField, 8) + wireLE(dispatchSlot, 8), 1),
+  ]
+  input.metadataSections = [(".tirload", tld1Directory(tables))]
+  return input
+}
+
 @Suite struct KernelImageLinkTests {
   /// The early images of a boot set (section 6.3) link like the kernel and
   /// are what tarboot's inspection reads them as: the role's profile and
@@ -322,6 +404,80 @@ private func sectionBytes(_ image: [UInt8], named wanted: String) -> [UInt8]? {
         #expect(!enterable)
       }
     }
+  }
+
+  /// Native binding evidence is carried exactly into TLD1 v2 while the input
+  /// evidence section itself is consumed. The emitted image keeps the RELRO
+  /// `.tirimport` and `.tirfeat` placement the runtime resolver will write.
+  @Test func nativeBindingRecordsAreCarriedIntoVersion2LoaderRecords() throws {
+    let input = nativeBindingInput()
+    let inputRecords = input.metadataSections[0].content
+    let image = try linkNativeBindingInput(input)
+    let outputRecords = try #require(sectionBytes(image.bytes, named: ".tirload"))
+    let outputImport = try #require(sectionBytes(image.bytes, named: ".tirimport"))
+    let outputFeatures = try #require(sectionBytes(image.bytes, named: ".tirfeat"))
+    let importHeader = try #require(sectionHeader(image.bytes, named: ".tirimport"))
+    let featureHeader = try #require(sectionHeader(image.bytes, named: ".tirfeat"))
+    let inputDirectory = inputRecords.withUnsafeBytes { raw in
+      TarwinLoader.inspectLoaderRecords(raw, addressLimit: UInt64.max)
+    }
+    let recordsMatch = outputRecords.withUnsafeBytes { raw -> Bool in
+      guard let inputDirectory,
+        let outputDirectory = TarwinLoader.inspectLoaderRecords(raw, addressLimit: UInt64.max),
+        outputRecords[4] == 2, outputRecords[6] == 9,
+        outputDirectory[.relative].count != 0,
+        outputDirectory[.dispatchFields].count == 1
+      else { return false }
+      for kind in [
+        TarwinLoader.LoaderTableKind.authenticated, .imports, .runtime, .dispatch, .tls, .gpu,
+        .features, .dispatchFields,
+      ]
+      where Array(inputRecords[inputDirectory[kind].bytes])
+        != Array(outputRecords[outputDirectory[kind].bytes])
+      {
+        return false
+      }
+      return true
+    }
+    let relro = detailedProgramHeaders(image.bytes).contains { program in
+      program.type == 0x6474_e552 && program.address <= importHeader.address
+        && featureHeader.address + UInt64(outputFeatures.count) <= program.address + program.memoryBytes
+    }
+    #expect(
+      recordsMatch && outputImport == (input.tirImportContent ?? [])
+        && outputFeatures == (input.tirFeatureContent ?? []) && relro)
+  }
+
+  /// `.tirimport` is exclusively the resolver's write area. A relocation into
+  /// even one slot must not leave the image converter, regardless of the
+  /// otherwise valid input records that name that slot.
+  @Test func relocationIntoNativeImportSlotsIsRefused() {
+    var input = nativeBindingInput()
+    var relocations = input.effectiveRelocations
+    relocations.append(
+      .init(offset: input.tirImportAt + 16, type: input.relativeType, addend: input.readOnlyAt))
+    input.relocations = relocations
+    #expect(throws: KernelLinkError.rejectedByLoader) { try linkNativeBindingInput(input) }
+  }
+
+  /// A TLD1 v2 data field and a RELR slot are two relocation authorities for
+  /// one storage word. The producer's final consumer proof rejects their
+  /// overlap even when each record is otherwise valid alone.
+  @Test func relocationOverlappingDispatchFieldIsRefused() {
+    var input = nativeBindingInput()
+    var relocations = input.effectiveRelocations
+    relocations.append(
+      .init(offset: input.relocatedAt + 8, type: input.relativeType, addend: input.readOnlyAt))
+    input.relocations = relocations
+    #expect(throws: KernelLinkError.rejectedByLoader) { try linkNativeBindingInput(input) }
+  }
+
+  /// The input records are evidence only. If a static link already claims
+  /// relative-relocation authority, the converter refuses it rather than
+  /// merging two sources for one relocation table.
+  @Test func inputRelativeLoaderRecordsAreRefused() {
+    let input = nativeBindingInput(relativeRecords: true)
+    #expect(throws: KernelLinkError.self) { try linkNativeBindingInput(input) }
   }
 
   /// A framework's exported RIDL members survive the conversion as TVISA's

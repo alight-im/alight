@@ -63,7 +63,11 @@ name: Release
 #   silently vanished from the release gate;
 # - binaries are staged from SwiftPM's own `--show-bin-path`, never by
 #   searching `.build`, so a stale or wrong-architecture artifact can never
-#   be picked up;
+#   be picked up. Each builder also stages a name-bound SHA-256 sidecar for
+#   the exact bytes it produced; the release job requires exactly one such
+#   sidecar per planned artifact and verifies it before publication, so the
+#   artifact service cannot corrupt or substitute a valid-looking binary and
+#   have checksums generated from the corrupted download;
 # - every staged binary is validated for executable object format and machine
 #   architecture when it is built, and again in the release job after the
 #   artifact round-trip (which does not preserve executable bits — every
@@ -94,7 +98,8 @@ name: Release
 # - after publication the asset set is reconciled to exactly what the plan
 #   promised (stale assets from a superseded attempt are deleted) and every
 #   published asset is downloaded back and compared byte-for-byte with the
-#   build, so a partial or corrupted upload can never pass for a release.
+#   artifact whose bytes were already bound to the builder's digest, so a
+#   partial or corrupted upload can never pass for a release.
 #   Publication, reconciliation and round-trip verification are scripts the
 #   automation regression suite exercises against a fake release backend —
 #   including dropped responses after applied mutations — rather than shell

@@ -123,6 +123,21 @@ descriptor's image RVA to select its file page and proof, verifies the exact
 private frame against the signed build identifier and only then zeroes bytes
 outside the segment. The capture neither installs a PTE nor grants entry.
 
+`segments.serveUserCodeFault(address:plan:processNodes:libraryNodes:witnesses:frame:)`
+answers one raw faulting user virtual address of the placed pair. The plan's
+reservations, never caller input, translate the address to an image-relative
+page; the same pinned witness caches must be supplied unchanged. A fault in
+neither reservation, a frame that is not exactly one machine page, witness
+scratch aliasing the frame, or a page outside the file-backed RX segment is
+refused with the frame byte-for-byte untouched, so a half-verified page can
+never be published. A frame that does not verify against the authenticated
+build identifier is `.verificationFailed`: discard it and terminate the
+process with CodeSignatureInvalid, never retrying through an unsigned
+mapping. On success the frame alone carries the verified page, file bytes up
+to the end of the segment and zeros beyond it, and the outcome names the
+exact page-aligned fault address and image; publishing it, installing the
+PTE and the entry handoff remain the caller's.
+
 `InteropW1` is **host test data, not a boot set for execution**. Its two
 fresh public pins, UUID, ABI hash, entry tag, export and stub bodies are
 test-only. The writer supplied both ELF files, and the platform's
