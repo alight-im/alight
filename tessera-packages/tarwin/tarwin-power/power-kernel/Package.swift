@@ -22,6 +22,7 @@ let package = Package(
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
     .package(path: "../../tarwin-time"),
+    .package(name: "TarwinTimeDeep", path: "../../tarwin-time/deep"),
   ],
   targets: [
     .target(
@@ -41,6 +42,7 @@ let package = Package(
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinPowerKernelTests",
@@ -60,6 +62,7 @@ let package = Package(
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
       ],
       path: "tests/TarwinPowerKernelTests"),
   ])

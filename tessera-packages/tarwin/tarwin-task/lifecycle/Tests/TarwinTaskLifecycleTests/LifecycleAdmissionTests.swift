@@ -30,9 +30,35 @@ private struct AdmissionWaitWord: PinnedWaitWord {
   func load() -> UInt64? { nil }
 }
 
+private final class AdmissionEpochProbe {
+  let space: UnsafePointer<KernelObjectSpace>
+  var finishInsideTerminated: Bool?
+  private var ticket: UInt64?
+
+  init(space: UnsafePointer<KernelObjectSpace>) {
+    self.space = space
+  }
+
+  func probe() {
+    guard let ticket = unsafe space.pointee.reclaimer.domain.beginGracePeriod() else { return }
+    self.ticket = ticket
+    finishInsideTerminated = unsafe space.pointee.reclaimer.domain.finishGracePeriod(ticket)
+  }
+
+  func finishAfterTermination() -> Bool? {
+    guard let ticket else { return nil }
+    return unsafe space.pointee.reclaimer.domain.finishGracePeriod(ticket)
+  }
+}
+
 /// A CallMachine sufficient for process construction. None of its event edges
 /// runs in these admissions; construction only needs the generic machine type.
 private struct AdmissionMachine: CallMachine {
+  let epochProbe: AdmissionEpochProbe?
+
+  init(epochProbe: AdmissionEpochProbe? = nil) {
+    self.epochProbe = epochProbe
+  }
   var copy: AdmissionCopy { AdmissionCopy() }
   var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
   var cpuSlot: Int { 0 }
@@ -57,7 +83,7 @@ private struct AdmissionMachine: CallMachine {
   func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
   func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
   func exitCurrentThread(code: Int64) {}
-  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) { epochProbe?.probe() }
   func prepareThread(
     _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
     of process: UnsafeMutablePointer<ProcessCallState>
@@ -369,6 +395,29 @@ final class LifecycleAdmissionTests: XCTestCase {
       case .failure(let failure):
         XCTFail("zero-image admission failed: \(failure)")
       }
+    }
+  }
+
+  func testMemoryTerminationRunsInsideTheObjectReadEpoch() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      let process = fixture.makeProcess()
+      switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+      case .success: break
+      case .failure(let failure): XCTFail("admission failed: \(failure)")
+      }
+      let probe = AdmissionEpochProbe(space: UnsafePointer(fixture.objectSpace))
+      let machine = AdmissionMachine(epochProbe: probe)
+      XCTAssertTrue(
+        registry.terminateForMemory(
+          process.pointee.koid, reason: .memoryPressure, tasks: fixture.tasks, machine: machine))
+
+      // `terminated` runs before the task space drops its kernel reference.
+      // Starting and finishing a grace period there can complete only when no
+      // reader is active; failure is the exact evidence that lookup plus
+      // attribution are still inside the epoch that blocks process-slot reuse.
+      XCTAssertEqual(probe.finishInsideTerminated, false)
+      XCTAssertEqual(probe.finishAfterTermination(), true)
     }
   }
 }

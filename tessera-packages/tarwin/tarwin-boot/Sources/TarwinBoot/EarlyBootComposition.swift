@@ -86,6 +86,23 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The publication output overlaps the admitted ACPI or device-tree
   /// processor-inventory artifact selected by the handoff.
   case processorPublicationScratchOverlapsProcessorInventory
+  /// The startup controller's mutable state scratch overlaps the immutable
+  /// boot-information block. Startup-state writes begin at controller
+  /// admission and continue through every drive transition; composition
+  /// refuses before its first use so the machine never boots over handoff
+  /// evidence destroyed by the drive itself.
+  case startupStateOverlapsBootBlock
+  /// The startup controller's mutable state scratch overlaps the immutable
+  /// memory-map bytes.
+  case startupStateOverlapsMap
+  /// The startup controller's mutable state scratch overlaps the admitted
+  /// usable-memory inventory artifact.
+  case startupStateOverlapsMemoryInventory
+  /// The startup controller's mutable state scratch overlaps an admitted
+  /// processor-inventory artifact. The controller proves its state disjoint
+  /// only from its own inventory copy; the composition's admitted artifact
+  /// is separate evidence the drive's writes must never destroy.
+  case startupStateOverlapsProcessorInventory
   /// The capability reduction's population is not the published processor
   /// population. Machine security cannot activate over a different machine
   /// than the one whose processors were published.
@@ -1146,6 +1163,40 @@ public struct EarlyBootComposition {
       else {
         return .processorInventoryIdentityMismatch(inventoryIndex: index)
       }
+    }
+    return startupStateOverlapFailure(controller)
+  }
+
+  /// Bind the controller's mutable startup-state scratch against every boot
+  /// artifact only the composition knows. The controller proves its state
+  /// disjoint from its own inventory at admission, but it cannot know the
+  /// immutable handoff block, the immutable memory-map bytes, the admitted
+  /// usable-memory inventory or the admitted processor-inventory artifacts;
+  /// every drive transition writes this scratch, so an overlapping extent
+  /// would destroy the evidence the machine is being driven over. A nil
+  /// extent is impossible for an admitted controller and leaves no overlap
+  /// the composition can name. The proof is pre-write for every transition
+  /// the composition itself drives and changes no machine or ordering state.
+  private func startupStateOverlapFailure(
+    _ controller: CPUStartupController
+  ) -> EarlyBootCompositionFailure? {
+    guard let stateMemory = controller.stateMemory else { return nil }
+    if let bootBlockMemory, stateMemory.overlaps(bootBlockMemory) {
+      return .startupStateOverlapsBootBlock
+    }
+    if let bootMapMemory, stateMemory.overlaps(bootMapMemory) {
+      return .startupStateOverlapsMap
+    }
+    if let regions = usableMemoryRegions,
+      let inventoryMemory = compositionElementExtent(
+        UnsafeRawPointer(regions.baseAddress), count: regions.count,
+        stride: MemoryLayout<PhysicalRegion>.stride),
+      stateMemory.overlaps(inventoryMemory)
+    {
+      return .startupStateOverlapsMemoryInventory
+    }
+    if processorInventoryArtifactsOverlap(stateMemory) {
+      return .startupStateOverlapsProcessorInventory
     }
     return nil
   }

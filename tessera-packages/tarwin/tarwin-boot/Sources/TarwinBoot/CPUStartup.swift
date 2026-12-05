@@ -202,6 +202,30 @@ public struct CPUStartupController {
   public var processorCount: Int { processors.count }
   public var issueComplete: Bool { scan == processors.count }
 
+  /// The virtual-memory extent of the controller's immutable inventory,
+  /// or nothing when its pointer arithmetic is not representable. Admission
+  /// already proves representability, so an admitted controller always
+  /// answers; the optional form keeps the evidence total rather than
+  /// trapping. These addresses are used only for overlap refusal; they
+  /// never confer ownership.
+  public var inventoryMemory: Range<UInt>? {
+    cpuStartupExtent(
+      UnsafeRawPointer(processors.baseAddress),
+      processors.count * MemoryLayout<FirmwareProcessor>.stride)
+  }
+
+  /// The virtual-memory extent of the controller's mutable startup-state
+  /// scratch, or nothing when its pointer arithmetic is not representable.
+  /// Boot composition binds this extent against immutable boot evidence
+  /// before any transition it drives or publishes: startup-state writes
+  /// must never destroy the handoff, memory-map, memory-inventory or
+  /// processor-inventory evidence the machine is being driven over.
+  public var stateMemory: Range<UInt>? {
+    cpuStartupExtent(
+      UnsafeRawPointer(states.baseAddress),
+      states.count * MemoryLayout<UInt8>.stride)
+  }
+
   /// True when one immutable inventory index carries exactly the hardware
   /// and ACPI identities presented by a caller. Composition uses this to
   /// bind publication to inventory evidence without copying the inventory.

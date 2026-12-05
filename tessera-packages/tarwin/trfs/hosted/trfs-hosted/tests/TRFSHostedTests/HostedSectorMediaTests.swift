@@ -1,3 +1,8 @@
+#if os(macOS)
+import Darwin
+#else
+import Glibc
+#endif
 import TRFS
 import TarwinBlockHosted
 import TarwinDevice
@@ -20,6 +25,27 @@ private enum HotplugEvent: Equatable {
 
 private final class HotplugEvents {
   var values: [HotplugEvent] = []
+}
+
+private final class WorkerShares: @unchecked Sendable {
+  private let lock = NSLock()
+  private var storedOutput: [UInt8] = []
+
+  func load(request: UInt64, share: UInt64, length: UInt32) -> [UInt8]? { nil }
+
+  func store(request: UInt64, share: UInt64, capacity: UInt32, bytes: [UInt8]) -> Bool {
+    guard share == 2, bytes.count <= capacity else { return false }
+    lock.lock()
+    storedOutput = bytes
+    lock.unlock()
+    return true
+  }
+
+  func output() -> [UInt8] {
+    lock.lock()
+    defer { lock.unlock() }
+    return storedOutput
+  }
 }
 
 private final class HotplugRingMemory {
@@ -580,5 +606,156 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertEqual(recovered.incarnation, 2)
     XCTAssertEqual(recovered.launch?.candidates, 1)
     XCTAssertEqual(supervisor.activeLaunches.count, 1)
+  }
+
+  func testWorkerServesARealRingRequestAndStopsSynchronously() throws {
+    let path = dir + "/worker.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 16)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media)
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    guard let mounted = HostedRemovableServer.mount(
+      device: device, epoch: 71,
+      requests: mapping.endpoint(completion: false, producer: false)!,
+      replies: mapping.endpoint(completion: true, producer: true)!)
+    else {
+      XCTFail("a valid FAT volume did not mount for its worker")
+      return
+    }
+    let shares = WorkerShares()
+    let worker = HostedRemovableServerWorker(
+      server: mounted,
+      loadShare: shares.load, storeShare: shares.store)
+
+    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 8)
+    slots.initialize(repeating: FsPendingSlot())
+    defer { slots.deallocate() }
+    var kernel = FsRingSession(
+      volume: 9, epoch: 71, slots: slots,
+      requests: mapping.endpoint(completion: false, producer: true)!,
+      replies: mapping.endpoint(completion: true, producer: false)!)!
+    guard case .ring(.transferred) = kernel.submit(
+      .statFileSystem, node: VolumeNode(volume: 9, node: 1),
+      other: VolumeNode(volume: 0, node: 0), offset: 0,
+      input: 0, inputBytes: 0, output: 2, outputBytes: 64,
+      resolveShare: { id in
+        FsShare(volume: 9, id: id, backing: 10, offset: id * 100, length: 64, writable: true)
+      })
+    else {
+      XCTFail("the worker statistics request did not reach the ring")
+      worker.stop()
+      return
+    }
+    worker.wake()
+
+    var sawRetiring = false
+    var invalidFirstPoll = false
+    for _ in 0..<1000 {
+      switch kernel.poll(signalSpace: {}, revoke: { _ in false }, deliver: { _, _ in }) {
+      case .wait:
+        usleep(1000)
+      case .retiring:
+        sawRetiring = true
+      default:
+        invalidFirstPoll = true
+      }
+      if sawRetiring || invalidFirstPoll { break }
+    }
+    XCTAssertFalse(invalidFirstPoll)
+    XCTAssertTrue(sawRetiring)
+
+    var status: FsStatus?
+    var produced: UInt32 = 0
+    XCTAssertEqual(
+      kernel.poll(
+        signalSpace: {}, revoke: { _ in true },
+        deliver: { _, reply in
+          status = reply.status
+          produced = reply.produced
+        }),
+      .completed)
+    XCTAssertEqual(status, .ok)
+    XCTAssertEqual(produced, 64)
+    XCTAssertNotNil(FsVolumeStatistics(bytes: shares.output()))
+
+    worker.stop()
+    XCTAssertTrue(worker.isFinished)
+    XCTAssertEqual(worker.end, .compositionStop)
+    worker.stop()
+    XCTAssertEqual(worker.end, .compositionStop)
+  }
+
+  func testWorkerEndsItselfWhenTheServerProtocolStops() throws {
+    let path = dir + "/worker-protocol-stop.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 16)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media)
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    guard let mounted = HostedRemovableServer.mount(
+      device: device, epoch: 72,
+      requests: mapping.endpoint(completion: false, producer: false)!,
+      replies: mapping.endpoint(completion: true, producer: true)!)
+    else {
+      XCTFail("a valid FAT volume did not mount for its worker")
+      return
+    }
+    var clientRequests = mapping.endpoint(completion: false, producer: true)!
+    guard case .transferred = clientRequests.push(RingRecord()) else {
+      XCTFail("the malformed request did not reach the ring")
+      return
+    }
+
+    let shares = WorkerShares()
+    let worker = HostedRemovableServerWorker(
+      server: mounted,
+      loadShare: shares.load, storeShare: shares.store)
+
+    for _ in 0..<1000 where !worker.isFinished { usleep(1000) }
+
+    XCTAssertTrue(worker.isFinished)
+    XCTAssertEqual(worker.end, .serverStopped)
+  }
+
+  func testHotplugCanOwnWorkersAndDetachWaitsForTheirWithdrawal() throws {
+    let device = try twoPartitionDevice(dir + "/hotplug-workers.img")
+    let memory = HotplugRingMemory()
+    defer { memory.releaseAll() }
+    let shares = WorkerShares()
+    var nextEpoch: UInt64 = 200
+    var workers: [UInt64: HostedRemovableServerWorker] = [:]
+    var stoppedEnds: [HostedRemovableServerWorkerEnd?] = []
+    let supervisor = HostedRemovableHotplug(
+      epoch: { _ in
+        nextEpoch += 1
+        return nextEpoch
+      },
+      endpoints: { _ in memory.endpoints() },
+      start: { launch, mounted in
+        workers[launch.ordinal] = HostedRemovableServerWorker(
+          server: mounted,
+          loadShare: shares.load, storeShare: shares.store)
+        return true
+      },
+      stop: { launch, _ in
+        let worker = workers.removeValue(forKey: launch.ordinal)
+        worker?.stop()
+        stoppedEnds.append(worker?.end)
+      })
+
+    let cycle = try XCTUnwrap(supervisor.attach(device: device))
+    XCTAssertEqual(cycle.launch?.started, 2)
+    XCTAssertEqual(workers.count, 2)
+
+    let stopped = try XCTUnwrap(supervisor.detach())
+
+    XCTAssertEqual(stopped.count, 2)
+    XCTAssertTrue(workers.isEmpty)
+    XCTAssertEqual(stoppedEnds, [.compositionStop, .compositionStop])
   }
 }

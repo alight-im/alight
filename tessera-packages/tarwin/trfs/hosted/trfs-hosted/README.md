@@ -58,6 +58,16 @@ public API.
   attach cannot double-mount it. The composition's start hook takes ownership
   of each fully constructed server and its stop hook synchronously withdraws
   the mount before the bytes are scanned or another device object is admitted.
+  `HostedRemovableServerWorker` is the in-process server execution primitive
+  that satisfies that contract on the hosted system: construction moves the
+  noncopyable server onto one dedicated worker thread, ring-arrival
+  notifications wake it without a lost-wake race, share and peer-signal
+  callbacks run only on that thread, and `stop()` is an idempotent
+  synchronous withdrawal. Once stop returns the worker thread has exited and
+  the server value is destroyed, so a medium-change or removal hook can
+  guarantee that this incarnation never touches the medium again. The worker
+  is one server incarnation only; replacement media receive a fresh worker,
+  fresh rings and a fresh epoch rather than reusing its state.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the

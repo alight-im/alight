@@ -660,21 +660,23 @@ public enum HostMachTransport {
   /// Sends a simple message to an owned send right.
   public static func sendSimple(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     guard destination.kind == .send else { throw HostError("mach message destination", code: KERN_INVALID_RIGHT) }
     try validateSendPayload(payload.count)
     let status = sendRaw(
       payload: payload, descriptors: [], bodyBytes: payload.count, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
-      timeoutMilliseconds: timeoutMilliseconds)
+      timeoutMilliseconds: timeoutMilliseconds,
+      armSendPossibleNotification: armSendPossibleNotification)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
   }
 
   /// Sends a simple message carrying a send-once right made from `replyOn`.
   public static func sendSimple(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    replyOn replyPort: borrowing HostPort, timeoutMilliseconds: UInt32? = nil
+    replyOn replyPort: borrowing HostPort, timeoutMilliseconds: UInt32? = nil,
+    armSendPossibleNotification: Bool = false
   ) throws {
     guard destination.kind == .send, replyPort.kind == .receive else {
       throw HostError("mach message send port", code: KERN_INVALID_RIGHT)
@@ -683,31 +685,36 @@ public enum HostMachTransport {
     let status = sendRaw(
       payload: payload, descriptors: [], bodyBytes: payload.count, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
-      reply: replyPort.rawName, timeoutMilliseconds: timeoutMilliseconds)
+      reply: replyPort.rawName, timeoutMilliseconds: timeoutMilliseconds,
+      armSendPossibleNotification: armSendPossibleNotification)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
   }
 
   /// Sends a complex message carrying port rights beside its inline bytes.
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    portDescriptors: [HostMachPortDescriptor], timeoutMilliseconds: UInt32? = nil
+    portDescriptors: [HostMachPortDescriptor], timeoutMilliseconds: UInt32? = nil,
+    armSendPossibleNotification: Bool = false
   ) throws {
     try sendComplex(payload: payload, id: id, to: destination,
-      descriptors: portDescriptors.map(HostMachDescriptor.port), timeoutMilliseconds: timeoutMilliseconds)
+      descriptors: portDescriptors.map(HostMachDescriptor.port), timeoutMilliseconds: timeoutMilliseconds,
+      armSendPossibleNotification: armSendPossibleNotification)
   }
 
   /// Sends a complex message carrying port rights and out-of-line memory in
   /// descriptor order beside its inline bytes.
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil
+    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil,
+    armSendPossibleNotification: Bool = false
   ) throws {
     guard destination.kind == .send else { throw HostError("mach message destination", code: KERN_INVALID_RIGHT) }
     let bodyBytes = try validatedSendBodyBytes(payloadBytes: payload.count, descriptors: descriptors)
     let status = sendRaw(
       payload: payload, descriptors: descriptors, bodyBytes: bodyBytes, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
-      timeoutMilliseconds: timeoutMilliseconds)
+      timeoutMilliseconds: timeoutMilliseconds,
+      armSendPossibleNotification: armSendPossibleNotification)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
   }
 
@@ -715,10 +722,11 @@ public enum HostMachTransport {
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     try sendComplex(payload: payload, id: id, to: destination, replyOn: replyPort,
-      descriptors: portDescriptors.map(HostMachDescriptor.port), timeoutMilliseconds: timeoutMilliseconds)
+      descriptors: portDescriptors.map(HostMachDescriptor.port), timeoutMilliseconds: timeoutMilliseconds,
+      armSendPossibleNotification: armSendPossibleNotification)
   }
 
   /// Sends a complex message carrying descriptors in order and a send-once
@@ -726,7 +734,7 @@ public enum HostMachTransport {
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     guard destination.kind == .send, replyPort.kind == .receive else {
       throw HostError("mach message send port", code: KERN_INVALID_RIGHT)
@@ -735,7 +743,8 @@ public enum HostMachTransport {
     let status = sendRaw(
       payload: payload, descriptors: descriptors, bodyBytes: bodyBytes, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
-      reply: replyPort.rawName, timeoutMilliseconds: timeoutMilliseconds)
+      reply: replyPort.rawName, timeoutMilliseconds: timeoutMilliseconds,
+      armSendPossibleNotification: armSendPossibleNotification)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
   }
 
@@ -752,7 +761,7 @@ public enum HostMachTransport {
   public static func sendMovingReceive(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     receive: consuming HostPort, immovableReceive: Bool = false,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     guard destination.kind == .send, receive.kind == .receive else {
       throw HostError("mach guarded receive move", code: KERN_INVALID_RIGHT)
@@ -765,7 +774,8 @@ public enum HostMachTransport {
     let status = sendRaw(
       payload: payload, descriptors: [.guardedPort(descriptor)], bodyBytes: bodyBytes, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
-      timeoutMilliseconds: timeoutMilliseconds)
+      timeoutMilliseconds: timeoutMilliseconds,
+      armSendPossibleNotification: armSendPossibleNotification)
     guard status == KERN_SUCCESS else {
       throw HostError("mach guarded receive move", code: status)
     }
@@ -779,7 +789,7 @@ public enum HostMachTransport {
   public static func callSimple(
     requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, maximumReplyPayloadBytes: Int,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws -> HostMachMessage {
     guard destination.kind == .send, replyPort.kind == .receive else {
       throw HostError("mach message call port", code: KERN_INVALID_RIGHT)
@@ -795,6 +805,7 @@ public enum HostMachTransport {
         reply: replyPort.rawName)
       var options = MACH_SEND_MSG | MACH_RCV_MSG
       if timeoutMilliseconds != nil { options |= MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT }
+      if armSendPossibleNotification { options |= MACH_SEND_NOTIFY }
       let result = mach_msg(
         header(packet), options, size, UInt32(packet.count), replyPort.rawName,
         mach_msg_timeout_t(timeoutMilliseconds ?? 0), machNullPort)
@@ -810,7 +821,8 @@ public enum HostMachTransport {
     requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
-    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false,
+    armSendPossibleNotification: Bool = false
   ) throws -> HostMachMessage {
     try callComplex(
       requestPayload: requestPayload, id: id, to: destination, replyOn: replyPort,
@@ -818,7 +830,8 @@ public enum HostMachTransport {
       maximumReplyPayloadBytes: maximumReplyPayloadBytes,
       maximumReplyPortDescriptors: maximumReplyPortDescriptors,
       timeoutMilliseconds: timeoutMilliseconds,
-      acceptGuardedPortDescriptors: acceptGuardedPortDescriptors)
+      acceptGuardedPortDescriptors: acceptGuardedPortDescriptors,
+      armSendPossibleNotification: armSendPossibleNotification)
   }
 
   /// Sends a complex request carrying descriptors in order and waits for its
@@ -828,7 +841,8 @@ public enum HostMachTransport {
     replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
     maximumReplyOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false,
+    armSendPossibleNotification: Bool = false
   ) throws -> HostMachMessage {
     guard destination.kind == .send, replyPort.kind == .receive else {
       throw HostError("mach message call port", code: KERN_INVALID_RIGHT)
@@ -847,6 +861,7 @@ public enum HostMachTransport {
         reply: replyPort.rawName)
       var options = MACH_SEND_MSG | MACH_RCV_MSG
       if timeoutMilliseconds != nil { options |= MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT }
+      if armSendPossibleNotification { options |= MACH_SEND_NOTIFY }
       if acceptGuardedPortDescriptors { options |= Int32(th_mach_receive_guarded_option()) }
       let result = mach_msg(
         header(packet), options, size, UInt32(packet.count), replyPort.rawName,
@@ -1101,7 +1116,8 @@ public enum HostMachTransport {
   fileprivate static func sendRaw(
     payload: UnsafeRawBufferPointer, descriptors: [HostMachDescriptor], bodyBytes: Int,
     id: Int32, destination: mach_port_t, destinationDisposition: Int32,
-    reply: mach_port_t = machNullPort, timeoutMilliseconds: UInt32?
+    reply: mach_port_t = machNullPort, timeoutMilliseconds: UInt32?,
+    armSendPossibleNotification: Bool = false
   ) -> mach_msg_return_t {
     withPacket(payloadBytes: bodyBytes, trailerBytes: 0) { packet in
       let size = prepareMessage(
@@ -1109,6 +1125,7 @@ public enum HostMachTransport {
         destination: destination, destinationDisposition: destinationDisposition, reply: reply)
       var options = MACH_SEND_MSG
       if timeoutMilliseconds != nil { options |= MACH_SEND_TIMEOUT }
+      if armSendPossibleNotification { options |= MACH_SEND_NOTIFY }
       let result = mach_msg(
         header(packet), options, size, 0, machNullPort,
         mach_msg_timeout_t(timeoutMilliseconds ?? 0), machNullPort)
@@ -1318,24 +1335,26 @@ public enum HostMachTransport {
     }
 
     let notification: HostMachPortNotification?
-    func notificationField() throws -> UInt32 {
-      guard payload.count == 12 else { throw invalid() }
-      return payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
+    func notificationField() -> UInt32 {
+      payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
     }
+    // These identifiers are kernel notification identifiers, but Mach does
+    // not reserve them to the kernel. A user message with one of them and a
+    // payload that is not the notification's own shape is still an ordinary
+    // message; destroying it as malformed would lose both its bytes and its
+    // rights.
     switch message.msgh_id {
-    case Int32(MACH_NOTIFY_NO_SENDERS):
-      notification = .noSenders(makeSendCount: try notificationField())
-    case Int32(MACH_NOTIFY_SEND_POSSIBLE):
-      notification = .sendPossible(port: try notificationField())
-    case Int32(MACH_NOTIFY_DEAD_NAME):
-      notification = .deadName(port: try notificationField())
-    case Int32(MACH_NOTIFY_PORT_DELETED):
-      notification = .portDeleted(port: try notificationField())
-    case Int32(MACH_NOTIFY_PORT_DESTROYED):
-      guard payload.isEmpty else { throw invalid() }
+    case Int32(MACH_NOTIFY_NO_SENDERS) where payload.count == 12:
+      notification = .noSenders(makeSendCount: notificationField())
+    case Int32(MACH_NOTIFY_SEND_POSSIBLE) where payload.count == 12:
+      notification = .sendPossible(port: notificationField())
+    case Int32(MACH_NOTIFY_DEAD_NAME) where payload.count == 12:
+      notification = .deadName(port: notificationField())
+    case Int32(MACH_NOTIFY_PORT_DELETED) where payload.count == 12:
+      notification = .portDeleted(port: notificationField())
+    case Int32(MACH_NOTIFY_PORT_DESTROYED) where payload.isEmpty:
       notification = .portDestroyed
-    case Int32(MACH_NOTIFY_SEND_ONCE):
-      guard payload.isEmpty else { throw invalid() }
+    case Int32(MACH_NOTIFY_SEND_ONCE) where payload.isEmpty:
       notification = .sendOnce
     default:
       notification = nil
@@ -1459,53 +1478,56 @@ public final class HostPortSet: @unchecked Sendable {
 public enum HostMachTransport {
   public static func sendSimple(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
   }
   public static func sendSimple(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    replyOn replyPort: borrowing HostPort, timeoutMilliseconds: UInt32? = nil
+    replyOn replyPort: borrowing HostPort, timeoutMilliseconds: UInt32? = nil,
+    armSendPossibleNotification: Bool = false
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
   }
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    portDescriptors: [HostMachPortDescriptor], timeoutMilliseconds: UInt32? = nil
+    portDescriptors: [HostMachPortDescriptor], timeoutMilliseconds: UInt32? = nil,
+    armSendPossibleNotification: Bool = false
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
   }
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
-    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil
+    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil,
+    armSendPossibleNotification: Bool = false
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
   }
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
   }
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
   }
   public static func sendMovingReceive(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     receive: consuming HostPort, immovableReceive: Bool = false,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws {
     throw HostError("mach guarded receive move unsupported", code: ENOSYS)
   }
   public static func callSimple(
     requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, maximumReplyPayloadBytes: Int,
-    timeoutMilliseconds: UInt32? = nil
+    timeoutMilliseconds: UInt32? = nil, armSendPossibleNotification: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message call unsupported", code: ENOSYS)
   }
@@ -1513,7 +1535,8 @@ public enum HostMachTransport {
     requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
-    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false,
+    armSendPossibleNotification: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message call unsupported", code: ENOSYS)
   }
@@ -1522,7 +1545,8 @@ public enum HostMachTransport {
     replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
     maximumReplyOutOfLineDescriptors: Int = 0,
-    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false
+    timeoutMilliseconds: UInt32? = nil, acceptGuardedPortDescriptors: Bool = false,
+    armSendPossibleNotification: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message call unsupported", code: ENOSYS)
   }

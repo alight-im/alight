@@ -561,5 +561,52 @@ final class HostMachMessageTests: XCTestCase {
     XCTAssertEqual(message.destination, receive.rawName)
     try set.remove(receive)
   }
+
+  func testNotificationIdentifierCollisionKeepsOrdinaryMessage() throws {
+    let receive = try HostPort.receive()
+    let send = try receive.makeSend()
+    let bytes: [UInt8] = [3, 1, 4, 1]
+    try bytes.withUnsafeBytes {
+      // 70 is the kernel's no-senders notification identifier. Mach does not
+      // reserve it to kernel-originated messages.
+      try HostMachTransport.sendSimple(payload: $0, id: 70, to: send)
+    }
+
+    let message = try HostMachTransport.receiveSimple(
+      on: receive, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(message.id, 70)
+    XCTAssertEqual(message.payload, bytes)
+    XCTAssertNil(message.notification)
+  }
+
+  func testDeferredSendPossibleNotificationFollowsFailedSend() throws {
+    let service = try HostPort.receive()
+    let send = try service.makeSend()
+    let notifications = try HostPort.receive()
+    try HostMachTransport.requestNotification(
+      .sendPossible(armWhenPossible: false), for: send, notifyOn: notifications)
+    XCTAssertThrowsError(
+      try HostMachTransport.receiveSimple(
+        on: notifications, maximumPayloadBytes: 0, timeoutMilliseconds: 20))
+
+    let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+    // Newly allocated Mach ports have the basic queue limit of five. Fill it
+    // before arming so the result is independent of scheduler timing.
+    for index in 0..<5 {
+      try HostMachTransport.sendSimple(payload: empty, id: 900 + Int32(index), to: send)
+    }
+    XCTAssertThrowsError(
+      try HostMachTransport.sendSimple(payload: empty, id: 905, to: send, timeoutMilliseconds: 0))
+    XCTAssertThrowsError(
+      try HostMachTransport.sendSimple(
+        payload: empty, id: 906, to: send, timeoutMilliseconds: 0,
+        armSendPossibleNotification: true))
+
+    _ = try HostMachTransport.receiveSimple(
+      on: service, maximumPayloadBytes: 0, timeoutMilliseconds: 1_000)
+    let message = try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(message.notification, .sendPossible(port: send.rawName))
+  }
 }
 #endif

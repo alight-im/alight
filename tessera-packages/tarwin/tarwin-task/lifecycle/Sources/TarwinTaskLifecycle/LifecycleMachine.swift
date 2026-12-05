@@ -241,17 +241,16 @@ extension LifecycleMachine: MemoryPressureHost where Base: MemoryPressureHost, B
 
   @_semantics("tarwin.context.sleepable")
   public func terminateForMemory(_ koid: UInt64, reason: JetsamReason) -> Bool {
-    guard let target = unsafe registry.pointee.terminationTarget(forKoid: koid) else { return false }
-    guard
-      unsafe tasks.pointee.terminate(
-        target.process, cause: TaskExit(.outOfMemory, code: Int64(reason.rawValue)), machine: self)
+    guard let outcome = unsafe registry.pointee.terminateForMemoryWithToken(
+      koid, reason: reason, tasks: tasks, machine: self)
     else { return false }
-    unsafe registry.pointee.waitForRetirement(of: target.token)
-    while !(unsafe registry.pointee.memoryTeardownComplete(of: target.token)) {
+    guard outcome.accepted else { return false }
+    unsafe registry.pointee.waitForRetirement(of: outcome.token)
+    while !(unsafe registry.pointee.memoryTeardownComplete(of: outcome.token)) {
       // A teardown that could not be queued at the termination edge remains
       // exact pending work on the retired generation. Retry it before settling
       // rather than letting the record either leak silently or recycle early.
-      _ = unsafe registry.pointee.releaseMemory(of: target.token)
+      _ = unsafe registry.pointee.releaseMemory(of: outcome.token)
       unsafe KernelMemorySpace<Lock>.settle(UnsafePointer(registry.pointee.memory), machine: self)
     }
     return true

@@ -65,13 +65,18 @@ private func currentExecutableURL() throws -> URL {
 }
 
 private func runChildReport(arguments: [String]) throws -> Bool {
-  guard arguments.count == 2, arguments[0] == "--child-report" else { return false }
+  guard arguments.count == 3, arguments[0] == "--child-report" else { return false }
   let key = arguments[1]
   guard let kase = allHostedCases().first(where: { $0.key == key }) else {
     throw InvocationError("no case \(key)")
   }
   let result = HostedRunner().run(kase)
-  FileHandle.standardOutput.write(Data(renderHostedChildReport(result).utf8))
+  do {
+    try Data(renderHostedChildReport(result).utf8).write(
+      to: URL(fileURLWithPath: arguments[2]), options: .atomic)
+  } catch {
+    throw InvocationError("the isolated case report could not be written")
+  }
   return true
 }
 

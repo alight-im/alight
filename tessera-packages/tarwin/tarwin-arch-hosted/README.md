@@ -91,7 +91,13 @@ messages decode `HostMachPortNotification` exactly: no-senders carries the
 make-send count, send-possible, dead-name and port-deleted carry the port
 name, port-destroyed carries its receive right as the message's owned port
 descriptor, and an unused reply right's automatic send-once notification is
-`.sendOnce` with an empty payload.
+`.sendOnce` with an empty payload. A send-possible request armed with
+`armWhenPossible: false` is completed by a send whose
+`armSendPossibleNotification` passes Mach's send-notify option when the
+destination queue is full. Message identifiers remain user-owned elsewhere in
+Mach: ordinary traffic whose identifier happens to equal a notification
+identifier is delivered as a message unless its payload has the exact
+kernel-notification shape.
 
 `HostMemory` adopts exactly one Mach memory-entry send reference. Anonymous
 entries are page-rounded and carry a maximum access; with `purgeable` they

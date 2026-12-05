@@ -749,11 +749,23 @@ make_repro_checkout() {
     printf '// fixture\n' > "$checkout/some/pkg/Package.swift"
     printf 'first mtime witness\n' > "$checkout/some/pkg/mtime-a"
     printf 'second mtime witness\n' > "$checkout/some/pkg/mtime-b"
+    # These attributes make git archive an incorrect witness for the fixture:
+    # it would rewrite the committed LF bytes as CRLF and omit the export-
+    # ignored file or substitute a placeholder. The release proof must
+    # materialise exactly what the tag carries regardless of those attributes.
+    printf 'attribute line ending witness\n' > "$checkout/some/pkg/eol-witness"
+    printf 'export ignored witness\n' > "$checkout/some/pkg/export-ignored-witness"
+    printf 'substitution $Format:%%H$ witness\n' \
+        > "$checkout/some/pkg/subst-witness"
+    printf 'eol-witness text eol=crlf\nexport-ignored-witness export-ignore\nsubst-witness export-subst\n' \
+        > "$checkout/some/pkg/.gitattributes"
     git init -q "$checkout"
     git -C "$checkout" config user.email fixture@example.invalid
     git -C "$checkout" config user.name fixture
     git -C "$checkout" add some/pkg/Package.swift \
-        some/pkg/mtime-a some/pkg/mtime-b 2>/dev/null
+        some/pkg/mtime-a some/pkg/mtime-b some/pkg/eol-witness \
+        some/pkg/export-ignored-witness some/pkg/subst-witness \
+        some/pkg/.gitattributes 2>/dev/null
     git -C "$checkout" commit -q -m fixture
 }
 
@@ -857,6 +869,15 @@ case "$product" in
     inherited)
         printf 'inherited=%s\n' "${UNCONTROLLED_CI_VALUE:-missing}"
         ;;
+    eol-witness)
+        cat eol-witness
+        ;;
+    export-ignored-witness)
+        cat export-ignored-witness
+        ;;
+    subst-witness)
+        cat subst-witness
+        ;;
     *)
         exit 2
         ;;
@@ -900,6 +921,26 @@ printf '%s  %s\n' "$(file_sha256 "$work/repro-constant")" repro-constant \
 check "builder digest sidecar binds the staged bytes to their artifact name" 0 \
     cmp -s "$work/repro-constant.expected-sha256" "$work/repro-constant.sha256"
 
+check "attribute-transforming export still builds reproducibly" 0 \
+    run_repro eol-witness "$work/repro-eol-witness"
+printf 'attribute line ending witness\n' > "$work/repro-eol-witness.expected"
+check "release export preserves committed LF bytes despite eol attributes" 0 \
+    cmp -s "$work/repro-eol-witness.expected" "$work/repro-eol-witness"
+
+check "export-ignored committed input still builds reproducibly" 0 \
+    run_repro export-ignored-witness "$work/repro-export-ignored-witness"
+printf 'export ignored witness\n' > "$work/repro-export-ignored-witness.expected"
+check "release export carries files git archive would omit" 0 \
+    cmp -s "$work/repro-export-ignored-witness.expected" \
+    "$work/repro-export-ignored-witness"
+
+check "export-substituted committed input still builds reproducibly" 0 \
+    run_repro subst-witness "$work/repro-subst-witness"
+printf 'substitution $Format:%%H$ witness\n' \
+    > "$work/repro-subst-witness.expected"
+check "release export preserves export-subst placeholders byte-exactly" 0 \
+    cmp -s "$work/repro-subst-witness.expected" "$work/repro-subst-witness"
+
 check "Linux-shaped reproducible build accepted" 0 \
     run_repro arguments "$work/repro-arguments" "$repro" linux
 check "Linux release build statically links the Swift standard library" 0 \
@@ -908,7 +949,7 @@ check "Linux release build statically links the Swift standard library" 0 \
 commit_time=$(git -C "$repro" show -s --format=%ct HEAD)
 check "timestamp-aware builds use the commit time" 0 \
     run_repro timestamp "$work/repro-timestamp"
-check "commit time and archive timestamp control reach the build" 0 \
+check "commit and archive timestamp controls reach the build" 0 \
     grep -Fx "sde=$commit_time zero=1" "$work/repro-timestamp"
 
 check "uncontrolled runner variables are scrubbed" 0 \

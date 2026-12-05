@@ -29,7 +29,10 @@ A run executes the selected cases sequentially, each on a freshly booted
 machine with a manual counter and inside a child copy of the executable.
 That isolation is validation infrastructure, not part of the measurement:
 a crash or hang in one kernel path becomes that case's failed capture and
-cannot destroy or prevent the remaining evidence. `--timeout` is the
+cannot destroy or prevent the remaining evidence. The child's strict report
+travels through a dedicated file created in its one-shot capture directory,
+never through stdout or stderr, so kernel or harness diagnostics cannot
+truncate or inject machine-readable evidence. `--timeout` is the
 per-case wall-clock bound; `--in-process` remains for a debugger that
 deliberately wants direct execution. The driver creates the output directory
 (which must not already exist) before the first case runs, writes each

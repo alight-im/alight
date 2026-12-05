@@ -3,17 +3,22 @@
 # independent partial checkouts, build it release-mode from scratch in each
 # and compare the binary hashes. Building twice in one directory cannot catch
 # compiler or build-system output that embeds the checkout path, and copying
-# the original working tree can silently carry untracked state. The two builds
-# run in scrubbed environments under deliberately different user-facing state:
+# the original working tree can silently carry untracked state. Extraction
+# materialises every committed blob byte-exactly rather than using git archive:
+# archive extraction applies text/eol conversion, export-substitution and
+# export-ignore, any of which would make the release proof measure
+# transformed or incomplete source instead of the bytes the tag actually
+# carries. The two builds run in scrubbed environments under deliberately
+# different user-facing state:
 # identical homes, user names, locales and timezones — or uncontrolled CI and
 # runner variables inherited by both passes — would let an embedded host
 # detail hash identically in both passes even though a rebuild elsewhere
 # diverges. Source-file modification times are deliberately varied between
-# the exports as well: git archive materialises every byte at one commit time,
-# so without that perturbation a build that embeds file mtimes can pass CI
-# while diverging for anyone who checks the tag out normally. Timestamp-aware
-# tools receive the commit time through SOURCE_DATE_EPOCH, so reproducibility
-# means rebuilding the commit, not freezing whenever CI happened to run.
+# the exports as well: without that perturbation a build that embeds file
+# mtimes can pass CI while diverging for anyone who checks the tag out
+# normally. Timestamp-aware tools receive the commit time through
+# SOURCE_DATE_EPOCH, so reproducibility means rebuilding the commit, not
+# freezing whenever CI happened to run.
 #
 # A tagged release promises that anyone can rebuild the artifact from its
 # commit, and that promise is empty when the build embeds paths, host details,
@@ -98,13 +103,13 @@ if [ "$package_listed" -ne 1 ]; then
     exit 2
 fi
 
-# Inspect the committed object types before tar materialises the export. Git
-# carries symbolic links as blobs and submodules as commit entries: either can
-# make SwiftPM read source outside the tagged export even though every path in
-# RELEASE_PATHS itself is safely checkout-relative. Only regular file blobs
-# may enter the reproducibility proof.
-export_objects=$(git -C "$repo_root" ls-tree -r "$commit" \
-    -- "${release_paths[@]}") || {
+# Inspect the committed object types before extraction materialises them.
+# Git carries symbolic links as blobs and submodules as commit entries:
+# either can make SwiftPM read source outside the tagged export even though
+# every path in RELEASE_PATHS itself is safely checkout-relative. Only
+# regular file blobs may enter the reproducibility proof.
+export_objects=$(GIT_LITERAL_PATHSPECS=1 git -C "$repo_root" \
+    ls-tree -r "$commit" -- "${release_paths[@]}") || {
     echo "could not inspect the tagged export's object types" >&2
     exit 1
 }
@@ -120,6 +125,80 @@ if ! printf '%s\n' "$export_objects" | awk '
         "be rebuilt from the tagged commit alone" >&2
     exit 1
 fi
+
+# Materialise one export byte-exactly from the object database. git archive is
+# not a suitable extraction primitive here: it applies text/eol conversion,
+# export-substitution and export-ignore, so what enters the build can differ
+# from the blob bytes or file set carried by the tag. ls-tree's NUL-delimited
+# form keeps whitespace in filenames as data, while cat-file writes each blob
+# without a smudge filter or line-ending conversion. One cat-file invocation
+# per file is deliberately simple; the release closures are small beside the
+# compile whose inputs they protect, and correctness of those inputs is the
+# release proof itself.
+extract_export_objects() {
+    tree=$1
+    object_listing=$(mktemp "$work/export-objects.XXXXXX")
+    if ! GIT_LITERAL_PATHSPECS=1 git -C "$repo_root" \
+        ls-tree -r -z "$commit" -- "${release_paths[@]}" > "$object_listing"; then
+        rm -f "$object_listing"
+        echo "could not enumerate the tagged export's objects" >&2
+        exit 1
+    fi
+    previous_umask=$(umask)
+    umask 022
+    last_parent=
+    while IFS= read -r -d '' record; do
+        metadata=${record%%$'\t'*}
+        relative=${record#*$'\t'}
+        mode=${metadata%% *}
+        remainder=${metadata#* }
+        object_type=${remainder%% *}
+        object_id=${remainder#* }
+
+        if [ -z "$relative" ] || [[ $relative == /* ]] ||
+            [[ $relative =~ (^|/)\.(/|$) ]] ||
+            [[ $relative =~ (^|/)\.\.(/|$) ]]; then
+            echo "release export carries an unsafe path" >&2
+            exit 1
+        fi
+        case "$mode" in
+            100[0-7][0-7][0-7]) ;;
+            *)
+                echo "release export carries unexpected mode $mode" >&2
+                exit 1
+                ;;
+        esac
+        if [ "$object_type" != blob ]; then
+            echo "release export carries non-blob object at $relative" >&2
+            exit 1
+        fi
+        case "$object_id" in
+            ''|*[!0-9a-f]*)
+                echo "release export carries malformed object id for $relative" >&2
+                exit 1
+                ;;
+        esac
+
+        destination=$tree/$relative
+        parent=${destination%/*}
+        if [ "$parent" != "$last_parent" ]; then
+            if ! mkdir -p "$parent"; then
+                echo "could not create export directory for $relative" >&2
+                exit 1
+            fi
+            last_parent=$parent
+        fi
+        if ! git -C "$repo_root" cat-file blob "$object_id" > "$destination"; then
+            echo "could not extract committed blob for $relative" >&2
+            exit 1
+        fi
+        if [ "$mode" = 100755 ]; then
+            chmod 755 "$destination"
+        fi
+    done < "$object_listing"
+    umask "$previous_umask"
+    rm -f "$object_listing"
+}
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/tarwin-reproducible-build.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -154,16 +233,15 @@ build_in_export() {
     # pre-existing .build directories must have no way into either pass. Only
     # the package's dependency closure is exported: the mirror also carries
     # large operating-system payload trees a Swift host tool never reads.
-    git -C "$repo_root" archive "$commit" -- "${release_paths[@]}" \
-        | tar -x -C "$tree"
+    extract_export_objects "$tree"
     [ -f "$tree/$package/Package.swift" ] || {
         echo "$tree/$package has no Package.swift in the exported commit" >&2
         exit 1
     }
 
-    # Git archive gives every exported object the commit's timestamp, which
-    # makes the two passes accidentally identical in exactly the dimension a
-    # normal checkout varies: source-file mtimes. Assign each object a stable
+    # Extraction otherwise gives every object whatever current time the build
+    # happened to reach it, while a normal checkout varies that dimension in a
+    # way neither pass controls. Assign each object a stable
     # pseudorandom timestamp from a small ascending set, keyed by the variant
     # and its checkout-relative path. The assignments differ between the two
     # passes without depending on the temporary checkout's name or traversal
