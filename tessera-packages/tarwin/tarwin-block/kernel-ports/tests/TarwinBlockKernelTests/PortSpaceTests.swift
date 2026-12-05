@@ -150,6 +150,27 @@ final class KernelPortsTests: XCTestCase {
     return (slotStorage, bucketStorage)
   }
 
+  /// A narrow bucket table can turn every retained-port lookup into a chain
+  /// whose length follows the number of outstanding block operations. The
+  /// adapter refuses that composition instead of inheriting the scan behind a
+  /// fixed-capacity facade.
+  func testAdapterRejectsBucketsNarrowerThanSlots() {
+    let spacePointer = fakeSpace()
+    defer { releaseFakeSpace(spacePointer) }
+    let machine = KernelPortFakeMachine()
+    let (slotStorage, bucketStorage) = adapterStorage(2, 1)
+    defer {
+      slotStorage.deallocate()
+      bucketStorage.deallocate()
+    }
+    if case .some = BlockKernelPorts(
+      space: UnsafePointer(spacePointer), machine: machine,
+      slots: slotStorage, buckets: bucketStorage)
+    {
+      XCTFail("narrow bucket storage must not initialize an adapter")
+    }
+  }
+
   func testRetainedPortSurvivesCloseForOutstandingWorkButRefusesNewWork() {
     let spacePointer = UnsafeMutablePointer<KernelPortFakeSpace>.allocate(capacity: 1)
     spacePointer.initialize(to: KernelPortFakeSpace())
@@ -367,6 +388,113 @@ final class KernelPortsTests: XCTestCase {
     XCTAssertEqual(packet?.key, 11)
     XCTAssertEqual(packet?.result0, 512)
     XCTAssertEqual(machine.wakes.map(\.port), [record.koid])
+    XCTAssertEqual(record.close(), .destroy)
+  }
+
+  /// Operation-handle teardown reaches exactly the mediated block operation
+  /// whose reservation carries that owner, even when another tenant's work is
+  /// queued beside it on the same kernel port. The cancelled operation never
+  /// reaches the driver wire, its credit still finishes as a cancellation
+  /// after backend retirement, and the surviving owner's operation keeps its
+  /// stamped class and successful completion path.
+  func testQosStampedOwnerCancellationSelectsExactlyThatOwnersKernelPortOperation() {
+    let spacePointer = fakeSpace()
+    defer { releaseFakeSpace(spacePointer) }
+    let space = spacePointer.pointee
+    let ids = KoidSource()
+    guard let record = space.makePort(koidSource: ids) else { return XCTFail("fake port rejected") }
+    let machine = KernelPortFakeMachine()
+    let (portSlots, portBuckets) = adapterStorage(3, 4)
+    let queueSlots = initializedBlockSlots(8)
+    let (ceilingSlots, ceilingBuckets) = initializedCeilingStorage(4)
+    let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096 + 8192, alignment: 4096)
+    defer {
+      portSlots.deallocate()
+      portBuckets.deallocate()
+      queueSlots.deinitialize()
+      queueSlots.deallocate()
+      ceilingSlots.deinitialize()
+      ceilingSlots.deallocate()
+      ceilingBuckets.deinitialize()
+      ceilingBuckets.deallocate()
+      ringMemory.deallocate()
+    }
+    guard var ports = BlockKernelPorts(
+      space: UnsafePointer(spacePointer), machine: machine, slots: portSlots, buckets: portBuckets)
+    else { return XCTFail("adapter storage rejected") }
+    guard let limits = BlockLimits(
+      capacity: 64, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false),
+      var queue = PortBlockQueue(limits: limits, queueCount: 1, depth: 4, slots: queueSlots),
+      let ceilings = BlockQosProcessCeilings(slots: ceilingSlots, buckets: ceilingBuckets),
+      let mapping = IoRingMapping(initializing: ringMemory, count: 64, stride: 64),
+      var requestWriter = mapping.endpoint(completion: false, producer: true),
+      var requestReader = mapping.endpoint(completion: false, producer: false)
+    else { return XCTFail("fixture storage rejected") }
+    var threading = BlockQosProcessThreading(
+      context: KernelPortExecutionContext(
+        effectiveClass: BlockThreadClass.interactive, process: 44),
+      ceilings: ceilings)
+    XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.utility, process: 44))
+    guard let cancelledOwner = OperationHandle(process: 44, name: 91),
+      let survivingOwner = OperationHandle(process: 44, name: 92)
+    else { return XCTFail("operation-handle fixture rejected") }
+
+    let cancelledSubmission = BlockQosSubmission.stamped(
+      &queue,
+      BlockCommand(op: .read, lba: 0, blocks: 1, qos: .background, queue: 0),
+      requested: .deadline, object: 9, key: 11, owner: cancelledOwner, port: record.koid,
+      ports: &ports, threading: &threading)
+    let survivingSubmission = BlockQosSubmission.stamped(
+      &queue,
+      BlockCommand(op: .read, lba: 1, blocks: 1, qos: .background, queue: 0),
+      requested: .deadline, object: 10, key: 22, owner: survivingOwner, port: record.koid,
+      ports: &ports, threading: &threading)
+    guard let cancelledID = cancelledSubmission, cancelledID != 0,
+      let survivingID = survivingSubmission, survivingID != 0
+    else { return XCTFail("stamped owner submissions rejected") }
+    XCTAssertEqual(ports.count, 1)
+
+    var cancellation: PortOperation?
+    XCTAssertEqual(record.port.pointee.cancel(owner: cancelledOwner) { cancellation = $0 }, 1)
+    guard let token = cancellation else { return XCTFail("owner cancellation named no operation") }
+    XCTAssertEqual(token.attachment, cancelledID)
+    XCTAssertEqual(queue.cancel(port: record.koid, operation: token), cancelledID)
+    XCTAssertEqual(
+      queue.releaseTerminal(at: 30, ports: &ports) { retiring in retiring == cancelledID },
+      .released(cancelledID))
+    XCTAssertEqual(ports.count, 1)
+    let cancelledPacket = record.port.pointee.take()
+    XCTAssertEqual(cancelledPacket?.key, 11)
+    XCTAssertEqual(cancelledPacket?.result0, 0)
+    XCTAssertNotEqual(cancelledPacket?.error, 0)
+
+    guard case .ring(.transferred) = queue.publish(
+      queue: 0,
+      payload: { _, _ in BlockPayload(list: 16, vectors: 1) },
+      ring: &requestWriter)
+    else { return XCTFail("surviving command did not publish") }
+    var wireRecord = RingRecord()
+    guard case .transferred = requestReader.pop(into: &wireRecord),
+      let wire = BlockRequest(record: wireRecord, epoch: queue.epoch, queue: 0)
+    else { return XCTFail("published request did not decode") }
+    XCTAssertEqual(wire.id, survivingID)
+    XCTAssertEqual(wire.lba, 1)
+    XCTAssertEqual(wire.qos, .utility)
+    var extraRecord = RingRecord()
+    if case .transferred = requestReader.pop(into: &extraRecord) {
+      XCTFail("the cancelled operation reached the driver wire")
+    }
+
+    let reply = BlockCompletion(id: survivingID, epoch: queue.epoch, queue: 0, status: .ok).record()
+    XCTAssertEqual(queue.receive(queue: 0, record: reply), survivingID)
+    XCTAssertEqual(
+      queue.releaseTerminal(at: 33, ports: &ports) { retiring in retiring == survivingID },
+      .released(survivingID))
+    XCTAssertEqual(ports.count, 0)
+    let survivingPacket = record.port.pointee.take()
+    XCTAssertEqual(survivingPacket?.key, 22)
+    XCTAssertEqual(survivingPacket?.result0, 512)
     XCTAssertEqual(record.close(), .destroy)
   }
 

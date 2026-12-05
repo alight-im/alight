@@ -386,11 +386,13 @@ final class Host: @unchecked Sendable {
     energyKoids.initialize(repeating: 0)
     let energyState = UnsafeMutablePointer<KernelEnergyState>.allocate(capacity: 1)
     storage.append(UnsafeMutableRawPointer(energyState))
-    energyState.initialize(
-      to: KernelEnergyState(
+    guard
+      let exactEnergyState = KernelEnergyState(
         ledger: EnergyLedger(
           id: 7, accounts: accountSlots, cpus: cpuSlots, counters: counterSlots)!,
-        koids: energyKoids))
+        koids: energyKoids)
+    else { preconditionFailure("exactly sized energy attribution storage was rejected") }
+    energyState.initialize(to: exactEnergyState)
     energy.initialize(to: KernelEnergySpace(state: energyState))
 
     let shutdownEdges = slab(PowerEdge.self, 2)

@@ -75,6 +75,26 @@ private directory and validates the extraction exactly as `releasecheck`
 validates a release layout. The ZIP checksums are transport integrity only;
 installation trust still comes from the signed train and recovery boot set.
 
+`tarwin-package-pack macosimage` emits the macOS-native attachable transport
+for the same authenticated layout: one read-only uncompressed UDIF image.
+Its media bytes are a deterministic MBR-partitioned disk whose single FAT16
+or FAT32 volume carries exactly the six release artifacts followed by
+`release.trl` at the volume root in canonical order. The package formats the
+volume itself with epoch timestamps; no host disk-image, partition or
+formatting tool participates, so one authenticated input produces one byte
+sequence on every host. Emission validates the layout first and re-checks
+every artifact digest in the same pass that copies it into the volume. The
+UDIF checksums let macOS detect transport corruption, but they are transport
+integrity only rather than installation trust. `tarwin-package-pack
+macosimagecheck` requires the exact UDIF, partition-table, filesystem and
+root-namespace spelling, extracts the volume into a private directory and
+validates that extraction exactly as `releasecheck` validates a release
+layout, then requires the inventory to imply the same deterministic geometry
+and disk length. Finder metadata, foreign entries and other writes therefore
+fail rather than passing as a Tarwin release image. Like the ZIP transport,
+the disk image is a transport for the install contract, not a seventh
+inventoried release artifact.
+
 `tarwin-package-pack metadata` writes the canonical `TRM1` format-version-2
 release metadata record: the train and security versions, target system root,
 kernel architecture, kernel and system-call-table digests, package size and

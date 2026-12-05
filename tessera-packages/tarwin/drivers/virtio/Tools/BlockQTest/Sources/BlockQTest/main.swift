@@ -815,7 +815,7 @@ func run() throws {
   let gpu = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--gpu"
   let udp6 = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--udp6-padding"
   let ufs =
-    CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd"].contains(CommandLine.arguments[2])
+    CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd", "--ufs-provisioning"].contains(CommandLine.arguments[2])
   guard
     CommandLine.arguments.count == 2 || translated || neighbors || streams || tcp || listen || intx
       || blockMQ || netTap || nvmeMQ || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
@@ -893,7 +893,8 @@ func run() throws {
   if ufs {
     try testUFS(
       binary: CommandLine.arguments[1], disk: disk,
-      translated: CommandLine.arguments[2] == "--ufs-vtd")
+      translated: CommandLine.arguments[2] == "--ufs-vtd",
+      provisioning: CommandLine.arguments[2] == "--ufs-provisioning")
     return
   }
   if nvmeMQ {
@@ -1022,6 +1023,8 @@ do {
       ? "PASS: IPv6 UDP across isolated NICs with two padding headers, peer address and guarded scatter receive"
       : CommandLine.arguments.last == "--gpu"
       ? "PASS: virtio-gpu fenced 2D scanout, all 3072 pixels matched QEMU display capture; backing retired"
+      : CommandLine.arguments.last == "--ufs-provisioning"
+      ? "PASS: q35 UFS transported NDOB WRITE SAME and one private-list UNMAP; SCSI traces matched and adjacent backing bytes survived"
       : CommandLine.arguments.last == "--ufs-vtd"
       ? "PASS: q35 UFS translated command pages and directional scatter DMA; eleven page drains, read remap, both backing files verified"
       : CommandLine.arguments.last == "--ufs"

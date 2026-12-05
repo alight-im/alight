@@ -308,6 +308,71 @@ private func removeMappingPayload(_ ranges: [(UInt64, UInt64)]) -> [UInt8] {
   #expect(vword(host.bytes, 1028, 4) == UInt64(UInt32(0) &- 5))
 }
 
+
+/// §24.4 stopped state for virtio-fs: a device whose guest has not opened a
+/// FUSE session is exactly its transport queues. The record carries those
+/// queues into a fresh device of the same shape; once INIT creates folder
+/// service state the device honestly refuses capture rather than detaching
+/// the session from its nodes, handles and pins.
+@Test func virtioFsStoppedStateMovesAnUnusedDeviceAndRefusesAnOpenSession() throws {
+  let host = FolderPort()
+  let device = try #require(
+    VirtioFS(queueSize: 4, requestQueues: 1, vectors: 3, tag: Array("shared".utf8), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 1536) && put(40, 8, 1664) && put(48, 8, 1728))
+  try #require(put(28, 2, 1))
+  try #require(put(22, 2, 1) && put(32, 8, 0) && put(40, 8, 128) && put(48, 8, 256))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+  #expect(host.pinCount == 2)
+
+  let state = try #require(device.function.stoppedState())
+  let restoredHost = FolderPort()
+  let restored = try #require(
+    VirtioFS(
+      queueSize: 4, requestQueues: 1, vectors: 3, tag: Array("shared".utf8), host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restoredHost.pinCount == 2)
+  #expect(restoredHost.master)
+  #expect(restored.function.stoppedState() == state)
+
+  // A record for another device shape or one carrying trailing bytes is not
+  // partially installed.
+  let otherHost = FolderPort()
+  let other = try #require(
+    VirtioFS(queueSize: 4, requestQueues: 2, vectors: 3, tag: Array("shared".utf8), host: otherHost))
+  #expect(!other.function.restoreStoppedState(state))
+  #expect(!restored.function.restoreStoppedState(state + [0]))
+  #expect(otherHost.pinCount == 0)
+
+  // Complete INIT through the device's own FUSE transfer path. The backend's
+  // session is internal, so drive the queue the same way the guest does.
+  let initFrame = fuseInput(
+    opcode: 26, unique: 0x1122_3344_5566_7788,
+    payload: initPayload(minor: 40, flags: 1 << 5))
+  for (index, byte) in initFrame.enumerated() { host.bytes[512 + index] = byte }
+  host.put(0, 512, 8)
+  host.put(8, UInt64(initFrame.count), 4)
+  host.put(12, 1, 2)
+  host.put(14, 1, 2)
+  host.put(16, 1024, 8)
+  host.put(24, 256, 4)
+  host.put(28, 2, 2)
+  host.put(132, 0, 2)
+  host.put(130, 1, 2)
+  #expect(put(4100, 2, 1))
+  #expect(host.load16Acquire(258) == 1)
+  #expect(device.function.stoppedState() == nil)
+}
+
 private func fsTimerNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)

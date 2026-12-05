@@ -2296,7 +2296,12 @@ elif [ "$(uname -s)" = Darwin ]; then
     # dependency never executes these tests, and none is booted by the guest
     # matrices as host evidence, so without this wiring the root gate never
     # exercises them at all. They are macOS host packages, so they stand
-    # inside the Darwin gate beside the hosted packages above.
+    # inside the Darwin gate beside the hosted packages above. The rtc, usb
+    # and KMetal address/fence packages carry the same NativeDriverKit
+    # deployment-floor exclusion as their portable host suites above: while
+    # the NativeDriverKit dependency graph cannot compile on macOS, invoking
+    # these hosted suites would record that known manifest-floor gap as a
+    # Tarwin failure rather than missing evidence.
     for conformance_package in \
         drivers/acpi-ec:acpi-ec \
         drivers/acpi-power:acpi-power \
@@ -2346,6 +2351,10 @@ elif [ "$(uname -s)" = Darwin ]; then
     do
         package=${conformance_package%%:*}
         scratch=${conformance_package#*:}
+        if native_driverkit_suite_blocked "$package"; then
+            echo "$package hosted conformance suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+            continue
+        fi
         run_swift_gate swift test --package-path "$root/$package" \
             --scratch-path "$out/hosted-conformance-$scratch"
     done

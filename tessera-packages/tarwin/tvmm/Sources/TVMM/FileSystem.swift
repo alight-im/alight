@@ -800,6 +800,48 @@ private final class FileSystemBackend: VirtioPCIBackend {
   }
   func setINTx(asserted: Bool) { host.setINTx(asserted: asserted) }
 
+  // The folder service's node, handle and file-pin state exists only while a
+  // FUSE session is initialized. Queue positions are exact device state and
+  // can move; an initialized session, a retained pre-effect frame or a live
+  // DAX translation is host-owned state no record here can reconstruct, so
+  // the device is snapshottable only before INIT or after a completed
+  // DESTROY/reset dropped every one of those effects.
+  private var withoutSessionEffects: Bool {
+    !session.initialized && retainedInputs.isEmpty && (dax?.window.live.isEmpty ?? true)
+  }
+
+  private var queueOrder: [QueuePump?] {
+    (0...requestQueues).map { pumps[$0] }
+  }
+
+  func stoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function), withoutSessionEffects else {
+      return nil
+    }
+    return encodeQueues(queueOrder, master: master)
+  }
+
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard pumps.isEmpty, withoutSessionEffects,
+      let state = decodeQueues(bytes, count: requestQueues + 1, layouts: queues),
+      stoppedMasterMatches(state.master, function: function)
+    else { return false }
+    for (queue, position) in state.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    // Requests the driver queued before the state was taken are served now;
+    // none had reached the folder service, since a retained frame refuses
+    // the record above.
+    return setBusMaster(state.master)
+  }
+
   func readConfig(offset: Int, width: Int) -> UInt64? {
     guard [1, 2, 4].contains(width), offset >= 0, offset + width <= configuration.count
     else { return nil }
