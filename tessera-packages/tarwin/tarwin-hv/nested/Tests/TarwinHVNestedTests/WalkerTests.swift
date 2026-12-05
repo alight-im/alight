@@ -410,6 +410,97 @@ final class WalkerTests: XCTestCase {
       .fault(.stage1Reserved(va)))
   }
 
+  func testX64SupervisorUserPageRightsIncludeProtectionRingFilters() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let pt: UInt64 = 0x13000
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x3456
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    _ = memory.store64(root + index(3) * 8, x64Entry(pdpt))
+    _ = memory.store64(pdpt + index(2) * 8, x64Entry(pd))
+    _ = memory.store64(pd + index(1) * 8, x64Entry(pt))
+    _ = memory.store64(pt + index(0) * 8, x64Entry(data))
+
+    let smepWalker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(smep: true, smap: false))
+    XCTAssertEqual(
+      smepWalker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: [.read, .write]))
+
+    let smapWalker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(smep: false, smap: true))
+    XCTAssertEqual(
+      smapWalker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .execute,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: [.execute]))
+  }
+
+  func testArmWriteExecuteNeverIsAbsentFromSupervisorRights() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x14000
+    let level2: UInt64 = 0x18000
+    let level3: UInt64 = 0x1c000
+    let data: UInt64 = 0x40000
+    let va: UInt64 = 0x2000
+    func index(_ level: Int) -> UInt64 {
+      let low = UInt64(14 + 11 * (3 - level))
+      return (va >> low) & 2047
+    }
+    _ = memory.store64(root + index(0) * 8, armTable(level1))
+    _ = memory.store64(level1 + index(1) * 8, armTable(level2))
+    _ = memory.store64(level2 + index(2) * 8, armTable(level3))
+    _ = memory.store64(level3 + index(3) * 8, armLeaf(data, ap: 1, af: true))
+
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(granuleShift: 14, writeExecuteNever: true))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0x3fff), intermediateAddress: data + (va & 0x3fff),
+        permissions: [.read, .write]))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0x3fff), intermediateAddress: data + (va & 0x3fff),
+        permissions: .all))
+  }
+
+  func testRVSupervisorNeverReceivesExecuteRightOnUserPage() {
+    let (memory, stage2) = makeIdentityMachine()
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x678
+    let leaf = rvLeaf(
+      data,
+      flags: 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7)
+    let table = makeRVTables(memory, leaf: leaf, va: va)
+    let walker = RVStageOneWalker(
+      configuration: RVStageOneConfiguration(
+        levels: 3, supervisorUserMemoryAccess: true))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + va, intermediateAddress: data + va,
+        permissions: [.read, .write]))
+  }
+
   func testArm16KDescriptorAddressHoleIsReservedNotOutputAddress() {
     let (memory, stage2) = makeIdentityMachine()
     let root: UInt64 = 0x10000

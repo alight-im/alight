@@ -228,11 +228,26 @@ public struct X64StageOneWalker: Sendable {
     case .permission:
       return .fault(.stage2Permission(ipa, operation))
     case .translated(let host, let stage2Permissions):
-      var stage1: NestedPermissions = [.read]
-      if privilege == .user || writePermitted || !configuration.writeProtect {
-        if privilege != .user || writePermitted { stage1.insert(.write) }
+      var stage1: NestedPermissions = []
+      // SMAP removes both data rights of a user page from supervisor mode,
+      // even when the access that caused this walk was an instruction fetch.
+      // CR0.WP then decides whether supervisor writes are the hierarchical
+      // write bit or every writable user/supervisor page.
+      let dataAccessible = privilege == .user || !userPage || !configuration.smap
+      if dataAccessible {
+        stage1.insert(.read)
+        let writeAccessible = privilege == .user
+          ? writePermitted
+          : writePermitted || !configuration.writeProtect
+        if writeAccessible { stage1.insert(.write) }
       }
-      if !(configuration.nxe && executionDisabled) { stage1.insert(.execute) }
+      // SMEP is likewise a right-filter, not only a property of an execute
+      // operation: a supervisor instruction fetch of a user page cannot use
+      // the translation even when its NX bits would otherwise permit it.
+      let executeRingAllowed = privilege == .user || !userPage || !configuration.smep
+      if executeRingAllowed, !(configuration.nxe && executionDisabled) {
+        stage1.insert(.execute)
+      }
       return .translated(
         hostAddress: host, intermediateAddress: ipa,
         permissions: stage1.intersection(stage2Permissions))

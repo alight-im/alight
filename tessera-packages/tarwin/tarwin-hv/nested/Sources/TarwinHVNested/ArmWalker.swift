@@ -281,7 +281,8 @@ public struct ArmStageOneWalker: Sendable {
       if writeAllowed { stage1.insert(.write) }
       let leafXN = privilege == .user ? leafEntry & Self.uxn != 0 : leafEntry & Self.pxn != 0
       let tableXN = privilege == .user ? tableUserExecuteNever : tablePrivilegedExecuteNever
-      if !leafXN && !tableXN { stage1.insert(.execute) }
+      let wxn = configuration.writeExecuteNever && privilege == .supervisor && writeAllowed
+      if !leafXN && !tableXN && !wxn { stage1.insert(.execute) }
       return .translated(
         hostAddress: host, intermediateAddress: ipa,
         permissions: stage1.intersection(stage2Permissions))

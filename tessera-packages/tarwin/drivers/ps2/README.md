@@ -7,7 +7,14 @@ hardware that is not HID is translated to HID).
 - `I8042Controller` brings the controller up through its granted I/O ports
   (`PS2PortBackend`), tests it, finds a keyboard or mouse on each port and
   sets it reporting; `poll()` returns the bytes waiting, with their port,
-  when either port's interrupt fires.
+  when either physical port's interrupt fires. Active multiplexing on the
+  auxiliary side is probed with the controller's loopback command. When a
+  multiplexer answers, its four logical ports are independently enabled,
+  addressed for output and reported as ports 2 through 5; they all share the
+  second port's interrupt. Multiplexer error bytes become decoder overruns;
+  controllers that set the error bit but leave valid data in the byte are
+  assigned to the port that was delivering immediately before them, because
+  some controllers report the wrong port in that case.
 - `PS2HIDDriver` is one device: a `HIDInputDevice` over `PS2HIDTransport`
   plus the decoder for its bytes. Keyboards use scan code set 2 untranslated
   and report one bit per Keyboard/Keypad usage, so any number of held keys
@@ -39,15 +46,15 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: the multiplexed auxiliary port some laptops have (four
-pointing devices behind the second port), and vendor touchpad protocols
-(such touchpads work as plain mice).
+Not implemented: vendor touchpad protocols (such touchpads work as plain
+mice).
 
 ## Tests
 
 `swift test --filter PS2InputTests`. `DeviceTests` drive QEMU's own 8042,
 keyboard and mouse under the qtest accelerator and skip when
-`qemu-system-x86_64` (or `TARWIN_QEMU_X64`) has none; `FaultTests` and
-`MouseTests` need nothing. `DriverTests` run `PS2ControllerDriver` through a
+`qemu-system-x86_64` (or `TARWIN_QEMU_X64`) has none; `FaultTests`,
+`MouseTests` and the scripted active-multiplexing controller in `MuxTests`
+need nothing. `DriverTests` run `PS2ControllerDriver` through a
 `DriverContext` on both. `testKeyCostStaysFlat` and
 `testInterruptCostStaysFlat` are the benchmarks.

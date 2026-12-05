@@ -165,12 +165,17 @@ package path registered in `.github/scripts/detect_dirty.swift`'s
 `releaseProducts` and a tag of the form
 `<package>-<major>.<minor>[.patch]`. The plan refuses unknown or unmirrored
 packages, malformed or conflicting tags, missing executable products and any
-local dependency absent from the mirror checkout. Registered Tarwin packages
-run their release validation suites on Linux and macOS before the build
-matrix starts, and a suite is evidence, not just a zero exit status: a
-filter that matches no test, a skipped test or a known issue each fail the
-validation, so release tooling is never published merely because it
-compiled.
+local dependency absent from the mirror checkout. Because the private
+monorepo can resolve a dependency the public checkout would merely lack, the
+plan also classifies every package in the release export closure against
+`GITHUB_MIRROR_ALLOW_LIST.txt` and refuses any dependency the mirror does
+not publish. An unmirrored dependency therefore cannot be compiled into a
+public binary merely because it was resolvable where the release was
+planned. Registered Tarwin packages run their release validation suites on
+Linux and macOS before the build matrix starts, and a suite is evidence, not
+just a zero exit status: a filter that matches no test, a skipped test or a
+known issue each fail the validation, so release tooling is never published
+merely because it compiled.
 
 A release build never uses the workflow checkout's working tree or a
 pre-existing build directory. Every release product is built release-mode

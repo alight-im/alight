@@ -317,6 +317,95 @@ final class DeviceKitUsbTests: XCTestCase {
     XCTAssertNil(UsbPortPath(bytes: [1, 2, 3, 4, 5, 6, 7]))
   }
 
+  func testSuperSpeedPlusIsochronousCompanionIsRequiredAndDecoded() {
+    // Endpoint: isochronous, 1,024-byte packets. Primary companion: burst
+    // encoding 15 (sixteen bursts), bit 7 set with Mult 3 (four opportunities),
+    // superseded zero byte count. Capacity is exactly 1,024 * 16 * 4 = 65,536
+    // bytes per service interval, which the primary 16-bit field cannot carry.
+    func config(
+      attributes: UInt8 = 0x83, primaryBytesPerInterval: UInt16 = 0,
+      secondaryBytesPerInterval: UInt32 = 65_536, secondaryReserved: UInt8 = 0
+    ) -> [UInt8] {
+      var bytes: [UInt8] = [9, 2, 39, 0, 1, 1, 0, 0x80, 18]
+      bytes += [9, 4, 0, 0, 1, 8, 6, 80, 0]
+      bytes += [7, 5, 0x01, 1, 0, 4, 1]
+      bytes += [
+        6, 48, 15, attributes, UInt8(primaryBytesPerInterval & 0xff),
+        UInt8(primaryBytesPerInterval >> 8),
+      ]
+      bytes += [
+        8, 49, secondaryReserved, 0,
+        UInt8(secondaryBytesPerInterval & 0xff), UInt8((secondaryBytesPerInterval >> 8) & 0xff),
+        UInt8((secondaryBytesPerInterval >> 16) & 0xff), UInt8(secondaryBytesPerInterval >> 24),
+      ]
+      return bytes
+    }
+
+    guard case .success(let parsed) = parseUsbConfiguration(
+      bytes: config(), speed: .superSpeedPlus)
+    else { return XCTFail("SuperSpeedPlus isochronous companion configuration rejected") }
+    XCTAssertEqual(
+      parsed.interfaces[0].endpoints[0].companion,
+      .periodic(maximumBurst: 16, opportunitiesPerBurst: 4, bytesPerServiceInterval: 65_536))
+
+    // Exact capacity is admitted; one byte over the packet/burst/opportunity
+    // product and a zero count are both malformed evidence.
+    XCTAssertEqual(
+      parseUsbConfiguration(
+        bytes: config(secondaryBytesPerInterval: 65_537), speed: .superSpeedPlus),
+      .failure(.malformedSuperSpeedPlusCompanion(offset: 31)))
+    XCTAssertEqual(
+      parseUsbConfiguration(
+        bytes: config(secondaryBytesPerInterval: 0), speed: .superSpeedPlus),
+      .failure(.malformedSuperSpeedPlusCompanion(offset: 31)))
+    XCTAssertEqual(
+      parseUsbConfiguration(bytes: config(secondaryReserved: 1), speed: .superSpeedPlus),
+      .failure(.malformedSuperSpeedPlusCompanion(offset: 31)))
+
+    // The declaration bit is SuperSpeedPlus-only, supersedes the primary byte
+    // count and is the only admission of the four-opportunity Mult encoding.
+    XCTAssertEqual(
+      parseUsbConfiguration(bytes: config(), speed: .superSpeed),
+      .failure(.malformedEndpointCompanion(offset: 25)))
+    XCTAssertEqual(
+      parseUsbConfiguration(
+        bytes: config(primaryBytesPerInterval: 1), speed: .superSpeedPlus),
+      .failure(.malformedEndpointCompanion(offset: 25)))
+    XCTAssertEqual(
+      parseUsbConfiguration(bytes: config(attributes: 0x03), speed: .superSpeedPlus),
+      .failure(.malformedEndpointCompanion(offset: 25)))
+
+    // The secondary companion is architecturally next: truncation, an
+    // interposed class descriptor or an interface in its position all mean
+    // the endpoint never received the evidence it declared.
+    var missing = config()
+    missing[2] = 31
+    missing.removeLast(8)
+    XCTAssertEqual(
+      parseUsbConfiguration(bytes: missing, speed: .superSpeedPlus),
+      .failure(.missingSuperSpeedPlusCompanion(interface: 0, alternateSetting: 0, address: 0x01)))
+    var interposed = config()
+    interposed.insert(contentsOf: [2, 99], at: 31)
+    interposed[2] = 41
+    XCTAssertEqual(
+      parseUsbConfiguration(bytes: interposed, speed: .superSpeedPlus),
+      .failure(.missingSuperSpeedPlusCompanion(interface: 0, alternateSetting: 0, address: 0x01)))
+
+    // Without the declaration bit the descriptor has no position in any
+    // hierarchy, and a wrong length is malformed even in position.
+    let undeclared = config(attributes: 0x01, primaryBytesPerInterval: 1_024)
+    XCTAssertEqual(
+      parseUsbConfiguration(bytes: undeclared, speed: .superSpeedPlus),
+      .failure(.misplacedSuperSpeedPlusCompanion(offset: 31)))
+    var short = config()
+    short[31] = 7
+    short.remove(at: 38)
+    short[2] = 38
+    XCTAssertEqual(
+      parseUsbConfiguration(bytes: short, speed: .superSpeedPlus),
+      .failure(.malformedSuperSpeedPlusCompanion(offset: 31)))
+  }
+
   /// Descriptor parsing is one pass over the maximum representable 64 KiB
   /// configuration window. The generous wall-clock bound is for a shared host;
   /// quadratic behavior at this size is orders of magnitude beyond it.
