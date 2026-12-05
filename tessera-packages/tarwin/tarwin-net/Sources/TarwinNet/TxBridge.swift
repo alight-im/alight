@@ -254,15 +254,16 @@ public struct TxBridge: ~Copyable {
     return sent
   }
 
-  /// Transmit referenced scatter/gather packets as DMA-vector lists. The
-  /// vectors are read only for the synchronous transmit call and must name
-  /// exactly the enqueued byte count; malformed lists remain queued rather
-  /// than reaching a device.
+  /// Transmit referenced scatter/gather packets as DMA-vector lists.
+  /// `withVectors` lends the vector list to its closure, so the memory's
+  /// lifetime is explicit however the owner stores it. The vectors must
+  /// name exactly the enqueued byte count; malformed lists remain queued
+  /// rather than reaching a device.
   @discardableResult
   public mutating func drainScatter(
     at now: UInt64,
     congested: Bool,
-    readVectors: (UInt64) -> UnsafeBufferPointer<NetDmaVector>?,
+    withVectors: (UInt64, (UnsafeBufferPointer<NetDmaVector>) -> Bool) -> Bool,
     release: (UInt64, TxDisposition) -> Void = { _, _ in },
     transmit: (UnsafeBufferPointer<NetDmaVector>, UInt64, UInt32, UInt32, UInt16) -> Bool
   ) -> Int {
@@ -273,25 +274,29 @@ public struct TxBridge: ~Copyable {
       var epoch: UInt64 = 0
       let dispatched = queue.dispatch(now: now, congested: congested) { e, k, pin, n in
         guard let entry = pins.entry(pin), entry.kind == .referenced,
-          entry.scatterVectors != 0,
-          let vectors = readVectors(entry.external), vectors.count == Int(entry.scatterVectors)
+          entry.scatterVectors != 0
         else { return false }
-        var total: UInt64 = 0
-        var valid = true
-        for vector in vectors {
-          guard vector.bytes != 0, UInt64(vector.bytes) - 1 <= UInt64.max - vector.address else {
-            valid = false
-            break
-          }
-          total += UInt64(vector.bytes)
-          guard total <= UInt64(n) else {
-            valid = false
-            break
+        let transmitted = withoutActuallyEscaping(transmit) { transmit in
+          withVectors(entry.external) { vectors in
+            guard vectors.count == Int(entry.scatterVectors) else { return false }
+            var total: UInt64 = 0
+            var valid = true
+            for vector in vectors {
+              guard vector.bytes != 0, UInt64(vector.bytes) - 1 <= UInt64.max - vector.address else {
+                valid = false
+                break
+              }
+              total += UInt64(vector.bytes)
+              guard total <= UInt64(n) else {
+                valid = false
+                break
+              }
+            }
+            guard valid, total == UInt64(n) else { return false }
+            return transmit(vectors, entry.flow, entry.offloads, entry.segmentSize, entry.vlanTag)
           }
         }
-        guard valid, total == UInt64(n),
-          transmit(vectors, entry.flow, entry.offloads, entry.segmentSize, entry.vlanTag)
-        else { return false }
+        guard transmitted else { return false }
         key = k
         epoch = e
         return true

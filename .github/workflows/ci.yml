@@ -162,7 +162,10 @@ name: CI
 #   every matrix would let that range pass green, so detection fails the run.
 #   The allow-list itself is that boundary oracle: an unreadable or entryless
 #   file cannot reclassify anything safely, so it fails detection rather than
-#   becoming an empty boundary that omits broken packages.
+#   becoming an empty boundary that omits broken packages. Omission reports
+#   count unmirrored dependencies without naming them: the workflow log is
+#   published with the mirror, so it must not become a disclosure channel for
+#   paths the export deliberately withheld.
 # - Matrix filtering fails closed rather than converting detector or wiring
 #   defects into no-work passes: absent matrix outputs, malformed entries and
 #   a matrix package whose own manifest is missing are detection failures.
@@ -1549,11 +1552,14 @@ jobs:
                   "its transitive local dependency closure, so SwiftPM would fail before",
                   "compiling it. This happens on mirrors that intentionally omit private",
                   "package trees; the complete Cairn checkout is unaffected.",
+                  "Unmirrored dependency paths are counted but not named here because",
+                  "this public workflow log must not disclose paths the mirror withheld.",
                   "",
               ]
               for package in omitted.keys.sorted() {
-                  let missing = omitted[package]?.joined(separator: "`, `") ?? ""
-                  lines.append("- `\(package)`: missing `\(missing)`")
+                  let count = omitted[package]?.count ?? 0
+                  let noun = count == 1 ? "dependency" : "dependencies"
+                  lines.append("- `\(package)`: \(count) unmirrored \(noun) withheld")
               }
               let report = lines.joined(separator: "\n") + "\n"
               print(report, terminator: "")

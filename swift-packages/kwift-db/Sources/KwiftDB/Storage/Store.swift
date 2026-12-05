@@ -243,7 +243,7 @@ public actor Store {
   ///   order is wrong.
   public func verify() throws {
     try ensureOpen()
-    for table in tables { _ = try table.allEntries(cache: scanCache) }
+    for table in tables { try table.validateBlocks(cache: scanCache) }
   }
 
   /// Materializes every key in the byte keyspace, used when installing a snapshot.

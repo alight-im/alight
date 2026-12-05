@@ -22,6 +22,51 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, and served-mirror validation through the device's HTTP range transport; packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive and kernel authentication through the tool processes, with repeated archive composition and envelope attachment byte-identical and refusals on standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 17543–17592
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation evidence landed after the previous audit fold without
+changing the release-blocked status.
+
+- Platform, boot and execution: boot-set image links now carry exact TLS
+  templates for non-kernel images while kernel images still refuse TLS, the
+  hosted loader resolves DISPATCH64 fields to the same addresses as their
+  dispatch slots with per-field pointer signing, and rv64 has bare-metal
+  boot-entry and SBI system-reset probes. Scheduler reclassification remains
+  processor-local, recursion-bound analysis distinguishes direct self-edges
+  from indirect cycles, and channel-call providers join the
+  three-architecture kernel-profile gate. Kernel randomness consumes the
+  exact-once boot seed through an erasing terminal handout.
+- Devices, storage, power and time: clock refresh republishes external UTC
+  projections inside the same snapshot before comparator repair. The
+  production kernel packet-wake dispatcher lends the pinned wake-source
+  registry and rollback scratch through one serialized operation. Device-tree
+  direct IOMMU evidence composes exact translation ownership and alias
+  groups; x64 VT-d invalidates remapped interrupt entries according to
+  capability evidence and proves retargeted delivery on QEMU. USB serial
+  covers FTDI HP/HA channelled bridges, PS/2 covers legacy Elantech
+  touchpads, and TRFS external references are exercised explicitly by the
+  platform gate.
+- Hypervisor, reference VMM and graphics: the SVM run path completes AVIC
+  incomplete-IPI trap exits through the xAPIC/x2APIC command-register model.
+  Virtio-pmem retains a pending flush descriptor chain exactly ahead of
+  younger work, and the virtio QTest fixture can bridge frames through an
+  fd-backed network attachment. MosaicMetal revalidates trusted execution
+  deadlines at buffer/encoder creation and immediately before commit, with
+  expiry during encoding a definite non-submission that leaves lane state
+  and pixels unchanged.
+- Updates, packaging and hosted evidence: update download backing files are
+  opened, exclusively locked, grown without truncating resumable bytes,
+  synchronized and unlocked deterministically. The hosted live-update case
+  exercises production path selection, PCR 11 measurement, snapshot
+  migration and refusal disposition. macOS train releases gain validated
+  canonical ZIP64 transport archives, the signed boot-set fixture is
+  regenerated through the production pipeline, and the hosted warm-remount
+  runner proves ordered boot/measurement evidence plus data-file survival.
+  Mach port lifecycle notifications are primitive owned messages in the
+  hosted transport. These remain development and host/emulator gates, not
+  release acceptance evidence.
+
 ### Landed evidence supplement: sequences 17489–17542
 
 The table above remains the milestone summary; this supplement records the

@@ -13,6 +13,8 @@
 
 - Range scans now stream through the same bounded merge as `scanEach` instead of materializing every version in the range before sorting it, and scan/verification block reads use the separate scan cache rather than evicting hot point-read blocks.
 
+- Database verification and table scrubbing read one sorted-table block at a time rather than materializing whole tables, so migration preflight and damage scrubbing stay bounded on databases larger than memory; validation also rejects entries ordered wrongly across a block boundary.
+
 - Point reads are no longer CPU-bound on stores of a few hundred MiB: the point-read cache keeps 2,048 blocks (64 MiB) instead of 256 (8 MiB). At 256, nearly every lookup missed and decoded a whole 32 KiB block, which took over half of Cairn's CPU and made its listings take minutes.
 
 ## Added
@@ -24,5 +26,7 @@
 - CI on macOS 27, the iOS 27 simulator and Linux (x86_64 and aarch64), and the weekly source release.
 
 ## Validation
+
+- Targeted `swift test --filter 'SortedTableValidationTests|StorageDamageContainmentTests'` passed all 4 tests.
 
 - The new CI had not run yet when these notes were written.

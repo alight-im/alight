@@ -9,10 +9,10 @@
   /// command execution on a real Metal device through `MetalSurfaceDevice`
   /// instead of the portable software surface. Ring storage belongs to the
   /// transport binding, textures to the device registry, and the two scratch
-  /// slots to the driver; the lane owns no memory. It consumes only private
-  /// copies produced by `TvGpuDeviceEndpoint` and copies completion records
-  /// back before release publication. Doorbell and interrupt edges remain
-  /// outside this type.
+  /// slots to the driver; the lane owns no memory. The ring endpoint's fixed
+  /// scratch is the only command copy, and completion records are copied into
+  /// fixed receipt scratch before release publication. Doorbell and interrupt
+  /// edges remain outside this type.
   ///
   /// Unlike the software lane there is no single consumption-time `now`:
   /// Metal admission revalidates the lane's trusted execution clock before
@@ -94,11 +94,16 @@
     /// compositor copy or retained completion remains, because the wire
     /// receipt has no registration generation.
     @discardableResult
-    public mutating func rebindSurface(grant: MosaicGrant, target: any MTLTexture) -> Bool {
+    public mutating func rebindSurface(
+      grant: MosaicGrant, target: any MTLTexture,
+      memoryImage: MosaicMetalMemoryImage? = nil
+    ) -> Bool {
       guard !transportFailed, pending == nil, followingPending == nil, !resetFailureIssued,
         inFlight == nil
       else { return false }
-      guard device.rebind(grant: grant, target: target) else { return false }
+      guard device.rebind(
+        grant: grant, target: target, memoryImage: memoryImage)
+      else { return false }
       self.grant = grant
       return true
     }
@@ -253,15 +258,15 @@
         break
       }
       recordSubmissionEvent()
-      let copied = Array(UnsafeRawBufferPointer(commandScratch))
-      guard let command = MetalSurfaceCommand(bytes: copied, grant: grant) else {
+      let copied = UnsafeRawBufferPointer(commandScratch)
+      guard let command = MetalSurfaceCommand(buffer: copied, grant: grant) else {
         recordFault(scope: .queue, kind: .malformedCommand, serial: 0, recoveryPossible: false)
         transportFailed = true
         device.revoke()
         return .transportFault
       }
       switch device.submit(
-        bytes: copied, by: grant.client, executionClock: executionClock, resolveRead: resolveRead)
+        buffer: copied, by: grant.client, executionClock: executionClock, resolveRead: resolveRead)
       {
       case .accepted:
         inFlight = command

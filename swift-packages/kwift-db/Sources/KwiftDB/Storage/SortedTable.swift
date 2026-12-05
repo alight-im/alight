@@ -309,6 +309,26 @@ internal final class SortedTable: @unchecked Sendable {
   /// block's, it bounds the keys the block holds.
   func lastKey(ofBlock number: Int) -> [UInt8] { handles[number].lastKey }
 
+  /// Reads every data block once, checking its checksum, encoding and entry
+  /// order without materializing the table. Verification and scrubbing use
+  /// this so a table larger than memory costs one decoded block at a time.
+  ///
+  /// The per-block decoder checks order inside each block; the boundary check
+  /// here is the only place the order of one block's last entry against the
+  /// next block's first is verified.
+  func validateBlocks(cache: KeptBlocks) throws {
+    if let error = unavailableError() { throw error }
+    var previous: Entry?
+    for index in handles.indices {
+      for entry in try readEntries(in: index, cache: cache) {
+        if let previous, !previous.precedes(key: entry.key, sequence: entry.sequence) {
+          throw KwiftDBError.corruptStorage("sorted-table entries are out of order across data blocks")
+        }
+        previous = entry
+      }
+    }
+  }
+
   /// Reads every entry in table order.
   func allEntries(cache: KeptBlocks) throws -> [Entry] {
     if let error = unavailableError() { throw error }

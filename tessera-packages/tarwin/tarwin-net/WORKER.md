@@ -559,6 +559,16 @@ it rather than shifting the remainder behind every frame. The hosted
 arrays remain hosted; their capacities and work order are now the shapes
 the owner-supplied forms must preserve.
 
+NET-118 removes the transmit bridge's parallel hosted queue machinery.
+`NetTxBridge` remains the worker's hosted object, but only as the owner
+of the storage plus endpoint attribution and release-callback adaptation;
+publication, pool backpressure, paced fair-queue dispatch, recovery and
+pin completion are the converted `TxBridge`. Scatter vectors are lent
+through an explicit owner scope in that form, closing the lifetime hole a
+returned buffer pointer could not express, while the hosted array surface
+adapts to it without changing worker-visible backpressure or completion
+behavior.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

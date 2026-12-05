@@ -110,8 +110,12 @@
     /// the inner lane refuses while any old-registration frame, copy or
     /// completion is still retained.
     @discardableResult
-    public mutating func rebindSurface(grant: MosaicGrant, target: any MTLTexture) -> Bool {
-      lane.rebindSurface(grant: grant, target: target)
+    public mutating func rebindSurface(
+      grant: MosaicGrant, target: any MTLTexture,
+      memoryImage: MosaicMetalMemoryImage? = nil
+    ) -> Bool {
+      lane.rebindSurface(
+        grant: grant, target: target, memoryImage: memoryImage)
     }
 
     /// Sample the completed frame for the trusted compositor path.

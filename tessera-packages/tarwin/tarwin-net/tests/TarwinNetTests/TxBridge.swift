@@ -121,7 +121,7 @@ final class TxBridgeTests: XCTestCase {
       vectors.withUnsafeBufferPointer { list in
         XCTAssertEqual(
           bridge.drainScatter(
-            at: 0, congested: false, readVectors: { _ in list },
+            at: 0, congested: false, withVectors: { _, use in use(list) },
             transmit: { _, _, offloads, segmentSize, vlanTag in
               scatterMetadata = (offloads, segmentSize, vlanTag)
               return true
@@ -179,7 +179,7 @@ final class TxBridgeTests: XCTestCase {
         XCTAssertEqual(
           bridge.drainScatter(
             at: 0, congested: false,
-            readVectors: { _ in vectors },
+            withVectors: { _, use in use(vectors) },
             transmit: { _, _, _, _, _ in true }),
           0)
       }
@@ -189,7 +189,7 @@ final class TxBridgeTests: XCTestCase {
         XCTAssertEqual(
           bridge.drainScatter(
             at: 0, congested: false,
-            readVectors: { _ in vectors },
+            withVectors: { _, use in use(vectors) },
             release: { pin, _ in released.append(pin) },
             transmit: { given, flow, _, _, _ in
               transmitted += given.reduce(0) { $0 + Int($1.bytes) }

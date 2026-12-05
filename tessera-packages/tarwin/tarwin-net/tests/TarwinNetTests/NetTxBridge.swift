@@ -357,7 +357,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     let b = bridge()
     let packet = TxPacket(
       process: 100, flow: 9, memory: 7, offset: 4096, bytes: 4096,
-      notBefore: 0, background: false, offloads: netFrameOffloadVlan | 1, segmentSize: 1200,
+      notBefore: 0, background: false, offloads: netFrameOffloadVlan | 2, segmentSize: 1200,
       scatterVectors: 2, vlanTag: 0xa064)
     var released: [(UInt64, TxDisposition)] = []
     XCTAssertTrue(b.publishReferenced(packet, pin: 42) { pin, disposition in
@@ -381,7 +381,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     XCTAssertEqual(sent, 1)
     XCTAssertEqual(transmitted, [vectors])
     XCTAssertEqual(flow, 9)
-    XCTAssertEqual(metadata?.offloads, netFrameOffloadVlan | 1)
+    XCTAssertEqual(metadata?.offloads, netFrameOffloadVlan | 2)
     XCTAssertEqual(metadata?.segmentSize, 1200)
     XCTAssertEqual(metadata?.vlanTag, 0xa064)
     XCTAssertEqual(released.count, 1)
