@@ -948,7 +948,31 @@ func ringPortChecks(_ kernel: inout Kernel, passed: UInt64) -> UInt64 {
             && refusal({ () throws(TesseraError) in try kernel.handleClose(far) }) == .ok
           ringChannels = writeCompleted && readCompleted && endsClosed
         }
-        ringSignals = ringSignals && ringChannels
+        // A timer submission is ring work too. Its deadline already passed,
+        // so flushing the turn both arms it and settles the due one-shot
+        // before the completion-ring read; neither the submission nor the
+        // read enters the kernel. The one expiration reports the firing
+        // time, as Timer.set does through a system call.
+        var ringTimers = false
+        if ringSignals, let timer = try? kernel.timerCreate(clock: .monotonic) {
+          entriesBefore = kernel.gate.entries
+          var timerCompleted = false
+          if (try? submissions.timerSet(timer, deadline: passed, key: 0x6363)) != nil,
+            kernel.gate.entries == entriesBefore,
+            refusal({ () throws(TesseraError) in try kernel.portFlush(port) }) == .ok,
+            refusal({ () throws(TesseraError) in try kernel.portFlush(port) }) == .ok
+          {
+            var completion = RingRecord()
+            if case .transferred = endpoint.pop(into: &completion) {
+              timerCompleted = pair(completion, 0) == 0x6363 && completion.words[2] == 0
+                && completion.words[6] == 2 && pair(completion, 8) == 1
+                && pair(completion, 10) >= passed && pair(completion, 14) >= passed
+            }
+          }
+          ringTimers = timerCompleted
+            && refusal({ () throws(TesseraError) in try kernel.handleClose(timer) }) == .ok
+        }
+        ringSignals = ringSignals && ringChannels && ringTimers
         _ = try? kernel.handleClose(event)
       }
     }

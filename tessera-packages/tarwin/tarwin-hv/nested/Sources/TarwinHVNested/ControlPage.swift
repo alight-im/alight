@@ -242,6 +242,14 @@ public struct NestedControlState: Equatable, Sendable {
     guard encodedArchitecture != 0, encodedArchitecture - 1 == UInt64(expectedArchitecture.rawValue) else {
       return .failure(error(NestedRegisterLayout.formatControl, .architectureMismatch))
     }
+    // Version one defines causes one through maintenance. Cause zero is the
+    // no-exit value and bits above the last architectural cause name no exit;
+    // accepting either would let a future mask change meaning under an old
+    // control image rather than failing the image closed.
+    let interceptBits = (UInt64(1) << UInt64(NestedExitCause.maintenance + 1)) - 2
+    guard words[Int(NestedRegisterLayout.interceptMask)] & ~interceptBits == 0 else {
+      return .failure(error(NestedRegisterLayout.interceptMask, .reservedBits))
+    }
     guard words[Int(NestedRegisterLayout.linkMask)] <= 1 else {
       return .failure(error(NestedRegisterLayout.linkMask, .badBoolean))
     }

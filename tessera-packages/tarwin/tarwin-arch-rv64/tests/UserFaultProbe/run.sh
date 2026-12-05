@@ -1,12 +1,13 @@
 #!/bin/sh
 # Execute user exception entry, fault repair and user resumption through the
 # real rv64 entry object on a hart with Zicfilp and Zicfiss. The probe raises
-# illegal-instruction, breakpoint, load/store access and instruction access
-# faults in order. Composition-owned dispatch validates each complete frame,
-# its trap evidence and exact scalar state, skips or redirects only the
-# faulting instruction, and the user thread then proves that the complete
-# integer, floating-point and vector state resumed exactly before the next
-# fault.
+# illegal-instruction, breakpoint, load/store access, instruction access,
+# forward-edge control-flow and backward-edge shadow-stack faults in order.
+# Composition-owned dispatch validates each complete frame, its architectural
+# software-check type and exact scalar state, skips, redirects or repairs only
+# the evidence appropriate to the fault, and the user thread then proves that
+# the complete integer, floating-point and vector state resumed exactly before
+# the next fault.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -76,4 +77,4 @@ if grep -Fq 'RV64-USER-FAULT-FAIL' "$out/qemu.log"; then
   exit 1
 fi
 
-echo "rv64 user faults: exact frames, trap evidence and resumed user state passed"
+echo "rv64 user faults: exact frames, control-flow trap evidence and resumed user state passed"

@@ -161,6 +161,11 @@ struct KernelState {
   var ringPinKoid: UInt64 = 0
   var ringPinFirstPage: Int = 0
   var ringPinPages: Int = 0
+  /// The timer objects of section 17.2, in one shard of the probe's one CPU.
+  let timers: UnsafeMutablePointer<KernelTimerSpace>
+  /// Machine evidence of deadline-program requests and the most recent one.
+  var timerPrograms: UInt64 = 0
+  var timerDeadline: UInt64 = .max
 }
 
 /// The probe's kernel memory is one zeroed region the boot code reserves.
@@ -193,6 +198,11 @@ enum Layout {
   /// eight observer slots of section 9.6's kernel pool shape.
   static let observerCount = 1
   static let observerBuckets = 2
+  /// One timer is armed at a time in the probe. Its one shard is the one
+  /// CPU's architectural timer owner in a composed kernel.
+  static let timerCount = 1
+  static let timerShards = 1
+  static let timerIndexCount = 2
   /// The memory-object probe pool: sixteen backing pages of the machine's
   /// region, six object records of at most sixteen pages, eight bindings
   /// and headers so a parent and its slices live at once, and the slab room
@@ -336,6 +346,7 @@ struct ProbeMachine: CallMachine {
   func destroy(_ header: UnsafePointer<ObjectHeader>) {
     if Layout.state.pointee.channels.pointee.destroy(header) { return }
     if Layout.state.pointee.ports.pointee.destroy(header) { return }
+    if Layout.state.pointee.timers.pointee.destroy(header) { return }
     let state = Layout.state
     let stride = UInt(MemoryLayout<ObjectHeader>.stride)
     if let base = state.pointee.memoryHeaders.baseAddress {
@@ -439,17 +450,26 @@ func probeWakePort(_ port: UInt64, count: UInt32) {
 
 struct ProbeRingOperations: PortRingBackend, PortNotifications {
   let observers: UnsafePointer<KernelObserverSpace>
+  let timers: UnsafePointer<KernelTimerSpace>
   var notifications: KernelPortNotifications<ProbeMachine>?
   var header: UnsafePointer<ObjectHeader>?
 
-  init(observers: UnsafePointer<KernelObserverSpace>, notifications: KernelPortNotifications<ProbeMachine>) {
+  init(
+    observers: UnsafePointer<KernelObserverSpace>, timers: UnsafePointer<KernelTimerSpace>,
+    notifications: KernelPortNotifications<ProbeMachine>
+  ) {
     self.observers = observers
+    self.timers = timers
     self.notifications = notifications
     header = nil
   }
 
-  init(observers: UnsafePointer<KernelObserverSpace>, header: UnsafePointer<ObjectHeader>) {
+  init(
+    observers: UnsafePointer<KernelObserverSpace>, timers: UnsafePointer<KernelTimerSpace>,
+    header: UnsafePointer<ObjectHeader>
+  ) {
     self.observers = observers
+    self.timers = timers
     notifications = nil
     self.header = header
   }
@@ -466,7 +486,11 @@ struct ProbeRingOperations: PortRingBackend, PortNotifications {
     process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64, wake: Bool,
     key: UInt64, table: inout HandleTable, at now: UInt64, port: UInt64,
     queue: inout CompletionPort
-  ) -> TimerArmResult { .invalidHandle }
+  ) -> TimerArmResult {
+    unsafe KernelRingTimers(timers: timers, machine: ProbeMachine()).setTimer(
+      process: process, object: object, first: first, period: period, slack: slack, wake: wake,
+      key: key, table: table, at: now, port: port, queue: &queue)
+  }
   mutating func writeChannel(
     process: UInt64, object: UInt64, message: ChannelMessageSubmission, key: UInt64,
     table: inout HandleTable, at now: UInt64
@@ -509,7 +533,19 @@ struct ProbeRingOperations: PortRingBackend, PortNotifications {
   }
 }
 
-extension ProbeMachine: PortCallMachine {
+extension ProbeMachine: TimerCallMachine {
+  /// This process has no wake entitlement; the probe arms an ordinary timer.
+  var wakeEntitled: Bool { false }
+  /// Record the architectural reprogramming edge. Firing is driven at the
+  /// next kernel entry because this one-thread probe has no interrupt
+  /// controller; the completion still reaches the process through the ring.
+  func timerDeadlineChanged(shard: Int, deadline: UInt64) {
+    Layout.state.pointee.timerPrograms += 1
+    Layout.state.pointee.timerDeadline = deadline
+  }
+}
+
+extension ProbeMachine {
   /// Pin the frames behind a page-aligned range of one memory object for a
   /// port's rings (Tarwin section 10.5): commit the pages, then resolve
   /// every one to its frame of the backing store. The rings are one
@@ -573,7 +609,8 @@ extension ProbeMachine: PortCallMachine {
   }
   func ringBackend(_ notifications: KernelPortNotifications<ProbeMachine>) -> ProbeRingOperations {
     ProbeRingOperations(
-      observers: UnsafePointer(Layout.state.pointee.observers), notifications: notifications)
+      observers: UnsafePointer(Layout.state.pointee.observers),
+      timers: UnsafePointer(Layout.state.pointee.timers), notifications: notifications)
   }
   // Ring events of a signal operation go to the observer owner exactly as
   // the kernel's composition specifies; every other owner is absent here.
@@ -584,6 +621,7 @@ extension ProbeMachine: PortCallMachine {
   }
   func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
     Layout.state.pointee.observers.pointee.cancelled(operation)
+    Layout.state.pointee.timers.pointee.cancelled(operation)
   }
   func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {
     Layout.state.pointee.observers.pointee.portClosed(operation)
@@ -976,6 +1014,22 @@ struct ProbeMemoryContext: MemoryCallContext {
   }
 }
 
+/// Carry out timer destruction and cancellation, then fire every due timer
+/// of the probe's one shard. A composed machine does this from its timer
+/// interrupt; this probe has no interrupt controller, so each kernel entry
+/// is its timer tick. The user-side evidence separates that entry from the
+/// completion read, which is made through the shared ring with no entry.
+func serviceTimers() {
+  let state = Layout.state
+  let context = KernelTimerContext(
+    calls: KernelCallContext(
+      space: UnsafePointer(state.pointee.space), process: state.pointee.process,
+      machine: ProbeMachine()),
+    timers: UnsafePointer(state.pointee.timers), ports: UnsafePointer(state.pointee.ports))
+  _ = context.settle()
+  for shard in 0..<state.pointee.timers.pointee.shardCount { _ = context.fire(shard: shard) }
+}
+
 /// Deliver observer reports a call left pending, on the way out of it as
 /// the kernel composition requires. The probe has no interrupt or idle CPU
 /// to settle them later, so every provider invocation passes through the
@@ -1017,6 +1071,7 @@ struct ObserverSettlingProvider<P: CallProvider>: CallProvider {
     var copy = base
     let result = copy.invoke(number: number, words: words)
     base = copy
+    serviceTimers()
     settleObserverReports()
     return result
   }
@@ -1184,7 +1239,8 @@ extension ProbeRingPortContext: PortEnterCaller {
           var work = unsafe KernelRingChannelWork(
             core: CorePortRingWork(
               backend: ProbeRingOperations(
-                observers: UnsafePointer(Layout.state.pointee.observers), header: header)),
+                observers: UnsafePointer(Layout.state.pointee.observers),
+                timers: UnsafePointer(Layout.state.pointee.timers), header: header)),
             joinsCalls: false)
           let turned: (PortEnterOutcome<KernelPortWaitTicket>, Bool)? =
             unsafe space.pointee.withPort(header) { port in
@@ -1225,7 +1281,10 @@ typealias ProbePortWaits = Router<
 typealias ProbeRingEvents = Router<PortEnterCalls<RingPortContext>, EventCalls<ObjectContext>>
 typealias ProbeObjectWaits = Router<ObjectWaitCalls<ObjectContext>, ObjectPropertyCalls<ObjectContext>>
 typealias ProbeWaitLog = Router<WaitCalls<ObjectContext>, LogCalls<ServiceContext>>
-typealias ProbeTimeSystem = Router<TimeCalls<ServiceContext>, SystemAndRandom>
+typealias ProbeTimerProvider = TimerCalls<KernelTimerContext<ProbeMachine>>
+typealias ProbeTimeSystem = Router<
+  TimeCalls<ServiceContext>, Router<ProbeTimerProvider, SystemAndRandom>
+>
 typealias ProbeHandlesTasks = Router<ProbeHandleJob, ProbeProcessCreate>
 typealias ProbeChannelsPorts = Router<ProbeChannelIO, ProbePortWaits>
 typealias ProbeEventsObjects = Router<ProbeRingEvents, ProbeObjectWaits>
@@ -1282,8 +1341,12 @@ func composition() -> Composition {
     first: ObjectWaitCalls(context: context), second: ObjectPropertyCalls(context: context))
   let waitLog = Router(
     first: WaitCalls(context: context), second: LogCalls(context: ServiceContext()))
+  let timerContext = KernelTimerContext(
+    calls: context, timers: UnsafePointer(state.pointee.timers),
+    ports: UnsafePointer(state.pointee.ports))
   let timeSystem = Router(
-    first: TimeCalls(clock: ServiceContext()), second: systemAndRandom)
+    first: TimeCalls(clock: ServiceContext()),
+    second: Router(first: TimerCalls(context: timerContext), second: systemAndRandom))
   let frontHalf = Router(
     first: Router(first: handleJob, second: processCreate),
     second: Router(first: channelIO, second: portWaits))
@@ -1395,6 +1458,23 @@ public func kernelStart() -> UInt64 {
   else { fail("LIBTESSERA-PROBE-FAILED observer space\n") }
   observers.initializeElement(at: 0, to: observerSpace)
 
+  // The timer pool, built over the same object and port spaces. One shard
+  // is exact for the probe's one CPU; one table slot holds its one arming.
+  let timers = carve(&cursor, KernelTimerSpace.self, 1)
+  guard
+    let timerSpace = KernelTimerSpace(
+      objects: UnsafePointer(space.baseAddress!), koids: UnsafePointer(koids.baseAddress!),
+      timerRecords: carve(&cursor, TimerRecord.self, Layout.timerCount),
+      timerHeaders: carve(&cursor, ObjectHeader.self, Layout.timerCount),
+      timerIndex: carve(&cursor, Int.self, Layout.timerIndexCount),
+      timerAccounts: carve(&cursor, TimerProcessAccount.self, 1),
+      timerShards: carve(&cursor, TimerShard.self, Layout.timerShards),
+      timerTables: carve(&cursor, TimerTable.self, Layout.timerShards),
+      perShard: Layout.timerCount,
+      timerSlots: carve(&cursor, TimerSlot.self, Layout.timerCount))
+  else { fail("LIBTESSERA-PROBE-FAILED timer space\n") }
+  timers.initializeElement(at: 0, to: timerSpace)
+
   // The job tree with its root, and the one process in it.
   let nodes = carve(&cursor, JobNode.self, Layout.jobCount)
   nodes.initialize(repeating: JobNode())
@@ -1501,7 +1581,8 @@ public func kernelStart() -> UInt64 {
       scratch: carve(&cursor, UInt64.self, Layout.scratchWords),
       record: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.recordBytes)),
       koids: koids.baseAddress!, memoryComposition: memoryCompositionPointer.baseAddress!,
-      memorySpace: memorySpacePointer.baseAddress!, memoryHeaders: memoryHeaders))
+      memorySpace: memorySpacePointer.baseAddress!, memoryHeaders: memoryHeaders,
+      timers: timers.baseAddress!))
 
   let installed = process.pointee.withTable(
     space: UnsafePointer(space.baseAddress!), machine: ProbeMachine()
@@ -1715,6 +1796,16 @@ func processTerminatedForOrigin() -> Never {
   // frames; a pin that outlives its port is the leak section 10.5 forbids.
   guard state.pointee.ringPinPages == 0, state.pointee.ringPinKoid == 0
   else { fail("LIBTESSERA-PROBE-FAILED ring pin after the calls\n") }
+  serviceTimers()
+  turns = 0
+  while state.pointee.timers.pointee.retiredCount != 0, turns < 8 {
+    state.pointee.timers.pointee.reclaim()
+    turns += 1
+  }
+  guard state.pointee.timers.pointee.timerCount == 0,
+    state.pointee.timers.pointee.pendingCount == 0,
+    state.pointee.timers.pointee.retiredCount == 0
+  else { fail("LIBTESSERA-PROBE-FAILED timer state after the calls\n") }
   // The process counted the calls LibTessera had to enter the kernel for;
   // the ones LibTessera answers itself must not have arrived here. The
   // last entry is the one that ended the process.

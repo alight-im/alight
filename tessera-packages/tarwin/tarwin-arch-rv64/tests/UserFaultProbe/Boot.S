@@ -2,16 +2,19 @@
  *
  * The measured objects are the real tarwin_rv64_sret_frame and
  * tarwin_rv64_trap_entry paths in Entry.S. The harness enters one complete
- * user frame. That thread raises five resumable architectural faults in
- * order: illegal instruction, breakpoint, load access, store access and
- * instruction access. It then raises a final illegal instruction as completion
- * evidence. Composition-owned dispatch validates each architectural frame,
- * the access-fault stval evidence, the exception-stack transition, scalar FP
- * state and live vector control state. It advances or redirects only sepc,
- * destroys the live kernel-side integer and scalar FP state, and returns.
- * User code captures and verifies its complete integer, scalar FP and vector
- * state after every resumption, so reaching the sixth fault is exact evidence
- * that all five fault round trips preserved user execution.
+ * user frame. That thread raises seven resumable architectural faults in
+ * order: illegal instruction, breakpoint, load access, store access,
+ * instruction access, a forward-edge control-flow violation and a backward-edge
+ * shadow-stack violation. It then raises a final illegal instruction as
+ * completion evidence. Composition-owned dispatch validates each architectural
+ * frame, access-fault and software-check stval evidence, the exception-stack
+ * transition, scalar FP state and live vector control state. It advances or
+ * redirects sepc and, for the deliberately forged backward edge, repairs the
+ * frame register whose replacement is the fault under test, destroys the live
+ * kernel-side integer and scalar FP state, and returns. User code captures and
+ * verifies its complete integer, scalar FP and vector state after every
+ * resumption, so reaching the eighth fault is exact evidence that all seven
+ * fault round trips preserved or repaired user execution exactly.
  */
 
 .equ UART, 0x10000000
@@ -68,6 +71,11 @@
    UXL64. User floating-point and vector instructions dirty both fields before
    the first fault frame is sampled. */
 .equ USER_INITIAL_SSTATUS, 0x200002220
+.equ SOFTWARE_CHECK, 18
+.equ FORWARD_EDGE_CFI, 2
+.equ BACKWARD_EDGE_CFI, 3
+.equ FORGED_RETURN, 0x52000bad
+.equ SPELP, 1 << 23
 .equ SSTATUS_FS_VS_DIRTY, 0x6600
 .equ SSTATUS_SPIE, 0x20
 
@@ -85,6 +93,7 @@
 .equ USER_STORE_VSTART, 520
 .equ USER_STORE_VL, 528
 .equ USER_STORE_VTYPE, 536
+.equ USER_STORE_SCRATCH, 544
 .equ USER_STORE_VECTOR, 576
 
 .option arch, +zicfiss, +zicfilp, +v
@@ -412,8 +421,40 @@ fault_jump_insn:
 after_instruction_fault:
     CAPTURE_AND_VERIFY_STATE
 
-    /* Fault 6: completion evidence. Reaching this exact illegal instruction
-       with the uniform register image proves all five repairs resumed the
+    /* Fault 6: an indirect transfer to a valid instruction with no landing
+       pad. t1 deliberately carries the target so dispatch can prove both the
+       interrupted image and the trap's exact target evidence. */
+    LOAD_SENTINELS
+    la t1, user_no_landing_pad
+    jalr zero, 0(t1)
+.balign 4
+user_no_landing_pad:
+    j user_bad                        /* never executes: the missing pad faults */
+after_forward_edge:
+    /* Prove the target-bearing t1 itself crossed the boundary before making
+       the file uniform for the ordinary whole-state check. */
+    sd t2, USER_STORE_SCRATCH(sp)
+    la t2, user_no_landing_pad
+    bne t1, t2, user_bad
+    ld t2, USER_STORE_SCRATCH(sp)
+    li t1, 0x52000006
+    CAPTURE_AND_VERIFY_STATE
+
+    /* Fault 7: a backward-edge violation. The pushed word is the uniform
+       user return address; replacing only ra makes sspopchk refuse the check
+       before it pops. Dispatch repairs the frame's ra to the architectural
+       value and resumes the same instruction, whose successful pop then
+       restores the empty user shadow stack exactly. */
+    LOAD_SENTINELS
+    sspush ra
+    li ra, FORGED_RETURN
+backward_shadow_check:
+    sspopchk ra
+after_backward_edge:
+    CAPTURE_AND_VERIFY_STATE
+
+    /* Fault 8: completion evidence. Reaching this exact illegal instruction
+       with the uniform register image proves all seven repairs resumed the
        user thread at the intended instruction with its state intact. */
     LOAD_SENTINELS
 fault_end_insn:
@@ -467,7 +508,10 @@ tarwin_rv64_exception_dispatch:
     beqz t1, fail
     ld t0, FRAME_USER_SSP(a0)
     la t1, user_shadow_stack_top
+    beq t0, t1, 9f
+    addi t1, t1, -8                    /* only the failed backward-edge check */
     bne t0, t1, fail
+9:
 
     /* Strict fault sequence. t4 is the one-based ordinal; t0 its expected
        architectural cause and t1 its expected sepc. */
@@ -495,43 +539,109 @@ tarwin_rv64_exception_dispatch:
     li t1, BAD_ADDR                 /* sepc is the faulting fetch address */
     li t2, 5
     beq t4, t2, 10f
+    li t0, SOFTWARE_CHECK
+    la t1, user_no_landing_pad
+    li t2, 6
+    beq t4, t2, 10f
+    li t0, SOFTWARE_CHECK
+    la t1, backward_shadow_check
+    li t2, 7
+    beq t4, t2, 10f
     li t0, 2                        /* final illegal instruction */
     la t1, fault_end_insn
-    li t2, 6
+    li t2, 8
     beq t4, t2, 10f
     j fail
 10:
+    /* The backward-edge frame is the one frame that may carry a nonempty
+       user shadow stack: its failed architectural check pops nothing. Every
+       other frame must be at the empty initial top. */
+    ld t0, FRAME_USER_SSP(a0)
+    la t1, user_shadow_stack_top
+    li t2, 7
+    bne t4, t2, 91f
+    addi t1, t1, -8
+    bne t0, t1, fail
+    j 92f
+91: bne t0, t1, fail
+92:
     ld t3, FRAME_SCAUSE(a0)
     bne t3, t0, fail
     ld t3, FRAME_SEPC(a0)
-    bne t3, t1, fail
+    li t2, 7
+    bne t4, t2, 93f
+    /* QEMU can report the start of the translated block holding sspopchk
+       rather than the instruction. Require the report inside the user fault
+       sequence here; the repair below resumes the exact architectural check. */
+    la t0, user_code
+    bltu t3, t0, fail
+    la t0, after_backward_edge
+    bgeu t3, t0, fail
+    j 94f
+93: bne t3, t1, fail
+94:
 
-    /* Access faults must carry the exact faulting address in stval. Illegal
-       instructions and breakpoints architecturally permit either zero or
-       instruction/address evidence there, so this probe does not impose one
-       implementation's choice. */
+    /* Access faults must carry the exact faulting address in stval, and the
+       two software checks carry their architectural type. Illegal instructions
+       and breakpoints architecturally permit either zero or instruction/address
+       evidence there, so this probe does not impose one implementation's choice. */
     li t2, 3
-    bltu t4, t2, 11f
+    beq t4, t2, 12f
+    li t2, 4
+    beq t4, t2, 12f
+    li t2, 5
+    beq t4, t2, 12f
     li t2, 6
-    beq t4, t2, 11f
-    ld t0, FRAME_STVAL(a0)
+    beq t4, t2, 13f
+    li t2, 7
+    beq t4, t2, 14f
+    j 11f
+12: ld t0, FRAME_STVAL(a0)
     li t1, BAD_ADDR
+    bne t0, t1, fail
+    j 11f
+13: ld t0, FRAME_STVAL(a0)
+    li t1, FORWARD_EDGE_CFI
+    bne t0, t1, fail
+    j 11f
+14: ld t0, FRAME_STVAL(a0)
+    li t1, BACKWARD_EDGE_CFI
     bne t0, t1, fail
 11:
 
     /* The complete interrupted integer image is exactly the uniform user
-       image, in architectural x1...x31 order. */
+       image, in architectural x1...x31 order, apart from the deliberate
+       evidence input of the two control-flow faults: forward-edge t1 is the
+       unprotected target and backward-edge ra is the forged return value. */
     la t0, expected_user_registers
     li t1, 0
     li t2, 248
 1:
-    add t3, a0, t1
+    li t3, 40                       /* t1 */
+    bne t1, t3, 15f
+    li t3, 6
+    beq t4, t3, 16f
+15: bnez t1, 17f                    /* ra is at offset zero */
+    li t3, 7
+    beq t4, t3, 16f
+17: add t3, a0, t1
     ld t5, 0(t3)
     add t3, t0, t1
     ld t6, 0(t3)
     bne t5, t6, fail
-    addi t1, t1, 8
+16: addi t1, t1, 8
     bne t1, t2, 1b
+    li t2, 6
+    bne t4, t2, 18f
+    ld t5, FRAME_T1(a0)
+    la t6, user_no_landing_pad
+    bne t5, t6, fail
+18: li t2, 7
+    bne t4, t2, 19f
+    ld t5, FRAME_RA(a0)
+    li t6, FORGED_RETURN
+    bne t5, t6, fail
+19:
 
     /* Scalar FP control and every scalar FP register are frame state. */
     ld t0, FRAME_FCSR(a0)
@@ -565,18 +675,26 @@ tarwin_rv64_exception_dispatch:
     li t1, 0xc8
     bne t0, t1, fail
 
-    /* The sixth frame is terminal success. The validation loops above use
+    /* The eighth frame is terminal success. The validation loops above use
        t4 as scratch, so reload the ordinal the frame sequence itself stored. */
     la t3, fault_count
     ld t4, 0(t3)
-    li t2, 6
+    li t2, 8
     beq t4, t2, outcome_pass
 
     /* Repair resumable frames. Instruction access faults redirect to the
-       instruction after the jump; every other measured instruction is four
-       bytes and resumes immediately after it. */
+       instruction after the jump. The forward-edge violation did not execute
+       its target, so its resume is the next user instruction; SPELP is cleared
+       with that redirection because no landing pad is expected there. The
+       backward-edge violation re-executes sspopchk after its forged frame ra is
+       replaced by the pushed architectural value; every other measured
+       instruction is four bytes and resumes immediately after it. */
     li t2, 5
     beq t4, t2, 3f
+    li t2, 6
+    beq t4, t2, 5f
+    li t2, 7
+    beq t4, t2, 6f
     ld t0, FRAME_SEPC(a0)
     addi t0, t0, 4
     sd t0, FRAME_SEPC(a0)
@@ -584,6 +702,21 @@ tarwin_rv64_exception_dispatch:
 3:
     la t0, after_instruction_fault
     sd t0, FRAME_SEPC(a0)
+    j 4f
+5:
+    la t0, after_forward_edge
+    sd t0, FRAME_SEPC(a0)
+    ld t0, FRAME_SSTATUS(a0)
+    li t1, SPELP
+    not t1, t1
+    and t0, t0, t1
+    sd t0, FRAME_SSTATUS(a0)
+    j 4f
+6:
+    la t0, backward_shadow_check
+    sd t0, FRAME_SEPC(a0)
+    li t0, 0x52000001
+    sd t0, FRAME_RA(a0)
 4:
 
     CLOBBER_KERNEL_REGISTERS

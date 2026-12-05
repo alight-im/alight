@@ -114,13 +114,15 @@ final class CallUser {
   /// `Channel.call` with a completion port: the status of the submission.
   func call(
     _ channel: UInt64, transaction: UInt64, body: [UInt8] = [], port: UInt64, key: UInt64,
-    deadline: UInt64 = .max, capacity: Int = 256, handles: Int = 4
+    deadline: UInt64 = .max, capacity: Int = 256, handles: Int = 4,
+    responseHandleShift: UInt64 = 0
   ) -> UInt64 {
     let count = storeRequest(transaction, body)
     let words: [UInt64] = [
       channel, Host.userBase + UInt64(Self.requestAt), UInt64(count), 0, 0,
       Host.userBase + UInt64(Self.responseAt), UInt64(capacity),
-      Host.userBase + UInt64(Self.responseNamesAt), UInt64(handles), deadline, port, key,
+      Host.userBase + UInt64(Self.responseNamesAt) + responseHandleShift,
+      UInt64(handles), deadline, port, key,
     ]
     return words.withUnsafeBufferPointer { context.callChannel(words: $0).status }
   }
@@ -128,13 +130,13 @@ final class CallUser {
   /// Submit a `Channel.call` record to this user's ring.
   func ringCall(
     _ channel: UInt64, transaction: UInt64, body: [UInt8] = [], key: UInt64,
-    deadline: UInt64 = .max, capacity: Int = 256
+    deadline: UInt64 = .max, capacity: Int = 256, responseHandleShift: UInt64 = 0
   ) {
     let count = storeRequest(transaction, body)
     let block: [UInt64] = [
       Host.userBase + UInt64(Self.requestAt), UInt64(count), 0, 0,
       Host.userBase + UInt64(Self.responseAt), UInt64(capacity),
-      Host.userBase + UInt64(Self.responseNamesAt), 4,
+      Host.userBase + UInt64(Self.responseNamesAt) + responseHandleShift, 4,
     ]
     for (index, word) in block.enumerated() {
       memory.storeBytes(of: word, toByteOffset: Self.blockAt + index * 8, as: UInt64.self)
@@ -597,6 +599,38 @@ final class AsyncCallTests: XCTestCase {
     done.sort { $0.key < $1.key }
     XCTAssertEqual(done.map(\.error), [0, 27])
     XCTAssertEqual(done.first?.result0, 25)
+  }
+
+  /// A nonempty response handle array is read as words. The system-call
+  /// form refuses a misaligned array before the request can be sent.
+  func testSystemCallRefusesAMisalignedResponseHandleArray() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+
+    let submitted = user.call(
+      a, transaction: 12, port: port, key: 8, handles: 1, responseHandleShift: 1)
+
+    XCTAssertEqual(submitted, status(1))
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+    XCTAssertNotEqual(user.ring.kernel.take(b).status, 0)
+    XCTAssertEqual(user.wait(port).status, timedOut)
+  }
+
+  /// The submission-ring form is the same operand contract: malformed input
+  /// is the record's refusal completion and nothing moves across the channel.
+  func testRingCallRefusesAMisalignedResponseHandleArray() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    user.ringCall(a, transaction: 13, key: 9, responseHandleShift: 1)
+
+    XCTAssertEqual(user.ring.enter(), 0)
+
+    XCTAssertEqual(user.ring.completions().map(\.error), [1])
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+    XCTAssertNotEqual(user.ring.kernel.take(b).status, 0)
   }
 
   /// The submission's own failures are the call's status, and take nothing.
