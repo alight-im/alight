@@ -12,16 +12,16 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
   func testAllocationAfterAnExtentAcrossAForkStaysAfterTheExtent() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 16)
-      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 3)!
-      XCTAssertTrue(committer.formatBlank())
+      var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 3)!
+      XCTAssertTrue(unsafe committer.formatBlank())
 
       // Generation 2: one ordinary record sector; its reference is the head
       // the later fork republishes.
       let preExtent = sectorBytes(41)
       XCTAssertTrue(committer.beginTransaction())
-      preExtent.withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+      preExtent.withUnsafeBytes { XCTAssertEqual(unsafe committer.appendSector($0), 2) }
       let forkHead = reference(to: preExtent, sector: 2)
-      XCTAssertTrue(committer.commit(head: forkHead))
+      XCTAssertTrue(unsafe committer.commit(head: forkHead))
       XCTAssertEqual(committer.anchor?.firstUnused, 3)
 
       // Generation 3: reserve a four-sector extent. Its sectors are committed
@@ -29,27 +29,27 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
       XCTAssertTrue(committer.beginTransaction())
       let lease = committer.reserveExtent(sectors: 4)!
       XCTAssertEqual(lease.first, 3)
-      XCTAssertTrue(committer.commit(head: forkHead))
+      XCTAssertTrue(unsafe committer.commit(head: forkHead))
       XCTAssertEqual(committer.anchor?.firstUnused, 7)
 
       // Generation 4: fork back to the pre-extent head. The anchor must keep
       // the high-water mark, because the extent's sectors can never become
       // ordinary allocation again regardless of what the head chain names.
       XCTAssertTrue(committer.beginTransaction())
-      XCTAssertTrue(committer.commit(head: forkHead))
+      XCTAssertTrue(unsafe committer.commit(head: forkHead))
       XCTAssertEqual(committer.anchor?.firstUnused, 7)
       XCTAssertEqual(committer.sectors.highWater, 7)
 
       // Generation 5: the first append after the fork is after the extent.
       XCTAssertTrue(committer.beginTransaction())
-      sectorBytes(42).withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 7) }
+      sectorBytes(42).withUnsafeBytes { XCTAssertEqual(unsafe committer.appendSector($0), 7) }
 
       // The extent lease of this same mount incarnation survives the fork:
       // forking never made its sectors available to any other allocation.
       sectorBytes(43).withUnsafeBytes { input in
-        XCTAssertTrue(committer.writeReservedSector(3, lease: lease, from: input))
-        XCTAssertTrue(committer.writeReservedSector(6, lease: lease, from: input))
-        XCTAssertFalse(committer.writeReservedSector(7, lease: lease, from: input))
+        XCTAssertTrue(unsafe committer.writeReservedSector(3, lease: lease, from: input))
+        XCTAssertTrue(unsafe committer.writeReservedSector(6, lease: lease, from: input))
+        XCTAssertFalse(unsafe committer.writeReservedSector(7, lease: lease, from: input))
       }
     }
   }
@@ -73,11 +73,11 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
     for cut in cuts {
       withScratch { scratch in
         let media = MemoryMedia(sectors: 16)
-        var format = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
-        XCTAssertTrue(format.formatBlank())
-        let power = TRFSJournalPowerCutMedia(base: media)
-        var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
-        XCTAssertEqual(committer.recover(), .selected(format.anchor!))
+        var format = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+        XCTAssertTrue(unsafe format.formatBlank())
+        let power = unsafe TRFSJournalPowerCutMedia(base: media)
+        var committer = unsafe TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
+        XCTAssertEqual(unsafe committer.recover(), .selected(format.anchor!))
         switch cut {
         case .beforeRecordWrite: power.cutBeforeWrite = 1
         case .afterRecordWrite: power.cutAfterWrite = 1
@@ -89,13 +89,13 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
 
         let record = sectorBytes(51)
         XCTAssertTrue(committer.beginTransaction())
-        record.withUnsafeBytes { _ = committer.appendSector($0) }
+        record.withUnsafeBytes { _ = unsafe committer.appendSector($0) }
         let lease = committer.reserveExtent(sectors: 3)
-        _ = committer.commit(head: reference(to: record, sector: 2))
+        _ = unsafe committer.commit(head: reference(to: record, sector: 2))
 
-        var recovered = TRFSJournalCommitter(
+        var recovered = unsafe TRFSJournalCommitter(
           media: media.reboot(), scratch: scratch, mount: 2)!
-        guard case .selected(let anchor) = recovered.recover() else {
+        guard case .selected(let anchor) = unsafe recovered.recover() else {
           return XCTFail("reservation cut \(cut) made the volume unmountable")
         }
         if cut == .afterDurable {
@@ -110,7 +110,7 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
           }
           // Allocation after recovery continues after the whole extent.
           XCTAssertTrue(recovered.beginTransaction())
-          sectorBytes(52).withUnsafeBytes { XCTAssertEqual(recovered.appendSector($0), 6) }
+          sectorBytes(52).withUnsafeBytes { XCTAssertEqual(unsafe recovered.appendSector($0), 6) }
         } else {
           // Every earlier cut is before publication: the reservation never
           // happened, its sectors are unreachable, and the next transaction
@@ -118,7 +118,7 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
           XCTAssertEqual(anchor.generation, 1, "cut \(cut) exposed part of the reservation")
           XCTAssertEqual(anchor.firstUnused, 2, "cut \(cut) exposed a partial high-water mark")
           XCTAssertTrue(recovered.beginTransaction())
-          sectorBytes(53).withUnsafeBytes { XCTAssertEqual(recovered.appendSector($0), 2) }
+          sectorBytes(53).withUnsafeBytes { XCTAssertEqual(unsafe recovered.appendSector($0), 2) }
           if let lease {
             XCTAssertFalse(recovered.sectors.admitsReservedWrite(3, lease: lease, mount: 1))
           }
@@ -136,20 +136,20 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
     for cutBeforeDurable in [true, false] {
       withScratch { scratch in
         let media = MemoryMedia(sectors: 8)
-        let power = TRFSJournalPowerCutMedia(base: media)
+        let power = unsafe TRFSJournalPowerCutMedia(base: media)
         if cutBeforeDurable {
           power.cutBeforeDurableWrite = 1
         } else {
           power.cutAfterDurableWrite = 1
         }
-        var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
-        let formatted = committer.formatBlank()
+        var committer = unsafe TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
+        let formatted = unsafe committer.formatBlank()
 
-        var recovered = TRFSJournalCommitter(
+        var recovered = unsafe TRFSJournalCommitter(
           media: media.reboot(), scratch: scratch, mount: 2)!
         if cutBeforeDurable {
           XCTAssertFalse(formatted)
-          XCTAssertEqual(recovered.recover(), .blank)
+          XCTAssertEqual(unsafe recovered.recover(), .blank)
           // Recovery of the blank outcome writes nothing and decides nothing:
           // autoformat is the caller's explicit choice, never recovery's.
           XCTAssertEqual(media.events.filter { $0.hasPrefix("write") || $0.hasPrefix("durable") },
@@ -160,7 +160,7 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
           // truthful: the caller learned of the format, and only the machine
           // was lost immediately afterwards.
           XCTAssertTrue(formatted)
-          guard case .selected(let anchor) = recovered.recover() else {
+          guard case .selected(let anchor) = unsafe recovered.recover() else {
             return XCTFail("completed format anchor did not recover")
           }
           XCTAssertEqual(anchor.generation, 1)
@@ -179,19 +179,19 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)
       media.durableWritesThenFails = true
-      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
-      XCTAssertFalse(committer.formatBlank())
+      var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertFalse(unsafe committer.formatBlank())
       XCTAssertTrue(committer.fenced)
       XCTAssertNil(committer.anchor)
       // The fenced writer cannot retry the format on this media instance:
       // its anchors are no longer certainly blank.
-      XCTAssertFalse(committer.formatBlank())
+      XCTAssertFalse(unsafe committer.formatBlank())
 
       // The anchor did reach media. A fresh mount recovers generation 1; the
       // uncertain writer's fence is exactly what prevents it from continuing
       // to append against a tail the anchor may already have published past.
-      var recovered = TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 2)!
-      guard case .selected(let anchor) = recovered.recover() else {
+      var recovered = unsafe TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 2)!
+      guard case .selected(let anchor) = unsafe recovered.recover() else {
         return XCTFail("uncertain format anchor did not recover")
       }
       XCTAssertEqual(anchor.generation, 1)
@@ -205,17 +205,17 @@ final class TRFSJournalForkAndFormatPowerCutTests: XCTestCase {
   func testPowerCutBetweenDiscardAndFirstAnchorLeavesBlankVolume() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)
-      let power = TRFSJournalPowerCutMedia(base: media)
-      var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
+      let power = unsafe TRFSJournalPowerCutMedia(base: media)
+      var committer = unsafe TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
       // Cut power after the discard but before the durable anchor write by
       // hand: the injector numbers operations, and discard is not one of
       // them, so the harness drives the interleaving directly.
       XCTAssertTrue(power.discard(2, count: 6))
       power.powerCut()
-      XCTAssertFalse(committer.formatBlank())
+      XCTAssertFalse(unsafe committer.formatBlank())
 
-      var recovered = TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 2)!
-      XCTAssertEqual(recovered.recover(), .blank)
+      var recovered = unsafe TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 2)!
+      XCTAssertEqual(unsafe recovered.recover(), .blank)
       XCTAssertTrue(media.stable.allSatisfy { $0.allSatisfy { $0 == 0 } })
     }
   }

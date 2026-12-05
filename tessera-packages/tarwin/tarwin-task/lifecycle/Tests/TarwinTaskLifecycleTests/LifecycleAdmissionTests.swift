@@ -209,8 +209,14 @@ private var pressureRecordCharge: UInt64 {
   UInt64(MemoryLayout<PressureProcessRecord>.stride + MemoryLayout<PressureVictimSlot>.stride)
 }
 
+private var taskProcessCharge: UInt64 {
+  UInt64(
+    MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+      + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+}
+
 private var processRegistrationCharge: UInt64 {
-  lifecycleRecordCharge + pressureRecordCharge
+  lifecycleRecordCharge + pressureRecordCharge + taskProcessCharge
 }
 
 private var memberRegistryCharge: UInt64 {

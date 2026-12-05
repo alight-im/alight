@@ -135,6 +135,11 @@ name: CI
 #   tree lost the file — and the dependents that compile against what the
 #   file exported — would go unbuilt. As deletion-plus-addition the same
 #   move dirties both sides of it.
+# - Typechanges stay in the validation diff: turning a source file or manifest
+#   into a symlink, a submodule or another object type is a source input to
+#   the package that contained it. Omitting `T` would let that replacement
+#   pass as no work although the compile input the package used to carry is
+#   gone.
 
 on:
   pull_request:
@@ -585,7 +590,10 @@ jobs:
             # go unbuilt although the removal can delete public API its
             # dependents compile against. As deletion-plus-addition the same
             # move dirties both sides, which is the fail-safe direction.
-            git diff --no-renames --name-only --diff-filter=ACMRD \
+            # Typechanges are package input too: replacing a source file or
+            # manifest with a symlink, submodule or another object type must
+            # dirty its owner rather than disappear from the validation range.
+            git diff --no-renames --name-only --diff-filter=ACMRTD \
               "$BEFORE" "$AFTER" > "$all"
             git diff --no-renames --name-only --diff-filter=D \
               "$BEFORE" "$AFTER" > "$deleted"

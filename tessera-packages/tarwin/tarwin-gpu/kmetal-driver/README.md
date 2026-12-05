@@ -162,6 +162,18 @@ and readback through ordinary memory would expose plaintext. Format density,
 compressed-block alignment and family tiling remain the family backend's
 validation. Commit and finish account for both the texture and the exact
 buffer range before memory can leave.
+Mipmap generation is recorded as one validated texture command over every
+slice and lower level of the texture. Encoding requires the same live context
+and render operation class, resolves the texture again, and requires both
+`blitSource` and `blitDestination` because each level is read to write the
+next one. A one-level texture records KMetal's exact no-op; a multisample
+texture with a mip chain is refused because sample resolution is not a
+generic scaled copy. The record freezes the exact dimensions, layer and mip
+counts, format, layout, compression token and usage. Filtering precision,
+format and compression support, and the device/host execution choice remain
+the family backend's execution concern. Texture-aware commit revalidates the
+frozen facts and holds the texture until exactly that batch finishes, so a
+closed texture's memory cannot leave while the device may still name it.
 `KMetalCommandBufferTests` runs the recorded blit commands through a memory
 executor keyed by GPU address and checks the bytes, the refusals and the
 drain, plus flat encode/commit/finish cost over thousands of retired
@@ -171,13 +183,16 @@ refusal of texture-unaware submission and exact capture evidence.
 `KMetalTextureBufferCopyTests` checks both copy directions, exact linear
 extent arithmetic, usage and access refusals, aliasing, protection
 boundaries, object lifetime drain and capture evidence.
+`KMetalMipmapGenerationTests` checks frozen texture evidence, usage and
+multisample refusals, the one-level no-op, drain-gated lifetime, exact
+capture evidence and flat lifecycle cost over thousands of retired batches.
 `KMetalComputeDispatchTests` checks exact direct and indirect
 dispatch geometry, frozen pipeline evidence, GPU-address resolution,
 pipeline-aware lifetime drain of both pipeline and indirect arguments
 memory, and flat dispatch cost. `KMetalIndirectDrawScaleBenchmarkTests`
 holds indirect-draw encode, commit and finish cost flat over thousands of
 retired batches. Run
-`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalMipmapGeneration|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
 
 ## Capture
 

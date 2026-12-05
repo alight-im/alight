@@ -130,6 +130,11 @@ public func socPanicRecordRegion<S: ByteSource>(_ tree: S) -> SoCPanicRecordDecl
 /// most a panic record may be (section 28.4 rule 2).
 public let uefiPanicRecordBytes: UInt64 = 1 << 20
 
+/// EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS, exactly. The
+/// region's address must survive a reset for the next boot loader to read,
+/// and must be unreachable after boot services end.
+let uefiPanicRecordVariableAttributes: UInt32 = 6
+
 /// The address a UEFI machine's panic record variable remembers, from one
 /// `GetVariable` result: nil unless the variable is exactly eight bytes,
 /// non-volatile and reachable only while boot services run (so nothing after
@@ -137,7 +142,8 @@ public let uefiPanicRecordBytes: UInt64 = 1 << 20
 public func rememberedPanicRecordBase(
   status: UInt, attributes: UInt32, size: UInt, value: UInt64
 ) -> UInt64? {
-  guard status == 0, attributes == 3, size == 8, value != 0, value & 4095 == 0,
+  guard status == 0, attributes == uefiPanicRecordVariableAttributes, size == 8, value != 0,
+    value & 4095 == 0,
     validExtent(value, length: uefiPanicRecordBytes)
   else { return nil }
   return value

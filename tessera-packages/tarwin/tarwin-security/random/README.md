@@ -31,8 +31,21 @@ seed. It returns the matching 128-bit generation in the two scalar results
 (zero only for physical hardware) after fault-checked copy-out. The public
 backend fills arbitrary buffers from private per-thread state; its coherent
 epoch reader is supplied by the platform. An output buffer may be used only
-after success. The provider does not install exception vectors, TLS or a
-shared page.
+after success. The provider does not install exception vectors or TLS.
+
+`RandomGenerationPageWriter` is the kernel end of the shared machine-
+generation page. It occupies one naturally aligned 4 KiB or 16 KiB page and
+publishes four atomic words — sequence, version and the generation's low and
+high identity words — read-only to every process. A restore invalidates the
+page before new entropy exists and publishes only when the replacement
+identity is known, so the entire uncertain interval reads as no generation.
+`RandomGenerationPageReader` is the bounded coherent reader used to test the
+contract and to implement user-side access. Publication and invalidation are
+fixed-size sequences of atomic word operations, and one read is bounded by
+the fixed retry count independent of generation value, publication history or
+process count. Neither installs the shared page in an address space; the
+platform owns allocation, pinning, mappings and the trusted restore
+transition.
 
 TarwinProcessKeys issues exactly one five-pair AArch64 PAC bank to a child
 with a pinned initial map before it runs. Reserve the child/root *before*

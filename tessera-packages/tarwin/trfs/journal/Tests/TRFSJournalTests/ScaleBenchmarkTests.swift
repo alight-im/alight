@@ -14,12 +14,12 @@ final class TRFSJournalScaleBenchmarkTests: XCTestCase {
 
     withScratch { scratch in
       let small = volume(sectors: 8, highWater: 4)
-      XCTAssertEqual(TRFSJournalAnchors.recover(media: small, scratch: scratch), .selected(
+      XCTAssertEqual(unsafe TRFSJournalAnchors.recover(media: small, scratch: scratch), .selected(
         TRFSJournalAnchor(
           generation: 1, firstUnused: 4, volumeSectors: 8,
           head: reference(to: sectorBytes(9), sector: 2))))
       let large = volume(sectors: 4096, highWater: 4000)
-      XCTAssertEqual(TRFSJournalAnchors.recover(media: large, scratch: scratch), .selected(
+      XCTAssertEqual(unsafe TRFSJournalAnchors.recover(media: large, scratch: scratch), .selected(
         TRFSJournalAnchor(
           generation: 1, firstUnused: 4000, volumeSectors: 4096,
           head: reference(to: sectorBytes(9), sector: 2))))
@@ -100,8 +100,8 @@ final class TRFSJournalScaleBenchmarkTests: XCTestCase {
       var readback = Array(repeating: UInt8(0), count: 4096)
 
       return withScratch { scratch in
-        var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
-        guard case .selected = committer.recover() else {
+        var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+        guard case .selected = unsafe committer.recover() else {
           XCTFail("sparse recovered volume fixture did not mount")
           return UInt64.max
         }
@@ -115,13 +115,13 @@ final class TRFSJournalScaleBenchmarkTests: XCTestCase {
           let slot = (iteration &* 65_537) % extent
           let sector = lease.first + slot
           written.withUnsafeBytes { input in
-            if !committer.writeReservedSector(sector, lease: lease, from: input) {
+            if unsafe committer.writeReservedSector(sector, lease: lease, from: input) == false {
               ioFailed = true
             }
           }
           if ioFailed { break }
           readback.withUnsafeMutableBytes { output in
-            if !committer.readReservedSector(sector, lease: lease, into: output) {
+            if unsafe committer.readReservedSector(sector, lease: lease, into: output) == false {
               ioFailed = true
             }
           }

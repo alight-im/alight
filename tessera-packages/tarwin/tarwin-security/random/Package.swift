@@ -14,7 +14,12 @@ let package = Package(
   ],
   targets: [
     .target(
-      name: "TarwinRandomCore", swiftSettings: [.enableExperimentalFeature("Volatile")]),
+      name: "TarwinRandomCore",
+      swiftSettings: [
+        .enableExperimentalFeature("Volatile"),
+        .enableExperimentalFeature("RawLayout"),
+        .unsafeFlags(["-enable-builtin-module"]),
+      ]),
     .target(
       name: "TarwinProcessKeys",
       dependencies: [

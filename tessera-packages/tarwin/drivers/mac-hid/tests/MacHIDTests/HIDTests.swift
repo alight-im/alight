@@ -187,6 +187,34 @@ final class HIDTests: XCTestCase {
     XCTAssertNotNil(ring.pop()); XCTAssertNotNil(ring.pop())
     withExtendedLifetime(driver) {}
   }
+  @MainActor func testMouseCancellationReleasesPressedButtons() throws {
+    let (host, endpoint) = LoopbackChannel.pair()
+    let ring = InputRing(capacity: 8)!
+    let driver = MacHIDDriver(channel: endpoint, ring: ring)
+    let translator = HIDEventTranslator(channel: host)
+    translator.setFocused(true)
+    let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+      location: NSPoint(x: 50, y: 50), modifierFlags: [], timestamp: 0, windowNumber: 0,
+      context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+    translator.translate(down, windowSize: CGSize(width: 100, height: 100), timestampNs: 10)
+    XCTAssertEqual(ring.pop()?.bytes[0], 1)
+    XCTAssertNotNil(ring.pop())
+
+    let cancel = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseCancelled,
+      location: NSPoint(x: 75, y: 25), modifierFlags: [], timestamp: 0, windowNumber: 0,
+      context: nil, eventNumber: 2, clickCount: 0, pressure: 0))
+    translator.translate(cancel, windowSize: CGSize(width: 100, height: 100), timestampNs: 11)
+    let release = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(release.deviceId, 2)
+    XCTAssertEqual(release.bytes[0], 0)
+    XCTAssertEqual(release.timestampNs, 11)
+    XCTAssertNotNil(ring.pop())
+
+    translator.translate(cancel, windowSize: CGSize(width: 100, height: 100), timestampNs: 12)
+    XCTAssertNil(ring.pop())
+    withExtendedLifetime(driver) {}
+  }
+
   func testReportKindsAndFractionalScroll() {
     let (host, endpoint) = LoopbackChannel.pair()
     let ring = InputRing(capacity: 16)!

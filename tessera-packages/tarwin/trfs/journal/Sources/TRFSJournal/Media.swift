@@ -4,8 +4,12 @@
 /// synchronous and completion includes terminal DMA retirement.
 public protocol TRFSJournalMedia {
   var sectors: UInt64 { get }
-  func readSector(_ sector: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool
-  func writeSector(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool
+  // Invariant: `bytes` addresses writable memory for its whole count and the
+  // callee does not retain it after returning.
+  @unsafe func readSector(_ sector: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool
+  // Invariant: `bytes` addresses readable memory for its whole count and the
+  // callee does not retain it after returning.
+  @unsafe func writeSector(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool
   /// Push every previously accepted write to stable storage. False is a
   /// terminal publication failure for the current writer, not a retryable
   /// cache hint.
@@ -14,15 +18,17 @@ public protocol TRFSJournalMedia {
   /// one forced-unit-access write where the device has it, otherwise a write
   /// followed by a flush. The publication anchor uses this operation only
   /// after the data and metadata it names have already been flushed.
-  func writeSectorDurable(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool
+  // Invariant: as `writeSector`.
+  @unsafe func writeSectorDurable(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool
   /// Advisory. The journal never discards a sector below the committed
   /// high-water mark; formatting uses this before the first anchor exists.
   @discardableResult func discard(_ first: UInt64, count: UInt64) -> Bool
 }
 
 extension TRFSJournalMedia {
-  public func writeSectorDurable(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    writeSector(sector, from: bytes) && flush()
+  // Invariant: as the `writeSector` requirement.
+  @unsafe public func writeSectorDurable(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    unsafe writeSector(sector, from: bytes) && flush()
   }
 
   @discardableResult

@@ -9,8 +9,8 @@ final class TRFSJournalWritebackAndRewriteTests: XCTestCase {
   func testMutationEpochDiesAcrossForkAndRemountEvenForTheSameHead() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)
-      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 11)!
-      XCTAssertTrue(committer.formatBlank())
+      var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 11)!
+      XCTAssertTrue(unsafe committer.formatBlank())
       guard let generationOne = committer.mutationEpoch else {
         return XCTFail("formatted volume had no mutation epoch")
       }
@@ -18,9 +18,9 @@ final class TRFSJournalWritebackAndRewriteTests: XCTestCase {
 
       let bytes = sectorBytes(111)
       XCTAssertTrue(committer.beginTransaction())
-      bytes.withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+      bytes.withUnsafeBytes { XCTAssertEqual(unsafe committer.appendSector($0), 2) }
       let head = reference(to: bytes, sector: 2)
-      XCTAssertTrue(committer.commit(head: head))
+      XCTAssertTrue(unsafe committer.commit(head: head))
       guard let generationTwo = committer.mutationEpoch else {
         return XCTFail("committed volume had no mutation epoch")
       }
@@ -30,13 +30,13 @@ final class TRFSJournalWritebackAndRewriteTests: XCTestCase {
       // A zero-append fork republishes the same head. Its digest is unchanged,
       // but generation 3 is a different writable-state epoch.
       XCTAssertTrue(committer.beginTransaction())
-      XCTAssertTrue(committer.commit(head: head))
+      XCTAssertTrue(unsafe committer.commit(head: head))
       XCTAssertEqual(committer.anchor?.generation, 3)
       XCTAssertFalse(committer.admitsMutationEpoch(generationTwo))
 
-      var remounted = TRFSJournalCommitter(
+      var remounted = unsafe TRFSJournalCommitter(
         media: media.reboot(), scratch: scratch, mount: 12)!
-      guard case .selected(let anchor) = remounted.recover() else {
+      guard case .selected(let anchor) = unsafe remounted.recover() else {
         return XCTFail("forked volume did not recover")
       }
       XCTAssertEqual(anchor.generation, 3)
@@ -54,13 +54,13 @@ final class TRFSJournalWritebackAndRewriteTests: XCTestCase {
       media.durableWritesThenFails = true
       media.stable[1] = encodedAnchor(
         TRFSJournalAnchor(generation: 1, firstUnused: 2, volumeSectors: 8, head: .empty))
-      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 13)!
-      XCTAssertEqual(committer.recover(), .selected(TRFSJournalAnchor(
+      var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 13)!
+      XCTAssertEqual(unsafe committer.recover(), .selected(TRFSJournalAnchor(
         generation: 1, firstUnused: 2, volumeSectors: 8, head: .empty)))
       let epoch = committer.mutationEpoch!
       XCTAssertTrue(committer.beginTransaction())
-      sectorBytes(112).withUnsafeBytes { XCTAssertNotNil(committer.appendSector($0)) }
-      XCTAssertFalse(committer.commit(head: reference(to: sectorBytes(112), sector: 2)))
+      sectorBytes(112).withUnsafeBytes { XCTAssertNotNil(unsafe committer.appendSector($0)) }
+      XCTAssertFalse(unsafe committer.commit(head: reference(to: sectorBytes(112), sector: 2)))
       XCTAssertTrue(committer.fenced)
       XCTAssertFalse(committer.admitsMutationEpoch(epoch))
     }
@@ -72,23 +72,23 @@ final class TRFSJournalWritebackAndRewriteTests: XCTestCase {
   func testTransactionRewriteIsInPlaceAndCannotReachCommittedOrFutureSectors() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)
-      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 14)!
-      XCTAssertTrue(committer.formatBlank())
+      var committer = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 14)!
+      XCTAssertTrue(unsafe committer.formatBlank())
       let original = sectorBytes(113)
       let revised = sectorBytes(114)
 
       XCTAssertTrue(committer.beginTransaction())
-      original.withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+      original.withUnsafeBytes { XCTAssertEqual(unsafe committer.appendSector($0), 2) }
       revised.withUnsafeBytes { input in
-        XCTAssertTrue(committer.rewriteTransactionSector(2, from: input))
-        XCTAssertFalse(committer.rewriteTransactionSector(3, from: input))
+        XCTAssertTrue(unsafe committer.rewriteTransactionSector(2, from: input))
+        XCTAssertFalse(unsafe committer.rewriteTransactionSector(3, from: input))
       }
-      XCTAssertTrue(committer.commit(head: reference(to: revised, sector: 2)))
+      XCTAssertTrue(unsafe committer.commit(head: reference(to: revised, sector: 2)))
       XCTAssertEqual(media.events.filter { $0 == "write:2" }.count, 2)
       XCTAssertEqual(media.stable[2], revised)
 
       revised.withUnsafeBytes { input in
-        XCTAssertFalse(committer.rewriteTransactionSector(2, from: input))
+        XCTAssertFalse(unsafe committer.rewriteTransactionSector(2, from: input))
       }
       XCTAssertEqual(committer.lastFailure, .transactionInactive)
     }
@@ -97,22 +97,22 @@ final class TRFSJournalWritebackAndRewriteTests: XCTestCase {
   func testUncertainRewriteAbandonsTheWholeTransactionBeforeTailReuse() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)
-      var format = TRFSJournalCommitter(media: media, scratch: scratch, mount: 15)!
-      XCTAssertTrue(format.formatBlank())
-      let power = TRFSJournalPowerCutMedia(base: media)
-      var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 15)!
-      XCTAssertEqual(committer.recover(), .selected(format.anchor!))
+      var format = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 15)!
+      XCTAssertTrue(unsafe format.formatBlank())
+      let power = unsafe TRFSJournalPowerCutMedia(base: media)
+      var committer = unsafe TRFSJournalCommitter(media: power, scratch: scratch, mount: 15)!
+      XCTAssertEqual(unsafe committer.recover(), .selected(format.anchor!))
 
       XCTAssertTrue(committer.beginTransaction())
-      sectorBytes(115).withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+      sectorBytes(115).withUnsafeBytes { XCTAssertEqual(unsafe committer.appendSector($0), 2) }
       power.failAfterWrite = 2
       sectorBytes(116).withUnsafeBytes { input in
-        XCTAssertFalse(committer.rewriteTransactionSector(2, from: input))
+        XCTAssertFalse(unsafe committer.rewriteTransactionSector(2, from: input))
       }
       XCTAssertFalse(committer.sectors.transactionActive)
 
       XCTAssertTrue(committer.beginTransaction())
-      sectorBytes(117).withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+      sectorBytes(117).withUnsafeBytes { XCTAssertEqual(unsafe committer.appendSector($0), 2) }
     }
   }
 }

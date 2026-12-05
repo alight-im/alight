@@ -399,6 +399,10 @@ final class OutputView: NSView {
     if !forward(event) { super.scrollWheel(with: event) }
   }
 
+  override func mouseCancelled(with event: NSEvent) {
+    if !forward(event) { super.mouseCancelled(with: event) }
+  }
+
   override func magnify(with event: NSEvent) {
     if !forward(event) { super.magnify(with: event) }
   }

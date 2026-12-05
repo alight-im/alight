@@ -111,6 +111,26 @@ final class InputBridgeTests: XCTestCase {
   }
 
   @MainActor
+  func testMouseCancelledReachesScanoutInputHandler() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let output = try XCTUnwrap(
+      MacDisplayOutput(id: 22, device: device, transport: InputTransportProbe()))
+    let view = try XCTUnwrap(output.makeView() as? OutputView)
+    var forwarded: NSEvent?
+    output.inputHandler = { input in forwarded = input.event }
+    defer {
+      output.inputHandler = nil
+      output.stop()
+    }
+
+    let event = try XCTUnwrap(NSEvent.mouseEvent(
+      with: .mouseCancelled, location: NSPoint(x: 12, y: 8), modifierFlags: [], timestamp: 0,
+      windowNumber: 0, context: nil, eventNumber: 3, clickCount: 0, pressure: 0))
+    view.mouseCancelled(with: event)
+    XCTAssertIdentical(forwarded, event)
+  }
+
+  @MainActor
   private func pump(timeout: TimeInterval, until condition: () -> Bool) -> Bool {
     let deadline = Date(timeIntervalSinceNow: timeout)
     let app = NSApplication.shared

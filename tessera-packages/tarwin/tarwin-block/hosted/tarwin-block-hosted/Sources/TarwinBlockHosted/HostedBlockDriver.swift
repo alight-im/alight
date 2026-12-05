@@ -46,9 +46,11 @@ public final class HostedBlockDriver: @unchecked Sendable {
     self.dma = dma
     limits = BlockLimits(
       capacity: device.blocks, blockBytes: UInt32(HostedBlockDevice.blockBytes),
-      maxVectors: maxVectors, flush: true, fua: true, discard: !device.readOnly,
+      maxVectors: maxVectors, flush: true, fua: true,
+      discard: !device.readOnly && device.zoneBlocks == 0,
       zero: !device.readOnly, readOnly: device.readOnly,
-      atomicUnit: device.readOnly ? 0 : device.atomicUnit)!
+      atomicUnit: device.readOnly ? 0 : device.atomicUnit,
+      zoneBlocks: device.zoneBlocks)!
   }
 
   public func serve(
@@ -64,27 +66,74 @@ public final class HostedBlockDriver: @unchecked Sendable {
     switch r.op {
     case .flush: return device.flush() ? .ok : .media
     case .discard: return device.discard(r.lba, count: r.blocks) ? .ok : .media
-    case .zero: return device.zero(r.lba, count: r.blocks) ? .ok : .media
+    case .zero:
+      var zonedWrite = false
+      if device.zoneBlocks != 0 {
+        switch device.zoneWriteIntent(lba: r.lba, count: r.blocks, requestID: r.id, epoch: r.epoch) {
+        case .unsupported: return .unsupported
+        case .duplicate:
+          switch verifyZonedZeroDuplicate(r) {
+          case .ok: return .ok
+          case .unsupported: return .unsupported
+          case .media: return .media
+          }
+        case .write: zonedWrite = true
+        }
+      }
+      guard device.zero(r.lba, count: r.blocks) else { return .media }
+      if zonedWrite,
+        !device.finishZoneWrite(lba: r.lba, count: r.blocks, requestID: r.id, epoch: r.epoch)
+      { return .media }
+      return .ok
+    case .zone:
+      switch device.zone(r.lba, count: r.blocks, action: r.payload.zone) {
+      case .ok: return .ok
+      case .unsupported: return .unsupported
+      case .media: return .media
+      }
     case .read, .write, .fua, .atomic:
       guard vectors.count == Int(r.payload.vectors), validVectors(r, vectors, map)
       else { return .unsupported }
+      var zonedWrite = false
+      if device.zoneBlocks != 0 && r.op != .read {
+        switch device.zoneWriteIntent(lba: r.lba, count: r.blocks, requestID: r.id, epoch: r.epoch) {
+        case .unsupported: return .unsupported
+        case .duplicate:
+          // Identity and end-of-pointer position are replay evidence only
+          // when the payload is byte-identical. Identical bytes are already
+          // the result the write asked for, while different bytes remain the
+          // random rewrite that zoned media must refuse.
+          switch verifyZonedDuplicate(r, vectors, map) {
+          case .ok:
+            // A forced-unit-access replay must repeat its durable barrier even
+            // though the data transfer itself is already complete; the lost
+            // completion may have happened before the original barrier.
+            return r.op != .fua || device.flush() ? .ok : .media
+          case .unsupported: return .unsupported
+          case .media: return .media
+          }
+        case .write: zonedWrite = true
+        }
+      }
+      let transferred: TransferResult
       if r.op == .atomic {
-        let transferred = transferAtomic(r, vectors, map)
-        if transferred == .ok { return .ok }
-        return transferred == .media ? .media : .unsupported
+        transferred = transferAtomic(r, vectors, map)
+      } else {
+        let blockBytes = UInt64(HostedBlockDevice.blockBytes)
+        var wholeBlocks = true
+        for vector in vectors {
+          wholeBlocks = wholeBlocks && UInt64(vector.bytes) % blockBytes == 0
+        }
+        transferred =
+          wholeBlocks
+          ? transferWholeBlocks(r, vectors, map) : transferSplitVectors(r, vectors, map)
       }
-      let blockBytes = UInt64(HostedBlockDevice.blockBytes)
-      var wholeBlocks = true
-      for vector in vectors {
-        wholeBlocks = wholeBlocks && UInt64(vector.bytes) % blockBytes == 0
-      }
-      let transferred =
-        wholeBlocks
-        ? transferWholeBlocks(r, vectors, map) : transferSplitVectors(r, vectors, map)
       guard transferred == .ok else { return transferred == .media ? .media : .unsupported }
+      if zonedWrite,
+        !device.finishZoneWrite(lba: r.lba, count: r.blocks, requestID: r.id, epoch: r.epoch)
+      { return .media }
       if r.op == .fua && !device.flush() { return .media }
       return .ok
-    default: return .unsupported
     }
   }
 
@@ -170,6 +219,81 @@ public final class HostedBlockDriver: @unchecked Sendable {
     }
     return limits.checkDisjointVectors(
       r, snapshot: vectors, scratch: scratch, validate: validate)
+  }
+
+  /// Verify the duplicate edge of a write-zeroes operation. Zero output is
+  /// deterministic, so the medium itself carries enough evidence: every
+  /// block of the range must still read as zero before the replay can be
+  /// acknowledged without moving the write pointer again.
+  private func verifyZonedZeroDuplicate(_ r: BlockRequest) -> TransferResult {
+    let blockBytes = HostedBlockDevice.blockBytes
+    let block = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 4096)
+    defer { block.deallocate() }
+    for index in 0..<Int(r.blocks) {
+      guard device.read(r.lba + UInt64(index), into: block) else { return .media }
+      if block.contains(where: { $0 != 0 }) { return .unsupported }
+    }
+    return .ok
+  }
+
+  /// Verify that a zoned end-of-write-pointer operation is the byte-exact
+  /// replay of the transfer already on the medium. This runs only on the
+  /// rare duplicate edge, never on the sequential fast path. The comparison
+  /// follows the logical vector order one image block at a time through two
+  /// bounded staging buffers, so split vectors and DMA-unit memory obey the
+  /// same byte order and access direction as the original transfer.
+  private func verifyZonedDuplicate(
+    _ r: BlockRequest, _ vectors: UnsafeBufferPointer<BlockDmaVector>, _ map: Map
+  ) -> TransferResult {
+    let blockBytes = HostedBlockDevice.blockBytes
+    let media = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 4096)
+    let client = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 4096)
+    defer {
+      media.deallocate()
+      client.deallocate()
+    }
+    guard media.baseAddress != nil, let clientBase = client.baseAddress
+    else { return .unsupported }
+    var vectorIndex = 0
+    var vectorOffset = 0
+    var current: UnsafeMutableRawBufferPointer?
+    for block in 0..<Int(r.blocks) {
+      let lba = r.lba + UInt64(block)
+      guard device.read(lba, into: media) else { return .media }
+      var done = 0
+      while done < blockBytes {
+        if vectorIndex < vectors.count, vectorOffset == Int(vectors[vectorIndex].bytes) {
+          vectorIndex += 1
+          vectorOffset = 0
+          current = nil
+        }
+        guard vectorIndex < vectors.count else { return .unsupported }
+        let vector = vectors[vectorIndex]
+        if dma == nil, current == nil {
+          guard let memory = map(vector.address, UInt64(vector.bytes), false),
+            memory.count == Int(vector.bytes)
+          else { return .unsupported }
+          current = memory
+        }
+        let amount = min(Int(vector.bytes) - vectorOffset, blockBytes - done)
+        if let dma {
+          let moved = dma.deviceRead(
+            vector.address + UInt64(vectorOffset),
+            UnsafeMutableRawBufferPointer(start: clientBase + done, count: amount))
+          guard moved == amount else { return .unsupported }
+        } else {
+          guard let memory = current, let memoryBase = memory.baseAddress else { return .unsupported }
+          UnsafeMutableRawBufferPointer(start: clientBase + done, count: amount)
+            .copyMemory(from: UnsafeRawBufferPointer(start: memoryBase + vectorOffset, count: amount))
+        }
+        vectorOffset += amount
+        done += amount
+      }
+      for index in 0..<blockBytes where media[index] != client[index] {
+        return .unsupported
+      }
+    }
+    return .ok
   }
 
   /// One atomic unit. The vectors are gathered in their logical order into

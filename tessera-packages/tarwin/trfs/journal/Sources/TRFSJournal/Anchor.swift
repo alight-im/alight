@@ -12,17 +12,19 @@ public struct TRFSJournalReference: Equatable {
   /// Make the reference that authenticates one complete plaintext sector.
   /// TRFS fixes SHA-256 as the reference digest; callers outside the journal
   /// must not have to duplicate the primitive to name the sector they append.
-  public init?(sector: UInt64, plaintext: UnsafeRawBufferPointer) {
-    guard plaintext.count == TRFSJournalAnchors.sectorBytes, plaintext.baseAddress != nil else {
+  // Invariant: `plaintext` addresses readable memory for its whole count.
+  @unsafe public init?(sector: UInt64, plaintext: UnsafeRawBufferPointer) {
+    guard plaintext.count == TRFSJournalAnchors.sectorBytes, unsafe plaintext.baseAddress != nil else {
       return nil
     }
     self.sector = sector
-    self.digest = TRFSJournalSHA256.hash(plaintext)
+    self.digest = unsafe TRFSJournalSHA256.hash(plaintext)
   }
 
-  init(_ bytes: UnsafeRawBufferPointer, at: Int) {
-    sector = bytes.journalWord(at)
-    digest = TRFSJournalDigest(UnsafeRawBufferPointer(rebasing: bytes[(at + 8)..<(at + 40)]))!
+  // Invariant: `at...at + 39` is inside readable memory `bytes` addresses.
+  @unsafe init(_ bytes: UnsafeRawBufferPointer, at: Int) {
+    sector = unsafe bytes.journalWord(at)
+    digest = unsafe TRFSJournalDigest(UnsafeRawBufferPointer(rebasing: bytes[(at + 8)..<(at + 40)]))!
   }
 
   public static var empty: Self {
@@ -31,9 +33,10 @@ public struct TRFSJournalReference: Equatable {
 
   public var isEmpty: Bool { self == .empty }
 
-  func encode(into bytes: UnsafeMutableRawBufferPointer, at: Int) {
-    bytes.journalPut(at, sector)
-    digest.encode(into: bytes, at: at + 8)
+  // Invariant: `at...at + 39` is inside writable memory `bytes` addresses.
+  @unsafe func encode(into bytes: UnsafeMutableRawBufferPointer, at: Int) {
+    unsafe bytes.journalPut(at, sector)
+    unsafe digest.encode(into: bytes, at: at + 8)
   }
 
   func valid(before end: UInt64) -> Bool {
@@ -95,27 +98,31 @@ public enum TRFSJournalAnchors {
   public static let sectorBytes = 4096
   static let magic: UInt64 = 0x0001_0000_5346_5254  // TRFS, version 1 at byte 6
 
-  public static func decode(
+  // Invariant: `sector` addresses readable memory for its whole count.
+  @unsafe public static func decode(
     _ sector: UnsafeRawBufferPointer, slot: UInt64, volumeSectors: UInt64
   ) -> TRFSJournalAnchorDecode {
     guard sector.count == sectorBytes, slot <= 1, volumeSectors >= 4 else { return .malformed }
     var blank = true
-    for i in 0..<sectorBytes where sector[i] != 0 {
+    // Invariant: the count guard above proves every index is inside the
+    // complete anchor sector.
+    for i in 0..<sectorBytes where unsafe sector[i] != 0 {
       blank = false
       break
     }
     if blank { return .blank }
-    guard TRFSJournalSHA256.hash(UnsafeRawBufferPointer(rebasing: sector[..<4064]))
-      == TRFSJournalDigest(UnsafeRawBufferPointer(rebasing: sector[4064..<4096]))!
-    else { return .torn }
+    let checksum = unsafe TRFSJournalSHA256.hash(UnsafeRawBufferPointer(rebasing: sector[..<4064]))
+    let storedChecksum = unsafe TRFSJournalDigest(
+      UnsafeRawBufferPointer(rebasing: sector[4064..<4096]))!
+    guard checksum == storedChecksum else { return .torn }
     let anchor = TRFSJournalAnchor(
-      generation: sector.journalWord(8),
-      firstUnused: sector.journalWord(16),
-      volumeSectors: sector.journalWord(24),
-      head: TRFSJournalReference(sector, at: 32))
-    guard sector.journalWord(0) == magic,
+      generation: unsafe sector.journalWord(8),
+      firstUnused: unsafe sector.journalWord(16),
+      volumeSectors: unsafe sector.journalWord(24),
+      head: unsafe TRFSJournalReference(sector, at: 32))
+    guard unsafe sector.journalWord(0) == magic,
       anchor.volumeSectors == volumeSectors,
-      zeros(sector, from: 72, before: 4064),
+      unsafe zeros(sector, from: 72, before: 4064),
       anchor.generation != 0,
       anchor.generation & 1 == slot,
       anchor.firstUnused >= 2,
@@ -129,7 +136,8 @@ public enum TRFSJournalAnchors {
   /// output buffer or anchor shape is outside the format; nothing is written
   /// in that case. Bytes 72...4063 are always zeroed before the checksum.
   @discardableResult
-  public static func encode(
+  // Invariant: `sector` addresses writable memory for its whole count.
+  @unsafe public static func encode(
     _ anchor: TRFSJournalAnchor, into sector: UnsafeMutableRawBufferPointer
   ) -> Bool {
     guard sector.count == sectorBytes,
@@ -139,13 +147,15 @@ public enum TRFSJournalAnchors {
       anchor.firstUnused <= anchor.volumeSectors,
       anchor.head.valid(before: anchor.firstUnused)
     else { return false }
-    for i in 0..<sectorBytes { sector[i] = 0 }
-    sector.journalPut(0, magic)
-    sector.journalPut(8, anchor.generation)
-    sector.journalPut(16, anchor.firstUnused)
-    sector.journalPut(24, anchor.volumeSectors)
-    anchor.head.encode(into: sector, at: 32)
-    TRFSJournalSHA256.hash(UnsafeRawBufferPointer(rebasing: sector[..<4064]))
+    // Invariant: the count guard above proves every index and fixed-format
+    // field offset is inside the complete anchor sector.
+    for i in 0..<sectorBytes { unsafe sector[i] = 0 }
+    unsafe sector.journalPut(0, magic)
+    unsafe sector.journalPut(8, anchor.generation)
+    unsafe sector.journalPut(16, anchor.firstUnused)
+    unsafe sector.journalPut(24, anchor.volumeSectors)
+    unsafe anchor.head.encode(into: sector, at: 32)
+    unsafe TRFSJournalSHA256.hash(UnsafeRawBufferPointer(rebasing: sector[..<4064]))
       .encode(into: sector, at: 4064)
     return true
   }
@@ -155,18 +165,20 @@ public enum TRFSJournalAnchors {
   /// valid malformed anchor is damage and fails the whole recovery. When both
   /// anchors are valid their high-water marks must move forward with
   /// generation: otherwise reusing the tail could overwrite a committed sector.
-  public static func recover<M: TRFSJournalMedia>(
+  // Invariant: `scratch` addresses writable memory for its whole count and
+  // remains private to this call while media operations use it.
+  @unsafe public static func recover<M: TRFSJournalMedia>(
     media: M,
     scratch: UnsafeMutableRawBufferPointer,
     verifyHead: (TRFSJournalReference) -> Bool = { _ in true }
   ) -> TRFSJournalRecovery {
-    guard scratch.count == sectorBytes, scratch.baseAddress != nil, media.sectors >= 4 else {
+    guard scratch.count == sectorBytes, unsafe scratch.baseAddress != nil, media.sectors >= 4 else {
       return .malformed
     }
     var selected: TRFSJournalAnchor?
     for slot in UInt64(0)...1 {
-      guard media.readSector(slot, into: scratch) else { return .mediaFailure }
-      switch decode(UnsafeRawBufferPointer(scratch), slot: slot, volumeSectors: media.sectors) {
+      guard unsafe media.readSector(slot, into: scratch) else { return .mediaFailure }
+      switch unsafe decode(UnsafeRawBufferPointer(scratch), slot: slot, volumeSectors: media.sectors) {
       case .blank, .torn:
         continue
       case .malformed:
@@ -186,8 +198,11 @@ public enum TRFSJournalAnchors {
     return .selected(anchor)
   }
 
-  static func zeros(_ bytes: UnsafeRawBufferPointer, from: Int, before: Int) -> Bool {
-    for i in from..<before where bytes[i] != 0 { return false }
+  // Invariant: `from..<before` is inside readable memory `bytes` addresses.
+  @unsafe static func zeros(_ bytes: UnsafeRawBufferPointer, from: Int, before: Int) -> Bool {
+    // Invariant: the caller's contract puts `from..<before` inside the
+    // buffer.
+    for i in from..<before where unsafe bytes[i] != 0 { return false }
     return true
   }
 }

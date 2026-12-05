@@ -33,9 +33,7 @@ public enum VirtioBlockStatus: UInt8, Error, Equatable, Sendable {
   case unsupported = 2
 }
 
-public enum VirtioBlockBackendError: Error, Equatable, Sendable {
-  case io
-  case unsupported
+private enum VirtioBlockBackendError: Error, Equatable, Sendable {
   case invalidRange
 }
 
@@ -70,26 +68,50 @@ public struct VirtioBlockLifetime: Equatable, Sendable {
   }
 }
 
-/// Synchronous storage behind a virtio block device. Methods throw `.io`
-/// when the backing store itself fails and `.unsupported` when the operation
-/// is not meaningful for it. All offsets and lengths are bytes, while the
-/// ranges visible to the guest remain in the protocol's 512-byte units.
+/// The answer of a backend operation with no data payload. `.wait` is
+/// definite pre-operation backpressure: the backend has neither consumed the
+/// request nor changed storage, so the device can retain and retry the exact
+/// same operation. Completion and failure answers are final operation
+/// outcomes; there is no partial-credit answer in this protocol surface. The
+/// virtio wire contract already makes segment results indeterminate after an
+/// I/O error, so a backend need not expose which internal steps it performed.
+public enum VirtioBlockOperationAnswer: Equatable, Sendable {
+  case completed
+  case wait
+  case ioError
+  case unsupported
+}
+
+/// The answer of a backend read. Data ownership moves from backend to device
+/// only in `.data`; `.wait` means the read never started.
+public enum VirtioBlockReadAnswer: Equatable, Sendable {
+  case data([UInt8])
+  case wait
+  case ioError
+  case unsupported
+}
+
+/// Storage behind a virtio block device. All offsets and lengths are bytes,
+/// while the ranges visible to the guest remain in the protocol's 512-byte
+/// units. Read, write, flush, discard, write-zeroes and secure-erase methods
+/// are atomic transfer attempts: `.wait` leaves every byte and all backing
+/// state untouched, while a non-wait answer is the operation's final answer.
 public protocol VirtioBlockBackend: Sendable {
-  func readBlocks(at byteOffset: UInt64, count: Int) throws -> [UInt8]
-  func writeBlocks(at byteOffset: UInt64, bytes: [UInt8]) throws
-  func flushBlocks() throws
-  func discardBlocks(_ ranges: [VirtioBlockRange]) throws
-  func writeZeroesBlocks(_ ranges: [VirtioBlockRange]) throws
-  func secureEraseBlocks(_ ranges: [VirtioBlockRange]) throws
+  func readBlocks(at byteOffset: UInt64, count: Int) -> VirtioBlockReadAnswer
+  func writeBlocks(at byteOffset: UInt64, bytes: [UInt8]) -> VirtioBlockOperationAnswer
+  func flushBlocks() -> VirtioBlockOperationAnswer
+  func discardBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer
+  func writeZeroesBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer
+  func secureEraseBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer
   func blockDeviceID() -> [UInt8]?
   func blockLifetime() -> VirtioBlockLifetime?
 }
 
 extension VirtioBlockBackend {
-  public func flushBlocks() throws { throw VirtioBlockBackendError.unsupported }
-  public func discardBlocks(_ ranges: [VirtioBlockRange]) throws { throw VirtioBlockBackendError.unsupported }
-  public func writeZeroesBlocks(_ ranges: [VirtioBlockRange]) throws { throw VirtioBlockBackendError.unsupported }
-  public func secureEraseBlocks(_ ranges: [VirtioBlockRange]) throws { throw VirtioBlockBackendError.unsupported }
+  public func flushBlocks() -> VirtioBlockOperationAnswer { .unsupported }
+  public func discardBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer { .unsupported }
+  public func writeZeroesBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer { .unsupported }
+  public func secureEraseBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer { .unsupported }
   public func blockDeviceID() -> [UInt8]? { nil }
   public func blockLifetime() -> VirtioBlockLifetime? { nil }
 }
@@ -175,9 +197,47 @@ public struct VirtioBlockConfiguration: Equatable, Sendable {
 public enum VirtioBlockDeviceError: Error, Equatable, Sendable {
   case requestHeaderTooShort
   case requestMissingStatusByte
-  case requestHasWritableDataAfterReadableData
   case invalidQueueIndex
-  case lengthDoesNotFitHost
+}
+
+/// What one request-queue service call did. `.waiting` means a validated
+/// chain head and its backend operation are retained inside the device behind
+/// definite pre-operation backpressure; no status or used element was
+/// published and the next call retries that request before consuming younger
+/// work on the same queue.
+public enum VirtioBlockQueueResult: Equatable, Sendable {
+  case idle
+  case waiting
+  case completed(interrupt: Bool)
+}
+
+/// The backend operation snapshot of one validated request. Snapshotting is
+/// ownership exactness: once the chain head has been accepted by the device,
+/// a retry cannot be changed by later guest memory writes or by a capacity
+/// change. Cancellation happens only at device reset, before the backend has
+/// started the operation.
+private enum VirtioBlockBackendOperation: Equatable, Sendable {
+  case read(byteOffset: UInt64, count: Int)
+  case write(byteOffset: UInt64, bytes: [UInt8])
+  case flush
+  case discard([VirtioBlockRange])
+  case writeZeroes([VirtioBlockRange])
+  case secureErase([VirtioBlockRange])
+}
+
+private struct RetainedBlockRequest: Equatable, Sendable {
+  var chain: VirtioDescriptorChain
+  var operation: VirtioBlockBackendOperation
+}
+
+private enum VirtioBlockExecutionAnswer: Equatable, Sendable {
+  case wait
+  case complete(status: VirtioBlockStatus, data: [UInt8])
+}
+
+private enum VirtioBlockRequestDecision: Equatable, Sendable {
+  case operation(VirtioBlockBackendOperation)
+  case complete(status: VirtioBlockStatus, data: [UInt8])
 }
 
 /// A backend-independent virtio block device (device ID 2). It implements
@@ -196,6 +256,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
   private let readOnly: Bool
   private let supportsSecureErase: Bool
   private let supportsLifetime: Bool
+  private var retainedRequests: [RetainedBlockRequest?]
 
   public init(
     configuration: VirtioBlockConfiguration,
@@ -227,6 +288,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     self.readOnly = readOnly
     self.supportsSecureErase = supportsSecureErase
     self.supportsLifetime = supportsLifetime
+    retainedRequests = [RetainedBlockRequest?](repeating: nil, count: Int(configuration.queueCount))
   }
 
   public var queueCount: Int {
@@ -240,6 +302,10 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     state.reset()
     for index in queues.indices { queues[index].reset() }
     writeback = configuration.initialWriteback
+    // Reset is the cancellation point of every retained request. `.wait`
+    // means the backend never started it, so forgetting the chain and its
+    // snapshotted operation cannot drop committed storage work.
+    for index in retainedRequests.indices { retainedRequests[index] = nil }
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {
@@ -348,62 +414,54 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     return .success(ranges)
   }
 
-  private static func backendStatus(_ operation: () throws -> Void) -> VirtioBlockStatus {
-    do {
-      try operation()
-      return .ok
-    } catch VirtioBlockBackendError.unsupported {
-      return .unsupported
-    } catch {
-      return .ioError
+  private static func operationExecution(
+    _ answer: VirtioBlockOperationAnswer
+  ) -> VirtioBlockExecutionAnswer {
+    switch answer {
+    case .completed: return .complete(status: .ok, data: [])
+    case .wait: return .wait
+    case .ioError: return .complete(status: .ioError, data: [])
+    case .unsupported: return .complete(status: .unsupported, data: [])
     }
   }
 
-  /// Write bytes into the logical writable stream of a chain at a stream
-  /// offset. This is the inverse of concatenating writable descriptors.
-  private func writeWritableStream(
-    _ bytes: [UInt8], at streamOffset: UInt64, chain: VirtioDescriptorChain,
-    memory: any VirtioMemory
-  ) throws {
-    var remainingOffset = streamOffset
-    var inputOffset = 0
-    for segment in chain.segments where segment.writable {
-      if remainingOffset >= segment.length {
-        remainingOffset -= segment.length
-        continue
+  private func executeBackend(
+    _ operation: VirtioBlockBackendOperation, backend: any VirtioBlockBackend
+  ) -> VirtioBlockExecutionAnswer {
+    switch operation {
+    case .read(let byteOffset, let count):
+      switch backend.readBlocks(at: byteOffset, count: count) {
+      case .data(let bytes):
+        guard bytes.count == count else { return .complete(status: .ioError, data: []) }
+        return .complete(status: .ok, data: bytes)
+      case .wait:
+        return .wait
+      case .ioError:
+        return .complete(status: .ioError, data: [])
+      case .unsupported:
+        return .complete(status: .unsupported, data: [])
       }
-      let available = segment.length - remainingOffset
-      guard available <= UInt64(Int.max), segment.length <= UInt64(Int.max) else {
-        throw VirtioBlockDeviceError.lengthDoesNotFitHost
-      }
-      let count = min(Int(available), bytes.count - inputOffset)
-      if count != 0 {
-        try memory.writeBytes(
-          at: segment.address + remainingOffset,
-          bytes: Array(bytes[inputOffset..<(inputOffset + count)]))
-        inputOffset += count
-        if inputOffset == bytes.count { return }
-      }
-      remainingOffset = 0
+    case .write(let byteOffset, let bytes):
+      return Self.operationExecution(backend.writeBlocks(at: byteOffset, bytes: bytes))
+    case .flush:
+      return Self.operationExecution(backend.flushBlocks())
+    case .discard(let ranges):
+      return Self.operationExecution(backend.discardBlocks(ranges))
+    case .writeZeroes(let ranges):
+      return Self.operationExecution(backend.writeZeroesBlocks(ranges))
+    case .secureErase(let ranges):
+      return Self.operationExecution(backend.secureEraseBlocks(ranges))
     }
   }
 
-  /// Service one request on a request queue. The completion status is written
-  /// to the final byte of the writable descriptor stream even when request
-  /// validation fails; the device then publishes the number of writable bytes
-  /// it actually wrote, as virtio requires for used lengths.
-  @discardableResult
-  public mutating func processOne(
-    queue queueIndex: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+  /// Validate one newly popped chain and snapshot the backend operation it
+  /// names. Outer framing failures are driver contract violations. Inner
+  /// request errors are ordinary block completions because the wire format
+  /// carries their status byte.
+  private func planRequest(
+    _ chain: VirtioDescriptorChain, memory: any VirtioMemory,
     backend: any VirtioBlockBackend
-  ) throws -> Bool? {
-    guard queueIndex >= 0 && queueIndex < queueCount else {
-      throw VirtioBlockDeviceError.invalidQueueIndex
-    }
-    guard let chain = try queues[queueIndex].pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
-
+  ) throws -> VirtioBlockRequestDecision {
     guard chain.writableBytes >= 1 else {
       throw VirtioBlockDeviceError.requestMissingStatusByte
     }
@@ -416,94 +474,58 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     let type = le32(readable[0..<4])
     let sector = le64(readable[8..<16])
     let data = Array(readable.dropFirst(16))
-    var status: VirtioBlockStatus = .unsupported
-    var bytesWritten: UInt64 = 0
-
-    func finishData(_ bytes: [UInt8]) throws {
-      try writeWritableStream(bytes, at: 0, chain: chain, memory: memory)
-      bytesWritten += UInt64(bytes.count)
-    }
 
     switch type {
     case VirtioBlockRequestType.input.rawValue:
       let length = dataWritableBytes
       guard data.isEmpty, length % 512 == 0,
         length <= UInt64(Int.max), rangeFits(sector: sector, byteLength: length)
-      else {
-        status = .ioError
-        break
-      }
-      do {
-        let bytes = try backend.readBlocks(
-          at: sector * 512, count: Int(length))
-        guard bytes.count == Int(length) else {
-          status = .ioError
-          break
-        }
-        try finishData(bytes)
-        status = .ok
-      } catch VirtioBlockBackendError.unsupported {
-        status = .unsupported
-      } catch {
-        status = .ioError
-      }
+      else { return .complete(status: .ioError, data: []) }
+      return .operation(.read(byteOffset: sector * 512, count: Int(length)))
 
     case VirtioBlockRequestType.output.rawValue:
       guard dataWritableBytes == 0, UInt64(data.count) % 512 == 0,
         rangeFits(sector: sector, byteLength: UInt64(data.count))
-      else {
-        status = .ioError
-        break
+      else { return .complete(status: .ioError, data: []) }
+      guard state.offeredFeatures & VirtioBlockFeature.readOnly == 0 else {
+        return .complete(status: .ioError, data: [])
       }
-      if state.offeredFeatures & VirtioBlockFeature.readOnly != 0 {
-        status = .ioError
-        break
-      }
-      status = Self.backendStatus {
-        try backend.writeBlocks(at: sector * 512, bytes: data)
-      }
+      return .operation(.write(byteOffset: sector * 512, bytes: data))
 
     case VirtioBlockRequestType.flush.rawValue:
       guard sector == 0, data.isEmpty, dataWritableBytes == 0 else {
-        status = .ioError
-        break
+        return .complete(status: .ioError, data: [])
       }
       guard state.acceptedFeatures & VirtioBlockFeature.flush != 0 else {
-        status = .unsupported
-        break
+        return .complete(status: .unsupported, data: [])
       }
-      status = Self.backendStatus { try backend.flushBlocks() }
+      return .operation(.flush)
 
     case VirtioBlockRequestType.getID.rawValue:
       guard data.isEmpty, dataWritableBytes == 20 else {
-        status = .ioError
-        break
+        return .complete(status: .ioError, data: [])
       }
       var id = [UInt8](repeating: 0, count: 20)
       if let source = backend.blockDeviceID() {
         for index in 0..<min(20, source.count) { id[index] = source[index] }
       }
-      try finishData(id)
-      status = .ok
+      return .complete(status: .ok, data: id)
 
     case VirtioBlockRequestType.getLifetime.rawValue:
       guard supportsLifetime, state.acceptedFeatures & VirtioBlockFeature.lifetime != 0 else {
-        status = .unsupported
-        break
+        return .complete(status: .unsupported, data: [])
       }
       guard data.isEmpty, dataWritableBytes == 6 else {
-        status = .ioError
-        break
+        return .complete(status: .ioError, data: [])
       }
       guard let lifetime = backend.blockLifetime() else {
-        status = .ioError
-        break
+        return .complete(status: .ioError, data: [])
       }
-      try finishData(
-        bytesLE16(lifetime.preEOLInfo)
+      return .complete(
+        status: .ok,
+        data: bytesLE16(lifetime.preEOLInfo)
           + bytesLE16(lifetime.deviceLifetimeEstimateTypeA)
           + bytesLE16(lifetime.deviceLifetimeEstimateTypeB))
-      status = .ok
 
     case VirtioBlockRequestType.discard.rawValue,
       VirtioBlockRequestType.writeZeroes.rawValue,
@@ -533,47 +555,113 @@ public struct VirtioBlockDevice: Equatable, Sendable {
       }
 
       guard supported, state.acceptedFeatures & feature != 0 else {
-        status = .unsupported
-        break
+        return .complete(status: .unsupported, data: [])
       }
       guard dataWritableBytes == 0, !data.isEmpty else {
-        status = .ioError
-        break
+        return .complete(status: .ioError, data: [])
       }
-      if state.offeredFeatures & VirtioBlockFeature.readOnly != 0 {
-        status = .ioError
-        break
+      guard state.offeredFeatures & VirtioBlockFeature.readOnly == 0 else {
+        return .complete(status: .ioError, data: [])
       }
       switch parseRanges(
         data, maximumSegments: maximumSegments, maximumSectors: maximumSectors,
         allowUnmap: isWriteZeroes)
       {
       case .failure(let failure):
-        status = failure
+        return .complete(status: failure, data: [])
       case .success(let ranges):
-        if isDiscard {
-          status = Self.backendStatus { try backend.discardBlocks(ranges) }
-        } else if isWriteZeroes {
-          status = Self.backendStatus { try backend.writeZeroesBlocks(ranges) }
-        } else {
-          status = Self.backendStatus { try backend.secureEraseBlocks(ranges) }
-        }
+        if isDiscard { return .operation(.discard(ranges)) }
+        if isWriteZeroes { return .operation(.writeZeroes(ranges)) }
+        return .operation(.secureErase(ranges))
       }
 
     default:
       // This includes every zoned request type while VIRTIO_BLK_F_ZONED is
       // not negotiated, as well as request numbers outside virtio 1.3.
-      status = .unsupported
+      return .complete(status: .unsupported, data: [])
     }
+  }
 
-    // The status byte is the final byte of the device-writable stream. It is
-    // written even for malformed requests that had the correct outer framing.
-    try writeWritableStream(
-      [status.rawValue], at: dataWritableBytes, chain: chain, memory: memory)
+  /// Publish one completed request. Data occupies the front of the writable
+  /// stream and the status byte is its final byte; the used length is exactly
+  /// the bytes this device wrote.
+  private mutating func completeRequest(
+    _ chain: VirtioDescriptorChain, status: VirtioBlockStatus, data: [UInt8],
+    queue queueIndex: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> VirtioBlockQueueResult {
+    var bytesWritten: UInt64 = 0
+    if !data.isEmpty {
+      try writeWritableBytes(data, at: 0, into: chain, memory: memory)
+      bytesWritten += UInt64(data.count)
+    }
+    let dataWritableBytes = chain.writableBytes - 1
+    try writeWritableBytes(
+      [status.rawValue], at: dataWritableBytes, into: chain, memory: memory)
     bytesWritten += 1
-    return try queues[queueIndex].complete(
+    let interrupt = try queues[queueIndex].complete(
       chain, bytesWritten: bytesWritten, layout: layout,
       memory: memory, features: state.acceptedFeatures)
+    return .completed(interrupt: interrupt)
+  }
+
+  private func brokenQueue(_ queue: SplitVirtqueue) -> SplitVirtqueue {
+    SplitVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      nextUsedIndex: queue.nextUsedIndex, broken: true)
+  }
+
+  /// Service one request on a request queue. Backend `.wait` is definite
+  /// pre-operation backpressure: the validated chain and its operation
+  /// snapshot remain device-owned, nothing is written to guest memory, no
+  /// used element is published and the same queue cannot reorder a younger
+  /// request ahead of it. Device reset is the cancellation point.
+  ///
+  /// A malformed outer chain or memory/protocol failure breaks that queue
+  /// until reset rather than letting the bytes be reinterpreted as later
+  /// input. Well-formed requests whose contents are invalid still complete
+  /// normally with VIRTIO_BLK_S_IOERR or VIRTIO_BLK_S_UNSUPP.
+  @discardableResult
+  public mutating func processOne(
+    queue queueIndex: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioBlockBackend
+  ) throws -> VirtioBlockQueueResult {
+    guard queueIndex >= 0 && queueIndex < queueCount else {
+      throw VirtioBlockDeviceError.invalidQueueIndex
+    }
+    do {
+      let request: RetainedBlockRequest
+      if let retained = retainedRequests[queueIndex] {
+        request = retained
+      } else {
+        guard let chain = try queues[queueIndex].pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        switch try planRequest(chain, memory: memory, backend: backend) {
+        case .complete(let status, let data):
+          return try completeRequest(
+            chain, status: status, data: data, queue: queueIndex,
+            layout: layout, memory: memory)
+        case .operation(let operation):
+          request = RetainedBlockRequest(chain: chain, operation: operation)
+        }
+      }
+
+      switch executeBackend(request.operation, backend: backend) {
+      case .wait:
+        retainedRequests[queueIndex] = request
+        return .waiting
+      case .complete(let status, let data):
+        retainedRequests[queueIndex] = nil
+        return try completeRequest(
+          request.chain, status: status, data: data, queue: queueIndex,
+          layout: layout, memory: memory)
+      }
+    } catch {
+      retainedRequests[queueIndex] = nil
+      let queue = queues[queueIndex]
+      if !queue.broken { queues[queueIndex] = brokenQueue(queue) }
+      throw error
+    }
   }
 }
 
@@ -609,32 +697,46 @@ public final class InMemoryBlockBackend: VirtioBlockBackend, @unchecked Sendable
     return start..<(start + count)
   }
 
-  public func readBlocks(at byteOffset: UInt64, count: Int) throws -> [UInt8] {
-    Array(storage[try checkedRange(at: byteOffset, count: count)])
+  public func readBlocks(at byteOffset: UInt64, count: Int) -> VirtioBlockReadAnswer {
+    do { return .data(Array(storage[try checkedRange(at: byteOffset, count: count)])) }
+    catch { return .ioError }
   }
 
-  public func writeBlocks(at byteOffset: UInt64, bytes: [UInt8]) throws {
-    let range = try checkedRange(at: byteOffset, count: bytes.count)
-    storage.replaceSubrange(range, with: bytes)
+  public func writeBlocks(at byteOffset: UInt64, bytes: [UInt8]) -> VirtioBlockOperationAnswer {
+    do {
+      let range = try checkedRange(at: byteOffset, count: bytes.count)
+      storage.replaceSubrange(range, with: bytes)
+      return .completed
+    } catch { return .ioError }
   }
 
-  public func flushBlocks() throws {
+  public func flushBlocks() -> VirtioBlockOperationAnswer {
     flushCount += 1
+    return .completed
   }
 
-  public func discardBlocks(_ ranges: [VirtioBlockRange]) throws {
-    discardLog += ranges
-    for range in ranges { try zero(range) }
+  public func discardBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer {
+    do {
+      for range in ranges { try zero(range) }
+      discardLog += ranges
+      return .completed
+    } catch { return .ioError }
   }
 
-  public func writeZeroesBlocks(_ ranges: [VirtioBlockRange]) throws {
-    writeZeroesLog += ranges
-    for range in ranges { try zero(range) }
+  public func writeZeroesBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer {
+    do {
+      for range in ranges { try zero(range) }
+      writeZeroesLog += ranges
+      return .completed
+    } catch { return .ioError }
   }
 
-  public func secureEraseBlocks(_ ranges: [VirtioBlockRange]) throws {
-    secureEraseLog += ranges
-    for range in ranges { try zero(range) }
+  public func secureEraseBlocks(_ ranges: [VirtioBlockRange]) -> VirtioBlockOperationAnswer {
+    do {
+      for range in ranges { try zero(range) }
+      secureEraseLog += ranges
+      return .completed
+    } catch { return .ioError }
   }
 
   private func zero(_ range: VirtioBlockRange) throws {
