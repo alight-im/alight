@@ -509,7 +509,10 @@ context that touches channels or ports:
 `KernelRingPortContext.callChannel(words:)` is `Channel.call` with a
 completion port; `KernelChannelCalls` is the provider of the system call,
 sending a call without a port to `BlockingChannelCalls`. A `channelCall`
-record of a submission ring is the same call.
+record of a submission ring is the same call. In a large-message composition
+both forms prepare an eligible request's copy-on-write capture before the
+transaction, port and channel commit locks; the commit consumes that one
+prepared token, and a request refused before the commit releases it unused.
 
 What ends a call is found under a pair's lock, where the caller's memory
 cannot be written. It is parked on the call's port as work (the port reads

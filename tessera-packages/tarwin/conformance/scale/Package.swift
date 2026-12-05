@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 // Tarwin §34 massive-scale conformance: the section 32 populations sustained
@@ -7,6 +7,7 @@ import PackageDescription
 // once, exercised through the production kernel primitives on the host.
 let package = Package(
   name: "TarwinScaleConformance",
+  platforms: [.macOS(.v26)],
   dependencies: [
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-ipc"),

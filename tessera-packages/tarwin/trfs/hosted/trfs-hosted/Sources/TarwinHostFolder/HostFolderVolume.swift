@@ -29,9 +29,9 @@ private func linuxRenameat2(
 private func linuxFallocate(_ fd: Int32, _ mode: Int32, _ offset: Int, _ length: Int) -> Int32
 #endif
 #if os(macOS)
-// renameatxnp with RENAME_EXCL (4) or RENAME_SWAP (2): the exchange and
+// renameatx_np with RENAME_EXCL (4) or RENAME_SWAP (2): the exchange and
 // no-replace modes of the A.5 rename on the Mac's file system.
-@_silgen_name("renameatxnp")
+@_silgen_name("renameatx_np")
 private func macRenameatxnp(
   _ oldfd: Int32, _ old: UnsafePointer<CChar>, _ newfd: Int32, _ new: UnsafePointer<CChar>,
   _ flags: UInt32
@@ -61,6 +61,14 @@ public final class HostFolderVolume: @unchecked Sendable {
     var next: UInt64 = 2
   }
   private let table = Mutex(Table())
+  /// The outside-change watcher, created on the first watch request. Once
+  /// creation has failed the volume does not try again: a server that has
+  /// nothing outside the kernel's mediation to report answers `unsupported`
+  /// once and is never asked again.
+  private enum WatchState {
+    case untried, unavailable, watching(HostFolderWatcher)
+  }
+  private let watchState = Mutex(WatchState.untried)
 
   public convenience init?(path: String, readOnly: Bool = false) {
     let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
@@ -135,6 +143,42 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
     }
   }
+
+  // MARK: outside-change watching (ST-078)
+
+  /// The watcher for this volume, creating it on first use. Nil where the
+  /// host cannot watch the granted folder: the watch request then answers
+  /// `unsupported` once, exactly what the wire contract reserves for a
+  /// server with nothing outside the kernel's mediation to report.
+  private func watcher() -> HostFolderWatcher? {
+    watchState.withLock { state in
+      switch state {
+      case .untried:
+        if let created = HostFolderWatcher(rootFD: rootFD) {
+          state = .watching(created)
+        } else {
+          state = .unavailable
+        }
+      case .unavailable, .watching: break
+      }
+      if case .watching(let watcher) = state { return watcher }
+      return nil
+    }
+  }
+
+  /// The read end of the watcher's wakeup pipe, or nil where outside
+  /// changes are not watched. The driving process polls it beside the
+  /// ring's wait and steps the server when bytes are read; correctness
+  /// never depends on it.
+  public var watchWakeupFD: Int32? { watcher()?.wakeupFD }
+
+  /// True when the volume can report outside changes at all.
+  public var canWatch: Bool { watcher() != nil }
+
+  /// Take the coalesced outside-change state: true exactly once per batch
+  /// of changes since the last take. False also where the host cannot
+  /// watch the folder.
+  func takeWatchEvents() -> Bool { watcher()?.takeEvents() ?? false }
 
   // MARK: confined access
 

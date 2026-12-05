@@ -552,4 +552,110 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
         + "\(large) ns beside 4096")
     XCTAssertLessThan(large, small * 6)
   }
+
+  /// Populate resident nonvolatile objects, then discard one indexed volatile
+  /// object. Setup is outside the timed region; the batch must cost the victim
+  /// object's own pages, never a scan of unrelated nonvolatile object history.
+  private func measureVolatilePurgeBatch(nonvolatilePopulation: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      let objectCount = nonvolatilePopulation + 1
+      var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
+      var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount)
+      var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: objectCount)
+      var memoryIndex = MemoryObjectSpaceIndex()
+      let backingMemory = UnsafeMutableRawPointer.allocate(
+        byteCount: objectCount * 4096, alignment: 4096)
+      defer { backingMemory.deallocate() }
+      var elapsed: UInt64?
+      var discardedPages: UInt64 = 0
+      objectSlots.withUnsafeMutableBufferPointer { objects in
+        entrySlots.withUnsafeMutableBufferPointer { entries in
+          pageSlots.withUnsafeMutableBufferPointer { pages in
+            let bytes = UnsafeMutableRawBufferPointer(
+              start: backingMemory, count: objectCount * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pages, bytes: bytes,
+              index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+            else {
+              XCTFail("object space")
+              return
+            }
+            for index in 0..<nonvolatilePopulation {
+              guard let object = space.create(kind: .anonymous, pages: 1)
+              else {
+                XCTFail("nonvolatile object creation")
+                return
+              }
+              var byte = UInt8(index & 0xff)
+              guard withUnsafeBytes(of: &byte, { space.write(object, offset: 0, from: $0) })
+              else {
+                XCTFail("nonvolatile object write")
+                return
+              }
+            }
+            guard let victim = space.create(kind: .anonymous, pages: 1)
+            else {
+              XCTFail("volatile object creation")
+              return
+            }
+            var byte = UInt8(0xa5)
+            guard withUnsafeBytes(of: &byte, { space.write(victim, offset: 0, from: $0) }),
+              space.markPurgeable(victim, volatile: true) == true
+            else {
+              XCTFail("volatile object setup")
+              return
+            }
+
+            var compressedBytes = [UInt8](repeating: 0, count: 4096)
+            var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 64)
+            var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+            var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 4)
+            compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+              compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+                directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+                  swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+                    guard var pool = CompressedSegment(
+                      identity: 9950 + UInt64(nonvolatilePopulation), storage: poolStorage,
+                      slots: compressedSlotBuffer)
+                    else {
+                      XCTFail("compressed pool")
+                      return
+                    }
+                    var directory = CompressedPoolDirectory(records: directoryBuffer)
+                    guard let poolSegment = directory.register(capacity: 4096)
+                    else {
+                      XCTFail("pool registration")
+                      return
+                    }
+                    var ledger = SwapLedger(slots: swapSlotBuffer)
+                    let start = Self.nanoseconds()
+                    let report = executeVolatilePurgeBatch(
+                      space: space, pages: 1, pool: &pool, poolSegment: poolSegment,
+                      directory: &directory, ledger: &ledger, unpinFilePage: nil
+                    ) { _, _ in true }
+                    elapsed = Self.nanoseconds() - start
+                    discardedPages = report.pagesDiscarded
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, discardedPages == 1 else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testVolatilePurgeBatchCostDoesNotGrowWithUnrelatedNonvolatileMemory() {
+    _ = measureVolatilePurgeBatch(nonvolatilePopulation: 100)
+    let small = measureVolatilePurgeBatch(nonvolatilePopulation: 100)
+    let large = measureVolatilePurgeBatch(nonvolatilePopulation: 400)
+    print(
+      "volatile purge batch: \(small) ns beside 100 nonvolatile objects, "
+        + "\(large) ns beside 400")
+    XCTAssertLessThan(large, small * 6)
+  }
 }

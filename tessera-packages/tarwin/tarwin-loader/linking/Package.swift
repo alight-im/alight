@@ -8,7 +8,7 @@ import PackageDescription
 // code-signing integrations.
 let package = Package(
   name: "TarwinLoaderLinking",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinLoaderLinking", targets: ["TarwinLoaderLinking"])],
   dependencies: [.package(path: "..")],
   targets: [

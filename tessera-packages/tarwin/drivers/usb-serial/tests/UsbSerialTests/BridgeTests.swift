@@ -344,6 +344,59 @@ final class BridgeTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testPL2303HXN() throws {
+    let rig = try BridgeRig(SimulatedPL2303())
+    XCTAssertTrue(rig.function.reportsSignals)
+    try exercise(
+      rig, rates: common + [100, 5_000_000, 12_000_000],
+      framings: [
+        coding(9600, 7, .even), coding(9600, 8, .odd, .two),
+        coding(9600, 5, .none, .onePointFive), coding(9600, 6, .mark), coding(9600, 8, .space),
+      ])
+    XCTAssertEqual(try rig.set(coding(12_000_001), tag: 2000), .unsupported)
+    assertLine(rig.chip, is: coding(19_200))
+
+    rig.chip.setInputs(.init(dataSetReady: true, carrier: true))
+    XCTAssertTrue(try rig.run { rig.client.signals.count == 1 })
+    XCTAssertEqual(rig.client.signals, [[.dataSetReady, .carrierDetect]])
+    rig.chip.setInputs(.init(dataSetReady: true, ring: true, carrier: true))
+    XCTAssertTrue(try rig.run { rig.client.signals.count == 2 })
+    XCTAssertEqual(rig.client.signals[1], [.dataSetReady, .carrierDetect, .ringIndicator])
+    rig.chip.lineErrors = 0x04 | 0x20 | 0x40
+    XCTAssertTrue(try rig.run { rig.client.signals.count == 3 })
+    XCTAssertEqual(
+      rig.client.signals[2],
+      [.dataSetReady, .carrierDetect, .breakReceived, .parityError, .overrun])
+    rig.assertClean()
+  }
+
+  func testEveryPL2303ReleaseComesUpOnItsOwnClocking() throws {
+    let releases: [(SimulatedPL2303Release, rates: [UInt32])] = [
+      (.h, [110, 300, 9600, 115_200, 921_600, 1_000_000]),
+      (.hx, [110, 300, 9600, 115_200, 1_000_000, 3_000_000, 6_000_000]),
+      (.hxd, [110, 300, 9600, 115_200, 1_000_000, 6_000_000, 12_000_000]),
+      (.tb, [110, 300, 9600, 115_200, 1_000_000, 6_000_000, 12_000_000]),
+    ]
+    for (release, rates) in releases {
+      let rig = try BridgeRig(
+        SimulatedPL2303(release: release, splitStatusEndpoint: release == .h))
+      try rig.start()
+      XCTAssertEqual(rig.driver.state, .running, "\(release)")
+      var tag: UInt32 = 1
+      for rate in rates {
+        XCTAssertEqual(try rig.set(coding(rate), tag: tag), .done, "\(release) at \(rate)")
+        assertLine(rig.chip, is: coding(rate))
+        tag += 1
+      }
+      if release == .h {
+        rig.chip.setInputs(.init(dataSetReady: true))
+        XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+        XCTAssertEqual(rig.client.signals, [[.dataSetReady]])
+      }
+      rig.assertClean()
+    }
+  }
+
   func testAChipThatRefusesItsBringUpIsGivenUp() throws {
     let rig = try BridgeRig(SimulatedCP210x())
     rig.chip.tamper = { _ in .stall }
@@ -427,6 +480,7 @@ final class BridgeTests: XCTestCase {
       ("FTDI", { SimulatedFTDI() }, nil), ("FT232H", { SimulatedFTDI(highSpeed: true) }, nil),
       ("CH340", { SimulatedCH340() }, nil), ("CP210x", { SimulatedCP210x() }, 0),
       ("CP2105 second port", { SimulatedCP210x(ports: 2) }, 1),
+      ("PL2303", { SimulatedPL2303() }, nil),
     ]
     for (name, make, node) in makers {
       let bench = try Bench(chip: make(), interface: node)

@@ -5,7 +5,7 @@ import PackageDescription
 // memory safety (decision EX-131).
 // Keep the ABI-only package usable by handlers that do not need OS atomics.
 let package = Package(
-  name: "TarwinProviders", platforms: [.macOS(.v15)],
+  name: "TarwinProviders", platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinObjectCalls", targets: ["TarwinObjectCalls"]),
     .library(name: "TarwinSyncCalls", targets: ["TarwinSyncCalls"]),

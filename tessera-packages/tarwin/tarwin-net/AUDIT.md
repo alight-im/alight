@@ -491,6 +491,10 @@ keyed in owner-supplied storage, NET-085) and `Pings` (`PingTracker`: the
 outstanding ping echo requests chained in emission order with their keyed
 sequence index, and the bounded ring of completed outcomes that overwrites
 its oldest undrained entry only when the owner stops draining, NET-104).
+`TcpConnection`'s receive half is the first connection member on slab
+storage (`TcpReceiveSlab`: `TcpReassembly` over memory fixed at creation,
+reformed in place when the handshake answers scaling and base; the hosted
+array-owning window remains a test bridge, NET-105).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

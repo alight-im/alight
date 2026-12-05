@@ -1,4 +1,5 @@
 import TarwinBlockWire
+import TarwinIPC
 
 /// Serves the Tarwin block driver protocol against a hosted disk image.
 /// tarwind gives it each request and the private snapshot of its DMA vector
@@ -54,6 +55,59 @@ public final class HostedBlockDriver: @unchecked Sendable {
       return .ok
     default: return .unsupported
     }
+  }
+
+  /// Decode one wire request record, snapshot its vector list once and serve
+  /// exactly that snapshot. Nil means the record itself was malformed: it has
+  /// no trusted request identity to answer. A valid request whose vector list
+  /// cannot be read, or whose elements violate the wire shape, receives an
+  /// unsupported completion rather than partial media access.
+  public func serveRecord(
+    _ record: borrowing RingRecord, epoch: UInt64, queue: UInt32, map: Map
+  ) -> BlockCompletion? {
+    guard let request = BlockRequest(record: record, epoch: epoch, queue: queue) else { return nil }
+    let unsupported = BlockCompletion(
+      id: request.id, epoch: request.epoch, queue: request.queue, status: .unsupported)
+    // Bound the vector count by registration before allocating or copying the
+    // list snapshot; the complete validation in `serve` then rechecks shape.
+    guard limits.supports(request) else { return unsupported }
+    switch request.op {
+    case .read, .write, .fua:
+      guard let vectors = snapshotVectors(of: request, map: map) else { return unsupported }
+      return vectors.withUnsafeBufferPointer { serve(request, vectors: $0, map: map) }
+    default:
+      return serve(
+        request, vectors: UnsafeBufferPointer<BlockDmaVector>(start: nil, count: 0), map: map)
+    }
+  }
+
+  /// Copy the pinned vector list before inspecting it. The list is shared
+  /// memory, so every field comes from this one private copy; in particular
+  /// the reserved u32 of every element must be zero before the logical
+  /// vectors can be trusted by the grant validation below.
+  private func snapshotVectors(
+    of request: BlockRequest, map: Map
+  ) -> [BlockDmaVector]? {
+    let listBytes64 = UInt64(request.payload.vectors) * 16
+    guard listBytes64 <= UInt64(Int.max) else { return nil }
+    let listBytes = Int(listBytes64)
+    guard let memory = map(request.payload.list, listBytes64, false), memory.count == listBytes
+    else { return nil }
+    let wire = Array(UnsafeRawBufferPointer(memory))
+    var vectors: [BlockDmaVector] = []
+    vectors.reserveCapacity(Int(request.payload.vectors))
+    for index in 0..<Int(request.payload.vectors) {
+      let at = index * 16
+      var address: UInt64 = 0
+      for byte in 0..<8 { address |= UInt64(wire[at + byte]) << UInt64(byte * 8) }
+      var bytes: UInt32 = 0
+      for byte in 0..<4 { bytes |= UInt32(wire[at + 8 + byte]) << UInt32(byte * 8) }
+      var reserved: UInt32 = 0
+      for byte in 0..<4 { reserved |= UInt32(wire[at + 12 + byte]) << UInt32(byte * 8) }
+      guard reserved == 0 else { return nil }
+      vectors.append(BlockDmaVector(address: address, bytes: bytes))
+    }
+    return vectors
   }
 
   /// The exact grant validation of the wire contract. `map` is the host

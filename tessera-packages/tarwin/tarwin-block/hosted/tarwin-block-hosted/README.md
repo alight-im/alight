@@ -1,7 +1,7 @@
 # Hosted block device (H4)
 
 Tessera.app storage for Tarwin running in macOS user space (TarwinHosted.md
-HS-011, section 12 piece H4). Regular Swift, Darwin only.
+HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
 
 - `HostedBlockDevice`: one sparse disk image under
   `~/Library/Application Support/Tessera/Disks/`, 4096-byte blocks.
@@ -16,8 +16,17 @@ HS-011, section 12 piece H4). Regular Swift, Darwin only.
   directions and pairwise-disjoint vectors before DMA-copying. Vector
   boundaries may split image blocks: block-aligned requests use direct I/O,
   while split requests preserve the vector list's byte order through one-block
-  staging. A refused range fails the request. Flushing read-only media is a
-  successful no-op because no write can be outstanding.
+  staging. `serveRecord` is the wire boundary: it decodes one A.4 record,
+  snapshots and validates the vector elements (reserved words included) once,
+  and only then touches data. A malformed record has no trusted identity and
+  returns no completion. A refused range fails the request. Flushing
+  read-only media is a successful no-op because no write can be outstanding.
+- `HostedBlockService`: one synchronous worker behind a request/completion
+  ring pair. It pops at most one request, serves it and publishes exactly one
+  completion. If the completion ring is full after the media operation, the
+  completion is retained and retried before another request is popped, so
+  backpressure neither drops nor duplicates a terminal reply. Wake obligations
+  for the request producer and completion consumer are returned separately.
 
 The package lives one level down (`hosted/tarwin-block-hosted/`) so its
 SwiftPM identity does not clash with the other `hosted/` packages.

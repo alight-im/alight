@@ -221,4 +221,55 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(fault.register, 1)
     XCTAssertFalse(fault.isPermission)
   }
+
+  func testWritebackBackingFailureWritesNoControlSlot() {
+    // IPA 0x1000 is backed by host page 0x4000, but host memory ends in the
+    // middle of that page. The writeback must prove the whole page before
+    // changing even its first slot.
+    let memory = FlatMemory(size: 0x4100)
+    var stage2 = FlatStage2()
+    stage2.map(intermediate: 0x1000, host: 0x4000, length: 0x1000)
+    var innerState = TVISAGuestState()
+    innerState.pc = 0x2000
+    innerState.executed = 1
+    var control = NestedControlState(architecture: .x64VMX, state: innerState)
+    control.exitCause = NestedExitCause.hypercall
+    guard let page = NestedRegisterPage(baseIntermediateAddress: 0x1000, pageBytes: 4096) else {
+      XCTFail("the fixed test page is valid")
+      return
+    }
+
+    let fault = control.store(page: page, stage2: stage2, memory: memory)
+
+    XCTAssertEqual(fault, .memoryMissing(0x4100))
+    XCTAssertEqual(memory.readWord(0x4000 + NestedRegisterLayout.formatControl * 8), 0)
+    XCTAssertEqual(memory.readWord(0x4000 + NestedRegisterLayout.programCounter * 8), 0)
+    XCTAssertEqual(memory.readWord(0x4000 + NestedRegisterLayout.executed * 8), 0)
+  }
+
+  func testWritebackStoreFailureRollsBackEveryControlSlot() {
+    let (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+    let failingHost = UInt64(0x1000 + NestedRegisterLayout.exitInstructionRegister * 8)
+    memory.failingStores.insert(failingHost)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    guard case .writebackFailure(.memoryMissing(let host), exit: .hypercall(3)) = result else {
+      XCTFail("expected writeback memory failure, got \(result)")
+      return
+    }
+    XCTAssertEqual(host, failingHost)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4000)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), 0)
+  }
 }

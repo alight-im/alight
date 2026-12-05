@@ -18,19 +18,30 @@ typealias SnapshotRingPorts = KernelRingPortContext<
   Host.Machine, Channels, Memory, KernelRetirement<Host.Machine>, HostSnapshotTransfers
 >
 
-private func snapshotRingEnter(
-  _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0
-) -> PortEnterCalls<SnapshotRingPorts> {
+func snapshotRingPorts(
+  _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int,
+  routing: KernelCallRouting? = nil
+) -> SnapshotRingPorts {
   var channels = Channels(
     calls: host.context(process, thread: thread, objectWait: true),
     channels: UnsafePointer(host.channels), transfers: ChannelWriteNoPageTransfers())
-  let context = SnapshotRingPorts(
+  channels.routing = routing
+  var context = SnapshotRingPorts(
     ports: Ports(
       calls: host.context(process, thread: thread, objectWait: true),
       ports: UnsafePointer(host.ports), polling: host.polling.map { UnsafePointer($0) }),
     space: channels, memory: Memory(host: host), lifecycle: channels.retirement(),
     transfers: HostSnapshotTransfers(host: host))
-  return PortEnterCalls(context: context)
+  if let routing { context.join(routing) }
+  return context
+}
+
+func snapshotRingEnter(
+  _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0,
+  routing: KernelCallRouting? = nil
+) -> PortEnterCalls<SnapshotRingPorts> {
+  PortEnterCalls(
+    context: snapshotRingPorts(host, process, thread: thread, routing: routing))
 }
 
 /// One completion as the process reads it from its completion ring.

@@ -1,7 +1,8 @@
 import XCTest
-import TarwinLoaderMemory
+@testable import TarwinLoaderMemory
 import TarwinLoader
 import TarwinMM
+import TarwinSecurity
 
 private struct OwnershipMachine: ImageMemoryMachine {
   mutating func readImagePage(
@@ -234,5 +235,125 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
     _ = mapping.detach()
     _ = cache.release(first)
     _ = cache.release(second)
+  }
+
+  // A process token names one attachment generation, not only a slot. When a
+  // detached cache element is reserved by a later load of the same instance,
+  // the older token must not map or detach that newer attachment.
+  func testAReusedCachedAttachmentRejectsAStaleProcessToken() throws {
+    let segment = try codeSegment()
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let nodes = UnsafeMutableBufferPointer<ImageSharingCacheNode>.allocate(capacity: 1)
+    nodes.initialize(repeating: ImageSharingCacheNode())
+    let codes = UnsafeMutableBufferPointer<ImageCodeState>.allocate(capacity: 1)
+    codes.initialize(repeating: ImageCodeState())
+    let datas = UnsafeMutableBufferPointer<ImageDataState>.allocate(capacity: 1)
+    datas.initialize(repeating: ImageDataState())
+    let records = UnsafeMutableBufferPointer<ImageInstanceRecord>.allocate(capacity: 1)
+    records.initialize(repeating: ImageInstanceRecord())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 3)
+    attachments.initialize(repeating: ImageAttachment())
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    frame.initialize(repeating: 0)
+    defer {
+      frame.deallocate()
+      attachments.deallocate()
+      records.deallocate()
+      datas.deallocate()
+      codes.deallocate()
+      nodes.deallocate()
+    }
+    guard
+      let madeCache = ImageInstanceCache(
+        nodes: nodes, codes: codes, datas: datas, records: records, attachments: attachments)
+    else {
+      XCTFail("the cache fixture refused its storage")
+      return
+    }
+    var cache = madeCache
+    func hold() throws -> ImageInstanceHold {
+      let train = try XCTUnwrap(LoaderTrainVersion(year: 26, month: 11, week: 1))
+      guard case .held(let hold) = cache.acquire(segment, runningTrain: train) else {
+        XCTFail("the cache fixture refused an instance")
+        throw CancellationError()
+      }
+      return hold
+    }
+
+    let oldHold = try hold()
+    let survivingHold = try hold()
+    let slot = try XCTUnwrap(oldHold.storage.reservedAttachment)
+    _ = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: oldHold.storage.code,
+      attachments: oldHold.storage.attachments, reserved: slot))
+    let oldSerial = attachments[slot].reservation
+    var oldMapping = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: oldHold.storage.code,
+      attachments: oldHold.storage.attachments, attachment: slot, frame: frame,
+      attachmentSerial: oldSerial, machine: OwnershipMachine()))
+    _ = oldMapping.detach()
+    _ = cache.release(oldHold)
+
+    let reusedHold = try hold()
+    XCTAssertEqual(reusedHold.storage.reservedAttachment, Optional(slot))
+    _ = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: reusedHold.storage.code,
+      attachments: reusedHold.storage.attachments, reserved: slot))
+    let reusedSerial = attachments[slot].reservation
+    XCTAssertNotEqual(reusedSerial, oldSerial)
+    let reference = CodeSigningReference(slot: 0, generation: 0)
+    let stale = ImageProcessInstance(
+      image: reference, attachment: slot, attachmentSerial: oldSerial)
+    let current = ImageProcessInstance(
+      image: reference, attachment: slot, attachmentSerial: reusedSerial)
+    XCTAssertNil(ImageInstanceMapping(
+      of: stale, code: segment, objects: UnsafePointer(world.objects),
+      storage: reusedHold.storage, frame: frame, machine: OwnershipMachine()))
+    var currentMapping = try XCTUnwrap(ImageInstanceMapping(
+      of: current, code: segment, objects: UnsafePointer(world.objects),
+      storage: reusedHold.storage, frame: frame, machine: OwnershipMachine()))
+
+    _ = currentMapping.detach()
+    _ = cache.release(reusedHold)
+    _ = cache.release(survivingHold)
+  }
+
+  // An instance-owned table has no cache serials. It still gives each reuse
+  // of an attachment a fresh serial, so the same stale-token confusion is
+  // closed outside the cache composition too.
+  func testAReusedInstanceOwnedAttachmentRejectsAStaleSerial() throws {
+    let segment = try codeSegment()
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let state = UnsafeMutablePointer<ImageCodeState>.allocate(capacity: 1)
+    state.initialize(to: ImageCodeState())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 1)
+    attachments.initialize(repeating: ImageAttachment())
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    frame.initialize(repeating: 0)
+    defer {
+      frame.deallocate()
+      attachments.deallocate()
+      state.deallocate()
+    }
+
+    let firstSlot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: state, attachments: attachments))
+    let firstSerial = attachments[firstSlot].reservation
+    _ = ImageInstanceAttachments.release(firstSlot, state: state, attachments: attachments)
+    let slot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: state, attachments: attachments))
+    let serial = attachments[slot].reservation
+    XCTAssertNotEqual(serial, firstSerial)
+    XCTAssertNil(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: slot, frame: frame,
+      attachmentSerial: firstSerial, machine: OwnershipMachine()))
+    var mapping = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: slot, frame: frame,
+      attachmentSerial: serial, machine: OwnershipMachine()))
+    _ = mapping.detach()
   }
 }

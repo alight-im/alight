@@ -274,13 +274,15 @@ extension KernelRingPortContext {
 
   // MARK: Taking a call on
 
-  /// Take an asynchronous call on (Tarwin §16.4 rule 2). The request is
-  /// captured before any lock; then, under the caller's table lock and the
-  /// pair's, the transaction is reserved, the completion reserved on the
-  /// port and paired with it, and only then the request sent, so that no
-  /// reply can arrive for a call the kernel does not know. Zero when the
-  /// call was taken on (a request the channel then refused is the call's
-  /// error completion), otherwise the error of the submission.
+  /// Take an asynchronous call on (Tarwin §16.4 rule 2). A large request's
+  /// sleeping copy-on-write capture is prepared before any lock, exactly as
+  /// for a ring write; ordinary request input and handles are captured before
+  /// any lock. Then, under the caller's table lock and the pair's, the
+  /// transaction is reserved, the completion reserved on the port and paired
+  /// with it, and only then the request sent, so that no reply can arrive for
+  /// a call the kernel does not know. Zero when the call was taken on (a
+  /// request the channel then refused is the call's error completion),
+  /// otherwise the error of the submission.
   // Invariant: The captured buffers are the memory owner's for its body;
   // the routing's spaces and the object space are pinned storage; headers
   // come from names the locked table holds.
@@ -319,6 +321,11 @@ extension KernelRingPortContext {
         unsafe calls.readWords(from: address, into: raw.bindMemory(to: UInt64.self))
       }
       guard read else { return 1 }
+      // The capture itself may revoke translations or copy fallback bytes
+      // inside the memory manager. Prepare it now, before the channel,
+      // handle-table and port locks below; the queue commit consumes the
+      // prepared token without sleeping in that critical section.
+      transfers.prepareChannelCapture(address: address, byteCount: Int(length))
     }
     let captured = unsafe memory.withCaptured(names: names, bytes: copyOnWrite ? nil : byteSpan) {
       handles, data -> CallResult in
@@ -495,6 +502,7 @@ extension KernelRingPortContext {
       if code == 0, result.status != 0 { code = UInt32(truncatingIfNeeded: result.status) }
       return CallResult()
     }
+    if copyOnWrite { transfers.finishChannelCapture() }
     if captured == nil { return 1 }
     return code
   }

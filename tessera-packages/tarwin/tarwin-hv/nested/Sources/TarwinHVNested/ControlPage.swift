@@ -292,17 +292,46 @@ public struct NestedControlState: Equatable, Sendable {
     return .success(controlState)
   }
 
-  /// Writes the complete state back. The page is one aligned guest page, so
-  /// permission or presence is uniform across every slot; a failure therefore
-  /// happens before the first architectural write on the serialized vCPU lane.
+  /// Writes the complete state back. Every slot is translated and its backing
+  /// word proven before the first store; if a backing store nevertheless
+  /// fails, slots already written are restored before the failure is reported.
+  /// The serialized-vCPU rule makes that rollback invisible outside the run:
+  /// a failed writeback leaves the register page exactly as it was, never a
+  /// mixture of two inner-CPU states.
   public func store<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
     page: NestedRegisterPage, stage2: S, memory: M
   ) -> NestedFault? {
     guard page.slotCount >= NestedRegisterLayout.usedSlots else { return .limit }
+    var hosts = InlineArray<51, UInt64>(repeating: 0)
+    var values = InlineArray<51, UInt64>(repeating: 0)
+    var oldValues = InlineArray<51, UInt64>(repeating: 0)
     for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
       guard let value = encoded(slot: UInt64(slot)) else { return .invalidState }
-      if let fault = page.store(slot: UInt64(slot), value: value, stage2: stage2, memory: memory) {
-        return fault
+      let intermediate = page.baseIntermediateAddress + UInt64(slot) * 8
+      let host: UInt64
+      switch nestedHostWord(
+        intermediateAddress: intermediate, operation: .write, stage2: stage2, memory: memory)
+      {
+      case .failure(let fault): return fault
+      case .success(let translated): host = translated.host
+      }
+      guard let old = memory.load64(host) else { return .memoryMissing(host) }
+      hosts[slot] = host
+      values[slot] = value
+      oldValues[slot] = old
+    }
+
+    for slot in 0..<Int(NestedRegisterLayout.usedSlots) {
+      guard memory.store64(hosts[slot], values[slot]) else {
+        for written in 0..<slot {
+          // This restore cannot fail in memory that honors the serialized
+          // lane: each of these words just accepted a write through the same
+          // backing. If the primitive does fail there is no second fault the
+          // caller could act on; the vCPU is already quarantined by the
+          // writeback failure returned here.
+          _ = memory.store64(hosts[written], oldValues[written])
+        }
+        return .memoryMissing(hosts[slot])
       }
     }
     return nil

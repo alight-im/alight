@@ -96,8 +96,13 @@ final class HostFolderTests: XCTestCase {
     let invalid: [UInt8] = [0xff, 0x80]
     let full = Array(dir.utf8) + Array("/docs/".utf8) + invalid
     let fd = withPathBytes(full) { open($0, O_WRONLY | O_CREAT | O_EXCL, 0o644) }
-    XCTAssertGreaterThanOrEqual(fd, 0)
-    if fd >= 0 { close(fd) }
+    if fd < 0 {
+      // The byte-exactness premise needs a host that stores invalid UTF-8
+      // names; a host file system that refuses them at creation can never
+      // show one to the server, so there is nothing to test here.
+      throw XCTSkip("the host file system refuses invalid UTF-8 names")
+    }
+    close(fd)
     let docs = try XCTUnwrap(lookup(1, "docs"))
     XCTAssertEqual(call(.lookup, docs, input: invalid, out: 8).0, .ok)
 

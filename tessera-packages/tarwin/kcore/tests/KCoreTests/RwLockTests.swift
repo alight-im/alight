@@ -165,9 +165,10 @@ private final class ConditionRwLockBackend: KernelRwLockBackend, @unchecked Send
   private var exclusiveAcquisitions = 0
   private var sharedReleases = 0
   private var exclusiveReleases = 0
-  private var activeReaders = 0
-  private var writerActive = false
+  private var criticalReaders = 0
+  private var criticalWriter = false
   private var overlapViolations = 0
+  private var criticalEntries: [Bool] = []
 
   private func locked<R>(_ body: () -> R) -> R {
     tableLock.lock()
@@ -221,12 +222,9 @@ private final class ConditionRwLockBackend: KernelRwLockBackend, @unchecked Send
     locked {
       if shared {
         sharedAcquisitions += 1
-        activeReaders += 1
       } else {
         exclusiveAcquisitions += 1
-        writerActive = true
       }
-      if writerActive, activeReaders != 0 { overlapViolations += 1 }
     }
   }
 
@@ -234,10 +232,35 @@ private final class ConditionRwLockBackend: KernelRwLockBackend, @unchecked Send
     locked {
       if shared {
         sharedReleases += 1
-        activeReaders -= 1
       } else {
         exclusiveReleases += 1
-        writerActive = false
+      }
+    }
+  }
+
+  /// Enter the ownership interval the lock is expected to exclude. This is
+  /// deliberately separate from priority-inheritance registration: release
+  /// registration is conservative and may overlap the next owner, while the
+  /// state word must never let two incompatible critical intervals overlap.
+  func enterCritical(shared: Bool) {
+    locked {
+      if shared {
+        if criticalWriter { overlapViolations += 1 }
+        criticalReaders += 1
+      } else {
+        if criticalWriter || criticalReaders != 0 { overlapViolations += 1 }
+        criticalWriter = true
+      }
+      criticalEntries.append(shared)
+    }
+  }
+
+  func leaveCritical(shared: Bool) {
+    locked {
+      if shared {
+        criticalReaders -= 1
+      } else {
+        criticalWriter = false
       }
     }
   }
@@ -276,10 +299,12 @@ private final class ConditionRwLockBackend: KernelRwLockBackend, @unchecked Send
 
   func timeoutCount() -> Int { locked { timeouts } }
   func overlapCount() -> Int { locked { overlapViolations } }
+  func criticalEntryOrder() -> [Bool] { locked { criticalEntries } }
+
   func pairing() -> (shared: Bool, exclusive: Bool) {
     locked {
-      (shared: sharedAcquisitions == sharedReleases && activeReaders == 0,
-        exclusive: exclusiveAcquisitions == exclusiveReleases && !writerActive)
+      (shared: sharedAcquisitions == sharedReleases,
+        exclusive: exclusiveAcquisitions == exclusiveReleases)
     }
   }
 }
@@ -345,6 +370,37 @@ private func joinAll(_ threads: [Thread]) {
   #expect(pairing.shared)
 }
 
+@Test func kernelRwLockQueuedWriterExcludesNewReadersUntilItRuns() {
+  let backend = ConditionRwLockBackend()
+  let box = RwLockBox(backend: backend)
+  func lockShared() -> Bool { box.lock.lockShared() }
+  #expect(lockShared())
+
+  let writer = Thread {
+    guard box.lock.lockExclusive() else { return }
+    backend.enterCritical(shared: false)
+    backend.leaveCritical(shared: false)
+    box.lock.unlockExclusive()
+  }
+  writer.start()
+  #expect(backend.waitForQueued(1, timeout: 5))
+
+  let reader = Thread {
+    guard box.lock.lockShared() else { return }
+    backend.enterCritical(shared: true)
+    backend.leaveCritical(shared: true)
+    box.lock.unlockShared()
+  }
+  reader.start()
+  #expect(backend.waitForQueued(2, timeout: 5))
+
+  box.lock.unlockShared()
+  joinAll([writer, reader])
+
+  #expect(backend.timeoutCount() == 0)
+  #expect(backend.criticalEntryOrder() == [false, true])
+}
+
 @Test func kernelRwLockChurnNeverOverlapsSharedAndExclusiveOwnership() {
   let backend = ConditionRwLockBackend()
   let box = RwLockBox(backend: backend)
@@ -357,9 +413,13 @@ private func joinAll(_ threads: [Thread]) {
       for _ in 0..<iterations {
         if writer {
           guard box.lock.lockExclusive() else { continue }
+          backend.enterCritical(shared: false)
+          backend.leaveCritical(shared: false)
           box.lock.unlockExclusive()
         } else {
           guard box.lock.lockShared() else { continue }
+          backend.enterCritical(shared: true)
+          backend.leaveCritical(shared: true)
           box.lock.unlockShared()
         }
       }

@@ -1419,6 +1419,13 @@ tarwin_rv64_wfi:
 tarwin_rv64_pause:
     .word 0x0100000f              /* Zihintpause: pause */
     ret
+/* Local written-instruction synchronization. The caller has already made
+   the byte-range proof; FENCE.I is intentionally the whole hart operation
+   the architecture defines rather than an invented cache-line operation. */
+.globl tarwin_rv64_fence_i
+tarwin_rv64_fence_i:
+    fence.i
+    ret
 .globl tarwin_rv64_write_stimecmp
 tarwin_rv64_write_stimecmp:
     csrw stimecmp, a0
@@ -1591,6 +1598,30 @@ tarwin_sbi_spec_version:
     mv a0, a1
     ret
 1:  li a0, 0
+    ret
+
+/* RFENCE extension presence through BASE probe_extension. The result is one
+ * only when the probe succeeds and firmware reports the extension nonzero. */
+.globl tarwin_sbi_rfence_present
+tarwin_sbi_rfence_present:
+    li a0, 0x52464e43             /* RFNC */
+    li a7, 16                     /* SBI base */
+    li a6, 3                      /* probe_extension */
+    ecall
+    seqz a0, a0
+    snez a1, a1
+    and a0, a0, a1
+    ret
+
+/* sbi_remote_fence_i(hart_mask, hart_mask_base): the exact RFENCE FID 0
+ * transition, with the caller's hart-list words already in a0 and a1. The
+ * SBI error word is returned unchanged; success means firmware sent the
+ * instruction-fence request to every targeted hart. */
+.globl tarwin_sbi_remote_fence_i
+tarwin_sbi_remote_fence_i:
+    li a7, 0x52464e43             /* RFNC */
+    li a6, 0                      /* sbi_remote_fence_i */
+    ecall
     ret
 
 /* SBI PMU wrappers for the hard-lockup counter. Functions whose value half

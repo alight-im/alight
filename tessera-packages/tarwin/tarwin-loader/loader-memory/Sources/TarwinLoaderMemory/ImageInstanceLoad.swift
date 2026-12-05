@@ -90,6 +90,10 @@ public struct ImageProcessInstance: Equatable {
   public let image: CodeSigningReference
   /// The process's slot in the instance's attachment table.
   public let attachment: Int
+  /// The attachment generation the load received. Kept outside the public
+  /// surface so the token remains unforgeable; it stops a detached slot
+  /// reused by another load from answering to this token.
+  let attachmentSerial: UInt64
 }
 
 public enum ImageProcessLoad: Equatable {
@@ -183,7 +187,8 @@ extension KernelProtectedData {
     guard
       var mapping = ImageInstanceMapping(
         code: code, objects: objects, state: storage.code, attachments: storage.attachments,
-        attachment: slot, frame: frame, machine: machine)
+        attachment: slot, frame: frame,
+        attachmentSerial: storage.attachments[slot].reservation, machine: machine)
     else {
       _ = ImageInstanceAttachments.release(
         slot, state: storage.code, attachments: storage.attachments)
@@ -214,7 +219,10 @@ extension KernelProtectedData {
         return .protectionFailed
       }
       machine = mapping.machine
-      return .loaded(ImageProcessInstance(image: named, attachment: slot))
+      return .loaded(
+        ImageProcessInstance(
+          image: named, attachment: slot,
+          attachmentSerial: storage.attachments[slot].reservation))
     }
     let made = makeExecutable(code, train: train, protections: protections, memory: &mapping)
     guard case .executable(let named) = made else {
@@ -223,7 +231,10 @@ extension KernelProtectedData {
     }
     storage.record.pointee.image = named
     machine = mapping.machine
-    return .loaded(ImageProcessInstance(image: named, attachment: slot))
+    return .loaded(
+      ImageProcessInstance(
+        image: named, attachment: slot,
+        attachmentSerial: storage.attachments[slot].reservation))
   }
 
   /// The process `instance` belongs to is done with the instance, or its
@@ -240,7 +251,8 @@ extension KernelProtectedData {
     guard
       var mapping = ImageInstanceMapping(
         code: code, objects: objects, state: storage.code, attachments: storage.attachments,
-        attachment: instance.attachment, frame: frame, machine: machine)
+        attachment: instance.attachment, frame: frame,
+        attachmentSerial: instance.attachmentSerial, machine: machine)
     else { return storage.isUnloaded }
     let last = mapping.detach()
     if last {
@@ -275,6 +287,7 @@ extension ImageInstanceMapping {
   ) {
     self.init(
       code: code, objects: objects, state: storage.code, attachments: storage.attachments,
-      attachment: instance.attachment, frame: frame, machine: machine)
+      attachment: instance.attachment, frame: frame,
+      attachmentSerial: instance.attachmentSerial, machine: machine)
   }
 }

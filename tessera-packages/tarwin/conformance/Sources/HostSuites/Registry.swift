@@ -730,6 +730,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-loader-guest.sh", relatedCases: loaderCases,
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "integration.qemu-security-guest", suite: "security",
+    path: "conformance/check-security-guest.sh",
+    relatedCases: [
+      "security.capability-only", "security.cpu-admission",
+      "security.speculation-cpu-model", "security.key-isolation",
+    ],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "integration.qemu-trace-guest", suite: "probes",
     path: "conformance/check-trace-guest.sh",
     relatedCases: [
@@ -1002,7 +1010,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "probe.rv64.user-mode-entry", suite: "platform",
     path: "tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh",
     relatedCases: ["train.kernel-profile"],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "probe.rv64.live-translation", suite: "memory",
     path: "tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh",
@@ -1051,7 +1059,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "probe.x64.syscall-entry", suite: "platform",
     path: "tarwin-arch-x64/tests/SyscallEntryProbe/run.sh",
     relatedCases: ["train.kernel-profile"],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "probe.x64.live-translation", suite: "memory",
     path: "tarwin-arch-x64/tests/LiveTranslationProbe/run.sh",
