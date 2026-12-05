@@ -1177,6 +1177,23 @@ elif [ "$(uname -s)" = Darwin ]; then
     run_swiftq swift test --package-path "$root/conformance/tarwind-hosted" \
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
     run_script "$root/conformance/hosted-e2e/check.sh"
+    # User-mode client integration: LibTessera's native surface runs every
+    # domain against the production kernel providers and wire transport rather
+    # than a mock client boundary, the namespace package adds the Node, File
+    # and Watch calls over a mounted TRFS volume, and tarwin-task exercises the
+    # real macOS task executable, transport and check-in example beside the
+    # lifecycle composition that joins task standing to memory pressure and
+    # teardown. These are host user-mode integration points of the same kernel
+    # the hosted preflight boots; the executable's macOS-only transport tests
+    # belong inside this Darwin gate.
+    run_swiftq swift test --package-path "$root/libtessera" \
+        --scratch-path "$out/hosted-libtessera"
+    run_swiftq swift test --package-path "$root/libtessera/namespace-tests" \
+        --scratch-path "$out/hosted-libtessera-namespace"
+    run_swiftq swift test --package-path "$root/tarwin-task" \
+        --scratch-path "$out/hosted-tarwin-task"
+    run_swiftq swift test --package-path "$root/tarwin-task/lifecycle" \
+        --scratch-path "$out/hosted-tarwin-task-lifecycle"
     # Hosted user-mode package integration: exercise the production hosted
     # machine, secure-element root, pager, loader, syscall gate, scheduler,
     # clock, security, counter, block, network, file-system, observation and

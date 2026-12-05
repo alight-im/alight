@@ -430,7 +430,7 @@ func hostScriptShell(_ script: String) -> String {
   return hostScriptShell(firstLine: line.map(String.init) ?? "")
 }
 
-private func runScript(
+func runScript(
   entry: HostSuiteEntry,
   script: String,
   output: URL,

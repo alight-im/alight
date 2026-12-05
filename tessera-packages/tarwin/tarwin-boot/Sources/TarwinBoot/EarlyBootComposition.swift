@@ -1,4 +1,5 @@
 import KCore
+internal import _Volatile
 
 /// The virtual-memory extent of a caller-supplied byte or element buffer,
 /// or nothing when the pointer arithmetic itself is not representable. These
@@ -249,13 +250,20 @@ public struct EarlyBootComposition {
   /// physical memory. Machines without the mechanism, and every non-x64
   /// machine, carry no such object.
   public private(set) var x64WakeupMailbox: X64WakeupMailboxBinding?
-  /// The validated boot entropy evidence, present once the seed words of
-  /// the immutable admitted block have been proven nonzero. Validation is
-  /// one-shot and changes no machine state, so it is not an IM-044 phase,
-  /// but heap establishment cannot occur without it: the randomized
-  /// allocator-range draw has no authority over a machine whose seed was
-  /// never validated.
-  public private(set) var bootEntropy: BootEntropySeed?
+  /// Whether the seed words of the immutable admitted block have been
+  /// proven nonzero. Validation is one-shot and changes no machine state,
+  /// so it is not an IM-044 phase, but heap establishment cannot occur
+  /// without it: the randomized allocator-range draw has no authority over
+  /// a machine whose seed was never validated. This is admission evidence,
+  /// not access to the secret.
+  public private(set) var bootEntropyAdmitted = false
+  /// Whether the composition still holds the admitted seed. Once the one
+  /// consumer takes it the composition erases its copy; admission evidence
+  /// remains in `bootEntropyAdmitted` because heap establishment is later.
+  public private(set) var bootEntropySeedHeld = false
+  private var bootEntropySecret = BootEntropySeed(
+    entropy0: 0, entropy1: 0, entropy2: 0, entropy3: 0,
+    entropy4: 0, entropy5: 0, entropy6: 0, entropy7: 0)
   /// Whether the admitted seed has been handed to its one consumer. The
   /// handout is exact-once so the machine's boot secret never gains a
   /// second owner through this composition.
@@ -428,26 +436,39 @@ public struct EarlyBootComposition {
   /// is one-shot and changes no machine state and is therefore not an
   /// IM-044 phase, but heap establishment cannot occur without this
   /// artifact.
-  public mutating func admitBootEntropy() -> Result<BootEntropySeed, EarlyBootCompositionFailure> {
+  public mutating func admitBootEntropy() -> Result<Void, EarlyBootCompositionFailure> {
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
-    guard bootEntropy == nil else { return .failure(.bootEntropyAlreadyAdmitted) }
+    guard !bootEntropyAdmitted else { return .failure(.bootEntropyAlreadyAdmitted) }
     let seed = BootEntropySeed(
       entropy0: info.entropy0, entropy1: info.entropy1, entropy2: info.entropy2,
       entropy3: info.entropy3, entropy4: info.entropy4, entropy5: info.entropy5,
       entropy6: info.entropy6, entropy7: info.entropy7)
     guard !seed.isZero else { return .failure(.zeroBootEntropy) }
-    bootEntropy = seed
-    return .success(seed)
+    bootEntropySecret = seed
+    bootEntropySeedHeld = true
+    bootEntropyAdmitted = true
+    return .success(())
   }
 
   /// Hand the admitted seed to its one consumer, the kernel randomness
-  /// establishment. The handout is exact-once: a second take is exact
-  /// refusal evidence rather than a second copy of the machine's boot
-  /// secret, and a take before admission is the same absent-artifact
-  /// evidence heap establishment produces.
+  /// establishment. The handout is exact-once and moves the secret out of
+  /// the composition: the returned value is the consumer's copy, while the
+  /// composition's fixed storage is erased through volatile stores before
+  /// the handout completes. Admission evidence remains for the later heap
+  /// transition. A second take is exact refusal evidence rather than a
+  /// second copy of the machine's boot secret, and a take before admission
+  /// is the same absent-artifact evidence heap establishment produces.
   public mutating func takeBootEntropySeed() -> Result<BootEntropySeed, EarlyBootCompositionFailure> {
-    guard let seed = bootEntropy else { return .failure(.bootEntropyNotAdmitted) }
+    guard bootEntropyAdmitted else { return .failure(.bootEntropyNotAdmitted) }
     guard !bootSeedConsumed else { return .failure(.bootSeedAlreadyTaken) }
+    let seed = bootEntropySecret
+    withUnsafeMutableBytes(of: &bootEntropySecret) { bytes in
+      guard let base = bytes.baseAddress else { return }
+      for offset in 0..<bytes.count {
+        VolatileMappedRegister<UInt8>(unsafeBitPattern: UInt(bitPattern: base + offset)).store(0)
+      }
+    }
+    bootEntropySeedHeld = false
     bootSeedConsumed = true
     return .success(seed)
   }
@@ -745,7 +766,7 @@ public struct EarlyBootComposition {
       return .failure(.ordering(.processorPopulationNotPublished))
     }
     guard heapLayout == nil else { return .failure(.ordering(.heapAlreadyEstablished)) }
-    guard bootEntropy != nil else { return .failure(.bootEntropyNotAdmitted) }
+    guard bootEntropyAdmitted else { return .failure(.bootEntropyNotAdmitted) }
     switch ordering.establishHeap(
       usableMemoryBytes: usable,
       allocatorRangeBase: allocatorRangeBase,

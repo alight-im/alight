@@ -11,12 +11,14 @@ final class FamilyTests: XCTestCase {
       .configure(format, tag: 7), .start(tag: 8), .stop(tag: 9), .close(tag: 10),
       .setControl(.brightness, .min, tag: 11), .setControl(.privacyShutter, .max, tag: .max),
       .setControl(.pan, -72_000, tag: 12), .setControl(.tilt, 18_000, tag: 13),
+      .captureStill(tag: 14), .captureStill(tag: .max),
     ]
     for request in requests { XCTAssertEqual(CameraRequest(record: request.record()), request) }
     let events: [CameraEvent] = [
       .reply(tag: 3, .done, value: -1), .reply(tag: .max, .failed, value: .max),
       .stopped(.deviceRemoved), .stopped(.deviceFailed), .control(.zoom, -300), .button(false),
-      .button(true),
+      .button(true), .still(tag: 5, .done, frame: 41), .still(tag: 6, .failed, frame: 0),
+      .still(tag: .max, .done, frame: 0xffff_ffff_ffff_ffff),
     ]
     for event in events { XCTAssertEqual(CameraEvent(record: event.record()), event) }
     // Neither side takes the other's records for its own.

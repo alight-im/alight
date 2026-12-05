@@ -333,6 +333,204 @@ public struct StagedHandoffLayout: Equatable, Sendable {
   }
 }
 
+/// A firmware-table root whose bytes are already machine-resident outside
+/// the flat staged image. The structural prefix is all the handoff validator
+/// may require; the backing reservation is rounded to whole pages because
+/// memory-map ownership is physical, never byte-granular borrowing inside a
+/// page the table format may later extend through.
+public struct StagedFirmwareTableRoot: Equatable, Sendable {
+  public let base: UInt64
+  public let structuralBytes: UInt64
+  public let alignment: UInt64
+
+  public init?(base: UInt64, structuralBytes: UInt64, alignment: UInt64) {
+    guard base != 0, structuralBytes != 0, alignment != 0, base % alignment == 0,
+      validExtent(base, length: structuralBytes)
+    else { return nil }
+    self.base = base
+    self.structuralBytes = structuralBytes
+    self.alignment = alignment
+  }
+}
+
+/// One Appendix A.1 memory-map entry of a staged handoff.
+public struct StagedMemoryMapEntry: Equatable, Sendable {
+  public let base: UInt64
+  public let bytes: UInt64
+  public let kind: UInt32
+
+  public init(base: UInt64, bytes: UInt64, kind: UInt32) {
+    self.base = base
+    self.bytes = bytes
+    self.kind = kind
+  }
+}
+
+/// The physical memory map `tarwin-image-stage` publishes.
+///
+/// The construction is shared by the tool and its tests so ownership cannot
+/// be merely asserted by the writer: entry code, the kernel reservation,
+/// architecture transition tables and whole-page backing of copied firmware
+/// tables are reserved; the block and map are boot information; the archive
+/// is boot-set memory; holes remain usable. A machine-resident firmware
+/// table named only by address receives a page-rounded reserved backing
+/// extent carved out of usable memory, and cannot overlap another handoff
+/// object.
+public struct StagedHandoffMemoryMap: Equatable, Sendable {
+  public let entries: [StagedMemoryMapEntry]
+
+  public init?(
+    ramStart: UInt64, ramEnd: UInt64, load: UInt64,
+    layout: StagedHandoffLayout, kernelBase: UInt64, kernelBytes: UInt64,
+    pageBytes: UInt64, framebufferBytes: UInt64 = 0, panicBytes: UInt64 = 0,
+    externalFirmwareTable: StagedFirmwareTableRoot? = nil
+  ) {
+    func end(_ base: UInt64, _ bytes: UInt64) -> UInt64? {
+      bytes <= UInt64.max - base ? base + bytes : nil
+    }
+    guard pageBytes != 0, pageBytes & (pageBytes - 1) == 0,
+      ramStart <= load, load % pageBytes == 0, kernelBytes != 0,
+      kernelBase % pageBytes == 0, kernelBytes % pageBytes == 0,
+      let handoffEnd = end(load, layout.bytes),
+      let kernelEnd = end(kernelBase, kernelBytes),
+      handoffEnd <= kernelBase, kernelEnd <= ramEnd
+    else { return nil }
+
+    var entries: [StagedMemoryMapEntry] = []
+    func span(_ base: UInt64, _ end: UInt64, _ kind: UInt32) {
+      if base < end {
+        entries.append(StagedMemoryMapEntry(base: base, bytes: end - base, kind: kind))
+      }
+    }
+
+    span(ramStart, load, 0)
+    span(load, load + pageBytes, 1)
+    span(load + pageBytes, load + 3 * pageBytes, 8)
+    let bootSetBase = load + layout.bootSetOffset
+    span(bootSetBase, bootSetBase + layout.bootSetReservedBytes, 7)
+    if let standin = layout.firmwareStandinOffset {
+      span(load + standin, load + standin + pageBytes, 1)
+    }
+    span(
+      load + layout.eventLogOffset,
+      load + layout.eventLogOffset + layout.eventLogReservedBytes, 1)
+    // A copied device tree is loader-reserved firmware evidence, exactly as
+    // tarboot's raw-payload map publishes the tree reservation. It is not
+    // boot information merely because the loader copied it.
+    span(
+      load + layout.deviceTreeOffset,
+      load + layout.deviceTreeOffset + layout.deviceTreeReservedBytes, 1)
+    if let tables = layout.architectureTableOffset {
+      span(load + tables, load + tables + stagedX64IdentityTablePages * pageBytes, 1)
+    }
+    span(handoffEnd, kernelBase, 0)
+    span(kernelBase, kernelEnd, 1)
+    span(kernelEnd, ramEnd, 0)
+
+    guard framebufferBytes == 0 || validExtent(ramEnd, length: framebufferBytes),
+      let framebufferEnd = end(ramEnd, framebufferBytes),
+      panicBytes == 0 || validExtent(framebufferEnd, length: panicBytes),
+      let panicEnd = end(framebufferEnd, panicBytes)
+    else { return nil }
+    span(ramEnd, framebufferEnd, 1)
+    span(framebufferEnd, panicEnd, 9)
+
+    if let table = externalFirmwareTable {
+      let pageMask = pageBytes - 1
+      func pageRoundedEnd(_ end: UInt64) -> UInt64? {
+        let remainder = end % pageBytes
+        guard remainder != 0 else { return end }
+        let padding = pageBytes - remainder
+        return padding <= UInt64.max - end ? end + padding : nil
+      }
+      guard let tableEnd = end(table.base, table.structuralBytes),
+        let backingEnd = pageRoundedEnd(tableEnd)
+      else { return nil }
+      let backingBase = table.base & ~pageMask
+      let backingBytes = backingEnd - backingBase
+
+      var pieces: [StagedMemoryMapEntry] = []
+      pieces.reserveCapacity(entries.count + 3)
+      for entry in entries {
+        guard let entryEnd = end(entry.base, entry.bytes) else { return nil }
+        if backingEnd <= entry.base || backingBase >= entryEnd {
+          pieces.append(entry)
+          continue
+        }
+        // External firmware backing may replace usable memory, but can never
+        // share bytes with the block, archive, kernel or another object.
+        guard entry.kind == 0 else { return nil }
+        if entry.base < backingBase {
+          pieces.append(
+            StagedMemoryMapEntry(base: entry.base, bytes: backingBase - entry.base, kind: 0))
+        }
+        if backingEnd < entryEnd {
+          pieces.append(
+            StagedMemoryMapEntry(base: backingEnd, bytes: entryEnd - backingEnd, kind: 0))
+        }
+      }
+      pieces.append(StagedMemoryMapEntry(base: backingBase, bytes: backingBytes, kind: 1))
+      entries = pieces
+    }
+
+    entries.sort { $0.base < $1.base }
+    var previousEnd: UInt64 = 0
+    var first = true
+    for entry in entries {
+      guard entry.bytes != 0, validExtent(entry.base, length: entry.bytes),
+        let entryEnd = end(entry.base, entry.bytes)
+      else { return nil }
+      if !first, entry.base < previousEnd { return nil }
+      first = false
+      previousEnd = entryEnd
+    }
+    self.entries = entries
+  }
+
+  /// The entries serialized exactly as Appendix A.1 places them after the
+  /// TBIB: base, length, type and zero attributes/reserved words.
+  public var serializedBytes: [UInt8] {
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(entries.count * 32)
+    func append32(_ value: UInt32) {
+      for shift in stride(from: 0, through: 24, by: 8) {
+        bytes.append(UInt8(truncatingIfNeeded: value >> shift))
+      }
+    }
+    func append64(_ value: UInt64) {
+      for shift in stride(from: 0, through: 56, by: 8) {
+        bytes.append(UInt8(truncatingIfNeeded: value >> shift))
+      }
+    }
+    for entry in entries {
+      append64(entry.base)
+      append64(entry.bytes)
+      append32(entry.kind)
+      append32(0)
+      append64(0)
+    }
+    return bytes
+  }
+}
+
+/// Admit a serialized staged block and memory map through the same ownership
+/// proof the early-boot composition uses. This is structural handoff evidence:
+/// firmware-table format validation, CPU inventory, measurement and platform
+/// policy remain their owning consumers' proofs.
+public func admitStagedHandoffOwnership(
+  block: [UInt8], at blockAddress: UInt64,
+  memoryMap: StagedHandoffMemoryMap, at mapAddress: UInt64
+) -> Result<BootInfo, HandoffAdmissionFailure> {
+  let mapBytes = memoryMap.serializedBytes
+  return block.withUnsafeBytes { blockRaw in
+    mapBytes.withUnsafeBytes { mapRaw in
+      admitHandoffOwnership(
+        block: blockRaw, at: blockAddress,
+        map: mapRaw, at: mapAddress)
+    }
+  }
+}
+
 /// The exact four-level identity map the x64 staging entry installs.
 ///
 /// The staged boot is confined below 4 GiB, so one root entry and one

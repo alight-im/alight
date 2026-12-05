@@ -1856,6 +1856,58 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["boot.soft-reboot", "boot.recovery", "sched.heterogeneous-placement"],
     additionalSuites: ["platform", "scheduling"], requirements: [.qemu, .timeout],
     takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "probe.aarch64.hard-lockup", suite: "devices",
+    path: "tarwin-arch-aarch64/tests/HardLockupProbe/run.sh",
+    relatedCases: ["diagnostic.TARWIN-P0006", "train.diagnostics"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.processor-admission", suite: "security",
+    path: "tarwin-arch-aarch64/tests/ProcessorAdmissionProbe/run.sh",
+    relatedCases: ["security.cpu-admission"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.sme-first-use", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/SMEFirstUseProbe/run.sh",
+    relatedCases: ["sched.lazy-extended-vector"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.sve-first-use", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/SVEFirstUseProbe/run.sh",
+    relatedCases: ["sched.lazy-extended-vector"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.syscall-entry", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.user-fault", suite: "platform",
+    path: "tarwin-arch-aarch64/tests/UserFaultProbe/run.sh",
+    relatedCases: ["train.kernel-profile"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.fred-entry", suite: "platform",
+    path: "tarwin-arch-x64/tests/FredEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.hard-lockup", suite: "devices",
+    path: "tarwin-arch-x64/tests/HardLockupProbe/run.sh",
+    relatedCases: ["diagnostic.TARWIN-P0006", "train.diagnostics"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.guest-entry", suite: "hypervisor",
+    path: "tarwin-arch-aarch64/tests/GuestEntryProbe/run.sh",
+    relatedCases: ["hv.vhe-stage2"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.power.aarch64-idle", suite: "power",
+    path: "tarwin-power/power-ports/Tests/Aarch64IdleProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.power.rv64-idle", suite: "power",
+    path: "tarwin-power/power-ports/Tests/Rv64IdleProbe/run.sh",
+    relatedCases: ["power.10000-cycles", "power.wake"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

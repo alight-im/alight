@@ -329,30 +329,25 @@ public struct DatabaseMigrator: Sendable {
   }
 
   private func writeRunMarker(naming checkpoint: URL) throws {
-    do {
-      try Data(checkpoint.lastPathComponent.utf8).write(to: runMarker, options: .atomic)
-      let handle = try FileHandle(forUpdating: runMarker)
-      try handle.synchronize()
-      try handle.close()
-    } catch {
-      throw KwiftDBError.io("could not write the run marker \(runMarker.path): \(error)")
-    }
+    do { try DurableFile.store(Data(checkpoint.lastPathComponent.utf8), at: runMarker) }
+    catch let error as KwiftDBError { throw error }
+    catch { throw KwiftDBError.io("could not write the run marker \(runMarker.path): \(error)") }
   }
 
   private func removeRunMarker() throws {
-    guard FileManager.default.fileExists(atPath: runMarker.path) else { return }
-    try Self.removeItem(runMarker)
+    try DurableFile.remove(runMarker)
   }
 
   // MARK: - Checkpoint directory
 
   private func createCheckpointsDirectory() throws {
-    do { try FileManager.default.createDirectory(at: checkpoints, withIntermediateDirectories: true) }
-    catch { throw KwiftDBError.io("could not create \(checkpoints.path): \(error)") }
+    try DurableFile.createDirectory(checkpoints)
   }
 
   private func displacedDirectory() -> URL {
-    checkpoints.appending(path: "\(Self.timestamp())-displaced", directoryHint: .isDirectory)
+    checkpoints.appending(
+      path: "\(Self.timestamp())-displaced-\(UUID().uuidString.lowercased())",
+      directoryHint: .isDirectory)
   }
 
   private func checkpointEntries() throws -> [URL] {

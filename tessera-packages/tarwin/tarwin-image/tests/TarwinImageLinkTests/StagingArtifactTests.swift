@@ -32,6 +32,91 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
   ])
 }
 
+private enum StagedFixtureError: Error {
+  case unrepresentable
+}
+
+private enum StagedFixtureFirmwareRoot {
+  case copiedDeviceTree
+  case external
+  case standin
+}
+
+private struct StagedHandoffFixture {
+  let block: [UInt8]
+  let blockAddress: UInt64
+  let memoryMap: StagedHandoffMemoryMap
+  let mapAddress: UInt64
+  let info: BootInfo
+  let layout: StagedHandoffLayout
+  let load: UInt64
+  let kernelBase: UInt64
+  let ramEnd: UInt64
+}
+
+private func stagedHandoffFixture(
+  deviceTreeBytes: UInt64,
+  dedicatedFirmwareStandin: Bool,
+  rootKind: StagedFixtureFirmwareRoot,
+  externalFirmwareTable: StagedFirmwareTableRoot? = nil
+) throws -> StagedHandoffFixture {
+  let architecture = KernelImageArchitecture.rv64
+  let page = architecture.pageBytes
+  let load: UInt64 = 0x10_0000
+  guard
+    let layout = StagedHandoffLayout(
+      architecture: architecture, pageBytes: page, bootSetBytes: page,
+      eventLogBytes: 0, deviceTreeBytes: deviceTreeBytes,
+      dedicatedFirmwareStandin: dedicatedFirmwareStandin)
+  else { throw StagedFixtureError.unrepresentable }
+  let kernelBase = load + layout.bytes
+  let kernelBytes = page
+  let ramEnd = kernelBase + 8 * page
+  guard
+    let memoryMap = StagedHandoffMemoryMap(
+      ramStart: load, ramEnd: ramEnd, load: load, layout: layout,
+      kernelBase: kernelBase, kernelBytes: kernelBytes, pageBytes: page,
+      externalFirmwareTable: externalFirmwareTable)
+  else { throw StagedFixtureError.unrepresentable }
+
+  let firmwareRoot: UInt64
+  switch rootKind {
+  case .copiedDeviceTree:
+    firmwareRoot = load + layout.deviceTreeOffset
+  case .external:
+    guard let externalFirmwareTable else { throw StagedFixtureError.unrepresentable }
+    firmwareRoot = externalFirmwareTable.base
+  case .standin:
+    guard let standin = layout.firmwareStandinOffset else { throw StagedFixtureError.unrepresentable }
+    firmwareRoot = load + standin
+  }
+
+  var info = emptyBootInfo()
+  let train = TarwinTrainVersion.current
+  info.year = train.year
+  info.month = train.month
+  info.week = train.week
+  info.mapAddress = load + 2 * page
+  info.mapCount = UInt64(memoryMap.entries.count)
+  info.deviceTree = firmwareRoot
+  info.bootSet = load + layout.bootSetOffset
+  info.bootSetSize = page
+  info.entropy0 = 1
+  guard let virtual = kernelImagePosition(architecture, index: 0)
+  else { throw StagedFixtureError.unrepresentable }
+  info.kernelVirtual = virtual
+  info.kernelPhysical = kernelBase
+
+  var block = [UInt8](repeating: 0, count: 4096)
+  for offset in 0..<4096 {
+    block[offset] = bootInfoByte(info, offset: UInt64(offset))
+  }
+  return StagedHandoffFixture(
+    block: block, blockAddress: load + page, memoryMap: memoryMap,
+    mapAddress: load + 2 * page, info: info, layout: layout, load: load,
+    kernelBase: kernelBase, ramEnd: ramEnd)
+}
+
 @Suite struct StagingArtifactTests {
   /// A staged boot set is evidence only when its kernel member is the image
   /// the staging tool installs; tarboot never measures one kernel and enters
@@ -175,9 +260,9 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     #expect(layout.pages * page == layout.bytes)
   }
 
-  /// The historical empty boot set remains exactly one page and does not grow
-  /// a second zero page: it is itself the firmware stand-in staged boots used.
-  @Test func emptyBootSetKeepsTheExistingCompactLayout() throws {
+  /// An empty boot set remains exactly one page when real firmware evidence
+  /// means no separate compatibility stand-in page has to be laid out.
+  @Test func emptyBootSetWithoutAStandinKeepsTheCompactLayout() throws {
     let page = KernelImageArchitecture.aarch64.pageBytes
     let layout = try #require(
       StagedHandoffLayout(
@@ -189,6 +274,99 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     #expect(layout.eventLogReservedBytes == 0)
     #expect(layout.deviceTreeOffset == layout.bootSetOffset + page)
     #expect(layout.architectureTableOffset == nil)
+  }
+
+  /// A copied device tree is firmware backing owned as reserved memory. The
+  /// exact serialized block and map pass tarboot's ownership admission rather
+  /// than merely having the shape the staging writer intended.
+  @Test func copiedDeviceTreeBackingIsReservedAndTheHandoffAdmits() throws {
+    let fixture = try stagedHandoffFixture(
+      deviceTreeBytes: 40, dedicatedFirmwareStandin: false, rootKind: .copiedDeviceTree)
+    let root = fixture.info.deviceTree
+    let backing = fixture.memoryMap.entries.first { entry in
+      entry.kind == 1 && entry.base <= root && root + 40 <= entry.base + entry.bytes
+    }
+    var admitted = false
+    if case .success = admitStagedHandoffOwnership(
+      block: fixture.block, at: fixture.blockAddress,
+      memoryMap: fixture.memoryMap, at: fixture.mapAddress)
+    { admitted = true }
+
+    #expect(backing != nil && admitted)
+  }
+
+  /// A machine-resident table outside the flat image still needs ownership:
+  /// its page backing is carved out of usable memory, never silently left for
+  /// the kernel allocator, and the resulting handoff admits.
+  @Test func residentFirmwareTableBackingIsCarvedFromUsableMemoryAndAdmits() throws {
+    let page = KernelImageArchitecture.rv64.pageBytes
+    let load: UInt64 = 0x10_0000
+    // With no copied tree, event log or stand-in the layout is four pages:
+    // entry, block, map and boot set. The kernel follows it and this aligned
+    // but not page-aligned root is one page beyond the kernel reservation,
+    // inside the otherwise usable tail.
+    let externalBase = load + 6 * page + 8
+    let backingBase = externalBase & ~(page - 1)
+    let backingEnd = backingBase + page
+    let root = try #require(
+      StagedFirmwareTableRoot(base: externalBase, structuralBytes: 40, alignment: 8))
+    let fixture = try stagedHandoffFixture(
+      deviceTreeBytes: 0, dedicatedFirmwareStandin: false, rootKind: .external,
+      externalFirmwareTable: root)
+    let backingCovers = fixture.memoryMap.entries.contains { entry in
+      entry.kind == 1 && entry.base <= externalBase
+        && externalBase + 40 <= entry.base + entry.bytes
+    }
+    let usableOverlaps = fixture.memoryMap.entries.contains { entry in
+      entry.kind == 0 && entry.base < backingEnd && backingBase < entry.base + entry.bytes
+    }
+    var admitted = false
+    if case .success = admitStagedHandoffOwnership(
+      block: fixture.block, at: fixture.blockAddress,
+      memoryMap: fixture.memoryMap, at: fixture.mapAddress)
+    { admitted = true }
+
+    #expect(backingCovers && !usableOverlaps && admitted)
+  }
+
+  /// Reserved backing is not ownership arithmetic that can absorb another
+  /// handoff object: a resident table overlapping the kernel reservation has
+  /// no representable memory map at all.
+  @Test func residentFirmwareTableBackingCannotShareTheKernelReservation() throws {
+    let architecture = KernelImageArchitecture.rv64
+    let page = architecture.pageBytes
+    let load: UInt64 = 0x10_0000
+    let layout = try #require(
+      StagedHandoffLayout(
+        architecture: architecture, pageBytes: page, bootSetBytes: page,
+        eventLogBytes: 0, deviceTreeBytes: 0, dedicatedFirmwareStandin: false))
+    let kernelBase = load + layout.bytes
+    let root = try #require(
+      StagedFirmwareTableRoot(base: kernelBase, structuralBytes: 40, alignment: 8))
+
+    #expect(
+      StagedHandoffMemoryMap(
+        ramStart: load, ramEnd: kernelBase + 8 * page, load: load, layout: layout,
+        kernelBase: kernelBase, kernelBytes: page, pageBytes: page,
+        externalFirmwareTable: root)
+        == nil)
+  }
+
+  /// The compatibility zeroed firmware stand-in is reserved backing rather
+  /// than boot information, so even that bring-up artifact cannot be handed
+  /// to the allocator or confused with the TBIB/map ownership extent.
+  @Test func compatibilityFirmwareStandinIsReservedBackingAndAdmits() throws {
+    let fixture = try stagedHandoffFixture(
+      deviceTreeBytes: 0, dedicatedFirmwareStandin: true, rootKind: .standin)
+    let standin = try #require(fixture.layout.firmwareStandinOffset)
+    let entry = fixture.memoryMap.entries.first { $0.base == fixture.load + standin }
+    var admitted = false
+    if case .success = admitStagedHandoffOwnership(
+      block: fixture.block, at: fixture.blockAddress,
+      memoryMap: fixture.memoryMap, at: fixture.mapAddress)
+    { admitted = true }
+
+    #expect(entry?.kind == 1 && admitted)
   }
 
   /// The x64 transition map is exact: entered bytes translate to themselves,

@@ -143,23 +143,9 @@ internal enum ManifestFile {
   /// Writes and syncs a complete replacement manifest before installing it.
   static func store(_ manifest: Manifest, in directory: URL) throws {
     let current = directory.appendingPathComponent(name, isDirectory: false)
-    let next = directory.appendingPathComponent(self.next, isDirectory: false)
-    let manager = FileManager.default
-    do {
-      if manager.fileExists(atPath: next.path) { try manager.removeItem(at: next) }
-      guard manager.createFile(atPath: next.path, contents: Data(manifest.text().utf8)) else {
-        throw KwiftDBError.io("could not create \(next.path)")
-      }
-      let file = try FileHandle(forUpdating: next)
-      try file.synchronize()
-      try file.close()
-      try AtomicFileMove.move(source: next, to: current)
-      try synchronizeDirectory(directory)
-    } catch let error as KwiftDBError {
-      throw error
-    } catch {
-      throw KwiftDBError.io("could not store the manifest in \(directory.path): \(error)")
-    }
+    do { try DurableFile.store(Data(manifest.text().utf8), at: current) }
+    catch let error as KwiftDBError { throw error }
+    catch { throw KwiftDBError.io("could not store the manifest in \(directory.path): \(error)") }
   }
 }
 
