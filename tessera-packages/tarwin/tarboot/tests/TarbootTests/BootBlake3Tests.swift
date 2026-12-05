@@ -196,6 +196,55 @@ final class BootBlake3Tests: XCTestCase {
         scratch: &scratch))
     }
   }
+  func testIncrementalDigestMatchesOneShotAcrossChunkBoundaries() {
+    struct Source: ByteSource {
+      let bytes: UnsafeRawBufferPointer
+      func byteCount() -> UInt64 { UInt64(bytes.count) }
+      func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+    }
+    for count in [0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 2049, 4097] {
+      var bytes = [UInt8](repeating: 0, count: count)
+      for index in 0..<count { bytes[index] = UInt8((index * 37 + count) & 0xff) }
+      bytes.withUnsafeBytes { buffer in
+        var scratch = BootBlake3Scratch()
+        guard let expected = bootBlake3(
+          Source(bytes: buffer), offset: 0, length: UInt64(count), scratch: &scratch)
+        else {
+          XCTFail("one-shot digest rejected length \(count)")
+          return
+        }
+        for pieces in [[1], [64], [1024], [7, 1019, 3, 4096]] {
+          var stream = BootBlake3Stream()
+          XCTAssertTrue(UnsafeRawBufferPointer(start: nil, count: 0).isEmpty)
+          XCTAssertTrue(stream.append(UnsafeRawBufferPointer(start: nil, count: 0)))
+          var position = 0
+          var pieceIndex = 0
+          while position < count {
+            let piece = min(pieces[pieceIndex % pieces.count], count - position)
+            let end = position + piece
+            XCTAssertTrue(stream.append(UnsafeRawBufferPointer(rebasing: buffer[position..<end])))
+            position = end
+            pieceIndex += 1
+          }
+          XCTAssertTrue(stream.append(UnsafeRawBufferPointer(start: nil, count: 0)))
+          guard let streamed = stream.finish() else {
+            XCTFail("stream digest rejected length \(count)")
+            return
+          }
+          var expectedBytes: [UInt8] = []
+          var streamedBytes: [UInt8] = []
+          for index in 0..<32 {
+            expectedBytes.append(expected[index])
+            streamedBytes.append(streamed[index])
+          }
+          XCTAssertEqual(streamedBytes, expectedBytes, "length \(count), pieces \(pieces)")
+          XCTAssertNil(stream.finish())
+          XCTAssertFalse(stream.append(UnsafeRawBufferPointer(start: nil, count: 0)))
+        }
+      }
+    }
+  }
+
   func testOfficialBlake3DeriveKeyVectors() {
     let context: StaticString = "BLAKE3 2019-12-27 16:29:52 test vectors context"
     for (count, expected) in [

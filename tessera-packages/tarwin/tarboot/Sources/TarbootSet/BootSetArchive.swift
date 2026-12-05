@@ -30,6 +30,8 @@ public enum BootSetArchiveError: Error, Equatable, Sendable {
   case invalidConfiguration
   /// More than the bounded inventory's sixteen overlay positions are present.
   case tooManyDeviceTreeOverlays
+  /// The archive extent or member count cannot be represented by TIRA.
+  case archiveTooLarge
 }
 
 private struct Bytes: ByteSource {
@@ -38,11 +40,11 @@ private struct Bytes: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
-private func little(_ value: UInt64, _ count: Int) -> [UInt8] {
+func archiveLittleEndian(_ value: UInt64, _ count: Int) -> [UInt8] {
   (0..<count).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * $0)) }
 }
 
-private func archiveVarint(_ value: UInt64) -> [UInt8] {
+func archiveVarint(_ value: UInt64) -> [UInt8] {
   var remaining = value
   var out: [UInt8] = []
   repeat {
@@ -72,8 +74,9 @@ public func packBootSetArchive(_ members: [BootSetMember]) throws(BootSetArchive
   for member in ordered { total += member.bytes.count }
   var out: [UInt8] = []
   out.reserveCapacity(total + ordered.count * 192)
-  out += Array("TIRA".utf8) + little(1, 4) + little(UInt64(ordered.count), 8)
-  out += little(UInt64(total), 8)
+  out += Array("TIRA".utf8) + archiveLittleEndian(1, 4)
+    + archiveLittleEndian(UInt64(ordered.count), 8)
+  out += archiveLittleEndian(UInt64(total), 8)
   var directory: [UInt8] = []
   var scratch = BootBlake3Scratch()
   for member in ordered {
@@ -87,8 +90,8 @@ public func packBootSetArchive(_ members: [BootSetMember]) throws(BootSetArchive
     let path = Array(member.path.utf8)
     directory += archiveVarint(UInt64(path.count))
     directory += path
-    directory += little(UInt64(offset), 8) + little(UInt64(member.bytes.count), 8)
-    directory += little(UInt64(member.bytes.count), 8) + [0]
+    directory += archiveLittleEndian(UInt64(offset), 8) + archiveLittleEndian(UInt64(member.bytes.count), 8)
+    directory += archiveLittleEndian(UInt64(member.bytes.count), 8) + [0]
     for index in 0..<32 { directory.append(digest[index]) }
   }
   out += directory
@@ -104,14 +107,14 @@ public func packBootSetArchive(_ members: [BootSetMember]) throws(BootSetArchive
   return out
 }
 
-private func constructionFlagBit(_ name: UnsafeRawBufferPointer) -> UInt8? {
+func constructionFlagBit(_ name: UnsafeRawBufferPointer) -> UInt8? {
   let debug: StaticString = "debug"
   guard name.count == debug.utf8CodeUnitCount else { return nil }
   for index in 0..<name.count where name[index] != debug.utf8Start[index] { return nil }
   return 0
 }
 
-private func pathHasPrefix(_ path: String, _ prefix: StaticString) -> Bool {
+func pathHasPrefix(_ path: String, _ prefix: StaticString) -> Bool {
   let bytes = Array(path.utf8)
   guard bytes.count > prefix.utf8CodeUnitCount else { return false }
   for index in 0..<prefix.utf8CodeUnitCount where bytes[index] != prefix.utf8Start[index] {
@@ -125,7 +128,7 @@ private func fixedBootSetRole(_ path: String) -> Bool {
     .contains(path)
 }
 
-private func validDriverPolicy(_ driverNames: [String]) -> Bool {
+func validDriverPolicy(_ driverNames: [String]) -> Bool {
   guard !driverNames.isEmpty, driverNames.count <= 16 else { return false }
   var names: [[UInt8]] = []
   for name in driverNames {

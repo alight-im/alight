@@ -1,0 +1,383 @@
+# Tarwin validation, boot and hosted operation
+
+This guide is the operational companion to [coverage.md](coverage.md). It
+explains how to repeat the implemented validation surfaces and how to read
+their results. It does not relax the release bar: Tarwin remains blocked until
+the reference-ISA conformance suites and performance gates are accepted.
+
+All commands below are relative to `tessera-packages/tarwin` unless they say
+otherwise. On a shared build machine, invoke every ad hoc Swift compile, build
+or test through the machine-wide queue, for example:
+
+```sh
+swiftq run swift test --package-path conformance --filter AcceptanceTests
+```
+
+Do not bypass the queue with direct `swift build` or `swift test` invocations.
+The root harnesses and conformance scripts either submit their Swift work to
+`swiftq` themselves or report missing harness evidence when the queue is not
+available. `TARWIN_SWIFTQ` names a nonstandard queue command.
+
+## 1. Evidence classes
+
+| Evidence | What it proves | What it never proves by itself |
+| --- | --- | --- |
+| Portable host tests | Production logic, wire formats, state machines and package composition on the host | That a Tarwin kernel booted, that firmware accepted it, or native conformance |
+| Embedded compile/profile gates | The selected modules compile as freestanding Embedded Swift with the kernel profile restrictions | That the complete kernel links, enters or runs correctly |
+| QEMU boundary boots and scenarios | Real machine-code behavior as far as the tree's recorded implementation boundary | Behavior beyond that boundary, physical-hardware acceptance or performance |
+| QEMU conformance guests | The cases the guest actually executes on the emulator machines | Acceptance of every section 34 suite, physical-hardware behavior or host-independent performance |
+| Hosted user-mode macOS runs | The production Tarwind composition and hosted providers running as macOS user-mode code | Native kernel acceptance, a complete Tessera.app userland, or a substitute for reference-ISA results |
+| Firmware, qtest and Metal integration | Interoperation with the named host/firmware/Metal surface | Unrelated firmware, physical scanout or end-to-end user-mode application acceptance |
+| Release-package validation | That artifacts authenticate and satisfy their distribution layout contract | That the contained train boots everywhere or that release acceptance is complete |
+
+A successful development row is not a requirement completed unless
+[coverage.md](coverage.md) records it as satisfying that requirement. A host
+without a probe's emulator, firmware image, debugger, TPM simulator or other
+machine-local equipment produces missing evidence (`not run` or `no-verdict`),
+never a pass.
+
+## 2. The two root harnesses
+
+### 2.1 Section 6 boot matrix
+
+`boot-tests.sh` is the section 6 validation matrix. It snapshots one tree and
+runs the bootless artifact checks, boundary boots, boot-configuration and
+handoff scenarios, slot scenarios, soft-reboot and recovery probes and CPU
+bring-up probes selected by its arguments.
+
+```sh
+bash boot-tests.sh --print-plan
+bash boot-tests.sh --print-plan --only=handoff x64
+bash boot-tests.sh --only=composition aarch64
+bash boot-tests.sh aarch64 x64 rv64
+bash boot-tests.sh --keep --only=boot-chain x64
+```
+
+Valid areas are `composition`, `boot-chain`, `boot-config`, `handoff`,
+`slots`, `soft-reboot`, `recovery` and `cpu-bringup`. `--only` takes a
+comma-separated list. With no architecture or area, the whole matrix is
+selected for aarch64, x64 and rv64.
+
+The report is `<work>/section6-validation.tsv`. Each row is one of:
+
+- `passed` — the runnable owner suite passed;
+- `failed` — the runnable owner suite contradicted the implementation;
+- `no-verdict` — tools, firmware or the tree prevented a verdict;
+- `implementation-boundary` — the row names an exact place the tree cannot
+  yet build or boot that validation.
+
+The command exits 1 when runnable evidence contradicts the implementation, 2
+when harness equipment or the tree prevented a verdict and 0 when every
+runnable validation passed with the boundaries still exact. Boundary rows are
+not skips: the validator checks source-level capability evidence before
+recording one, and a row whose capability has appeared fails as stale until
+the scenario and matrix are updated in the same change.
+
+By default the work directory is temporary and removed. `--keep` preserves it
+and prints its path; `TARWIN_BOOT_TESTS_WORK` names the work directory
+outright and is always preserved. The end-to-end harness environment remains
+in force, including `TARWIN_E2E_TOOLS` for a reusable tool cache,
+`TARWIN_E2E_SECONDS` for one boot, `TARWIN_E2E_UEFI_SECONDS` for a tarboot
+UEFI boot, `TARWIN_E2E_KERNEL_SECONDS` for a composed-kernel stage wait and
+`TARWIN_E2E_LOCKUP_SECONDS` for the hard-lockup probe.
+`TARWIN_HOST_SUITE_TIMEOUT_SECONDS` is the host-suite runner's outer bound
+for long compile-and-boot entries.
+
+The detailed ladder, probe meanings and scenario commands are owned by
+[../conformance/e2e/README.md](../conformance/e2e/README.md). The recorded
+boot endpoints are in
+[../conformance/e2e/boundaries.tsv](../conformance/e2e/boundaries.tsv). Treat
+that ledger as the current boot boundary rather than copying it into other
+documentation. It is generated by `run.sh --record`; never edit it by hand.
+
+### 2.2 Platform integration gate
+
+`platform-tests.sh` is the tree-wide integration gate. It combines:
+
+- freestanding compile and kernel-profile gates for the three kernel targets;
+- architecture, memory, scheduler, object, IPC, syscall, security, loader,
+  device, block, network, GPU, power, TRFS and update compile gates;
+- QEMU execution probes, boot-chain composition rows, firmware interop and
+  transfer probes;
+- host unit/integration suites for boot composition, packaging, drivers,
+  conformance preparation and update/recovery machinery;
+- on macOS, the hosted user-mode Tarwind, task, LibTessera, package, Metal,
+  IOKit/HID/audio/power and hosted conformance integration described below.
+
+Run it as:
+
+```sh
+sh platform-tests.sh
+```
+
+This is an integration gate, not the normal inner loop for a one-package
+change. While iterating, run the narrow test filter for the behavior changed;
+use the root gate when integration evidence is required or when nothing else
+remains unblocked. The script detects machine-local equipment itself. Missing
+QEMU, `timeout`, Embedded Swift target support, LLVM object tools, firmware,
+LLDB, `swtpm`, Metal or the compile queue is reported as missing harness
+evidence for that probe rather than as proof of success or failure.
+
+Important harness variables are:
+
+| Variable | Meaning |
+| --- | --- |
+| `EMBEDDED_SWIFTC` | Compiler used for Embedded Swift freestanding targets when the default `swiftc` is not the intended one |
+| `TARWIN_SWIFTQ` | Queue command when it is not `swiftq` on `PATH` |
+| `QEMU_FIRMWARE` | QEMU firmware data directory; the harness derives per-ISA EDK II image paths from its layout |
+| `EDK2_CODE`, `EDK2_VARS` | Explicit EDK II code/variable-store images when `QEMU_FIRMWARE` does not supply the pair |
+| `SECURE_FIRMWARE_RV64`, `SECURE_FIRMWARE_RV64_VARS` | Secure-Boot-capable rv64 firmware and variable-store template, which QEMU's stock rv64 firmware does not provide |
+| `TARWIN_LLDB` | Debugger used by the stop-guest harness when the toolchain's LLDB is not the intended one |
+| `OPENSSL` | OpenSSL 3.5 or newer with Ed25519 and ML-DSA-65 for the hosted debug signer when normal discovery does not select it |
+
+For x64 scenarios that require host-processor behavior, KVM is used where the
+host offers it; QEMU's invented x64 processors are not evidence of the required
+processor feature set. The script's own comments are the detailed inventory of
+which probe needs which tool.
+
+## 3. Boot-chain interpretation
+
+The section 6 matrix separates five questions that are often conflated:
+
+1. **Artifact composition.** `composition` rows ask whether the direct kernel
+   artifacts and signed W0 boot-set members can be produced without booting.
+2. **Firmware and tarboot behavior.** `boot-chain`, `boot-config`, `handoff`
+   and `slots` rows validate the chain through tarboot's production rules and
+   test kernels.
+3. **Composed-kernel progress.** `staged-kernel` and the tarboot chain rows in
+   `boundaries.tsv` record how far the real composed kernel continues after
+   entry.
+4. **Restart and maintenance behavior.** `soft-reboot`, `recovery` and the
+   panic/observe/guard/shootdown/lockup probes check transitions after a reset
+   or a deliberate fault.
+5. **Processor publication.** `cpu-bringup` rows check architecture-specific
+   secondary-processor entry evidence.
+
+A tarboot test-kernel success does not imply that the composed kernel reaches
+the same point. Conversely, a composed-kernel boundary does not invalidate a
+passed handoff, configuration or slot scenario: those scenarios deliberately
+exercise the chain with tarboot's boot-path test kernel. Read the chain and
+configuration columns together.
+
+The current UEFI recovery rows are explicit implementation boundaries: the
+recovery boot-set probe has only the raw-payload chain, and the x64 recovery
+chain also requires the recovery kernel's x64 entry. The matrix is designed to
+fail when those facts stop being true, so the implementation and matrix must
+move in one change.
+
+## 4. Hosted user-mode Tarwin on macOS
+
+### 4.1 What exists now
+
+The hosted implementation is real, but its scope is exact:
+
+- `tarwin-arch-hosted` provides the macOS hosted platform layer. The package
+  is regular Swift for Apple silicon macOS with a macOS 26 deployment floor,
+  without making the other Tarwin layers import Darwin.
+- `tessera/build/tarwin-hosted` composes Tarwind, the hosted kernel, as a
+  regular Swift macOS process. It boots time, objects, syscalls, storage,
+  networking, scheduler integration and diagnostics; it opens or creates a
+  sparse TRFS data disk, verifies and mounts a supplied read-only system
+  volume, exposes serialized TRFS operations, implements scoped network
+  policy and socket readiness, and keeps kernel-object state behind the
+  kernel lock.
+- `tarwin-task` implements the versioned Mach command/check-in protocol and
+  the sandboxed task executable. One task reserves the 64 GiB task window,
+  receives memory-entry and thread commands and clears its bootstrap port
+  before serving commands.
+- `TarwinHostedImage` and the syscall hosted packages implement pieces of the
+  image trap rewrite/enrollment and gate decode machinery needed for a
+  verified Tarwin image to enter the hosted gate.
+- `tarwin-hosted-sign` signs hosted **debug-application-only** AArch64 images
+  with the pinned development trust fixture. Those keys never authorize
+  system images or production applications.
+- Hosted conformance boots real Tarwind compositions for object, IPC,
+  syscall, synchronization, storage, network-policy, crash and scheduling
+  mapping cases. The hosted I/O preflight builds the real sandboxed
+  `tarwin-task`, boots Tarwind over a fresh disposable data disk and a
+  generated read-only TRFS fixture, checks ordered boot/measurement witnesses,
+  receives the task check-in, terminates and reaps the child, writes one
+  authenticated data file, shuts down, remounts and reads it back.
+- macOS driver packages exercise host Metal, HID, audio, power and display
+  services. Hosted Metal validation reads pixels back from the real Metal
+  queue.
+
+These are user-mode integration facts. They do not mean a full Tessera.app or
+a signed guest application userland is finished.
+
+### 4.2 What is not yet established
+
+The following must not be claimed from the existing evidence:
+
+- a user-facing Tessera.app boot of the desktop;
+- an end-to-end signed guest application exchanging file and network I/O;
+- guest-visible file/node/network system-call providers wired through a real
+  application process;
+- verified launch, guest memory transport and normal exit as one production
+  path;
+- graphics through a running MosaicDisplay userland;
+- native aarch64/x64/rv64 acceptance or any performance gate.
+
+`conformance/hosted-e2e` keeps its full application run unavailable until
+those pieces exist. A successful preflight, signer test, SDK source file or
+in-kernel diagnostic gate call is not guest I/O. The normative product shape
+is [../../tessera/roadmap/TarwinHosted.md](../../tessera/roadmap/TarwinHosted.md);
+where that roadmap describes unfinished end state, the implementation documents
+named above determine the current state.
+
+One macOS-specific task-host fact is already pinned: on macOS 26.6.2 the probe
+could write `TPIDR_EL0` but the value did not survive a blocking `nanosleep`.
+Hosted TLS therefore uses the gate-page TCB access path rather than relying on
+`TPIDR_EL0` preservation.
+
+### 4.3 Repeating the hosted evidence
+
+Use Apple silicon macOS 26 or later, a current Swift toolchain and `swiftq`.
+From `tessera-packages/tarwin`, the principal targeted entry points are:
+
+```sh
+swiftq run swift test --package-path ../tessera/build/tarwin-hosted \
+  --filter TarwindKernelTests
+swiftq run swift test --package-path conformance/tarwind-hosted \
+  --filter HostedConformanceTests
+sh conformance/hosted-e2e/check.sh
+swiftq run swift test --package-path tarwin-arch-hosted \
+  --filter <changed-suite>
+swiftq run swift test --package-path tarwin-task \
+  --filter TaskCommandTests
+```
+
+`conformance/hosted-e2e/check.sh` queues its own Swift builds and tests. It
+must pass exactly as written; weakening its missing-system or damaged-anchor
+refusals is not a valid way to make it pass. Use the root
+`platform-tests.sh` Darwin gate for the complete hosted integration sweep,
+including the hosted package loop, kernel-ports/conformance suites, fuzz and
+scale host evidence, macOS driver packages and Metal validation.
+
+Hosted evidence is development evidence. It may expose races and integration
+failures early because it runs the same production packages, but it never
+counts as the native reference-ISA acceptance required for release.
+
+## 5. macOS machine preparation
+
+There is no portable default for every piece of harness equipment. Install or
+select tools through the host's normal toolchain mechanisms and let the
+scripts discover them; do not hard-code one machine's installation root in
+repository content. The integration gate needs or uses:
+
+- `swiftq` and `nice` for shared-machine compile discipline;
+- a Swift toolchain whose Embedded Swift standard libraries cover
+  `aarch64-none-none-elf`, `x86_64-unknown-none-elf` and
+  `riscv64-none-none-eabi` for the compile and execution probes;
+- `qemu-system-aarch64`, `qemu-system-x86_64`, `qemu-system-riscv64` and a
+  `timeout` command for machine execution probes;
+- Clang, `lld-link`, `ld.lld`, `llvm-nm`, `llvm-objcopy` and related LLVM
+  object tools for the transfer and object-inspecting probes;
+- `mformat`, `mcopy`, `mmd`, `openssl`, `python3` and `truncate` for the UEFI
+  transfer probes;
+- EDK II firmware images through `QEMU_FIRMWARE` or the explicit variables in
+  section 2.2;
+- `swtpm` for the measured-boot cold-remount qtest;
+- LLDB for the stop-guest serial-debugger validation;
+- a Metal-capable Mac for hosted Metal and Metal guest validation.
+
+The script resolves LLVM tools through `PATH`, `xcrun` or a discovered
+Homebrew LLVM installation without writing machine paths into the tree. If a
+tool is absent, the corresponding row is missing evidence. Do not delete the
+diagnostic or weaken the probe merely to make the output quiet.
+
+## 6. Release packaging validation
+
+Release packaging is an independent trust boundary. The detailed contract is
+[../packaging/README.md](../packaging/README.md); the operational rules are:
+
+1. Validate the publication directory with `tarwin-package-check` before it
+   is served or copied.
+2. Pack it into the reproducible TPK1 artifact with `tarwin-package-pack`.
+3. Use `tarwin-package-pack validate` for end-to-end artifact authentication.
+   `verify` proves object bytes match the archive index; `validate` also
+   extracts and authenticates the train under installation trust and checks
+   the self-describing header against the signed manifests.
+4. Stage carried media, bootable recovery media, recovery volume/disk images,
+   complete release layouts, mirror trees and macOS transport archives only
+   from authenticated input, then run the matching `*check` command.
+
+Representative commands are:
+
+```sh
+tarwin-package-check --publication <directory> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+
+tarwin-package-pack validate --package <archive> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+
+tarwin-package-pack bootimage --package <archive> --output <volume-image> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+
+tarwin-package-pack releasecheck --release <release-directory> \
+  --release-root <root-certificate.der> \
+  --boot-driver <archive-member>
+```
+
+Repeat `--boot-driver` in installation-policy load order and supply platform
+roots, revocations, trust policy, time and security floor exactly as release
+policy requires. The packaging README defines those options and the remaining
+`media`, `bootmedia`, `bootdisk`, `release`, `macosarchive`, mirror,
+metadata and catalog forms.
+
+The macOS ZIP64 transport archive is only the macOS-native transport form of
+an already authenticated release layout. It is not a substitute for archive
+authentication, boot-set authentication or mirror discovery validation.
+Likewise, `.DS_Store` and `._*` names are tolerated only as macOS metadata in
+carried-media layouts; recovery never interprets them.
+
+The package validation suite is part of the root integration gate. For a
+targeted packaging change, run only the changed suite through the queue, for
+example:
+
+```sh
+swiftq run swift test --package-path packaging --filter <changed-suite>
+```
+
+## 7. Minimum coherent validation for a change
+
+Use the smallest evidence that actually exercises the change:
+
+- **Package logic:** the package's filtered behavioral test.
+- **Kernel-profile or freestanding source:** the package's own embedded gate,
+  plus `conformance/check-embedded.sh` when cross-module composition is
+  affected. The conformance script queues its compiler jobs through `swiftq`.
+- **Boot-chain behavior:** the narrowest `boot-tests.sh --only=<area>` and
+  architecture selection that covers the change; use `--print-plan` first when
+  selecting an unfamiliar area.
+- **End-to-end boot boundary movement:** rerun the boot that moved and update
+  `boundaries.tsv` with the harness recording mode in the same change.
+- **Hosted kernel/task behavior:** the targeted Tarwind, task or hosted
+  conformance filter, then `conformance/hosted-e2e/check.sh` when task
+  lifecycle, storage or boot witnesses are affected.
+- **Release artifact behavior:** the targeted packaging suite plus the exact
+  artifact check command whose contract changed.
+- **Documentation-only change:** no compile is required, but reread the owned
+  files for consistency and never introduce instructions that bypass `swiftq`.
+
+A complete integration pass is `sh platform-tests.sh`; it is deliberately
+broad and long. A green targeted test is not a claim that the whole gate or a
+boot matrix row passed.
+
+## 8. Documentation update rules
+
+When a milestone lands, update the durable records in the same request:
+
+- behavior or API contract: the package specification/readme;
+- design choice: `decisions.md`;
+- requirement evidence or remaining boundary: `coverage.md`;
+- landed-sequence audit: `spec-audit.md` when the audit lane folds it;
+- operator command, host requirement or evidence interpretation: this file.
+
+Do not write unimplemented roadmap behavior as present tense. Use exact
+evidence language: implemented, integration-tested, booted under QEMU,
+recorded as an implementation boundary, unavailable, or not yet wired.
