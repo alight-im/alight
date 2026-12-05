@@ -28,6 +28,8 @@ public enum ImageSignatureError: Error, Equatable, Sendable {
   /// Not an unsigned image of `linkKernelImage` for the architecture.
   case notAnUnsignedImage
   case emptyChain
+  /// The chain is not the canonical two-certificate-chain JSON object note 2 carries.
+  case malformedChain
   /// The image with its note did not pass the loader's inspection.
   case rejectedByLoader
   case wrongSignatureLength
@@ -49,6 +51,12 @@ public func prepareImageSignature(
   guard !chain.isEmpty, let chainCount = UInt32(exactly: chain.count) else {
     throw .emptyChain
   }
+  // Certificates inside the chain remain opaque to the producer, but the
+  // envelope wire form is not: it is exactly the canonical chain object the
+  // verifier parses. Reject malformed JSON before writing an artifact whose
+  // signatures could never be authenticated.
+  let canonicalChain = chain.withUnsafeBytes { CertificateChainJSON($0) != nil }
+  guard canonicalChain else { throw .malformedChain }
   // The linker's notes are one file-only stream named by one PT_NOTE and one
   // SHT_NOTE. The stream is rewritten at the end of the file with note 2
   // appended; nothing that is loaded moves.

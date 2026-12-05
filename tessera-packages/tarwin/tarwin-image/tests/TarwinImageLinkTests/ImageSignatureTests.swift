@@ -129,6 +129,9 @@ private func tarbootReads(_ image: [UInt8], _ architecture: KernelImageArchitect
     #expect(throws: ImageSignatureError.emptyChain) {
       try prepareImageSignature(image, architecture: .aarch64, chain: [])
     }
+    #expect(throws: ImageSignatureError.malformedChain) {
+      try prepareImageSignature(image, architecture: .aarch64, chain: Array("not a chain".utf8))
+    }
     #expect(throws: ImageSignatureError.wrongSignatureLength) {
       try completeImageSignature(first, ed25519: [1], mldsa65: [2])
     }
