@@ -1,4 +1,115 @@
 # Tarwin specification audit
+Round 160, first increment, at 17965: fold the Tarwin-affecting landed
+changes of 17943 to 17965. They are 17943 (the SCMI driver implements pin
+control: `SCMIPlatform` carries the pin-control protocol beside base, clock,
+voltage, reset and power in the versions of SCMI 1.0 to 3.2, pin states are
+selected, replaced and released and pins configured through small bounded
+command sequences rather than scans of every resource, pin-group membership
+is inverted once for per-pin answers, and the driver registers a family for
+each of the five protocols the platform has; section 20),
+17944 (the PS/2 input driver supports ALPS protocol version 3 Pinnacle and
+Rushmore touchpads: the generation is detected from the command-mode
+firmware response, the trackstick register is probed and a present
+DualPoint stick configured, the command-mode registers are programmed for
+absolute mode on both generations — Pinnacle at the zero base and Rushmore
+at c2c0 — position and semi-multi-touch bitmap packets are decoded into a
+two-contact precision touchpad report with the sticky opposite corner, the
+firmware finger count and the zero-pressure fluke filter, and the register
+conversation is reapplied on resume; section 20),
+17946 (aarch64 user process PAC keys are separated from memory topology:
+the initial user frame's process PAC bank reference remains zero because
+key authority is not memory topology, and the final user-return gate binds
+it with `bindArmUserPACKeyBank` before publication of the frame, with the
+entry assembly, trap layout, exception stack and per-CPU block carrying the
+bank through the real syscall-entry object; sections 8 and 25),
+17947 (PCIe shared virtual addressing evidence is refined: a zero PRI
+outstanding-page-request capacity is represented exactly even though it
+cannot service SVA, and only contradictory allocation state — an allocation
+above the maximum — is malformed rather than the zero maximum itself;
+section 20),
+17949 (the image verifier reports a complete segment census: the
+single-image report's `segment-census-*` lines account for every ELF
+program header — total headers, PT_LOAD count, the exact read-execute,
+read-only and read-write load classes, other load flag combinations,
+PT_TLS, PT_GNU_RELRO, PT_NOTE and all other header types — as reporting
+over bytes already admitted by the loader inspections, never a second
+admission rule; sections 6 and 36),
+17950 (rv64 initial thread state binds the shadow-stack proof instead of a
+bare user SSP: the validated initial control stack names the machine's
+physical root, the thread's own stack byte count and a shadow pointer
+exactly at the shadow extent's upper bound, replacing the raw address
+checks with the proof binding; sections 8 and 25),
+17951 (linkage validation requires TLS relocation slots in RELRO: a
+load-time TLS slot is read-only after relocation sealing, so being writable
+during staging is only half of its placement proof — the same bytes must
+also lie in the file-backed part of the image's PT_GNU_RELRO header at the
+same image displacement, validated exactly against the program headers;
+sections 6 and 25),
+17952 (the Metal host completion check validates exact completion
+identities: the TMC1 epoch, serial, surface and phase rather than merely a
+matching phase byte; section 22),
+17953 (the aarch64 control-flow-integrity installation is exported as the
+global entry symbol `tarwin_aarch64_install_cfi` so the entry-assembly gate
+and boot compositions can name it; sections 8 and 25),
+17954 (the SMP scheduling probe proves hot-plug sleep timer evacuation:
+evacuating a processor moves every sleeping resident to the surviving
+processor and moves its armed sleep timer with it, so the original deadline
+arrives neither early nor from the evacuated queue, and the evacuation scan
+covers every resident in one pass bounded by the coordinator's thread
+limit; sections 12 and 17),
+17956 (tarwin-hv proves aarch64 nested stage-one walks end to end over real
+radix tables: the integration guest's 16 KiB stage-one tables — level one
+at IPA 0x10000 with a 37-bit virtual width starting the walk architecturally
+at level one — resolve through the machine's real stage-two tables, and a
+user read-only dirty-bit-managed leaf must clear AP[2] atomically before a
+write access proceeds; section 23),
+17959 (tvmm's virtio-sound device retains waiting input exactly in the same
+shape as the inflate and deflate queues before it: control and I/O
+transfers gather the device request once, snapshot the exact bytes of the
+waiting head command, and a retry re-presents those retained bytes through
+the input override rather than regathering memory the still-uncompleted
+driver could have overwritten, with reset remaining the cancellation point;
+sections 14 and 23),
+17960 (the root platform gate wires the boot-composition host suites in:
+the kernel composition's own firmware package walks the static ACPI tables
+of x64's section 6.7 processor enumeration and section 30.1 reset exactly
+as the linked kernel compiles it, and the stage-0 packager's suite proves
+the W0 image and boot-set production the signed boot chains boot, as
+portable host integration of the boot chain rather than macOS-only paths;
+section 34),
+17961 (zoned block writes are ordered exactly: on zoned media every write,
+FUA write, write-zeroes or atomic write also waits for earlier ones in the
+same zone however disjoint their blocks are, because they share the zone's
+one write pointer, while writes in different zones remain independent;
+section 16),
+17964 (the tarwin-ipc large-transfer composition is gated as embedded:
+`large/check-embedded.sh` compiles `TarwinIPCLarge` and the memory-manager
+kernel modules it joins as freestanding Embedded Swift with allocation
+disabled for AArch64, x86-64 and RV64, so the copy-on-write composition is
+held to the freestanding boundary like the core package; sections 9 and
+34), and
+17965 (the hosted machine's per-CPU deadline comparator is bound to the
+deep timer lane's architectural hardware as `HostedDeadlineTimerHardware`,
+recorded centrally as TS-188: arming replaces the previous program exactly
+as the one-shot comparators do, disarming withdraws an already pending
+timer interrupt, and hosted validation exercises a boot timer delivered
+exactly when the counter crosses the closing window and a two-CPU UTC step
+machine-complete only after the remote CPU's lane recomputes its wall-clock
+projections and reprograms its own comparator; section 17).
+
+Sequences 17945, 17948, 17955, 17957, 17958 and 17962 are KiOS
+implementation work with no Tarwin implementation change in their landed
+paths. Sequence 17963 is the previous Tarwin documentation audit fold
+itself. Sequences after 17965 remain unaudited. Run here: nothing; every
+fold is read-only source evidence. No status word changed. No
+specification text changed; the coverage evidence update and the
+implementation-decision copies are recorded in their own files.
+
+Decision-log integrity in this increment: TS-188 is copied verbatim from
+`tarwin-time/decisions.md`. The central ledger's remaining duplicate
+identifiers AR-045, RC-014 and SY-001 still require implementer
+renumbering.
+
 Round 159, first increment, at 17942: fold the Tarwin-affecting landed
 changes of 17900 to 17942. They are 17904 (W1 firmware-measurement
 verification is now exact: `verifyFirmwareMeasurements` walks the protected

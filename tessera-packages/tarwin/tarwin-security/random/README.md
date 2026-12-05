@@ -106,6 +106,21 @@ provider cannot detect a restore while a key callback or guest is running.
 The trusted leaf must not retain or log either view. The platform owns
 architectural installation/restoration and clearing any transient state.
 
+A generated bank whose ten words are all zero is refused before the process is
+claimed: the architecture cannot distinguish that bank from missing key
+installation, so using it as process key material would fail closed only after
+the child had already been issued keys. The practical probability of random
+zero key material is negligible; the check exists so malformed or fixed entropy
+cannot silently create a permanent unusable process.
+
+At the final user-return transition `ArmProcessKeys.bindUserFrame` is the
+canonical binding operation. It repeats the owning-process, pinned-root,
+runnable-thread, dispatch-gate and live-generation proofs, then writes only the
+pinned bank's kernel address into the frame's process-key word through the
+architecture binding primitive. The frame never receives key material. Wrong
+ownership, unavailable restore evidence, an invalid frame shape or an all-zero
+bank writes nothing; a missing or changed generation retires the bank.
+
 ArmProcessKeySigner is the loader-facing use of that IA borrow: it implements
 TarwinLoader's StoragePointerSigner for one pinned process load, rechecking
 the owning process, root, job gate and live generation for every pointer. The

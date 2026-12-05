@@ -42,10 +42,10 @@ public func validDebugMemoryMap(
   var index: UInt64 = 0
   while index < regionCount {
     guard let span = region(index), span.length != 0,
-      span.start <= 0xffff_ffff_ffff_ffff - span.length + 1
+      span.length - 1 <= 0xffff_ffff_ffff_ffff - span.start
     else { return false }
     if index != 0 && span.start <= previousLastByte { return false }
-    previousLastByte = span.start + span.length - 1
+    previousLastByte = span.start + (span.length - 1)
     index += 1
   }
   return true

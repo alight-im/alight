@@ -365,8 +365,15 @@ public func payloadMain(
   pin(chain.releaseRoot)
   pin(chain.platformRoot)
   pin(chain.revocations)
-  guard let normalized = normalizeSoCPinnedSpans(pinned, count: pinnedCount, pageSize: 4096),
-    let cuts = arenaState.pointee.array(UInt64.self, 1024),
+  guard let normalized = normalizeSoCPinnedSpans(pinned, count: pinnedCount, pageSize: 4096)
+  else { halt(console, "the memory layout is unusable") }
+  // Placement and map composition size their cut scratch from the memory
+  // inventory, not from a fixed small machine shape. The kernel extent is
+  // always present when the map is written; the panic record may be.
+  guard reservationCount < Int.max / 2 - 16 else { halt(console, "the memory layout is unusable") }
+  let placementCutCount = 2 * (reservationCount + normalized + 1)
+  let mapCutCount = 2 * (reservationCount + 3) + 4 + (panicRecord == nil ? 0 : 2)
+  guard let cuts = arenaState.pointee.array(UInt64.self, max(placementCutCount, mapCutCount)),
     let scratch = arenaState.pointee.bytes(8192),
     let transcript = arenaState.pointee.bytes(bootSetSigningTranscriptBytes),
     let revocations = RevocationWireList(physical(chain.revocations)),

@@ -1,3 +1,4 @@
+import TarwinArchAarch64
 import TarwinKernelRandom
 import TarwinObject
 import TarwinProcessKeys
@@ -262,6 +263,98 @@ final class ProcessKeyTests: XCTestCase {
             }
             // Implicit destruction also scrubs the full bank.
             XCTAssertTrue(bank.allSatisfy { $0 == 0 })
+          }
+        }
+      }
+    }
+  }
+
+  func testUserFrameBindingPublishesOnlyTheLiveBankAddress() {
+    let ids = KoidSource()
+    let job = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+    var nodes = [JobNode()]
+    var members = [JobMember()]
+    let limits = JobLimits(
+      processes: 1, threadsPerProcess: 2, handlesPerProcess: 4, footprint: 4096, cpuShare: 1,
+      maxQos: 1, jetsamBand: 1, ioRank: 1, entitlements: 0, denials: 0, killOnClose: false)
+    nodes.withUnsafeMutableBufferPointer { jobs in
+      members.withUnsafeMutableBufferPointer { slots in
+        let tree = JobTree(jobs: jobs, members: slots, root: job, limits: limits)!
+        let root: UInt64 = 0x4000
+        withChild(ids, tree, root) { child in
+          var storage = [UInt64](repeating: 0, count: 10)
+          storage.withUnsafeMutableBufferPointer { bank in
+            [UInt8](0..<96).withUnsafeBytes { seed in
+              let sample = UnsafeRawBufferPointer(rebasing: seed[64...])
+              var rng = KernelRandom(
+                policy: .certified, bootSeed: .init(rebasing: seed[..<64]), hardware: sample,
+                source: .physicalHardware, generation: .physical)!
+              guard
+                let keys = ArmProcessKeys(
+                  child: &child, root: root, tree: tree, storage: bank, random: &rng,
+                  generation: .physical)
+              else { return XCTFail() }
+              let threadHeader = ObjectHeader(
+                source: ids, ownerJob: job.koid, kind: TarwinKind.thread, maximumRights: 0)!
+              withUnsafePointer(to: threadHeader) { header in
+                var execution = ThreadExecution(
+                  header: header, process: child.member, job: tree.root)!
+                armTestLaunch(&execution)
+                withUnsafeMutablePointer(to: &execution) { thread in
+                  XCTAssertEqual(
+                    child.join(thread, qos: 0, realtimeEntitled: false, tree: tree), .added)
+                  XCTAssertTrue(child.start(threadHeader.koid, tree: tree))
+                  let frame = UnsafeMutableRawBufferPointer.allocate(
+                    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+                  defer { frame.deallocate() }
+                  for index in frame.indices { frame[index] = 0 }
+
+                  XCTAssertFalse(
+                    keys.bindUserFrame(
+                      child: child, thread: thread.pointee, root: root + 1, tree: tree,
+                      current: { .physical }, frame: frame))
+                  XCTAssertTrue(frame.allSatisfy { $0 == 0 })
+                  let short = UnsafeMutableRawBufferPointer(
+                    start: frame.baseAddress, count: ArmTrapLayout.size - 1)
+                  XCTAssertFalse(
+                    keys.bindUserFrame(
+                      child: child, thread: thread.pointee, root: root, tree: tree,
+                      current: { .physical }, frame: short))
+                  let underaligned = UnsafeMutableRawBufferPointer(
+                    start: frame.baseAddress.map { $0 + 8 }, count: ArmTrapLayout.size)
+                  XCTAssertFalse(
+                    keys.bindUserFrame(
+                      child: child, thread: thread.pointee, root: root, tree: tree,
+                      current: { .physical }, frame: underaligned))
+                  XCTAssertTrue(frame.allSatisfy { $0 == 0 })
+
+                  XCTAssertTrue(
+                    keys.bindUserFrame(
+                      child: child, thread: thread.pointee, root: root, tree: tree,
+                      current: { .physical }, frame: frame))
+                  let frameBase = frame.baseAddress!
+                  XCTAssertEqual(
+                    frameBase.load(fromByteOffset: ArmTrapLayout.userPACKeyBank, as: UInt64.self),
+                    UInt64(UInt(bitPattern: bank.baseAddress!)))
+                  for offset in 0..<ArmTrapLayout.allocationSize
+                  where !(ArmTrapLayout.userPACKeyBank..<(ArmTrapLayout.userPACKeyBank + 8))
+                    .contains(offset) {
+                    XCTAssertEqual(frame[offset], 0)
+                  }
+
+                  for index in frame.indices { frame[index] = 0 }
+                  XCTAssertFalse(
+                    keys.bindUserFrame(
+                      child: child, thread: thread.pointee, root: root, tree: tree,
+                      current: { nil }, frame: frame))
+                  XCTAssertFalse(
+                    keys.bindUserFrame(
+                      child: child, thread: thread.pointee, root: root, tree: tree,
+                      current: { .physical }, frame: frame))
+                  XCTAssertTrue(frame.allSatisfy { $0 == 0 })
+                }
+              }
+            }
           }
         }
       }

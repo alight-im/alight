@@ -118,6 +118,14 @@ public struct SwapVictimRungReport: Equatable, Sendable {
   public var swapped: UInt64 = 0
   /// Conversion failures that ended the rung.
   public var failed: UInt64 = 0
+  /// Victim selections whose bounded revocation or backing-coordination work
+  /// did not permit conversion. These are already inside `attempted`, because
+  /// swap counts selected owner candidates; they are not extra production
+  /// quantum, but they do end the rung's immediate repetition.
+  public var blocked: UInt64 = 0
+  /// Backing-transfer completion or cancellation refusals across all passes.
+  /// These are coordination invariant failures, never candidate refusals.
+  public var transferFinishRefusals: UInt64 = 0
   /// No memory-resident victim reached the swap threshold in the final pass.
   public var exhaustedVictims = false
   /// Exact republication reselected a victim already attempted in one pass.
@@ -134,10 +142,11 @@ public struct SwapVictimRungReport: Equatable, Sendable {
 /// Execute the swap rung for up to `pages` compressed pages by repeating
 /// bounded victim-ordered write-out passes. The victim pass is the quantum;
 /// this runner is the ladder-assignment join. It stops at the first failed
-/// conversion, missing or repeated victim, global victim exhaustion, or any
-/// zero-production quantum, because those are mechanism states rather than
-/// batch-cutoff evidence. Only the deficit still owed is given to the next
-/// quantum, so the final pass never overshoots the rung assignment.
+/// conversion, coordination-blocked victim, transfer-edge refusal, missing or
+/// repeated victim, global victim exhaustion, or any zero-production quantum,
+/// because those are mechanism states rather than batch-cutoff evidence. Only
+/// the deficit still owed is given to the next quantum, so the final pass
+/// never overshoots the rung assignment.
 public func executeSwapVictimRung(
   directory: inout CompressedPoolDirectory,
   thresholds: ColdnessThresholds,
@@ -159,12 +168,15 @@ public func executeSwapVictimRung(
     report.attempted += UInt64(pass.attempted)
     report.swapped += UInt64(pass.swapped)
     report.failed += UInt64(pass.failed)
+    report.blocked += UInt64(pass.blocked)
+    report.transferFinishRefusals += UInt64(pass.transferFinishRefusals)
     report.exhaustedVictims = pass.exhaustedVictims
     report.victimRepeated = pass.victimRepeated
     report.victimMissing = pass.victimMissing
 
-    if pass.failed != 0 || pass.victimRepeated || pass.victimMissing
-      || pass.exhaustedVictims || pass.swapped == 0
+    if pass.failed != 0 || pass.blocked != 0 || pass.transferFinishRefusals != 0
+      || pass.victimRepeated || pass.victimMissing || pass.exhaustedVictims
+      || pass.swapped == 0
     { break }
   }
   return report
