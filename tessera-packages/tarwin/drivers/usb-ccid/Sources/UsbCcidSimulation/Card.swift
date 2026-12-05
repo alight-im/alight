@@ -169,7 +169,138 @@ public final class SimulatedSmartCard {
     ppsDone = false
     negotiatedProtocol = nil
     negotiatedSpeed = nil
+    characterBuffer = []
+    characterPhase = .start
     return answerToReset
+  }
+
+  // MARK: Characters
+
+  /// The instructions whose T=0 commands carry data to the card: after
+  /// the procedure byte the host goes on transmitting for these, while
+  /// every other command's third byte counts what the card sends back.
+  /// The direction is the command's own, as on a real card; the two
+  /// sides can only agree when they mean the same command.
+  public var caseThreeInstructions: Set<UInt8> = [0xa0, 0xd0]
+
+  private enum CharacterPhase {
+    /// Nothing of a command is there yet.
+    case start
+    /// Bytes two to five of a T=0 header are being collected.
+    case header
+    /// A protocol parameter selection is being collected.
+    case selection
+    /// The command's data bytes are being collected.
+    case data
+  }
+  private var characterPhase: CharacterPhase = .start
+  private var characterBuffer: [UInt8] = []
+
+  /// One character from the host at the card's contact, as a reader of
+  /// the character exchange level delivers it, knowing no protocol; the
+  /// characters the card answers with. The procedure bytes of T=0 are
+  /// the card's own: its echo of INS once the header is whole, before
+  /// any byte of the answer. Which protocol answers is the one the
+  /// reset and any selection put in force.
+  public func character(_ byte: UInt8) -> [UInt8] {
+    guard powered, !silent else { return [] }
+    // A selection is the one exchange that is neither protocol's, and
+    // only as the first exchange after the reset: its first byte names
+    // it before anything else. A byte that is not its start is the
+    // protocol's beginning, and no selection can follow it (ISO/IEC
+    // 7816-3 section 9).
+    if characterPhase == .start || characterPhase == .selection {
+      if characterPhase == .start, byte == 0xff, !ppsDone {
+        characterBuffer = [byte]
+        characterPhase = .selection
+        return []
+      }
+      if characterPhase == .selection { return selectionCharacter(byte) }
+      if !ppsDone { ppsDone = true }
+    }
+    let protocol1 = negotiatedProtocol ?? options.protocols.first ?? 0
+    if protocol1 == 1 { return blockCharacter(byte) }
+    return t0Character(byte)
+  }
+
+  private func selectionCharacter(_ byte: UInt8) -> [UInt8] {
+    characterBuffer.append(byte)
+    guard characterBuffer.count >= 2 else { return [] }
+    let descriptor = characterBuffer[1]
+    var count = 3
+    if descriptor & 0x10 != 0 { count += 1 }
+    if descriptor & 0x20 != 0 { count += 1 }
+    if descriptor & 0x40 != 0 { count += 1 }
+    guard characterBuffer.count >= count else { return [] }
+    characterPhase = .start
+    let request = characterBuffer
+    characterBuffer = []
+    let (_, echo) = ppsExchange(request)
+    return echo ?? []
+  }
+
+  private func blockCharacter(_ byte: UInt8) -> [UInt8] {
+    characterBuffer.append(byte)
+    guard characterBuffer.count >= 3 else { return [] }
+    let check = options.crc ? 2 : 1
+    guard characterBuffer.count >= 3 + Int(characterBuffer[2]) + check else { return [] }
+    let frame = characterBuffer
+    characterBuffer = []
+    return block(frame) ?? []
+  }
+
+  /// The NULL bytes the card spins with while it works on the command,
+  /// one per waiting time extension it is set to ask for.
+  private func nulls() -> [UInt8] {
+    let count = waitingExtensions
+    waitingExtensions = 0
+    return Array(repeating: 0x60, count: count)
+  }
+
+  private func t0Character(_ byte: UInt8) -> [UInt8] {
+    switch characterPhase {
+    case .start:
+      characterBuffer = [byte]
+      characterPhase = .header
+      return []
+    case .selection:
+      // Not reached: a selection is answered before either protocol.
+      return []
+    case .header:
+      characterBuffer.append(byte)
+      guard characterBuffer.count == 5 else { return [] }
+      let header = characterBuffer
+      let ins = header[1]
+      if caseThreeInstructions.contains(ins) {
+        // The host goes on: its length byte counts the data it sends.
+        if header[4] == 0 {
+          protocolErrors.append("a T=0 command with data of zero bytes")
+          characterPhase = .start
+          characterBuffer = []
+          return nulls() + [0x67, 0x00]
+        }
+        characterPhase = .data
+        return nulls() + [ins]
+      }
+      characterPhase = .start
+      characterBuffer = []
+      guard let response = commandT0(header) else { return [] }
+      // A command the card carries out is acknowledged before its
+      // data; one it refuses from the header alone is answered with
+      // the status words directly, no transfer having begun (ISO/IEC
+      // 7816-3 section 10.3.3: the procedure byte is the echo only
+      // when bytes are to pass).
+      if response.count <= 2 { return nulls() + response }
+      return nulls() + [ins] + response
+    case .data:
+      characterBuffer.append(byte)
+      let needed = 5 + Int(characterBuffer[4])
+      guard characterBuffer.count == needed else { return [] }
+      characterPhase = .start
+      let whole = characterBuffer
+      characterBuffer = []
+      return commandT0(whole) ?? []
+    }
   }
 
   // MARK: Protocol and parameters selection

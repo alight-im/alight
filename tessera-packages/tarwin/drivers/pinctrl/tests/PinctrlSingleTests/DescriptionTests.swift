@@ -149,6 +149,48 @@ final class DescriptionTests: XCTestCase {
     XCTAssertEqual(bench.model.register(0x14), 0x102)
   }
 
+  func testGPIORangesAreReadInFirmwareOrder() throws {
+    let blob = tree(
+      controller(
+        extra: [("pinctrl-single,gpio-range", cells(7, 0, 3, 0, 11, 3, 9, 1, 99))],
+        children: [
+          Node("range-a", [("phandle", cells(7)), ("#pinctrl-single,gpio-range-cells", cells(3))]),
+          Node("range-b", [("phandle", cells(11)), ("#pinctrl-single,gpio-range-cells", cells(4))]),
+          Node("uart0", [("pinctrl-single,pins", cells(0, 1))]),
+        ]))
+    let description = try pinctrlSingleDescription(
+      deviceTree: blob, path: "/soc/pinmux@4a100800"
+    ).get()
+    XCTAssertEqual(
+      description.gpioRanges,
+      [
+        PinctrlSingleGPIORange(
+          handle: 7, nodeName: "range-a", pinBase: 0, pinCount: 3, gpioFunction: 0),
+        PinctrlSingleGPIORange(
+          handle: 11, nodeName: "range-b", pinBase: 3, pinCount: 9, gpioFunction: 1),
+      ])
+  }
+
+  func testGPIORangesOutOfShapeRefuseTheController() {
+    let rangeNode = Node(
+      "range", [("phandle", cells(7)), ("#pinctrl-single,gpio-range-cells", cells(3))])
+    let state = Node("uart0", [("pinctrl-single,pins", cells(0, 1))])
+    let cases: [(String, [UInt8], [Node])] = [
+      ("a missing range node", cells(9, 0, 1, 0), [rangeNode, state]),
+      ("a short range", cells(7, 0, 1), [rangeNode, state]),
+      ("an empty range", cells(7, 0, 0, 0), [rangeNode, state]),
+      ("a range property that is not cells", [1, 2, 3], [rangeNode, state]),
+    ]
+    for (name, ranges, children) in cases {
+      let blob = tree(controller(extra: [("pinctrl-single,gpio-range", ranges)], children: children))
+      guard
+        case .notAController? = pinctrlSingleDescription(
+          deviceTree: blob, path: "/soc/pinmux@4a100800"
+        ).failure
+      else { return XCTFail(name) }
+    }
+  }
+
   func testOnlyTheNodeAtThePathIsRead() {
     let blob = tree(controller(children: [Node("uart0", [("pinctrl-single,pins", cells(0, 1))])]))
     for path in [

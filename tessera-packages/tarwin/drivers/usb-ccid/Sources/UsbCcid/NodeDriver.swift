@@ -290,9 +290,6 @@ public final class UsbCcidNodeDriver: Driver {
     else {
       return .failure(.unsupported("the interface has no usable CCID descriptor"))
     }
-    guard function.level != .character else {
-      return .failure(.unsupported("the reader leaves the card's characters to the host"))
-    }
     if case .interfaces(let reach) = usb.scope, !function.interfaces.isSubset(of: reach) {
       return .failure(.unsupported("the node does not reach the interface"))
     }

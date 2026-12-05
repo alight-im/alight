@@ -166,6 +166,11 @@ public final class UsbCcidDriver {
     var strays = 0
   }
   private var flight: Flight?
+  /// The wire step running on a character-level reader: the protocol's
+  /// characters the command with the reader is carrying. Set while one
+  /// command's characters are being exchanged; the answer the step ends
+  /// with is handed to the protocol's own handling as one message.
+  private var pump: UsbCcidCharacterExchange?
   private var outputOnBus = false
   private var inputOnBus = false
   private var interruptOnBus = false
@@ -275,15 +280,14 @@ public final class UsbCcidDriver {
 
   /// `client` and `region` are the driver's ends of a `UsbDevice` session
   /// whose scope holds the function's interface, the region at least
-  /// `regionBytes(function:configuration:)` long. Nil for a reader that
-  /// leaves the single characters to the host, which this driver does not
-  /// drive, and for a configuration that does not fit the function.
+  /// `regionBytes(function:configuration:)` long. Nil for a configuration
+  /// that does not fit the function.
   public init?(
     function: UsbCcidFunction, configuration: UsbCcidConfiguration = UsbCcidConfiguration(),
     client: consuming UsbDeviceRingClient, region: UsbTransferRegion
   ) {
     let layout = Layout(function, configuration)
-    guard function.level != .character, layout.message > UsbCcidMessage.headerBytes + 4,
+    guard layout.message > UsbCcidMessage.headerBytes + 4,
       configuration.responseBytes >= 2, configuration.responseMilliseconds >= 1,
       configuration.pollMilliseconds >= 1, configuration.retryLimit >= 1,
       configuration.failureLimit >= 1, configuration.extensionLimit >= 0, function.slots <= 256,
@@ -487,7 +491,6 @@ public final class UsbCcidDriver {
     work.apdu = apdu
     work.command = command
     switch function.level {
-    case .character: return .failure(.unsupported("the reader carries no protocol"))
     case .shortAPDU:
       guard !command.extended, apdu.count <= dataBytes else {
         return .failure(.unsupported("the reader takes no APDU that long"))
@@ -495,7 +498,7 @@ public final class UsbCcidDriver {
       sendPiece(&work)
     case .extendedAPDU:
       sendPiece(&work)
-    case .tpdu:
+    case .character, .tpdu:
       switch link {
       case .t0:
         // T=0 has one length byte each way; longer APDUs need the card's
@@ -754,6 +757,7 @@ public final class UsbCcidDriver {
     }
     flight = nil
     abort = nil
+    pump = nil
     outbox = []
     outboxHead = 0
     result.notifyClient = true
@@ -787,9 +791,27 @@ public final class UsbCcidDriver {
   {
     let number = abort ?? sequence
     if abort == nil { sequence &+= 1 }
+    var data = command.data
+    if function.level == .character, command.kind == .transferBlock, pump == nil {
+      // The reader knows no protocol: the block's bytes are the
+      // characters of the wire step the host runs, and only the first
+      // of them go with this command. The step's stage says how the
+      // answer's characters are counted: a selection is its echo, a
+      // T=1 block is framed, and anything else is a T=0 command.
+      let framing: UsbCcidCharacterFraming
+      switch slots[slot].work?.stage {
+      case .pps: framing = .fixed(data.count)
+      case .fieldSize, .t1, .t1Aborted, .resync:
+        framing = .block(check: slots[slot].link.crc ? 2 : 1)
+      default: framing = .t0
+      }
+      var active = UsbCcidCharacterExchange(framing, bytes: data)
+      data = active.takeOutgoing()
+      pump = active
+    }
     let message = UsbCcidMessage(
       kind: command.kind.rawValue, slot: UInt8(slot), sequence: number,
-      specific: command.specific, data: command.data)
+      specific: command.specific, data: data)
     let bytes = message.bytes
     guard bytes.count <= messageBytes, region.write(offset: 0, bytes) else { return false }
     outputOnBus = true
@@ -933,6 +955,21 @@ public final class UsbCcidDriver {
     flight = nil
     abort = nil
     incoming.removeAll(keepingCapacity: true)
+    if pump != nil, let work = slots[lost.slot].work, work.stage == .pps {
+      // A card that answers no protocol selection has refused it, as
+      // it may. On a reader of single characters nothing tells the two
+      // apart — the reader carries the characters and cannot say the
+      // card is mute — so the silence is taken as the refusal a reader
+      // of protocol units would report, and the card is spoken to as
+      // its reset left it.
+      pump = nil
+      let refusal = UsbCcidMessage(
+        kind: UsbCcidMessage.Kind.dataBlock.rawValue, slot: UInt8(lost.slot),
+        sequence: lost.sequence, specific: (0x40, 0xfe, 0))
+      step(lost.slot, work, refusal, &result)
+      return
+    }
+    pump = nil
     counters.commandsLost += 1
     failures += 1
     if failures >= configuration.failureLimit {
@@ -1090,7 +1127,59 @@ public final class UsbCcidDriver {
         return
       }
     }
+    if pump != nil {
+      continueCharacters(index, work, message, &result)
+      return
+    }
     step(index, work, message, &result)
+  }
+
+  /// One answer of a wire step on a character-level reader. The step's
+  /// characters collect until the protocol's unit is whole — the T=0
+  /// command's answer, the T=1 block, the selection's echo — which the
+  /// protocol's own handling then takes as one message, as a reader
+  /// that knows the protocol would have sent it. A command the reader
+  /// failed ends the wire step with the failure, which the same
+  /// handling takes as a failed block or command.
+  private func continueCharacters(
+    _ index: Int, _ work: Work, _ message: UsbCcidMessage, _ result: inout UsbCcidService
+  ) {
+    guard var active = pump else { return }
+    if message.commandStatus != 0
+      || message.kind != UsbCcidMessage.Kind.dataBlock.rawValue
+    {
+      pump = nil
+      step(index, work, message, &result)
+      return
+    }
+    active.accept(message.data)
+    switch active.phase {
+    case .broken:
+      // The card spoke out of turn or against the protocol's rules.
+      // T=0 has no error recovery to try, and a T=1 frame whose length
+      // cannot be trusted leaves nothing to resynchronize against: the
+      // exchange ends, the card keeps its power as for every answer
+      // the protocol cannot use.
+      pump = nil
+      slots[index].work = work
+      end(index, .cardProtocol, &result)
+    case .done:
+      pump = nil
+      var whole = message
+      whole.data = active.response
+      step(index, work, whole, &result)
+    default:
+      // The step goes on: the next characters leave with the next
+      // command, or the card's are clocked out with an empty one. What
+      // leaves is drained before the pump keeps the state, or its half
+      // duplex would count what was sent as still on the wire.
+      let outgoing = active.takeOutgoing()
+      pump = active
+      slots[index].work = work
+      if !send(Command(kind: .transferBlock, data: outgoing), slot: index) {
+        fail(.hardware(0, "the transfer region is too small"), &result)
+      }
+    }
   }
 
   // MARK: Ending an operation
@@ -1099,6 +1188,7 @@ public final class UsbCcidDriver {
     let swapped = slots[index].swapped
     let wasPowerOff = slots[index].work?.activity == .poweringOff
     slots[index].work = nil
+    pump = nil
     slots[index].swapped = false
     slots[index].cancelWanted = false
     slots[index].failure = swapped && !wasPowerOff ? .cardRemoved : failure
@@ -1108,6 +1198,7 @@ public final class UsbCcidDriver {
 
   /// Takes the card's power and ends the operation with `failure`.
   private func endWithoutPower(_ index: Int, _ failure: SmartCardFailure) {
+    pump = nil
     slots[index].work?.stage = .powerOff
     slots[index].work?.outcome = failure
     slots[index].work?.pending = Command(kind: .powerOff)
@@ -1123,6 +1214,42 @@ public final class UsbCcidDriver {
   }
 
   // MARK: Steps
+
+  /// What follows the choice of the card's protocol and speed. A reader
+  /// that carries the protocol is put on them; a pipe of single
+  /// characters has nothing to set, and the host speaks what was chosen
+  /// itself, first telling a T=1 card how much it may take in one
+  /// block, as a reader that does not negotiate the size would.
+  private func selected(
+    _ index: Int, _ work: Work, link: SmartCardProtocol, speed: UInt8,
+    _ result: inout UsbCcidService
+  ) {
+    var work = work
+    guard let answer = work.answer else { return }
+    guard function.level == .character else {
+      work.stage = .parameters(asked: false)
+      work.pending = parametersCommand(answer, link: link, speed: speed)
+      slots[index].work = work
+      return
+    }
+    slots[index].link = Link(
+      fieldSize: max(1, min(Int(answer.informationFieldSize), dataBytes - 5)),
+      crc: answer.usesCRC)
+    if link == .t1 {
+      let wanted = min(function.maxIFSD, dataBytes - 5)
+      if wanted > 32 {
+        work.stage = .fieldSize
+        work.retries = 0
+        work.lastBlock = SmartCardBlock(.supervisory(1, response: false), [UInt8(wanted)])
+          .bytes(crc: answer.usesCRC)
+        work.pending = Command(kind: .transferBlock, data: work.lastBlock)
+        slots[index].work = work
+        return
+      }
+    }
+    slots[index].presence = .powered(atr: work.atr, protocol: link)
+    end(index, nil, &result)
+  }
 
   /// The SetParameters command that puts the reader on the protocol and
   /// speed the card is spoken to with.
@@ -1168,6 +1295,38 @@ public final class UsbCcidDriver {
       }
       work.atr = message.data
       work.answer = answer
+      if function.level == .character {
+        // The reader carries nothing of the card's protocol: there is
+        // nothing to ask of it or set on it. What the reset left in
+        // force — or what the card then takes — is spoken by the host
+        // itself, character by character.
+        guard let initial = answer.initialProtocol, function.protocols.contains(initial) else {
+          slots[index].work = work
+          endWithoutPower(index, .unsupported)
+          return
+        }
+        if answer.specificMode == nil {
+          var proposed = initial
+          if answer.offered.contains(.t1), function.protocols.contains(.t1) { proposed = .t1 }
+          if proposed != initial || answer.speed != 0x11 {
+            var request: [UInt8] = [0xff, proposed.rawValue]
+            if answer.speed != 0x11 {
+              request[1] |= 0x10
+              request.append(answer.speed)
+            }
+            request.append(request.reduce(0, ^))
+            work.stage = .pps
+            work.ppsRequest = request
+            work.ppsProtocol = proposed
+            work.ppsSpeed = answer.speed
+            work.pending = Command(kind: .transferBlock, data: request)
+            slots[index].work = work
+            return
+          }
+        }
+        selected(index, work, link: initial, speed: 0x11, &result)
+        return
+      }
       if function.level != .tpdu || function.configuresParameters || function.negotiatesParameters {
         // The reader set itself to the card; it says to what.
         work.stage = .parameters(asked: true)
@@ -1209,9 +1368,7 @@ public final class UsbCcidDriver {
           return
         }
       }
-      work.stage = .parameters(asked: false)
-      work.pending = parametersCommand(answer, link: initial, speed: speed)
-      slots[index].work = work
+      selected(index, work, link: initial, speed: speed, &result)
 
     case .pps:
       guard let answer = work.answer else { return }
@@ -1229,11 +1386,9 @@ public final class UsbCcidDriver {
         endWithoutPower(index, .unsupported)
         return
       }
-      work.stage = .parameters(asked: false)
-      work.pending = parametersCommand(
-        answer, link: agreed ? work.ppsProtocol : initial,
-        speed: agreed ? work.ppsSpeed : 0x11)
-      slots[index].work = work
+      selected(
+        index, work, link: agreed ? work.ppsProtocol : initial,
+        speed: agreed ? work.ppsSpeed : 0x11, &result)
 
     case .parameters(let asked):
       guard let answer = work.answer else { return }

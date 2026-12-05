@@ -54,6 +54,11 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
   public var holdsAnswers = false
   /// The most bytes of an answer the reader hands over in one transfer.
   public var burstBytes = Int.max
+  /// On a reader of single characters, the most of the card's
+  /// characters one answer carries: the rest wait in the reader for
+  /// the host to clock out with a later command, as they reach the
+  /// host on the wire only as the reader's clocking carries them.
+  public var characterBurst = Int.max
   /// The next command fails with this error code.
   public var failNext: UInt8?
   /// The digits the user enters at the keypad, one string per prompt in
@@ -94,6 +99,11 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
     var assembling: [UInt8]?
     /// What is left of a response APDU sent in pieces.
     var outgoing: [UInt8] = []
+    /// On a reader of single characters, what the card has said that
+    /// the host has not yet clocked out: the wire is slower than the
+    /// answer's production, and a card's characters reach the host as
+    /// the reader's clocking carries them, not all at once.
+    var characterQueue: [UInt8] = []
     var aborting: UInt8?
     var holds = false
     var held: Held?
@@ -239,6 +249,7 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
     slots[slot].held = nil
     slots[slot].assembling = nil
     slots[slot].outgoing = []
+    slots[slot].characterQueue = []
     // What the slot had to say is dropped with the command.
     if answerOffset == 0 { answers.removeAll { $0[5] == UInt8(slot) } }
     return .ack
@@ -423,6 +434,7 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
     slots[slot].powered = false
     slots[slot].assembling = nil
     slots[slot].outgoing = []
+    slots[slot].characterQueue = []
     slots[slot].multiplierExpected = false
     guard let card = slots[slot].card else { return fail(command.kind, slot, command.sequence, 0xfe) }
     var reply: [UInt8]?
@@ -480,7 +492,16 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
     let level = UInt16(command.specific[1]) | UInt16(command.specific[2]) << 8
     switch options.level {
     case .character:
-      fail(command.kind, slot, sequence, 0)
+      // The reader knows no protocol: every character the message
+      // carries is clocked out to the card in order, and whatever the
+      // card answered while they left is what the answer carries. An
+      // empty message clocks out what the card still has to say.
+      if level != 0 { noteProtocolError("a level parameter on a reader of characters") }
+      for byte in command.data { slots[slot].characterQueue += card.character(byte) }
+      let count = min(slots[slot].characterQueue.count, characterBurst)
+      let reply = Array(slots[slot].characterQueue.prefix(count))
+      slots[slot].characterQueue.removeFirst(count)
+      succeed(0x80, slot, sequence, reply)
     case .tpdu:
       // A protocol and parameters selection is the one exchange the card
       // takes before its parameters are set; the reader carries its

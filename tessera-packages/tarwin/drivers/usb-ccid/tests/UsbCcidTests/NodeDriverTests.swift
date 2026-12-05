@@ -331,16 +331,9 @@ final class NodeDriverTests: XCTestCase {
   }
 
   func testStartIsRefusedWhereTheReaderCannotBeDriven() async throws {
-    // A reader of single characters.
-    var bench = try Bench(reader { $0.level = .character })
-    var refused = await bench.start()
-    guard case .failure(.unsupported) = refused else { return XCTFail("\(refused)") }
-    XCTAssertNil(bench.link.opened)
-    XCTAssertNil(bench.manager.registered)
-
     // A node that does not reach the interface.
-    bench = try Bench(reader { $0.keyboard = true }, scope: .interfaces([0]))
-    refused = await bench.start()
+    var bench = try Bench(reader { $0.keyboard = true }, scope: .interfaces([0]))
+    var refused = await bench.start()
     guard case .failure(.unsupported) = refused else { return XCTFail("\(refused)") }
     XCTAssertNil(bench.link.opened)
 
