@@ -20,6 +20,11 @@ public struct VirtFaultTransactionRecord {
   fileprivate var backing = VirtBackingSnapshot(
     identity: .inactive, kind: .hole, exclusive: false)
   fileprivate var revocation = VirtRevocationScope.none
+  /// Resume state of this transaction's bounded revocation drain. It lives
+  /// in the fixed transaction record because revocation can span several
+  /// quanta while backing I/O has not started; resetting the record for a
+  /// retry, cancellation or completion automatically abandons the scan.
+  fileprivate var revocationCursor = VirtTranslationRevocationCursor()
   fileprivate var operation = VirtBackingOperation.none
   fileprivate var publication = VirtPublication(permission: .readOnly, cachePolicy: .writeBack)
   fileprivate var mappingEpoch: UInt64 = 0
@@ -342,6 +347,27 @@ public struct VirtFaultDirector: ~Copyable {
         : .revokeTranslations(plan.backing.identity, plan.revocation)
       return .transaction(handle(slot), first)
     }
+  }
+
+  /// Execute one bounded revocation batch of this transaction's exact
+  /// backing identity and scope through the cursor stored in its fixed
+  /// transaction record. Repeated quanta resume after the first unexamined
+  /// chain node instead of rewalking non-target translations already passed
+  /// by earlier batches. Nil means the handle is stale or the transaction is
+  /// not awaiting revocation; the caller must treat that as a coordination
+  /// invariant failure, exactly as it treats an invalid `finishRevocation`.
+  public borrowing func executeTranslationRevocationBatch(
+    _ handle: VirtFaultTransactionHandle,
+    invalidate: (VirtShareEntry) -> Bool
+  ) -> VirtTranslationRevocationBatchReport? {
+    guard valid(handle), transactions[handle.slot].state == .awaitingRevocation else {
+      return nil
+    }
+    return executeTranslationRevocationBatch(
+      transactions[handle.slot].backing.identity,
+      scope: transactions[handle.slot].revocation,
+      cursor: &transactions[handle.slot].revocationCursor,
+      invalidate: invalidate)
   }
 
   /// The backing operation may proceed after the caller has invalidated every

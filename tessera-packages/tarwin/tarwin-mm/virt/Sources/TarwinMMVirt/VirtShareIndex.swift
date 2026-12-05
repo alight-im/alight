@@ -31,7 +31,7 @@ public struct VirtShareRecord {
 
 public struct VirtShareHandle: Equatable, Sendable {
   public let slot: Int
-  fileprivate let generation: UInt64
+  let generation: UInt64
 }
 
 public struct VirtShareEntry: Equatable, Sendable {
@@ -51,6 +51,17 @@ public struct VirtShareIndexState {
   /// completion proofs must not move this counter.
   public fileprivate(set) var lastRevocationTargetProbeCount = 0
   public init() {}
+}
+
+/// Result of one bounded exact-chain target collection. `resumeSlot` is the
+/// first chain node the collection did not examine; it is not one of the
+/// batch's targets, so completing those targets cannot invalidate the resume
+/// position. A negative slot means the collection reached the chain end.
+struct VirtRevocationTargetCollection {
+  var count = 0
+  var exhausted = false
+  var resumeSlot = -1
+  var resumeGeneration: UInt64 = 0
 }
 
 /// Fixed-capacity reverse index of shared mappings. It answers the two
@@ -386,42 +397,93 @@ public struct VirtShareIndex: ~Copyable {
       identity, scope: scope, maximum: Int.max, visit)
   }
 
-  /// Visit at most `maximum` revocation targets of one backing page, stopping
-  /// the backing-chain walk as soon as the bounded batch is full. This is the
-  /// revocation executor's collection primitive: unlike the whole-chain form
-  /// it never turns one memory-owner quantum into a walk of unbounded sharing
-  /// history. The entries remain live throughout collection, so the caller can
-  /// invalidate and remove them only after this walk has ended.
-  borrowing func forEachRevocationTargetBatch(
+  /// Collect at most `maximum` revocation targets of one backing page,
+  /// stopping the backing-chain walk as soon as the bounded batch is full.
+  /// `cursor` may name the first unexamined chain node left by an earlier
+  /// collection of the same identity and scope. It is validated by slot
+  /// generation before use; a stale cursor merely restarts at the chain head,
+  /// never skips or reuses the wrong translation. The entries remain live
+  /// throughout collection, so the caller can invalidate and remove them only
+  /// after this walk has ended.
+  borrowing func collectRevocationTargetBatch(
     _ identity: VirtBackingIdentity, scope: VirtRevocationScope, maximum: Int,
+    cursor: VirtTranslationRevocationCursor?,
     _ visit: (VirtShareEntry) -> Void
-  ) -> Int {
+  ) -> VirtRevocationTargetCollection {
+    var collection = VirtRevocationTargetCollection()
     state.pointee.lastRevocationTargetProbeCount = 0
-    guard scope != .none, maximum > 0, let bucket = backingBucket(identity) else { return 0 }
-    var count = 0
+    guard scope != .none, maximum > 0, let bucket = backingBucket(identity) else {
+      collection.exhausted = true
+      return collection
+    }
+
+    if let cursor, cursor.started, cursor.identity == identity, cursor.scope == scope {
+      if cursor.exhausted {
+        collection.exhausted = true
+        return collection
+      }
+    }
+
     var slot = records[bucket].backingBucketHead
+    if let cursor, cursor.started, cursor.identity == identity, cursor.scope == scope,
+      cursor.slot >= 0, records.indices.contains(cursor.slot),
+      records[cursor.slot].active, records[cursor.slot].live,
+      records[cursor.slot].identity == identity,
+      records[cursor.slot].generation == cursor.generation
+    {
+      slot = cursor.slot
+    }
+
     var seen = 0
-    while slot >= 0, seen < records.count, count < maximum {
+    var stoppedAtLimit = false
+    while slot >= 0, seen < records.count, collection.count < maximum {
       seen += 1
-      if records[slot].active && records[slot].live && records[slot].identity == identity {
+      let current = slot
+      let next = records[current].backingNext
+      if records[current].active && records[current].live
+        && records[current].identity == identity
+      {
         let selected =
           switch scope {
           case .none: false
           case .allConsumers: true
-          case .writableConsumers: records[slot].writePublished
-          case .executeConsumers: records[slot].executePublished
+          case .writableConsumers: records[current].writePublished
+          case .executeConsumers: records[current].executePublished
           case .writableOrExecuteConsumers:
-            records[slot].writePublished || records[slot].executePublished
+            records[current].writePublished || records[current].executePublished
           }
         if selected {
-          count += 1
-          visit(entry(slot))
+          collection.count += 1
+          visit(entry(current))
+          if collection.count == maximum {
+            stoppedAtLimit = true
+            collection.resumeSlot = next
+            if next >= 0 { collection.resumeGeneration = records[next].generation }
+            collection.exhausted = next < 0
+            break
+          }
         }
       }
-      slot = records[slot].backingNext
+      slot = next
+    }
+    if !stoppedAtLimit {
+      collection.exhausted = slot < 0
     }
     state.pointee.lastRevocationTargetProbeCount = seen
-    return count
+    return collection
+  }
+
+  /// Visit at most `maximum` revocation targets of one backing page, stopping
+  /// the backing-chain walk as soon as the bounded batch is full. This is the
+  /// revocation executor's stateless collection primitive: unlike the
+  /// whole-chain form it never turns one memory-owner quantum into a walk of
+  /// unbounded sharing history.
+  borrowing func forEachRevocationTargetBatch(
+    _ identity: VirtBackingIdentity, scope: VirtRevocationScope, maximum: Int,
+    _ visit: (VirtShareEntry) -> Void
+  ) -> Int {
+    collectRevocationTargetBatch(
+      identity, scope: scope, maximum: maximum, cursor: nil, visit).count
   }
 
   /// Visit every backing relation of one consumer, across objects. Process

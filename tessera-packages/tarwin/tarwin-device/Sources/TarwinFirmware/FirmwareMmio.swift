@@ -85,6 +85,10 @@ public struct FirmwarePlatformNode: Equatable {
   public let phandle: UInt32?
   public let interruptController: Bool
   public let interruptCells: UInt32?
+  /// An IOMMU node's specifier width (`#iommu-cells`). Present only where the
+  /// node carries the property: it marks the node as translation evidence for
+  /// the IOMMU owner, never as DMA authority.
+  public let iommuCells: UInt32?
   /// The APLIC domain's exact implemented source count when firmware carries
   /// `riscv,num-sources`. This is controller-capacity evidence, not a grant.
   public let riscvNumSources: UInt32?
@@ -103,7 +107,7 @@ public struct FirmwarePlatformNode: Equatable {
     isVirtioMmio: Bool, phandle: UInt32? = nil, interruptController: Bool = false,
     interruptCells: UInt32? = nil, riscvNumSources: UInt32? = nil, riscvNdev: UInt32? = nil,
     isProcessor: Bool = false, interruptMap: FdtBytes? = nil, interruptMapMask: FdtBytes? = nil,
-    interruptUnitAddress: [UInt32] = []
+    interruptUnitAddress: [UInt32] = [], iommuCells: UInt32? = nil
   ) {
     self.node = node
     self.parent = parent
@@ -127,6 +131,7 @@ public struct FirmwarePlatformNode: Equatable {
     self.phandle = phandle
     self.interruptController = interruptController
     self.interruptCells = interruptCells
+    self.iommuCells = iommuCells
     self.riscvNumSources = riscvNumSources
     self.riscvNdev = riscvNdev
     self.isProcessor = isProcessor
@@ -164,6 +169,7 @@ private struct Frame {
   var riscvNumSources: UInt32?
   var riscvNdev: UInt32?
   var interruptMap: FdtBytes?, interruptMapMask: FdtBytes?
+  var iommuCells: UInt32?
   var seen: UInt64 = 0, simple = false, virtio = false, processor = false
 
   init(node: UInt64, name: FdtBytes, enabled: Bool, interruptParent: UInt32?, addressCells: UInt64, sizeCells: UInt64) {
@@ -356,6 +362,15 @@ private func property<S: ByteSource>(_ s: S, _ item: FdtItem, _ f: inout Frame) 
   } else if isName("interrupt-map-mask") {
     guard f.take(1 << 27), n > 0, n % 4 == 0 else { return false }
     f.interruptMapMask = bytes
+  } else if isName("#iommu-cells") {
+    guard f.take(1 << 28), n == 4 else { return false }
+    let cells = UInt32(number(s, p, 4))
+    // IOMMU specifiers are bounded kernel evidence. The ARM SMMU bindings use
+    // one cell (the stream identifier) and the widest scalar-and-flags forms
+    // remain inside this width; wider binding-specific data is not silently
+    // truncated.
+    guard (1...4).contains(cells) else { return false }
+    f.iommuCells = cells
   }
   return true
 }
@@ -493,6 +508,13 @@ struct FirmwareInterruptTreeNode: Equatable, Sendable {
   let interruptController: Bool
   let interruptMap: FdtBytes?
   let interruptMapMask: FdtBytes?
+  /// IOMMU translation evidence of the same node: its specifier width when
+  /// it is a translation unit, the direct specifiers it consumes, and the
+  /// scalar bus map it translates child requester identifiers through.
+  let iommuCells: UInt32?
+  let iommus: FdtBytes?
+  let iommuMap: FdtBytes?
+  let iommuMapMask: UInt32?
 }
 
 private struct InventoryResult {
@@ -575,7 +597,9 @@ private func inventory<S: ByteSource>(_ s: S) -> InventoryResult? {
           hasAddressCells: frame.hasAddressCells, interruptCells: frame.interruptCells,
           explicitInterruptParent: frame.interruptParent,
           interruptController: frame.interruptController, interruptMap: frame.interruptMap,
-          interruptMapMask: frame.interruptMapMask))
+          interruptMapMask: frame.interruptMapMask, iommuCells: frame.iommuCells,
+          iommus: frame.iommus, iommuMap: frame.iommuMap,
+          iommuMapMask: frame.iommuMapMask))
       // DTSpec's interrupt-parent property is inherited down the device tree
       // until a nearer node overrides it. Walk outward from this node so an
       // explicit leaf property wins over a bus or root default.
@@ -607,7 +631,7 @@ private func inventory<S: ByteSource>(_ s: S) -> InventoryResult? {
               interruptCells: frame.interruptCells, riscvNumSources: frame.riscvNumSources,
               riscvNdev: frame.riscvNdev, isProcessor: frame.processor,
               interruptMap: frame.interruptMap, interruptMapMask: frame.interruptMapMask,
-              interruptUnitAddress: unitAddress),
+              interruptUnitAddress: unitAddress, iommuCells: frame.iommuCells),
             depth: stack.count - 1))
       } else if frame.enabled, frame.reg != nil {
         // Even an enabled node which is not emitted must have well-formed

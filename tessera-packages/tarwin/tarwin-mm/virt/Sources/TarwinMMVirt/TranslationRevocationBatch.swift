@@ -16,6 +16,28 @@
 /// section.
 public func translationRevocationBatchLimit() -> UInt32 { 32 }
 
+/// Opaque resume state for repeated bounded revocation batches of one backing
+/// transfer. The cursor names the first exact chain node a previous collection
+/// had not examined, plus the identity, scope and handoff-transfer attempt it
+/// belongs to. Storage mutations close admission before revocation, so no
+/// matching consumer may be published behind the cursor. Independent
+/// invalidations can only make it stale; generation validation then restarts
+/// at the chain head rather than naming a reused slot. Cancellation or
+/// completion of the transfer changes the ledger's transfer key and abandons
+/// the cursor automatically. Zero-initializing the cursor is always correct
+/// and simply costs a fresh exact-chain scan.
+public struct VirtTranslationRevocationCursor: Sendable {
+  var identity = VirtBackingIdentity.inactive
+  var scope = VirtRevocationScope.none
+  var transferKey: VirtHandoffTransferKey? = nil
+  var slot = -1
+  var generation: UInt64 = 0
+  var exhausted = false
+  var started = false
+
+  public init() {}
+}
+
 /// What one bounded translation-revocation batch did. The fixed target
 /// snapshots are evidence of exactly which translations were selected before
 /// any removal mutated the reverse index. Counts are translations, not pages
@@ -37,11 +59,11 @@ public struct VirtTranslationRevocationBatchReport {
   /// refused it. Since execution stops at the first refusal this is zero or
   /// one; the count form matches the other memory-owner batch reports.
   public var failed: UInt32 = 0
-  /// The collection walk reached the end of the backing's scoped target chain
-  /// before filling the batch. When the batch is exactly full this remains
-  /// false even if it happened to collect the last target: only the next
-  /// bounded collection can prove exhaustion without scanning beyond the
-  /// quantum.
+  /// The collection walk reached the end of the backing chain, proving no
+  /// remaining live translation of this identity can match the scope at that
+  /// serialized instant. This is true even for a batch exactly at the fixed
+  /// limit when its final target was also the end of the chain; it remains
+  /// false when the limit stopped the walk before unchecked chain nodes.
   public var exhaustedTargets = false
   /// The translation owner refused the failed target. It remains indexed and
   /// still counts as a backing consumer.
@@ -75,9 +97,7 @@ public struct VirtTranslationRevocationBatchReport {
 
 /// True when another revocation batch may immediately have useful work: this
 /// batch spent no refusal and could not prove that the scoped chain was empty.
-/// A batch exactly at the fixed limit therefore returns true even when it may
-/// have drained the chain; the next batch is the bounded exhaustion proof. A
-/// refusal instead leaves its target first in the same backing chain, so
+/// A refusal instead leaves its target first in the same backing chain, so
 /// immediate repetition would reselect it without changed translation state.
 public func translationRevocationBatchWorkRemains(
   _ report: VirtTranslationRevocationBatchReport
@@ -87,7 +107,8 @@ public func translationRevocationBatchWorkRemains(
 }
 
 extension VirtFaultDirector {
-  /// Execute one bounded revocation batch for `identity` and `scope`.
+  /// Execute one bounded revocation batch for `identity` and `scope`,
+  /// resuming through `cursor`.
   ///
   /// Collection and mutation are strictly ordered:
   ///
@@ -97,26 +118,43 @@ extension VirtFaultDirector {
   /// 3. only an acknowledged invalidation is completed, removing its share
   ///    relation and exactly one backing consumer count in the same serialized
   ///    operation;
-  /// 4. a refusal stops the batch. Earlier acknowledgments remain revoked —
-  ///    translation invalidation is not transactional across independent CPU
-  ///    or device consumers — while the refused target remains indexed and
-  ///    must be retried after the translation owner's state changes.
+  /// 4. a refusal stops the batch and rewinds the cursor to the refused
+  ///    target. Earlier acknowledgments remain revoked — translation
+  ///    invalidation is not transactional across independent CPU or device
+  ///    consumers — while the refused target remains indexed and must be
+  ///    retried after the translation owner's state changes.
+  ///
+  /// A completely successful batch commits the collection cursor to the first
+  /// unexamined chain node. Because completed targets are removed after that
+  /// position was captured, later quanta do not rewalk non-target sharing
+  /// fan-out already proved outside the scope. This is what keeps draining a
+  /// sparse write or execute fan-out proportional to the scoped targets plus
+  /// one exact-chain pass, rather than quadratic in unrelated read-only
+  /// translations.
   ///
   /// `invalidate` must perform the CPU or device invalidation named by its
   /// entry and must not mutate this director. It runs under the caller's
   /// memory-owner serialization and never sleeps.
   public borrowing func executeTranslationRevocationBatch(
     _ identity: VirtBackingIdentity, scope: VirtRevocationScope,
+    cursor: inout VirtTranslationRevocationCursor,
     invalidate: (VirtShareEntry) -> Bool
   ) -> VirtTranslationRevocationBatchReport {
+    let transferKey = handoffs.revocationTransferKey(identity, scope: scope)
+    if transferKey == nil || !cursor.started || cursor.identity != identity
+      || cursor.scope != scope || cursor.transferKey != transferKey
+    {
+      cursor = VirtTranslationRevocationCursor()
+    }
+
     var report = VirtTranslationRevocationBatchReport()
     let limit = Int(translationRevocationBatchLimit())
-    let collected = shares.forEachRevocationTargetBatch(
-      identity, scope: scope, maximum: limit
+    let collection = shares.collectRevocationTargetBatch(
+      identity, scope: scope, maximum: limit, cursor: cursor
     ) { target in
       report.noteTarget(target)
     }
-    report.exhaustedTargets = collected < limit
+    report.exhaustedTargets = collection.exhausted
 
     var index = 0
     while index < report.targetCount {
@@ -125,18 +163,59 @@ extension VirtFaultDirector {
       guard invalidate(target) else {
         report.failed += 1
         report.invalidationRefused = true
+        if let transferKey {
+          cursor.identity = identity
+          cursor.scope = scope
+          cursor.transferKey = transferKey
+          cursor.slot = target.handle.slot
+          cursor.generation = target.handle.generation
+          cursor.exhausted = false
+          cursor.started = true
+        }
         return report
       }
       report.invalidated += 1
       guard let status = completeRevokedTranslation(target.handle) else {
         report.failed += 1
         report.completionRefused = true
+        if let transferKey {
+          cursor.identity = identity
+          cursor.scope = scope
+          cursor.transferKey = transferKey
+          cursor.slot = target.handle.slot
+          cursor.generation = target.handle.generation
+          cursor.exhausted = false
+          cursor.started = true
+        }
         return report
       }
       report.completed += 1
       report.lastStatus = status
       index += 1
     }
+
+    if let transferKey {
+      cursor.identity = identity
+      cursor.scope = scope
+      cursor.transferKey = transferKey
+      cursor.slot = collection.resumeSlot
+      cursor.generation = collection.resumeGeneration
+      cursor.exhausted = collection.exhausted
+      cursor.started = true
+    }
     return report
+  }
+
+  /// Execute one bounded revocation batch without caller-held resume state.
+  /// This is the correct form for a complete small revocation or diagnostic
+  /// use; repeated large-fan-out revocation should keep a cursor so sparse
+  /// scoped revocation does not rescan non-target consumers every quantum.
+  public borrowing func executeTranslationRevocationBatch(
+    _ identity: VirtBackingIdentity, scope: VirtRevocationScope,
+    invalidate: (VirtShareEntry) -> Bool
+  ) -> VirtTranslationRevocationBatchReport {
+    var cursor = VirtTranslationRevocationCursor()
+    return executeTranslationRevocationBatch(
+      identity, scope: scope, cursor: &cursor, invalidate: invalidate)
   }
 }

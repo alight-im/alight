@@ -42,6 +42,18 @@ private func little(_ value: UInt64, _ count: Int) -> [UInt8] {
   (0..<count).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * $0)) }
 }
 
+private func archiveVarint(_ value: UInt64) -> [UInt8] {
+  var remaining = value
+  var out: [UInt8] = []
+  repeat {
+    var byte = UInt8(remaining & 0x7f)
+    remaining >>= 7
+    if remaining != 0 { byte |= 0x80 }
+    out.append(byte)
+  } while remaining != 0
+  return out
+}
+
 /// Pack `members` into one archive. The result depends only on the set of
 /// members, not on the order they are given in.
 public func packBootSetArchive(_ members: [BootSetMember]) throws(BootSetArchiveError) -> [UInt8] {
@@ -51,8 +63,7 @@ public func packBootSetArchive(_ members: [BootSetMember]) throws(BootSetArchive
   }
   for (index, member) in ordered.enumerated() {
     let path = Array(member.path.utf8)
-    guard !path.isEmpty, path.count < 128, !path.contains(0), path.first != 0x2f,
-      path.last != 0x2f
+    guard !path.isEmpty, !path.contains(0), path.first != 0x2f, path.last != 0x2f
     else { throw .invalidPath(member.path) }
     guard !member.bytes.isEmpty else { throw .emptyMember(member.path) }
     if index > 0, ordered[index - 1].path == member.path { throw .duplicatePath(member.path) }
@@ -74,7 +85,7 @@ public func packBootSetArchive(_ members: [BootSetMember]) throws(BootSetArchive
     // The extent is the member itself, so the digest always exists.
     guard let digest else { throw .emptyMember(member.path) }
     let path = Array(member.path.utf8)
-    directory.append(UInt8(path.count))
+    directory += archiveVarint(UInt64(path.count))
     directory += path
     directory += little(UInt64(offset), 8) + little(UInt64(member.bytes.count), 8)
     directory += little(UInt64(member.bytes.count), 8) + [0]

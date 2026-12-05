@@ -111,16 +111,18 @@ final class JobTreeTests: XCTestCase {
         header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
       let a = tree.attach(header(ids, branch, TarwinKind.process), to: branch)!
       let b = tree.attach(header(ids, tree.root, TarwinKind.process), to: tree.root)!
-      XCTAssertTrue(tree.resizeFootprint(a, to: .max - 4))
-      XCTAssertTrue(tree.resizeFootprint(b, to: 4))
-      XCTAssertFalse(tree.resizeFootprint(a, to: .max - 3))
-      XCTAssertEqual(tree.usage(tree.root)?.footprint, .max)
-      XCTAssertEqual(tree.usage(branch)?.footprint, .max - 4)
       let c = tree.attach(header(ids, branch, TarwinKind.process), to: branch)!
+      let kernel = tree.usage(tree.root)!.kernelMemory
+      let maximumFootprint = UInt64.max - kernel
+      XCTAssertTrue(tree.resizeFootprint(a, to: maximumFootprint - 4))
+      XCTAssertTrue(tree.resizeFootprint(b, to: 4))
+      XCTAssertFalse(tree.resizeFootprint(a, to: maximumFootprint - 3))
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, maximumFootprint)
+      XCTAssertEqual(tree.usage(branch)?.footprint, maximumFootprint - 4)
       XCTAssertNil(tree.attach(header(ids, branch, TarwinKind.process), to: branch))
       XCTAssertEqual(tree.usage(branch)?.processes, 2)
       var lower = ceiling
-      lower.footprint = 10
+      lower.footprint = kernel + 10
       lower.processes = 1
       XCTAssertTrue(tree.tighten(tree.root, to: lower))
       XCTAssertTrue(tree.resizeFootprint(a, to: 7))
@@ -418,7 +420,8 @@ final class JobTreeTests: XCTestCase {
       XCTAssertEqual(values.processCount, 1, "processCount is direct membership, not subtree population")
       XCTAssertEqual(values.childJobCount, 1)
       XCTAssertEqual(values.state, 0)
-      XCTAssertEqual(values.residentBytes, 128)
+      XCTAssertEqual(values.residentBytes, 128 + tree.usage(child)!.kernelMemory)
+      XCTAssertGreaterThan(values.residentBytes, 128)
       XCTAssertEqual(values.cpuTime, 99)
       XCTAssertEqual(tree.infoValues(tree.root, cpuTime: 0)?.childJobCount, 1)
       var wire = [UInt8](repeating: 0xaa, count: 48)
@@ -504,45 +507,94 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  /// Occupied job-tree registry slots are kernel memory held for their
+  /// objects. A child job slot is charged to the owning parent for the whole
+  /// child-object lifetime, a process member slot to its containing job for
+  /// the process lifetime, and both destruction edges reverse exactly.
+  func testOccupiedRegistrySlotsAreChargedToTheirOwnersAndReleasedExactly() {
+    graph { tree, ids in
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let childSlotCharge = tree.usage(tree.root)!.kernelMemory
+      XCTAssertGreaterThan(childSlotCharge, 0)
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, 0,
+        "the child object slot belongs to its owner parent, not to the child")
+
+      let member = tree.attach(header(ids, child, TarwinKind.process), to: child)!
+      let memberSlotCharge = tree.usage(child)!.kernelMemory
+      XCTAssertGreaterThan(memberSlotCharge, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, childSlotCharge + memberSlotCharge)
+
+      XCTAssertTrue(tree.detach(member))
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, childSlotCharge)
+      XCTAssertTrue(tree.remove(child))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+    }
+  }
+
+  /// A registry slot is not outside the job's memory policy merely because
+  /// its backing slab is fixed: when the containing job has no headroom, the
+  /// process cannot be admitted and no partial charge is left behind.
+  func testMemberRegistrySlotAdmissionConsumesTheContainingJobsCeiling() {
+    graph { tree, ids in
+      var narrow = ceiling
+      narrow.footprint = 1
+      let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: narrow)!
+      let before = tree.usage(child)!.kernelMemory
+      XCTAssertNil(tree.attach(header(ids, child, TarwinKind.process), to: child))
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, before)
+    }
+  }
+
   /// Tarwin §9.1 and §13.13: kernel memory allocated on a job's behalf is
   /// charged to the job and consumes the same memory ceiling as process
   /// footprint, exactly and atomically across the whole ancestry.
   func testKernelMemoryChargesConsumeTheSameCeilingAsFootprintAtomically() {
     graph { tree, ids in
       var narrow = ceiling
-      narrow.footprint = 100
+      narrow.footprint = 4096
       let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: narrow)!
       let grand = tree.create(header(ids, child, TarwinKind.job), under: child, policy: narrow)!
       XCTAssertEqual(tree.usage(grand)?.kernelMemory, 0)
 
+      let childBefore = tree.usage(child)!.kernelMemory
+      let rootBefore = tree.usage(tree.root)!.kernelMemory
       XCTAssertFalse(tree.chargeKernelMemory(grand, bytes: 0))
       XCTAssertTrue(tree.chargeKernelMemory(grand, bytes: 60))
       XCTAssertEqual(tree.usage(grand)?.kernelMemory, 60)
-      XCTAssertEqual(tree.usage(child)?.kernelMemory, 60)
-      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 60)
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, childBefore + 60)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, rootBefore + 60)
 
       // Charges and process footprints share one headroom: the process can
       // grow only into what the charges left, and charges only into what the
-      // footprint left.
+      // footprint left. Occupied registry slots are part of the charged side.
       let member = tree.attach(header(ids, grand, TarwinKind.process), to: grand)!
-      XCTAssertFalse(tree.resizeFootprint(member, to: 41))
-      XCTAssertTrue(tree.resizeFootprint(member, to: 40))
+      let occupied = tree.usage(child)!.kernelMemory
+      let room = narrow.footprint - occupied
+      XCTAssertFalse(tree.resizeFootprint(member, to: room + 1))
+      XCTAssertTrue(tree.resizeFootprint(member, to: room))
       XCTAssertFalse(tree.chargeKernelMemory(grand, bytes: 1))
+      let grandOccupied = tree.usage(grand)!.kernelMemory
       XCTAssertTrue(tree.unchargeKernelMemory(grand, bytes: 60))
-      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
-      XCTAssertTrue(tree.resizeFootprint(member, to: 41))
+      XCTAssertEqual(tree.usage(grand)?.kernelMemory, grandOccupied - 60)
+      XCTAssertEqual(tree.usage(child)?.kernelMemory, occupied - 60)
+      XCTAssertTrue(tree.resizeFootprint(member, to: room + 60))
+      XCTAssertTrue(tree.resizeFootprint(member, to: 0))
 
       // A charge that fits the job's own ceiling but not an ancestor's
       // charges nothing anywhere.
       var rootNarrow = ceiling
-      rootNarrow.footprint = 75
+      let kernelBefore = tree.usage(tree.root)!.kernelMemory
+      let grandBefore = tree.usage(grand)!.kernelMemory
+      rootNarrow.footprint = kernelBefore + 34
       XCTAssertTrue(tree.tighten(tree.root, to: rootNarrow))
       XCTAssertFalse(tree.chargeKernelMemory(grand, bytes: 35))
-      XCTAssertEqual(tree.usage(grand)?.kernelMemory, 0)
-      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+      XCTAssertEqual(tree.usage(grand)?.kernelMemory, grandBefore)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, kernelBefore)
       XCTAssertTrue(tree.chargeKernelMemory(grand, bytes: 34))
-      XCTAssertEqual(tree.usage(grand)?.kernelMemory, 34)
-      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 34)
+      XCTAssertEqual(tree.usage(grand)?.kernelMemory, grandBefore + 34)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, kernelBefore + 34)
     }
   }
 
@@ -557,8 +609,9 @@ final class JobTreeTests: XCTestCase {
       XCTAssertFalse(tree.chargeKernelMemory(child, bytes: 1), "a killed job admits no new charge")
       XCTAssertFalse(tree.remove(child), "charged kernel memory keeps the job non-empty")
       XCTAssertTrue(tree.unchargeKernelMemory(child, bytes: 512))
-      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+      XCTAssertGreaterThan(tree.usage(tree.root)!.kernelMemory, 0)
       XCTAssertTrue(tree.remove(child))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
       XCTAssertFalse(tree.unchargeKernelMemory(child, bytes: 1))
       XCTAssertFalse(tree.chargeKernelMemory(child, bytes: 1))
     }
@@ -570,16 +623,20 @@ final class JobTreeTests: XCTestCase {
     graph { tree, ids in
       let child = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
       let member = tree.attach(header(ids, child, TarwinKind.process), to: child)!
-      XCTAssertTrue(tree.resizeFootprint(member, to: .max - 4))
+      let occupied = tree.usage(tree.root)!.kernelMemory
+      XCTAssertTrue(tree.resizeFootprint(member, to: .max - occupied - 4))
       XCTAssertTrue(tree.chargeKernelMemory(child, bytes: 4))
       XCTAssertFalse(tree.chargeKernelMemory(child, bytes: 1))
-      XCTAssertFalse(tree.resizeFootprint(member, to: .max - 3))
-      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 4)
-      XCTAssertEqual(tree.usage(tree.root)?.footprint, .max - 4)
+      XCTAssertFalse(tree.resizeFootprint(member, to: .max - occupied - 3))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, occupied + 4)
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, .max - occupied - 4)
+      let childResident = tree.usage(child)!.kernelMemory + tree.usage(child)!.footprint
       let info = tree.infoValues(child, cpuTime: 0)!
-      XCTAssertEqual(info.residentBytes, .max)
+      XCTAssertEqual(info.residentBytes, childResident)
+      XCTAssertEqual(tree.infoValues(tree.root, cpuTime: 0)?.residentBytes, .max)
       XCTAssertTrue(tree.unchargeKernelMemory(child, bytes: 4))
-      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)!.residentBytes, .max - 4)
+      XCTAssertEqual(tree.infoValues(child, cpuTime: 0)!.residentBytes, childResident - 4)
+      XCTAssertEqual(tree.infoValues(tree.root, cpuTime: 0)?.residentBytes, .max - 4)
     }
   }
 }
