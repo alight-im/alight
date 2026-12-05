@@ -1,11 +1,21 @@
 #!/bin/sh
 # Host controls and kernel/task preflight. A guest I/O result is never inferred.
 set -eu
+if [ "${TARWIN_HOSTED_IO_CHECK_NICED:-}" != 1 ]; then
+  command -v nice >/dev/null 2>&1 || {
+    echo "nice is required for shared build machines" >&2
+    exit 2
+  }
+  TARWIN_HOSTED_IO_CHECK_NICED=1
+  export TARWIN_HOSTED_IO_CHECK_NICED
+  exec nice -n 10 sh "$0" "$@"
+fi
 cd "$(dirname "$0")"
 task=../../tarwin-task
 . ../swiftq.sh
 tarwin_conformance_swiftq swift test -j 2 --filter HostedIOChecksTests
 tarwin_conformance_swiftq swift build -j 2 --package-path "$task" --product tarwin-task
+tarwin_conformance_swiftq swift build -j 2 --product hosted-io-e2e
 host="$(tarwin_conformance_swiftq swift build --package-path "$task" --show-bin-path)/tarwin-task"
 runner="$(tarwin_conformance_swiftq swift build --show-bin-path)/hosted-io-e2e"
 tmp=$(mktemp -d)
@@ -24,3 +34,4 @@ if "$runner" preflight "$host" "$tmp/system.trfs" >"$tmp/damaged" 2>&1; then
   exit 1
 fi
 grep -Fx 'preflight failed: measure' "$tmp/damaged"
+echo "hosted I/O preflight: kernel boot, task lifecycle and image refusal passed"

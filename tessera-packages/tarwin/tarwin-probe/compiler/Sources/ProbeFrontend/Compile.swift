@@ -24,24 +24,29 @@ public func probeCompilerTarget(_ architecture: ProbeArchitecture) -> String {
 }
 
 /// The code model a probe is compiled under beyond the kernel profile's
-/// language (PR-044, PR-056). A hit runs on the kernel stack of whatever the
-/// hook interrupted, with interrupts possibly enabled and no floating-point or
-/// vector state saved: the text may use neither a red zone below the stack
-/// pointer nor a floating-point or vector register. The target's forward-edge
-/// hardening is emitted, not asserted: landing pads at every function entry,
-/// exactly as the kernel image's own compile (the kernel the probe runs in is
-/// mapped with indirect-branch tracking on). No switch may become a jump
-/// table — its dispatch would be an untracked indirect jump whose targets no
-/// audit can enumerate — and a call that does not return is followed by a
-/// trap, so no reading of the image runs on into the function placed after
-/// it.
+/// language (PR-044, PR-056, PR-062). A hit runs on the kernel stack of
+/// whatever the hook interrupted, with interrupts possibly enabled and no
+/// floating-point or vector state saved: the text may use neither a red zone
+/// below the stack pointer nor a floating-point or vector register. The
+/// target's control-flow hardening is emitted, not asserted: landing pads at
+/// every function entry, exactly as the kernel image's own compile (the
+/// kernel the probe runs in is mapped with indirect-branch tracking on), and
+/// on aarch64 a signed and authenticated return address in every function
+/// that calls — the instructions are architecturally compatible hints where
+/// the hardware or the kernel's key setup is absent, and active protection
+/// where it is present. No switch may become a jump table — its dispatch
+/// would be an untracked indirect jump whose targets no audit can enumerate —
+/// and a call that does not return is followed by a trap, so no reading of
+/// the image runs on into the function placed after it.
 public func probeCodeModelArguments(_ architecture: ProbeArchitecture) -> [String] {
   switch architecture {
   case .aarch64:
-    // BTI landing pads at every function entry, exactly as the kernel's own
-    // compile: probe text executes with the kernel's guarded pages.
+    // BTI landing pads and return-address signing at every non-leaf
+    // function, exactly as the kernel's own compile: probe text executes
+    // with the kernel's guarded pages. `paciasp`/`pacibsp` are themselves
+    // call-compatible BTI pads, so a signed function needs no separate pad.
     return [
-      "-Xcc", "-mgeneral-regs-only", "-Xcc", "-mbranch-protection=bti",
+      "-Xcc", "-mgeneral-regs-only", "-Xcc", "-mbranch-protection=bti+pac-ret",
       "-Xllvm", "-min-jump-table-entries=2147483647", "-Xllvm", "-trap-unreachable",
     ]
   case .x64:

@@ -35,6 +35,13 @@ public enum ProbeLinkRefusal: Equatable, Sendable {
   /// the object was not compiled under the kernel target's forward-edge
   /// hardening (PR-056), whatever its source or the compile flags said.
   case hardening(section: String, offset: UInt64)
+  /// An aarch64 function of the text that calls does not sign its return
+  /// address at entry, or returns without authenticating it first (PR-062):
+  /// the object was not compiled under the target's backward-edge hardening,
+  /// whatever its source or the compile flags said. The offset is the
+  /// function's own for an unsigned entry, the returning instruction's for
+  /// an unauthenticated return.
+  case returnSigning(section: String, offset: UInt64)
   /// The linked text is larger than a probe may be.
   case tooLarge
 }
@@ -622,6 +629,83 @@ private struct Linker {
     }
   }
 
+  // MARK: Backward-edge audit (PR-062)
+
+  /// aarch64 instructions of the return-address signing discipline, as
+  /// little-endian words: `paciasp` and `pacibsp` sign the return address in
+  /// the frame's prologue, `autiasp` and `autibsp` authenticate it before
+  /// the return, and `retaa`/`retab` are the fused authenticating returns.
+  /// Every one of them is an architecturally compatible hint where the
+  /// hardware or the kernel's key setup is absent, so the bytes are safe in
+  /// the image on every machine and active protection where the kernel arms
+  /// pointer authentication.
+  static let paciasp: UInt64 = 0xd503_233f
+  static let pacibsp: UInt64 = 0xd503_237f
+  static let autiasp: UInt64 = 0xd503_23bf
+  static let autibsp: UInt64 = 0xd503_23ff
+  static let retaa: UInt64 = 0xd65f_0bff
+  static let retab: UInt64 = 0xd65f_0fff
+
+  /// On aarch64, prove the return-address discipline from the machine code
+  /// of every reached function: a function that makes a call — its own
+  /// return address is live across a transfer into other code — must sign it
+  /// with `paciasp` or `pacibsp` as its first instruction (which is then
+  /// also the pad PR-056 accepts), and every return of such a function must
+  /// authenticate it: an `autiasp`/`autibsp` immediately before the `ret`,
+  /// or the fused `retaa`/`retab` instead. A leaf function's return address
+  /// never leaves the link register while other code runs, so it needs no
+  /// signing and the audit asks nothing of it. aarch64 instructions are a
+  /// fixed four bytes at four-byte alignment, so the scan is exact rather
+  /// than a decode. x64 and rv64 are different machines here, not weaker
+  /// audits: under CET or Zicfiss the return-address comparison is the
+  /// processor's own on every `ret`, no instruction of the function bodies
+  /// participates in it, and the Zicfiss software-assistance instructions
+  /// the rv64 compiler is to emit join this audit when the toolchain's
+  /// emission is itself the evidence.
+  mutating func auditBackwardEdge() throws(Refused) {
+    guard architecture == .aarch64 else { return }
+    for symbol in symbols
+    where symbol.info & 0xf == 2 && symbol.section != 0 && symbol.section < 0xff00
+    {
+      guard let base = placed[Int(symbol.section)] else { continue }
+      let section = sections[Int(symbol.section)]
+      let start = base + symbol.value
+      let end = base + section.size
+      guard start + 4 <= end else { continue }
+      var calls = false
+      var unauthenticated: UInt64?
+      var at = start
+      while at + 4 <= end {
+        let instruction = word(at, 4)
+        // bl is 100101 in its top six bits; blr is 0xd63f0000 in its register
+        // field. Either makes the function a caller.
+        if instruction & 0xfc00_0000 == 0x9400_0000
+          || instruction & 0xffff_fc1f == 0xd63f_0000
+        {
+          calls = true
+        }
+        // ret on any register, the fused authenticating returns excepted.
+        if instruction & 0xffff_fc1f == 0xd65f_0000 {
+          let before = at - 4 >= start ? word(at - 4, 4) : 0
+          if before != Linker.autiasp && before != Linker.autibsp {
+            if unauthenticated == nil { unauthenticated = at - base }
+          }
+        }
+        at += 4
+      }
+      guard calls else { continue }
+      let first = word(start, 4)
+      if first != Linker.paciasp && first != Linker.pacibsp {
+        throw Refused(
+          refusal: .returnSigning(section: section.name, offset: symbol.value))
+      }
+      if let unauthenticated {
+        throw Refused(
+          refusal: .returnSigning(section: section.name, offset: unauthenticated))
+      }
+    }
+  }
+
   // MARK: The whole link
 
   mutating func link() throws(Refused) -> UInt64 {
@@ -646,6 +730,7 @@ private struct Linker {
     text.append(contentsOf: body[Int(ProbeLinkLayout.headerBytes)...])
     try relocate()
     try auditHardening()
+    try auditBackwardEdge()
     // The image emitter and the kernel both want whole instructions.
     pad(to: (UInt64(text.count) + 15) & ~15)
     return 0

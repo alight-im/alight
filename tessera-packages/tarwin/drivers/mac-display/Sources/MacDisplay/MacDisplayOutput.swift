@@ -31,6 +31,7 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
   }
   private var generation: UInt64 = 0
   private var highestSerial: UInt64 = 0
+  private weak var hostedView: OutputView?
 
   public init?(id: UInt64, device: any MTLDevice, transport: any MacDisplayTransport) {
     guard id > 0, let queue = device.makeCommandQueue() else { return nil }
@@ -45,7 +46,13 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     super.init()
   }
 
-  public func makeView() -> NSView { OutputView(output: self) }
+  public func makeView() -> NSView {
+    let view = OutputView(output: self)
+    hostedView = view
+    return view
+  }
+
+  func refreshMode() { hostedView?.refreshMode() }
 
   public func start() {
     guard link == nil else { return }
@@ -190,7 +197,7 @@ private final class OutputView: NSView {
     refreshMode()
   }
 
-  @objc private func refreshMode() {
+  @objc func refreshMode() {
     guard let window else { return }
     let pixels = convertToBacking(bounds).size
     guard pixels.width.isFinite, pixels.height.isFinite,

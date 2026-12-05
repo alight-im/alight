@@ -171,3 +171,98 @@ private func codeContains(_ code: [UInt8], after: UInt64, _ needle: [UInt8]) -> 
     refusal(linkProbeObject(build(dataReference: true).build(), architecture: .x64))
       == .hardening(section: ".text.thunk", offset: 0))
 }
+
+/// aarch64 instructions as little-endian bytes, for hand-written objects.
+private func aarch64(_ words: [UInt32]) -> [UInt8] {
+  var bytes: [UInt8] = []
+  for word in words {
+    bytes.append(UInt8(word & 255))
+    bytes.append(UInt8((word >> 8) & 255))
+    bytes.append(UInt8((word >> 16) & 255))
+    bytes.append(UInt8((word >> 24) & 255))
+  }
+  return bytes
+}
+
+private let paciasp: UInt32 = 0xd503_233f
+private let autiasp: UInt32 = 0xd503_23bf
+private let btic: UInt32 = 0xd503_245f
+private let ret: UInt32 = 0xd65f_03c0
+private let retaa: UInt32 = 0xd65f_0bff
+private let nop: UInt32 = 0xd503_201f
+
+/// One hand-written aarch64 object: the entry is a non-leaf caller of the
+/// leaf beside it, built from the instructions given, with the bl at
+/// `callOffset` relocated onto the leaf.
+private func aarch64Object(
+  entry: [UInt32], leaf: [UInt32], callOffset: UInt64
+) -> ObjectBuilder {
+  var builder = ObjectBuilder()
+  builder.machine = 183
+  builder.parts.append(
+    .init(
+      name: ".text.entry", bytes: aarch64(entry),
+      relocations: [(callOffset, 283, 1, 0)]))
+  builder.names.append(.init(name: "tarwin_probe_entry", part: 0))
+  builder.parts.append(.init(name: ".text.f", bytes: aarch64(leaf)))
+  builder.names.append(.init(name: "f", part: 1))
+  return builder
+}
+
+private let aarch64Leaf: [UInt32] = [btic, ret]
+
+/// PR-062: an aarch64 function that calls signs its return address at entry
+/// and authenticates it before every return — the same discipline
+/// `-mbranch-protection=bti+pac-ret` emits — and the link proves it from the
+/// machine code rather than the flags.
+@Test func aarch64CallerWithTheReturnSigningDisciplineLinks() {
+  // paciasp; bl f; autiasp; ret — and the fused authenticating return form.
+  let object = aarch64Object(entry: [paciasp, 0x9400_0000, autiasp, ret], leaf: aarch64Leaf, callOffset: 4)
+  #expect(linked(linkProbeObject(object.build(), architecture: .aarch64)) != nil)
+  let fused = aarch64Object(entry: [paciasp, 0x9400_0000, nop, retaa], leaf: aarch64Leaf, callOffset: 4)
+  #expect(linked(linkProbeObject(fused.build(), architecture: .aarch64)) != nil)
+  // A leaf caller of nothing needs no signing at all; the leaf beside the
+  // signed entry is exactly that.
+  let leafOnly = aarch64Object(entry: [paciasp, 0x9400_0000, autiasp, ret], leaf: [btic, nop, ret], callOffset: 4)
+  #expect(linked(linkProbeObject(leafOnly.build(), architecture: .aarch64)) != nil)
+}
+
+/// PR-062: a caller whose entry does not sign the return address is proof
+/// the object was not compiled under the target's backward-edge hardening,
+/// and a return without its authentication is the same proof inside the
+/// frame, wherever either byte pattern came from.
+@Test func aarch64CallerWithoutTheReturnSigningDisciplineIsRefused() {
+  // bti c; bl f; autiasp; ret — signed nowhere.
+  let unsigned = aarch64Object(
+    entry: [btic, 0x9400_0000, autiasp, ret], leaf: aarch64Leaf, callOffset: 4)
+  #expect(
+    refusal(linkProbeObject(unsigned.build(), architecture: .aarch64))
+      == .returnSigning(section: ".text.entry", offset: 0))
+  // paciasp; bl f; nop; ret — signed at entry, returned unauthenticated at
+  // offset 12 of the section.
+  let stripped = aarch64Object(
+    entry: [paciasp, 0x9400_0000, nop, ret], leaf: aarch64Leaf, callOffset: 4)
+  #expect(
+    refusal(linkProbeObject(stripped.build(), architecture: .aarch64))
+      == .returnSigning(section: ".text.entry", offset: 12))
+  // The signed caller of the first pair, calling a second caller that skips
+  // the authentication: the refusal names that function and its return.
+  var builder = ObjectBuilder()
+  builder.machine = 183
+  builder.parts.append(
+    .init(
+      name: ".text.entry",
+      bytes: aarch64([paciasp, 0x9400_0000, 0x9400_0000, autiasp, ret]),
+      relocations: [(4, 283, 1, 0), (8, 283, 2, 0)]))
+  builder.names.append(.init(name: "tarwin_probe_entry", part: 0))
+  builder.parts.append(.init(name: ".text.f", bytes: aarch64(aarch64Leaf)))
+  builder.names.append(.init(name: "f", part: 1))
+  builder.parts.append(
+    .init(
+      name: ".text.g", bytes: aarch64([paciasp, 0x9400_0000, ret, nop]),
+      relocations: [(4, 283, 1, 0)]))
+  builder.names.append(.init(name: "g", part: 2))
+  #expect(
+    refusal(linkProbeObject(builder.build(), architecture: .aarch64))
+      == .returnSigning(section: ".text.g", offset: 8))
+}

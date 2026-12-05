@@ -676,6 +676,56 @@ else
 fi
 run_guest_script "$root/conformance/check-storage-suite-guest.sh"
 
+# TRFS storage integration beneath the adapter-scored suite. The profile
+# gates compile the volume's measured mount, key derivation, AES-XTS sector
+# path and block channel for every kernel target without a heap; they are
+# compile-time kernel evidence of the same family as the kernel-profile
+# gates above, so each gates on the embedded targets it compiles. GuestIO is
+# the host protocol regression of the debug-guest storage wire: it compiles
+# and runs on the host Swift toolchain alone, so it gates wherever the other
+# host evidence does.
+run_embedded_script "$root/trfs/tests/EarlyRootProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/trfs/tests/KeysProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/trfs/tests/XtsProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/trfs/tests/BlockVolumeProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_script "$root/trfs/tests/GuestIO/check.sh"
+
+# The TRFS guest boots are boot integration evidence beside the read-only
+# storage guest above: each compiles TRFS, the kernel keyring, the block
+# channel and a virtio-blk driver for every kernel target, links a
+# freestanding guest image per ISA and boots it under QEMU — the block guest
+# through three writable mounts of one encrypted disk that is searched for
+# plaintext after each boot, the CPU-cipher guest comparing the instruction
+# cipher with the portable one on a memory disk. Both name all three ISAs
+# and every compiler companion unconditionally, and a missing emulator fails
+# the check itself, so the gate here is the whole harness: every emulator,
+# timeout, every embedded target and the complete swiftc, clang, ld.lld and
+# llvm-nm toolchain the scripts resolve as the compiler's siblings.
+if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout; then
+    select_embedded_archs aarch64 x64 rv64
+    if [ -n "$embedded_missing_archs" ]; then
+        echo "TRFS guest boots: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+    elif embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
+        run_script_embedded "$root/trfs/tests/BlockGuest/check.sh"
+        # The CPU-cipher guest enters its rv64 machine with zkne and zknd on,
+        # which QEMU's rv64 CPU model carries from 7.0 on; an older emulator
+        # fails the check itself, so the gate reproduces its requirement.
+        qemu_rv64_major=$(qemu-system-riscv64 --version 2>/dev/null | sed -n 's/^QEMU emulator version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+        case $qemu_rv64_major in
+            ''|*[!0-9]*) qemu_rv64_major=0 ;;
+        esac
+        if [ "$qemu_rv64_major" -ge 7 ]; then
+            run_script_embedded "$root/trfs/tests/CpuAesGuest/check.sh"
+        else
+            echo "TRFS CPU-cipher guest: not run on this host (qemu-system-riscv64 7.0 or later is required for Zkne and Zknd)" >&2
+        fi
+    else
+        echo "TRFS guest boots: not run on this host (no complete swift, swiftc, clang, ld.lld and llvm-nm toolchain)" >&2
+    fi
+else
+    echo "TRFS guest boots: not run on this host (not all three QEMU system emulators or timeout are on PATH)" >&2
+fi
+
 # The machine-clock preemption bound is its own diagnostic because it needs
 # QEMU's instruction-counting configuration, which the script itself sets
 # up; icount is machine-independent, so it gates wherever QEMU does.

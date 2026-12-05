@@ -22,7 +22,8 @@ private func linuxRenameat2(
 #endif
 
 /// TRFS media over a hosted disk image: 4096-byte TRFS blocks map 1:1 to
-/// image blocks, flush is F_FULLFSYNC.
+/// image blocks, flush is F_FULLFSYNC, and the format's advisory discards
+/// reach the image's hole-punching/zeroing block discard.
 public struct HostedTrfsMedia: TrfsMedia {
   public let device: HostedBlockDevice
   public init(device: HostedBlockDevice) { self.device = device }
@@ -34,6 +35,9 @@ public struct HostedTrfsMedia: TrfsMedia {
     device.write(block, from: from)
   }
   public func flush() -> Bool { device.flush() }
+  @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {
+    device.discard(first, count: count)
+  }
 }
 
 public enum HostedTrfsError: Error, Equatable {

@@ -15,6 +15,33 @@ finite, positive `presentedTime`, in either callback order. The driver copy
 and the window blit alone are not presentation. Host transport (including
 XPC authorization and IOSurface transfer) is provided by Tessera.app.
 
+## Physical screen lifecycle
+
+`MacDisplayScreenService` reconciles the host window server's `NSScreen`
+inventory with hosted outputs. A screen is admitted only through the nonzero
+display number in its device description, never through its positional index:
+removing the first display must not renumber the second. A screen without
+that identity, or a duplicate identity in one inventory, is rejected and
+counted in `rejectedScreenCount` rather than receiving an ambiguous output.
+Reconciliation keeps an unchanged identity's output object, retires an absent
+identity with `outputRemoved`, and gives a reattached identity a fresh output
+object and generation. Geometry, backing-scale and refresh changes reuse the
+same output object but publish a fresh mode generation.
+
+The service observes `NSApplication.didChangeScreenParametersNotification` after
+`start()`; `reconcileScreens()` can also be driven by a host display event
+source. `stop()` retires every output. Its default window is a borderless
+screen-covering keyable window at the screen-saver level because the hosted
+compositor owns the entire scanout. A host that needs different window policy
+injects a `MacDisplayWindowFactory`; the service still owns the screen frame,
+attaches the output view, keeps the window ordered front while its screen
+remains, and never reuses a window across hardware identities. Closing or
+ordering out that window is a window-policy violation, not physical output
+loss: reconciliation restores it without replacing the output generation. If
+the view or output generation has already died, reconciliation retires the
+remains before creating a fresh output. The transport object is weakly
+referenced, as with `MacDisplayOutput`, so the host must retain it.
+
 Run `swift test` on macOS 26 or later in a logged-in window session with a
 Metal device, or `swift run mac-display-demo` for the standalone Mosaic
 sample. The demo uses local quota and fence adapters; it does not run Tarwin.

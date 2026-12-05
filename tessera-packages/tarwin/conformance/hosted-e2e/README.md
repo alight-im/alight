@@ -14,6 +14,11 @@ and an on-disk TRFS test volume. **No test client here is a guest app.**
 file/network dispatch and exit are wired. A successful preflight, signer
 test or SDK source file is not guest I/O.
 
+The host-suite runner wires this script as `integration.hosted-io-preflight`.
+That entry is macOS boot and task-lifecycle development evidence; the
+`integration.hosted-io` SwiftPM entry remains the separate proof-code unit
+suite, and neither claims the unavailable guest application run.
+
 ## Signed application trial
 
 Use the real Tarwin-target LibTessera image and H1's verified launch path;
