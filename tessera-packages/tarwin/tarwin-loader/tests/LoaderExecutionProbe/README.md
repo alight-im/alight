@@ -23,7 +23,8 @@ root as its only trust anchor.
 - x64 and rv64: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
   image of the machine (one executable page holding a landing pad and a
   return, a writable data fragment with RELR, authenticated, function-import,
-  runtime-entry, dispatch and TLS slots and one CPU feature byte, file and
+  runtime-entry, dispatch and TLS slots, one CPU feature byte and one
+  DISPATCH64 data field, file and
   zero-filled TLS storage described by a small PT_TLS template, the
   loader-record directory for those slots, dispatch candidates, TLS record
   and feature byte, two canonical-order native initializer records and the
@@ -38,7 +39,7 @@ root as its only trust anchor.
 | `loader-expiry` | expired delivery unit, expired certificate, revoked build identifier |
 | `loader-target` | later train, missing CPU feature, other architectures, altered and expired together |
 | `loader-page` | page verified at page-in; outside the segment; altered after load (code and padding); image stays invalid afterwards |
-| `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS and feature records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
+| `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS, feature and DISPATCH64 field records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the slot and referring data field receive the same selected virtual address, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back including the field; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
 | `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; after the initial layout closes its 64 KiB surplus, a late block gets a distinct signed TP-relative offset and initializes both existing thread blocks, while overlapping thread blocks are refused before any write |
 | `loader-initializers` | on x64/rv64 the signed `.tirinit` plan emits nothing before its one-way seal, then emits exactly the signed canonical `(priority, function index)` order rather than text order |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |

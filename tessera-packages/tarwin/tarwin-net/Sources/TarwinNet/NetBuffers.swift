@@ -81,7 +81,7 @@ public struct NetScatter {
         index += 1
         offset = 0
       }
-      precondition(index < added, "scatter copy beyond the spans' capacity")
+      precondition(index < added)
       let length = spanLength(index)
       let n = min(bytes.count - i, length - offset)
       spanBase(index).advanced(by: offset).copyMemory(
@@ -99,7 +99,7 @@ public struct NetScatter {
 public func storePeer(
   _ address: NetAddress, port: UInt16, interface: UInt32, to b: UnsafeMutableRawBufferPointer
 ) {
-  precondition(b.count == 32, "a peer record is 32 bytes")
+  precondition(b.count == 32)
   for i in 0..<32 { b[i] = 0 }
   b[0] = address.isV6 ? 1 : 0
   b[4] = UInt8(truncatingIfNeeded: port)

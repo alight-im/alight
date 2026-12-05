@@ -109,7 +109,7 @@ public struct AcceptList {
   // both initializers proved the storage holds `capacity` entries after
   // the header.
   private func entry(_ name: UInt64) -> Int {
-    precondition(name >= 1 && name <= words[1], "accept entry out of range")
+    precondition(name >= 1 && name <= words[1])
     return Self.header + (Int(name) - 1) * Self.entryWords
   }
 
@@ -153,7 +153,7 @@ public struct AcceptList {
     // The indexes hold as many keys as there are entries, and an entry was
     // free, so neither insertion can be refused.
     guard let stream = byConnection.insert(connection), let ends = byListener.insert(listener)
-    else { preconditionFailure("accept indexes disagree with the entries") }
+    else { preconditionFailure() }
     words[4] = words[e]
     words[e] = connection
     words[e + 1] = listener
@@ -204,7 +204,7 @@ public struct AcceptList {
     if listenerBefore != 0 { words[entry(listenerBefore) + 5] = listenerAfter }
     if listenerAfter != 0 { words[entry(listenerAfter) + 4] = listenerBefore }
     guard let ends = byListener.position(of: listener) else {
-      preconditionFailure("a waiting stream's listener has no queue")
+      preconditionFailure()
     }
     if byListener[ends, 2] == 1 {
       _ = byListener.remove(listener)

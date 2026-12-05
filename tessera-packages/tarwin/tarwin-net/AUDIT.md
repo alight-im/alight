@@ -544,7 +544,11 @@ one residual: the `-no-allocations` compile fails on array instantiations
 (`String.Index`, `UInt8` element storage and the contiguous NSArray
 form) that no converted file names, that never survive into the
 post-optimization IR at all, and that the multipath decode/HMAC probe
-does not reproduce — pre-DCE instantiation liveness still being bisected.
+does not reproduce. NET-112 removes the assertion-message candidate: no
+compiled or shaped kernel-profile file spells a string literal, and the
+profile checker now rejects string machinery beside collection and class
+syntax. Pre-DCE instantiation liveness is still being bisected across the
+surfaces `TcpConnection` uniquely reaches.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

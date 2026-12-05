@@ -170,7 +170,7 @@ public struct TcpConnectionLayout: Equatable, Sendable {
   public static func slice(
     _ words: UnsafeMutableBufferPointer<UInt64>, _ range: Range<Int>
   ) -> UnsafeMutableBufferPointer<UInt64> {
-    precondition(range.upperBound <= words.count, "slab words shorter than the layout")
+    precondition(range.upperBound <= words.count)
     return UnsafeMutableBufferPointer(rebasing: words[range])
   }
 
@@ -178,7 +178,7 @@ public struct TcpConnectionLayout: Equatable, Sendable {
   public static func slice(
     _ bytes: UnsafeMutableRawBufferPointer, _ range: Range<Int>
   ) -> UnsafeMutableRawBufferPointer {
-    precondition(range.upperBound <= bytes.count, "slab bytes shorter than the layout")
+    precondition(range.upperBound <= bytes.count)
     return UnsafeMutableRawBufferPointer(rebasing: bytes[range])
   }
 }

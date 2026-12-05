@@ -183,7 +183,7 @@ public struct IpReassembly {
     }
     words[0] -= UInt64(bytes(slot))
     guard flows.remove(words[r + 5]) == slot else {
-      preconditionFailure("reassembly index disagrees with its records")
+      preconditionFailure()
     }
   }
 

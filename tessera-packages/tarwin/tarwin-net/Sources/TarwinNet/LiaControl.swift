@@ -109,7 +109,7 @@ public struct LiaCoupling {
   }
 
   private func index(_ id: UInt64, _ paths: UnsafeMutableBufferPointer<LiaPath>) -> Int? {
-    precondition(subflowCount <= paths.count, "coupled paths are not this connection's storage")
+    precondition(subflowCount <= paths.count)
     var index = 0
     while index < subflowCount {
       if paths[index].id == id { return index }
@@ -185,7 +185,7 @@ public struct LiaCoupling {
   /// Recompute alpha from the current path snapshot. Cheap enough to
   /// run per drop and per RTT exactly as §4.1 proposes.
   public mutating func recomputeAlpha(in paths: UnsafeMutableBufferPointer<LiaPath>) {
-    precondition(subflowCount <= paths.count, "coupled paths are not this connection's storage")
+    precondition(subflowCount <= paths.count)
     let value = liaAlphaScaled(count: subflowCount, scale: Self.alphaScale) {
       paths[$0].contribution
     }

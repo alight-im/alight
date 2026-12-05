@@ -45,7 +45,7 @@ public struct MultipathTokenCounts {
     // Owner lifecycles are paired exactly once with reservations. A missing
     // count is a kernel accounting bug, not untrusted-input behavior.
     guard let position = counts.position(of: UInt64(token)) else {
-      preconditionFailure("unpaired multipath token release")
+      preconditionFailure()
     }
     if counts[position, 0] == 1 {
       _ = counts.remove(UInt64(token))

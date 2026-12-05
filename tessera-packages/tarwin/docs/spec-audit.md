@@ -1,4 +1,156 @@
 # Tarwin specification audit
+Round 139, first increment, at 17154: fold the Tarwin-affecting landed
+changes of 17122 to 17154. They are 17122 (ThreadCpu and ProcessCpu timers
+gained fixed-identity deep owner queues, recorded centrally as TS-181
+because the package row arrived as TS-180 while that central identifier
+already names deep clock transitions: construction fixes the nonzero thread
+or process clock identity and marks the queue unable to wake the system,
+arming and rearming accept only the matching accounting snapshot shape,
+mutation-and-replan validates a live Monotonic center registration before
+touching the queue, migration transfers exact deadline, window-end, phase,
+cookie and key evidence without wall-clock reinterpretation, and draining
+republishes the current accounting projection even when no timer is due. A
+ProcessCpu zero-consumer sample still drains a checkpoint already crossed
+in consumed CPU time, missing evidence publishes uncertainty rather than
+withdrawing a live timer, and interrupt-safe forms mask across mutation or
+drain, conversion, center publication and comparator programming; sections
+12 and 17), 17126 (`platform-tests.sh` now wires the kernel-composition
+module embedded gates beside the portable kernel-profile gates: sync, IPC
+and ring memory, memory calls and ports, scheduler, revocation, syscall
+diagnostics, launch, providers, streams and work intervals, attestation,
+security, probe, device memory/restart, GPU memory and donation, power,
+trace, update, block QoS, panic and the object-inspecting or linking gates
+compile as freestanding no-allocation Embedded Swift objects for aarch64,
+x64 and rv64 when the host has the required nice, LLVM binutils or embedded
+toolchain capabilities. The same gate now also runs the x64 exact-vector
+context and hard-lockup probes under QEMU. This is object-level and probe
+wiring evidence, not a linked or booted kernel; sections 34 and 36), 17129
+(virtio-console ownership became exact: output acceptance is atomic, with
+host backpressure retaining the transmit chain head inside the device and
+blocking younger output rather than dropping or partially accepting bytes;
+host input and device-to-driver control records occupy explicit bounded
+device memory, overflow is whole-operation backpressure, input and control
+bytes leave device ownership only after their used entries are published,
+and a port with retained device-owned output cannot be removed. Reset
+remains the cancellation edge; section 24), 17132 (the ordinary x64
+vector-context probe was strengthened so both ping-pong contexts carry all
+sixteen YMM registers including the AVX-only high lanes, distinct x87
+control words and MXCSR values, first entry proves the zero-XSTATE_BV
+initial vector file rather than only a zero low XMM lane, and the control
+images and capture storage are naturally aligned for LDMXCSR/STMXCSR. The
+landing explicitly carried no completed execution evidence because the
+machine-wide queue was administratively draining; sections 12 and 34),
+17133 (hosted conformance gained `device.restart-under-load`: production
+transparent driver restart runs through the restart coordinator, restart
+table and data-path adapter over real block and network queues under load,
+with preservation before fencing, replacement attachment gating, in-order
+block replay under one fresh epoch, in-flight network loss with unsent
+packets kept, receive-buffer reclamation, stream-gap signalling and exact
+budgeted restart evidence. It remains hosted development evidence rather
+than target acceptance; sections 19 and 34), 17135 (the host-suite
+registry now wires `probe.x64.vector-context` to the scheduling and
+platform suites with QEMU and timeout requirements, and the runner treats
+a zero-exiting feature-detection probe that explicitly prints `positive
+execution not claimed` as not verified rather than passed, the same as a
+probe reporting NOT RUN; sections 12 and 34), 17136 (reclaim rung
+repetition accounting widened compression batch and swap-pass counters to
+64 bits and gained scale proofs that the runner's own per-batch or per-pass
+cost does not grow with resident population or assignment size: compression
+drain measures nanoseconds per bounded batch while compressing 96 against
+768 resident pages, and swap-victim repetition uses a constant-time victim
+batch port so growth cannot be attributed to mechanism work; sections 8
+and 13), 17137 (the hosted Mac input path forwards Force Touch pressure:
+the scanout view forwards `pressureChange`, and the HID translator encodes
+subtype 5 gesture frames carrying pressure magnitude and fractional stage
+transition as signed 16.16 values plus the integer stage, with momentum
+zero. Because macOS exposes no constructor or event-tap posting path for
+pressure events, this remains real-hardware delivery evidence rather than
+offline or posted-event evidence; section 22), 17138 (authenticated
+relative relocation targets are validated before linkage: the original
+slot word must be an aligned local function entry in file-backed
+read-execute data of the same immutable image, with the exact architecture
+landing pad and matching type tag, and malformed or foreign targets are
+rejected before trust is granted; sections 7 and 25), 17139 (rv64 gained
+a bare-metal QEMU system-call boundary probe exercising the real trap frame
+and entry path across four consecutive calls: selector and six argument
+registers are captured bit-exactly, composition results return through a0,
+all other integer, floating-point, control and complete vector state is
+preserved, the kernel-side dispatcher deliberately clobbers its owned
+integer and scalar floating-point registers, and sepc completion,
+shadow-stack, tp/sscratch discipline and exception-stack nesting are exact
+on repeated crossings; sections 10 and 34), 17141 (signed boot-set
+verification now authenticates the kernel member itself after detached
+TSG1 archive authentication: the kernel image's section 7.1 hybrid
+signature is verified through tarboot's production kernel-image boundary,
+the same enrolled signer class is required before signed configuration
+facts are admitted, and positive, tamper, unsigned-kernel and bounded-cost
+cases cover the composition; sections 6, 7 and 25), 17142 (LibTessera's
+native power-service surface gained PW-135's nineteenth train-private call
+for PowerInfo baseline publication: the service-owned percentage, battery
+state, external supply, low-power mode, time estimates, draw and GPU
+throttle fields are packed into the six-word `powerPublishInfo` call,
+malformed local baselines are refused before entering the kernel, kernel
+decoder coverage runs on all three ISAs, and the publication call is
+benchmarked beside the other native calls. The kernel remains the owner of
+the thermal band, CPU throttle and Boot-time stamp; sections 10, 16 and
+26), 17143 (KMetal buffer/texture copies are validated and recorded in
+both directions with exact linear extent arithmetic: row payload, row and
+image strides derive the byte extent rather than trusting a client count,
+zero, overlapping or unrepresentable stride arithmetic is refused, the
+linear extent must have the direction's device access, the texture must
+carry the opposite explicit blit usage and fit the texel region, shared
+linear/tiled bindings are refused as unproven aliasing, protected texture
+memory never copies back into ordinary memory, and commit, finish, lifetime
+and capture account for both object and exact range; section 22), 17144
+(nested stage-one translation metadata became exact: reserved control bits
+are rejected architecturally, and rv64 PBMT/NAPOT or extension metadata is
+kept out of translated physical addresses rather than being folded into
+the PPN, with walker regressions covering the edges; section 23), 17147
+(`platform-tests.sh` added the remaining block QoS enforcement embedded
+gate, compiling that module against the real IPC, device completion, block
+wire and block modules as object-only no-allocation evidence for all three
+kernel targets; sections 20 and 34), 17151 (child-job kernel-memory
+accounting now includes the object header as well as the occupied registry
+slot, recorded centrally as JT-008: the whole owner-parent charge is
+admitted at the pre-publication registration edge and reversed inside
+`remove`, the job object's destruction edge, while the kernel-owned root
+job remains uncharged; sections 9 and 13), 17153 (tarboot's UEFI QEMU
+machine-tree stand-in reads SMBIOS memory devices and states installed RAM
+exactly, using the memory map only as a floor; the host machine-tree check
+follows the synthetic UEFI configuration-table chain and proves a 2 GiB
+SMBIOS machine wins over its 1 GiB memory-map floor; sections 6 and 14),
+and 17154 (wide syscall argument tails are copied through machine memory,
+recorded centrally as EX-213: a domain provider owning a call wider than
+the architecture's argument registers copies the Appendix A.3 tail word by
+word into dispatcher scratch through its boundary's fault-recoverable user
+byte input, a context without that input fails closed as `InvalidArgument`,
+production Presence and Stream contexts forward the machine copy, and an
+installed `UserCopyProvider` remains a valid composition-level copy
+boundary. The Presence grant request now dispatches its x64 tail through
+the machine copy rather than truncating the logical argument words;
+sections 10 and 11).
+
+Sequences 17123, 17124, 17125, 17127, 17130, 17134, 17140, 17145, 17146
+and 17152 are KiOS work with no Tarwin implementation change in their
+landed paths. Sequences 17128, 17131, 17148 and 17150 are continuous-
+integration, release/mirror automation, inventory or documentation work;
+none changes Tarwin implementation. Sequence 17149 is this audit's own
+previous landing. Sequences from 17155 remain unaudited. Run here:
+nothing; every fold is read-only source evidence. No status word changed.
+No specification text changed; the implementation-decision repair is
+recorded below.
+
+Decision-log integrity repaired in this increment: EX-213 and JT-008 are
+copied from their package rows. The CPU-time owner decision arrived as
+TS-180 in `tarwin-time/decisions.md`, whose TS numbering has run one
+identifier behind the central ledger since the UTC-migration collision of
+round 122 and whose TS-180 spelling now also collides with the centrally
+recorded deep-clock transition decision; it is therefore recorded centrally
+as TS-181. The package copy still uses the divergent spelling because that
+path is outside this request's owned paths. The tarwin-time TS numbering
+collision recorded in round 122 and distinct colliding identifiers AR-045,
+RC-014, SY-001 and SY-028 still require implementer renumbering.
+
 Round 138, first increment, at 17121: fold the Tarwin-affecting landed
 changes of 17058 to 17121. They are 17058 (the hosted Mac scanout view
 became a focused input source: it accepts first responder and first mouse,

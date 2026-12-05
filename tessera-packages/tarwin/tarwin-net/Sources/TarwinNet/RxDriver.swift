@@ -157,12 +157,12 @@ public struct RxDriver {
       queue: queue, id: id, sync: sync,
       consumeTagged: { pin, _, bytes, offloads, segmentSize, vlanTag in
         guard let slot = slot(forPin: pin) else {
-          preconditionFailure("receive lane returned a pin outside its driver pool")
+          preconditionFailure()
         }
         let start = slot * frameBytes
         let end = start + Int(bytes)
         guard end >= start, end <= pool.count else {
-          preconditionFailure("receive completion exceeds its driver pool slot")
+          preconditionFailure()
         }
         let frame = UnsafeRawBufferPointer(rebasing: pool[start..<end])
         byteCount = frame.count

@@ -158,6 +158,17 @@ public protocol PowerCallMachine: CallMachine {
   /// register or firmware-fast-channel read and never reenters the thermal
   /// space. A nil answer is fail-closed: the zone's previous sample ages out.
   func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int?
+  /// The earliest Boot-clock instant at which the thermal space's next
+  /// firmware sensor poll is due changed; `UInt64.max` when no firmware
+  /// poll entry remains. The implementation programs or disarms the
+  /// composition's thermal poll timer for exactly this instant and no
+  /// other: registration, removal, owner teardown and each serviced batch
+  /// announce only when the earliest deadline moved. Called with the
+  /// thermal lock held, so this is a bounded non-sleeping timer-queue or
+  /// hardware-deadline operation that never reenters the thermal space.
+  /// When the instant has already passed the implementation treats it as
+  /// due immediately, as it does every other overdue deadline.
+  func powerThermalPollDeadlineChanged(_ deadline: UInt64)
   /// Register a declared wake source if `owner` is a live process entitled
   /// by the device composition to declare `kind` for `device` (Tarwin §26.2,
   /// DeviceKit.md section 16.4): for an interrupt, the driver of a
@@ -278,6 +289,9 @@ extension PowerCallMachine {
   /// No sensor channel: the firmware zone's old sample ages out and the
   /// thermal evaluation fails closed instead of inventing a temperature.
   public func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int? { nil }
+  /// No thermal poll timer: firmware zones are never read until the
+  /// composition programs one, and the evaluations still fail closed.
+  public func powerThermalPollDeadlineChanged(_ deadline: UInt64) {}
 }
 
 extension PowerCallMachine {

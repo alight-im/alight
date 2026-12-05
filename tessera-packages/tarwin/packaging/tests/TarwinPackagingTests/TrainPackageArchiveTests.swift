@@ -348,6 +348,34 @@ final class TrainPackageArchiveTests: XCTestCase {
     }
   }
 
+  func testObjectCopyRejectsGrowthPastIndexedSize() throws {
+    let input = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer {
+      try? FileManager.default.removeItem(atPath: input)
+      try? FileManager.default.removeItem(atPath: output)
+    }
+    try Data([1, 2, 3]).write(to: URL(fileURLWithPath: input))
+    _ = FileManager.default.createFile(atPath: output, contents: nil)
+    let source = try FileHandle(forReadingFrom: URL(fileURLWithPath: input))
+    let destination = try FileHandle(forWritingTo: URL(fileURLWithPath: output))
+    defer {
+      try? source.close()
+      try? destination.close()
+    }
+    var packageHash = SHA256()
+    let entry = TrainPackageEntry(
+      path: "IMAGE-A.TDL", size: 2, digest: sha256([1, 2]), dataOffset: 0)
+    XCTAssertThrowsError(
+      try copyPublicationObject(
+        source: source, output: destination, entry: entry, packageHash: &packageHash)
+    ) { error in
+      XCTAssertEqual(error as? TrainPackageArchiveError, .objectChanged("IMAGE-A.TDL"))
+    }
+  }
+
   func testExtractionRefusesExistingDirectory() throws {
     let (root, _) = try makePublication()
     defer { try? FileManager.default.removeItem(at: root) }

@@ -655,7 +655,12 @@ firmware `ThermalPoll`, the thermal state in force and the pinned
 one at boot from pinned storage and the machine's `MachineForm`; boot
 registers the table zones and their periods through `registerFirmwareZone`,
 registers each frequency cluster and its board-certified limits in the
-propagation table, and the thermal timer calls
+propagation table, and programs the thermal timer from
+`powerThermalPollDeadlineChanged` exactly as the space announces it: the
+registration of a zone, the removal of one, the exit of a poll owner and
+every serviced batch announce the earliest due instant under the same
+thermal lock hold whenever it moves, and `UInt64.max` disarms the timer
+when no poll entry remains (PW-141). The timer's fire calls
 `pollFirmwareAndApply(now:limit:machine:)`. That pass reads due sensors
 through the machine's bounded `powerReadThermalSensor`, evaluates even when
 nothing was due so aged input cannot remain fresh, stores the answer as the
