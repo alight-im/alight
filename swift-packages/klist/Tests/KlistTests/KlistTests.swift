@@ -57,6 +57,125 @@ struct KlistTests {
         """.utf8))
     }
   }
+
+  /// Wraps one top-level value in the document root.
+  private static func document(_ value: String) -> Data {
+    Data("<klist version=\"1\">\(value)</klist>".utf8)
+  }
+
+  @Test func rejectsAnEmptyDocumentAndRepeatedTopLevelValues() {
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Data("<klist version=\"1\"></klist>".utf8))
+    }
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Self.document("<dict/><dict/>"))
+    }
+  }
+
+  @Test func rejectsATopLevelArrayForTheDictionaryAPI() {
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Self.document("<array><string>one</string></array>"))
+    }
+  }
+
+  @Test func rejectsDuplicateKeysInOneDictionary() {
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Self.document("""
+        <dict><string key="Name">first</string><string key="Name">second</string></dict>
+        """))
+    }
+  }
+
+  @Test func allowsTheSameKeyInSeparateDictionaries() throws {
+    let dict = try Klist.dictionary(data: Self.document("""
+      <dict>
+        <dict key="First"><string key="Name">first</string></dict>
+        <dict key="Second"><string key="Name">second</string></dict>
+      </dict>
+      """))
+    let first = try #require(dict["First"] as? [String: Any])
+    let second = try #require(dict["Second"] as? [String: Any])
+    #expect(first["Name"] as? String == "first" && second["Name"] as? String == "second")
+  }
+
+  @Test func acceptsTheFormatsNumberSpellings() throws {
+    let dict = try Klist.dictionary(data: Self.document("""
+      <dict>
+        <number key="Decimal">-412</number>
+        <number key="Signed">+412</number>
+        <number key="Fraction">-0.75</number>
+        <number key="Hex">0xff00FF</number>
+      </dict>
+      """))
+    #expect(dict["Decimal"] as? NSNumber == -412
+      && dict["Signed"] as? NSNumber == 412
+      && dict["Fraction"] as? NSNumber == -0.75
+      && dict["Hex"] as? NSNumber == 0xff00FF)
+  }
+
+  @Test func rejectsNumbersOutsideTheFormatsGrammar() {
+    for spelling in ["1e3", "0XFF", "0x", "0x123456789abcdef00", "1.", ".5", "-", "+", "1.2.3"] {
+      #expect(throws: KlistError.self) {
+        try Klist.dictionary(data: Self.document("<dict><number key=\"Number\">\(spelling)</number></dict>"))
+      }
+    }
+  }
+
+  @Test func rejectsTextInEmptyBooleanElements() {
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Self.document("<dict><true key=\"Flag\"> </true></dict>"))
+    }
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Self.document("<dict><false key=\"Flag\">false</false></dict>"))
+    }
+  }
+
+  @Test func acceptsARealLeapDay() throws {
+    let dict = try Klist.dictionary(data: Self.document(
+      "<dict><date key=\"Date\">2028-02-29T14:30:00Z</date></dict>"))
+    #expect(dict["Date"] as? Date == ISO8601DateFormatter().date(from: "2028-02-29T14:30:00Z"))
+  }
+
+  @Test func rejectsNonUTCOrImpossibleDates() {
+    for spelling in [
+      "2026-10-05T14:30:00+01:00", "2026-10-05T14:30:00.000Z", "2026-02-30T14:30:00Z",
+      "2026-10-05T24:30:00Z", "2026-10-05T14:30:60Z",
+    ] {
+      #expect(throws: KlistError.self) {
+        try Klist.dictionary(data: Self.document("<dict><date key=\"Date\">\(spelling)</date></dict>"))
+      }
+    }
+  }
+
+  @Test func acceptsPaddedUnpaddedAndEmptyData() throws {
+    let dict = try Klist.dictionary(data: Self.document("""
+      <dict>
+        <data key="Padded">3q2+7w==</data>
+        <data key="Unpadded">AQID</data>
+        <data key="Empty"></data>
+      </dict>
+      """))
+    #expect(dict["Padded"] as? Data == Data([0xDE, 0xAD, 0xBE, 0xEF])
+      && dict["Unpadded"] as? Data == Data([1, 2, 3])
+      && dict["Empty"] as? Data == Data())
+  }
+
+  @Test func rejectsMalformedBase64Data() {
+    for spelling in ["3q2+7w", "3q2+7w===", "3q2+ 7w==", "3q2+7w==00"] {
+      #expect(throws: KlistError.self) {
+        try Klist.dictionary(data: Self.document("<dict><data key=\"Data\">\(spelling)</data></dict>"))
+      }
+    }
+  }
+
+  @Test func rejectsBareTextAndUnknownAttributes() {
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Self.document("<dict>bare<string key=\"Name\">value</string></dict>"))
+    }
+    #expect(throws: KlistError.self) {
+      try Klist.dictionary(data: Self.document("<dict><string key=\"Name\" extra=\"yes\">value</string></dict>"))
+    }
+  }
 }
 
 /// Typed decoding over the same reader.

@@ -197,18 +197,19 @@ public final class NetPump {
   /// composition creates. Zero preserves immediate-ACK mechanism behavior;
   /// NetWorker installs the positive bounded policy used by the kernel stack.
   var delayedAcknowledgementDelay: UInt64 = 0
-  /// Outstanding ping echo requests, keyed by sequence: the composition
-  /// ping client uses one fixed identifier, so sequence alone disambiguates.
-  /// Values are (sentAt, deadline) in the pump's nanosecond clock.
-  private var pingOutstanding: [UInt16: (sentAt: UInt64, deadline: UInt64)] = [:]
-  private var pingSequence: UInt16 = 0
+  /// Outstanding ping echo requests and their completed outcomes, held in
+  /// a `PingTracker` through the hosted growing owner (decision NET-104):
+  /// the composition ping client uses one fixed identifier, so sequence
+  /// alone disambiguates, a keyed index finds one request at the same cost
+  /// however many are outstanding, and expiry is a prefix sweep of the
+  /// emission chain rather than a scan of everything waiting.
+  private var pings = PingTrackerMap()
   /// Completed pings in wire order: replies carry the round-trip time,
   /// timeouts the expired sequence.
   public enum PingResult: Equatable {
     case reply(sequence: UInt16, roundTrip: UInt64)
     case timeout(sequence: UInt16)
   }
-  private var pingResults: [PingResult] = []
   /// Ping replies are hopeless after three seconds: long past any
   /// reasonable path RTT, and bounded so the registry cannot grow without
   /// limit even if every request is lost.
@@ -2164,8 +2165,7 @@ public final class NetPump {
       bytes[a0 + i] = source[i]
       bytes[a0 + source.count + i] = destination[i]
     }
-    pingSequence &+= 1
-    let sequence = pingSequence
+    let sequence = pings.nextSequence()
     _ = icmpEchoEncode(
       &bytes, at: ipHeader, v6: v6, request: true, identifier: NetPump.pingIdentifier,
       sequence: sequence, body: body[...],
@@ -2178,7 +2178,7 @@ public final class NetPump {
     guard publish(
       NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: false))
     else { return nil }
-    pingOutstanding[sequence] = (sentAt: now, deadline: now &+ NetPump.pingTimeout)
+    pings.record(sequence: sequence, sentAt: now, deadline: now &+ NetPump.pingTimeout)
     return sequence
   }
 
@@ -2188,27 +2188,28 @@ public final class NetPump {
   private func inputEchoReply(
     identifier: UInt16, sequence: UInt16, at now: UInt64
   ) -> Bool {
-    guard identifier == NetPump.pingIdentifier,
-      let outstanding = pingOutstanding.removeValue(forKey: sequence)
-    else { return false }
-    pingResults.append(.reply(sequence: sequence, roundTrip: now &- outstanding.sentAt))
-    return true
+    guard identifier == NetPump.pingIdentifier else { return false }
+    return pings.reply(sequence: sequence, at: now)
   }
 
   /// Expire outstanding requests past deadline. The pump's serialized pass
   /// calls this once per cycle; composition may also call it directly.
   public func sweepPings(at now: UInt64) {
-    for (sequence, outstanding) in pingOutstanding
-    where now &- outstanding.sentAt >= NetPump.pingTimeout || now >= outstanding.deadline {
-      pingOutstanding.removeValue(forKey: sequence)
-      pingResults.append(.timeout(sequence: sequence))
-    }
+    pings.sweep(at: now)
   }
 
   /// Completed pings in emission order; drained once, like all pump queues.
   public func drainPingResults() -> [PingResult] {
-    let results = pingResults
-    pingResults = []
+    var results: [PingResult] = []
+    while let outcome = pings.firstOutcome() {
+      switch outcome {
+      case .reply(let sequence, let roundTrip):
+        results.append(.reply(sequence: sequence, roundTrip: roundTrip))
+      case .timeout(let sequence):
+        results.append(.timeout(sequence: sequence))
+      }
+      pings.removeFirstOutcome()
+    }
     return results
   }
 

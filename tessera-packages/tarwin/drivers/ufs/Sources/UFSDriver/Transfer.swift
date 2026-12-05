@@ -218,6 +218,20 @@ final class Transfer {
   }
   // Controller discovery reads into an otherwise unused slice of the private
   // command page, after the response and every possible PRD entry.
+  /// Data-out through the same private slice (UNMAP's parameter list). The
+  /// exact bytes the device consumes are written before publication; no
+  /// client buffer is mapped and nothing but the PRD byte count is readable.
+  func submitControl(lun: UInt8, cdb: [UInt8], dataOut: [UInt8]) throws {
+    guard !stopped, active == nil else { throw UFSError.busy }
+    guard !dataOut.isEmpty, dataOut.count <= 2048, dataOut.count & 3 == 0 else {
+      throw UFSError.configuration
+    }
+    let address = pages.command + 2048
+    guard io.copyToDMA(address, dataOut) else { throw UFSError.configuration }
+    try post(
+      scsiRequest(lun: lun, cdb: cdb, bytes: UInt32(dataOut.count), read: false), expect: 0x21,
+      spans: [BlockDmaVector(address: address, bytes: UInt32(dataOut.count))], control: true)
+  }
   func readControl(lun: UInt8, cdb: [UInt8], bytes: UInt32) throws -> (
     response: [UInt8], data: [UInt8]
   ) {

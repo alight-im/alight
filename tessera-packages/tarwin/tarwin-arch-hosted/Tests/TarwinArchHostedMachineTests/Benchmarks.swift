@@ -1133,7 +1133,10 @@ final class HostedMachineBenchmarks: XCTestCase {
         HostedVirtualizationUnit(machine: machine, identifierBits: identifierBits))
       let memory = GuestPages(2)
       let code: UInt64 = 0x10_0000
-      let data: UInt64 = 0x4000_0000
+      // The data region reaches down from `data` by `pages` host pages, so
+      // its base is sized by the machine's own page size: a fixed base
+      // underflows where the granule is larger than 4 KiB.
+      let data = (UInt64(pages) + 0x100) * UInt64(unit.pageBytes)
       let size = UInt64(HostedGuestInstruction.byteCount)
       HostedGuestInstruction.assemble(
         [

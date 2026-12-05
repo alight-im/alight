@@ -326,7 +326,7 @@ final class TcpAccEcnTests: XCTestCase {
       // bytes when earlier feedback was lost and is repeated on this ACK.
       let ace: UInt8 = 5
       let flags: UInt8 = 16 | (ace & 2 != 0 ? 0x80 : 0) | (ace & 1 != 0 ? 0x40 : 0)
-      let padded = option.map { $0 + [0] } ?? []  // length 11 -> one zero padding octet
+      let padded: [UInt8] = option.map { $0 + [0] } ?? []  // length 11 -> one zero padding octet
       return tcpSegment(
         wire(71, [], flags: flags, options: padded, ack: 1001 + 1448, window: 60000,
           ae: ace & 4 != 0))!

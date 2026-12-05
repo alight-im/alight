@@ -1,0 +1,46 @@
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+  name: "TarwinPackaging",
+  platforms: [.macOS(.v26)],
+  products: [
+    .library(name: "TarwinPackaging", targets: ["TarwinPackaging"]),
+    .executable(name: "tarwin-package-check", targets: ["tarwin-package-check"]),
+  ],
+  dependencies: [
+    .package(path: "../tarboot"),
+    .package(path: "../tarwin-boot"),
+    .package(path: "../tarwin-security"),
+    .package(path: "../tarwin-update"),
+  ],
+  targets: [
+    .target(
+      name: "TarwinPackaging",
+      dependencies: [
+        .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinUpdate", package: "tarwin-update"),
+        .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
+      ]),
+    .executableTarget(
+      name: "tarwin-package-check",
+      dependencies: [
+        "TarwinPackaging",
+        .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinUpdate", package: "tarwin-update"),
+        .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
+      ]),
+    .testTarget(
+      name: "TarwinPackagingTests",
+      dependencies: [
+        "TarwinPackaging",
+        .product(name: "TarbootSet", package: "tarboot"),
+        .product(name: "TarwinUpdate", package: "tarwin-update"),
+        .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
+      ],
+      path: "tests/TarwinPackagingTests"),
+  ],
+  swiftLanguageModes: [.v6]
+)
