@@ -368,8 +368,8 @@ into one `<product>-linux-<arch>` artifact per product. An incremental run
 does not carry artifacts for packages its range did not dirty, so the
 current binary for an undisturbed package is on the latest main validation
 run whose dirty closure included it and whose binary leg for that product
-succeeded, not automatically on the newest validation run. Mirror CI is
-deliberately Linux-only; macOS arm64 builds are the release workflow's job.
+succeeded, not automatically on the newest validation run. GitHub CI and
+tagged release builds both run on Linux. Build macOS products locally.
 
 Those binary jobs are incremental without being cache-trusting. SwiftPM object
 caches are split by purpose and keyed by architecture, a content fingerprint
@@ -447,12 +447,9 @@ than the workflow's fixed upload fanout is chunked into another matrix row
 that fits the upload slots rather than refused, so a product can never be
 built with no artifact upload.
 
-The dependency boundary currently keeps Cairn out of the Linux build and
-binary-artifact matrices even though its source is published, and the
-release planner refuses a tagged Cairn release for the same reason. No
-current Cairn binary is published by the mirror until its public dependency
-split is complete. Two more published packages sit outside the buildable
-closure for the same reason: the Tessera system-build preflight checks under
+The Cairn client ships from `infrastructure/cairn-external`. Its GitHub
+builds install FUSE headers in the Linux container. Two published packages
+sit outside the buildable closure: the Tessera system-build preflight checks under
 `tessera-packages/tessera/build/` (`tarwin-profile` and `tarwin-stage0`) are
 macOS host tools that compile against the Swift compiler toolchain the
 mirror does not publish, so closure filtering omits them from every Linux
@@ -529,7 +526,7 @@ workflow removes those paths from the
 package input and, whenever a validation range includes them, adds the first
 available smoke package in this order: `tessera-packages/tarwin/tarwin-image`,
 `tessera-packages/tarwin/packaging`, `infrastructure/meshscale` or
-`infrastructure/cairn-swift`. Tarwin's host tools come first because their
+`infrastructure/cairn-external`. Tarwin's host tools come first because their
 local dependency closure stays inside the fully mirrored `tessera-packages`
 tree; the infrastructure packages remain fallbacks and still exercise broader
 external dependency resolution. If the checkout carries none of them,
@@ -580,7 +577,7 @@ accepted unsafe flags are the explicitly vetted input-free
 compiler's builtin module, and `-O`, KwiftDB's deterministic optimisation
 override in debug validation builds; a target using any other unsafe flag,
 or an empty unsafe-flag list, is not release-exportable. Registered Tarwin
-packages run their release validation suites on Linux and macOS before the
+packages run their GitHub release validation suites on Linux before the
 build matrix starts. Tarwin packaging registers its complete
 `TarwinPackagingTests` target rather than enumerating suites, so every
 publication, recovery-media, archive, metadata and mirror-discovery contract

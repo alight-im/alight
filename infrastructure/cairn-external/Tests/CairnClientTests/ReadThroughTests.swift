@@ -1,0 +1,154 @@
+//! The file system core (`Backing`) reads a file not downloaded yet from
+//! the blob store, never as zeros and without copying it into the
+//! workspace; a write turns it into a local file; bulk reads under a
+//! folder ask for the rest of it.
+
+import Foundation
+import Testing
+
+@testable import CairnExternalFramework
+
+/// Serves blobs from memory and counts the requests.
+private actor MemoryBlobApi: WorkspaceApi {
+  var contents: [String: Data] = [:]
+  var singleRequests = 0
+  var packRequests = 0
+  var servesPacks = true
+
+  func withoutPacks() {
+    servesPacks = false
+  }
+
+  func put(_ bytes: Data) -> String {
+    let id = blobId(of: bytes)
+    contents[id] = bytes
+    return id
+  }
+
+  func get(_ path: String) async throws -> JSONValue { .null }
+  func post(_ path: String, body: JSONValue) async throws -> JSONValue { .null }
+  func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
+  func bytes(_ path: String) async throws -> Data { Data() }
+  func blob(_ id: String) async throws -> Data {
+    singleRequests += 1
+    guard let bytes = contents[id] else { throw ClientError("no blob \(id)") }
+    return bytes
+  }
+  func blobsPack(_ ids: [String]) async throws -> [Data]? {
+    packRequests += 1
+    guard servesPacks else { return nil }
+    return try ids.map { id in
+      guard let bytes = contents[id] else { throw ClientError("no blob \(id)") }
+      return bytes
+    }
+  }
+  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int { 0 }
+  func main(repo: String) async throws -> UInt64 { 0 }
+}
+
+struct ReadThroughTests {
+  @Test func testPlaceholderReadsFromTheStoreAndStaysAPlaceholder() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-read-through-\(UUID().uuidString)", isDirectory: true)
+    let files = scratch.appendingPathComponent("files", isDirectory: true)
+    try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: scratch)
+      } catch {
+        Issue.record("remove scratch: \(error)")
+      }
+    }
+    let api = MemoryBlobApi()
+    let contents = Data("let answer = 42\n".utf8)
+    let id = await api.put(contents)
+    try writePlaceholders(
+      in: files,
+      entries: [ViewEntry(name: "a.swift", kind: "file", id: id, size: UInt64(contents.count))])
+    let store = LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true))
+    let workspace = Workspace(
+      api: api, cache: BlobCache(directory: store.blobsDirectory),
+      state: WorkspaceState(
+        id: "00000000000000aa", repo: "tessera", root: files.path(percentEncoded: false), base: 1),
+      store: store)
+    let backing = Backing(workspace: workspace, files: files)
+    let inode = await backing.inode(for: "a.swift")
+
+    try await backing.open(inode)
+    #expect(try await backing.read(inode, offset: 0, size: 100) == contents)
+    #expect(try await backing.read(inode, offset: 4, size: 6) == Data("answer".utf8))
+    await backing.release(inode)
+    let file = files.appendingPathComponent("a.swift")
+    #expect(placeholderBlob(file) == id, "a read leaves the placeholder in place")
+
+    try await backing.write(inode, offset: 14, data: Data("7".utf8))
+    #expect(placeholderBlob(file) == nil, "a write makes it a local file")
+    #expect(try Data(contentsOf: file) == Data("let answer = 47\n".utf8))
+    #expect(
+      try Data(contentsOf: BlobCache.path(of: id, in: store.blobsDirectory)) == contents,
+      "the blob never changes")
+  }
+
+  @Test func testBulkReadsUnderAFolderTriggerItsPrefetch() async {
+    let prefetcher = ReadPatternPrefetcher()
+    #expect(await prefetcher.noteRead(of: "Sources/A/one.swift").isEmpty)
+    #expect(await prefetcher.noteRead(of: "Sources/A/two.swift").isEmpty)
+    #expect(await prefetcher.noteRead(of: "Sources/A/two.swift").isEmpty)
+    #expect(await prefetcher.noteRead(of: "Sources/A/three.swift").isEmpty)
+    #expect(await prefetcher.noteRead(of: "Sources/A/four.swift") == ["Sources/A"])
+    #expect(await prefetcher.noteRead(of: "Sources/A/five.swift").isEmpty, "once per folder")
+    for name in ["one", "two", "three"] {
+      #expect(await prefetcher.noteRead(of: "Sources/B/\(name).swift").isEmpty)
+    }
+    // The second busy folder under Sources prefetches Sources itself.
+    #expect(await prefetcher.noteRead(of: "Sources/B/four.swift") == ["Sources/B", "Sources"])
+  }
+
+  @Test func testPrefetchFallsBackToSingleBlobRequests() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-prefetch-\(UUID().uuidString)", isDirectory: true)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: scratch)
+      } catch {
+        Issue.record("remove scratch: \(error)")
+      }
+    }
+    let api = MemoryBlobApi()
+    var ids: [String] = []
+    for index in 0 ..< 12 {
+      ids.append(await api.put(Data("file \(index)".utf8)))
+    }
+    await api.withoutPacks()
+    let cache = BlobCache(directory: scratch)
+    let downloaded = try await cache.prefetch(api: api, ids: ids)
+    #expect(downloaded == ids.count)
+    #expect(await api.singleRequests == ids.count)
+    for id in ids {
+      #expect(FileManager.default.fileExists(atPath: BlobCache.path(of: id, in: scratch).path(percentEncoded: false)))
+    }
+  }
+
+  @Test func testPrefetchAsksForMissingBlobsInPacks() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-prefetch-\(UUID().uuidString)", isDirectory: true)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: scratch)
+      } catch {
+        Issue.record("remove scratch: \(error)")
+      }
+    }
+    let api = MemoryBlobApi()
+    var ids: [String] = []
+    for index in 0 ..< 600 {
+      ids.append(await api.put(Data("file \(index)".utf8)))
+    }
+    let cache = BlobCache(directory: scratch)
+    _ = try await cache.get(api: api, id: ids[0])
+    let downloaded = try await cache.prefetch(api: api, ids: ids + ids)
+    #expect(downloaded == 599)
+    #expect(await api.packRequests == 3)
+    #expect(await api.singleRequests == 1)
+  }
+}

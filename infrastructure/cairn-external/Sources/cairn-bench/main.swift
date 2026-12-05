@@ -1,0 +1,554 @@
+import CairnExternalFramework
+import Foundation
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// A deterministic in-memory `/api/vcs` for client benchmarks. It answers
+/// the snapshot requests a status scan or a sync makes: `/files` (whole or
+/// paged) at the newest sequence, and `/changes` from sequence 1 to it.
+/// Blob bytes are empty unless the benchmark case seeds them.
+actor BenchApi: WorkspaceApi {
+  let items: [SnapshotFile]
+  let changes: [SnapshotFile]
+  let newest: UInt64
+  let blobs: [String: Data]
+  let changedFilesByDirectory: [String: [SnapshotFile]]
+  let packLatencyNanoseconds: UInt64
+  /// How many `/files` rows were answered: the server work a sync costs.
+  private(set) var filesRowsServed = 0
+  /// How many blob pack requests a prefetch made.
+  private(set) var packRequestsServed = 0
+
+  init(
+    items: [SnapshotFile], changes: [SnapshotFile] = [], newest: UInt64 = 1,
+    blobs: [String: Data] = [:], packLatencyNanoseconds: UInt64 = 1_000_000
+  ) {
+    self.items = items
+    self.changes = changes
+    self.newest = newest
+    self.blobs = blobs
+    changedFilesByDirectory = Dictionary(grouping: changes) { file in
+      file.path.split(separator: "/").dropLast().joined(separator: "/")
+    }
+    self.packLatencyNanoseconds = packLatencyNanoseconds
+  }
+
+  private func row(_ item: SnapshotFile) -> JSONValue {
+    .object([
+      "path": .string(item.path),
+      "blob": .string(item.blob),
+      "executable": .bool(item.executable),
+      "size": item.size.map { .number(Double($0)) } ?? .null,
+    ])
+  }
+
+  private func query(_ path: String, _ name: String) -> String? {
+    URLComponents(string: "http://bench\(path)")?.queryItems?.first { $0.name == name }?.value
+  }
+
+  func get(_ path: String) async throws -> JSONValue {
+    if path.contains("/files") {
+      var page = items[...]
+      var next: JSONValue = .null
+      if let limit = query(path, "limit").flatMap(Int.init) {
+        if let after = query(path, "after"), let index = items.firstIndex(where: { $0.path > after }) {
+          page = items[index...]
+        } else if query(path, "after") != nil {
+          page = []
+        }
+        page = page.prefix(limit)
+        if page.endIndex < items.endIndex, let last = page.last { next = .string(last.path) }
+      }
+      filesRowsServed += page.count
+      return .object(["items": .array(page.map(row)), "next": next])
+    }
+    if path.contains("/changes") {
+      return .object([
+        "items": .array(changes.map { change in
+          .object([
+            "path": .string(change.path), "before": .null, "after": .string(change.blob),
+            "executable": .bool(change.executable), "link": .bool(false),
+            "size": change.size.map { .number(Double($0)) } ?? .null,
+          ])
+        })
+      ])
+    }
+    if path.contains("/tree") {
+      let directory = query(path, "path") ?? ""
+      let files = query(path, "at") == String(newest) ? changedFilesByDirectory[directory] ?? [] : []
+      return .object(["entries": .array(files.map { file in
+        .object([
+          "name": .string(String(file.path.split(separator: "/").last ?? "")),
+          "kind": .string("file"), "id": .string(file.blob),
+          "executable": .bool(file.executable), "size": file.size.map { .number(Double($0)) } ?? .null,
+        ])
+      })])
+    }
+    return .null
+  }
+
+  func post(_ path: String, body: JSONValue) async throws -> JSONValue { .null }
+  func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
+  func bytes(_ path: String) async throws -> Data { Data() }
+  func blob(_ id: String) async throws -> Data {
+    guard let bytes = blobs[id] else { throw ClientError("no blob \(id)") }
+    return bytes
+  }
+  func blobsPack(_ ids: [String]) async throws -> [Data]? {
+    packRequestsServed += 1
+    if packLatencyNanoseconds > 0 {
+      try await Task.sleep(nanoseconds: packLatencyNanoseconds)
+    }
+    return try ids.map { id in
+      guard let bytes = blobs[id] else { throw ClientError("no blob \(id)") }
+      return bytes
+    }
+  }
+  func uploadMissing(_ files: [(blobId: String, path: URL)]) async throws -> Int { 0 }
+  func main(repo: String) async throws -> UInt64 { newest }
+}
+
+struct BenchOptions {
+  var files = 10_000
+  var fileBytes = 64
+  var repeats = 3
+  var keep = false
+  var useExisting = false
+  var cases: Set<String> = ["status-cold", "status-warm", "status-warm-restart", "status-path", "diff-warm"]
+  var label = "run"
+  var root = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-bench-\(UUID().uuidString)", isDirectory: true)
+}
+
+struct ResourceSample {
+  var userMicros: Int64 = 0
+  var systemMicros: Int64 = 0
+  var maxrssBytes: UInt64 = 0
+  var rssBytes: UInt64 = 0
+
+  static func now() -> ResourceSample {
+    var usage = rusage()
+    #if os(Linux)
+      getrusage(RUSAGE_SELF.rawValue, &usage)
+    #else
+      getrusage(RUSAGE_SELF, &usage)
+    #endif
+    let userMicros = Int64(usage.ru_utime.tv_sec) * 1_000_000 + Int64(usage.ru_utime.tv_usec)
+    let systemMicros = Int64(usage.ru_stime.tv_sec) * 1_000_000 + Int64(usage.ru_stime.tv_usec)
+    #if os(Linux)
+      let multiplier: UInt64 = 1024
+    #else
+      let multiplier: UInt64 = 1
+    #endif
+    return ResourceSample(
+      userMicros: userMicros,
+      systemMicros: systemMicros,
+      maxrssBytes: UInt64(max(0, usage.ru_maxrss)) * multiplier,
+      rssBytes: currentResidentBytes())
+  }
+
+  static func currentResidentBytes() -> UInt64 {
+    #if os(Linux)
+      guard let text = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8) else {
+        return 0
+      }
+      for line in text.split(separator: "\n") where line.hasPrefix("VmRSS:") {
+        let digits = line.dropFirst("VmRSS:".count).filter { $0.isNumber }
+        return UInt64(String(digits)).map { $0 * 1024 } ?? 0
+      }
+    #endif
+    return 0
+  }
+
+  func since(_ start: ResourceSample) -> ResourceSample {
+    ResourceSample(
+      userMicros: userMicros - start.userMicros,
+      systemMicros: systemMicros - start.systemMicros,
+      maxrssBytes: maxrssBytes,
+      rssBytes: rssBytes)
+  }
+}
+
+func usage() -> Never {
+  FileHandle.standardError.write(Data("""
+  usage: cairn-bench [--files N] [--file-bytes N] [--repeats N] [--root DIR] [--label TEXT] [--keep]
+
+  Writes one JSON object per benchmark case to stdout. Cases:
+    status-cold           first scan, hashes every file
+    status-warm           next scan in the same process, metadata cache hot
+    status-warm-restart   new Workspace over the persisted caches
+    status-path           pathspec scan of one leaf directory
+    diff-warm             clean diff after the metadata cache is hot
+    sync-snapshot         the file list at a sequence 20 landings past the base
+    sync-apply            apply and commit --files incoming files with the undo log enabled
+    fetch-prefetch        packed cache prefetch of every file's blob
+    inode-renames         2,000 build-output renames with --files paths already
+                          numbered (the file system's path ↔ inode map)
+
+  """.utf8))
+  exit(2)
+}
+
+func parseOptions() -> BenchOptions {
+  var options = BenchOptions()
+  var arguments = CommandLine.arguments.dropFirst()
+  while let argument = arguments.popFirst() {
+    func value() -> String {
+      guard let value = arguments.popFirst() else { usage() }
+      return value
+    }
+    switch argument {
+    case "--files": options.files = Int(value()) ?? -1
+    case "--file-bytes": options.fileBytes = Int(value()) ?? -1
+    case "--repeats": options.repeats = Int(value()) ?? -1
+    case "--root": options.root = URL(fileURLWithPath: value(), isDirectory: true)
+    case "--label": options.label = value()
+    case "--keep": options.keep = true
+    case "--use-existing": options.useExisting = true
+    case "--cases": options.cases = Set(value().split(separator: ",").map(String.init))
+    case "--help", "-h": usage()
+    default: usage()
+    }
+  }
+  guard options.files >= 0, options.fileBytes >= 0, options.repeats >= 1 else { usage() }
+  return options
+}
+
+func repositoryPath(for index: Int) -> String {
+  let digits = String(format: "%06d", index)
+  let top = digits.prefix(2)
+  let middle = digits.dropFirst(2).prefix(2)
+  return "d\(top)/d\(middle)/file-\(digits).txt"
+}
+
+func fileContents(index: Int, count: Int) -> Data {
+  var bytes = Data()
+  bytes.reserveCapacity(count)
+  var state = UInt32(truncatingIfNeeded: index &* 1_103_515_245 &+ 12_345)
+  while bytes.count < count {
+    state = state &* 1_664_525 &+ 1_013_904_223
+    withUnsafeBytes(of: state.bigEndian) { bytes.append(contentsOf: $0) }
+  }
+  return Data(bytes.prefix(count))
+}
+
+
+func writeBenchmarkFile(_ bytes: Data, at url: URL) throws {
+  guard FileManager.default.createFile(atPath: url.path(percentEncoded: false), contents: nil) else {
+    throw ClientError("create \(url.path(percentEncoded: false))")
+  }
+  let handle = try FileHandle(forWritingTo: url)
+  do {
+    try handle.write(contentsOf: bytes)
+    try handle.close()
+  } catch {
+    try? handle.close()
+    throw error
+  }
+}
+
+func writeTree(root: URL, files: Int, fileBytes: Int) async throws -> [SnapshotFile] {
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  if files == 0 { return [] }
+  let workerCount = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount, files))
+  return try await withThrowingTaskGroup(of: [SnapshotFile].self) { group in
+    var items: [SnapshotFile] = []
+    items.reserveCapacity(files)
+    let batchSize = 100
+    let batchCount = (files + batchSize - 1) / batchSize
+    var next = 0
+    var running = 0
+    while next < batchCount || running > 0 {
+      while running < workerCount && next < batchCount {
+        let batch = next
+        next += 1
+        running += 1
+        group.addTask {
+          var batchItems: [SnapshotFile] = []
+          let start = batch * batchSize
+          for index in start..<min(start + batchSize, files) {
+            let path = repositoryPath(for: index)
+            let url = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(
+              at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let bytes = fileContents(index: index, count: fileBytes)
+            try writeBenchmarkFile(bytes, at: url)
+            batchItems.append(
+              SnapshotFile(
+                path: path, blob: blobId(of: bytes), executable: false,
+                size: UInt64(bytes.count)))
+          }
+          return batchItems
+        }
+      }
+      guard running > 0, let batchItems = try await group.next() else { break }
+      running -= 1
+      items.append(contentsOf: batchItems)
+    }
+    items.sort { $0.path < $1.path }
+    return items
+  }
+}
+
+func makeWorkspace(
+  root: URL, home: URL, api: BenchApi, id: String
+) -> Workspace {
+  Workspace(
+    api: api,
+    cache: BlobCache(directory: home.appendingPathComponent("blobs", isDirectory: true)),
+    state: WorkspaceState(
+      id: id, repo: "bench", root: root.path(percentEncoded: false), base: 1,
+      populated: [""], full: true),
+    store: LocalStore(home: home))
+}
+
+func jsonEscape(_ text: String) -> String {
+  var out = ""
+  for scalar in text.unicodeScalars {
+    switch scalar {
+    case "\"": out += "\\\""
+    case "\\": out += "\\\\"
+    case "\n": out += "\\n"
+    case "\r": out += "\\r"
+    case "\t": out += "\\t"
+    default: out.unicodeScalars.append(scalar)
+    }
+  }
+  return out
+}
+
+func emit(
+  label: String, caseName: String, files: Int, fileBytes: Int,
+  elapsedNanoseconds: UInt64, resources: ResourceSample, changes: Int, repeatIndex: Int
+) {
+  let milliseconds = Double(elapsedNanoseconds) / 1_000_000
+  let throughput = elapsedNanoseconds == 0
+    ? 0
+    : Double(files) / (Double(elapsedNanoseconds) / 1_000_000_000)
+  print("""
+  {"label":"\(jsonEscape(label))","case":"\(caseName)","files":\(files),"fileBytes":\(fileBytes),"repeat":\(repeatIndex),"elapsedMs":\(milliseconds),"filesPerSecond":\(throughput),"userMs":\(Double(resources.userMicros) / 1000),"systemMs":\(Double(resources.systemMicros) / 1000),"maxrssBytes":\(resources.maxrssBytes),"rssBytes":\(resources.rssBytes),"changes":\(changes)}
+  """)
+}
+
+func measure<T>(
+  label: String, caseName: String, files: Int, fileBytes: Int, repeatIndex: Int,
+  changes: (T) -> Int,
+  _ body: () async throws -> T
+) async rethrows -> T {
+  let clock = ContinuousClock()
+  let startResources = ResourceSample.now()
+  let start = clock.now
+  let result = try await body()
+  let elapsed = start.duration(to: clock.now)
+  let endResources = ResourceSample.now().since(startResources)
+  emit(
+    label: label, caseName: caseName, files: files, fileBytes: fileBytes,
+    elapsedNanoseconds: UInt64(elapsed.components.seconds) * 1_000_000_000
+      + UInt64(elapsed.components.attoseconds / 1_000_000_000),
+    resources: endResources, changes: changes(result), repeatIndex: repeatIndex)
+  return result
+}
+
+let options = parseOptions()
+let root = options.root.appendingPathComponent("tree", isDirectory: true)
+let home = options.root.appendingPathComponent("home", isDirectory: true)
+do {
+  if !options.useExisting {
+    try? FileManager.default.removeItem(at: options.root)
+  }
+  if !options.useExisting {
+    let written = try await writeTree(root: root, files: options.files, fileBytes: options.fileBytes)
+    // Seed the immutable base snapshot before measurement and drop the
+    // generator's copy. The benchmark is for the client; keeping a second
+    // in-memory server-side tree in the same process would otherwise dominate
+    // every RSS measurement.
+    let store = LocalStore(home: home)
+    try store.saveSnapshot(
+      SnapshotDocument(sequence: 1, items: written), repo: "bench", sequence: 1, prefix: "")
+    let pathspecRoot = options.files == 0 ? "" : repositoryPath(for: min(options.files - 1, max(0, options.files / 2))).split(separator: "/").dropLast().joined(separator: "/")
+    if !pathspecRoot.isEmpty {
+      let partial = written.filter { $0.path == pathspecRoot || $0.path.hasPrefix(pathspecRoot + "/") }
+      try store.saveSnapshot(
+        SnapshotDocument(sequence: 1, items: partial), repo: "bench", sequence: 1,
+        prefix: pathspecRoot)
+    }
+  }
+  let api = BenchApi(items: [])
+  let workspace = makeWorkspace(root: root, home: home, api: api, id: "bench")
+
+  if options.cases.contains("sync-apply") {
+    let payload = fileContents(index: 0, count: options.fileBytes)
+    let blob = blobId(of: payload)
+    let additions = (0..<options.files).map { index in
+      SnapshotFile(
+        path: "d\(index / 100)/file-\(index).txt", blob: blob, executable: false,
+        size: UInt64(payload.count))
+    }
+    let syncApi = BenchApi(items: additions, changes: additions, newest: 2, blobs: [blob: payload])
+    for repeatIndex in 0..<options.repeats {
+      let syncRoot = options.root.appendingPathComponent("sync-\(repeatIndex)", isDirectory: true)
+      try FileManager.default.createDirectory(at: syncRoot, withIntermediateDirectories: false)
+      let synced = makeWorkspace(root: syncRoot, home: home, api: syncApi, id: "apply-\(repeatIndex)")
+      _ = try await measure(
+        label: options.label, caseName: "sync-apply", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { Int($0["updated"]?.unsignedInteger ?? 0) }
+      ) {
+        try await synced.sync()
+      }
+    }
+  }
+
+  if options.cases.contains("snapshot-load") {
+    _ = try await measure(
+      label: options.label, caseName: "snapshot-load", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0,
+      changes: { snapshot in snapshot.count }
+    ) {
+      try await workspace.view.snapshot(api: api, at: 1)
+    }
+  }
+  if options.cases.contains("status-cold") {
+    _ = try await measure(
+    label: options.label, caseName: "status-cold", files: options.files,
+    fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
+  ) {
+    try await workspace.status()
+    }
+  }
+  if options.cases.contains("status-warm") {
+  for repeatIndex in 0..<options.repeats {
+    _ = try await measure(
+      label: options.label, caseName: "status-warm", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: repeatIndex, changes: { $0.changes.count }
+    ) {
+      try await workspace.status()
+    }
+  }
+  }
+  let restarted = makeWorkspace(root: root, home: home, api: api, id: "bench")
+  if options.cases.contains("status-warm-restart") {
+    _ = try await measure(
+    label: options.label, caseName: "status-warm-restart", files: options.files,
+    fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
+  ) {
+    try await restarted.status()
+    }
+  }
+  let pathspec = options.files == 0 ? "" : repositoryPath(for: min(options.files - 1, max(0, options.files / 2))).split(separator: "/").dropLast().joined(separator: "/")
+  if options.cases.contains("status-path") {
+    _ = try await measure(
+    label: options.label, caseName: "status-path", files: options.files,
+    fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
+  ) {
+    try await restarted.status(only: [pathspec])
+    }
+  }
+  if options.cases.contains("diff-warm") {
+    _ = try await measure(
+    label: options.label, caseName: "diff-warm", files: options.files,
+    fileBytes: options.fileBytes, repeatIndex: 0, changes: { text in text.isEmpty ? 0 : 1 }
+  ) {
+    try await restarted.diff(only: [])
+    }
+  }
+  if options.cases.contains("sync-snapshot") {
+    // Main moved 20 landings past the workspace's base: the file list the
+    // daemon's next sync needs at the new sequence, from a machine that
+    // already has the base's list.
+    let store = LocalStore(home: home)
+    guard let base = store.loadSnapshot(repo: "bench", sequence: 1, prefix: "")?.items,
+      !base.isEmpty
+    else { throw ClientError("sync-snapshot needs the seeded base snapshot") }
+    let changed = (0..<min(20, base.count)).map { index in
+      var file = base[index * base.count / min(20, base.count)]
+      let bytes = Data("changed \(index)\n".utf8)
+      file.blob = blobId(of: bytes)
+      file.size = UInt64(bytes.count)
+      return file
+    }
+    var newest = Dictionary(base.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
+    for file in changed { newest[file.path] = file }
+    let syncApi = BenchApi(
+      items: newest.values.sorted { $0.path < $1.path }, changes: changed, newest: 2)
+    for repeatIndex in 0..<options.repeats {
+      let cachedAnswer = store.snapshotFile(repo: "bench", sequence: 2, prefix: "")
+      if FileManager.default.fileExists(atPath: cachedAnswer.path) {
+        try FileManager.default.removeItem(at: cachedAnswer)
+      }
+      let synced = makeWorkspace(root: root, home: home, api: syncApi, id: "bench-sync-\(repeatIndex)")
+      _ = try await measure(
+        label: options.label, caseName: "sync-snapshot", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { _ in changed.count }
+      ) {
+        try await synced.view.snapshot(api: syncApi, at: 2)
+      }
+    }
+    let served = await syncApi.filesRowsServed
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"sync-snapshot-server-rows\",\"files\":\(options.files),\"rowsServed\":\(served / options.repeats)}"
+    )
+  }
+  if options.cases.contains("fetch-prefetch") {
+    let store = LocalStore(home: home)
+    guard let base = store.loadSnapshot(repo: "bench", sequence: 1, prefix: "")?.items,
+      !base.isEmpty
+    else { throw ClientError("fetch-prefetch needs the seeded base snapshot") }
+    var blobContents: [String: Data] = [:]
+    for item in base {
+      blobContents[item.blob] = try Data(contentsOf: root.appendingPathComponent(item.path))
+    }
+    let fetchApi = BenchApi(items: base, blobs: blobContents)
+    for repeatIndex in 0..<options.repeats {
+      let cache = BlobCache(
+        directory: options.root.appendingPathComponent("prefetch-blobs-\(repeatIndex)", isDirectory: true))
+      _ = try await measure(
+        label: options.label, caseName: "fetch-prefetch", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { downloaded in downloaded }
+      ) {
+        try await cache.prefetch(api: fetchApi, ids: base.map(\.blob))
+      }
+    }
+    let packs = await fetchApi.packRequestsServed
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"fetch-prefetch-pack-requests\",\"files\":\(options.files),\"packRequestsServed\":\(packs / options.repeats)}"
+    )
+  }
+  if options.cases.contains("inode-renames") {
+    // A build's write-aside-then-rename, in a workspace whose file system
+    // has already numbered `files` paths: each rename must cost what it
+    // moves, not every path known.
+    let journal = InodeJournal(journal: nil)
+    for index in 0..<options.files {
+      _ = await journal.number(for: repositoryPath(for: index))
+    }
+    for index in 0..<2_000 {
+      _ = await journal.number(for: ".build/out/object-\(index).o.tmp")
+    }
+    _ = await measure(
+      label: options.label, caseName: "inode-renames", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0, changes: { _ in 2_000 }
+    ) {
+      for index in 0..<2_000 {
+        await journal.rename(from: ".build/out/object-\(index).o.tmp", to: ".build/out/object-\(index).o")
+      }
+    }
+  }
+  if !options.keep {
+    try? FileManager.default.removeItem(at: options.root)
+  } else {
+    FileHandle.standardError.write(Data("kept \(options.root.path(percentEncoded: false))\n".utf8))
+  }
+} catch {
+  FileHandle.standardError.write(Data("cairn-bench: \(error)\n".utf8))
+  if !options.keep {
+    try? FileManager.default.removeItem(at: options.root)
+  }
+  exit(1)
+}

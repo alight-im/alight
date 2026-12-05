@@ -2,8 +2,7 @@ name: Release
 
 # A tagged binary release for one package is run by hand: pick the package
 # path (one of releaseProducts in .github/scripts/detect_dirty.swift) and a
-# tag; the workflow builds every release product of that package — macOS on
-# xcode-27, Linux in the Swift container — and creates the GitHub release
+# tag. The workflow builds the registered Linux products and creates the GitHub release
 # with the binaries attached. When this workflow or its scripts change, the
 # same file also runs the release automation's regression suite without
 # entering the publication path.
@@ -59,13 +58,8 @@ name: Release
 #   release merely because the workflow itself still parses. Changes to the
 #   workflow or its scripts also run that suite on pushes and pull requests,
 #   so a regression is caught where it lands instead of at the next tag. The
-#   push/pull validation runs on both Linux and the same Xcode 27 macOS
-#   runner contract the release builders use: Linux evidence alone cannot
-#   prove that the harness's byte parsing, filesystem assumptions or
-#   host-tool isolation survive the platform whose artifacts it gates. The
-#   suite compiles the release planner once for its many manifest fixtures
-#   instead of reinterpreting it twenty times, keeping the added platform
-#   coverage inside the bounded job timeout;
+#   Linux validation compiles the release planner once and exercises the
+#   resulting binary against its manifest fixtures inside the job timeout;
 # - only a manual dispatch can enter the release path: the push and
 #   pull-request triggers above are automation validation only, while write
 #   permission is confined to the final publication job rather than being
@@ -78,7 +72,7 @@ name: Release
 #   releases cite the exact train section named by the tag instead of using
 #   generated notes that omit the release record;
 # - Tarwin packages registered in detect_dirty.swift run their release
-#   validation suites in release configuration on Linux and macOS before the
+#   validation suites in release configuration on Linux before the
 #   build matrix starts. Debug-only evidence cannot speak for the optimized
 #   artifact being published: conditional compilation, assertions and
 #   optimizer-visible behavior all change with the build configuration.
@@ -162,11 +156,6 @@ name: Release
 #   validate the active compiler as a Linux Swift 6.4.2 toolchain before
 #   evidence runs. A mutable image tag cannot move the compiler underneath
 #   one release or turn a wrong image into matching two-pass evidence;
-# - macOS legs validate the runner's active Xcode 27 toolchain through
-#   xcodebuild rather than discovering a toolchain through machine-specific
-#   installation paths: the xcode-27 runner label is the environment
-#   contract, and a wrong active toolchain fails before validation or build
-#   evidence can be produced;
 # - checkout and artifact transfer use the current Node action generation,
 #   with every action reference pinned to the immutable commit for its v7
 #   release rather than a mutable major-version tag: a retargeted tag cannot
@@ -249,28 +238,6 @@ jobs:
       - name: Regression-test the release automation
         run: bash .github/scripts/test_release_scripts.sh
 
-  automation-test-macos:
-    name: Release automation regression tests (macOS)
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: xcode-27
-    timeout-minutes: 10
-    steps:
-      # The release builders and validation legs run these same scripts on
-      # macOS. A Linux-only regression suite cannot be evidence that the
-      # harness's byte parsing, filesystem assumptions or host-tool fixture
-      # isolation survive the platform whose artifacts it gates.
-      - id: checkout-first
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        continue-on-error: true
-      - if: steps.checkout-first.outcome == 'failure'
-        run: sleep 15
-      - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Require the runner's active Xcode 27 toolchain
-        run: bash .github/scripts/check_macos_toolchain.sh
-      - name: Regression-test the release automation
-        run: bash .github/scripts/test_release_scripts.sh
-
   plan:
     name: Release plan
     if: github.event_name == 'workflow_dispatch'
@@ -278,7 +245,6 @@ jobs:
     container: swift:6.4.2-noble@sha256:97b9d09f1e922ee794067ea8eec4874083c97d2d5027a6a409e398d82ebca016
     timeout-minutes: 10
     outputs:
-      macos: ${{ steps.info.outputs.macos }}
       linux: ${{ steps.info.outputs.linux }}
       artifacts: ${{ steps.info.outputs.artifacts }}
       validations: ${{ steps.info.outputs.validations }}
@@ -309,7 +275,7 @@ jobs:
           # the environment keeps a quote or metacharacter in a malformed
           # invocation from becoming part of this script before validation.
           swift .github/scripts/detect_dirty.swift \
-            --release-info "$PKG" --tag "$TAG"
+            --release-info "$PKG" --tag "$TAG" --linux-only
       - name: Refuse a conflicting existing tag
         id: tag-state
         env:
@@ -352,6 +318,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the Swift 6.4.2 Linux toolchain
         run: bash .github/scripts/check_linux_toolchain.sh
+      - name: Install Cairn FUSE headers
+        if: inputs.package == 'infrastructure/cairn-external'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libfuse3-dev
       - name: Run the registered validation suites
         env:
           PKG: ${{ inputs.package }}
@@ -367,114 +338,10 @@ jobs:
             echo "running release validation suite $filter"
             bash .github/scripts/run_release_validation.sh "$PKG" "$filter"
           done <<<"$VALIDATIONS"
-
-  validate-macos:
-    name: Validate release behavior (macOS)
-    if: github.event_name == 'workflow_dispatch'
-    needs: plan
-    runs-on: xcode-27
-    timeout-minutes: 90
-    steps:
-      # Checkout crosses the network before any release evidence can run.
-      # Retry a failed action once after a short backoff, as ci.yml does: a
-      # transient outage must not red-mark a release whose code never even
-      # reached the runner, while a genuine outage fails the retry too.
-      - id: checkout-first
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        continue-on-error: true
-      - if: steps.checkout-first.outcome == 'failure'
-        run: sleep 15
-      - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Require the runner's active Xcode 27 toolchain
-        run: bash .github/scripts/check_macos_toolchain.sh
-      - name: Run the registered validation suites
-        env:
-          PKG: ${{ inputs.package }}
-          VALIDATIONS: ${{ needs.plan.outputs.validations }}
-        run: |
-          set -euo pipefail
-          if [ -z "$VALIDATIONS" ]; then
-            echo "no release validation suites are registered for this package"
-            exit 0
-          fi
-          while IFS= read -r filter; do
-            [ -n "$filter" ] || continue
-            echo "running release validation suite $filter"
-            bash .github/scripts/run_release_validation.sh "$PKG" "$filter"
-          done <<<"$VALIDATIONS"
-
-  build-macos:
-    name: ${{ matrix.bin.product }} (macOS)
-    needs: [plan, validate-linux, validate-macos]
-    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.macos != '[]'
-    runs-on: xcode-27
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        bin: ${{ fromJSON(needs.plan.outputs.macos) }}
-    steps:
-      # Checkout crosses the network before any release evidence can run.
-      # Retry a failed action once after a short backoff, as ci.yml does: a
-      # transient outage must not red-mark a release whose code never even
-      # reached the runner, while a genuine outage fails the retry too.
-      - id: checkout-first
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        continue-on-error: true
-      - if: steps.checkout-first.outcome == 'failure'
-        run: sleep 15
-      - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Require the runner's active Xcode 27 toolchain
-        run: bash .github/scripts/check_macos_toolchain.sh
-      - name: Build ${{ matrix.bin.product }} reproducibly
-        env:
-          RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
-          MATRIX_PATH: ${{ matrix.bin.path }}
-          MATRIX_PRODUCT: ${{ matrix.bin.product }}
-        run: |
-          # Matrix values are data, not shell source: the same environment
-          # passing the plan already uses for dispatch inputs keeps a
-          # metacharacter in a malformed registry entry from becoming part
-          # of this script.
-          bash .github/scripts/verify_reproducible_build.sh \
-            "$MATRIX_PATH" "$MATRIX_PRODUCT" \
-            "out/$MATRIX_PRODUCT-macos-arm64"
-      - name: Validate the staged binary
-        env:
-          MATRIX_PRODUCT: ${{ matrix.bin.product }}
-        run: |
-          bash .github/scripts/validate_binary.sh \
-            "out/$MATRIX_PRODUCT-macos-arm64" macos-arm64
-          bash .github/scripts/validate_runtime_dependencies.sh \
-            "out/$MATRIX_PRODUCT-macos-arm64" macos-arm64
-      # The upload is the leg's only network mutation. Retry it once after a
-      # backoff; overwrite is already true, so a truncated artifact left by
-      # a dropped first attempt cannot turn the retry into a collision.
-      - id: upload-first
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
-        with:
-          name: rel-${{ matrix.bin.product }}-macos-arm64
-          path: out/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-      - if: steps.upload-first.outcome == 'failure'
-        run: sleep 15
-      - if: steps.upload-first.outcome == 'failure'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rel-${{ matrix.bin.product }}-macos-arm64
-          path: out/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
 
   build-linux:
     name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
-    needs: [plan, validate-linux, validate-macos]
+    needs: [plan, validate-linux]
     if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble@sha256:97b9d09f1e922ee794067ea8eec4874083c97d2d5027a6a409e398d82ebca016
@@ -497,6 +364,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the Swift 6.4.2 Linux toolchain
         run: bash .github/scripts/check_linux_toolchain.sh
+      - name: Install Cairn FUSE headers
+        if: matrix.bin.path == 'infrastructure/cairn-external'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libfuse3-dev
       - name: Build ${{ matrix.bin.product }} reproducibly
         env:
           RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
@@ -504,7 +376,6 @@ jobs:
           MATRIX_PRODUCT: ${{ matrix.bin.product }}
           MATRIX_ARCH: ${{ matrix.bin.arch }}
         run: |
-          # Same data-not-shell-source passing as the macOS build leg.
           bash .github/scripts/verify_reproducible_build.sh \
             "$MATRIX_PATH" "$MATRIX_PRODUCT" \
             "out/$MATRIX_PRODUCT-linux-$MATRIX_ARCH"
@@ -542,7 +413,7 @@ jobs:
 
   release:
     name: Tag ${{ inputs.tag }}
-    needs: [plan, validate-linux, validate-macos, build-macos, build-linux]
+    needs: [plan, validate-linux, build-linux]
     if: always() && !cancelled() && github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
@@ -568,9 +439,6 @@ jobs:
         env:
           PLAN: ${{ needs.plan.result }}
           VALIDATE_LINUX: ${{ needs.validate-linux.result }}
-          VALIDATE_MACOS: ${{ needs.validate-macos.result }}
-          MACOS: ${{ needs.build-macos.result }}
-          MACOS_MATRIX: ${{ needs.plan.outputs.macos }}
           LINUX: ${{ needs.build-linux.result }}
           LINUX_MATRIX: ${{ needs.plan.outputs.linux }}
         run: |
@@ -650,7 +518,4 @@ jobs:
       - name: Verify the published assets round-trip
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          bash .github/scripts/verify_release_assets.sh \
-            "$TAG" dist "$RUNNER_TEMP/release-verify"
+          TAG: ${{ inputs.t

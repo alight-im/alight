@@ -242,14 +242,32 @@ public struct TrainDirectory: TrainPublishSink {
     else { return false }
     for name in names where isTrainEditionDirectoryName(name) {
       guard let edition = location(name) else { return false }
-      var directoryEntry = ObjCBool(false)
-      guard manager.fileExists(atPath: edition.path, isDirectory: &directoryEntry),
-        directoryEntry.boolValue
-      else { continue }
-      do {
-        try manager.removeItem(at: edition)
-        withdrew = true
-      } catch { return false }
+      // An edition name is only ever a directory the publisher made. The
+      // classification must not follow a symbolic link: `fileExists` would
+      // report the link's target, and writing an edition through one would
+      // place signed objects outside the publication. A file or symbolic
+      // link at an edition name is foreign damage and refuses the
+      // publication, exactly as at a manifest name, rather than being
+      // silently kept or recursively removed.
+      var refused = true
+      edition.withUnsafeFileSystemRepresentation { path in
+        guard let path else { return }
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+          // Vanished between the listing and the inspection: nothing stands
+          // at the name, so there is nothing to withdraw. Any other answer
+          // is damage evidence, not absence.
+          refused = errno != ENOENT
+          return
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR else { return }
+        do {
+          try manager.removeItem(at: edition)
+          withdrew = true
+          refused = false
+        } catch {}
+      }
+      guard !refused else { return false }
     }
     // The removal of a stale signed edition must be ordered before the first
     // replacement boot-set rename. Without this barrier a power cut can keep
