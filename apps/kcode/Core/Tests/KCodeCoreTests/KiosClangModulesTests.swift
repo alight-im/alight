@@ -298,7 +298,7 @@ struct KiosClangModulesTests {
         path: "ClangModules/_InstructionCounter/include/InstructionsExecuted.h").path))
   }
 
-  @Test func clangModulePackagesIncludeEveryVendoredPackage() throws {
+  @Test func clangModulePackagesIncludeVendoredPackagesOnlyWithKFoundation() throws {
     let fixture = try Fixture()
     let thirdParty = fixture.root.appending(path: "kios/ThirdParty", directoryHint: .isDirectory)
     let foundation = thirdParty.appending(path: "swift-foundation", directoryHint: .isDirectory)
@@ -314,11 +314,16 @@ struct KiosClangModulesTests {
       withIntermediateDirectories: true)
 
     let tree = try #require(KiosTree(at: fixture.root.appending(path: "kios", directoryHint: .isDirectory)))
-    let packages = try tree.clangModulePackages(built: ["KExample"])
-    #expect(packages.contains(fixture.package))
-    #expect(packages.contains(foundation))
-    #expect(packages.contains(corelibs))
-    #expect(!packages.contains(thirdParty.appending(path: "not-a-package")))
+    let narrow = try tree.clangModulePackages(built: ["KExample"])
+    #expect(narrow.contains(fixture.package))
+    #expect(!narrow.contains(foundation))
+    #expect(!narrow.contains(corelibs))
+
+    let withFoundation = try tree.clangModulePackages(built: ["KExample", "KFoundation"])
+    #expect(withFoundation.contains(fixture.package))
+    #expect(withFoundation.contains(foundation))
+    #expect(withFoundation.contains(corelibs))
+    #expect(!withFoundation.contains(thirdParty.appending(path: "not-a-package")))
   }
 
   @Test func reinstallRemovesClangModulesNoLongerInTheTree() throws {
