@@ -59,7 +59,7 @@ public func hostedSuites() -> [HostedSuite] {
       cases: deviceCases()),
     HostedSuite(
       name: HostedSuiteName.trace,
-      cases: [makeTraceMonotonicCase()]),
+      cases: [makePerCPUEventsCase(), makeTraceMonotonicCase()]),
   ]
 }
 

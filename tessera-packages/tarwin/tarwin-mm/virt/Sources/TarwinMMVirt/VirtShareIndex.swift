@@ -89,7 +89,7 @@ public struct VirtShareIndex: ~Copyable {
 
   private func backingBucket(_ identity: VirtBackingIdentity) -> Int? {
     guard !records.isEmpty, identity.valid else { return nil }
-    return Int(virtAvalanche(identity.backing) % UInt64(records.count))
+    return Int(virtAvalanche(identity.backing.chainHash) % UInt64(records.count))
   }
 
   private func consumerBucket(_ consumer: VirtConsumer) -> Int? {

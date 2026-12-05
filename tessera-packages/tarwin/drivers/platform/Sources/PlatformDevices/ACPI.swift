@@ -475,6 +475,14 @@ func acpiScan(_ namespace: AMLNamespace, scope: String, parent: String?, only: S
         unevaluated.append((path, "_CRS", .type))
       }
     }
+    var deviceProperties: [PlatformACPIProperty] = []
+    if let described = value(path, "_DSD") {
+      if let decoded = acpiDeviceProperties(described, namespace: namespace) {
+        deviceProperties = decoded
+      } else if unevaluated.last?.path != path || unevaluated.last?.object != "_DSD" {
+        unevaluated.append((path, "_DSD", .type))
+      }
+    }
     properties["power.wakeCapable"] = .bool(wake)
     var name = String(path.suffix(4))
     while name.count > 1, name.hasSuffix("_") { name.removeLast() }
@@ -483,6 +491,7 @@ func acpiScan(_ namespace: AMLNamespace, scope: String, parent: String?, only: S
       description: NodeDescriptionInput(
         name: name, busLocalAddress: Array(path.utf8), properties: properties),
       parentPath: parent, path: path, resources: resources, identities: identities)
+    node.acpiProperties = deviceProperties
     if identities.contains(where: PlatformHIDOverI2C.acpiIdentities.contains), exists(path, "_DSM") {
       // Function 1 of the HID over I2C interface, revision 1.
       switch namespace.evaluate(

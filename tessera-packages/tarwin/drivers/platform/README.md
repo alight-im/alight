@@ -11,6 +11,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `AMLNamespace` | Loads DSDT and SSDT definition blocks and evaluates objects: an AML interpreter with operation-region, index and buffer fields |
 | `acpiPlatformNodes` | Walks the namespace as ACPI initialization does (`_INI`, `_STA`) and describes each present device from `_HID`, `_CID`, `_UID`, `_ADR`, `_CRS` and `_PRW` |
 | `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C, SPI and UART serial-bus connections (`I2cSerialBus`, `SpiSerialBus`, `UartSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
+| `acpiDeviceProperties` | Decodes the Device Properties pairs of `_DSD` into ordered typed values, keeping key bytes and namespace references exact while leaving other well-formed device-data UUIDs to their owners |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
 
 A node's identities are ordered most specific first (each `compatible`

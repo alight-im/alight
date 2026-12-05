@@ -200,6 +200,10 @@ public struct PlatformNode: Equatable, Sendable {
   /// the device's `_DSM`, or `hid-descr-addr`). Nil for any other device,
   /// and for one whose firmware does not say.
   public var hidDescriptorRegister: UInt16? = nil
+  /// Device properties decoded from ACPI `_DSD`, in firmware order with
+  /// their exact key bytes. Empty on a device-tree node or when ACPI gave
+  /// none; a malformed `_DSD` is a diagnostic rather than partial evidence.
+  public var acpiProperties: [PlatformACPIProperty] = []
   /// The power-plane services and lines firmware says the device uses.
   /// Empty on ACPI: ACPI power resources are firmware-managed and evaluated
   /// rather than named by a controller-and-cells reference.

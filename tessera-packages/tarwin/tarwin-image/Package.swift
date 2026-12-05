@@ -9,6 +9,7 @@ let package = Package(
     .library(name: "TarwinImageLink", targets: ["TarwinImageLink"]),
     .executable(name: "tarwin-image-link", targets: ["tarwin-image-link"]),
     .executable(name: "tarwin-image-sign", targets: ["tarwin-image-sign"]),
+    .executable(name: "tarwin-image-compose", targets: ["tarwin-image-compose"]),
     .executable(name: "tarwin-image-stage", targets: ["tarwin-image-stage"]),
     .executable(name: "tarwin-image-verify", targets: ["tarwin-image-verify"]),
   ],
@@ -31,12 +32,21 @@ let package = Package(
         "TarwinImage",
         .product(name: "KCore", package: "kcore"),
         .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),
     // Hosted: adds the signature note to a linked image; holds no key.
     .executableTarget(name: "tarwin-image-sign", dependencies: ["TarwinImageLink"]),
+    // Hosted: composes a complete boot set only after its archive inventory
+    // and native-image roles verify.
+    .executableTarget(
+      name: "tarwin-image-compose",
+      dependencies: [
+        "TarwinImage", "TarwinImageLink",
+        .product(name: "TarbootSet", package: "tarboot"),
+      ]),
     // Hosted: verifies a linked or signed image against the loader's own
     // consumer inspections and reports exactly what verification established.
     .executableTarget(name: "tarwin-image-verify", dependencies: ["TarwinImageLink"]),

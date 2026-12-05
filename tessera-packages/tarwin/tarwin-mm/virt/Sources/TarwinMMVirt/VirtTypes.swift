@@ -62,6 +62,82 @@ func virtConsumerChainHash(_ consumer: VirtConsumer) -> UInt64 {
     ^ (pasid << 32) ^ kind
 }
 
+/// The backing-storage namespace of one coordination key. Resident frames,
+/// compressed blocks, swap slots and pager leases are different storage
+/// systems whose numeric identifiers may coincide; keeping the namespace in
+/// the key is what makes equality exact rather than a convention about how a
+/// caller packed integers.
+public enum VirtBackingKeyKind: UInt8, Equatable, Sendable {
+  case inactive = 0
+  /// A caller-supplied integer from before typed backing keys existed. It is
+  /// exact within this compatibility namespace, never equal to typed storage.
+  case legacy = 1
+  /// One physical-memory frame slot.
+  case residentFrame = 2
+  /// One compressed block, identified by segment identity, mutation serial
+  /// and slot. Segment/serial are both needed because a slot is reused.
+  case compressedBlock = 3
+  /// One swap-slot generation. The nonce makes reuse after reclamation a new
+  /// backing identity.
+  case swapSlot = 4
+  /// One pager lease. Token and frame both participate: a pager may reuse a
+  /// token only after the old lease has ended, while the frame distinguishes
+  /// same-token contracts supplied by different test or provider generations.
+  case pagerLease = 5
+}
+
+/// Exact backing-storage key. The fields are independent rather than packed
+/// so no representation imposes an artificial width limit on a serial, nonce,
+/// slot or frame number. Integer literals remain accepted as legacy keys so
+/// older tests and bring-up code cannot accidentally collide with typed keys.
+public struct VirtBackingKey: Equatable, Sendable {
+  public let kind: VirtBackingKeyKind
+  public let primary: UInt64
+  public let secondary: UInt64
+  public let tertiary: UInt64
+
+  public init(
+    kind: VirtBackingKeyKind, primary: UInt64, secondary: UInt64 = 0, tertiary: UInt64 = 0
+  ) {
+    self.kind = kind
+    self.primary = primary
+    self.secondary = secondary
+    self.tertiary = tertiary
+  }
+
+  public static var inactive: VirtBackingKey { VirtBackingKey(kind: .inactive, primary: 0) }
+
+  public static func residentFrame(_ frame: UInt64) -> VirtBackingKey {
+    VirtBackingKey(kind: .residentFrame, primary: frame)
+  }
+
+  public static func compressedBlock(segment: UInt64, serial: UInt64, slot: Int) -> VirtBackingKey {
+    VirtBackingKey(
+      kind: .compressedBlock, primary: segment, secondary: serial,
+      tertiary: slot < 0 ? UInt64.max : UInt64(slot))
+  }
+
+  public static func swapSlot(_ slot: Int, nonce: UInt64) -> VirtBackingKey {
+    VirtBackingKey(
+      kind: .swapSlot, primary: slot < 0 ? UInt64.max : UInt64(slot), secondary: nonce)
+  }
+
+  public static func pagerLease(token: UInt64, physical: UInt64) -> VirtBackingKey {
+    VirtBackingKey(kind: .pagerLease, primary: token, secondary: physical)
+  }
+
+  /// Stable mixing input for the fixed backing chains. Every field and the
+  /// namespace participate, so two storage systems can never share a bucket
+  /// merely because their numeric identifiers happen to be equal.
+  public var chainHash: UInt64 {
+    var mixed = UInt64(kind.rawValue) &* 0x9e37_79b9_7f4a_7c15
+    mixed ^= virtAvalanche(primary &+ 0x243f_6a88_85a3_08d3)
+    mixed ^= virtAvalanche(secondary &+ 0x4528_21e6_38d0_1377)
+    mixed ^= virtAvalanche(tertiary &+ 0xbe54_66cf_34e9_0c6c)
+    return mixed
+  }
+}
+
 /// Exact backing-storage identity supplied by the memory composition.
 /// `backing` is the coordination key: clone aliases in different object pages
 /// that share one copy-on-write frame must carry the same nonzero backing key,
@@ -71,23 +147,36 @@ func virtConsumerChainHash(_ consumer: VirtConsumer) -> UInt64 {
 /// backing key alone because sharing and revocation are properties of storage,
 /// not of the object entry that happened to fault first.
 public struct VirtBackingIdentity: Equatable, Sendable {
-  public let backing: UInt64
+  public let backing: VirtBackingKey
   public let object: UInt64
   public let page: Int
 
-  public init(object: UInt64, page: Int, backing: UInt64) {
+  public init(object: UInt64, page: Int, backing: VirtBackingKey) {
     self.backing = backing
     self.object = object
     self.page = page
+  }
+
+  /// Compatibility entrance for existing composition code that still carries
+  /// one integer. The value is placed in the legacy namespace rather than
+  /// reinterpreted as a resident frame, so it cannot collide with typed
+  /// backing produced by the memory layer.
+  public init(object: UInt64, page: Int, backing legacyBacking: UInt64) {
+    self.init(
+      object: object, page: page,
+      backing: VirtBackingKey(
+        kind: legacyBacking == 0 ? .inactive : .legacy, primary: legacyBacking))
   }
 
   public static func == (left: VirtBackingIdentity, right: VirtBackingIdentity) -> Bool {
     left.backing == right.backing
   }
 
-  public var valid: Bool { backing != 0 && object != 0 && page >= 0 }
+  public var valid: Bool {
+    backing.kind != .inactive && object != 0 && page >= 0
+  }
   public static var inactive: VirtBackingIdentity {
-    VirtBackingIdentity(object: 0, page: -1, backing: 0)
+    VirtBackingIdentity(object: 0, page: -1, backing: .inactive)
   }
 }
 
