@@ -25,7 +25,7 @@ run_script() {
         echo "$script: not run on this host (exit 77)" >&2
         return 0
     fi
-    [ "$status" -eq 0 ]
+    return "$status"
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -206,21 +206,71 @@ else
     echo "conformance/check-boot-guest.sh: not run on this host (no QEMU system emulator is on PATH)" >&2
 fi
 
-# Boot-chain integration: compose the kernel and its probe variants plus the
-# signed W0 boot set for every accepted architecture, check their artifact
-# facts against the boot ledger and boot the chain under QEMU as far as the
-# tree implements it. A boot that stops anywhere but its recorded boundary
+# Boot-chain integration: run the whole section 6 validation matrix on one
+# tree snapshot. Composition is host artifact evidence for every accepted
+# architecture; the boot-chain, boot-configuration admission, firmware
+# handoff, slot, soft-reboot, recovery and CPU bring-up rows boot or drive
+# machines under QEMU. A boot that stops anywhere but its recorded boundary
 # fails here; a chain the tree cannot yet build or boot is the ledger's
-# recorded implementation boundary, not a regression. The composition area is
-# host artifact checks and runs everywhere; the boot-chain area boots under
-# QEMU, so a host without the emulators runs composition only. The remaining
-# section 6 areas — boot-configuration admission, firmware handoff, slot
-# scenarios, the soft-reboot and recovery probes and CPU bring-up — are
-# boot-tests.sh's default matrix.
+# recorded implementation boundary, not a regression. Composition and the
+# boot-chain boundary remain hard gates on every machine the host can run.
+# The deeper rows also need machine-local firmware, a TPM emulator and image
+# tools, so the matrix report is what distinguishes their missing harness
+# evidence from a contradiction of the boot contract.
 if [ -n "$guest_archs" ]; then
-    run_script "$root/boot-tests.sh" --only=composition,boot-chain
+    boot_work=$out/boot-tests
+    mkdir "$boot_work"
+    boot_status=0
+    ( export TARWIN_BOOT_TESTS_WORK="$boot_work"; run_script "$root/boot-tests.sh" ) || boot_status=$?
+    boot_report=$boot_work/section6-validation.tsv
+    core_rows=0
+    core_no_verdict=0
+    expected_core_no_verdict=0
+    extended_no_verdict=0
+    if [ -f "$boot_report" ]; then
+        boot_summary=$(awk -F '\t' -v available=" $guest_archs " '
+            $1 ~ /^#/ { next }
+            NF >= 4 {
+                if ($1 == "composition") {
+                    core_rows += 1
+                    if ($4 == "no-verdict") core_no_verdict += 1
+                } else if ($1 == "boot-chain") {
+                    core_rows += 1
+                    if ($4 == "no-verdict") {
+                        if (index(available, " " $3 " ") > 0) core_no_verdict += 1
+                        else expected_core_no_verdict += 1
+                    }
+                } else if ($4 == "no-verdict") {
+                    extended_no_verdict += 1
+                }
+            }
+            END {
+                print core_rows + 0, core_no_verdict + 0,
+                    expected_core_no_verdict + 0, extended_no_verdict + 0
+            }
+        ' "$boot_report")
+        # The summary is four numeric fields, deliberately word split here.
+        # shellcheck disable=SC2086
+        set -- $boot_summary
+        core_rows=$1
+        core_no_verdict=$2
+        expected_core_no_verdict=$3
+        extended_no_verdict=$4
+    fi
+    case $boot_status in
+        0) ;;
+        2)
+            missing=$((expected_core_no_verdict + extended_no_verdict))
+            if [ "$core_rows" -eq 0 ] || [ "$core_no_verdict" -ne 0 ] || [ "$missing" -eq 0 ]; then
+                echo "boot-tests.sh: composition or an available boot chain produced no verdict" >&2
+                exit 1
+            fi
+            echo "boot-tests.sh: $missing section 6 row(s) not run on this host (missing emulator, firmware or boot harness tools)" >&2
+            ;;
+        *) exit "$boot_status" ;;
+    esac
 else
-    echo "boot-tests.sh boot-chain: not run on this host (no QEMU system emulator is on PATH)" >&2
+    echo "boot-tests.sh boot matrix: not run on this host (no QEMU system emulator is on PATH)" >&2
     run_script "$root/boot-tests.sh" --only=composition
 fi
 

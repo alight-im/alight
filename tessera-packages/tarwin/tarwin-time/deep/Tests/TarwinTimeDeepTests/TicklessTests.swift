@@ -201,12 +201,14 @@ final class DeepTicklessTests: XCTestCase {
         cpu.replan(clock: clock, center: center, hardware: &hardware),
         .armed(counter: 1_000_000, changed: true, uncertain: false))
       var observed = UInt64(0)
-      measure {
-        for _ in 0..<1_024 {
-          if case .armed(let counter, _, _) = cpu.replan(
-            clock: clock, center: center, hardware: &hardware)
-          {
-            observed &+= counter
+      withUnsafeMutablePointer(to: &center) { centerPointer in
+        measure {
+          for _ in 0..<1_024 {
+            if case .armed(let counter, _, _) = cpu.replan(
+              clock: clock, center: centerPointer.pointee, hardware: &hardware)
+            {
+              observed &+= counter
+            }
           }
         }
       }

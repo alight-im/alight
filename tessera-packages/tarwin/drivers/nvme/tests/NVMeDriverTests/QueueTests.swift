@@ -25,12 +25,17 @@ private class Memory: NVMeAccess {
   }
 }
 private final class IdentifyDisk: Memory {
-  let oncs: UInt32, nvmStatus: UInt32, readOnly: Bool
+  let oncs: UInt32, nvmStatus: UInt32, readOnly: Bool, wzsl: UInt32, diskBlocks: UInt64
   var nvmQueries = 0
-  init(oncs: UInt32, nvmStatus: UInt32, readOnly: Bool) {
+  init(
+    oncs: UInt32, nvmStatus: UInt32, readOnly: Bool, wzsl: UInt32 = 0,
+    diskBlocks: UInt64 = 4096
+  ) {
     self.oncs = oncs
     self.nvmStatus = nvmStatus
     self.readOnly = readOnly
+    self.wzsl = wzsl
+    self.diskBlocks = diskBlocks
     super.init()
     registers = [0: 7, 4: 32, 8: 0x10400]
   }
@@ -52,13 +57,15 @@ private final class IdentifyDisk: Memory {
       case 6:
         nvmQueries += 1
         status = nvmStatus
-        store(0x5000, 1 << 24)
+        store(0x5000, 1 << 24 | wzsl << 8)
         store(0x5004, 32)
         store(0x5008, 7)
       case 2: store(0x5000, 3)
       case 0:
-        store(0x5000, 4096)
-        store(0x5008, 4096)
+        store(0x5000, UInt32(truncatingIfNeeded: diskBlocks))
+        store(0x5004, UInt32(diskBlocks >> 32))
+        store(0x5008, UInt32(truncatingIfNeeded: diskBlocks))
+        store(0x500c, UInt32(diskBlocks >> 32))
         store(0x5080, 9 << 16)
         store(0x5060, readOnly ? 1 << 24 : 0)
       default: XCTFail()
@@ -79,7 +86,7 @@ final class QueueTests: XCTestCase {
         adminSubmission: 0x1000, adminCompletion: 0x2000, submission: 0x3000,
         completion: 0x4000, identify: 0x5000, prpLists: list ? [0x6000] : [])!
       var driver = try NVMeController.start(m, pages: pages, depth: 8, epoch: 1) { $0.first }
-      XCTAssertEqual(m.nvmQueries, cap == 4 && list ? 1 : 0)
+      XCTAssertEqual(m.nvmQueries, (cap == 8 || (cap == 4 && list)) ? 1 : 0)
       XCTAssertEqual(driver.maxDiscardBlocks, limit)
       XCTAssertEqual(driver.limits.discard, limit != 0)
       func submit(_ lba: UInt64, _ blocks: UInt64) throws {
@@ -113,6 +120,51 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(m.load(0x3030), 0)
         XCTAssertEqual(m.load(0x6004), limit)
       }
+    }
+  }
+
+  func testWriteZeroLimitDiscoveryAndNoPublicationOnRefusal() throws {
+    for (wzsl, diskBlocks, expected): (UInt32, UInt64, UInt32) in [
+      (0, 4096, 8), (1, 4096, 16), (3, 4096, 64), (13, 70_000, 65_536),
+      (255, 70_000, 65_536),
+    ] {
+      let m = IdentifyDisk(
+        oncs: 8, nvmStatus: 0, readOnly: false, wzsl: wzsl, diskBlocks: diskBlocks)
+      let pages = NVMePages(
+        adminSubmission: 0x1000, adminCompletion: 0x2000, submission: 0x3000,
+        completion: 0x4000, identify: 0x5000)!
+      var driver = try NVMeController.start(m, pages: pages, depth: 8, epoch: 1) { $0.first }
+      XCTAssertEqual(m.nvmQueries, 1)
+      XCTAssertEqual(driver.maxZeroBlocks, expected)
+      XCTAssertTrue(driver.limits.zero)
+      func submit(_ blocks: UInt64) throws {
+        let r = BlockRequest(
+          id: 1, epoch: 1, lba: 0, blocks: blocks, queue: 0, op: .zero, qos: .standard,
+          payload: .init())!
+        try driver.submit(
+          r.record(),
+          allows: { _, _, _ in
+            XCTFail()
+            return false
+          },
+          readVector: { _ in
+            XCTFail()
+            return nil
+          })
+      }
+      let accepted = min(UInt64(expected), diskBlocks)
+      if accepted < diskBlocks {
+        let before = m.events.count
+        XCTAssertThrowsError(try submit(accepted + 1))
+        XCTAssertEqual(before, m.events.count)
+      }
+      try submit(accepted)
+      XCTAssertEqual(m.load(0x3000), 8)
+      XCTAssertEqual(m.load(0x3018), 0)
+      XCTAssertEqual(m.load(0x3020), 0)
+      XCTAssertEqual(m.load(0x3028), 0)
+      XCTAssertEqual(m.load(0x302c), 0)
+      XCTAssertEqual(m.load(0x3030), UInt32(accepted - 1))
     }
   }
 

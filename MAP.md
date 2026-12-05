@@ -8,9 +8,9 @@ this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
 | [`apps/`](apps/MAP.md) | KCode (the KiOS Xcode) and Kira Live |
 | [`infrastructure/`](infrastructure/MAP.md) | Cairn (`cairn-swift`), the version control and review server this repository lives in, and MeshScale, the WireGuard mesh |
 | [`kios/`](kios/MAP.md) | `KCompression`, Apple's Compression framework for Linux and Windows |
-| [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: UI, layout, rendering, the database, IPC, the AI SDK, the system packages |
+| [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: UI, layout, rendering, the database, IPC, the AI SDK, the system packages, argument parsing, KiraCode and the skill bench |
 | [`languages/`](languages/MAP.md) | The Kira Language Framework (KLF) and the languages hosted on it: Kira, KArc |
-| [`swift-packages/`](swift-packages/MAP.md) | Swift libraries: the AI SDK, ModelBoard, ChatGPT subscriptions, KwiftDB, Kten, KwiftLog |
+| [`swift-packages/`](swift-packages/MAP.md) | Swift libraries: the AI SDK, ModelBoard, ChatGPT subscriptions, KwiftDB, Kten, KwiftLog, SwallowedErrorCheck |
 | [`tessera-packages/`](tessera-packages/MAP.md) | Tessera OS itself, as packages: the Tarwin kernel, boot loader, architecture ports, drivers and conformance suite under `tarwin/`, and the Linux-based system build with its services, command-line tools and system apps |
 
 Files at the top:

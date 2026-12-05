@@ -227,10 +227,12 @@ final class DeepUTCQueueTests: XCTestCase {
             tolerance: .strict, cookie: UInt64(i + 1)))
       }
       var observed = UInt64(0)
-      measure {
-        for _ in 0..<1_024 {
-          if case .windowEnd(let boot) = queue.publication(clock: clock, counter: 0) {
-            observed &+= boot
+      withUnsafeMutablePointer(to: &queue) { queuePointer in
+        measure {
+          for _ in 0..<1_024 {
+            if case .windowEnd(let boot) = queuePointer.pointee.publication(clock: clock, counter: 0) {
+              observed &+= boot
+            }
           }
         }
       }
@@ -256,14 +258,19 @@ final class DeepUTCQueueTests: XCTestCase {
           TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false), count: 1)
         var counter = UInt64(1)
         var observed = 0
-        measure {
-          for _ in 0..<1_024 {
-            let drained = expirations.withUnsafeMutableBufferPointer { output in
-              queue.takeExpirationBatchAndPublish(
-                into: &lane, key: source, clock: clock, counter: counter, output: output)
+        withUnsafeMutablePointer(to: &queue) { queuePointer in
+          withUnsafeMutablePointer(to: &lane) { lanePointer in
+            measure {
+              for _ in 0..<1_024 {
+                let drained = expirations.withUnsafeMutableBufferPointer { output in
+                  queuePointer.pointee.takeExpirationBatchAndPublish(
+                    into: &lanePointer.pointee, key: source, clock: clock, counter: counter,
+                    output: output)
+                }
+                observed += drained ?? 0
+                counter &+= 1
+              }
             }
-            observed += drained ?? 0
-            counter &+= 1
           }
         }
         XCTAssertGreaterThan(observed, 0)

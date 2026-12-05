@@ -349,6 +349,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     info.panicRecord = panicRecord?.previousRecord ?? 0
     info.uefiTable = firmware.systemTablePhysicalAddress()
     info.security = (info.security & ~UInt8(1)) | 1
+    var splash: (base: UInt64, mode: DisplayMode)?
     if let display = firmware.display() {
       info.framebuffer = display.base
       info.width = UInt32(display.mode.width)
@@ -358,10 +359,13 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       if let framebuffer = UnsafeMutableRawPointer(bitPattern: UInt(display.base)) {
         // Section 6.6, decision BO-091: the first image of the boot is
         // tarboot's static splash, drawn while firmware still owns the display.
-        _ = drawBootSplash(
+        if drawBootSplash(
           mapped: UnsafeMutableRawBufferPointer(
             start: framebuffer, count: display.mode.byteCount),
           mode: display.mode)
+        {
+          splash = (base: display.base, mode: display.mode)
+        }
       }
     } else {
       info.framebuffer = 0
@@ -528,6 +532,21 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       return uefiPreparationFailure(preparation)
     }
     guard let kernelReservation = ownedKernel else { return .kernelReservationUnavailable }
+
+    // Decision BO-095 bit 0: a boot set signed for headless or manufacturing
+    // contexts suppresses the splash. The bit is signed evidence, so it is
+    // known only now that the set is authenticated, measured and installed;
+    // a suppressed boot erases the mark before the handoff is built, while
+    // the framebuffer is still firmware-mapped display memory.
+    if case .prepared(let installed) = preparation,
+      bootSplashSuppressed(options: installed.measured.bootSet.configuration.kernelOptions),
+      let drawn = splash,
+      let framebuffer = UnsafeMutableRawPointer(bitPattern: UInt(drawn.base))
+    {
+      _ = eraseBootSplash(
+        mapped: UnsafeMutableRawBufferPointer(start: framebuffer, count: drawn.mode.byteCount),
+        mode: drawn.mode)
+    }
 
     // The console is still firmware's here. Let the application say exactly
     // what preparation proved before the handoff allocations and firmware

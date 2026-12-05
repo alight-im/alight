@@ -9,7 +9,7 @@ import PackageDescription
 // `../hosted/TarwinLoaderProtected`.
 let package = Package(
   name: "TarwinLoaderKernel",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinLoaderKernel", targets: ["TarwinLoaderKernel"])],
   dependencies: [
     .package(path: ".."),

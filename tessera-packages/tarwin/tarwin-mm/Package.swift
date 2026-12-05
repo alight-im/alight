@@ -6,7 +6,7 @@ import PackageDescription
 // `calls` (decision MM-194).
 let package = Package(
   name: "TarwinMM",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinMM", targets: ["TarwinMM"])],
   dependencies: [.package(path: "../kcore")],
   targets: [

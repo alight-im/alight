@@ -1,9 +1,9 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
   name: "TarwinLoader",
-  platforms: [.macOS(.v12)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinLoader", targets: ["TarwinLoader"]),
     .executable(name: "inspect-unsigned", targets: ["InspectUnsigned"]),

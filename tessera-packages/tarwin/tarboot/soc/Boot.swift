@@ -478,6 +478,17 @@ public func payloadMain(
   guard case .prepared(let boot) = preparation else {
     refusePreparation(console, preparation, &store, selection)
   }
+  // Decision BO-095 bit 0: a boot set signed for headless or manufacturing
+  // contexts suppresses the splash. The bit is signed evidence, so it is
+  // known only now that the set is authenticated, measured and installed;
+  // a suppressed boot erases the mark before control leaves tarboot.
+  if bootSplashSuppressed(options: boot.bootInfo.options), let framebuffer,
+    let pixels = UnsafeMutableRawPointer(bitPattern: UInt(framebuffer.base))
+  {
+    _ = eraseBootSplash(
+      mapped: UnsafeMutableRawBufferPointer(start: pixels, count: framebuffer.mode.byteCount),
+      mode: framebuffer.mode)
+  }
   guard root.close() else { halt(console, "the root of trust could not be closed") }
   console.line("tarboot: kernel measured and installed")
 

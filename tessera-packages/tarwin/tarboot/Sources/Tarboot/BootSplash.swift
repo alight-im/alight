@@ -128,6 +128,43 @@ public func drawBootSplash(mapped: UnsafeMutableRawBufferPointer, mode: DisplayM
   return true
 }
 
+/// Whether the authenticated, signature-filtered command-options word of a
+/// boot set suppresses the boot splash. Train 26.11.1 assigns bit 0 to
+/// headless and manufacturing contexts (decision BO-095); the word is signed
+/// evidence, so no caller can know it before the set is verified.
+public func bootSplashSuppressed(options: UInt64) -> Bool {
+  options & (UInt64(1) << BootCommandOptionBit.suppressBootSplash.rawValue) != 0
+}
+
+/// Remove the splash from an already reachable framebuffer: the visible
+/// width of every row returns to the dark background the draw began with and
+/// no tessera is drawn, so the panel a suppressed boot hands the kernel is
+/// the clean panel of a boot that never showed the mark. The bit that asks
+/// for this is signed evidence of the boot set, so the draw of decision
+/// BO-091 still precedes verification on every boot and a suppressed boot
+/// erases the mark as soon as the authenticated word exists. The aperture
+/// guards are the draw's own; a refusal writes nothing, and a left-over
+/// splash is decoration, never a boot failure. Stride padding is never
+/// written.
+@unsafe @discardableResult
+public func eraseBootSplash(mapped: UnsafeMutableRawBufferPointer, mode: DisplayMode) -> Bool {
+  guard mode.width >= 32, mode.height >= 32, mapped.count >= mode.byteCount,
+    let base = mapped.baseAddress, UInt(bitPattern: base) & 3 == 0
+  else { return false }
+  let pixels = base.assumingMemoryBound(to: UInt32.self)
+  let background = bootSplashPixel(red: 5, green: 7, blue: 13, format: mode.format)
+  var y = 0
+  while y < mode.height {
+    var x = 0
+    while x < mode.width {
+      pixels[y * mode.stride + x] = background
+      x += 1
+    }
+    y += 1
+  }
+  return true
+}
+
 /// Whether an already reachable framebuffer holds the splash this file draws.
 /// The checker samples the background, the joint and the centre of every
 /// tessera rather than rereading the whole aperture: those points give every

@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinProbe",
+  platforms: [.macOS("26.0")],
   products: [
     .library(name: "TarwinProbe", targets: ["TarwinProbe"]),
     .library(name: "TarwinProbeSecurity", targets: ["TarwinProbeSecurity"]),

@@ -3,7 +3,7 @@ import TarwinTime
 /// Cancellation identity of one timer in a deep per-CPU lane. The domain is
 /// part of the key: the Monotonic and Boot queues have independent backing
 /// and generation spaces even when their slot indices happen to agree.
-public struct DeepTimerKey {
+public struct DeepTimerKey: Equatable, Sendable {
   public let domain: DeepDeadlineDomain
   public let timer: TimerKey
 
@@ -63,6 +63,50 @@ public struct DeepTimerInterruptResult: Equatable, Sendable {
     self.deadline = deadline
     self.update = update
   }
+}
+
+/// One timer whose ownership moved between two lanes. The source key is
+/// dead once the entry is produced; the timer object or scheduler owner
+/// replaces it with `destination` under its own serialization. `cookie` is
+/// carried so fixed-capacity compositions can match their existing record
+/// without exposing queue storage.
+public struct DeepTimerMigrationEntry: Equatable, Sendable {
+  public let domain: DeepDeadlineDomain
+  public let cookie: UInt64
+  public let source: DeepTimerKey
+  public let destination: DeepTimerKey
+
+  @_semantics("tarwin.context.any")
+  public init(
+    domain: DeepDeadlineDomain, cookie: UInt64,
+    source: DeepTimerKey, destination: DeepTimerKey
+  ) {
+    self.domain = domain
+    self.cookie = cookie
+    self.source = source
+    self.destination = destination
+  }
+}
+
+/// The outcome of one bounded lane-migration batch. `remaining` is the
+/// number of timers still owned by the source. `refused` means migration
+/// itself could not proceed — the clock was unreadable or a destination
+/// queue was incompatible or full — never merely that the caller supplied a
+/// smaller batch buffer. A false `refused` with nonzero `remaining` is the
+/// bounded-batch continuation case.
+public struct DeepTimerMigrationBatch: Equatable, Sendable {
+  public let moved, remaining: Int
+  public let refused: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(moved: Int, remaining: Int, refused: Bool) {
+    self.moved = moved
+    self.remaining = remaining
+    self.refused = refused
+  }
+
+  @_semantics("tarwin.context.any")
+  public var complete: Bool { remaining == 0 && !refused }
 }
 
 /// The outcome of one mutation plus the comparator replanning that must be
@@ -413,6 +457,120 @@ public struct DeepTimerLane: ~Copyable {
     guard changed else { return false }
     republish(key.domain, clock: clock, counter: counter, now: now)
     return true
+  }
+
+  private enum MigrationStep {
+    case empty, refused, moved(DeepTimerMigrationEntry)
+  }
+
+  // Invariant: the caller holds serialization over both queues. Preflight,
+  // destructive export and insertion are one serialized migration step.
+  @_semantics("tarwin.context.any")
+  private static func migrateOne(
+    domain: DeepDeadlineDomain, sourceQueue: inout OneShotTimers,
+    destinationQueue: inout OneShotTimers
+  ) -> MigrationStep {
+    guard let preview = sourceQueue.peekEarliestForMigration() else { return .empty }
+    guard destinationQueue.canAcceptMigration(preview, from: sourceQueue) else { return .refused }
+    guard let record = sourceQueue.takeEarliestForMigration(),
+      let destination = destinationQueue.armMigrated(record, from: sourceQueue)
+    else { return .refused }
+    return .moved(DeepTimerMigrationEntry(
+      domain: domain, cookie: record.cookie,
+      source: DeepTimerKey(domain: domain, timer: record.key),
+      destination: DeepTimerKey(domain: domain, timer: destination)))
+  }
+
+  /// Move up to `output.count` lane-owned timers from `source` into this
+  /// lane, producing the old-to-new key evidence their scheduler or timer
+  /// object owner needs. Monotonic timers move before Boot timers in one
+  /// bounded batch; migration is ownership movement, not delivery, so this
+  /// order has no firing semantics. Exact deadlines, window widths,
+  /// periodic phases, cookies and wake marks survive unchanged.
+  ///
+  /// The caller must serialize both lanes together. For CPU-offline
+  /// migration this is the offline transition's global serialization; for
+  /// live-CPU migration it is the two lane locks in their established order.
+  /// The lanes must be distinct. The destination center and source center
+  /// are both republished before return. This method does not write either
+  /// architectural comparator: use `migrateTimersAndReplan` on the
+  /// destination CPU, and disarm or replan the source on its owner/offline
+  /// transition as appropriate.
+  // Invariant: writes at most `output.count` entries, each below the
+  // buffer's count. The caller of this `@unsafe` function vouches that the
+  // whole output buffer is writable and that the two lanes are distinct,
+  // pinned and serialized together.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimers(
+    from source: inout DeepTimerLane, clock: SystemClocks, counter: UInt64,
+    into output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepTimerMigrationBatch {
+    guard monotonicSource != source.monotonicSource, bootSource != source.bootSource,
+      let now = clock.read(counter: counter)
+    else {
+      return DeepTimerMigrationBatch(moved: 0, remaining: source.timerCount, refused: true)
+    }
+
+    var written = 0
+    var refused = false
+    migration: while written < output.count {
+      var step = Self.migrateOne(
+        domain: .monotonic, sourceQueue: &source.monotonicTimers,
+        destinationQueue: &monotonicTimers)
+      if case .empty = step {
+        step = Self.migrateOne(
+          domain: .boot, sourceQueue: &source.bootTimers,
+          destinationQueue: &bootTimers)
+      }
+      switch step {
+      case .moved(let entry):
+        unsafe output[written] = entry
+        written += 1
+      case .empty:
+        break migration
+      case .refused:
+        refused = true
+        break migration
+      }
+    }
+
+    if written != 0 {
+      source.republish(.monotonic, clock: clock, counter: counter, now: now)
+      source.republish(.boot, clock: clock, counter: counter, now: now)
+      republish(.monotonic, clock: clock, counter: counter, now: now)
+      republish(.boot, clock: clock, counter: counter, now: now)
+    }
+    return DeepTimerMigrationBatch(
+      moved: written, remaining: source.timerCount, refused: refused)
+  }
+
+  /// Move one bounded batch and reprogram this destination CPU's comparator
+  /// before the serialized operation returns. Only the destination lane's
+  /// hardware is touched: a live source CPU remains responsible for its own
+  /// compare, while an offline source is disarmed by the offline transition.
+  // Invariant: as `migrateTimers`; the hardware is the destination CPU's
+  // comparator under the same serialization.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    from source: inout DeepTimerLane, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware,
+    into output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepTimerReplanResult<DeepTimerMigrationBatch> {
+    let batch = unsafe migrateTimers(
+      from: &source, clock: clock, counter: counter, into: output)
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: batch, comparator: update)
+  }
+
+  /// Read the per-timer system-wake mark without interpreting one queue's
+  /// key generation as the other's. The result is evidence for sleep and
+  /// migration composition; changing the mark remains a serialized mutation.
+  @_semantics("tarwin.context.any")
+  public func isWakeSource(_ key: DeepTimerKey) -> Bool {
+    switch key.domain {
+    case .monotonic: monotonicTimers.isWakeSource(key.timer)
+    case .boot: bootTimers.isWakeSource(key.timer)
+    }
   }
 
   /// Change only the timer's system-wake mark. The lane's capability is
