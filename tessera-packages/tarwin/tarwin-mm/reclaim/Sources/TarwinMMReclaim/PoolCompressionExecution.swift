@@ -164,8 +164,15 @@ public func executePoolCompressionBatch<H: MatchTable>(
   guard untaggedBytes64 != 0, taggedBytes64 != 0,
     untaggedBytes64 <= UInt64(Int.max), taggedBytes64 <= UInt64(Int.max),
     untaggedBytes64 <= UInt64(UInt32.max),
-    frameScratch.count >= Int(untaggedBytes64), frameScratch.baseAddress != nil
+    frameScratch.count >= Int(untaggedBytes64)
   else {
+    report.scratchTooSmall = true
+    return report
+  }
+  // Invariant: the scratch is the caller's initialized memory for its whole
+  // count, so the positive count the guard proved has a base address; the
+  // slices formed below write only positions inside that count.
+  guard let base = frameScratch.baseAddress else {
     report.scratchTooSmall = true
     return report
   }
@@ -207,27 +214,24 @@ public func executePoolCompressionBatch<H: MatchTable>(
     var compressedTagged = false
     var storedLiveBytes: UInt32 = 0
     var storedPageCount: UInt32 = 0
-    let base = frameScratch.baseAddress
     let accessed = withPoolSegment(segment) { pool in
-      if let base {
-        let untaggedScratch = unsafe UnsafeMutableBufferPointer(
-          start: base, count: untaggedBytes)
+      let untaggedScratch = unsafe UnsafeMutableBufferPointer(
+        start: base, count: untaggedBytes)
+      compressed = unsafe space.compressPage(
+        candidate.handle, page: candidate.page, tagged: false,
+        scratch: untaggedScratch, pool: &pool, table: &table)
+      if !compressed && frameScratch.count >= taggedBytes {
+        let taggedScratch = unsafe UnsafeMutableBufferPointer(
+          start: base, count: taggedBytes)
         compressed = unsafe space.compressPage(
-          candidate.handle, page: candidate.page, tagged: false,
-          scratch: untaggedScratch, pool: &pool, table: &table)
-        if !compressed && frameScratch.count >= taggedBytes {
-          let taggedScratch = unsafe UnsafeMutableBufferPointer(
-            start: base, count: taggedBytes)
-          compressed = unsafe space.compressPage(
-            candidate.handle, page: candidate.page, tagged: true,
-            scratch: taggedScratch, pool: &pool, table: &table)
-          compressedTagged = compressed
-        }
-        if compressed {
-          let used = pool.usedBytes
-          storedLiveBytes = used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max)))
-          storedPageCount = compressedSegmentPageCount(pool)
-        }
+          candidate.handle, page: candidate.page, tagged: true,
+          scratch: taggedScratch, pool: &pool, table: &table)
+        compressedTagged = compressed
+      }
+      if compressed {
+        let used = pool.usedBytes
+        storedLiveBytes = used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max)))
+        storedPageCount = compressedSegmentPageCount(pool)
       }
     }
     if !finishTransfer(candidate.handle, candidate.page, backingBefore, compressed) {

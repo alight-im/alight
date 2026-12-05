@@ -170,6 +170,34 @@ final class ConnectionTableTests: XCTestCase {
     XCTAssertEqual(table.count, 1)
   }
 
+  func testMovedOutTableSlabIsNotLentAgainUntilConnectionEnds() {
+    let table = ConnectionTable(capacity: 1, receiveBytes: 64)
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80, remotePort: 5000,
+      mtu: 1500)!
+    guard
+      let first = table.makeConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 1)
+    else { return XCTFail("uniform slot refused a fitting connection") }
+    let firstId = table.insert(consume first)!
+    guard let removed = table.remove(firstId) ?? nil else {
+      return XCTFail("remove returned nil")
+    }
+    switch table.makeConnection(path: path, initialSequence: 1001, receiveBytes: 64, retries: 1) {
+    case .none:
+      break
+    case .some(let aliasing):
+      _ = consume aliasing
+      XCTFail("table lent slab memory a moved-out connection still uses")
+    }
+    _ = consume removed
+    guard
+      let replacement = table.makeConnection(
+        path: path, initialSequence: 1001, receiveBytes: 64, retries: 1)
+    else { return XCTFail("ended connection did not release its table slab") }
+    let replacementId = table.insert(consume replacement)
+    XCTAssertNotNil(replacementId)
+  }
+
   func testMtuDifferenceDoesNotRekey() {
     // TcpTuple drops mtu/hops: same tuple, different path properties, is one identity.
     let pathA = TcpPath(

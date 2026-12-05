@@ -33,7 +33,7 @@ public enum TrainPackageValidationError: Error, Equatable, CustomStringConvertib
   }
 }
 
-private func checkArchiveHeader(
+func checkArchiveHeader(
   contents: TrainPackageContents, report: TrainPublicationReport
 ) throws {
   guard contents.train == report.train else {
@@ -68,6 +68,25 @@ private func withValidatedExtractedArchive<R>(
   let report = try validate(extraction)
   try checkArchiveHeader(contents: contents, report: report)
   return try body(extraction, report)
+}
+
+/// Authenticate one already extracted train under explicit installation
+/// trust. This is the publication half of end-to-end archive validation;
+/// callers that extracted a verified archive cross-check its header after
+/// this report rather than reimplementing authority composition.
+func validateTrainExtraction(
+  extraction: URL, options: TrainPublicationValidationOptions
+) throws -> TrainPublicationReport {
+  guard let train = preliminaryTrain(extraction) else {
+    throw TrainPublicationValidationError.malformedManifest("TRAIN-A.MAN")
+  }
+  return try withPlatformAuthority(
+    options: options, train: train, signatureBytes: maximumSignatureBytes(extraction)
+  ) { authority in
+    try validateTrainPublication(
+      directory: extraction, authority: authority, securityFloor: options.securityFloor,
+      artifactDrivers: options.bootDrivers)
+  }
 }
 
 /// Validate a train package end to end with an already composed train
@@ -108,16 +127,7 @@ func withValidatedTrainPackage<R>(
   return try withValidatedExtractedArchive(
     path: path,
     validate: { extraction in
-      guard let train = preliminaryTrain(extraction) else {
-        throw TrainPublicationValidationError.malformedManifest("TRAIN-A.MAN")
-      }
-      return try withPlatformAuthority(
-        options: options, train: train, signatureBytes: maximumSignatureBytes(extraction)
-      ) { authority in
-        try validateTrainPublication(
-          directory: extraction, authority: authority, securityFloor: options.securityFloor,
-          artifactDrivers: options.bootDrivers)
-      }
+      try validateTrainExtraction(extraction: extraction, options: options)
     },
     body: body)
 }

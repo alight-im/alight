@@ -107,8 +107,10 @@ extension ProcessImageMemoryInstaller {
   /// resolution's bindings withdrawn newest first through
   /// `withdrawLinkClosureBindings`, and every image the batch opened closed
   /// exactly once (which withdraws the placement of one never installed).
-  /// The caller then holds nothing of the closure; a retried load opens
-  /// every image again.
+  /// `installed` is cleared before the first placement and again as rollback
+  /// starts, so no refusal leaves evidence of memory the process no longer
+  /// holds. The caller then holds nothing of the closure; a retried load
+  /// opens every image again.
   public mutating func installLinkClosure(
     images: UnsafeMutableBufferPointer<LinkClosureImage>,
     slots: UnsafeBufferPointer<Int>,
@@ -232,12 +234,20 @@ extension ProcessImageMemoryInstaller {
       }
     }
 
+    // Every input refusal is behind us. Install evidence is output of a
+    // successful batch alone: clear stale caller storage before the first
+    // placement, and clear it again in rollback after any partial install.
+    for index in 0..<count { installed[index] = nil }
+
     // The rollback of everything the batch can have done, in the reverse
     // of the order it was done: images out newest first, then the module
     // bindings, then the closes. `remove` of an image never installed and
     // withdrawal of a handle never bound are no-ops, so one form covers a
-    // failure at every phase.
+    // failure at every phase. Evidence of an image rolled back is not output
+    // of the failed batch: a caller must not retain a registration or export
+    // index for memory that no longer exists.
     func withdrawBatch() {
+      for index in 0..<count { installed[index] = nil }
       var at = order.count
       while at > 0 {
         at -= 1
@@ -275,8 +285,6 @@ extension ProcessImageMemoryInstaller {
       withdrawBatch()
       return .resolution(resolution)
     }
-
-    for index in 0..<count { installed[index] = nil }
 
     // Installs in dependency order. Resolution wrote every import address,
     // so no install reads the module table again; each image's slice of

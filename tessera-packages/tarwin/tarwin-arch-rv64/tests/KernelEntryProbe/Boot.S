@@ -18,6 +18,8 @@ _start:
     sd s1, 0(t0)
     li t0, 0x40000                /* sstatus.SUM: user memory left open */
     csrs sstatus, t0
+    li t0, 0x6600                 /* FS and VS initially off: entry must enable both */
+    csrc sstatus, t0
     li t0, 0x222                  /* SSIE, STIE, SEIE left enabled */
     csrs sie, t0
     la sp, harness_stack_top
@@ -53,7 +55,7 @@ tarwin_kernel_bootstrap:
     bnez t2, fail
     andi t2, t0, 2                /* SIE masked */
     bnez t2, fail
-    li t1, 0x6000                 /* FS dirty: floating point is eager state */
+    li t1, 0x6600                 /* FS and VS dirty: FP/vector state is eager */
     and t2, t0, t1
     bne t2, t1, fail
     csrr t0, sie

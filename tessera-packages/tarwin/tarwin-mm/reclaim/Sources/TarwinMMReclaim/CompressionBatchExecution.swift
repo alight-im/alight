@@ -163,8 +163,15 @@ public func executeCompressionBatch<H: MatchTable>(
   let taggedBytes64 = frameBytes(UInt64(space.pageSize), tagged: true)
   guard untaggedBytes64 != 0, taggedBytes64 != 0,
     untaggedBytes64 <= UInt64(Int.max), taggedBytes64 <= UInt64(Int.max),
-    frameScratch.count >= Int(untaggedBytes64), frameScratch.baseAddress != nil
+    frameScratch.count >= Int(untaggedBytes64)
   else {
+    report.scratchTooSmall = true
+    return report
+  }
+  // Invariant: the scratch is the caller's initialized memory for its whole
+  // count, so the positive count the guard proved has a base address; the
+  // slices formed below write only positions inside that count.
+  guard let base = frameScratch.baseAddress else {
     report.scratchTooSmall = true
     return report
   }
@@ -187,21 +194,18 @@ public func executeCompressionBatch<H: MatchTable>(
 
     var compressed = false
     var compressedTagged = false
-    let base = frameScratch.baseAddress
-    if let base {
-      let untaggedScratch = unsafe UnsafeMutableBufferPointer(
-        start: base, count: untaggedBytes)
+    let untaggedScratch = unsafe UnsafeMutableBufferPointer(
+      start: base, count: untaggedBytes)
+    compressed = unsafe space.compressPage(
+      candidate.handle, page: candidate.page, tagged: false,
+      scratch: untaggedScratch, pool: &pool, table: &table)
+    if !compressed && frameScratch.count >= taggedBytes {
+      let taggedScratch = unsafe UnsafeMutableBufferPointer(
+        start: base, count: taggedBytes)
       compressed = unsafe space.compressPage(
-        candidate.handle, page: candidate.page, tagged: false,
-        scratch: untaggedScratch, pool: &pool, table: &table)
-      if !compressed && frameScratch.count >= taggedBytes {
-        let taggedScratch = unsafe UnsafeMutableBufferPointer(
-          start: base, count: taggedBytes)
-        compressed = unsafe space.compressPage(
-          candidate.handle, page: candidate.page, tagged: true,
-          scratch: taggedScratch, pool: &pool, table: &table)
-        compressedTagged = compressed
-      }
+        candidate.handle, page: candidate.page, tagged: true,
+        scratch: taggedScratch, pool: &pool, table: &table)
+      compressedTagged = compressed
     }
 
     if compressed {

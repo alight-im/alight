@@ -7,8 +7,28 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
+qemu=${RV64_QEMU:-qemu-system-riscv64}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
+cpu=rv64,v=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
+
+if ! command -v "$qemu" >/dev/null 2>&1; then
+  echo "rv64 kernel entry: NOT RUN, no $qemu"
+  exit 0
+fi
+if ! "$qemu" -machine virt -cpu "$cpu" -accel tcg -nodefaults -nographic \
+  -monitor none -serial none -bios none -S </dev/null >/dev/null 2>&1 &
+then :; fi
+probe=$!
+sleep 1
+if kill -0 "$probe" 2>/dev/null; then
+  kill "$probe" 2>/dev/null || true
+  wait "$probe" 2>/dev/null || true
+else
+  wait "$probe" 2>/dev/null || true
+  echo "rv64 kernel entry: NOT RUN, $("$qemu" --version | head -n 1) has no Zicfilp and Zicfiss; set RV64_QEMU to one that does (9.2 or later)"
+  exit 0
+fi
 
 "$clang" --target=riscv64-unknown-elf -march=rv64imafdc \
   -menable-experimental-extensions -c "$here/Boot.S" -o "$out/Boot.o"
@@ -30,8 +50,8 @@ EOF
 ld.lld -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/kernel-entry-probe.elf"
 
 set +e
-timeout 10s qemu-system-riscv64 \
-  -machine virt -cpu rv64 -accel tcg -smp 1 -m 128M -nodefaults -nographic \
+timeout 10s "$qemu" \
+  -machine virt -cpu "$cpu" -accel tcg -smp 1 -m 128M -nodefaults -nographic \
   -serial stdio -monitor none -kernel "$out/kernel-entry-probe.elf" \
   >"$out/qemu.log" 2>&1
 status=$?
