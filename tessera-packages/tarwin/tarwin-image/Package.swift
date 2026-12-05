@@ -26,7 +26,11 @@ let package = Package(
     // Tessera-profile kernel image.
     .target(
       name: "TarwinImageLink",
-      dependencies: ["TarwinImage", .product(name: "TarwinLoader", package: "tarwin-loader")]),
+      dependencies: [
+        "TarwinImage",
+        .product(name: "TarwinLoader", package: "tarwin-loader"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ]),
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),
     // Hosted: adds the signature note to a linked image; holds no key.
     .executableTarget(name: "tarwin-image-sign", dependencies: ["TarwinImageLink"]),

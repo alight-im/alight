@@ -167,6 +167,12 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
   appendBehaviorDefinitions(
     lines: &lines, required: required, names: probeBehaviorNames,
     rowKind: "probe-behavior", health: "tarwin-probe-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: tvmmBehaviorNames,
+    rowKind: "tvmm-behavior", health: "tarwin-tvmm-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: androidBehaviorNames,
+    rowKind: "android-behavior", health: "tarwin-android-health")
   for (key, behavior) in loaderBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
     lines.append(
       "coverage\t\(key)\ttarwin-loader-health\tv1\tloader-behavior:completed-passed")

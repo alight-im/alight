@@ -256,7 +256,7 @@ func emit(_ name: String, _ value: Any) {
 }
 
 // Emits one shell-readable value per line through GitHub's multiline output
-// form. The validation job consumes this without jq, which the Swift release
+// form. The validation jobs consume this without jq, which the Swift release
 // container does not guarantee.
 func emitLines(_ name: String, _ values: [String]) {
     let marker = "TARWIN_RELEASE_OUTPUT_END"
