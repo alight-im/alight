@@ -109,6 +109,11 @@ public struct PortBlockQueue: ~Copyable {
     else { return nil }
     let i = at
     requests.accountCompletion(at: at)
+    // The device has finished the operation even though its pins, terminal
+    // status and port credit still belong to this slot until `release`.
+    // Leaving it scheduled would keep a hardware lane occupied and keep
+    // later overlapping work ordered behind a request no longer in flight.
+    requests.forget(r.id)
     slots[i].terminal = r.status
     events(.completion(t, queue: queue, epoch: r.epoch, status: r.status))
     return r.id

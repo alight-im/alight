@@ -39,10 +39,16 @@ final class RecordTablePages: ProtectedRecordPages {
 /// Section 25.2 "Protected data": code-signing state and entitlement records
 /// are kept in tables whose every change goes through the gated writer.
 final class ProtectedRecordTablesTests: XCTestCase {
+  // The teardown closure runs once on the test thread after the table is
+  // done with the storage, so sending the box to it cannot race.
+  private struct LinkBox: @unchecked Sendable {
+    let links: UnsafeMutableBufferPointer<UInt32>
+  }
+
   private func links(_ count: Int) -> UnsafeMutableBufferPointer<UInt32> {
-    let links = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: count)
-    addTeardownBlock { links.deallocate() }
-    return links
+    let box = LinkBox(links: .allocate(capacity: count))
+    addTeardownBlock { box.links.deallocate() }
+    return box.links
   }
 
   private func identity(_ n: UInt64) -> CodeSigningIdentity { CodeSigningIdentity(n, 2, 3, 4) }

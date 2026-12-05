@@ -56,6 +56,12 @@ public struct FirmwarePlatformNode: Equatable {
   public let interruptParent: UInt32?
   public let interrupts: FdtBytes?
   public let interruptsExtended: FdtBytes?
+  /// Raw PCI interrupt-map evidence of an interrupt nexus node (the PCI bus
+  /// binding's `interrupt-map` and `interrupt-map-mask`). The trusted
+  /// interrupt owner resolves these before any pin is routed; they are
+  /// firmware evidence, never grants.
+  public let interruptMap: FdtBytes?
+  public let interruptMapMask: FdtBytes?
   public let power: FirmwarePowerResources
   /// Raw IOMMU specifiers on this node, and the bus mapping fields when this
   /// node itself is the bus. Group formation is deliberately not done here:
@@ -92,7 +98,7 @@ public struct FirmwarePlatformNode: Equatable {
     iommuMap: FdtBytes?, iommuMapMask: UInt32?, dmaCoherent: Bool?, isSimpleBus: Bool,
     isVirtioMmio: Bool, phandle: UInt32? = nil, interruptController: Bool = false,
     interruptCells: UInt32? = nil, riscvNumSources: UInt32? = nil, riscvNdev: UInt32? = nil,
-    isProcessor: Bool = false
+    isProcessor: Bool = false, interruptMap: FdtBytes? = nil, interruptMapMask: FdtBytes? = nil
   ) {
     self.node = node
     self.parent = parent
@@ -103,6 +109,8 @@ public struct FirmwarePlatformNode: Equatable {
     self.interruptParent = interruptParent
     self.interrupts = interrupts
     self.interruptsExtended = interruptsExtended
+    self.interruptMap = interruptMap
+    self.interruptMapMask = interruptMapMask
     self.power = power
     self.iommus = iommus
     self.iommuMap = iommuMap
@@ -148,6 +156,7 @@ private struct Frame {
   var interruptCells: UInt32?
   var riscvNumSources: UInt32?
   var riscvNdev: UInt32?
+  var interruptMap: FdtBytes?, interruptMapMask: FdtBytes?
   var seen: UInt64 = 0, simple = false, virtio = false, processor = false
 
   init(node: UInt64, name: FdtBytes, enabled: Bool, interruptParent: UInt32?, addressCells: UInt64, sizeCells: UInt64) {
@@ -330,6 +339,15 @@ private func property<S: ByteSource>(_ s: S, _ item: FdtItem, _ f: inout Frame) 
   } else if isName("device_type") {
     guard f.take(1 << 25), n > 0, s.byteAt(p + n - 1) == 0 else { return false }
     f.processor = same(s, p, n - 1, "cpu")
+  } else if isName("interrupt-map") {
+    // Whole entries only; an empty map routes nothing. Per-entry shape is
+    // validated by the interrupt owner because each parent specifier's width
+    // depends on the referenced nexus or controller.
+    guard f.take(1 << 26), n % 4 == 0 else { return false }
+    f.interruptMap = bytes
+  } else if isName("interrupt-map-mask") {
+    guard f.take(1 << 27), n > 0, n % 4 == 0 else { return false }
+    f.interruptMapMask = bytes
   }
   return true
 }
@@ -531,7 +549,8 @@ private func inventory<S: ByteSource>(_ s: S) -> [InventoryEntry]? {
               isSimpleBus: frame.simple, isVirtioMmio: frame.virtio,
               phandle: phandle, interruptController: frame.interruptController,
               interruptCells: frame.interruptCells, riscvNumSources: frame.riscvNumSources,
-              riscvNdev: frame.riscvNdev, isProcessor: frame.processor),
+              riscvNdev: frame.riscvNdev, isProcessor: frame.processor,
+              interruptMap: frame.interruptMap, interruptMapMask: frame.interruptMapMask),
             depth: stack.count - 1))
       } else if frame.enabled, frame.reg != nil {
         // Even an enabled node which is not emitted must have well-formed

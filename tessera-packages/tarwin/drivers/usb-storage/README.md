@@ -25,8 +25,21 @@ outside this legacy bus driver.
 core (`../usb`) for boot and early storage. It uses the core's waited-for
 control and bulk transfers on one serialized caller, preserves stall prefixes
 and endpoint-halt recovery, and maps removal of the slot to a detached
-transport. It is not the asynchronous ring transport of the final user-space
-class driver.
+transport.
+
+`UsbRingStoragePipes` carries the same transport over a `UsbDevice` ring
+session (`../usb`, `UsbDeviceRing`): the form a mass-storage driver in its
+own process uses, with the USB host in its process and every byte crossing
+the session's transfer region. The SCSI command contract is serialized, so
+the transport submits one request and waits for its completion through the
+caller-provided pump (`UsbRingStoragePump`): in a driver process the pump
+tells the host the ring has news and parks the worker on the session's
+signal, in a test it turns the controller and the ring host. Completions
+are matched by tag, so a late answer to a transfer the transport already
+gave up on is dropped rather than taken for the next command's; a removal
+completion detaches the transport, and a host that stops servicing the
+session ends the wait in the transport's time limit rather than blocking
+the worker forever.
 
 `XHCIUASTransport` carries the same serialized SCSI command contract over USB
 Attached SCSI (mass-storage subclass 6, protocol 0x62). `UASInterface` reads
@@ -74,7 +87,9 @@ swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(com
 The package test checks CBW/CSW framing, stalls, media changes and bad grants,
 runs Bulk-Only and UAS disks through the real xHCI core on the register-level
 simulated controller, including SuperSpeed UAS streams and high-speed
-stream-less operation, then uses a QEMU UHCI controller and USB disk for scatter
+stream-less operation, and drives the same disk through the ring session
+transport: probe, reads and writes, a removal that detaches the transport
+and a host that stops answering, then uses a QEMU UHCI controller and USB disk for scatter
 I/O through the block rings and completion port. The separate q35 check uses translated
 private pages, verifies with qemu-img that only the requested 4 KiB cluster
 was deallocated in a fully allocated qcow2 image, compares the complete

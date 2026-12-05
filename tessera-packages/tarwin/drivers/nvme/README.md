@@ -37,12 +37,18 @@ order; phase, reported submission head and queue ID are checked before giving
 the block layer a completion. A malformed completion quarantines the queue.
 
 The transport supplies coherent, ordered MMIO/DMA access and a monotonic
-clock. DeviceKit must retain the slot, domain, queue pages and all authorized
-buffer grants through completion; validation must exclude physical aliases
-of private pages, not just IOVA overlap. Stop admitting requests on removal or
-timeout. A timeout is not evidence that DMA stopped; release pins only after
-a successful controller/domain drain. Clean shutdown requires an empty queue.
-No native DeviceKit launch, physical storage or power-loss durability claim.
+clock. Each I/O command carries the `commandTimeoutNs` startup argument
+(five seconds by default), measured from its doorbell publication on the
+transport's clock. A completion already visible at the queue wins a bounded
+poll's race with an expiring deadline; when no completion is visible and any
+live command has reached its deadline, the queue enters terminal timeout and
+neither admissions nor later polls touch the controller again. DeviceKit must
+retain the slot, domain, queue pages and all authorized buffer grants through
+completion; validation must exclude physical aliases of private pages, not
+just IOVA overlap. Stop admitting requests on removal or timeout. A timeout is
+not evidence that DMA stopped; release pins only after a successful
+controller/domain drain. Clean shutdown requires an empty queue. No native
+DeviceKit launch, physical storage or power-loss durability claim.
 
 Run `swift test` here. On macOS with QEMU installed, the independent disk-model
 check runs from this directory:

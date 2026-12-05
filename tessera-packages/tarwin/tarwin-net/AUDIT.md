@@ -498,15 +498,21 @@ array-owning window remains a test bridge, NET-105). Its reference holds
 are the second (`TcpReferenceHoldSlab`: `TcpReferenceHolds` over words
 fixed at creation at the layout's own capacity, never grown; a full table
 refuses a further referenced write and the send path copies, exactly the
-backpressure the owner-supplied layout means, NET-106).
+backpressure the owner-supplied layout means, NET-106). Its output is the
+third (`TcpOutputSlab`: `TcpOutputRing` over bytes and range records fixed
+at creation, the bytes sized to the endpoint-standard initial send budget;
+the budget moves inside the memory through the endpoint option but never
+past it, a referenced write finding every range record taken is refused
+before anything commits, and a withdrawal owing more memory than the byte
+ring has is refused rather than silently truncated — the caller resets the
+connection, exactly as it already did for unreadable memory, NET-107).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (its receive
-queues and its state machine; the payload it has not sent and the flights
-it has, the mappings it has bound, the events it reports to its MPTCP
-session and the sources it holds are converted structures it reaches
-through growing wrappers; it writes each segment, options and all,
+queues and its state machine; the flights it has, the mappings it has
+bound, the events it reports to its MPTCP session are converted
+structures it reaches through growing wrappers; it writes each segment, options and all,
 through the converted writers (NET-068), and its sending path takes
 payload and hands segments on as views, reading the rings in place
 (NET-069), and it takes each segment as a view of its packet and shows

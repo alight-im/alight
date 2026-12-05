@@ -25,6 +25,8 @@ public enum KeyringKeyClass: UInt8, Sendable {
   case storagePair = 5
   /// An ML-DSA-65 key generation seed. 32 bytes.
   case postQuantumSigning = 6
+  /// Seals and opens sealed-storage blobs. 32 bytes.
+  case sealing = 7
 
   var byteCount: Int { self == .storagePair ? 64 : 32 }
 }
@@ -432,4 +434,168 @@ public struct KernelKeyring: ~Copyable {
     giveBack(index)
     return true
   }
+
+  // MARK: Sealed storage
+
+  /// Seal `plaintext` under a sealing key (Tarwin.md sections 9.4 and 25.7,
+  /// decision SE-072). `nonce` is exactly 16 fresh random bytes the caller
+  /// drew for this one blob: counter mode reuses no key stream because no
+  /// nonce is ever repeated under the same key. `context` binds the blob to
+  /// what the caller proves at open time (an installation's canonical
+  /// measurement digest, a purpose string or both); a blob sealed under one
+  /// context never opens under another. `output` is exactly the plaintext
+  /// length plus 32 and receives the ciphertext followed by the tag; it
+  /// carries no key material and may be stored anywhere. False when the key
+  /// is not a usable sealing key, the nonce is not 16 bytes or the output
+  /// is the wrong length.
+  public func seal(
+    _ plaintext: UnsafeRawBufferPointer, with key: UInt64,
+    nonce: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let index = readyIndex(of: key, .sealing), nonce.count == 16,
+      output.count >= 32, output.count - 32 == plaintext.count
+    else { return false }
+    var subkeys = InlineArray<64, UInt8>(repeating: 0)
+    let derived = withUnsafeMutableBytes(of: &subkeys) { subkeys in
+      sealingSubkeys(of: index, nonce: nonce, context: context, into: subkeys)
+    }
+    guard derived else {
+      withUnsafeMutableBytes(of: &subkeys) { eraseSecretBytes($0) }
+      return false
+    }
+    let encrypted = withUnsafeBytes(of: &subkeys) { keys in
+      sealingCrypt(
+        plaintext, encryptionKey: UnsafeRawBufferPointer(rebasing: keys[0..<32]),
+        nonce: nonce,
+        into: UnsafeMutableRawBufferPointer(rebasing: output[0..<plaintext.count]))
+    }
+    var tag = InlineArray<32, UInt8>(repeating: 0)
+    withUnsafeMutableBytes(of: &tag) { tag in
+      withUnsafeBytes(of: &subkeys) { keys in
+        sealingTag(
+          ciphertext: UnsafeRawBufferPointer(rebasing: output[0..<plaintext.count]),
+          payloadBytes: plaintext.count, nonce: nonce, context: context,
+          authenticationKey: UnsafeRawBufferPointer(rebasing: keys[32..<64]), into: tag)
+      }
+      for byte in 0..<32 { output[plaintext.count + byte] = tag[byte] }
+    }
+    withUnsafeMutableBytes(of: &subkeys) { eraseSecretBytes($0) }
+    return encrypted
+  }
+
+  /// Open a sealed blob under a sealing key. `sealed` is the ciphertext
+  /// followed by its tag as `seal` wrote it; `nonce` and `context` are the
+  /// same 16 bytes and binding the blob was sealed with. The tag is proved
+  /// in constant time before one plaintext byte is written: on any refusal —
+  /// an unusable key, a wrong length, a changed byte of the ciphertext or
+  /// tag, or a different nonce or context — `output` is never touched.
+  /// False on every refusal.
+  public func open(
+    _ sealed: UnsafeRawBufferPointer, with key: UInt64,
+    nonce: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let index = readyIndex(of: key, .sealing), nonce.count == 16, sealed.count >= 32,
+      output.count == sealed.count - 32
+    else { return false }
+    let payloadBytes = sealed.count - 32
+    var subkeys = InlineArray<64, UInt8>(repeating: 0)
+    let derived = withUnsafeMutableBytes(of: &subkeys) { subkeys in
+      sealingSubkeys(of: index, nonce: nonce, context: context, into: subkeys)
+    }
+    guard derived else {
+      withUnsafeMutableBytes(of: &subkeys) { eraseSecretBytes($0) }
+      return false
+    }
+    var expected = InlineArray<32, UInt8>(repeating: 0)
+    withUnsafeMutableBytes(of: &expected) { expected in
+      withUnsafeBytes(of: &subkeys) { keys in
+        sealingTag(
+          ciphertext: UnsafeRawBufferPointer(rebasing: sealed[0..<payloadBytes]),
+          payloadBytes: payloadBytes, nonce: nonce, context: context,
+          authenticationKey: UnsafeRawBufferPointer(rebasing: keys[32..<64]), into: expected)
+      }
+    }
+    var difference: UInt8 = 0
+    withUnsafeBytes(of: &expected) { expected in
+      for byte in 0..<32 { difference |= sealed[payloadBytes + byte] ^ expected[byte] }
+    }
+    guard difference == 0 else {
+      withUnsafeMutableBytes(of: &subkeys) { eraseSecretBytes($0) }
+      return false
+    }
+    let decrypted = withUnsafeBytes(of: &subkeys) { keys in
+      sealingCrypt(
+        UnsafeRawBufferPointer(rebasing: sealed[0..<payloadBytes]),
+        encryptionKey: UnsafeRawBufferPointer(rebasing: keys[0..<32]),
+        nonce: nonce, into: output)
+    }
+    withUnsafeMutableBytes(of: &subkeys) { eraseSecretBytes($0) }
+    return decrypted
+  }
+
+  /// The two halves of one blob's key material: the first 32 output bytes
+  /// key the counter cipher, the second the authentication tag. Binding the
+  /// class byte, the nonce and the context into the derivation means one
+  /// blob's keys serve no other blob, no other context and no other use.
+  private func sealingSubkeys(
+    of index: Int, nonce: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    var label = InlineArray<17, UInt8>(repeating: 0)
+    label[0] = KeyringKeyClass.sealing.rawValue
+    for byte in 0..<16 { label[1 + byte] = nonce[byte] }
+    return withUnsafeBytes(of: &label) { label in
+      hkdfSHA256(
+        salt: staticBytes(keyringSealSalt),
+        inputKey: UnsafeRawBufferPointer(material(index, 32)),
+        label: label, context: context, into: output)
+    }
+  }
+}
+
+private let keyringSealSalt: StaticString = "Tarwin sealed storage 1"
+private let keyringSealMagic0: UInt8 = 0x54  // T
+private let keyringSealMagic1: UInt8 = 0x53  // S
+private let keyringSealMagic2: UInt8 = 0x44  // D
+private let keyringSealMagic3: UInt8 = 0x31  // 1
+
+/// Copy `input` into `output` under the counter-mode keystream. The copy is
+/// made first so the keystream never aliases secret key state with the
+/// caller's buffers, and so encryption and decryption are the one operation.
+private func sealingCrypt(
+  _ input: UnsafeRawBufferPointer, encryptionKey: UnsafeRawBufferPointer,
+  nonce: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard output.count == input.count else { return false }
+  for byte in 0..<input.count { output[byte] = input[byte] }
+  return aes256CounterCrypt(key: encryptionKey, initialCounter: nonce, bytes: output)
+}
+
+/// HMAC-SHA-256 over the one canonical sealing transcript: the format magic,
+/// the payload length, the nonce, the context length, the context and the
+/// ciphertext, in that order. Recomputing this over a blob is the complete
+/// proof that the key, nonce, context, length and bytes are the ones `seal`
+/// used.
+private func sealingTag(
+  ciphertext: UnsafeRawBufferPointer, payloadBytes: Int, nonce: UnsafeRawBufferPointer,
+  context: UnsafeRawBufferPointer, authenticationKey: UnsafeRawBufferPointer,
+  into output: UnsafeMutableRawBufferPointer
+) {
+  var mac = HMACSHA256(key: authenticationKey)
+  var magic = InlineArray<4, UInt8>(repeating: 0)
+  magic[0] = keyringSealMagic0
+  magic[1] = keyringSealMagic1
+  magic[2] = keyringSealMagic2
+  magic[3] = keyringSealMagic3
+  withUnsafeBytes(of: &magic) { mac.update($0) }
+  var payloadLength = UInt64(payloadBytes).littleEndian
+  withUnsafeBytes(of: &payloadLength) { mac.update($0) }
+  mac.update(nonce)
+  var contextLength = UInt32(context.count).littleEndian
+  withUnsafeBytes(of: &contextLength) { mac.update($0) }
+  mac.update(context)
+  mac.update(ciphertext)
+  mac.finalize(into: output)
 }

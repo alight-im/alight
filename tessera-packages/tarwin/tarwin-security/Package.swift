@@ -1,8 +1,9 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
   name: "TarwinSecurity",
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinSecurity", targets: ["TarwinSecurity"]),
     .library(name: "TarwinSecurityService", targets: ["TarwinSecurityService"]),

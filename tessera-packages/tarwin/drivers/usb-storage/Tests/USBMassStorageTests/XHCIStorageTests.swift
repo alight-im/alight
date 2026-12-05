@@ -6,7 +6,7 @@ import XCTest
 
 /// A Bulk-Only SCSI disk behind the simulated xHCI controller. The model
 /// checks the transport's phases itself and keeps the medium in memory.
-private final class SimulatedMassStorage: SimulatedUsbDevice {
+final class SimulatedMassStorage: SimulatedUsbDevice {
   static let blockBytes = 512
   private var medium: [UInt8]
   private var phase: Phase = .idle

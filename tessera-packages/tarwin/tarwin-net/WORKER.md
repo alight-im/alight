@@ -392,7 +392,18 @@ kernel-profile list plus its forms:
    array-owning `TcpReceiveWindow` remains only for tests. The memory is
    the connection's own until the output and flight sides join it, when
    the whole slab becomes owner-supplied.
-2. `output`: TcpOutputQueue → TcpOutputRing over slab.
+2. `output`: TcpOutputQueue → TcpOutputRing over slab — LANDED
+   (NET-107): `TcpOutputSlab` holds the ring's bytes and range records
+   over memory fixed at creation, sized to the endpoint-standard initial
+   send budget and `TcpConnectionLayout.referenceRecords` ranges. The
+   budget still moves inside the memory through `setSendBufferLimit` but
+   never past it — occupancy admission cannot honestly exceed memory that
+   does not grow — and a referenced write that finds every range record
+   taken is refused before anything commits, which the send path answers
+   by copying. A withdrawal owing more memory than the byte ring has is
+   refused rather than silently truncated, the same answer unreadable
+   memory already produced; the caller resets the connection either way.
+   The growing `TcpOutputQueue` is retired.
 3. `flights`: TcpFlightQueue → TcpFlightRing over slab.
 4. `referenceHolds`: → TcpReferenceHolds over slab words — LANDED
    (NET-106): `TcpReferenceHoldSlab` holds the table over words fixed at

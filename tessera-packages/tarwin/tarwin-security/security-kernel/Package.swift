@@ -8,7 +8,7 @@ import PackageDescription
 // depend on.
 let package = Package(
   name: "TarwinSecurityKernel",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinSecurityKernel", targets: ["TarwinSecurityKernel"])],
   dependencies: [
     .package(path: ".."),

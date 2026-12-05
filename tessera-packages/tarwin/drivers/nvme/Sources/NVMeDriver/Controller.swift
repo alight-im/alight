@@ -11,7 +11,7 @@ public struct NVMeController: ~Copyable {
   public let maxDiscardBlocks: UInt32
   /// Largest logical-block count admitted in one Write Zeroes command.
   public let maxZeroBlocks: UInt32
-  private var stopped = false
+  private var stopped = false, timedOut = false
   private init(
     io: any NVMeAccess, pages: NVMePages, queue: consuming Queue, namespace: UInt32,
     limits: BlockLimits, epoch: UInt64, maxTransferBytes: UInt64, maxDiscardBlocks: UInt32,
@@ -32,9 +32,11 @@ public struct NVMeController: ~Copyable {
   /// page of the active list). Fail rather than silently bind a different ID.
   public static func start(
     _ io: any NVMeAccess, pages: NVMePages, depth: Int, epoch: UInt64,
+    commandTimeoutNs: UInt64 = defaultNVMeCommandTimeoutNs,
     select: ([UInt32]) -> UInt32?
   ) throws -> NVMeController {
-    guard epoch != 0, (2...64).contains(depth), io.barBytes >= 0x1010 else {
+    guard epoch != 0, commandTimeoutNs > 0, (2...64).contains(depth), io.barBytes >= 0x1010
+    else {
       throw NVMeError.configuration
     }
     let cap = UInt64(io.register(0)) | UInt64(io.register(4)) << 32
@@ -173,7 +175,8 @@ public struct NVMeController: ~Copyable {
     return NVMeController(
       io: io, pages: pages,
       queue: Queue(
-        id: 1, depth: depth, sq: pages.sq, cq: pages.cq, stride: stride, lists: pages.lists),
+        id: 1, depth: depth, sq: pages.sq, cq: pages.cq, stride: stride, lists: pages.lists,
+        commandTimeoutNs: commandTimeoutNs),
       namespace: ns,
       limits: limits, epoch: epoch, maxTransferBytes: maxBytes, maxDiscardBlocks: maxDiscard,
       maxZeroBlocks: maxZeroBlocks)
@@ -184,6 +187,7 @@ public struct NVMeController: ~Copyable {
     _ record: borrowing RingRecord, allows: (UInt64, UInt64, Bool) -> Bool,
     readVector: (UInt64) -> BlockDmaVector?
   ) throws {
+    guard !timedOut else { throw NVMeError.timeout }
     guard !stopped, io.register(28) & 3 == 1 else {
       stopped = true
       throw NVMeError.device
@@ -238,14 +242,37 @@ public struct NVMeController: ~Copyable {
       cmd.d11 = UInt32(r.lba >> 32)
       cmd.d12 = UInt32(r.blocks - 1) | (r.op == .fua ? 1 << 30 : 0)
     }
-    try queue.submit(cmd, r.id, io, payload: payload)
+    do {
+      try queue.submit(cmd, r.id, io, payload: payload)
+    } catch {
+      throw stopIfTerminal(error)
+    }
+  }
+  private mutating func stopIfTerminal(_ error: Error) -> Error {
+    if let nvmeError = error as? NVMeError {
+      switch nvmeError {
+      case .timeout:
+        timedOut = true
+        stopped = true
+      case .protocolFault: stopped = true
+      default: break
+      }
+    }
+    return error
   }
   public mutating func poll() throws -> BlockCompletion? {
+    guard !timedOut else { throw NVMeError.timeout }
     guard !stopped, io.register(28) & 3 == 1 else {
       stopped = true
       throw NVMeError.device
     }
-    guard let done = try queue.poll(io) else { return nil }
+    let done: Done?
+    do {
+      done = try queue.poll(io)
+    } catch {
+      throw stopIfTerminal(error)
+    }
+    guard let done else { return nil }
     return BlockCompletion(
       id: done.token, epoch: epoch, queue: 0, status: done.status == 0 ? .ok : .media)
   }

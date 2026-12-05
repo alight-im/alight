@@ -213,8 +213,11 @@ extension KernelTaskContext: PresenceContext where M: PresenceCallMachine {
       guard rights != 0, rights & ~TarwinRights.validMask == 0, lifetime <= 2, flags & ~3 == 0,
         request.options[10] == 0, request.options[11] == 0
       else { return .invalidArgument }
-      // suggestedName, allowedKinds and title.
-      for buffer in [4, 6, 8] as InlineArray<3, Int> {
+      // suggestedName, allowedKinds and title. The address/count pairs sit
+      // at 4/5, 6/7 and 8/9; counting them avoids iterating an InlineArray,
+      // whose sequence conformance is newer than the package's macOS floor.
+      for pair in 0..<3 {
+        let buffer = 4 + pair * 2
         let (address, count) = (request.options[buffer], request.options[buffer + 1])
         guard count <= PresenceCalls<Self>.maximumNameBytes,
           count == 0 || inRange(address, count)

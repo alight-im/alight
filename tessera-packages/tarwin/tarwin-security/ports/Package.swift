@@ -10,7 +10,7 @@ import PackageDescription
 // `check-embedded.sh` compiles the rest for every target.
 let package = Package(
   name: "TarwinSecurityPorts",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinSecurityPorts", targets: ["TarwinSecurityPorts"])],
   dependencies: [
     .package(path: ".."),

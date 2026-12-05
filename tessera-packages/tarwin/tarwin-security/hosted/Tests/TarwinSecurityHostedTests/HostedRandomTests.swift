@@ -1,0 +1,169 @@
+import Foundation
+import TarwinABI
+import TarwinArchHostedMachine
+import TarwinRandomCalls
+import TarwinRandomCore
+import TarwinSyscall
+import XCTest
+
+@testable import TarwinSecurityHosted
+
+/// Section 31 on the hosted machine: the kernel generator is seeded by the
+/// machine's checked entropy, refuses restored state until a fresh sample,
+/// and seeds a process only through the exact copy-out boundary.
+final class HostedRandomTests: XCTestCase {
+  private func bootSeed(_ body: (UnsafeRawBufferPointer) -> Void) {
+    var seed = InlineArray<64, UInt8>(repeating: 0)
+    for index in 0..<64 { seed[index] = UInt8(truncatingIfNeeded: index * 11 + 7) }
+    withUnsafeBytes(of: &seed) { body($0) }
+  }
+
+  private func machineRandom(
+    machine: HostedMachine,
+    generation: RandomEpoch = .virtualMachine(low: 9, high: 10)
+  ) throws -> HostedKernelRandom {
+    var made: HostedKernelRandom?
+    bootSeed { seed in
+      _ = machine.run(cpu: 0) {
+        made = HostedKernelRandom(machine: machine, bootSeed: seed, generation: generation)
+      }
+    }
+    return try XCTUnwrap(made)
+  }
+
+  private func userMemory(
+    space: HostedAddressSpace, address: UInt, writable: Bool = true
+  ) throws -> UnsafeMutableRawPointer {
+    let page = space.pageBytes
+    let memory = UnsafeMutableRawPointer.allocate(byteCount: page, alignment: page)
+    memory.initializeMemory(as: UInt8.self, repeating: 0, count: page)
+    XCTAssertTrue(
+      space.map(address, host: memory, pageCount: 1, access: writable ? [.read, .write] : [.read]))
+    return memory
+  }
+
+  private func invoke(
+    _ context: HostedRandomCallContext, address: UInt64
+  ) -> CallResult {
+    var calls = RandomCalls(context: context)
+    let words = [address]
+    return words.withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.randomFill, words: $0)
+    }
+  }
+
+  func testRandomFillUsesMachineEntropyAndExactUserCopy() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let random = try machineRandom(machine: machine)
+    let space = HostedAddressSpace(machine: machine)
+    let address: UInt = 0x40000
+    let memory = try userMemory(space: space, address: address)
+    defer { memory.deallocate() }
+    let context = HostedRandomCallContext(random: random, machine: machine)
+
+    _ = machine.run(cpu: 0) {
+      XCTAssertTrue(machine.activate(space))
+      let first = invoke(context, address: UInt64(address))
+      XCTAssertEqual(first.status, 0)
+      XCTAssertEqual(first.first, 9)
+      XCTAssertEqual(first.second, 10)
+      let firstBytes = UnsafeRawBufferPointer(start: memory, count: 32)
+      let firstSeed = Array(firstBytes)
+      XCTAssertNotEqual(firstSeed, [UInt8](repeating: 0, count: 32))
+
+      memory.initializeMemory(as: UInt8.self, repeating: 0, count: space.pageBytes)
+      let second = invoke(context, address: UInt64(address))
+      XCTAssertEqual(second.status, 0)
+      XCTAssertNotEqual(Array(UnsafeRawBufferPointer(start: memory, count: 32)), firstSeed)
+
+      // A target without write permission is an exact copy failure: the
+      // caller receives an error, no epoch and no partial seed bytes.
+      memory.initializeMemory(as: UInt8.self, repeating: 0, count: space.pageBytes)
+      XCTAssertTrue(space.protect(address, pageCount: 1, access: [.read]))
+      XCTAssertNotEqual(invoke(context, address: UInt64(address)).status, 0)
+      XCTAssertEqual(Array(UnsafeRawBufferPointer(start: memory, count: 32)), [UInt8](repeating: 0, count: 32))
+    }
+  }
+
+  func testRestoredGenerationRefusesOutputUntilFreshReseed() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let random = try machineRandom(machine: machine)
+    let space = HostedAddressSpace(machine: machine)
+    let address: UInt = 0x50000
+    let memory = try userMemory(space: space, address: address)
+    defer { memory.deallocate() }
+    let context = HostedRandomCallContext(random: random, machine: machine)
+
+    _ = machine.run(cpu: 0) {
+      XCTAssertTrue(machine.activate(space))
+      XCTAssertEqual(invoke(context, address: UInt64(address)).status, 0)
+
+      random.noteMachineRestored(to: .virtualMachine(low: 0x51, high: 0x7a))
+      let refused = invoke(context, address: UInt64(address))
+      XCTAssertNotEqual(refused.status, 0)
+      XCTAssertEqual(refused.first, 0)
+      XCTAssertEqual(refused.second, 0)
+
+      XCTAssertEqual(random.reseed(), .reseeded)
+      let restored = invoke(context, address: UInt64(address))
+      XCTAssertEqual(restored.status, 0)
+      XCTAssertEqual(restored.first, 0x51)
+      XCTAssertEqual(restored.second, 0x7a)
+
+      random.noteGenerationLost()
+      XCTAssertNotEqual(invoke(context, address: UInt64(address)).status, 0)
+      XCTAssertEqual(random.reseed(), .generationUnavailable)
+    }
+  }
+
+  func testFreshSeedCostAtScaleIsLinearAndReseedIsBounded() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let random = try machineRandom(machine: machine)
+    var seed = InlineArray<32, UInt8>(repeating: 0)
+
+    func best(_ repetitions: Int, _ body: () -> Void) -> UInt64 {
+      var result = UInt64.max
+      for _ in 0..<repetitions {
+        let start = DispatchTime.now().uptimeNanoseconds
+        body()
+        result = min(result, DispatchTime.now().uptimeNanoseconds - start)
+      }
+      return result
+    }
+
+    _ = machine.run(cpu: 0) {
+      let one = withUnsafeMutableBytes(of: &seed) { bytes in
+        best(9) { XCTAssertNotNil(random.freshSeed(into: bytes)) }
+      }
+      let sixteen = withUnsafeMutableBytes(of: &seed) { bytes in
+        best(7) {
+          for _ in 0..<16 { XCTAssertNotNil(random.freshSeed(into: bytes)) }
+        }
+      }
+      XCTAssertLessThan(sixteen, one * 32 + 1_000_000)
+      let reseed = best(7) { XCTAssertEqual(random.reseed(), .reseeded) }
+      XCTAssertLessThan(reseed, 1_000_000)
+    }
+    withUnsafeMutableBytes(of: &seed) { volatileZeroBytes($0) }
+  }
+
+  func testEntropyStarvationIsTransientAndFailureIsLatched() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: 0)))
+    XCTAssertTrue(
+      machine.installEntropySource(HostedEntropySource(capacityWords: 4, refillTicksPerWord: 100)))
+    let random = try machineRandom(machine: machine)
+    XCTAssertEqual(machine.entropyWordCount, 4)
+
+    _ = machine.run(cpu: 0) {
+      XCTAssertEqual(random.reseed(), .starved)
+      machine.advanceCounter(by: 400)
+      XCTAssertEqual(random.reseed(), .reseeded)
+      XCTAssertFalse(random.entropySourceFailed)
+
+      machine.failEntropySource()
+      XCTAssertEqual(random.reseed(), .failed)
+      XCTAssertTrue(random.entropySourceFailed)
+      XCTAssertEqual(random.reseed(), .failed, "the failed source is not asked again as if transient")
+    }
+  }
+}

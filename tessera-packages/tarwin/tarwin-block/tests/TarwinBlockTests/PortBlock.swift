@@ -125,6 +125,72 @@ final class PortBlockTests: XCTestCase {
     XCTAssertEqual(ports.woken, 3)
   }
 
+  func testCompletedPortWorkLeavesSchedulingBeforeBufferRetirement() {
+    let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    a.initialize(repeating: PortSlot())
+    b.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: 4)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096 + 8192, alignment: 4096)
+    defer {
+      a.deinitialize()
+      a.deallocate()
+      b.deinitialize()
+      b.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+      memory.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
+    var q = PortBlockQueue(limits: limits(64), queueCount: 1, depth: 1, slots: slots)!
+    var ring = IoRingMapping(initializing: memory, count: 64, stride: 64)!.endpoint(
+      completion: false, producer: true)!
+    func write() -> BlockCommand {
+      BlockCommand(op: .write, lba: 8, blocks: 1, qos: .interactive, queue: 0)
+    }
+    let first = q.submit(write(), object: 9, key: 1, port: 7, ports: &ports)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertEqual(
+      q.publish(
+        queue: 0, payload: { _, _ in BlockPayload(list: 0x1000, vectors: 1) }, ring: &ring),
+      .ring(.transferred(notifyPeer: false)))
+    let firstReply = BlockCompletion(id: first, epoch: 1, queue: 0, status: .ok).record()
+    XCTAssertEqual(q.receive(queue: 0, record: firstReply), first)
+
+    // The first write is terminal but its buffers are not retired yet. It
+    // nevertheless no longer occupies the depth-one hardware lane and no
+    // longer orders this overlapping write behind it.
+    let second = q.submit(write(), object: 9, key: 2, port: 7, ports: &ports)
+    XCTAssertNotEqual(second, 0)
+    XCTAssertEqual(
+      q.publish(
+        queue: 0, payload: { _, _ in BlockPayload(list: 0x1000, vectors: 1) }, ring: &ring),
+      .ring(.transferred(notifyPeer: false)))
+
+    // A restart replays only the still-live second write. The terminal first
+    // write keeps its slot for buffer retirement and port completion without
+    // re-entering the driver.
+    q.stop()
+    XCTAssertTrue(q.recover(removed: false, drainOldBackend: { true }))
+    var replayed: UInt64 = 0
+    XCTAssertEqual(
+      q.publish(
+        queue: 0,
+        payload: { id, epoch in
+          replayed = id
+          XCTAssertEqual(epoch, 2)
+          return BlockPayload(list: 0x1000, vectors: 1)
+        }, ring: &ring), .ring(.transferred(notifyPeer: false)))
+    XCTAssertEqual(replayed, second)
+
+    XCTAssertTrue(q.release(id: first, at: 30, ports: &ports, retireBuffers: { _ in true }))
+    let packet = ports.a.take()!
+    XCTAssertEqual(packet.key, 1)
+    XCTAssertEqual(packet.result0, 512)
+    XCTAssertEqual(ports.retained, 1)
+  }
+
   func testPortCompletionsFeedAdaptiveBackgroundThrottle() {
     let portSlots = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 32)
     let otherSlots = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
