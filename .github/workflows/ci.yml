@@ -245,34 +245,41 @@ jobs:
           path: out/
           retention-days: 30
 
-  # One stable check name over the whole dynamic matrix. Branch protection
-  # cannot require `Linux <pkg> (<arch>)` legs — their names change with
-  # every package — so this gate is what a required check points at. It
-  # runs even when legs fail or are skipped (an empty matrix skips its
-  # whole job, which must read as pass, not failure) and goes red on any
-  # failure or cancellation anywhere in the run.
+  # One stable check name over the detection step and the whole dynamic
+  # matrix. Branch protection cannot require `Linux <pkg> (<arch>)` legs —
+  # their names change with every package — so this gate is what a required
+  # check points at. It runs even when legs fail or are skipped. An empty
+  # matrix skips its whole job and reads as pass, but detection itself must
+  # succeed: otherwise both matrices are skipped and a detection failure
+  # would otherwise masquerade as a green no-op run.
   ci:
     name: ci
-    needs: [linux, binaries-linux]
+    needs: [detect, linux, binaries-linux]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Aggregate the matrix verdicts
         env:
+          DETECT: ${{ needs.detect.result }}
           LINUX: ${{ needs.linux.result }}
           BINARIES_LINUX: ${{ needs.binaries-linux.result }}
         run: |
           set -u
           failed=0
+          echo "detect:$DETECT"
+          if [ "$DETECT" != success ]; then
+            failed=1
+          fi
           for leg in linux:$LINUX binaries-linux:$BINARIES_LINUX; do
             result=${leg##*:}
             echo "$leg"
             case "$result" in
-              failure|cancelled) failed=1 ;;
+              success|skipped) ;;
+              *) failed=1 ;;
             esac
           done
           if [ "$failed" -ne 0 ]; then
-            echo "a matrix leg failed or was cancelled" >&2
+            echo "detection or a matrix leg did not complete successfully" >&2
             exit 1
           fi
