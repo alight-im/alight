@@ -109,6 +109,21 @@ func executableInHostPath(_ name: String, path: String) -> String? {
   executableInSearchPath(name, path: path)
 }
 
+/// The machine-wide compile queue. `TARWIN_SWIFTQ` names the command or an
+/// executable path; without it the runner discovers `swiftq` on PATH. A host
+/// without the queue has missing harness evidence, never permission to run a
+/// compile outside the queue.
+func hostSwiftQCommand(environment: [String: String]) -> String? {
+  let path = environment["PATH"] ?? ""
+  guard let configured = environment["TARWIN_SWIFTQ"], !configured.isEmpty else {
+    return executableInSearchPath("swiftq", path: path)
+  }
+  if configured.contains("/") {
+    return FileManager.default.isExecutableFile(atPath: configured) ? configured : nil
+  }
+  return executableInSearchPath(configured, path: path)
+}
+
 private func decimalPrefix(in characters: some Collection<Character>) -> Int? {
   var value = 0
   var digits = false
@@ -216,10 +231,11 @@ private func writeHostReport(_ results: [HostEntryResult], to url: URL) throws {
   try text.write(to: url, atomically: true, encoding: .utf8)
 }
 
-private func runSwiftTest(
+func runSwiftTest(
   entry: HostSuiteEntry,
   package: String,
   output: URL,
+  swiftq: String,
   swift: String,
   nice: String,
   environment: [String: String]
@@ -242,7 +258,7 @@ private func runSwiftTest(
   let run = runControlledProcess(
     executable: nice,
     arguments: [
-      "-n", "10", swift, "test", "--package-path", package,
+      "-n", "10", swiftq, "run", swift, "test", "--package-path", package,
       "--filter", entry.filter, "-j", "2",
     ],
     environment: environment,
@@ -536,6 +552,7 @@ public func runHostSuites(_ args: [String]) -> Int32 {
     let environment = ProcessInfo.processInfo.environment
     let path = environment["PATH"] ?? ""
     let swift = executableInHostPath("swift", path: path)
+    let swiftq = hostSwiftQCommand(environment: environment)
     let nice = executableInHostPath("nice", path: path)
     var results: [HostEntryResult] = []
     for entry in entries {
@@ -551,6 +568,7 @@ public func runHostSuites(_ args: [String]) -> Int32 {
         package = URL(fileURLWithPath: root).appendingPathComponent(packagePath).path
         let manifest = URL(fileURLWithPath: package).appendingPathComponent("Package.swift").path
         if swift == nil { unavailable.append("missing-swift") }
+        if swiftq == nil { unavailable.append("missing-swiftq") }
         if !fileManager.fileExists(atPath: manifest) { unavailable.append("missing-package") }
       case .script(let scriptPath):
         script = URL(fileURLWithPath: root).appendingPathComponent(scriptPath).path
@@ -573,7 +591,7 @@ public func runHostSuites(_ args: [String]) -> Int32 {
         switch entry.execution {
         case .swiftTest:
           result = runSwiftTest(
-            entry: entry, package: package, output: outputURL, swift: swift!, nice: nice!,
+            entry: entry, package: package, output: outputURL, swiftq: swiftq!, swift: swift!, nice: nice!,
             environment: environment)
         case .script:
           result = runScript(
@@ -591,6 +609,7 @@ public func runHostSuites(_ args: [String]) -> Int32 {
       return 2
     }
     if swift == nil { print("not-verified\tall\tswift discovery") }
+    if swiftq == nil { print("not-verified\tall\tswiftq discovery") }
     if nice == nil { print("not-verified\tall\tnice discovery") }
     return results.allSatisfy { $0.status == .pass } ? 0 : 1
   }

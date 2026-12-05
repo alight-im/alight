@@ -11,6 +11,8 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
   case unreadable(String)
   case missingObject(String)
   case incompleteObject(String)
+  case foreignObject(String)
+  case nonRegularObject(String)
   case malformedEditionDirectory(String)
   case malformedManifest(String)
   case manifestSignature(String)
@@ -27,6 +29,8 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
     case .unreadable(let path): return "cannot read \(path)"
     case .missingObject(let path): return "missing publication object \(path)"
     case .incompleteObject(let path): return "incomplete publication object \(path)"
+    case .foreignObject(let path): return "foreign publication object \(path)"
+    case .nonRegularObject(let path): return "publication object is not a regular file \(path)"
     case .malformedEditionDirectory(let path): return "malformed edition directory \(path)"
     case .malformedManifest(let path): return "malformed train manifest \(path)"
     case .manifestSignature(let path): return "train manifest signature does not verify: \(path)"
@@ -409,6 +413,62 @@ private func rejectPartialObjects(_ root: URL) throws {
   }
 }
 
+private let editionPublicationObjects: Set<String> = [
+  "TRAIN-A.MAN", "TRAIN-A.SIG", "TRAIN-B.MAN", "TRAIN-B.SIG",
+  "IMAGE-A.TDL", "IMAGE-B.TDL",
+]
+
+private let rootPublicationObjects: Set<String> = editionPublicationObjects.union([
+  "BOOT-A.TIR", "BOOT-A.SIG", "BOOT-B.TIR", "BOOT-B.SIG",
+])
+
+private func regularPublicationFile(_ url: URL) -> Bool {
+  guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+  else { return false }
+  return values.isRegularFile == true && values.isSymbolicLink != true
+}
+
+private func publicationDirectoryNotLink(_ url: URL) -> Bool {
+  guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+  else { return false }
+  return values.isDirectory == true && values.isSymbolicLink != true
+}
+
+/// A publication is an exact namespace, not a directory that merely contains
+/// the objects validation reads. Foreign bytes must never reach a mirror as
+/// part of the train prefix, and a symlink or special file is never a train
+/// object even when reading it happens to produce bytes.
+private func validatePublicationNamespace(_ root: URL) throws {
+  guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
+    throw publicationError(.unreadable(root.path))
+  }
+  for name in names {
+    let url = root.appendingPathComponent(name)
+    if rootPublicationObjects.contains(name) {
+      guard regularPublicationFile(url) else { throw publicationError(.nonRegularObject(name)) }
+      continue
+    }
+    if name.hasPrefix("FROM-") {
+      guard digestFromHex(String(name.dropFirst(5))) != nil,
+        publicationDirectoryNotLink(url)
+      else { throw publicationError(.malformedEditionDirectory(name)) }
+      guard let editionNames = try? FileManager.default.contentsOfDirectory(atPath: url.path)
+      else { throw publicationError(.unreadable(name)) }
+      for editionName in editionNames {
+        let path = name + "/" + editionName
+        guard editionPublicationObjects.contains(editionName) else {
+          throw publicationError(.foreignObject(path))
+        }
+        guard regularPublicationFile(url.appendingPathComponent(editionName)) else {
+          throw publicationError(.nonRegularObject(path))
+        }
+      }
+      continue
+    }
+    throw publicationError(.foreignObject(name))
+  }
+}
+
 /// Validate a complete publication directory with an already composed train
 /// authority. This is the layout and metadata contract independent of how the
 /// cryptographic authority is constructed.
@@ -416,6 +476,7 @@ func validateTrainPublication(
   directory root: URL, authority: TrainPackageAuthority, securityFloor: UInt64 = 0
 ) throws -> TrainPublicationReport {
   try rejectPartialObjects(root)
+  try validatePublicationNamespace(root)
   let bootA = try checkBootSet(root, slot: .a, authority: authority)
   let bootB = try checkBootSet(root, slot: .b, authority: authority)
   guard bootA.claims.securityVersion >= securityFloor else {

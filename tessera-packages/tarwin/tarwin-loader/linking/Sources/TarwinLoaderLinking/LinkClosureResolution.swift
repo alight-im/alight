@@ -13,7 +13,10 @@ public struct LinkClosureImage {
   public let name: UnsafeRawBufferPointer
   public let exports: ImageExportIndex?
   /// The image's load bias in the process: where its first byte is mapped.
-  public let base: UInt64
+  /// A placement-first consumer (one that fixes every base before
+  /// resolving, as `ProcessImageMemoryInstaller.installLinkClosure` does)
+  /// overwrites it once the image's placement is drawn.
+  public var base: UInt64
 
   public init(
     validated: LinkValidatedImage, name: UnsafeRawBufferPointer,
@@ -58,7 +61,10 @@ public struct LinkClosureImportAddresses {
     self.starts = starts
   }
 
-  fileprivate func list(at image: Int) -> UnsafeMutableBufferPointer<UInt64> {
+  /// Image `image`'s slice of the flat word storage. The index must be one
+  /// of the closure the starts describe; resolution reproves the contract
+  /// before writing through it.
+  public func list(at image: Int) -> UnsafeMutableBufferPointer<UInt64> {
     let lower = Int(starts[image])
     let upper = Int(starts[image + 1])
     return UnsafeMutableBufferPointer(rebasing: words[lower..<upper])

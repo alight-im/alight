@@ -409,6 +409,54 @@ else
     echo "power embedded profile gates: not run on this host (nice is not on PATH)" >&2
 fi
 
+# The tree-wide freestanding compile gate compiles the whole kernel module
+# graph in dependency order for every target in one pass: the call table,
+# the architecture, memory, scheduling, object, IPC, syscall, security,
+# loader, hypervisor, panic, trace, device, block, network, GPU, power and
+# file-system modules, tarboot with its loader and signing halves and the
+# hypervisor call fixture, each as no-allocation Embedded Swift. Where the
+# kernel-profile gates above prove one package's hot boundary at a time,
+# this is the integration verdict that the modules still compile together
+# against the real upstream module interfaces of the tree they compose
+# with. Every compile inside it is one queued job, so the gate additionally
+# stands on the machine-local compile queue and nice rather than failing
+# the kernel property where the harness lacks them.
+if have nice && { have swiftq || [ -n "${TARWIN_SWIFTQ:-}" ]; }; then
+    run_embedded_script "$root/conformance/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+else
+    echo "freestanding compile gate: not run on this host (nice or the swiftq compile queue is not available)" >&2
+fi
+
+# The guest presentation encoder and shared-memory transport of the tvgpu
+# driver compile as no-allocation Embedded Swift objects for every kernel
+# target; the block scheduler and its completion-port binding compile
+# against the real IPC, device and block wire modules the same way. Both
+# are object-only compile evidence of driver code the booted guest
+# integrates, so each gates on all three embedded targets like the
+# kernel-profile gates above.
+run_embedded_script "$root/drivers/tvgpu/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-block/tests/BlockProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+
+# The native LibTessera embedded compile proves the library a native Tarwin
+# program links is no-allocation Embedded Swift on every kernel target:
+# every module of the library surface is specialised for the native image's
+# gate, compiled and linked with the one counter instruction its assembly
+# provides. Beside the compiler it needs clang, ld.lld, llvm-nm and
+# llvm-objdump for the counter object, and nice for the shared machine;
+# a host without them reports the gate as harness absence exactly as the
+# LibTessera target probe below does.
+libtessera_compile_tools=yes
+for tool in clang ld.lld llvm-nm llvm-objdump; do
+    if ! llvm_tool "$tool"; then
+        libtessera_compile_tools=
+    fi
+done
+if [ -n "$libtessera_compile_tools" ] && have nice; then
+    run_embedded_script "$root/libtessera/Tests/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+else
+    echo "LibTessera embedded compile: not run on this host (clang, ld.lld, llvm-nm, llvm-objdump or nice is not available)" >&2
+fi
+
 # The speculation-index and stack-protector gates inspect the compiled
 # security objects with the LLVM binutils: the first reads symbols and
 # disassembly through llvm-nm and llvm-objdump on PATH, the second links

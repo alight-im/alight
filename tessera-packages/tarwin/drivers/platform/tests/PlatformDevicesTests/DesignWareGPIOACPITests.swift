@@ -1,5 +1,6 @@
 @testable import PlatformDevices
 import DesignWareGPIO
+import PlatformGPIO
 import XCTest
 
 /// ACPI `_DSD` port descriptions become the same line map as a device tree.

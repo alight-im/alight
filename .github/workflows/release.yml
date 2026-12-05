@@ -50,8 +50,11 @@ name: Release
 # - the release job aggregates every dependency's explicit result even when
 #   a leg fails or is skipped: validation must succeed, a platform matrix may
 #   skip only when it planned no binaries, and publication never runs after a
-#   failed or cancelled leg or after the run itself is cancelled. The release
-#   carries a checksums.txt so downloads can be verified;
+#   failed or cancelled leg or after the run itself is cancelled. That
+#   verdict gate and the exact artifact-set validation are scripts the
+#   automation regression suite exercises against fixtures rather than shell
+#   embedded in this workflow, which only a parse check could ever cover. The
+#   release carries a checksums.txt so downloads can be verified;
 # - after publication the asset set is reconciled to exactly what the plan
 #   promised (stale assets from a superseded attempt are deleted) and every
 #   published asset is downloaded back and compared byte-for-byte with the
@@ -369,6 +372,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # Checkout crosses the network before any release evidence can run.
+      # Retry a failed action once after a short backoff, as ci.yml does: a
+      # transient outage must not red-mark a release whose code never even
+      # reached the runner, while a genuine outage fails the retry too. The
+      # checkout comes first because the verdict gate and artifact-set
+      # validation are scripts in the checkout: extracting them from the
+      # workflow puts them under the automation regression suite instead of
+      # leaving publication logic that only a parse check ever exercised.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - name: Gate the dependency verdicts
         env:
           PLAN: ${{ needs.plan.result }}
@@ -379,56 +397,7 @@ jobs:
           LINUX: ${{ needs.build-linux.result }}
           LINUX_MATRIX: ${{ needs.plan.outputs.linux }}
         run: |
-          set -u
-          failed=0
-
-          require_success() {
-            name=$1
-            result=$2
-            echo "$name:$result"
-            if [ "$result" != success ]; then
-              failed=1
-            fi
-          }
-
-          check_matrix_leg() {
-            name=$1
-            result=$2
-            matrix=$3
-            echo "$name:$result"
-            case "$result" in
-              success) ;;
-              skipped)
-                if [ "$matrix" != '[]' ]; then
-                  echo "$name was skipped despite a non-empty matrix" >&2
-                  failed=1
-                fi
-                ;;
-              *) failed=1 ;;
-            esac
-          }
-
-          require_success plan "$PLAN"
-          require_success validate-linux "$VALIDATE_LINUX"
-          require_success validate-macos "$VALIDATE_MACOS"
-          check_matrix_leg build-macos "$MACOS" "$MACOS_MATRIX"
-          check_matrix_leg build-linux "$LINUX" "$LINUX_MATRIX"
-
-          if [ "$failed" -ne 0 ]; then
-            echo "release dependencies did not complete successfully; refusing publication" >&2
-            exit 1
-          fi
-      # Checkout crosses the network before any release evidence can run.
-      # Retry a failed action once after a short backoff, as ci.yml does: a
-      # transient outage must not red-mark a release whose code never even
-      # reached the runner, while a genuine outage fails the retry too.
-      - id: checkout-first
-        uses: actions/checkout@v7
-        continue-on-error: true
-      - if: steps.checkout-first.outcome == 'failure'
-        run: sleep 15
-      - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+          bash .github/scripts/gate_release_results.sh
       # A dropped artifact download is environmental, not evidence against
       # the binaries. Clear any partial extraction before the retry so the
       # exact artifact-set check below never mixes two incomplete attempts.
@@ -453,42 +422,8 @@ jobs:
         env:
           EXPECTED_ARTIFACTS: ${{ needs.plan.outputs.artifacts }}
         run: |
-          set -euo pipefail
-          expected_count=$(jq 'length' <<<"$EXPECTED_ARTIFACTS")
-          [ "$expected_count" -gt 0 ] || {
-            echo "the release plan promised no binaries" >&2; exit 1; }
-          missing=0
-          while IFS= read -r artifact; do
-            if [ ! -f "dist/$artifact" ]; then
-              echo "missing planned artifact dist/$artifact" >&2
-              missing=1
-            fi
-          done < <(jq -r '.[]' <<<"$EXPECTED_ARTIFACTS")
-          actual=$(cd dist && for f in *; do printf '%s\n' "$f"; done | sort)
-          actual_count=$(printf '%s\n' "$actual" | sed '/^$/d' | wc -l | tr -d ' ')
-          if [ "$actual_count" -ne "$expected_count" ]; then
-            echo "artifact count $actual_count does not match planned count $expected_count" >&2
-            echo "planned artifacts:" >&2
-            jq -r '.[]' <<<"$EXPECTED_ARTIFACTS" | sort >&2
-            echo "downloaded artifacts:" >&2
-            printf '%s\n' "$actual" >&2
-            exit 1
-          fi
-          [ "$missing" -eq 0 ] || exit 1
-          # The artifact round-trip does not preserve executable bits.
-          find dist -maxdepth 1 -type f -exec chmod +x {} +
-          for f in dist/*; do
-            case "$f" in
-              *-macos-arm64) platform=macos-arm64 ;;
-              *-linux-x86_64) platform=linux-x86_64 ;;
-              *-linux-aarch64) platform=linux-aarch64 ;;
-              *) echo "$f: artifact name carries no known platform" >&2
-                 exit 1 ;;
-            esac
-            bash .github/scripts/validate_binary.sh "$f" "$platform"
-          done
-          (cd dist && sha256sum ./* > checksums.txt)
-          cat dist/checksums.txt
+          bash .github/scripts/check_release_artifacts.sh \
+            dist "$EXPECTED_ARTIFACTS"
       - id: notes
         name: Prepare the stored release notes
         env:

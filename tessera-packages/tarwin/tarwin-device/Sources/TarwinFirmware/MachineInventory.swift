@@ -279,6 +279,20 @@ public struct MachinePciRouting: Equatable, Sendable {
   }
 }
 
+/// What one PCI host bridge's firmware says about DMA translation in front
+/// of its requesters. `unspecified` is the historical ACPI composition case:
+/// another firmware table owns coverage and this value neither groups nor
+/// refuses anything. `none` is affirmative device-tree evidence that the
+/// host has no translation unit, so no function behind it may receive a
+/// slot. `map` is the host's validated scalar `iommu-map`; covered
+/// requesters arriving under one stream identifier are inseparable, and a
+/// requester the map does not translate has no DMA coverage.
+public enum MachinePciIommu: Equatable, Sendable {
+  case unspecified
+  case none
+  case map(FirmwareIommuNexus)
+}
+
 /// One PCI host bridge: an ECAM segment window and what firmware says of it.
 public struct MachinePciHost: Equatable, Sendable {
   public var segment: UInt16
@@ -293,10 +307,13 @@ public struct MachinePciHost: Equatable, Sendable {
   public var windows: [MachinePciWindow]
   /// Requester pairs the IOMMU owner cannot tell apart.
   public var aliases: [PciRequesterAlias]
+  /// Translation evidence firmware gives for the host's requesters.
+  public var iommu: MachinePciIommu
 
   public init(
     segment: UInt16, firstBus: UInt8, lastBus: UInt8, firmware: UInt64? = nil,
-    windows: [MachinePciWindow] = [], aliases: [PciRequesterAlias] = []
+    windows: [MachinePciWindow] = [], aliases: [PciRequesterAlias] = [],
+    iommu: MachinePciIommu = .unspecified
   ) {
     self.segment = segment
     self.firstBus = firstBus
@@ -304,6 +321,7 @@ public struct MachinePciHost: Equatable, Sendable {
     self.firmware = firmware
     self.windows = windows
     self.aliases = aliases
+    self.iommu = iommu
   }
 }
 
@@ -335,6 +353,165 @@ extension MachinePciHost {
     self.init(
       segment: root.segment, firstBus: root.bus, lastBus: lastBus,
       firmware: device.node.firmwareLocation, windows: windows, aliases: aliases)
+  }
+}
+
+/// Stream identifiers name isolation only inside one translation unit. Two
+/// units may use the same numeric identifier without making their requesters
+/// able to reach one another.
+private struct MachinePciStreamKey: Hashable, Sendable {
+  let controllerNode: UInt64
+  let streamId: UInt32
+}
+
+private func pciHostCell<S: ByteSource>(_ source: S, at: UInt64) -> UInt32 {
+  var value: UInt32 = 0
+  for index in 0..<UInt64(4) {
+    value = value << 8 | UInt32(source.byteAt(at + index))
+  }
+  return value
+}
+
+private func pciHostNumber<S: ByteSource>(_ source: S, at: UInt64, cells: UInt32) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<UInt64(cells) {
+    value = value << 32 | UInt64(pciHostCell(source, at: at + index * 4))
+  }
+  return value
+}
+
+private func pciHostCompatible<S: ByteSource>(_ source: S, strings: FdtBytes) -> Bool {
+  let wanted = Array("pci-host-ecam-generic".utf8)
+  var start: UInt64 = 0
+  while start < strings.length {
+    var end = start
+    while end < strings.length, source.byteAt(strings.at + end) != 0 { end += 1 }
+    if end - start == wanted.count {
+      var same = true
+      for index in 0..<UInt64(wanted.count) {
+        if source.byteAt(strings.at + start + index) != wanted[Int(index)] { same = false }
+      }
+      if same { return true }
+    }
+    start = end + 1
+  }
+  return false
+}
+
+extension MachinePciHost {
+  /// A validated generic ECAM host bridge of a flattened device tree. The
+  /// accepted shape is the PCI binding's `device_type = "pci"`,
+  /// `pci-host-ecam-generic` compatible, three child address cells, two size
+  /// cells, an optional exact two-cell `bus-range` (the binding's absent
+  /// form means buses zero through 255), an optional `linux,pci-domain`
+  /// segment and non-empty well-formed memory rows of `ranges`. Rows for I/O
+  /// space are validated but are not memory windows. A malformed tree, a
+  /// host with no memory window, overlapping memory rows, a translating row
+  /// whose parent address lies below its bus address, or an `iommu-map` the
+  /// resolver cannot produce yields nil rather than enumerating functions
+  /// whose resources or DMA coverage would be guessed. When the host carries
+  /// no `iommu-map`, its evidence is `.none`: the device tree has affirmed
+  /// no translation unit in front of its requesters.
+  public init?<S: ByteSource>(
+    deviceTree node: FirmwarePlatformNode, source: S, iommus: FirmwareIommuSet
+  ) {
+    guard node.isPciBus, pciHostCompatible(source, strings: node.compatible),
+      node.addressCells == 3, node.sizeCells == 2,
+      (1...2).contains(node.parentAddressCells)
+    else { return nil }
+    var firstBus: UInt32 = 0
+    var lastBus: UInt32 = 255
+    if let busRange = node.pciBusRange {
+      guard busRange.length == 8 else { return nil }
+      firstBus = pciHostCell(source, at: busRange.at)
+      lastBus = pciHostCell(source, at: busRange.at + 4)
+    }
+    guard firstBus <= lastBus, lastBus <= 255 else { return nil }
+    var segment: UInt16 = 0
+    if let domain = node.pciDomain {
+      guard domain <= UInt32(UInt16.max) else { return nil }
+      segment = UInt16(domain)
+    }
+    guard let rows = node.busRanges else { return nil }
+    self.init(
+      deviceTreeRows: rows, source: source, node: node, segment: segment,
+      firstBus: firstBus, lastBus: lastBus, iommus: iommus)
+  }
+
+  private init?<S: ByteSource>(
+    deviceTreeRows rows: FdtBytes, source: S, node: FirmwarePlatformNode,
+    segment: UInt16, firstBus: UInt32, lastBus: UInt32, iommus: FirmwareIommuSet
+  ) {
+    let parentCells = UInt64(node.parentAddressCells)
+    let stride = 4 * (3 + parentCells + 2)
+    guard rows.length != 0, rows.length % stride == 0, rows.length / stride <= 64
+    else { return nil }
+    var windows: [(base: UInt64, length: UInt64, translation: UInt64, parentBase: UInt64)] = []
+    var offset: UInt64 = 0
+    while offset < rows.length {
+      let at = rows.at + offset
+      let flags = pciHostCell(source, at: at)
+      // PCI address-cell flags are n/p/t in bits 31...29 and the space code
+      // in bits 25...24. Bus/device/function/register bits name no memory
+      // window and reject the row rather than being ignored.
+      guard flags & ~UInt32(0xe300_0000) == 0 else { return nil }
+      let space = (flags >> 24) & 3
+      if space == 2 || space == 3 {
+        let busBase = UInt64(pciHostCell(source, at: at + 4)) << 32
+          | UInt64(pciHostCell(source, at: at + 8))
+        let parentAt = at + 12
+        let parentBase = pciHostNumber(source, at: parentAt, cells: node.parentAddressCells)
+        let lengthAt = parentAt + 4 * parentCells
+        let length = pciHostNumber(source, at: lengthAt, cells: 2)
+        let bus = DeviceRange(base: busBase, length: length)
+        guard bus.valid(), parentBase >= busBase else { return nil }
+        let translation = parentBase - busBase
+        let parent = DeviceRange(base: parentBase, length: length)
+        guard parent.valid() else { return nil }
+        if node.parentAddressCells == 1 {
+          guard DeviceRange(base: 0, length: 1 << 32).contains(parent) else { return nil }
+        }
+        windows.append((base: busBase, length: length, translation: translation, parentBase: parentBase))
+      }
+      offset += stride
+    }
+    guard !windows.isEmpty else { return nil }
+    windows.sort { $0.base != $1.base ? $0.base < $1.base : $0.length < $1.length }
+    if windows.count > 1 {
+      for index in 1..<windows.count {
+        let before = windows[index - 1]
+        let row = windows[index]
+        // Memory rows describe one bus-address space for this inventory;
+        // overlapping rows make the translation of one BAR ambiguous.
+        guard row.base - before.base >= before.length else { return nil }
+      }
+      let parents = windows.sorted {
+        $0.parentBase != $1.parentBase ? $0.parentBase < $1.parentBase : $0.length < $1.length
+      }
+      for index in 1..<parents.count {
+        let before = parents[index - 1]
+        let row = parents[index]
+        // Distinct bus rows which land in one parent range alias the same
+        // machine memory; enumeration cannot tell which translation a
+        // physical aperture came from.
+        guard row.parentBase - before.parentBase >= before.length else { return nil }
+      }
+    }
+    let iommu: MachinePciIommu
+    if node.iommuMap == nil {
+      iommu = .none
+    } else if let nexus = iommus.nexus(forNode: node.node) {
+      iommu = .map(nexus)
+    } else {
+      return nil
+    }
+    self.init(
+      segment: segment, firstBus: UInt8(firstBus), lastBus: UInt8(lastBus),
+      firmware: node.node,
+      windows: windows.map {
+        MachinePciWindow(bus: DeviceRange(base: $0.base, length: $0.length), translation: $0.translation)
+      },
+      iommu: iommu)
   }
 }
 
@@ -477,6 +654,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var functionHost: [Int] = []
   var functionParent: [Int] = []
   var functionGroup: [Int] = []
+  var functionIommuCovered: [Bool] = []
   var functionAt: [UInt64: Int] = [:]
   func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
     -> UInt64
@@ -516,7 +694,31 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     for function in found {
       evidence.append(probePciFunction(function, segment: host.segment, access: &access))
     }
-    let groups = pciIsolationGroups(evidence, aliases: host.aliases.map { ($0.first, $0.second) })
+    var aliasPairs = host.aliases.map { ($0.first, $0.second) }
+    var directCoverage = [Bool](repeating: true, count: evidence.count)
+    if case .none = host.iommu {
+      directCoverage = [Bool](repeating: false, count: evidence.count)
+    } else if case .map(let nexus) = host.iommu {
+      var firstStreamRequester: [MachinePciStreamKey: Int] = [:]
+      for (index, item) in evidence.enumerated() {
+        switch nexus.translation(for: UInt32(item.requester)) {
+        case .stream(_, let controllerNode, let streamId):
+          let key = MachinePciStreamKey(controllerNode: controllerNode, streamId: streamId)
+          if let first = firstStreamRequester[key] {
+            aliasPairs.append((evidence[first].requester, item.requester))
+          } else {
+            firstStreamRequester[key] = index
+          }
+        case .untranslated, .malformed:
+          directCoverage[index] = false
+        }
+      }
+    }
+    let groups = pciIsolationGroups(evidence, aliases: aliasPairs)
+    var groupCoverage = [Bool](repeating: true, count: evidence.count)
+    for index in evidence.indices where !directCoverage[index] {
+      groupCoverage[groups[index]] = false
+    }
     for (index, item) in evidence.enumerated() {
       functionAt[
         functionKey(
@@ -526,6 +728,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       functionHost.append(hostIndex)
       functionParent.append(item.function.parent >= 0 ? base + item.function.parent : -1)
       functionGroup.append(base + groups[index])
+      functionIommuCovered.append(groupCoverage[groups[index]])
     }
   }
 
@@ -706,7 +909,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
         identity: UInt64(evidence.subsystem) << 32 | UInt64(evidence.function.identity),
         deviceClass: evidence.function.classRevision >> 8,
         revision: UInt8(evidence.function.classRevision & 0xff),
-        group: groupPci | UInt64(leader.segment) << 16 | UInt64(leader.requester),
+        group: functionIommuCovered[index]
+          ? groupPci | UInt64(leader.segment) << 16 | UInt64(leader.requester) : nil,
         apertures: apertures, interrupts: interrupts, powerStates: powerStates,
         wakeCapable: wake))
   }

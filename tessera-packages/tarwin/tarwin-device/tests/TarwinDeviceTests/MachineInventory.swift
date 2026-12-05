@@ -385,6 +385,151 @@ final class MachineInventoryTests: XCTestCase {
     SimFunction(device: device, classCode: 0x020000).express(0)
   }
 
+  /// One validated device-tree PCI host and the immutable tree it came from.
+  /// Keeping the blob alive mirrors enumeration, whose evidence points into
+  /// the boot tree rather than copying it.
+  private func deviceTreeHost(
+    iommuRows: [UInt8]? = interruptCellsBE(0, 31, 0x8000, 0x1_0000),
+    ranges: [UInt8] = interruptCellsBE(
+      0x0200_0000, 0, 0x1000_0000, 0, 0x1000_0000, 0, 0x2eff_0000),
+    domain: UInt32? = nil, firstBus: UInt32 = 0, lastBus: UInt32 = 255,
+    secondUnit: Bool = false
+  ) throws -> (blob: InterruptBlob, host: MachinePciHost) {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("iommu@fd800000")
+    tree.prop("compatible", Array("arm,smmu-v3\0".utf8))
+    tree.prop("phandle", interruptCellsBE(31))
+    tree.prop("#iommu-cells", interruptCellsBE(1))
+    tree.end()
+    if secondUnit {
+      tree.begin("iommu@fd810000")
+      tree.prop("compatible", Array("arm,smmu-v3\0".utf8))
+      tree.prop("phandle", interruptCellsBE(32))
+      tree.prop("#iommu-cells", interruptCellsBE(1))
+      tree.end()
+    }
+    tree.begin("pcie@10000000")
+    tree.prop("compatible", Array("pci-host-ecam-generic\0".utf8))
+    tree.prop("device_type", Array("pci\0".utf8))
+    tree.prop("#address-cells", interruptCellsBE(3))
+    tree.prop("#size-cells", interruptCellsBE(2))
+    tree.prop("bus-range", interruptCellsBE(firstBus, lastBus))
+    if let domain { tree.prop("linux,pci-domain", interruptCellsBE(domain)) }
+    tree.prop("ranges", ranges)
+    if let iommuRows { tree.prop("iommu-map", iommuRows) }
+    tree.end()
+    tree.end()
+    let blob = tree.blob()
+    let nodes = try XCTUnwrap(firmwarePlatformNodes(blob))
+    let iommus = try XCTUnwrap(FirmwareIommuSet(blob))
+    let node = try XCTUnwrap(nodes.first { $0.isPciBus })
+    let host = try XCTUnwrap(MachinePciHost(deviceTree: node, source: blob, iommus: iommus))
+    return (blob, host)
+  }
+
+  func testDeviceTreePciHostCarriesSegmentBusesWindowsAndIommuEvidence() throws {
+    let ranges = interruptCellsBE(
+      0x0100_0000, 0, 0, 0, 0, 0, 0x1000)
+      + interruptCellsBE(0x0200_0000, 0, 0x1000_0000, 0, 0x4000_0000, 0, 0x2000_0000)
+    let (blob, host) = try deviceTreeHost(
+      ranges: ranges, domain: 3, firstBus: 1, lastBus: 0x3f)
+    _ = blob
+    XCTAssertEqual(host.segment, 3)
+    XCTAssertEqual(host.firstBus, 1)
+    XCTAssertEqual(host.lastBus, 0x3f)
+    XCTAssertEqual(host.windows.count, 1)
+    XCTAssertEqual(host.windows.first?.bus, DeviceRange(base: 0x1000_0000, length: 0x2000_0000))
+    XCTAssertEqual(host.windows.first?.translation, 0x3000_0000)
+    guard case .map(let nexus) = host.iommu else { return XCTFail("host lost its iommu-map") }
+    XCTAssertEqual(
+      nexus.translation(for: 0x10),
+      .stream(phandle: 31, controllerNode: nexus.rows.first?.controllerNode ?? 0, streamId: 0x8010))
+  }
+
+  func testDeviceTreeHostWithoutIommuMapStatesNoCoverage() throws {
+    let (_, host) = try deviceTreeHost(iommuRows: nil)
+    XCTAssertEqual(host.iommu, .none)
+  }
+
+  /// Two requesters firmware deliberately delivers as one stream cannot be
+  /// isolated from each other, however their ACS evidence looks. A requester
+  /// the map does not cover cannot have a slot at all.
+  func testDeviceTreeIommuStreamsJoinGroupsAndUncoveredRequestersFailClosed() throws {
+    let rows = interruptCellsBE(0, 31, 0x8000, 0x10)
+      + interruptCellsBE(0x10, 31, 0x8000, 0x10)
+    let (_, host) = try deviceTreeHost(iommuRows: rows)
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    sim.add(endpoint(), bus: 0, device: 2)
+    sim.add(endpoint(), bus: 0, device: 4)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let distinct = try XCTUnwrap(inventory.device(pci(0, 1)))
+    let shared = try XCTUnwrap(inventory.device(pci(0, 2)))
+    let uncovered = try XCTUnwrap(inventory.device(pci(0, 4)))
+    XCTAssertNotNil(first.group)
+    XCTAssertEqual(first.group, shared.group)
+    XCTAssertNotEqual(first.group, distinct.group)
+    XCTAssertNotNil(distinct.group)
+    XCTAssertNil(uncovered.group)
+  }
+
+  /// A stream number is scoped to its translation unit: identical numbers
+  /// produced by two units are distinct isolation identities, never aliases.
+  func testSameStreamNumberAtDifferentUnitsDoesNotJoinGroups() throws {
+    let rows = interruptCellsBE(0, 31, 0x8000, 1)
+      + interruptCellsBE(8, 32, 0x8000, 1)
+    let (_, host) = try deviceTreeHost(iommuRows: rows, secondUnit: true)
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let second = try XCTUnwrap(inventory.device(pci(0, 1)))
+    XCTAssertNotNil(first.group)
+    XCTAssertNotNil(second.group)
+    XCTAssertNotEqual(first.group, second.group)
+  }
+
+  /// Hardware grouping and firmware coverage are inseparable too: if one
+  /// function of a multi-function device is outside the iommu-map, the whole
+  /// hardware group is uncovered rather than the covered half receiving a
+  /// slot it could use to reach the uncovered function's traffic.
+  func testOneUncoveredMemberUncoversItsWholeInseparableGroup() throws {
+    let rows = interruptCellsBE(0, 31, 0x8000, 1)
+    let (_, host) = try deviceTreeHost(iommuRows: rows)
+    var sim = SimMachine()
+    sim.add(endpoint().multifunction, bus: 0, device: 0, function: 0)
+    sim.add(endpoint(), bus: 0, device: 0, function: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 0))).group)
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 1))).group)
+  }
+
+  func testMalformedDeviceTreeIommuMapRefusesEveryFunctionBehindTheHost() throws {
+    // Twelve bytes are not a whole four-cell iommu-map row.
+    let (_, host) = try deviceTreeHost(iommuRows: interruptCellsBE(0, 31, 0x8000))
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
+  }
+
+  func testHostWithNoTranslationUnitRefusesEveryFunctionBehindIt() throws {
+    let (_, host) = try deviceTreeHost(iommuRows: nil)
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
+  }
+
   func testGroupsFollowIsolationEvidence() throws {
     var sim = SimMachine()
     // Two endpoints behind ports that enforce ACS: each alone.
@@ -878,9 +1023,14 @@ final class MachineInventoryTests: XCTestCase {
             memory: [DeviceRange(base: 0x1_0000_0000 + UInt64(index) << 12, length: 0x1000)],
             interrupts: [wire(1000 + index)]))
       }
+      // The host is device-tree shaped too, so the scale number includes one
+      // stream translation for every probed function, not only ACPI routing.
+      var bridge = try deviceTreeHost(
+        ranges: interruptCellsBE(0x0300_0000, 0x10, 0, 0x10, 0, 0x20, 0)).host
+      bridge.firmware = 1
       let start = Self.nanoseconds()
       let inventory = try enumerateMachine(
-        firmware: firmware, hosts: [host(1)], routing: [1: routing], access: &sim, stableIdentity: identities())
+        firmware: firmware, hosts: [bridge], routing: [1: routing], access: &sim, stableIdentity: identities())
       let elapsed = Self.nanoseconds() - start
       XCTAssertEqual(inventory.devices.count, Int(ports) * 6 + 1)
       XCTAssertTrue(inventory.withheld.isEmpty)

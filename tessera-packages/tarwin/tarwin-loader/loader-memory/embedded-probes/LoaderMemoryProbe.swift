@@ -406,5 +406,31 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   default: break
   }
   if installer.finishLoad(context: .processMainThread) { completed += 1 }
+
+  // The batch closure composition: placement ahead of install, one atomic
+  // resolution and the ordered installs with their rollback.
+  let closureImages = probeBuffer(LinkClosureImage.self, 0x3b000, count: 1)
+  let closureSlots = UnsafeBufferPointer(start: UnsafePointer<Int>(bitPattern: 0x3c000), count: 1)
+  let closureOrder = UnsafeBufferPointer(
+    start: UnsafePointer<LoaderImageLoadStep>(bitPattern: 0x3d000), count: 1)
+  let closureWords = probeBuffer(UInt64.self, 0x3e000, count: 1)
+  let closureStarts = UnsafeBufferPointer(start: UnsafePointer<UInt64>(bitPattern: 0x3f000), count: 2)
+  let closureHandles = probeBuffer(Optional<ImageModuleHandle>.self, 0x40000, count: 1)
+  let closureMarks = probeBuffer(UInt32.self, 0x41000, count: 1)
+  let closureInstalled = probeBuffer(Optional<ProcessImageInstalled>.self, 0x42000, count: 1)
+  let moduleRecords = probeBuffer(ImageModuleRecord.self, 0x43000, count: 1)
+  var modules = ImageModuleTable(records: moduleRecords)
+  if installer.placeOpen(0) { completed += 1 }
+  if installer.placement(of: 0) != nil { completed += 1 }
+  installer.unplaceOpen(0)
+  if case .installed = installer.installLinkClosure(
+    images: closureImages, slots: closureSlots, order: closureOrder,
+    addresses: LinkClosureImportAddresses(
+      words: closureWords, starts: closureStarts),
+    handles: closureHandles, orderMarks: closureMarks, modules: &modules,
+    installed: closureInstalled)
+  {
+    completed += 1
+  }
   return completed
 }

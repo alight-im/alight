@@ -22,6 +22,10 @@ media. It validates the complete layout rather than sampling it:
 - Every `FROM-<base root>` edition directory names the base root of the
   manifests it contains. Root editions are whole images from the empty volume.
 - Incomplete `*.partial` publication objects are rejected.
+- The publication namespace is exact: every entry is one of the train objects
+  the layout names or a well-formed `FROM-<base root>` edition directory, every
+  object is a regular file rather than a link or special file, and foreign or
+  nested publication entries are rejected before authentication.
 
 Validation reads each image object in one streaming pass and rereads only small
 metadata sectors; it does not hold a system image in memory.
@@ -76,10 +80,10 @@ or host separators, so extraction can never write outside its target
 directory; extraction refuses a directory that already exists.
 
 Packing hashes each object once and copies it once in streaming passes;
-verification checks the trailer and every object digest against the archive's
-bytes without holding an image in memory. `pack` refuses incomplete
-`*.partial` objects, non-regular publication entries and directories whose
-`TRAIN-A.MAN` is not one decodable train manifest.
+verification checks the trailer and every object digest in one sequential
+pass over the archive's bytes without holding an image in memory. `pack`
+refuses incomplete `*.partial` objects, non-regular publication entries and
+directories whose `TRAIN-A.MAN` is not one decodable train manifest.
 
 
 ## End-to-end archive authentication

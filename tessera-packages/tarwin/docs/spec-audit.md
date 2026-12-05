@@ -1,4 +1,135 @@
 # Tarwin specification audit
+Round 131, first increment, at 16850: fold the Tarwin-affecting landed
+changes of 16821 to 16850. They are 16821 (deep timer lanes and UTC timer
+queues gained interrupt-safe mutation-and-replan forms: each form masks
+interrupts before the mutation and restores the exact caller token only
+after mutation, republication and comparator programming have completed,
+including on refusal; UTC arming, rearming and cancellation compose
+projection publication and comparator replanning as one operation validated
+against the lane's live Boot registration, while remote-CPU mutation keeps
+the existing remote-kick evidence. The package row arrived behind the
+colliding TS-176 identifier and is recorded centrally as TS-177; sections
+15 and 17), 16822 (the recovery boot-set boot-chain probe wired into
+`platform-tests.sh`: tarboot's real SoC payload verifies, measures and
+enters a signed BOOT-RECOVERY set on QEMU's aarch64 or rv64 virt machine,
+then drives the recovery wire over serial through status, diagnostics,
+repair, restore, erase, reinstall and restart with device state read from
+emulator memory; missing swtpm, Python, ML-DSA-65 OpenSSL, Embedded Swift
+or sufficiently new rv64 SBI firmware is reported as host-tool absence;
+sections 6 and 34), 16823 (usb-video frame-based compressed formats:
+format and frame descriptor subtypes 0x10 and 0x11 are decoded with their
+word-shifted interval count and line size, the H.264, HEVC, VP8 and VP9
+GUIDs are recognized, a compressed frame is whole when it ends with content
+rather than by a fixed byte count or marker, and the simulated H.264 camera
+proves varying-length frames over isochronous and bulk transfers while
+camera-marked bad frames and malformed payload headers are dropped without
+losing following frames; section 19), 16826 (`PerfettoKernelEvidence`, the
+trace service's noncopyable composition of the single kernel log ring and
+every per-CPU kernel trace ring: one track allocator, exact CPU identities
+in track names, refusal of an empty or duplicate CPU set, round-robin
+one-record steps that skip empty rings, and a cursor that advances only
+after accepted progress while backpressure or invalid evidence stops at
+its source, recorded centrally as OB-114; section 28), 16829 (hosted
+endpoint addresses carry their four or sixteen bytes inline and datagram
+ancillary room is fixed inline storage, so receive, destination-evidence
+decoding, normalization and filtering allocate no per-datagram address or
+control storage; section 21), 16830 (the SMP scheduling probe gained an
+isolated-core scenario checking real dispatch events: two hardware threads
+of one core never execute threads of different jobs simultaneously, an
+equal-class foreign-job hold still receives whole-slice turns while
+conflicting work is runnable, and it receives the core once the
+conflicting thread blocks. Its landed validation was parse/typecheck
+evidence only because the x64 Embedded Swift standard library and `/dev/kvm`
+were absent on the validating macOS workspace; sections 12 and 25), 16831
+(USB4 USB3 tunnels:
+topology enumeration records each adapter's input and output HopID limits,
+protocol ends use HopID 8 while intermediate lane HopIDs are allocated
+distinctly for every tunnel crossing the link, both directions are
+programmed as enabled flow-controlled hop entries with protocol weight and
+credit rules, USB3 paths are established wherever a device router offers
+them without approval because they carry the machine's own controller
+traffic, PCIe keeps the locked/system-service approval and L0 training
+contract, and failure tears down rather than leaving a partial tunnel in
+force; section 19), 16832 (the x64 halt idle probe selects an Embedded
+Swift toolchain rather than assuming the host compiler: `EMBEDDED_SWIFTC`
+or `SWIFTC` names it, sibling clang and LLD can be overridden, a small
+freestanding compile refuses early with a toolchain diagnostic, and every
+compiler and linker invocation goes through `TARWIN_SWIFTQ` or `swiftq`,
+recorded centrally as PW-137; sections 26 and 34), 16833 (hosted scoped
+network-policy decision-journal conformance: first-match scoped rules,
+duplicate-grant refusal, exact ordered per-process decision records with
+socket-creation evidence, rule denial before socket creation, and fallback
+to missing client or server entitlement evidence where no rule matches;
+sections 21 and 34), 16837 (hosted user-ring trace conformance: per-thread
+rings publish without system calls, disabled and foreign-thread writes
+evaluate nothing, all five LibTessera operation shapes round-trip through
+the service drain, invalid shapes take no slot, full or impossible-tail
+drops preserve unread evidence, reused slots are canonical and independent
+per-processor rings fill in order; sections 28 and 34), 16840 (the
+LibTessera target probe answers Memory object calls: the kernel half
+carves a memory-object pool and process address space from the probe
+machine region, uses `MemorySyncCalls` over a probe memory context
+patterned on production, retires bindings at last-handle close and checks
+object and pool teardown, while the user half exercises creation, zero
+fill, cross-page reads and writes, range and rights refusals,
+kernel-address copy refusals, resizing with preservation, shared and
+copy-on-write slices, locking and read-only narrowing. ProbeUser compiles
+allocation-free for aarch64, but ProbeKernel hits the toolchain's strict
+coroutine-accessor allocation checker and end-to-end QEMU validation
+remains blocked by the pre-existing probe baseline process fault and
+foreign-package no-allocation debt; sections 13 and 31), 16842 (tvmm's
+virtio RTC reports machine truth rather than the host counter: KVM
+cross-timestamp host-TSC samples translate into the guest-visible
+first-vCPU TSC, monotonic reads and alarms stay in the machine kvmclock
+base without paying for counter translation, bounded translation noise is
+clamped so repeated counter results are nondecreasing, and reset,
+ordering, alarm time base and cost-split behavior are covered; section
+24), 16843 (translation revocation scans are bounded at both ends: one
+collection copies at most 32 exact target snapshots while examining at
+most 128 backing-chain nodes, scan-limited quanta resume at the first
+unexamined exact-chain node including hash-colliding nodes, and stale or
+refused cursors keep their established failure behavior so sparse write
+or execute fan-out cannot hold the serialized memory owner in one
+unbounded scan; section 13), 16844 (loader rollback closes instance
+ownership after a late TLS image-write refusal: the rollback that already
+consumed the process attachment and instance hold clears the open image's
+bound instance, so closing the still-open image cannot expose or end that
+instance a second time and unload leaves no cache or process residue;
+sections 7 and 13), 16846 (AES key wrap and unwrap and HKDF-SHA-256 admit
+only input intervals disjoint from their output, with end-touching
+intervals still valid, every overlap a write-nothing refusal and unwrap's
+authentication failure still erasing output used as a work area, recorded
+centrally as SE-079; sections 9 and 25), and 16848 (indirect KMetal
+compute dispatch validation: both KMetal forms are recorded, three
+execution-time threadgroup counts with a fixed positive group size or six
+words carrying grid and group size; argument bytes are never copied or
+trusted at encode time, but the live context, compute pipeline and exact
+4-byte-aligned 12- or 24-byte device-read range are validated either as
+buffer plus offset or as a GPU address inside one admitted buffer, and
+pipeline-aware commit and finish keep both pipeline and arguments memory
+alive until the device cannot still read them; section 22).
+
+Sequences 16825, 16827, 16828, 16835, 16838, 16839, 16841 and 16847 are
+KiOS work with no Tarwin implementation change in their landed paths.
+Sequence 16824 gates release automation, 16834 documents mirror CI caches,
+16845 makes release validation container-native, 16849 is mirror CI
+dependency validation and 16850 is shared logging infrastructure; none
+changes Tarwin implementation. Sequence 16836 is this audit's own previous
+landing and has no implementation change. Sequences from 16851 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: OB-114, PW-137 and
+SE-079 are copied from their package rows. The interrupt-safe deep timer
+decision arrived as TS-176 in `tarwin-time/decisions.md`, but central
+TS-176 already names the distinct UTC-migration decision because the
+package's TS numbering is divergent; it is therefore recorded centrally
+as TS-177. The package copy still uses the colliding TS-176 because that
+path is outside this request's owned paths. The tarwin-time TS numbering
+collision recorded in round 122 and distinct colliding identifiers AR-045,
+RC-014, SY-001 and SY-028 still require implementer renumbering.
+
 Round 130, first increment, at 16820: fold the Tarwin-affecting landed
 changes of 16800 to 16820. They are 16800 (the rv64 user-fault and
 wired-interrupt probes wired into both `platform-tests.sh` and the

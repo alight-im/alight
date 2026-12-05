@@ -15,12 +15,13 @@ swift run --package-path conformance tarwin-conformance --qemu-suites qemu-suite
 swift run --package-path conformance tarwin-conformance --train refs.tsv /absolute/archived-run dev.tsv /absolute/qemu-run
 ```
 
-The shell validators share one compile discipline: every Swift compile,
-SwiftPM build or test they start is submitted as `swiftq run …`, while QEMU,
-debuggers and already-built witness executables remain ordinary child
-processes. `swiftq` is found on `PATH`; `TARWIN_SWIFTQ` names another queue
-command. A validator without the queue has missing harness evidence and
-stops before compiling rather than bypassing the machine-wide limit.
+The host-suite runner and shell validators share one compile discipline:
+every Swift compile, SwiftPM build or test they start is submitted as
+`swiftq run …`, while QEMU, debuggers and already-built witness executables
+remain ordinary child processes. `swiftq` is found on `PATH`;
+`TARWIN_SWIFTQ` names another queue command or executable. A validator or
+host-suite entry without the queue has missing harness evidence and stops
+before compiling rather than bypassing the machine-wide limit.
 
 Use the train owner's inventory of **all** reference devices. Each non-comment row begins with eight tab-separated fields: `physical arch serial tarwin-build linux-build battery nested confidential`. Architectures: aarch64, x64, rv64. Append a ninth field, `vmx` or `svm`, for x64 only; an old x64 row with no identified backend cannot pass. Flags: yes/no from hardware discovery. Build identifiers name unique immutable builds; the Linux identifier must be the latest stable mainline configured per workload, not a distro version. The same serial must denote the same physical machine across reboots. Bind these identifiers to measured boot logs, approved reference inventory, compiler/options, workload versions and board configuration in the archived capture. The runner cannot authenticate a lab operator's claims.
 

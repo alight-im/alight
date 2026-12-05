@@ -3,6 +3,7 @@
 // `snps,nr-gpios`, as the device-tree binding spells them.
 
 import DesignWareGPIO
+import PlatformDevices
 
 private func designWareIntegerProperty(
   _ properties: [PlatformACPIProperty], _ key: StaticString
@@ -32,7 +33,7 @@ public func designWareGPIODescription(
     guard namespace.kind(of: child) == .device else { continue }
     let name = String(child.suffix(4))
     var present = true
-    let statusPath = amlJoin(child, "_STA")
+    let statusPath = child + "._STA"
     if namespace.kind(of: statusPath) != nil {
       guard case .success(.integer(let status)) = namespace.evaluate(statusPath) else {
         return .failure(.badPort(name, "status could not be evaluated"))
@@ -42,7 +43,7 @@ public func designWareGPIODescription(
     guard present else { continue }
 
     var properties: [PlatformACPIProperty] = []
-    let propertiesPath = amlJoin(child, "_DSD")
+    let propertiesPath = child + "._DSD"
     if namespace.kind(of: propertiesPath) != nil {
       guard case .success(let described) = namespace.evaluate(propertiesPath) else {
         return .failure(.badPort(name, "_DSD could not be evaluated"))

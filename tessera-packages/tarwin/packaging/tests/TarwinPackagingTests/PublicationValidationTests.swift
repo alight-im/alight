@@ -306,6 +306,46 @@ final class PublicationValidationTests: XCTestCase {
     }
   }
 
+  func testAForeignPublicationObjectIsRejected() throws {
+    let fixture = try preparePublication()
+    defer { remove(fixture.root) }
+    try write(fixture.root, "release-notes.txt", [1])
+    XCTAssertThrowsError(
+      try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainPublicationValidationError, .foreignObject("release-notes.txt"))
+    }
+  }
+
+  func testAForeignEditionObjectIsRejected() throws {
+    let fixture = try preparePublication()
+    defer { remove(fixture.root) }
+    let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
+    let edition = try XCTUnwrap(entries.first { $0.hasPrefix("FROM-") })
+    try write(fixture.root, edition + "/notes.txt", [1])
+    XCTAssertThrowsError(
+      try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainPublicationValidationError, .foreignObject(edition + "/notes.txt"))
+    }
+  }
+
+  func testAPublicationObjectMayNotBeADirectory() throws {
+    let fixture = try preparePublication()
+    defer { remove(fixture.root) }
+    let object = fixture.root.appendingPathComponent("BOOT-A.TIR")
+    try FileManager.default.removeItem(at: object)
+    try FileManager.default.createDirectory(at: object, withIntermediateDirectories: false)
+    XCTAssertThrowsError(
+      try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainPublicationValidationError, .nonRegularObject("BOOT-A.TIR"))
+    }
+  }
+
   func testADeltaEditionMustNameItsBaseRoot() throws {
     let fixture = try preparePublication()
     defer { remove(fixture.root) }

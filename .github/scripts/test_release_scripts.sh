@@ -355,6 +355,124 @@ EOF
 run_validation no-summary "missing summary rejected" 1
 expect_in "missing summary says so" "no test-count summary"
 
+echo "== gate_release_results.sh =="
+
+# The gate is the only thing standing between a failed, cancelled or
+# silently skipped upstream leg and a partial publication, because the
+# release job runs with `if: always()`. Each pin below exercises one
+# combination of job results and planned matrices.
+gate() {
+    env PLAN="$1" VALIDATE_LINUX="$2" VALIDATE_MACOS="$3" \
+        MACOS="$4" MACOS_MATRIX="$5" LINUX="$6" LINUX_MATRIX="$7" \
+        bash "$scripts/gate_release_results.sh"
+}
+
+check "all-green release passes the gate" 0 \
+    gate success success success success '["bin"]' success '["bin"]'
+expect_in "green gate says so" "completed as planned"
+
+check "empty matrices may skip both build legs" 0 \
+    gate success success success skipped '[]' skipped '[]'
+
+check "failed plan refuses publication" 1 \
+    gate failure success success success '["bin"]' success '["bin"]'
+expect_in "plan failure is the refusal reason" "plan:failure"
+
+check "failed validation refuses publication" 1 \
+    gate success failure success success '["bin"]' success '["bin"]'
+
+check "skipped validation refuses publication" 1 \
+    gate success skipped success success '["bin"]' success '["bin"]'
+
+check "skipped non-empty macOS matrix refuses publication" 1 \
+    gate success success success skipped '["bin"]' success '["bin"]'
+expect_in "inappropriate skip is named" "skipped despite a non-empty matrix"
+
+check "skipped non-empty Linux matrix refuses publication" 1 \
+    gate success success success success '["bin"]' skipped '["bin"]'
+
+check "cancelled build leg refuses publication" 1 \
+    gate success success success cancelled '["bin"]' success '["bin"]'
+
+check "failed Linux leg refuses publication" 1 \
+    gate success success success success '["bin"]' failure '["bin"]'
+
+check "empty-matrix skip on one side still requires the other" 1 \
+    gate success success success skipped '[]' failure '["bin"]'
+
+echo "== check_release_artifacts.sh =="
+
+# Fixture binaries reuse the validate_binary.sh fabricators above: the
+# artifact-set check must accept exactly the planned set and refuse missing,
+# extra, corrupt or unplanned content alike.
+artifact_dist="$work/artifact-dist"
+mkdir -p "$artifact_dist"
+macho_thin "$artifact_dist/tool-macos-arm64" "0c000001"
+elf "$artifact_dist/tool-linux-x86_64" "0200" "3e00"
+chmod -x "$artifact_dist/tool-linux-x86_64"
+pair_json='["tool-macos-arm64","tool-linux-x86_64"]'
+
+check "exact planned artifact set accepted" 0 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+if [ -f "$artifact_dist/checksums.txt" ] \
+    && grep -Fq 'tool-macos-arm64' "$artifact_dist/checksums.txt" \
+    && grep -Fq 'tool-linux-x86_64' "$artifact_dist/checksums.txt"; then
+    passes=$((passes + 1))
+    echo "ok   checksums.txt covers every artifact"
+else
+    failures=$((failures + 1))
+    echo "FAIL checksums.txt covers every artifact"
+fi
+if [ -x "$artifact_dist/tool-linux-x86_64" ]; then
+    passes=$((passes + 1))
+    echo "ok   executable bit restored after the artifact round-trip"
+else
+    failures=$((failures + 1))
+    echo "FAIL executable bit restored after the artifact round-trip"
+fi
+
+# The accepted fixture is now polluted by its own checksums.txt; rebuild a
+# clean dist for every refusal case so only the pinned defect is present.
+refuse_dist() {
+    rm -rf "$artifact_dist"
+    mkdir -p "$artifact_dist"
+    macho_thin "$artifact_dist/tool-macos-arm64" "0c000001"
+    elf "$artifact_dist/tool-linux-x86_64" "0200" "3e00"
+}
+
+refuse_dist
+rm "$artifact_dist/tool-linux-x86_64"
+check "missing planned artifact refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "missing artifact is named" "missing planned artifact"
+
+refuse_dist
+elf "$artifact_dist/extra-linux-aarch64" "0200" "b700"
+check "unplanned extra artifact refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "count mismatch is reported" "does not match planned count"
+
+refuse_dist
+printf 'not a binary' > "$artifact_dist/tool-linux-x86_64"
+check "corrupt artifact refused by content revalidation" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" "$pair_json"
+expect_in "corruption refusal names ELF" "not an ELF"
+
+refuse_dist
+check "empty plan refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" '[]'
+expect_in "empty plan says so" "promised no binaries"
+
+refuse_dist
+mv "$artifact_dist/tool-linux-x86_64" "$artifact_dist/tool-linux-armv7"
+check "artifact without a known platform suffix refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$artifact_dist" \
+    '["tool-macos-arm64","tool-linux-armv7"]'
+expect_in "unknown platform is named" "no known platform"
+
+check "missing dist directory refused" 1 \
+    bash "$scripts/check_release_artifacts.sh" "$work/no-such-dist" "$pair_json"
+
 echo "== verify_reproducible_build.sh input hardening =="
 
 # The reproducibility proof itself takes two full release builds, so the
@@ -787,6 +905,20 @@ regression_counts=$(awk '
 if [ "$regression_counts" != "1 1" ]; then
     structural_error "automation-test and plan do not each regression-test the automation"
 fi
+
+# The verdict gate and the exact artifact-set validation decide what may be
+# published, so they must be the regression-tested scripts rather than shell
+# embedded in the workflow, which only the parse check above could cover.
+grep -Fq 'bash .github/scripts/gate_release_results.sh' "$release_workflow" || \
+    structural_error "release job does not gate through gate_release_results.sh"
+grep -Fq 'bash .github/scripts/check_release_artifacts.sh' "$release_workflow" || \
+    structural_error "release job does not validate through check_release_artifacts.sh"
+for script in "$extracted_scripts"/script-*.sh; do
+    [ -e "$script" ] || continue
+    if grep -Fq 'require_success' "$script"; then
+        structural_error "$(basename "$script") reimplements the verdict gate inline"
+    fi
+done
 
 grep -Eq '^  workflow_dispatch:' "$release_workflow" || \
     structural_error "release.yml is not manually dispatched"

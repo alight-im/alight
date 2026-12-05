@@ -117,6 +117,12 @@ public struct RwOwnerState: Equatable, Sendable {
 /// earliest writer; with no writers every queued reader that fits in the
 /// reader-owner slots is made ready together. Waiter precedence is inherited
 /// by the owners that block it.
+///
+/// Acquisition is a thread-context operation, but timeout, cancellation and
+/// ownership evidence can be interrupt-driven. Where interrupt context can
+/// enter the same lock, use the `Interrupts` forms of every gate-protected
+/// operation; the unmasked forms are for callers that already hold outer
+/// interrupt exclusion.
 public struct KernelRwLock: ~Copyable {
   private let gate = KernelSpinLock(class: .rwLockState)
   private let state: PinnedCell<RwLockState>
@@ -509,23 +515,22 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
-  @_semantics("tarwin.context.any")
-  public borrowing func readLock(
-    thread: UInt64, context: UInt64, precedence: UInt32,
-    donate: (RwDonation) -> Void = { _ in }
-  ) -> RwAcquireResult {
-    guard valid(thread: thread, context: context) else { return .invalid }
-    #if TARWIN_LOCK_ORDER
-      let orderContext = LockOrderDebug.acquire(lockClass)
-      var releaseAcquisition = true
-    #endif
-    gate.lock()
-    defer {
-      gate.unlock()
-      #if TARWIN_LOCK_ORDER
-        if releaseAcquisition { LockOrderDebug.release(lockClass, context: orderContext) }
-      #endif
+  #if TARWIN_LOCK_ORDER
+    @_semantics("tarwin.context.any")
+    private static func keepsOrderAcquisition(_ result: RwAcquireResult) -> Bool {
+      switch result {
+      case .acquired, .queued: return true
+      case .full, .invalid: return false
+      }
     }
+  #endif
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func readLockCritical(
+    thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int,
+    donate: (RwDonation) -> Void
+  ) -> RwAcquireResult {
     if state.pointee.writerThread == thread || readerIndex(thread) != nil { return .invalid }
     if state.pointee.writerThread == 0 && !writerQueued() && state.pointee.readHead == -1,
       let slot = takeFreeReaderSlot()
@@ -533,19 +538,91 @@ public struct KernelRwLock: ~Copyable {
       activateReader(
         slot, thread: thread, context: context, precedence: precedence,
         inheritedContext: context, inheritedPrecedence: precedence)
-      #if TARWIN_LOCK_ORDER
-        releaseAcquisition = false
-      #endif
       return .acquired
     }
     let result = enqueue(.read, thread: thread, context: context, precedence: precedence)
     if case .queued(let ticket) = result {
       #if TARWIN_LOCK_ORDER
         waiters[ticket.slot].orderContext = orderContext
-        releaseAcquisition = false
       #endif
       donateToOwners(precedence: precedence, context: context, donate: donate)
     }
+    return result
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func writeLockCritical(
+    thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int,
+    donate: (RwDonation) -> Void
+  ) -> RwAcquireResult {
+    if state.pointee.writerThread == thread || readerIndex(thread) != nil { return .invalid }
+    if state.pointee.writerThread == 0 && state.pointee.activeReaders == 0 {
+      state.pointee.writerThread = thread
+      state.pointee.writerContext = context
+      state.pointee.writerPrecedence = precedence
+      state.pointee.writerInheritedContext = context
+      state.pointee.writerInheritedPrecedence = precedence
+      return .acquired
+    }
+    let result = enqueue(.write, thread: thread, context: context, precedence: precedence)
+    if case .queued(let ticket) = result {
+      #if TARWIN_LOCK_ORDER
+        waiters[ticket.slot].orderContext = orderContext
+      #endif
+      donateToOwners(precedence: precedence, context: context, donate: donate)
+    }
+    return result
+  }
+
+  @_semantics("tarwin.context.any")
+  public borrowing func readLock(
+    thread: UInt64, context: UInt64, precedence: UInt32,
+    donate: (RwDonation) -> Void = { _ in }
+  ) -> RwAcquireResult {
+    guard valid(thread: thread, context: context) else { return .invalid }
+    var orderContext = -1
+    #if TARWIN_LOCK_ORDER
+      orderContext = LockOrderDebug.acquire(lockClass)
+    #endif
+    gate.lock()
+    let result = readLockCritical(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: orderContext, donate: donate)
+    gate.unlock()
+    #if TARWIN_LOCK_ORDER
+      if !Self.keepsOrderAcquisition(result) {
+        LockOrderDebug.release(lockClass, context: orderContext)
+      }
+    #endif
+    return result
+  }
+
+  /// Interrupt-safe shared acquisition. The mask starts before the state
+  /// gate and ends only after it is released; owner activation, waiter
+  /// admission and donation publication keep `readLock`'s exact order inside
+  /// the masked section.
+  @_semantics("tarwin.context.any")
+  public borrowing func readLockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32,
+    donate: (RwDonation) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwAcquireResult {
+    guard valid(thread: thread, context: context) else { return .invalid }
+    var orderContext = -1
+    #if TARWIN_LOCK_ORDER
+      orderContext = LockOrderDebug.acquire(lockClass)
+    #endif
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let result = readLockCritical(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: orderContext, donate: donate)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    #if TARWIN_LOCK_ORDER
+      if !Self.keepsOrderAcquisition(result) {
+        LockOrderDebug.release(lockClass, context: orderContext)
+      }
+    #endif
     return result
   }
 
@@ -555,37 +632,47 @@ public struct KernelRwLock: ~Copyable {
     donate: (RwDonation) -> Void = { _ in }
   ) -> RwAcquireResult {
     guard valid(thread: thread, context: context) else { return .invalid }
+    var orderContext = -1
     #if TARWIN_LOCK_ORDER
-      let orderContext = LockOrderDebug.acquire(lockClass)
-      var releaseAcquisition = true
+      orderContext = LockOrderDebug.acquire(lockClass)
     #endif
     gate.lock()
-    defer {
-      gate.unlock()
-      #if TARWIN_LOCK_ORDER
-        if releaseAcquisition { LockOrderDebug.release(lockClass, context: orderContext) }
-      #endif
-    }
-    if state.pointee.writerThread == thread || readerIndex(thread) != nil { return .invalid }
-    if state.pointee.writerThread == 0 && state.pointee.activeReaders == 0 {
-      state.pointee.writerThread = thread
-      state.pointee.writerContext = context
-      state.pointee.writerPrecedence = precedence
-      state.pointee.writerInheritedContext = context
-      state.pointee.writerInheritedPrecedence = precedence
-      #if TARWIN_LOCK_ORDER
-        releaseAcquisition = false
-      #endif
-      return .acquired
-    }
-    let result = enqueue(.write, thread: thread, context: context, precedence: precedence)
-    if case .queued(let ticket) = result {
-      #if TARWIN_LOCK_ORDER
-        waiters[ticket.slot].orderContext = orderContext
-        releaseAcquisition = false
-      #endif
-      donateToOwners(precedence: precedence, context: context, donate: donate)
-    }
+    let result = writeLockCritical(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: orderContext, donate: donate)
+    gate.unlock()
+    #if TARWIN_LOCK_ORDER
+      if !Self.keepsOrderAcquisition(result) {
+        LockOrderDebug.release(lockClass, context: orderContext)
+      }
+    #endif
+    return result
+  }
+
+  /// Interrupt-safe exclusive acquisition. Writer-preference admission and
+  /// donation publication are exactly `writeLock`'s, inside one masked state
+  /// gate critical section.
+  @_semantics("tarwin.context.any")
+  public borrowing func writeLockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32,
+    donate: (RwDonation) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwAcquireResult {
+    guard valid(thread: thread, context: context) else { return .invalid }
+    var orderContext = -1
+    #if TARWIN_LOCK_ORDER
+      orderContext = LockOrderDebug.acquire(lockClass)
+    #endif
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let result = writeLockCritical(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: orderContext, donate: donate)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    #if TARWIN_LOCK_ORDER
+      if !Self.keepsOrderAcquisition(result) {
+        LockOrderDebug.release(lockClass, context: orderContext)
+      }
+    #endif
     return result
   }
 
@@ -653,10 +740,9 @@ public struct KernelRwLock: ~Copyable {
     return grantReaders(wake: wake) ? .handedOff : .unlocked
   }
 
+  // Caller holds the gate.
   @_semantics("tarwin.context.any")
-  public borrowing func unlockWrite(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
-    gate.lock()
-    defer { gate.unlock() }
+  private borrowing func unlockWriteCritical(thread: UInt64, wake: (RwWake) -> Void) -> RwUnlockResult {
     guard state.pointee.writerThread == thread, thread != 0 else { return .invalid }
     state.pointee.writerThread = 0
     state.pointee.writerContext = 0
@@ -670,9 +756,30 @@ public struct KernelRwLock: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  public borrowing func unlockRead(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
+  public borrowing func unlockWrite(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
     gate.lock()
-    defer { gate.unlock() }
+    let result = unlockWriteCritical(thread: thread, wake: wake)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe writer release. Ownership withdrawal, writer-preference
+  /// handoff and every wake publication stay inside the masked gate critical
+  /// section exactly as they stayed inside the unmasked gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func unlockWriteInterrupts(
+    thread: UInt64, wake: (RwWake) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwUnlockResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = unlockWriteCritical(thread: thread, wake: wake)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func unlockReadCritical(thread: UInt64, wake: (RwWake) -> Void) -> RwUnlockResult {
     guard let slot = readerIndex(thread) else { return .invalid }
     deactivateReader(slot)
     #if TARWIN_LOCK_ORDER
@@ -684,6 +791,27 @@ public struct KernelRwLock: ~Copyable {
     // holding them behind unrelated active readers.
     if !writerQueued(), grantReaders(wake: wake) { return .handedOff }
     return .unlocked
+  }
+
+  @_semantics("tarwin.context.any")
+  public borrowing func unlockRead(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
+    gate.lock()
+    let result = unlockReadCritical(thread: thread, wake: wake)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe reader release. Reader-index removal and any batched
+  /// reader grant or writer handoff publish inside the same masked section.
+  @_semantics("tarwin.context.any")
+  public borrowing func unlockReadInterrupts(
+    thread: UInt64, wake: (RwWake) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwUnlockResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = unlockReadCritical(thread: thread, wake: wake)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
   }
 
   @_semantics("tarwin.context.any")
@@ -712,14 +840,9 @@ public struct KernelRwLock: ~Copyable {
     }
   }
 
-  /// Cancelling a waiter can lower or replace every owner's inheritance.
-  /// After a successful cancellation the scheduler should snapshot the owners
-  /// it manages with `ownerState` or `forEachOwner` and apply the result.
+  // Caller holds the gate.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: RwTicket, wake: (RwWake) -> Void = { _ in }) -> Bool {
-    guard waiters.indices.contains(ticket.slot) else { return false }
-    gate.lock()
-    defer { gate.unlock() }
+  private borrowing func cancelLocked(_ ticket: RwTicket, wake: (RwWake) -> Void) -> Bool {
     guard waiters[ticket.slot].queued, waiters[ticket.slot].serial == ticket.serial else {
       return false
     }
@@ -743,13 +866,36 @@ public struct KernelRwLock: ~Copyable {
     return true
   }
 
-  /// Snapshot one current owner's scheduling inheritance. Owner state can
-  /// change after the snapshot; this is the cancellation/timeout handshake,
-  /// not a substitute for the scheduler's ownership tracking.
+  /// Cancelling a waiter can lower or replace every owner's inheritance.
+  /// After a successful cancellation the scheduler should snapshot the owners
+  /// it manages with `ownerState` or `forEachOwner` and apply the result.
   @_semantics("tarwin.context.any")
-  public borrowing func ownerState(thread: UInt64) -> RwOwnerState? {
+  public borrowing func cancel(_ ticket: RwTicket, wake: (RwWake) -> Void = { _ in }) -> Bool {
+    guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
-    defer { gate.unlock() }
+    let cancelled = cancelLocked(ticket, wake: wake)
+    gate.unlock()
+    return cancelled
+  }
+
+  /// Interrupt-safe cancellation. Generation validation, waiter removal,
+  /// inheritance recomputation and any reader grants caused by a cancelled
+  /// writer keep `cancel`'s exact ordering inside the masked gate section.
+  @_semantics("tarwin.context.any")
+  public borrowing func cancelInterrupts(
+    _ ticket: RwTicket, wake: (RwWake) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Bool {
+    guard waiters.indices.contains(ticket.slot) else { return false }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let cancelled = cancelLocked(ticket, wake: wake)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    return cancelled
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func ownerStateCritical(thread: UInt64) -> RwOwnerState? {
     if state.pointee.writerThread == thread && thread != 0 {
       return RwOwnerState(
         thread: thread, context: state.pointee.writerContext,
@@ -765,12 +911,33 @@ public struct KernelRwLock: ~Copyable {
       inheritedPrecedence: readers[slot].inheritedPrecedence)
   }
 
-  /// Visit every current owner while the lock gate is held. The visitor must
-  /// not re-enter this lock, sleep, fault or allocate in the kernel path.
+  /// Snapshot one current owner's scheduling inheritance. Owner state can
+  /// change after the snapshot; this is the cancellation/timeout handshake,
+  /// not a substitute for the scheduler's ownership tracking.
   @_semantics("tarwin.context.any")
-  public borrowing func forEachOwner(_ visit: (RwOwnerState) -> Void) {
+  public borrowing func ownerState(thread: UInt64) -> RwOwnerState? {
     gate.lock()
-    defer { gate.unlock() }
+    let owner = ownerStateCritical(thread: thread)
+    gate.unlock()
+    return owner
+  }
+
+  /// Interrupt-safe owner-state snapshot. The treap lookup and state copy
+  /// are protected by the same masked gate as every mutation they can race.
+  @_semantics("tarwin.context.any")
+  public borrowing func ownerStateInterrupts(
+    thread: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> RwOwnerState? {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let owner = ownerStateCritical(thread: thread)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return owner
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func forEachOwnerCritical(_ visit: (RwOwnerState) -> Void) {
     if state.pointee.writerThread != 0 {
       visit(RwOwnerState(
         thread: state.pointee.writerThread, context: state.pointee.writerContext,
@@ -788,5 +955,27 @@ public struct KernelRwLock: ~Copyable {
         inheritedPrecedence: readers[current].inheritedPrecedence))
       current = next
     }
+  }
+
+  /// Visit every current owner while the lock gate is held. The visitor must
+  /// not re-enter this lock, sleep, fault or allocate in the kernel path.
+  @_semantics("tarwin.context.any")
+  public borrowing func forEachOwner(_ visit: (RwOwnerState) -> Void) {
+    gate.lock()
+    forEachOwnerCritical(visit)
+    gate.unlock()
+  }
+
+  /// Interrupt-safe owner visitation. Every visit keeps its position inside
+  /// the gate, now inside the masked section, and the exact interrupt token
+  /// returns only after the active-owner chain walk is complete.
+  @_semantics("tarwin.context.any")
+  public borrowing func forEachOwnerInterrupts(
+    _ visit: (RwOwnerState) -> Void,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) {
+    let ticket = gate.lockInterrupts(mask: mask)
+    forEachOwnerCritical(visit)
+    gate.unlockInterrupts(ticket, restore: restore)
   }
 }

@@ -279,7 +279,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     free = slots.isEmpty ? -1 : 0
   }
 
-  private func opened(_ image: Int) -> ProcessOpenImage<Machine>? {
+  func opened(_ image: Int) -> ProcessOpenImage<Machine>? {
     guard image >= 0, image < slots.count else { return nil }
     return slots[image].open
   }
@@ -384,7 +384,16 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       return nil
     }
     let bytes = UInt64(open.resources.staging.count)
-    guard let placement = provider.place(open.resources, bytes: bytes) else {
+    // A placement drawn before the call (a batch closure load fixes every
+    // base before resolving the closure) stays the caller's to withdraw on
+    // every failure path; one this call draws is this call's.
+    let callerPlaced = open.placement != nil
+    let placement: ImagePlacementReservation
+    if let existing = open.placement {
+      placement = existing
+    } else if let made = provider.place(open.resources, bytes: bytes) {
+      placement = made
+    } else {
       lastRefusal = .noPlacement
       return nil
     }
@@ -404,7 +413,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       reserved = lateImageTLSReservation(open.image, file: open.resources.file, layout: &staged)
     }
     guard case .reserved(let tls) = reserved else {
-      provider.unplace(placement)
+      if !callerPlaced { provider.unplace(placement) }
       lastRefusal = .threadLocals(reserved)
       return nil
     }
@@ -413,12 +422,12 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
         for: open.resources, directory: open.directory, section: open.section, imports: imports,
         tls: tls, context: context)
     else {
-      provider.unplace(placement)
+      if !callerPlaced { provider.unplace(placement) }
       lastRefusal = .noBinder
       return nil
     }
     if let validated = open.resources.validatedLink, !binder.validateLinkage(validated) {
-      provider.unplace(placement)
+      if !callerPlaced { provider.unplace(placement) }
       lastRefusal = .noBinder
       return nil
     }
@@ -436,7 +445,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
         binder: &binder)
       guard case .launched(let launched) = launch else {
         slots[image].open = open
-        provider.unplace(placement)
+        if !callerPlaced { provider.unplace(placement) }
         lastRefusal = .launch(launch)
         return nil
       }
@@ -452,7 +461,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
         machine: &open.resources.machine, binder: &binder)
       guard case .loaded(let made) = load else {
         slots[image].open = open
-        provider.unplace(placement)
+        if !callerPlaced { provider.unplace(placement) }
         lastRefusal = .load(load)
         return nil
       }
@@ -485,7 +494,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
         open.bound = nil
         open.launched = nil
         slots[image].open = open
-        provider.unplace(placement)
+        if !callerPlaced { provider.unplace(placement) }
         lastRefusal = .threadInitialization
         return nil
       }
@@ -564,13 +573,53 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   public mutating func close(_ image: Int) {
     guard opened(image) != nil else { return }
     remove(image)
-    guard let open = slots[image].open else { return }
+    guard var open = slots[image].open else { return }
+    // An image that was placed but never installed still holds its
+    // reservation; `remove` only withdraws the placements of bound images.
+    if let placement = open.placement {
+      provider.unplace(placement)
+      open.placement = nil
+      slots[image].open = open
+    }
     _ = provider.release(open.hold)
     provider.giveBack(open.resources)
     slots[image].open = nil
     slots[image].nextFree = free
     free = image
     openCount -= 1
+  }
+
+  /// Draw the image's randomized placement ahead of its install. A batch
+  /// closure load fixes every image's base before the closure's imports are
+  /// resolved, since resolution binds each module at its fixed load bias;
+  /// `install` then uses the placement already drawn instead of drawing its
+  /// own, and leaves its withdrawal on a refusal to the caller. False when
+  /// the image is not open and uninstalled, is placed already, or the
+  /// process has no room.
+  public mutating func placeOpen(_ image: Int) -> Bool {
+    guard var open = opened(image), open.bound == nil, open.placement == nil else {
+      return false
+    }
+    let bytes = UInt64(open.resources.staging.count)
+    guard let placement = provider.place(open.resources, bytes: bytes) else { return false }
+    open.placement = placement
+    slots[image].open = open
+    return true
+  }
+
+  /// Withdraw the placement of an open image nothing was installed into.
+  /// The image stays open.
+  public mutating func unplaceOpen(_ image: Int) {
+    guard var open = opened(image), open.bound == nil, let placement = open.placement
+    else { return }
+    provider.unplace(placement)
+    open.placement = nil
+    slots[image].open = open
+  }
+
+  /// The placement of an open image, once drawn.
+  public func placement(of image: Int) -> ImagePlacementReservation? {
+    opened(image)?.placement
   }
 
   /// The launch of the process's executable, once installed: its entry
