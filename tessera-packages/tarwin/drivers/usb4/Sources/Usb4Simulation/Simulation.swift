@@ -262,6 +262,9 @@ public final class SimulatedNhi: Usb4RegisterBlock {
   public init(memory: SimulatedMemory, network: SimulatedNetwork) {
     self.memory = memory
     self.network = network
+    // A version 2 host interface with twelve hops. The low eleven bits are
+    // the hop count and bits 23:16 the host-interface version.
+    write32(Usb4Registers.capabilities, 0x40 << 16 | 12)
   }
 
   public func read32(_ offset: UInt64) -> UInt32 {
@@ -288,6 +291,12 @@ public final class SimulatedNhi: Usb4RegisterBlock {
   /// their packets through the network, fills posted receive descriptors
   /// with answers and events.
   public func service() {
+    // A host-router reset completes as the interface runs. Reset is issued
+    // before the driver programs the rings, so the model only clears the
+    // request bit.
+    if read32(Usb4Registers.reset) & Usb4Registers.hostRouterReset != 0 {
+      write32(Usb4Registers.reset, 0)
+    }
     let ringSize = 32
     // Transmit: the driver's producer position is the high half of +8.
     let txEntry = ringEntry(tx: true)

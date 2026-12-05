@@ -23,6 +23,8 @@ import TarwinImageStage
 //               set as itself, everything else in --ram usable
 //   +3 pages    the boot set: empty without --boot-set, otherwise the exact
 //               archive padded only by the zero tail of its last page
+//   ...         with --boot-set: the measured boot's crypto-agile event log,
+//               reserved whole-page backed
 //   ...         with --device-tree: the device tree, as boot information
 //   ...         x64 only: the exact identity tables of the entered extents
 //   ...         the kernel, installed by tarboot's own loader at a physical
@@ -47,8 +49,11 @@ import TarwinImageStage
 // the target under the installation's ordered --driver policy, and its kernel
 // member must be exactly the kernel image being staged. Its admitted
 // configuration supplies the TBIB slot, kernel options and debug-image bit,
-// as tarboot's measured handoff does. The staging tool does not enroll chains
-// or authenticate the archive's detached signature, which remain tarboot and
+// as tarboot's measured handoff does. The archive and that exact canonical
+// configuration are recorded in PCR 8 then PCR 9 order in the handed-off TCG
+// event log; --developer-mode adds the measured developer-mode statement and
+// its security-state bit. The staging tool does not enroll chains or
+// authenticate the archive's detached signature, which remain tarboot and
 // platform-policy work.
 //
 // --panic-record reserves that many bytes at the end of --ram as the memory
@@ -95,7 +100,9 @@ var driverNames: [String] = []
 var arguments = CommandLine.arguments.dropFirst().makeIterator()
 while let argument = arguments.next() {
   if argument.hasPrefix("--") {
-    if argument == "--machine-entry" || argument == "--debug-console" {
+    if argument == "--machine-entry" || argument == "--debug-console"
+      || argument == "--developer-mode"
+    {
       options[String(argument.dropFirst(2))] = ""
       continue
     }
@@ -111,7 +118,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file> [--driver <archive-path>...]] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file> [--driver <archive-path>...]] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console] [--developer-mode]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -121,7 +128,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "boot-set", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console"]
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "boot-set", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console", "developer-mode"]
   .contains(key) {
   fail("unknown option --\(key)")
 }
@@ -230,6 +237,23 @@ if debugConsole, let verifiedBootSet,
   fail("--debug-console needs the boot set's signed debug flag")
 }
 
+// A real boot set is a measured boot: its handoff carries the same TCG event
+// log format and exact PCR 8/9 measurement order tarboot publishes. There is
+// no TPM behind this firmware stand-in, so the log is the measurement
+// evidence rather than proof of a live register. --developer-mode explicitly
+// stages that protected platform state and adds its measured statement.
+let developerMode = options["developer-mode"] != nil
+guard !developerMode || verifiedBootSet != nil else {
+  fail("--developer-mode needs --boot-set")
+}
+var bootEventLog: [UInt8] = []
+if let verifiedBootSet {
+  guard let log = stagedBootEventLog(verifiedBootSet, developerMode: developerMode) else {
+    fail("the boot set's event log cannot be produced")
+  }
+  bootEventLog = log
+}
+
 // Placement (§7.6). The draws come from a host generator, not from the seed
 // handed to the kernel, exactly as tarboot's own draws are not derivable
 // from the TBIB seed.
@@ -277,7 +301,8 @@ let needsFirmwareStandin = options["boot-set"] != nil && deviceTree.isEmpty
 guard
   let layout = StagedHandoffLayout(
     architecture: architecture, pageBytes: page, bootSetBytes: bootSetExactBytes,
-    deviceTreeBytes: UInt64(deviceTree.count), dedicatedFirmwareStandin: needsFirmwareStandin),
+    eventLogBytes: UInt64(bootEventLog.count), deviceTreeBytes: UInt64(deviceTree.count),
+    dedicatedFirmwareStandin: needsFirmwareStandin),
   load <= UInt64.max - layout.bytes
 else { fail("the staged handoff layout is not representable") }
 let handoffPages = layout.pages
@@ -362,6 +387,9 @@ if let standin = layout.firmwareStandinOffset {
   span(load + standin, load + standin + page, 8)
 }
 span(
+  load + layout.eventLogOffset,
+  load + layout.eventLogOffset + layout.eventLogReservedBytes, 1)
+span(
   load + layout.deviceTreeOffset,
   load + layout.deviceTreeOffset + layout.deviceTreeReservedBytes, 8)
 if let tables = layout.architectureTableOffset {
@@ -376,6 +404,10 @@ guard UInt64(map.count) * 32 <= page else { fail("the memory map does not fit it
 info.mapCount = UInt64(map.count)
 info.bootSet = bootSetBase
 info.bootSetSize = bootSetExactBytes
+if !bootEventLog.isEmpty {
+  info.logAddress = load + layout.eventLogOffset
+  info.logSize = UInt64(bootEventLog.count)
+}
 let zeroFirmwarePage = layout.firmwareStandinOffset.map { load + $0 }
   ?? (options["boot-set"] == nil ? bootSetBase : 0)
 if architecture == .x64 {
@@ -396,6 +428,7 @@ info.entropy6 = seedWord(6)
 info.entropy7 = seedWord(7)
 info.kernelVirtual = staged.virtualBase
 info.kernelPhysical = staged.physicalBase
+if developerMode { info.security |= 4 }
 if let verifiedBootSet {
   info = bootInfoForVerifiedStagedBootSet(info, bootSet: verifiedBootSet)
 }
@@ -426,6 +459,9 @@ for (index, entry) in map.enumerated() {
 }
 for (index, byte) in bootSetArchive.enumerated() {
   image[Int(layout.bootSetOffset) + index] = byte
+}
+for (index, byte) in bootEventLog.enumerated() {
+  image[Int(layout.eventLogOffset) + index] = byte
 }
 for (index, byte) in deviceTree.enumerated() {
   image[Int(layout.deviceTreeOffset) + index] = byte
@@ -526,6 +562,7 @@ guard FileManager.default.createFile(atPath: positional[2], contents: Data(image
 func hex(_ value: UInt64) -> String { String(value, radix: 16) }
 print("staged \(positional[0]): \(image.count) bytes at \(hex(load))")
 print("  block \(hex(block)) entry \(hex(staged.entry))")
+if !bootEventLog.isEmpty { print("  event-log \(hex(info.logAddress)) bytes \(hex(info.logSize))") }
 if panicBytes != 0 { print("  panic-record \(hex(panicBase)) bytes \(hex(panicBytes))") }
 if debugConsole { print("  framebuffer \(hex(framebufferBase)) bytes \(hex(framebufferBytes))") }
 print("  physical \(hex(staged.physicalBase)) virtual \(hex(staged.virtualBase)) bytes \(hex(UInt64(staged.memory.count)))")

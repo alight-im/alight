@@ -68,9 +68,11 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   On aarch64 the stand-in's published device tree describes the machine
   (`platform/DeviceTree.swift`): the RAM size from the memory map, every
   processor and the GIC distributor, redistributor region and translation
-  service from the machine's own MADT, the architectural timer, PSCI, the
-  console UART and the firmware configuration device — what a kernel
-  composition reading its interrupt controller and processors from the
+  service from the machine's own MADT, the SMMUv3 base and interrupts from
+  the machine's own IORT, the fixed PCIe host bridge with its MSI and IOMMU
+  translation maps, the architectural timer, PSCI, the console UART and the
+  firmware configuration device — what a kernel composition reading its
+  interrupt controller, processors and PCI translation evidence from the
   device tree needs of the machine it really runs on. What the machine
   cannot tell leaves the tree the empty root node it was before, as it
   stays on x64 and rv64. `platform/check-tree.sh` compiles the same source
@@ -88,9 +90,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   boot set and boots it through the unchanged application, behind the
   stand-in with Secure Boot enforcing, to the test kernel of
   `../soc/qemu/kernel` (which builds for x64 as well; decision BO-093).
-  The stand-in also publishes a minimal supplemental device tree, so the
-  kernel's overlay check is the UEFI merge of BO-098 rather than a raw-path
-  artifact. Passes when two boots reach `BOOT-TEST PASS` at different
+  The stand-in also publishes the machine device tree described above, so
+  the kernel's overlay check is the UEFI merge of BO-098 rather than a
+  raw-path artifact. Passes when two boots reach `BOOT-TEST PASS` at different
   placements and a third, with developer mode set in the protected
   slot object, reports and measures it and leaves it set (decision BO-077).
   Then the test kernel commits a panic record and resets the machine

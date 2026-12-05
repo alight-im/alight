@@ -118,10 +118,16 @@ fingerprint, same-input reuse is disabled so an invisible input cannot hide
 inside the cache. A successful build saves only when no same-input generation
 was restored or a corrupted restore had to be rebuilt, and every save uses a
 unique generation key because cache entries are immutable, so the rebuilt
-tree supersedes the poisoned one in later prefix restores. Cache restore and
-save failure is outside the push verdict. A compile or test failure carrying
-incremental-cache corruption signatures is retried once from a clean tree;
-genuine compile errors match no corruption signature, fail once and stay red.
+tree supersedes the poisoned one in later prefix restores. A restore that
+fails outright can already have extracted part of the archive into the
+package, so the leg discards any partial `.build` tree before compiling and
+forces a replacement generation after the clean rebuild even when the failed
+restore still reported a same-input matched key; grouped release-binary
+products come from one tree, never a mixture of partial-cache and rebuilt
+objects. Cache restore and save failure is outside the push verdict. A
+compile or test failure carrying incremental-cache corruption signatures is
+retried once from a clean tree; genuine compile errors match no corruption
+signature, fail once and stay red.
 
 Registration alone does not make a package buildable in the mirror. Before
 matrix creation the workflow omits a package whose transitive local
@@ -197,10 +203,16 @@ plan also classifies every package in the release export closure against
 not publish. An unmirrored dependency therefore cannot be compiled into a
 public binary merely because it was resolvable where the release was
 planned. Registered Tarwin packages run their release validation suites on
-Linux and macOS before the build matrix starts, and a suite is evidence, not
-just a zero exit status: a filter that matches no test, a skipped test or a
-known issue each fail the validation, so release tooling is never published
-merely because it compiled.
+Linux and macOS before the build matrix starts. A validation filter names a
+whole test target or one suite type, never an individual method, so a release
+runs a complete suite rather than one convenient case, and planning resolves
+every registered filter against the tagged checkout's declared test targets
+and the suite types their sources declare: a filter naming no target or
+suite fails the plan before any matrix starts, so a renamed or phantom
+suite cannot be published past. A suite is evidence, not just a zero exit
+status: a filter that matches no test, a skipped test or a known issue each
+fail the validation, so release tooling is never published merely because
+it compiled.
 
 A release build never uses the workflow checkout's working tree or a
 pre-existing build directory. Every release product is built release-mode

@@ -78,3 +78,90 @@ public func deepPublishProcessCPUAccounting(
     publication: deepProcessCPUAccountingPublication(
       queue: queue, sample: sample, at: now))
 }
+
+/// Publish a ThreadCpu accounting transition and reprogram the owning CPU's
+/// comparator in the one serialized operation. `now` and the consumed-CPU
+/// measurement must come from the scheduler accounting snapshot whose
+/// transition is being published; `clock` is the system clock of that same
+/// counter epoch used only for comparator conversion. A wrong or reused
+/// center key fails closed before either publication or hardware state is
+/// touched. Empty and stopped-clock publications are still meaningful
+/// mutations: they remove older concrete evidence and can therefore disarm
+/// the comparator.
+@_semantics("tarwin.context.any")
+public func deepPublishThreadCPUAccountingAndReplan<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, consumedCPUTime: UInt64?, at now: SystemTime,
+  clock: SystemClocks, hardware: inout Hardware
+) -> DeepTimerReplanResult<Bool> {
+  guard lane.deadlineSourceDomain(source) == .monotonic else {
+    return DeepTimerReplanResult(mutation: false, comparator: nil)
+  }
+  let replanned = lane.publishDeadlineSourceAndReplan(
+    source,
+    publication: deepThreadCPUAccountingPublication(
+      queue: queue, consumedCPUTime: consumedCPUTime, at: now),
+    clock: clock, hardware: &hardware)
+  return DeepTimerReplanResult(mutation: replanned.mutation, comparator: replanned.comparator)
+}
+
+/// Publish a ProcessCpu accounting transition and reprogram the owning CPU's
+/// comparator in the one serialized operation. The sample's consumed time
+/// and active-consumer count stay together through conversion, exactly as
+/// TS-058 requires; zero consumers publishes no architectural wake and the
+/// replan removes any compare justified by the earlier running state.
+@_semantics("tarwin.context.any")
+public func deepPublishProcessCPUAccountingAndReplan<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, sample: ProcessCPUAccountingSample?, at now: SystemTime,
+  clock: SystemClocks, hardware: inout Hardware
+) -> DeepTimerReplanResult<Bool> {
+  guard lane.deadlineSourceDomain(source) == .monotonic else {
+    return DeepTimerReplanResult(mutation: false, comparator: nil)
+  }
+  let replanned = lane.publishDeadlineSourceAndReplan(
+    source,
+    publication: deepProcessCPUAccountingPublication(
+      queue: queue, sample: sample, at: now),
+    clock: clock, hardware: &hardware)
+  return DeepTimerReplanResult(mutation: replanned.mutation, comparator: replanned.comparator)
+}
+
+/// Interrupt-safe ThreadCpu accounting publication and comparator repair.
+/// The mask begins before the queue checkpoint is read and remains held
+/// through publication and the comparator program, so a timer interrupt on
+/// the same CPU cannot drain and reprogram the lane underneath the scheduler
+/// accounting transition. The exact caller token is restored even when the
+/// center key is rejected.
+@_semantics("tarwin.context.any")
+public func deepPublishThreadCPUAccountingAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, consumedCPUTime: UInt64?, at now: SystemTime,
+  clock: SystemClocks, hardware: inout Hardware,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepTimerReplanResult<Bool> {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepPublishThreadCPUAccountingAndReplan(
+    lane: &lane, source: source, queue: queue, consumedCPUTime: consumedCPUTime,
+    at: now, clock: clock, hardware: &hardware)
+}
+
+/// Interrupt-safe ProcessCpu accounting publication and comparator repair,
+/// with the same masking contract as the ThreadCpu form. The consumer-count
+/// snapshot, center publication and one-shot program are one same-CPU
+/// critical section; remote-CPU accounting mutations still use the lane's
+/// remote-kick evidence because this mask cannot exclude another CPU.
+@_semantics("tarwin.context.any")
+public func deepPublishProcessCPUAccountingAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  queue: borrowing OneShotTimers, sample: ProcessCPUAccountingSample?, at now: SystemTime,
+  clock: SystemClocks, hardware: inout Hardware,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepTimerReplanResult<Bool> {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepPublishProcessCPUAccountingAndReplan(
+    lane: &lane, source: source, queue: queue, sample: sample,
+    at: now, clock: clock, hardware: &hardware)
+}

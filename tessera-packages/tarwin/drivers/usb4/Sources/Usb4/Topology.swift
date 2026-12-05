@@ -24,9 +24,12 @@ extension Usb4ControlChannel {
     case let .failure(error): return .failure(.channel(error))
     case let .success(id):
       var waited: UInt64 = 0
+      var plugEvents: [Usb4PlugEvent] = []
+      defer { deferPlugEvents(plugEvents) }
       let limit = requestTimeLimitMicroseconds * UInt64(Usb4Limits.retries + 1) + 1000
       while waited < limit {
         let result = service(now: now)
+        plugEvents.append(contentsOf: result.plugEvents)
         for completion in result.completions {
           switch completion {
           case let .readData(completed, _, data) where completed == id:
@@ -55,9 +58,12 @@ extension Usb4ControlChannel {
     case let .failure(error): return .failure(.channel(error))
     case let .success(id):
       var waited: UInt64 = 0
+      var plugEvents: [Usb4PlugEvent] = []
+      defer { deferPlugEvents(plugEvents) }
       let limit = requestTimeLimitMicroseconds * UInt64(Usb4Limits.retries + 1) + 1000
       while waited < limit {
         let result = service(now: now)
+        plugEvents.append(contentsOf: result.plugEvents)
         for completion in result.completions {
           switch completion {
           case let .written(completed, _) where completed == id:

@@ -78,12 +78,13 @@ public func checkDeepTimekeepingInstance(
 // Instantiate the lane and UTC-queue interrupt-safe mutation-and-replan
 // composition with heap allocation disabled. `memory` carries, in order,
 // `slotCount` Monotonic timer slots, `slotCount` Boot timer slots,
-// `slotCount` center slots (at least two live registrations) and
-// `slotCount` UTC timer slots. This function is where the Embedded
+// `slotCount` center slots (at least three live registrations),
+// `slotCount` UTC timer slots, `slotCount` ThreadCpu timer slots and
+// `slotCount` ProcessCpu timer slots. This function is where the Embedded
 // compiler proves the generic masking composition and its closure
 // passes allocate nothing.
-// Invariant: `memory` is pinned backing for the four regions, exclusively
-// held for the lane and queue this compile-time instance represents.
+// Invariant: `memory` is pinned backing for the six regions, exclusively
+// held for the lane and queues this compile-time instance represents.
 public func checkDeepTimerLaneInterruptInstance(
   _ memory: UnsafeMutableRawPointer, _ slotCount: Int, _ clocks: UnsafePointer<SystemClocks>
 ) -> UInt64 {
@@ -99,15 +100,33 @@ public func checkDeepTimerLaneInterruptInstance(
   let utcBase = unsafe (memory + timerStride * slotCount * 2 + centerStride * slotCount)
     .bindMemory(to: TimerSlot.self, capacity: slotCount)
   let utcSlots = unsafe UnsafeMutableBufferPointer(start: utcBase, count: slotCount)
+  let threadCPUBase = unsafe (memory + timerStride * slotCount * 3 + centerStride * slotCount)
+    .bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let threadCPUSlots = unsafe UnsafeMutableBufferPointer(start: threadCPUBase, count: slotCount)
+  let processCPUBase = unsafe (memory + timerStride * slotCount * 4 + centerStride * slotCount)
+    .bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let processCPUSlots = unsafe UnsafeMutableBufferPointer(start: processCPUBase, count: slotCount)
   for index in monotonicSlots.indices { unsafe monotonicSlots.initializeElement(at: index, to: TimerSlot()) }
   for index in bootSlots.indices { unsafe bootSlots.initializeElement(at: index, to: TimerSlot()) }
   for index in centerSlots.indices { unsafe centerSlots.initializeElement(at: index, to: DeepDeadlineSlot()) }
   for index in utcSlots.indices { unsafe utcSlots.initializeElement(at: index, to: TimerSlot()) }
+  for index in threadCPUSlots.indices {
+    unsafe threadCPUSlots.initializeElement(at: index, to: TimerSlot())
+  }
+  for index in processCPUSlots.indices {
+    unsafe processCPUSlots.initializeElement(at: index, to: TimerSlot())
+  }
   guard let identities = DeepTimerLaneIdentities(monotonicQueue: 1, bootQueue: 2, center: 3),
     var lane = unsafe DeepTimerLane(
       monotonicStorage: monotonicSlots, bootStorage: bootSlots,
       centerStorage: centerSlots, identities: identities, wakesSystem: true),
-    var queue = unsafe DeepUTCTimerQueue(storage: utcSlots, identity: 4, wakesSystem: true)
+    var queue = unsafe DeepUTCTimerQueue(storage: utcSlots, identity: 4, wakesSystem: true),
+    var threadCPUQueue = unsafe OneShotTimers(
+      storage: threadCPUSlots, identity: 5, domain: .threadCpu, wakesSystem: false,
+      clockBinding: .thread(6)),
+    var processCPUQueue = unsafe OneShotTimers(
+      storage: processCPUSlots, identity: 7, domain: .processCpu, wakesSystem: false,
+      clockBinding: .process(8))
   else { return 0 }
   let clock = unsafe clocks.pointee
   var hardware = DeepCheckHardware()
@@ -137,6 +156,24 @@ public func checkDeepTimerLaneInterruptInstance(
         laneTimer, clock: clock, counter: 0, hardware: &hardware,
         mask: mask, restore: restore)
       if laneCancelled.mutation { seen += 32 }
+    }
+  }
+  if let cpuSource = lane.registerDeadlineSource(token: 9, domain: .monotonic) {
+    let now = SystemTime(monotonic: 0, boot: 0, utc: nil)
+    if threadCPUQueue.arm(
+      deadline: 1_000, at: now.withCPUTime(thread: 100), tolerance: .strict, cookie: 9) != nil {
+      let threadPublication = deepPublishThreadCPUAccountingAndReplanInterrupts(
+        lane: &lane, source: cpuSource, queue: threadCPUQueue, consumedCPUTime: 100,
+        at: now, clock: clock, hardware: &hardware, mask: mask, restore: restore)
+      if threadPublication.mutation { seen += 64 }
+    }
+    if processCPUQueue.arm(
+      deadline: 1_000, at: now.withCPUTime(process: 100), tolerance: .strict, cookie: 10) != nil {
+      let processPublication = deepPublishProcessCPUAccountingAndReplanInterrupts(
+        lane: &lane, source: cpuSource, queue: processCPUQueue,
+        sample: ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1),
+        at: now, clock: clock, hardware: &hardware, mask: mask, restore: restore)
+      if processPublication.mutation { seen += 128 }
     }
   }
   _ = lane.replanComparatorInterrupts(

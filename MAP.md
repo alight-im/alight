@@ -50,9 +50,12 @@ Files at the top:
   When external dependency resolution is not pinned in the checkout, or a
   manifest interpolates a local dependency path the static graph cannot fingerprint,
   same-input reuse is disabled so an invisible input cannot hide in the cache.
-  Cache restore and save failures never decide the push's verdict, and a compile
-  failure with incremental-cache corruption signatures is rebuilt once from
-  a clean tree. A manual or weekly scheduled run has no event base and
+  A restore that fails outright discards any partially extracted `.build`
+  tree before compiling and forces a replacement generation after the clean
+  rebuild even when the failed restore still reported a same-input matched
+  key. Cache restore and save failures never decide the push's verdict, and
+  a compile failure with incremental-cache corruption signatures is rebuilt
+  once from a clean tree. A manual or weekly scheduled run has no event base and
   therefore detects every package, giving environmental drift in otherwise
   undisturbed packages a full-matrix verdict that belongs to no push wherever
   their dependency closure is mirrored. Runs upload the dirty registered
@@ -66,9 +69,12 @@ Files at the top:
   so validation cannot pass as a silent no-op. `release.yml` makes a tagged
   binary release of one published package on demand, after registered
   validation, reproducible scratch builds and exact asset verification pass.
-  Its plan refuses any local dependency in the release export closure that
-  the allow list does not publish, even when a private monorepo checkout can
-  resolve it, so unpublished code cannot be compiled into a public binary.
+  Planning resolves every validation filter to a test target or suite type
+  the tagged checkout declares, so a renamed or phantom suite fails the plan
+  before any build starts. Its plan refuses any local dependency in the
+  release export closure that the allow list does not publish, even when a
+  private monorepo checkout can resolve it, so unpublished code cannot be
+  compiled into a public binary.
   Its checkouts, artifact transfers and idempotent publication step retry
   once across transient network loss without weakening the exact-tag and
   asset-set contract.

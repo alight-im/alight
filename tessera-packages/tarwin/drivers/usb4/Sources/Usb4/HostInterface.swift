@@ -21,8 +21,15 @@ public enum Usb4Registers {
   public static let rxRingBase: UInt64 = 0x08000
   public static let txOptionsBase: UInt64 = 0x19800
   public static let rxOptionsBase: UInt64 = 0x29800
+  public static let ringNotifyBase: UInt64 = 0x37800
+  public static let ringInterruptClearBase: UInt64 = 0x37808
+  public static let ringInterruptBase: UInt64 = 0x38200
   public static let capabilities: UInt64 = 0x39640
+  public static let reset: UInt64 = 0x39898
   public static let ringEnable: UInt32 = 1 << 31
+  public static let hostRouterReset: UInt32 = 1
+  /// Bits 23:16 of the capabilities register; version 2 is encoded 0x40.
+  public static let capabilitiesVersion2: UInt32 = 0x40
   /// Bytes of one ring's register entry.
   public static let ringEntryStride: UInt64 = 16
   public static let ringOptionsStride: UInt64 = 32
@@ -193,6 +200,10 @@ public final class Usb4ControlChannel {
   /// request machinery, whose sequence slots and retransmissions exist for
   /// packets that expect an answer.
   private var acknowledgements: [Usb4Packet] = []
+  /// Events a waited-for configuration access saw but could not consume.
+  /// They belong to the driver's next interrupt round, in their original
+  /// order before anything the fabric raises later.
+  private var deferredPlugEvents: [Usb4PlugEvent] = []
   private var nextId: UInt16 = 1
   private var nextSeq: UInt8 = 0
   /// Transmit frame slots in flight, by ring order.
@@ -250,6 +261,22 @@ public final class Usb4ControlChannel {
       try postReceiveFrame(slot: slot)
     }
     started = true
+  }
+
+  /// Stops both control rings and clears their register entries. After this
+  /// the DMA memory the channel holds may be released: hardware is no longer
+  /// told where any of it is. Requests still unanswered are abandoned with
+  /// the driver instance, never replayed.
+  public func stop() {
+    guard started else { return }
+    for ring in [tx, rx] {
+      registers.write32(ring.optionsBase, 0)
+      registers.write32(ring.entryBase + 0, 0)
+      registers.write32(ring.entryBase + 4, 0)
+      registers.write32(ring.entryBase + 8, 0)
+      registers.write32(ring.entryBase + 12, 0)
+    }
+    started = false
   }
 
   private func writeRingEntry(_ ring: ControlRing) throws(DriverError) {
@@ -375,6 +402,8 @@ public final class Usb4ControlChannel {
   public func service(now: UInt64) -> Usb4ServiceResult {
     var result = Usb4ServiceResult()
     guard started else { return result }
+    result.plugEvents = deferredPlugEvents
+    deferredPlugEvents.removeAll()
 
     // Move waiting requests into free sequence slots.
     while !waiting.isEmpty, pending.count < 4 {
@@ -400,6 +429,13 @@ public final class Usb4ControlChannel {
     expireRequests(now: now, into: &result)
     pumpTransmit()
     return result
+  }
+
+  /// Returns events a synchronous configuration access observed to the
+  /// channel's pending event stream. The access could not act on them; the
+  /// connection manager must still see them once, ahead of later events.
+  func deferPlugEvents(_ events: [Usb4PlugEvent]) {
+    deferredPlugEvents.append(contentsOf: events)
   }
 
   /// Writes every pending request that has not reached the wire yet into a

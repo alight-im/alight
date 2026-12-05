@@ -83,12 +83,27 @@ whose sequence slots and retransmissions exist for packets that expect
 an answer. (An acknowledgement queued as a request held its sequence
 slot for the whole time limit, and four events silenced the channel.)
 
+`Usb4HostDriver` (`Driver.swift`) is the DeviceKit driver of the host
+interface's PCI function (class `0x0c0340`). The driver runtime supplies
+BAR0, DMA memory in the slot's IOMMU domain, the interrupt, time and the
+system service's live tunnel policy through `Usb4Environment`. Start
+resets a version 2 or later host router, programs the control rings,
+binds their interrupt, enumerates the fabric once and applies the tunnel
+policy; each interrupt round clears the control-ring interrupt status,
+services the control channel and answers the plug events it carried.
+Approval deferred because the system was locked is retried through
+`systemUnlocked`. A normal stop disables the rings and clears their
+register entries before their DMA memory can be released; removal does
+not write to hardware that has gone. The host router stays powered in
+sleep as the fabric's wake source, and resume services what accumulated.
+
 ## What is not here yet
 
 DisplayPort tunnels, USB3 isochronous bandwidth allocation and reclaim,
 interdomain service, retimer access, the DROM's richer device identity
-for the approval decision, and the DeviceKit driver object that binds
-this to a PCI function's node.
+for the approval decision, protocol-ring tunnel data paths beyond the
+control channel, and power-down state save and restoration for machines
+that remove power from the host interface in sleep.
 
 ## Simulation
 
