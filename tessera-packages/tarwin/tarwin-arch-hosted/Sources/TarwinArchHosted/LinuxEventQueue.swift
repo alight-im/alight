@@ -11,7 +11,7 @@ public struct HostEventToken: Hashable, Sendable {
 /// A readiness notification; descriptor bytes remain unread.
 public struct HostEvent: Sendable {
   /// The host mechanism which became ready.
-  public enum Kind: Sendable { case machPort, read, write, processExit, timer }
+  public enum Kind: Sendable { case machPort, read, write, processExit, timer, user }
   public let token: HostEventToken
   public let kind: Kind
   public let data: Int64
@@ -70,6 +70,34 @@ public final class HostEventQueue: @unchecked Sendable {
       close(fd)
       throw error
     }
+  }
+
+  /// Registers a manual completion edge. Signalling one wakes a waiter without
+  /// carrying a message or consuming kernel memory per signal; signals made
+  /// before delivery coalesce because the waiter is expected to drain every
+  /// completion that became ready. Delivery resets the edge, and cancellation
+  /// is the end of its lifetime.
+  public func registerUserEvent() throws -> HostEventToken {
+    let fd = thl_eventfd_create()
+    guard fd >= 0 else { throw HostError("eventfd", code: errno) }
+    do {
+      return try addFD(fd, events: UInt32(THL_EPOLL_IN), kind: .user, once: false, ownedFD: true)
+    } catch {
+      close(fd)
+      throw error
+    }
+  }
+
+  /// Signals a registered manual completion edge. Concurrent callers race
+  /// with cancellation in the queue's serialization: the signal either lands
+  /// before cancellation or is refused after it. A token of another kind is
+  /// never signalled as a user event.
+  public func signalUserEvent(_ token: HostEventToken) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = registrations[token] else { throw HostError("user event", code: ENOENT) }
+    guard entry.kind == .user else { throw HostError("user event", code: EINVAL) }
+    guard thl_eventfd_signal(entry.fd) == 0 else { throw HostError("user event signal", code: errno) }
   }
 
   /// Schedules an absolute monotonic deadline; an optional positive interval repeats thereafter.
@@ -133,6 +161,12 @@ public final class HostEventQueue: @unchecked Sendable {
         case .write:
           data = 1
         case .processExit, .machPort:
+          data = 0
+        case .user:
+          var signals: UInt64 = 0
+          _ = withUnsafeMutablePointer(to: &signals) {
+            read(fd, $0, MemoryLayout<UInt64>.size)
+          }
           data = 0
         case .timer:
           var expirations: UInt64 = 0

@@ -13,7 +13,7 @@ public struct HostEventToken: Hashable, Sendable {
 /// A readiness notification; Mach messages and descriptor bytes remain unread.
 public struct HostEvent: Sendable {
   /// The host mechanism which became ready.
-  public enum Kind: Sendable { case machPort, read, write, processExit, timer }
+  public enum Kind: Sendable { case machPort, read, write, processExit, timer, user }
   public let token: HostEventToken
   public let kind: Kind
   public let data: Int64
@@ -87,6 +87,31 @@ public final class HostEventQueue: @unchecked Sendable {
     return try add(ident: UInt(pid), filter: Int16(EVFILT_PROC), kind: .processExit, flags: UInt32(NOTE_EXIT), once: true)
   }
 
+  /// Registers a manual completion edge. Signalling one wakes a waiter without
+  /// carrying a message or consuming kernel memory per signal; signals made
+  /// before delivery coalesce because the waiter is expected to drain every
+  /// completion that became ready. Delivery resets the edge, and cancellation
+  /// is the end of its lifetime.
+  public func registerUserEvent() throws -> HostEventToken {
+    try add(ident: nil, filter: Int16(EVFILT_USER), kind: .user)
+  }
+
+  /// Signals a registered manual completion edge. Concurrent callers race
+  /// with cancellation in the queue's serialization: the signal either lands
+  /// before cancellation or is refused after it. A token of another kind is
+  /// never signalled as a user event.
+  public func signalUserEvent(_ token: HostEventToken) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = registrations[token] else { throw HostError("user event", code: ENOENT) }
+    guard entry.kind == .user else { throw HostError("user event", code: EINVAL) }
+    var change = KernelEvent(ident: entry.ident, filter: entry.filter,
+      flags: 0, fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
+    guard th_kevent(descriptor, &change, 1, nil, 0, nil) == 0 else {
+      throw HostError("user event signal", code: errno)
+    }
+  }
+
   /// Schedules an absolute awake-time deadline; an optional positive interval repeats thereafter.
   public func registerTimer(deadlineNanos: UInt64, repeatingNanos: UInt64? = nil) throws -> HostEventToken {
     if let interval = repeatingNanos, interval == 0 || interval > UInt64(Int.max) {
@@ -138,6 +163,7 @@ public final class HostEventQueue: @unchecked Sendable {
       guard let entry = registrations[token] else { continue }
       if event.flags & UInt16(EV_ERROR) != 0 { throw HostError("kevent event", code: Int32(event.data)) }
       var data = Int64(event.data)
+      if entry.kind == .user { data = 0 }
       if var timer = repeats[token] {
         let now = clock.absoluteNanos()
         let elapsed = now >= timer.deadline ? (now - timer.deadline) / timer.interval : 0

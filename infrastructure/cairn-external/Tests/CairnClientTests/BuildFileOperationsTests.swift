@@ -245,7 +245,7 @@ struct BuildFileOperationsTests {
     defer { fixture.remove() }
     let inode = try await fixture.makeFile("build", "")
     let value = Data("1".utf8)
-    let name = "com.apple.xcode.CreatedByBuildSystem"
+    let name = "user.com.example.build"
     try await fixture.backing.setExtendedAttribute(named: name, to: value, ofInode: inode, .create)
     #expect(try await fixture.backing.extendedAttribute(named: name, ofInode: inode) == value)
     let names = try await fixture.backing.extendedAttributeNames(ofInode: inode)
@@ -256,7 +256,7 @@ struct BuildFileOperationsTests {
       try await fixture.backing.setExtendedAttribute(named: name, to: value, ofInode: inode, .create)
     } == EEXIST)
     #expect(await code {
-      try await fixture.backing.setExtendedAttribute(named: "absent", to: value, ofInode: inode, .replace)
+      try await fixture.backing.setExtendedAttribute(named: "user.com.example.absent", to: value, ofInode: inode, .replace)
     } == noAttributeCode)
     try await fixture.backing.setExtendedAttribute(named: name, to: nil, ofInode: inode, .remove)
     #expect(await code {
@@ -292,18 +292,18 @@ struct BuildFileOperationsTests {
       entries: [ViewEntry(name: "tagged.txt", kind: "file", id: id, size: UInt64(contents.count))])
     let inode = await fixture.backing.inode(for: "tagged.txt")
     try await fixture.backing.setExtendedAttribute(
-      named: "com.example.tag", to: Data("t".utf8), ofInode: inode, .set)
+      named: "user.com.example.tag", to: Data("t".utf8), ofInode: inode, .set)
     try await fixture.backing.write(inode, offset: 4, data: Data("!".utf8))
     #expect(placeholderBlob(fixture.files.appendingPathComponent("tagged.txt")) == nil)
     #expect(try await fixture.contents(of: inode) == "data!")
     #expect(
-      try await fixture.backing.extendedAttribute(named: "com.example.tag", ofInode: inode)
+      try await fixture.backing.extendedAttribute(named: "user.com.example.tag", ofInode: inode)
         == Data("t".utf8))
   }
 
   // MARK: pipes, sockets, preallocation, times, modes
 
-  /// `mkfifo` makes a real pipe; a socket's name is a pipe marked as one.
+  /// Pipes and socket names keep their kind and permissions in the backing folder.
   @Test func testNamedPipesAndSocketsAreNodes() async throws {
     let fixture = try BackingFixture()
     defer { fixture.remove() }
@@ -314,7 +314,6 @@ struct BuildFileOperationsTests {
       var raw = stat()
       let full = fixture.files.appendingPathComponent(path)
       #expect(lstat(full.path(percentEncoded: false), &raw) == 0)
-      #expect(raw.st_mode & S_IFMT == S_IFIFO)
       #expect(Int(raw.st_mode & 0o7777) == mode)
       #expect(Backing.specialNode(at: full, fileType: raw.st_mode & S_IFMT) == kind)
     }

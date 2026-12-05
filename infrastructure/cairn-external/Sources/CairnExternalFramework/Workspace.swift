@@ -3657,7 +3657,7 @@ func trimSlashes(_ text: String) -> String {
 struct DeletionScope: Sendable {
   private enum Extent: Sendable {
     case everywhere
-    case sparse(fetched: Pathspecs, populated: Set<String>)
+    case sparse(fetched: Pathspecs?, populated: Set<String>)
     case nowhere
   }
 
@@ -3672,7 +3672,10 @@ struct DeletionScope: Sendable {
       if folders.isEmpty && populated.isEmpty {
         extent = .nowhere
       } else {
-        extent = .sparse(fetched: Pathspecs(folders), populated: Set(populated))
+        // An empty pathspec means every path in a scan filter. Here it
+        // means no folders have been fetched.
+        let fetched = folders.isEmpty ? nil : Pathspecs(folders)
+        extent = .sparse(fetched: fetched, populated: Set(populated))
       }
     }
   }
@@ -3708,7 +3711,7 @@ struct DeletionScope: Sendable {
     switch extent {
     case .everywhere: true
     case .sparse(let fetched, let populated):
-      fetched.within(path) || visibleThroughPopulatedParents(path, populated: populated)
+      fetched?.within(path) == true || visibleThroughPopulatedParents(path, populated: populated)
     case .nowhere: false
     }
   }
@@ -3718,7 +3721,7 @@ struct DeletionScope: Sendable {
     switch extent {
     case .everywhere: true
     case .sparse(let fetched, _):
-      fetched.intersects(path) || removesContentsOfVisibleDirectory(path)
+      fetched?.intersects(path) == true || removesContentsOfVisibleDirectory(path)
     case .nowhere: false
     }
   }

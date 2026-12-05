@@ -37,11 +37,13 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-log.git", from: "1.12.1"),
   ],
   targets: [
+    .target(name: "CKwiftDBFileLock"),
     // The database, its functions and the sync engines. No networking, so it
     // also builds for WebAssembly.
     .target(
       name: "KwiftDB",
       dependencies: [
+        .target(name: "CKwiftDBFileLock", condition: .when(platforms: [.linux, .android])),
         .product(name: "Logging", package: "swift-log"),
       ],
       // No unsafe optimization flags: they make the package unusable as a
