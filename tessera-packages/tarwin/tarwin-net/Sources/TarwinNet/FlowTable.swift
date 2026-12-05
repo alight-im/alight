@@ -282,7 +282,7 @@ public struct FlowTable {
   public func remove(_ id: UInt64) -> Int? {
     guard let slot = slot(of: id) else { return nil }
     let place = probe(flow(atOccupied: slot))
-    guard place.slot == slot else { preconditionFailure("flow index disagrees with its slots") }
+    guard place.slot == slot else { preconditionFailure() }
     // Close the gap: every later name of the same probe run moves back
     // when its home lies at or before the gap, so no probe meets an empty
     // index slot before its stream.

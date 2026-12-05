@@ -65,7 +65,7 @@ public struct DatagramGroups {
 
   /// The group joined `index` joins after the oldest one still held.
   public func group(at index: Int) -> NetAddress {
-    precondition(index >= 0 && index < count, "group index out of range")
+    precondition(index >= 0 && index < count)
     // Invariant: `index < count <= limit`, and the storage holds `limit`
     // groups after the header (both initializers checked its length).
     let high = words[1 + 2 * index]
@@ -167,7 +167,7 @@ public struct ReceivePosts {
 
   /// The receive posted `offset` posts after the oldest one held.
   public func receive(at offset: Int) -> RegisteredReceive {
-    precondition(offset >= 0 && offset < count, "posted receive out of range")
+    precondition(offset >= 0 && offset < count)
     let s = slot(offset)
     return RegisteredReceive(
       process: words[s], key: words[s + 1], memory: words[s + 2], offset: words[s + 3],
@@ -185,7 +185,7 @@ public struct ReceivePosts {
 
   /// Hold `receive` as the newest. The caller checked there is room.
   func append(_ receive: RegisteredReceive) {
-    precondition(count < limit, "posted receives are full")
+    precondition(count < limit)
     let s = slot(count)
     words[s] = receive.process
     words[s + 1] = receive.key
@@ -197,7 +197,7 @@ public struct ReceivePosts {
 
   /// Drop the oldest receive.
   func removeFirst() {
-    precondition(count > 0, "no posted receive")
+    precondition(count > 0)
     words[1] = UInt64((Int(words[1]) + 1) % limit)
     words[2] -= 1
   }

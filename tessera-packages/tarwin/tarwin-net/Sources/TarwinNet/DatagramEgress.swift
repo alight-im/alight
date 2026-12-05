@@ -276,7 +276,7 @@ public struct DatagramEgressRing {
 
   /// The packet `offset` packets after the oldest one held.
   public func packet(at offset: Int) -> HeldPacket {
-    precondition(offset >= 0 && offset < count, "packet out of range")
+    precondition(offset >= 0 && offset < count)
     let s = slot(offset)
     let length = Int(words[s + 1] & 0xffff_ffff)
     let v6 = words[s + 2] >> 16 & 1 != 0
@@ -306,7 +306,7 @@ public struct DatagramEgressRing {
 
   /// Drop the oldest packet.
   public func removeFirst() {
-    precondition(count > 0, "no packet held")
+    precondition(count > 0)
     let length = words[slot(0) + 1] & 0xffff_ffff
     words[2] = UInt64((Int(words[2]) + 1) % packets)
     words[0] -= 1

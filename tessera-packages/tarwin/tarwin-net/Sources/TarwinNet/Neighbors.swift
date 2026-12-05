@@ -18,7 +18,7 @@ public struct LinkAddress: Equatable, Sendable {
   }
 
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < 6, "link address index out of range")
+    precondition(index >= 0 && index < 6)
     return UInt8(truncatingIfNeeded: value >> (40 - 8 * UInt64(index)))
   }
 

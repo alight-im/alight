@@ -214,15 +214,16 @@ private enum CopyObjectFailure: Error {
 }
 
 private func writeObjectStream(
-  _ output: FileHandle, source: FileHandle, packageHash: inout SHA256
+  _ output: FileHandle, source: FileHandle, expectedBytes: UInt64, packageHash: inout SHA256
 ) throws -> (digest: Digest256, bytes: UInt64) {
   var objectHash = SHA256()
   var total: UInt64 = 0
-  while true {
+  while total < expectedBytes {
+    let amount = min(UInt64(1024 * 1024), expectedBytes - total)
     let piece: Data
-    do { piece = try readChunk(source, count: 1024 * 1024) }
+    do { piece = try readChunk(source, count: Int(amount)) }
     catch { throw CopyObjectFailure.read }
-    if piece.isEmpty { return (objectHash.finish(), total) }
+    if piece.isEmpty { break }
     piece.withUnsafeBytes { bytes in
       packageHash.update(bytes)
       objectHash.update(bytes)
@@ -231,6 +232,13 @@ private func writeObjectStream(
     catch { throw CopyObjectFailure.write }
     total += UInt64(piece.count)
   }
+  if total == expectedBytes {
+    let extra: Data
+    do { extra = try readChunk(source, count: 1) }
+    catch { throw CopyObjectFailure.read }
+    if !extra.isEmpty { total += 1 }
+  }
+  return (objectHash.finish(), total)
 }
 
 // Separating the copy from the packing loop lets the mutation contract be
@@ -239,7 +247,8 @@ private func writeObjectStream(
 func copyPublicationObject(
   source: FileHandle, output: FileHandle, entry: TrainPackageEntry, packageHash: inout SHA256
 ) throws {
-  let copied = try writeObjectStream(output, source: source, packageHash: &packageHash)
+  let copied = try writeObjectStream(
+    output, source: source, expectedBytes: entry.size, packageHash: &packageHash)
   guard copied.bytes == entry.size, copied.digest == entry.digest else {
     throw TrainPackageArchiveError.objectChanged(entry.path)
   }
@@ -598,7 +607,6 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
         try output.write(contentsOf: piece)
         remaining -= amount
       }
-      try output.synchronize()
       try output.close()
     } catch let error as TrainPackageArchiveError {
       try? output.close()

@@ -118,7 +118,7 @@ public struct MpSessionTable {
 
   private func capacity(_ words: UnsafeMutableBufferPointer<UInt64>) -> Int {
     let capacity = words.count / Self.recordWords
-    precondition(recordCount <= capacity, "records are not this session's storage")
+    precondition(recordCount <= capacity)
     return capacity
   }
 

@@ -58,6 +58,9 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.power,
       cases: powerCases()),
     HostedSuite(
+      name: HostedSuiteName.bootUpdate,
+      cases: bootUpdateCases()),
+    HostedSuite(
       name: HostedSuiteName.devices,
       cases: deviceCases()),
     HostedSuite(

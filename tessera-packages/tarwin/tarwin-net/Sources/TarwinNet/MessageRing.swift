@@ -161,7 +161,7 @@ public struct MessageRing {
 
   /// The message `offset` messages after the oldest one held.
   public func message(at offset: Int) -> HeldMessage {
-    precondition(offset >= 0 && offset < count, "message out of range")
+    precondition(offset >= 0 && offset < count)
     let s = slot(offset)
     let length = Int(words[s + 1] & 0xffff_ffff)
     let source =
@@ -179,7 +179,7 @@ public struct MessageRing {
 
   /// Drop the oldest message.
   public func removeFirst() {
-    precondition(count > 0, "no message held")
+    precondition(count > 0)
     let length = words[slot(0) + 1] & 0xffff_ffff
     words[2] = UInt64((Int(words[2]) + 1) % packets)
     words[0] -= 1
@@ -335,7 +335,7 @@ public struct DirectReceiveList {
   // free list, the registration list and the index hold nothing else), so
   // its words lie inside the storage.
   private func entry(_ name: UInt64) -> Int {
-    precondition(name >= 1 && name <= words[0], "direct receive entry out of range")
+    precondition(name >= 1 && name <= words[0])
     return Self.header + (Int(name) - 1) * Self.entryWords
   }
 

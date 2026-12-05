@@ -463,6 +463,28 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testBootABFallbackHolds() {
+    let result = run("boot.ab-fallback")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "A/B fallback wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-ab-fallback\tfallback-countdown-and-confirmation\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-ab-fallback\texhaustion-recovery-and-refusal-charge\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-ab-fallback\tpower-loss-write-atomicity\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "boot-ab-fallback\tdamage-rejection\tcompleted-passed"
+      })
+  }
+
   func testDeviceRestartUnderLoadHolds() {
     let result = run("device.restart-under-load")
     XCTAssertEqual(

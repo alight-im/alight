@@ -737,6 +737,7 @@ public func probeMain(
           && word(boundMemory, 0x8020, 8) == 0
           && boundMemory[0x8028] == 0
           && word(boundMemory, 0x8030, 8) == 0
+          && word(boundMemory, 0x8038, 8) == inspected.entry + 0x10
       }
       // A missing import resolution refuses after RELR and authenticated
       // writes; every writable file-backed byte returns to its signed state.
@@ -767,6 +768,7 @@ public func probeMain(
         && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, fallbackFeatureSet, false)
         && provider.values == 1
         && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x10
+        && word(boundMemory, 0x8038, 8) == signedImageBase + inspected.entry + 0x10
         && boundMemory[0x8028] == 0
         && word(boundMemory, 0x8030, 8) == tlsSymbol
       let restaged = fallbackSelected
@@ -781,6 +783,7 @@ public func probeMain(
         && word(boundMemory, 0x8010, 8) == 0x0000_007f_0000_0000
         && word(boundMemory, 0x8018, 8) == 0x0000_005d_0000_0000
         && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x30
+        && word(boundMemory, 0x8038, 8) == signedImageBase + inspected.entry + 0x30
         && boundMemory[0x8028] == 1
         && word(boundMemory, 0x8030, 8) == tlsSymbol
 

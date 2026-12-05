@@ -474,6 +474,16 @@ interpolated precondition messages — both silent array machinery — are
 out of the file. `MpHandshake`/`MpJoinHandshake` answer
 `ackOptionOwed` without reaching the acknowledging body.
 
+NET-112 closes the string-literal class in the kernel profile. Assertion
+messages are ordinary `String`s even when their owner-invariant conditions
+always hold, and their construction machinery can be instantiated before
+dead-code elimination. Every compiled or shaped kernel-profile file now
+spells no string literal at all; a failed owner invariant still traps with
+file and line, and `check-kernel-profile.sh` rejects string literals beside
+its existing collection/class shape check. The hosted surface keeps exactly
+the same observable behavior because these messages are unreachable unless
+the owner has already violated memory or ordering invariants.
+
 What still blocks `TcpConnection` in `check-kernel-profile.sh`'s compiled
 list: the `-no-allocations` compile of the full set fails on three
 instantiations no user code names — `_ContiguousArrayStorage<String.Index>`,
@@ -485,10 +495,11 @@ call sites, so every array the diagnostic sees is dead before codegen and
 the failure is pre-DCE instantiation liveness, not a real allocation;
 a probe exercising `MpCapable.decode`/`MpJoin.decode`/`mpJoinHmac` over
 the base set reproduces nothing, ruling out the multipath decode/HMAC
-path. The next move is a probe bisection of what TcpConnection uniquely
+path. NET-112 removes assertion-message strings as a candidate source.
+The next move is a compile-probe bisection of what TcpConnection uniquely
 reaches — slab formatting inits, the receive plane, InlineArray<13,
-UInt32> multipath option access — adding one surface at a time to the
-probe until the instantiations appear.
+UInt32> multipath option access, raw-buffer rebasing — adding one surface
+at a time to the probe until the instantiations appear.
 
 ### Step 2: the pump and worker object graph
 

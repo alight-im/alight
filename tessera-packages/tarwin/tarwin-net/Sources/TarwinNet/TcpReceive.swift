@@ -23,7 +23,7 @@ public struct TcpReceiveAck: Equatable {
 
   /// Block `index`, which is below `sackCount`.
   public func sack(_ index: Int) -> SackBlock {
-    precondition(index >= 0 && index < sackCount, "sack block out of range")
+    precondition(index >= 0 && index < sackCount)
     let packed = index == 0 ? block0 : index == 1 ? block1 : index == 2 ? block2 : block3
     // A block is never empty and never longer than the receive buffer.
     return SackBlock(left: UInt32(truncatingIfNeeded: packed >> 32), right: UInt32(truncatingIfNeeded: packed))!
@@ -106,7 +106,7 @@ public struct TcpReassembly {
   public static func takes(flags: UInt8) -> Bool { flags & 0x16 == 0x10 }
 
   private func check(_ ring: Int, _ runs: Int) {
-    precondition(ring >= capacity && runs >= maxGaps, "receive storage shorter than the stream's")
+    precondition(ring >= capacity && runs >= maxGaps)
   }
 
   private static func run(_ lower: Int, _ upper: Int) -> UInt64 {
@@ -124,7 +124,7 @@ public struct TcpReassembly {
   public var atEnd: Bool { ready == 0 && fin == 0 }
 
   public func acknowledgement(runs: UnsafeBufferPointer<UInt64>) -> TcpReceiveAck {
-    precondition(runs.count >= maxGaps, "receive storage shorter than the stream's")
+    precondition(runs.count >= maxGaps)
     let closed = fin == ready
     let n = sack ? min(4, runCount) : 0
     func block(_ i: Int) -> UInt64 {
@@ -161,7 +161,7 @@ public struct TcpReassembly {
   /// the retained prefix. For passive handshake promotion only.
   mutating func acceptInitialContiguous(_ initial: PacketBytes, ring: UnsafeMutableRawBufferPointer)
   {
-    precondition(ring.count >= capacity, "receive storage shorter than the stream's")
+    precondition(ring.count >= capacity)
     precondition(ready == 0 && runCount == 0 && fin < 0 && initial.count <= capacity)
     store(initial, at: 0, ring: ring)
     ready = initial.count
@@ -267,7 +267,7 @@ public struct TcpReassembly {
   /// Show up to `upTo` in-order bytes without taking them, in at most two
   /// pieces. Returns how many were shown.
   public func peek(upTo: Int, ring: UnsafeRawBufferPointer, copy: (PacketBytes) -> Void) -> Int {
-    precondition(ring.count >= capacity, "receive storage shorter than the stream's")
+    precondition(ring.count >= capacity)
     let n = max(0, min(upTo, ready))
     let first = min(n, capacity - head)
     // Invariant: `head < capacity <= ring.count`; both pieces lie in the ring.
@@ -281,7 +281,7 @@ public struct TcpReassembly {
   public func withReadable<R>(
     upTo: Int, ring: UnsafeRawBufferPointer, _ body: (PacketBytes, PacketBytes) -> R
   ) -> R {
-    precondition(ring.count >= capacity, "receive storage shorter than the stream's")
+    precondition(ring.count >= capacity)
     let n = max(0, min(upTo, ready))
     let first = min(n, capacity - head)
     // Invariant: `head < capacity <= ring.count`; both pieces lie in the ring.

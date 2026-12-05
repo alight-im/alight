@@ -113,6 +113,7 @@ final class Host: @unchecked Sendable {
   private(set) var audits: [WakeHolder] = []
   private(set) var resumed: [(process: UInt64, deadline: UInt64)] = []
   private(set) var announced: [UInt64] = []
+  private(set) var thermalPollDeadlines: [UInt64] = []
   private(set) var infoPublications = 0
   private(set) var signalChanges = 0
   private(set) var destroyedElsewhere = 0
@@ -777,6 +778,9 @@ final class Host: @unchecked Sendable {
         if $0.recording { $0.firmwareSensorReads.append((zone: zone, owner: owner)) }
       }
       return host.read { $0.firmwareTemperatures[zone] ?? $0.firmwareTemperature }
+    }
+    func powerThermalPollDeadlineChanged(_ deadline: UInt64) {
+      host.record { if $0.recording { $0.thermalPollDeadlines.append(deadline) } }
     }
 
     /// The test plane: device 0 depends on 1 depends on 2, so a shutdown

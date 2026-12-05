@@ -196,7 +196,7 @@ public struct InterfaceName: Equatable, Sendable {
 
   /// Byte `index` of the name.
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < count, "interface name index out of range")
+    precondition(index >= 0 && index < count)
     let word: UInt64
     switch index >> 3 {
     case 0: word = word0
@@ -385,7 +385,7 @@ public struct InterfaceAddressList {
 
   /// The address at `position` in assignment order.
   public subscript(position: Int) -> InterfaceAddress {
-    precondition(position >= 0 && position < count, "interface address position out of range")
+    precondition(position >= 0 && position < count)
     // Invariant: `position < count <= limit`, and the storage holds
     // `limit` records.
     let at = base(position)
@@ -402,7 +402,7 @@ public struct InterfaceAddressList {
         validUntil: meta & 2 == 2 ? words[at + 3] : nil,
         preferredUntil: meta & 4 == 4 ? words[at + 4] : nil,
         temporary: meta & 8 == 8)
-    else { preconditionFailure("interface address record is not one this list wrote") }
+    else { preconditionFailure() }
     return value
   }
 

@@ -2,6 +2,9 @@
 
 What this mirror of the Alight monorepo holds. The monorepo lives in Cairn;
 this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
+Harmony, the Swift AI assistant, is open source as well but published in
+its own repository, [alight-im/harmony](https://github.com/alight-im/harmony);
+it is not part of this mirror.
 
 | Folder | Holds |
 | --- | --- |

@@ -578,7 +578,7 @@ public struct GroupMembershipTable {
 
     init(_ scratch: UnsafeMutableRawBufferPointer, family: IpFamily, source: NetAddress) {
       precondition(
-        scratch.count >= GroupMembershipTable.packetBytes(family), "membership packet buffer")
+        scratch.count >= GroupMembershipTable.packetBytes(family))
       self.scratch = scratch
       self.family = family
       self.source = source

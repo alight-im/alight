@@ -266,7 +266,7 @@ struct EndpointRingTable {
   /// entry joins the head of its port's chain. Nil, changing nothing, when
   /// the table is full.
   func insert(_ entry: EndpointRingEntry, ticket: UInt64) -> Int? {
-    precondition(number(of: ticket) == nil, "ring operation ticket used twice")
+    precondition(number(of: ticket) == nil)
     guard words[2] != 0 else { return nil }
     let name = Int(words[2])
     let l = link(name)

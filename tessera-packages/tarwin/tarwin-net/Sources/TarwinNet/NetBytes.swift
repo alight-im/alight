@@ -21,7 +21,7 @@ public struct PacketBytes {
   public var isEmpty: Bool { base.count == 0 }
 
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < base.count, "packet index out of range")
+    precondition(index >= 0 && index < base.count)
     // Invariant: `index` was just checked to lie inside `base`, which the
     // creator of this view keeps alive.
     return base.load(fromByteOffset: index, as: UInt8.self)
@@ -134,7 +134,7 @@ public struct PacketWriter {
 
   /// Overwrite one already written byte.
   public mutating func set(_ index: Int, _ byte: UInt8) {
-    precondition(index >= 0 && index < count, "packet index out of range")
+    precondition(index >= 0 && index < count)
     // Invariant: `index < count <= base.count`.
     base.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
   }
@@ -259,7 +259,7 @@ public struct NetAddress: Hashable, Sendable {
   public var count: Int { isV6 ? 16 : 4 }
 
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < count, "address index out of range")
+    precondition(index >= 0 && index < count)
     return index < 8
       ? UInt8(truncatingIfNeeded: high >> (56 - 8 * UInt64(index)))
       : UInt8(truncatingIfNeeded: low >> (120 - 8 * UInt64(index)))

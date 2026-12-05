@@ -23,7 +23,7 @@ public struct RssKey: Equatable, Sendable {
 
   /// Byte `index` of the key.
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < 40, "key index out of range")
+    precondition(index >= 0 && index < 40)
     return key[index]
   }
 
