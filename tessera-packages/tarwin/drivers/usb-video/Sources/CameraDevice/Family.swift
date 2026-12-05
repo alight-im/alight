@@ -97,6 +97,10 @@ public enum CameraControl: UInt8, Sendable, CaseIterable {
   /// The digital magnification the image processor applies, in the
   /// device's units.
   case digitalMultiplier
+  /// Horizontal aim in arc seconds; positive is clockwise seen from above.
+  case pan
+  /// Vertical aim in arc seconds; positive is up.
+  case tilt
 }
 
 public struct CameraControlDescription: Equatable, Sendable {

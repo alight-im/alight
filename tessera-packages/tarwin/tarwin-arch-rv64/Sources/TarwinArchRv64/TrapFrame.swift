@@ -68,6 +68,55 @@ public struct Rv64TrapFrame: ~Copyable {
   @_semantics("tarwin.context.any")
   public var isSystemCall: Bool { isUser && cause.isEnvironmentCallFromUser }
 
+  /// The user shadow-stack pointer captured at this entry, or nil for a
+  /// kernel entry. It is architectural thread state across the trap, not
+  /// proof that its address remains mapped or owned by the thread.
+  @_semantics("tarwin.context.any")
+  public var userShadowStackPointer: UInt64? {
+    isUser ? loadWord(Rv64TrapLayout.userSSP) : nil
+  }
+
+  /// Whether the captured user SSP has the shape a Zicfiss user return can
+  /// publish: nonzero, qword-aligned and in the canonical user half for the
+  /// active translation mode. Shadow-stack memory ownership and the leaf's
+  /// write-only encoding remain composition proofs.
+  @_semantics("tarwin.context.any")
+  public func validUserShadowStack(sv57: Bool) -> Bool {
+    guard let pointer = userShadowStackPointer else { return false }
+    return pointer != 0 && pointer & 7 == 0 && rvCanonicalUserAddress(pointer, sv57: sv57)
+  }
+
+  /// Replace the stopped user frame's shadow-stack pointer. This deliberately
+  /// narrow debugger/loader mutation refuses zero, misaligned, kernel-half and
+  /// noncanonical values rather than letting a raw frame write make the next
+  /// user return take a control-flow fault or run with a malformed SSP.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setUserShadowStackPointer(_ value: UInt64, sv57: Bool) -> Bool {
+    guard isUser, value != 0, value & 7 == 0,
+      rvCanonicalUserAddress(value, sv57: sv57)
+    else { return false }
+    storeWord(Rv64TrapLayout.userSSP, value)
+    return true
+  }
+
+  /// Validate only fixed architectural facts required before resuming user
+  /// execution: the frame returns to rv64 user mode with interrupts reopened
+  /// by SRET, a canonical even program counter, a canonical aligned stack and
+  /// a valid user shadow-stack pointer. This proves frame encoding, never
+  /// process memory, authority or image integrity.
+  @_semantics("tarwin.context.any")
+  public func canResumeUser(sv57: Bool) -> Bool {
+    let state = loadWord(Rv64TrapLayout.sstatus)
+    let pc = loadWord(Rv64TrapLayout.sepc)
+    let stack = loadWord(Rv64TrapLayout.sp)
+    return isUser && state & Rv64SStatus.spie != 0
+      && state & (3 << 32) == Rv64SStatus.uxl64
+      && pc & 1 == 0 && rvCanonicalUserAddress(pc, sv57: sv57)
+      && stack & 15 == 0 && rvCanonicalUserAddress(stack, sv57: sv57)
+      && validUserShadowStack(sv57: sv57)
+  }
+
   /// Section 10.2 rv64 result contract: a0 status, a1 detail, a2/a3 values.
   /// An rv64 `ecall` leaves `sepc` on the trap instruction rather than after
   /// it, so publishing results also completes the architectural system-call

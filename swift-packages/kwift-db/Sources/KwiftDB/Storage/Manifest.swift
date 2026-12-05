@@ -1,6 +1,16 @@
 import Foundation
 #if os(Windows)
 import WinSDK
+#elseif canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(Bionic)
+import Bionic
+#elseif canImport(WASILibc)
+import WASILibc
 #endif
 
 /// The durable file inventory and last sequence number for one database.
@@ -143,11 +153,7 @@ internal enum ManifestFile {
       let file = try FileHandle(forUpdating: next)
       try file.synchronize()
       try file.close()
-      if manager.fileExists(atPath: current.path) {
-        _ = try manager.replaceItemAt(current, withItemAt: next)
-      } else {
-        try manager.moveItem(at: next, to: current)
-      }
+      try AtomicFileMove.move(source: next, to: current)
       try synchronizeDirectory(directory)
     } catch let error as KwiftDBError {
       throw error

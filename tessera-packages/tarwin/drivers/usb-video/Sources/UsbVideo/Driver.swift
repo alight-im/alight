@@ -93,6 +93,23 @@ private struct ControlShape {
   let size: Int
   let signed: Bool
   let kind: Kind
+  /// Which signed 32-bit half of one paired class control this is; nil for
+  /// a control that is the whole value.
+  let pairComponent: Int?
+
+  init(
+    control: CameraControl, onCamera: Bool, selector: UInt8, bit: UInt32, size: Int,
+    signed: Bool, kind: Kind, pairComponent: Int? = nil
+  ) {
+    self.control = control
+    self.onCamera = onCamera
+    self.selector = selector
+    self.bit = bit
+    self.size = size
+    self.signed = signed
+    self.kind = kind
+    self.pairComponent = pairComponent
+  }
 
   static let all: [ControlShape] = [
     .init(control: .scanningMode, onCamera: true, selector: 0x01, bit: 0, size: 1, signed: false, kind: .ranged),
@@ -116,6 +133,12 @@ private struct ControlShape {
     .init(control: .focus, onCamera: true, selector: 0x06, bit: 5, size: 2, signed: false, kind: .ranged),
     .init(control: .focusAutomatic, onCamera: true, selector: 0x08, bit: 17, size: 1, signed: false, kind: .flag),
     .init(control: .zoom, onCamera: true, selector: 0x0b, bit: 9, size: 2, signed: false, kind: .ranged),
+    .init(
+      control: .pan, onCamera: true, selector: 0x0d, bit: 11, size: 8, signed: true,
+      kind: .ranged, pairComponent: 0),
+    .init(
+      control: .tilt, onCamera: true, selector: 0x0d, bit: 11, size: 8, signed: true,
+      kind: .ranged, pairComponent: 1),
     .init(control: .privacyShutter, onCamera: true, selector: 0x11, bit: 18, size: 1, signed: false, kind: .flag),
   ]
 }
@@ -401,6 +424,9 @@ public final class UsbVideoDriver {
     state = .starting
     for stream in streams {
       for (slot, control) in stream.controls.enumerated() {
+        // A paired control is one class control: its first half's exchange
+        // reads both halves.
+        guard (control.shape.pairComponent ?? 0) == 0 else { continue }
         var reads: [Read] = [.info]
         switch control.shape.kind {
         case .ranged: reads += [.minimum, .maximum, .resolution, .initial, .current]
@@ -572,14 +598,22 @@ public final class UsbVideoDriver {
 
   /// A control's value as the wire carries it, in the family's terms.
   private func decode(_ shape: ControlShape, _ bytes: [UInt8]) -> Int32 {
+    let width = shape.pairComponent == nil ? shape.size : 4
+    let start = (shape.pairComponent ?? 0) * 4
     var raw: UInt32 = 0
-    for index in 0..<shape.size { raw |= UInt32(bytes[index]) << (8 * UInt32(index)) }
+    for index in 0..<width { raw |= UInt32(bytes[start + index]) << (8 * UInt32(index)) }
     switch shape.kind {
     case .flag: return raw != 0 ? 1 : 0
     // Automatic, or with the iris left to the person.
     case .exposureMode: return raw == 2 || raw == 8 ? 1 : 0
     case .ranged, .lineFrequency:
-      if shape.size == 2, shape.signed { return Int32(Int16(truncatingIfNeeded: raw)) }
+      if shape.signed {
+        switch width {
+        case 1: return Int32(Int8(truncatingIfNeeded: raw))
+        case 2: return Int32(Int16(truncatingIfNeeded: raw))
+        default: return Int32(bitPattern: raw)
+        }
+      }
       return raw > UInt32(Int32.max) ? Int32.max : Int32(raw)
     }
   }
@@ -590,6 +624,21 @@ public final class UsbVideoDriver {
       raw = value != 0 ? (control.modes & 8 != 0 ? 8 : 2) : (control.modes & 1 != 0 ? 1 : 4)
     }
     return (0..<control.shape.size).map { UInt8(truncatingIfNeeded: raw >> (8 * UInt32($0))) }
+  }
+
+  /// Pan and tilt are one eight-byte class control. Setting either half
+  /// carries the other as it stands, never zeroed or invented.
+  private func encodePaired(_ control: Control, _ value: Int32, other: Int32) -> [UInt8] {
+    let first = control.shape.pairComponent == 0 ? value : other
+    let second = control.shape.pairComponent == 0 ? other : value
+    var bytes = [UInt8](repeating: 0, count: control.shape.size)
+    for (component, componentValue) in [first, second].enumerated() {
+      let raw = UInt32(bitPattern: componentValue)
+      for byte in 0..<4 {
+        bytes[component * 4 + byte] = UInt8(truncatingIfNeeded: raw >> (8 * UInt32(byte)))
+      }
+    }
+    return bytes
   }
 
   private func controlCompleted(_ completion: UsbRingCompletion, _ result: inout UsbVideoService) {
@@ -605,42 +654,54 @@ public final class UsbVideoDriver {
     switch purpose {
     case .read(let index, let slot, let read):
       let stream = streams[index]
-      var control = stream.controls[slot]
-      guard control.alive else { break }
-      let shape = control.shape
-      let got = bytes.count >= (read == .info ? 1 : shape.size)
-      switch read {
-      case .info:
-        // Bit 0: the control can be read; bit 1: it can be set.
-        if got, bytes[0] & 1 != 0 {
-          control.settable = bytes[0] & 2 != 0 && shape.control != .privacyShutter
-        } else {
-          control.alive = false
+      guard stream.controls[slot].alive else { break }
+      let asked = stream.controls[slot]
+      var positions = [slot]
+      if asked.shape.pairComponent != nil {
+        positions += stream.controls.indices.filter {
+          $0 != slot && stream.controls[$0].entity == asked.entity
+            && stream.controls[$0].shape.selector == asked.shape.selector
+            && stream.controls[$0].shape.pairComponent != nil
         }
-      case .minimum: if got { control.minimum = decode(shape, bytes) } else { control.alive = false }
-      case .maximum: if got { control.maximum = decode(shape, bytes) } else { control.alive = false }
-      case .resolution:
-        // A control that will not say its step, or its first value, is
-        // still a control.
-        guard got else { break }
-        if shape.kind == .exposureMode {
-          control.modes = bytes[0]
-        } else {
-          control.step = UInt32(max(0, decode(shape, bytes)))
-        }
-      case .initial: if got { control.initial = decode(shape, bytes) }
-      case .current:
-        guard got else {
-          if state == .starting { control.alive = false }
-          break
-        }
-        let value = decode(shape, bytes)
-        if state != .starting, control.current != value {
-          stream.owed.append(.control(shape.control, value))
-        }
-        control.current = value
       }
-      stream.controls[slot] = control
+      // One answer describes both halves of a paired class control.
+      for position in positions {
+        var control = stream.controls[position]
+        let shape = control.shape
+        let got = bytes.count >= (read == .info ? 1 : shape.size)
+        switch read {
+        case .info:
+          // Bit 0: the control can be read; bit 1: it can be set.
+          if got, bytes[0] & 1 != 0 {
+            control.settable = bytes[0] & 2 != 0 && shape.control != .privacyShutter
+          } else {
+            control.alive = false
+          }
+        case .minimum: if got { control.minimum = decode(shape, bytes) } else { control.alive = false }
+        case .maximum: if got { control.maximum = decode(shape, bytes) } else { control.alive = false }
+        case .resolution:
+          // A control that will not say its step, or its first value, is
+          // still a control.
+          guard got else { break }
+          if shape.kind == .exposureMode {
+            control.modes = bytes[0]
+          } else {
+            control.step = UInt32(max(0, decode(shape, bytes)))
+          }
+        case .initial: if got { control.initial = decode(shape, bytes) }
+        case .current:
+          guard got else {
+            if state == .starting { control.alive = false }
+            break
+          }
+          let value = decode(shape, bytes)
+          if state != .starting, control.current != value {
+            stream.owed.append(.control(shape.control, value))
+          }
+          control.current = value
+        }
+        stream.controls[position] = control
+      }
     case .probeSet(let index):
       let stream = streams[index]
       guard case .configure(let tag)? = stream.pending else { break }
@@ -850,6 +911,7 @@ public final class UsbVideoDriver {
         for slot in stream.controls.indices
         where stream.controls[slot].alive && stream.controls[slot].entity == bytes[1]
           && stream.controls[slot].shape.selector == bytes[3]
+          && (stream.controls[slot].shape.pairComponent ?? 0) == 0
         {
           enqueue(readJob(stream, slot, .current))
         }
@@ -999,11 +1061,24 @@ public final class UsbVideoDriver {
       var value = max(minimum, min(asked, maximum))
       let step = Int64(stream.controls[slot].step)
       if step > 1 { value = Int32(Int64(minimum) + (Int64(value) - Int64(minimum)) / step * step) }
+      let control = stream.controls[slot]
+      let output: [UInt8]
+      if control.shape.pairComponent != nil {
+        guard
+          let other = stream.controls.first(where: {
+            $0.alive && $0.entity == control.entity && $0.shape.selector == control.shape.selector
+              && ($0.shape.pairComponent ?? -1) != (control.shape.pairComponent ?? -2)
+          })?.current
+        else { return reply(.invalid) }
+        output = encodePaired(control, value, other: other)
+      } else {
+        output = encode(control, value)
+      }
       stream.pending = .control(tag: tag)
       enqueue(
         Job(
-          setup: entity(0x01, stream.controls[slot].shape.selector, stream.controls[slot].entity),
-          output: encode(stream.controls[slot], value),
+          setup: entity(0x01, control.shape.selector, control.entity),
+          output: output,
           purpose: .setControl(stream: stream.index, control: slot, value)))
     }
   }

@@ -36,7 +36,7 @@ private final class DeviceSuiteCard: HostedDeviceRegisters, @unchecked Sendable 
   func store(offset: UInt64, width: Int, value: UInt64) {}
 }
 
-private func deviceOutcome(
+func deviceOutcome(
   _ behavior: String, _ failures: [String], machineFaults: UInt64
 ) -> HostedCaseOutcome {
   let passed = failures.isEmpty
@@ -760,5 +760,6 @@ func deviceCases() -> [HostedCase] {
   [
     makeDmaIsolationCase(),
     makeInterruptDeliveryCase(),
+    makeHotplugRemovalCase(),
   ]
 }

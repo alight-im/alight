@@ -146,8 +146,8 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     let has: UInt8 = options.controls ? 1 : 0
     var entities: [UInt8] = []
     // Camera terminal: scanning mode (D0), exposure mode (D1), exposure
-    // time (D3), iris (D7), roll (D13), privacy (D18).
-    entities += [18, 0x24, 2, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, has * 0x8b, has * 0x20, has * 0x04]
+    // time (D3), iris (D7), pan/tilt (D11), roll (D13), privacy (D18).
+    entities += [18, 0x24, 2, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, has * 0x8b, has * 0x28, has * 0x04]
     // Processing unit: brightness (D0), contrast (D1), white balance
     // temperature (D6) and its automatic mode (D12), the hue's automatic
     // mode (D11) and the digital multiplier (D14).
@@ -237,7 +237,10 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   private func resetState() {
     values = [:]
     if options.controls {
-      for (key, control) in Self.controls { values[key] = control.initial }
+      for (key, control) in Self.controls {
+        values[key] = control.initial
+        if let second = control.secondInitial { values[Self.panTiltTiltKey] = second }
+      }
     }
     probe = parameters(modes[0], interval: Self.intervals[0])
     committed = nil
@@ -497,12 +500,21 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     var readOnly = false
     /// No least and greatest: a flag or a set of modes.
     var plain = false
+    /// The second signed 32-bit half of a paired control, when there is one.
+    var secondMinimum: Int32?
+    var secondMaximum: Int32?
+    var secondStep: Int32?
+    var secondInitial: Int32?
   }
 
   static let scanningMode: UInt16 = 0x0101
   static let exposureMode: UInt16 = 0x0102
   static let exposureTime: UInt16 = 0x0104
   static let iris: UInt16 = 0x0109
+  static let panTilt: UInt16 = 0x010d
+  /// The tilt half of the one class control, which `values` cannot carry
+  /// under the same key.
+  private static let panTiltTiltKey: UInt16 = 0xff0d
   static let roll: UInt16 = 0x010f
   static let privacy: UInt16 = 0x0111
   static let brightness: UInt16 = 0x0202
@@ -519,6 +531,10 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     exposureMode: .init(size: 1, minimum: 1, maximum: 8, step: 0x09, initial: 8, plain: true),
     exposureTime: .init(size: 4, minimum: 1, maximum: 10_000, step: 1, initial: 156),
     iris: .init(size: 2, minimum: 100, maximum: 1100, step: 50, initial: 400),
+    // Arc seconds: pan ±180 degrees by one degree, tilt ±50 by half one.
+    panTilt: .init(
+      size: 8, minimum: -648_000, maximum: 648_000, step: 3600, initial: 0,
+      secondMinimum: -180_000, secondMaximum: 180_000, secondStep: 1800, secondInitial: 0),
     roll: .init(size: 2, minimum: -1800, maximum: 1800, step: 10, initial: 0),
     privacy: .init(size: 1, minimum: 0, maximum: 1, step: 1, initial: 0, readOnly: true, plain: true),
     brightness: .init(size: 2, minimum: -64, maximum: 64, step: 1, initial: 0),
@@ -550,6 +566,18 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     notifications.append([1, 2, 0, 0x02, 0, UInt8(truncatingIfNeeded: brightness), UInt8(truncatingIfNeeded: brightness >> 8)])
   }
 
+  /// The paired aim control as the camera holds it.
+  public var panTiltPosition: (pan: Int32, tilt: Int32) {
+    (values[Self.panTilt] ?? 0, values[Self.panTiltTiltKey] ?? 0)
+  }
+
+  /// The camera's own mechanism moved its aim.
+  public func driftPanTilt(pan: Int32, tilt: Int32) {
+    values[Self.panTilt] = pan
+    values[Self.panTiltTiltKey] = tilt
+    notifications.append([1, 1, 0, 0x0d, 0, 0])
+  }
+
   public func button(_ pressed: Bool) {
     notifications.append([2, 1, 0, pressed ? 1 : 0])
   }
@@ -575,18 +603,40 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       let raw = UInt32(bitPattern: value)
       return .data((0..<control.size).map { UInt8(truncatingIfNeeded: raw >> (8 * UInt32($0))) })
     }
+    func pairedBytes(_ pan: Int32, _ tilt: Int32) -> SimulatedResponse {
+      var data = [UInt8](repeating: 0, count: 8)
+      for (component, value) in [pan, tilt].enumerated() {
+        let raw = UInt32(bitPattern: value)
+        for byte in 0..<4 {
+          data[component * 4 + byte] = UInt8(truncatingIfNeeded: raw >> (8 * UInt32(byte)))
+        }
+      }
+      return .data(data)
+    }
+    let paired = key == Self.panTilt
     switch setup.request {
     case 0x86:
       var info: UInt8 = control.readOnly ? 0x09 : 0x03
       if held(key) { info |= 0x04 }
       return .data([info])
     case 0x85: return .data([UInt8(control.size), 0])
-    case 0x81: return bytes(values[key] ?? control.initial)
-    case 0x87: return bytes(control.initial)
-    case 0x84: return bytes(control.step)
+    case 0x81:
+      if paired { return pairedBytes(values[key] ?? 0, values[Self.panTiltTiltKey] ?? 0) }
+      return bytes(values[key] ?? control.initial)
+    case 0x87:
+      if paired { return pairedBytes(control.initial, control.secondInitial ?? control.initial) }
+      return bytes(control.initial)
+    case 0x84:
+      if paired { return pairedBytes(control.step, control.secondStep ?? control.step) }
+      return bytes(control.step)
     case 0x82, 0x83:
       // A flag has no least and greatest.
       guard !control.plain else { return .stall }
+      if paired {
+        return setup.request == 0x82
+          ? pairedBytes(control.minimum, control.secondMinimum ?? control.minimum)
+          : pairedBytes(control.maximum, control.secondMaximum ?? control.maximum)
+      }
       return bytes(setup.request == 0x82 ? control.minimum : control.maximum)
     case 0x01:
       guard !control.readOnly else {
@@ -596,6 +646,30 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       guard data.count == control.size, Int(setup.length) == control.size else {
         noteProtocolError("a control set with the wrong length")
         return .stall
+      }
+      func signed32(_ bytes: [UInt8]) -> Int32 {
+        var raw: UInt32 = 0
+        for (index, byte) in bytes.enumerated() { raw |= UInt32(byte) << (8 * UInt32(index)) }
+        return Int32(bitPattern: raw)
+      }
+      if paired {
+        guard let tiltMinimum = control.secondMinimum, let tiltMaximum = control.secondMaximum,
+          let tiltStep = control.secondStep
+        else { return .stall }
+        let pan = signed32(Array(data[0..<4]))
+        let tilt = signed32(Array(data[4..<8]))
+        guard pan >= control.minimum, pan <= control.maximum,
+          (pan - control.minimum) % control.step == 0,
+          tilt >= tiltMinimum, tilt <= tiltMaximum, (tilt - tiltMinimum) % tiltStep == 0
+        else {
+          noteProtocolError("a paired control set to a value it does not have")
+          return .stall
+        }
+        // Not a breach: the host cannot know before it asks.
+        if held(key) { return .stall }
+        values[key] = pan
+        values[Self.panTiltTiltKey] = tilt
+        return .ack
       }
       var raw: UInt32 = 0
       for (index, byte) in data.enumerated() { raw |= UInt32(byte) << (8 * UInt32(index)) }
