@@ -7,7 +7,7 @@ name: CI
 # those, each against its own restored SwiftPM cache. A validation range that
 # touches no Swift package starts no build job.
 #
-# Mirror pushes do not trigger this workflow. They are synthetic Cairn
+# Most mirror pushes do not trigger this workflow. They are synthetic Cairn
 # backports and can arrive seconds apart while the mirror catches up; one
 # uncancellable matrix per push would queue faster than any finite runner pool
 # can drain. Canonical review already happened in Cairn, so main is validated
@@ -21,6 +21,18 @@ name: CI
 # chain can start. The weekly full matrix is the whole-tree backstop. Pull
 # requests still receive an independent verdict for their own merge commit.
 #
+# The one push exception is `.github` itself. Workflow and detection-script
+# changes are the machinery every later verdict depends on, so waiting for the
+# next hourly batch would leave the mirror without prompt evidence exactly
+# when that evidence machinery changed. Those pushes validate their own exact
+# event range. Detection strips `.github` inputs and injects one bounded smoke
+# package, so the fast feedback does not reopen the one-matrix-per-mirror-
+# backport flood the batching design rejects; when the same push also carries
+# source changes, the ordinary dirty-package closure validates those too.
+# Push runs are deliberately never validation-base checkpoints: their ranges
+# are event-local fast feedback rather than the scheduled chain's batched
+# whole-mirror evidence.
+#
 # This high-frequency mirror workflow intentionally uses no macOS runners:
 # neither macOS jobs nor iOS simulator jobs run here. Tagged releases and
 # macOS packaging are release.yml's job, triggered by hand.
@@ -32,8 +44,9 @@ name: CI
 #
 # Reliability rules, deliberate for a mirror whose canonical history moves
 # in Cairn and lands here in bursts:
-# - Nothing cancels or skips an in-flight run: every pull request and every
-#   scheduled batch gets a complete verdict. There is deliberately no
+# - Nothing cancels or skips an in-flight run: every pull request, every
+#   infrastructure push and every scheduled batch gets a complete verdict.
+#   There is deliberately no
 #   `concurrency` group, because even `cancel-in-progress: false` retires a
 #   queued run when another arrives. Bounded `timeout-minutes` on every job
 #   keeps one hung compile or test from occupying a runner for the six-hour
@@ -176,6 +189,9 @@ name: CI
 
 on:
   pull_request:
+  push:
+    paths:
+      - '.github/**'
   workflow_dispatch:
     inputs:
       full:
@@ -307,6 +323,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_BEFORE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
           SCHEDULE: ${{ github.event.schedule }}
           FULL_INPUT: ${{ inputs.full }}
           REPOSITORY: ${{ github.repository }}
@@ -314,18 +331,23 @@ jobs:
           AFTER: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Pull requests diff against their merge base. The weekly drift run
-          # and explicit full dispatches have no base. Other scheduled and
-          # manual runs checkpoint from the newest green batched validation on
-          # the same branch: a failed batch is deliberately never a checkpoint,
-          # so the next range still contains everything it was meant to cover.
-          # With no green checkpoint at all, the chain restarts from the parent
-          # of the oldest batch GitHub still reports. That keeps a failed first
-          # batch inside every later range instead of letting an unrelated
-          # later range turn the current head green without exercising it.
-          # Whole-tree evidence remains the weekly full matrix's job. Pull
-          # requests are never checkpoints because their merge commits are
-          # ephemeral rather than durable mirror history.
+          # Pull requests diff against their merge base. Infrastructure push
+          # runs diff against the exact preceding push commit GitHub reports:
+          # they are prompt feedback for the workflow machinery, not batched
+          # checkpoint evidence. The weekly drift run and explicit full
+          # dispatches have no base. Other scheduled and manual runs checkpoint
+          # from the newest green batched validation on the same branch: a
+          # failed batch is deliberately never a checkpoint, so the next range
+          # still contains everything it was meant to cover. With no green
+          # checkpoint at all, the chain restarts from the parent of the oldest
+          # batch GitHub still reports. That keeps a failed first batch inside
+          # every later range instead of letting an unrelated later range turn
+          # the current head green without exercising it. Whole-tree evidence
+          # remains the weekly full matrix's job. Pull requests and
+          # infrastructure pushes are never checkpoints: pull-request merge
+          # commits are ephemeral rather than durable mirror history, while a
+          # path-filtered push verdict can be event-local rather than a batch
+          # over every mirror change since the preceding checkpoint.
           base=""
           need_base=0
           cold_cache=0
@@ -352,6 +374,17 @@ jobs:
               else
                 base="$EVENT_BEFORE"
               fi ;;
+            push)
+              # GitHub's push event carries the preceding branch head. For the
+              # append-only mirror this is usually the checked-out head's
+              # parent, which the depth-two checkout already carries; a push
+              # containing several commits fetches the older boundary below.
+              # A zero before-sha (a new branch) is already the workflow's
+              # no-base everything-dirty contract. These runs never become
+              # checkpoint evidence for the scheduled chain, so a path-filtered
+              # event cannot masquerade as validation of unrelated source
+              # pushes that did not trigger it.
+              base="$PUSH_BEFORE" ;;
             workflow_dispatch)
               if [ "$FULL_INPUT" != true ]; then
                 need_base=1

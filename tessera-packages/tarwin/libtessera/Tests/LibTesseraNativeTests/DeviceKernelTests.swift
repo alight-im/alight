@@ -195,6 +195,11 @@ private var everyDeviceISA: [CallISA] { [.aarch64, .x64, .rv64] }
 /// record and records the words the provider decoded.
 private final class DeviceRootKernel: DeviceRootCallContext {
   var asked: [[UInt64]] = []
+  var eventKind = DeviceRootRecord.eventAddition
+  var eventNode: UInt64 = 0
+  var changeSecond: UInt64 = 1
+  var mutateNode: ((inout [UInt64], Int) -> Void)?
+  var mutateEvent: ((inout [UInt64]) -> Void)?
 
   private func writeNode(_ words: inout [UInt64], at base: Int) {
     words[base] = DeviceRootRecord.version
@@ -232,21 +237,24 @@ private final class DeviceRootKernel: DeviceRootCallContext {
 
   func change(root: UInt64, after: UInt64) -> CallResult {
     asked.append([root, after])
-    return CallResult(detail: DeviceRootChangeQuery.changes, first: 9, second: 1)
+    return CallResult(detail: DeviceRootChangeQuery.changes, first: 9, second: changeSecond)
   }
 
   func snapshotNode(root: UInt64, revision: UInt64, index: UInt64, output: UInt64) -> CallResult {
     asked.append([root, revision, index, output])
     var words = [UInt64](repeating: 0, count: DeviceRootRecord.nodeWords)
     writeNode(&words, at: 0)
+    mutateNode?(&words, 0)
     return write(words, to: output)
   }
 
   func changeEvent(root: UInt64, revision: UInt64, index: UInt64, output: UInt64) -> CallResult {
     asked.append([root, revision, index, output])
     var words = [UInt64](repeating: 0, count: DeviceRootRecord.eventWords)
-    words[0] = DeviceRootRecord.eventAddition
-    writeNode(&words, at: 2)
+    words[0] = eventKind
+    words[1] = eventNode
+    if eventKind == DeviceRootRecord.eventAddition { writeNode(&words, at: 2) }
+    mutateEvent?(&words)
     return write(words, to: output)
   }
 }
@@ -287,6 +295,64 @@ private final class DeviceRootKernel: DeviceRootCallContext {
     }
     #expect(tessera.gate.entries == entries)
   }
+}
+
+@Test func deviceRootRecordsRejectOutOfRangeScalarsAndIgnoreReservedWords() throws {
+  let kernel = DeviceRootKernel()
+  var tessera = LibTessera(gate: ProviderGate(isa: .aarch64, provider: DeviceRootCalls(kernel)))
+  let root = Handle(raw: 0x31)
+
+  let corruptions: [(Int, UInt64)] = [
+    (0, 2), // version
+    (3, 9), // location kind
+    (9, UInt64(UInt32.max) + 1), // class
+    (11, 17), // aperture count
+    (12, UInt64(Int.max) + 1), // wired interrupts
+    (13, UInt64(UInt32.max) + 1), // power-state mask
+    (15, UInt64(UInt8.max) + 1), // bus revision
+  ]
+  for (word, value) in corruptions {
+    kernel.mutateNode = { words, base in words[base + word] = value }
+    #expect(throws: TesseraError(.badState)) {
+      try tessera.deviceRootSnapshotNode(root, revision: 9, index: 0)
+    }
+  }
+
+  kernel.mutateNode = { words, base in
+    words[base + 3] = DeviceRootRecord.locationPci
+    words[base + 4] = UInt64(UInt16.max) + 1
+  }
+  #expect(throws: TesseraError(.badState)) {
+    try tessera.deviceRootSnapshotNode(root, revision: 9, index: 0)
+  }
+
+  kernel.changeSecond = UInt64(Int.max) + 1
+  #expect(throws: TesseraError(.badState)) {
+    try tessera.deviceRootChange(root)
+  }
+  kernel.changeSecond = 1
+
+  // Reserved location bits, unknown flag bits and aperture words outside the
+  // count are not part of version 1's decoded facts. Ignoring them keeps the
+  // reader compatible with additive uses of the fixed record shape.
+  kernel.mutateNode = { words, base in
+    words[base + 5] = 1
+    words[base + 14] = 3
+    words[base + 18] = 3
+    words[base + 22] = 1
+  }
+  #expect(try tessera.deviceRootSnapshotNode(root, revision: 9, index: 0).mmio.count == 2)
+
+  kernel.mutateNode = nil
+  kernel.eventKind = DeviceRootRecord.eventOrderlyRemoval
+  kernel.eventNode = 42
+  kernel.mutateEvent = { words in words[2] = 1 }
+  #expect(try tessera.deviceRootChangeEvent(root, revision: 9, index: 0) == .orderlyRemoval(node: 42))
+
+  kernel.eventKind = DeviceRootRecord.eventAddition
+  kernel.mutateEvent = { words in words[1] = 1 }
+  let expected = try tessera.deviceRootSnapshotNode(root, revision: 9, index: 0)
+  #expect(try tessera.deviceRootChangeEvent(root, revision: 9, index: 0) == .addition(expected))
 }
 
 /// The kernel's fence provider over a timeline the test keeps.

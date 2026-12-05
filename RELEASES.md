@@ -96,6 +96,24 @@ against enrolled roots remains `tarwin-package-check`'s contract.
 machine-read update record and `TRL1` the machine-read layout inventory;
 each serves a distinct contract.
 
+Before upload, release automation stages the mirror's exact document tree
+with `tarwin-package-pack mirrorstage`. Staging extracts the package only
+under a temporary sibling, authenticates the extraction end to end under
+installation trust, cross-checks the archive header and only then moves the
+tree atomically to the operator-visible output. The output must not already
+exist, so staging never merges into a tree that may carry stale objects and
+an unauthenticated or incomplete train never appears at the mirror root.
+`tarwin-package-pack mirrorlayoutcheck` authenticates the package again and
+requires the prepared tree to be exactly that authenticated publication
+namespace: foreign files or directories, links and other non-regular entries
+fail before comparison, then every object is byte-compared in one streaming
+pass read to end of file rather than trusting a size sampled before the
+pass: overlapping corruption fails at its exact byte, and a missing,
+truncated, overlong or changed object fails before upload. The tree
+intentionally does not tolerate `.DS_Store` or `._*` metadata spill; those
+host artifacts must be excluded rather than carried into the mirror
+namespace.
+
 Neither the package archive nor its self-contained release layout is what a
 device downloads: update objects are served behind an HTTP/1.1 mirror.
 `tarwin-package-pack mirrorcheck` closes that distribution loop. It
@@ -132,11 +150,13 @@ same branch to the current head: a checkpoint is accepted only when GitHub's
 comparison API proves the tested head descends from it, the scan walks green
 batched runs newest-first, and a green run left behind on rewritten or
 force-pushed mirror history is skipped rather than diffed backwards. When
-the comparison instead proves the tested head is interior to a range a newer
-green batch already validated, the checkpoint chain already covers every
-change up to that head, so the validation range is deliberately empty: the
-batch passes as an empty-matrix green no-op without aborting or skipping
-anything in flight, and is itself a sound checkpoint. A failed checkpointed
+the comparison instead proves the tested head is an ancestor of a newer
+green run's head, that newer endpoint validation is not evidence for the
+older tree: incremental validation diffs net endpoints, and an intermediate
+package state can be invisible there after another change or a revert. The
+scan therefore continues to an older green checkpoint this head descends
+from, and the late batch still reaches a complete verdict over its own
+validation range rather than passing as a no-op. A failed checkpointed
 batch never becomes a checkpoint, so the next delta still contains that
 batch's range. Before the first green checkpoint the chain restarts from the
 parent of the oldest scheduled or manual batch found in the bounded scan of
@@ -147,7 +167,8 @@ completed — an API outage, a scan that overruns its hard time budget or a
 base that cannot be confirmed as an ancestor of the tested head — detection
 treats every package as dirty rather than risking an unvalidated gap, while
 a scan that produces no deliberate answer at all is a detector defect that
-fails the run instead of silently paying the full matrix on every batch. The weekly full matrix is the whole-tree backstop. A manual dispatch
+fails the run instead of silently paying the full matrix on every batch.
+The weekly full matrix is the whole-tree backstop. A manual dispatch
 defaults to the full matrix. Pull requests still receive an independent
 verdict against their own base. When a main validation range dirties a package
 registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs build its
@@ -158,12 +179,12 @@ package's products by architecture into build-job chunks sized to the fixed
 upload fanout, so the products of one chunk share the checkout and
 incremental release object tree and every chunk reuses the package's shared
 cache namespace, but the distribution contract is unchanged: upload fans out
-into one `<product>-linux-<arch>` artifact per product. An incremental run does not carry artifacts for packages its range
-did not dirty, so the current binary for an undisturbed package is on the
-latest main validation run whose dirty closure included it and whose binary
-leg for that product succeeded, not automatically on the newest validation
-run. Mirror CI is deliberately Linux-only; macOS arm64 builds are the release
-workflow's job.
+into one `<product>-linux-<arch>` artifact per product. An incremental run
+does not carry artifacts for packages its range did not dirty, so the
+current binary for an undisturbed package is on the latest main validation
+run whose dirty closure included it and whose binary leg for that product
+succeeded, not automatically on the newest validation run. Mirror CI is
+deliberately Linux-only; macOS arm64 builds are the release workflow's job.
 
 Those binary jobs are incremental without being cache-trusting. SwiftPM object
 caches are keyed by toolchain, purpose, architecture and a fingerprint of the
@@ -262,13 +283,18 @@ outside any individual range.
 Every CI run is independent: `ci.yml` deliberately has no concurrency group,
 so a later dispatch never retires a queued or in-flight validation, matrix
 fan-out bounds only how many legs run at once, and every job carries a
-bounded timeout. Transient network loss is isolated from source verdicts
-rather than ignored: checkouts and artifact uploads retry once, compile and
-test failures with SwiftPM dependency-fetch outage signatures retry once,
-and validation-base fetches are bounded and retried before an
-everything-dirty fallback is accepted. A genuine resolution or compile
-failure either matches no outage signature or fails the retry exactly as
-before.
+bounded timeout. Detection enforces that uncancelled shape before choosing
+a validation base: a workflow or job `concurrency` key, a job without a
+bounded `timeout-minutes` or a matrix strategy that does not explicitly set
+`fail-fast: false` fails the run. A reintroduced cancellation surface
+therefore cannot become checkpoint evidence while silently weakening every
+later range that depends on complete verdicts. Transient network loss is
+isolated from source verdicts rather than ignored: checkouts and artifact
+uploads retry once, compile and test failures with SwiftPM dependency-fetch
+outage signatures retry once, and validation-base fetches are bounded and
+retried before an everything-dirty fallback is accepted. A genuine
+resolution or compile failure either matches no outage signature or fails
+the retry exactly as before.
 
 `.github` is not package source. The workflow removes those paths from the
 package input and, whenever a validation range includes them, adds the first

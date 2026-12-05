@@ -171,8 +171,11 @@ public struct DeviceRootChange: Equatable, Sendable {
 }
 
 /// Decode one node record at word `base` of `bytes`. The kernel owns the
-/// wire; a malformed kind or count is kernel state corruption, not user
-/// input.
+/// wire, but the record still crosses a privilege boundary into a driver:
+/// every scalar is range-checked before it is narrowed. Reserved and unused
+/// words remain ignored so version-1 readers tolerate additive facts such as
+/// the bus revision word. A malformed record is kernel state corruption
+/// reported as `BadState`, never a trap in the driver.
 @inline(__always)
 private func deviceRootNode(
   _ bytes: UnsafeRawBufferPointer, at base: Int
@@ -180,9 +183,14 @@ private func deviceRootNode(
   @inline(__always)
   func word(_ index: Int) -> UInt64 { Wire.u64(bytes, (base + index) * 8) }
   guard word(0) == 1, word(11) <= 16 else { throw TesseraError(.badState) }
+  guard word(9) <= UInt64(UInt32.max), word(12) <= UInt64(Int.max),
+    word(13) <= UInt64(UInt32.max), word(15) <= UInt64(UInt8.max)
+  else { throw TesseraError(.badState) }
   let location: DeviceRootLocation
   switch word(3) {
   case 1:
+    guard word(4) <= UInt64(UInt16.max), word(5) <= UInt64(UInt16.max)
+    else { throw TesseraError(.badState) }
     location = .pci(segment: UInt16(word(4)), requester: UInt16(word(5)))
   case 2:
     location = .firmware(word(4))
@@ -237,9 +245,9 @@ extension LibTessera {
     _ root: Handle, after revision: UInt64? = nil
   ) throws(TesseraError) -> DeviceRootChange {
     let result = try call(TarwinCall.deviceRootChange, root.raw, revision ?? .max)
-    guard let kind = DeviceRootChangeKind(rawValue: result.detail) else {
-      throw TesseraError(.badState)
-    }
+    guard let kind = DeviceRootChangeKind(rawValue: result.detail),
+      result.second <= UInt64(Int.max)
+    else { throw TesseraError(.badState) }
     return DeviceRootChange(kind: kind, revision: result.first, count: Int(result.second))
   }
 

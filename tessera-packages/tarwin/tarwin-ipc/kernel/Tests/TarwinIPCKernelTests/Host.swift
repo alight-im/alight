@@ -194,6 +194,7 @@ final class Host: @unchecked Sendable {
         timerRecords: slab(TimerRecord.self, timerPool),
         timerHeaders: slab(ObjectHeader.self, timerPool),
         timerIndex: slab(Int.self, timerBuckets),
+        timerAccounts: slab(TimerProcessAccount.self, processes),
         timerShards: slab(TimerShard.self, timerShards),
         timerTables: slab(TimerTable.self, timerShards),
         perShard: timersPerShard ?? timerPool,

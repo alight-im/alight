@@ -38,7 +38,12 @@
 //   (section 12.3);
 // - a thread asleep to a deadline that another thread wakes first is told
 //   so, and a thread removed from the scheduler is gone from its run queue
-//   (section 17.2).
+//   (section 17.2);
+// - the cluster's frequency pass asks its synthetic hardware for the exact
+//   operating point the saturated demand selects, a thermal ceiling moves
+//   the request to the fastest point it keeps or to the slowest one with
+//   the cap unmet, and a refused request is retried by the re-armed
+//   periodic pass (sections 12.7 rule 1 and 26.4 rule 1).
 //
 // The longest time a processor spent with interrupts masked for the
 // scheduler lock is reported through `PreemptionBudgetMonitor`
@@ -111,6 +116,23 @@ nonisolated(unsafe) var foreignCoreJobEnabled: UInt64 = 0
 /// exact sibling-execution overlap evidence of the isolated-core scenario.
 nonisolated(unsafe) var coreRunningJobs = InlineArray<4, UInt64>(repeating: 0)
 nonisolated(unsafe) var coreOverlapViolations: UInt64 = 0
+
+// The probe's synthetic frequency hardware (sections 12.7 rule 1 and 26.4
+// rule 1). Three operating points exist only once the controller installs
+// them near the end of the run, so no earlier scenario carries frequency
+// passes; a zero ceiling word is no ceiling. Every word is written under
+// the scheduler lock or before any processor can read it, like the other
+// probe state.
+let frequencyLowHz: UInt64 = 500_000_000
+let frequencyMidHz: UInt64 = 1_000_000_000
+let frequencyHighHz: UInt64 = 2_000_000_000
+nonisolated(unsafe) var frequencyPointsAddress: UInt = 0
+nonisolated(unsafe) var frequencyDomainEnabled: UInt64 = 0
+nonisolated(unsafe) var frequencyCeilingHz: UInt64 = 0
+nonisolated(unsafe) var frequencyRequests: UInt64 = 0
+nonisolated(unsafe) var frequencyRefusals: UInt64 = 0
+nonisolated(unsafe) var frequencyLastHz: UInt64 = 0
+nonisolated(unsafe) var frequencyRefuseNext: UInt64 = 0
 
 func corePlacementJob(_ thread: UInt64) -> UInt64 {
   thread == foreignCoreThread && foreignCoreJobEnabled != 0 ? job + 1 : job
@@ -370,6 +392,47 @@ enum ProbePlatform: KernelSchedulerPlatform {
     SchedulerThreadPlacement(
       job: corePlacementJob(thread), requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
       jobLimitPpb: jobLimitPpb, entitled: true)
+  }
+
+  /// The synthetic operating points of the probe's one cluster, once the
+  /// controller has installed them: half a gigahertz at a quarter of the
+  /// cluster's capacity, one at half and two at all of it. Nil before then,
+  /// so the passes of the earlier scenarios have nothing to govern.
+  // Invariant: `runProbe` reserves and initializes exactly three points at
+  // `frequencyPointsAddress` before the scheduler exists, and nothing frees
+  // or moves them.
+  static func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? {
+    guard frequencyDomainEnabled != 0, cluster == 0, frequencyPointsAddress != 0 else {
+      return nil
+    }
+    guard
+      let boost = FrequencyBoostPolicy(
+        background: 0, utility: 40_000_000, normal: 100_000_000, initiated: 200_000_000,
+        interactive: 400_000_000, deadline: 800_000_000)
+    else { fail(0x63) }
+    let points = unsafe UnsafeMutablePointer<FrequencyPoint>(bitPattern: frequencyPointsAddress)!
+    return unsafe KernelFrequencyDomain(
+      points: UnsafeBufferPointer(start: points, count: 3), boost: boost)
+  }
+
+  /// The ceiling the scenario last installed; zero means none.
+  static func thermalCeilingHz(cluster: UInt32) -> UInt64 {
+    frequencyCeilingHz == 0 ? .max : frequencyCeilingHz
+  }
+
+  /// The synthetic frequency hardware: it accepts every request at once and
+  /// remembers what it was asked for, except once when the scenario arms a
+  /// refusal.
+  static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    guard cluster == 0 else { return nil }
+    if frequencyRefuseNext != 0 {
+      frequencyRefuseNext = 0
+      frequencyRefusals &+= 1
+      return nil
+    }
+    frequencyRequests &+= 1
+    frequencyLastHz = hz
+    return now
   }
 
   static func fault(_ fault: KernelSchedulerFault) -> Never {
@@ -943,6 +1006,54 @@ func controller() -> Never {
     note("deadline.admission.cluster.held.ppb", held)
   }
 
+  // Frequency selection and its thermal ceiling (sections 12.7 rule 1 and
+  // 26.4 rule 1): the platform publishes its three operating points now.
+  // Interactive spinners still occupy every processor, so the demand is a
+  // whole cluster and only the fastest point meets it. A ceiling under it
+  // moves the request to the fastest point the ceiling keeps; a ceiling
+  // under every point sends the cluster to its slowest point with the cap
+  // unmet, so thermal policy restricts work next. A hardware refusal
+  // records nothing, and the periodic pass the reaction re-arms asks again.
+  do {
+    frequencyDomainEnabled = 1
+    guard let uncapped = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let first = uncapped.frequency, first.selected,
+      case .requested = first.outcome, frequencyLastHz == frequencyHighHz
+    else { fail(0x7a) }
+    note("frequency.uncapped.requested.hz", frequencyLastHz)
+
+    frequencyCeilingHz = frequencyMidHz
+    guard let capped = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let second = capped.frequency, second.selected,
+      case .requested = second.outcome, frequencyLastHz == frequencyMidHz
+    else { fail(0x7b) }
+    note("frequency.ceiling-kept.requested.hz", frequencyLastHz)
+
+    frequencyCeilingHz = frequencyLowHz - 1
+    guard let starved = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let third = starved.frequency, third.ceilingUnmet,
+      case .requested = third.outcome, frequencyLastHz == frequencyLowHz
+    else { fail(0x7c) }
+    note("frequency.ceiling-unmet.requested.hz", frequencyLastHz)
+
+    frequencyCeilingHz = 0
+    frequencyRefuseNext = 1
+    let requestsBefore = frequencyRequests
+    guard let retried = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let fourth = retried.frequency, case .refused = fourth.outcome,
+      frequencyRefusals == 1, frequencyRequests == requestsBefore
+    else { fail(0x7d) }
+    // The refusal re-armed the cluster's pass. With every processor busy
+    // there is always a carrier, so within a handful of periods the
+    // hardware is asked for the fastest point again and accepts.
+    rest(50 * millisecond)
+    guard frequencyRequests > requestsBefore, frequencyLastHz == frequencyHighHz
+    else { fail(0x7e) }
+    note("frequency.retried.requested.hz", frequencyLastHz)
+    note("frequency.requests", frequencyRequests)
+    note("frequency.refusals", frequencyRefusals)
+  }
+
   // What the run recorded about itself.
   var consistent = true
   var switches: UInt64 = 0
@@ -1082,6 +1193,15 @@ func runProbe() -> UInt64 {
     guard let meter = unsafe SchedulerTargetMeter(storage: storage) else { return 0x0c }
     unsafe (meterHandles + cpu).initialize(to: meter)
   }
+  // The synthetic operating points the frequency scenario publishes. They
+  // are reserved before the scheduler exists so `frequencyDomain` can hand
+  // out the pinned buffer the moment the controller enables it.
+  let frequencyPoints = reserve(FrequencyPoint.self, 3)
+  unsafe frequencyPoints.initialize(to: FrequencyPoint(hz: frequencyLowHz, capacity: 250_000_000, energy: 300))
+  unsafe (frequencyPoints + 1).initialize(to: FrequencyPoint(hz: frequencyMidHz, capacity: 500_000_000, energy: 500))
+  unsafe (frequencyPoints + 2).initialize(to: FrequencyPoint(hz: frequencyHighHz, capacity: 1_000_000_000, energy: 800))
+  frequencyPointsAddress = UInt(bitPattern: frequencyPoints)
+
   // One cluster of equally capable processors, paired as two vulnerable
   // physical cores of two hardware threads each.
   let described = reserve(KernelSchedulerCPU.self, cpuCount)

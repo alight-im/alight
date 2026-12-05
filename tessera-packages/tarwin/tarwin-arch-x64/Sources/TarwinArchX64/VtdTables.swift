@@ -116,6 +116,26 @@ private struct VtdPrivateRoot: ~Copyable {
     guard iova & 4095 == 0, let cell = leafCell(iova), cell >= 0, unsafe words[cell] != 0 else { return nil }
     return unsafe words[cell]
   }
+
+  /// Clear one published leaf and answer its retired value. A leaf with
+  /// neither read nor write permission is architecturally not present, so
+  /// zeroing the cell is the complete table-side retirement; the unit's
+  /// cached copy dies with the page-selective IOTLB invalidation the caller
+  /// issues before the frame's pin is released. Intermediate tables stay
+  /// allocated: the arena is owned for the domain's whole lifetime and an
+  /// emptied link's children cannot return to the bump frontier, so no
+  /// reclamation is ever correct here. A malformed walk refuses without
+  /// changing any cell.
+  // Invariant: A non-negative `leafCell` result is `table * 512 + index` with
+  // `table` below `usedPages` and `index` below 512, inside `words`; the
+  // write touches exactly that one cell.
+  @_semantics("tarwin.context.any")
+  mutating func removeLeaf(_ iova: UInt64) -> UInt64? {
+    guard let cell = leafCell(iova), cell >= 0, unsafe words[cell] != 0 else { return nil }
+    let retired = unsafe words[cell]
+    unsafe words[cell] = 0
+    return retired
+  }
 }
 
 /// A VT-d second-level translation root for one isolation domain. IOVA space
@@ -175,6 +195,22 @@ public struct VtdTranslation: ~Copyable {
       || physical >= root.physicalRoot + UInt64(root.totalPages) * 4096
     else { return false }
     return root.insert(iova: iova, leaf: leaf)
+  }
+
+  /// Retire one 4 KiB device leaf, answering the exact leaf value that was
+  /// published or nil when nothing was. The answer binds the retirement to
+  /// the pin owner: the caller compares the returned frame against the pin it
+  /// is releasing, issues the page-selective IOTLB invalidation of
+  /// `x64IotlbInvalidation` for exactly this IOVA, and only then releases the
+  /// frame. A refusal (misaligned or never-valid IOVA, absent mapping or a
+  /// malformed walk) changes no table cell, so a failed retirement never
+  /// half-unmaps. The removable IOVA domain is exactly the insertable one.
+  /// The retired entry can be inserted again afterwards; no device may touch
+  /// the aperture between the clear and the invalidation completing.
+  @_semantics("tarwin.context.any")
+  public mutating func remove(iova: UInt64) -> UInt64? {
+    guard iova & 4095 == 0, iova < apertureLimit, iova >= 4096 else { return nil }
+    return root.removeLeaf(iova)
   }
 
   /// Read the published leaf back through the walk, for composition audit

@@ -216,6 +216,48 @@ import Testing
   #expect(finished.physical == root)
 }
 
+@Test func vtdTranslationRetiresDeviceLeavesExactly() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 8 * 4096, alignment: 16)
+  defer { storage.deallocate() }
+  let root: UInt64 = 0x100000
+  guard var t = VtdTranslation(backing: storage, physical: root, apertureLimit: UInt64(1) << 39)
+  else {
+    Issue.record("init")
+    return
+  }
+  let insertA = t.insert(iova: 0x4000_0000, physical: 0x40000, permissions: 3)
+  let insertB = t.insert(iova: 0x4000_1000, physical: 0x48000, permissions: 2)
+  #expect(insertA && insertB)
+  // Refusals change nothing: never-inserted, misaligned, zero and
+  // beyond-aperture IOVAs all keep both published leaves intact.
+  let absent = t.remove(iova: 0x4000_2000)
+  let misaligned = t.remove(iova: 0x4000_0001)
+  let zero = t.remove(iova: 0)
+  let beyond = t.remove(iova: UInt64(1) << 39)
+  #expect(absent == nil && misaligned == nil && zero == nil && beyond == nil)
+  #expect(t.leaf(0x4000_0000) == 0x40003)
+  #expect(t.leaf(0x4000_1000) == 0x48002)
+  // The retirement answers the exact published leaf, clears exactly that
+  // entry and leaves its sibling in the same table untouched.
+  let retired = t.remove(iova: 0x4000_0000)
+  #expect(retired == 0x40003)
+  #expect(t.leaf(0x4000_0000) == nil)
+  #expect(t.leaf(0x4000_1000) == 0x48002)
+  // A second retirement of the same IOVA is a refusal, and the cleared
+  // entry accepts a fresh insertion through the surviving tables.
+  let twice = t.remove(iova: 0x4000_0000)
+  #expect(twice == nil)
+  let reinserted = t.insert(iova: 0x4000_0000, physical: 0x4a000, permissions: 1)
+  #expect(reinserted)
+  #expect(t.leaf(0x4000_0000) == 0x4a001)
+  // finish() remains exact about the root after retirements.
+  guard let finished = t.finish() else {
+    Issue.record("finish")
+    return
+  }
+  #expect(finished.physical == root)
+}
+
 @Test func x64IotlbInvalidationEncodesExactOperands() {
   guard let psi = x64IotlbInvalidation(
     granularity: .pageSelective, domain: 5, maxDomain: 255, iova: 0x4000_0000, addressMask: 0)
