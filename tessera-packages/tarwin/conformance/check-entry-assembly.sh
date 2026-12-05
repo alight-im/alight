@@ -9,7 +9,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-for tool in clang python3 nice; do
+for tool in clang python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "entry assembly: $tool is required" >&2
     exit 2
@@ -51,8 +51,8 @@ done
 # Each diagnostic cross-assembles privileged entry code before inspecting it,
 # so the whole diagnostic is one queued compile job. No diagnostic queues a
 # nested job of its own.
-nice -n 10 tarwin_conformance_swiftq sh "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
-nice -n 10 tarwin_conformance_swiftq sh "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
-nice -n 10 tarwin_conformance_swiftq sh "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
+tarwin_conformance_swiftq sh "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
+tarwin_conformance_swiftq sh "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
+tarwin_conformance_swiftq sh "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
 
 echo "entry assembly: all architectures cross-assembled and link boundaries checked"

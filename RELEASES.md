@@ -119,11 +119,22 @@ or renamed it, or the mirror export itself is inconsistent. That push must
 not pass green through the omission of its broken dependents, so detection
 fails the run and names the package and the missing dependency instead. The
 allow list rather than the push diff is the oracle, so the verdict holds on
-the everything-dirty fallback paths where no diff exists. This currently
-keeps Cairn out of the Linux build and binary-artifact matrices even though
-its source is published, and the release planner refuses a tagged Cairn
-release for the same reason. No current Cairn binary is published by the
-mirror until its public dependency split is complete.
+the everything-dirty fallback paths where no diff exists.
+
+Matrix filtering also fails closed rather than converting automation defects
+into no-work passes. A missing detector output or malformed matrix entry
+fails the run; in particular the `tests` boolean is required so a build
+cannot silently lose its test step. A matrix package whose own manifest is
+absent is a detection or export failure even when that package sits outside
+the mirror boundary. Duplicate Linux artifact names and a product set wider
+than the workflow's explicit upload fanout are refused before one binary can
+overwrite another or a product can be built with no artifact upload.
+
+The dependency boundary currently keeps Cairn out of the Linux build and
+binary-artifact matrices even though its source is published, and the
+release planner refuses a tagged Cairn release for the same reason. No
+current Cairn binary is published by the mirror until its public dependency
+split is complete.
 
 The high-frequency workflow runs on main pushes, pull requests, manual
 dispatches and a weekly schedule. Push and pull-request runs use the event

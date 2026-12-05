@@ -351,18 +351,19 @@ if let releaseInfo = releaseInfoPath {
                                       encoding: .utf8) else {
         releaseError("GITHUB_MIRROR_ALLOW_LIST.txt is missing from this checkout")
     }
-    var mirrorPublished = false
-    for rawLine in allowList.split(separator: "\n") {
-        let line = rawLine.trimmingCharacters(in: .whitespaces)
-        if line.isEmpty || line.hasPrefix("#") { continue }
-        guard let entry = line.split(separator: " ").first.map(String.init)
-        else { continue }
-        if releaseInfo == entry || releaseInfo.hasPrefix(entry + "/") {
-            mirrorPublished = true
-            break
+    func mirrorPublishes(_ path: String) -> Bool {
+        for rawLine in allowList.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard let entry = line.split(separator: " ").first.map(String.init)
+            else { continue }
+            if path == entry || path.hasPrefix(entry + "/") {
+                return true
+            }
         }
+        return false
     }
-    if !mirrorPublished {
+    if !mirrorPublishes(releaseInfo) {
         releaseError("\(releaseInfo) is not published to the GitHub mirror")
     }
     // A release is only as publishable as its local dependency closure. The
@@ -382,6 +383,22 @@ if let releaseInfo = releaseInfoPath {
     if !missingReleaseDeps.isEmpty {
         releaseError("\(releaseInfo) has local dependencies missing from " +
             "this checkout: " + missingReleaseDeps.sorted().joined(separator: ", "))
+    }
+    // Checking only the release package against the mirror allow list is not
+    // enough in a private checkout: every package its products compile in is
+    // part of the published artifact, so an unmirrored path dependency must
+    // refuse the release rather than carry private code into a public binary.
+    // In the public mirror such a dependency is usually absent and fails
+    // above; this check closes the same boundary when the private monorepo
+    // can resolve it.
+    let exportClosure = dependenciesSeen.union([releaseInfo]).sorted()
+    let unmirroredReleaseDeps = exportClosure.filter {
+        $0 != releaseInfo && !mirrorPublishes($0)
+    }
+    if !unmirroredReleaseDeps.isEmpty {
+        releaseError("\(releaseInfo) has local dependencies not published " +
+            "to the GitHub mirror: " +
+            unmirroredReleaseDeps.joined(separator: ", "))
     }
     // A release tag is `<package-word>-<numeric version>`, e.g.
     // `meshscale-26.11.4`. Refusing a malformed tag here — before any
@@ -443,12 +460,11 @@ if let releaseInfo = releaseInfoPath {
             artifactNames.append("\(product)-linux-\(arch)")
         }
     }
-    let exportPaths = dependenciesSeen.union([releaseInfo]).sorted()
     emit("macos", macosEntries)
     emit("linux", linuxEntries)
     emit("artifacts", artifactNames)
     emitLines("validations", releaseValidationFilters[releaseInfo] ?? [])
-    emitLines("release_paths", exportPaths)
+    emitLines("release_paths", exportClosure)
     exit(0)
 }
 
