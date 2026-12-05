@@ -105,8 +105,11 @@ public final class HostEventQueue: @unchecked Sendable {
     defer { lock.unlock() }
     guard let entry = registrations[token] else { throw HostError("user event", code: ENOENT) }
     guard entry.kind == .user else { throw HostError("user event", code: EINVAL) }
+    // A touch replaces the knote's user data unless the same token pointer is
+    // supplied again; losing it would make the delivered edge unidentifiable.
+    let udata = UnsafeMutableRawPointer(bitPattern: UInt(token.rawValue))
     var change = KernelEvent(ident: entry.ident, filter: entry.filter,
-      flags: 0, fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
+      flags: 0, fflags: UInt32(NOTE_TRIGGER), data: 0, udata: udata)
     guard th_kevent(descriptor, &change, 1, nil, 0, nil) == 0 else {
       throw HostError("user event signal", code: errno)
     }

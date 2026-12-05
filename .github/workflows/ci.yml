@@ -124,9 +124,13 @@ name: CI
 #   can never turn one range into hours of pointless full-matrix building;
 #   and a compile whose errors carry the signatures of a corrupted
 #   restored incremental cache is retried once from a clean tree, so a
-#   poisoned cache entry can never red-mark a sound revision. Genuinely broken
-#   code matches no corruption signature, fails once and stays red — the
-#   retry never masks a real verdict.
+#   poisoned or endpoint-skewed cache entry can never red-mark a sound
+#   revision. Obvious module-corruption signatures take that path directly,
+#   but a stale object tree can also surface as an ordinary type-check or
+#   linker error, so any otherwise unexplained compile failure after a cache
+#   restore takes the same clean retry. Genuinely broken code fails the clean
+#   retry exactly as it failed the first compile — the retry never masks a
+#   real verdict.
 # - Transient network failure is isolated the same way: a compile or test
 #   whose errors carry the signatures of a network outage while SwiftPM
 #   resolves or fetches (an unreachable host, a dropped connection, a
@@ -2638,6 +2642,8 @@ jobs:
           touch "$RUNNER_TEMP/cache-rebuild"
       - name: Build
         working-directory: ${{ matrix.pkg.path }}
+        env:
+          CACHE_MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/swift-build.log"
@@ -2668,6 +2674,21 @@ jobs:
             echo "failure matches a transient network outage;" \
               "retrying once after a backoff" >&2
             sleep 20
+            swift build "${build_args[@]}"
+          elif [ -n "$CACHE_MATCHED" ]; then
+            # The corruption signatures above cannot cover every way a
+            # restored incremental tree can be skewed from this checkout:
+            # overlapping uncancelled runs publish generations out of order,
+            # and a module or object version mismatch can surface as an
+            # ordinary compile error rather than as a malformed-module
+            # diagnostic. Rebuild once from a clean tree whenever this leg
+            # restored any cache and the failure is otherwise unexplained.
+            # A genuine compile error fails this retry exactly as it failed
+            # the first build, so the retry cannot turn a red verdict green.
+            echo "unexplained failure after an incremental cache restore;" \
+              "rebuilding once from a clean tree" >&2
+            touch "$RUNNER_TEMP/cache-rebuild"
+            rm -rf .build
             swift build "${build_args[@]}"
           else
             exit 1
@@ -2918,6 +2939,7 @@ jobs:
         working-directory: ${{ matrix.bin.path }}
         env:
           PRODUCTS: ${{ matrix.bin.products }}
+          CACHE_MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
         run: |
           set -o pipefail
           build_all_from_clean_tree() {
@@ -2953,6 +2975,16 @@ jobs:
                 "retrying once after a backoff" >&2
               sleep 20
               swift build -c release --product "$product"
+              return $?
+            fi
+            if [ -n "$CACHE_MATCHED" ]; then
+              # Same endpoint-skew isolation as the debug legs, grouped so
+              # every product in the batch is proven from one clean release
+              # tree. A genuine compile error fails the clean rebuild too;
+              # the retry only removes the restored cache as a suspect input.
+              echo "$product failure is unexplained after an incremental cache restore;" \
+                "rebuilding the group once from a clean tree" >&2
+              build_all_from_clean_tree
               return $?
             fi
             return 1

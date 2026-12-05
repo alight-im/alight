@@ -154,16 +154,24 @@ when no buffer is currently live: an out-of-range or unowned descriptor head
 poisons the queue at its interrupt-time position, while a head legitimately
 reused by a newer submission remains that newer buffer's valid completion
 (DV-067). A repeated or otherwise impossible completion breaks the queue closed
-without forgetting the remaining pins. The meaning of event types and codes
-belongs to the input subsystem; this driver never interprets them.
+without forgetting the remaining pins. A status buffer grants no writable
+bytes; because QEMU's input device model uses its completion length as a
+consumed-byte count, that count is discarded rather than interpreted as input
+or allowed to poison the interoperable reverse-direction path. The meaning of
+event types and codes belongs to the input subsystem; this driver never
+interprets them.
 
 The package runs a deterministic 512-iteration DeviceKit device-response fuzz
 campaign over those queues. Mutated scripts choose submission timing, completion
 order, over-length write claims, impossible descriptor heads, duplicate heads,
 drain failure and reset positions; the oracle requires exact pin ownership,
 drain-before-release behavior and fail-closed poisoning. This is portable CI
-fuzzing evidence, not continuous watchdog-protected deployment coverage. No
-QTest device-model run or MosaicDisplay integration is claimed here.
+fuzzing evidence, not continuous watchdog-protected deployment coverage.
+`BlockQTest --input` additionally runs the configuration inventory and both
+queue directions against QEMU's independent virtio-keyboard model: QMP injects
+one KEY_A press and release into pinned device-writable event buffers, while a
+whole LED record crosses the reverse-direction status queue. MosaicDisplay
+integration is not claimed here.
 
 ### virtio-balloon page ownership
 

@@ -63,6 +63,12 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     /// The selectors stall a host that switches their input, as a device
     /// whose selection cannot be set does.
     public var refusesSelection = false
+    /// The playback path runs through a mixer unit (11) after its feature
+    /// unit: the feature carries mute, and the mixer's matrix carries the
+    /// stereo volume. Revision 1's matrix rows are its two input channels;
+    /// revision 2's row is the input pin, with one matrix control for each
+    /// output channel.
+    public var mixer = false
     public init() {}
   }
 
@@ -140,8 +146,10 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     // clock selector it stands behind.
     let clock: UInt8 = options.clockSelector ? 10 : 9
     // What feeds the playback feature unit: the USB terminal, or the
-    // selector the USB terminal is one input of.
+    // selector the USB terminal is one input of. The headphones are fed
+    // by that unit directly, or by the mixer behind it.
     let playbackSource: UInt8 = options.selector ? 7 : 1
+    let playbackOutputSource: UInt8 = options.mixer ? 11 : 2
     var entities: [UInt8] = []
     if two {
       entities += [8, 0x24, 0x0a, 9, 3, options.clockSettable ? 0x07 : 0x05, 0, 0]
@@ -154,7 +162,12 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
         entities += [9, 0x24, 5, 7, 2, 8, 1, 3, 0]
       }
       entities += feature(2, source: playbackSource, channels: 2)
-      entities += [12, 0x24, 3, 3, 0x02, 0x03, 0, 2, clock, options.connector ? 0x04 : 0, 0, 0]
+      if options.mixer {
+        // One stereo input pin, two output channels; both cells of the
+        // pin's row programmable, then the unit's bmControls and iMixer.
+        entities += [15, 0x24, 4, 11, 1, 2, 2, 3, 0, 0, 0, 0, 0xc0, 0, 0]
+      }
+      entities += [12, 0x24, 3, 3, 0x02, 0x03, 0, playbackOutputSource, clock, options.connector ? 0x04 : 0, 0, 0]
       entities += [17, 0x24, 2, 4, 0x01, 0x02, 0, clock, 1, 0, 0, 0, 0, 0, 0, 0, 0]
       entities += feature(5, source: 4, channels: 1)
       entities += [12, 0x24, 3, 6, 0x01, 0x01, 0, 5, clock, 0, 0, 0]
@@ -167,7 +180,13 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
         entities += [8, 0x24, 5, 7, 2, 8, 1, 0]
       }
       entities += feature(2, source: playbackSource, channels: 2)
-      entities += [9, 0x24, 3, 3, 0x02, 0x03, 0, 2, 0]
+      if options.mixer {
+        // Two input channels and two output channels; input 1 reaches
+        // output 1 and input 2 output 2 (bits 0 and 3, most significant
+        // first), then iMixer.
+        entities += [12, 0x24, 4, 11, 1, 2, 2, 3, 0, 0, 0x88, 0]
+      }
+      entities += [9, 0x24, 3, 3, 0x02, 0x03, 0, playbackOutputSource, 0]
       entities += [12, 0x24, 2, 4, 0x01, 0x02, 0, 1, 0, 0, 0, 0]
       entities += feature(5, source: 4, channels: 1)
       entities += [9, 0x24, 3, 6, 0x01, 0x01, 0, 5, 0]
@@ -272,6 +291,13 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
         mutes[UInt16(unit) << 8 | UInt16(channel)] = false
       }
     }
+    if options.mixer {
+      // Revision 1's low byte is the output channel (1 and 2); revision
+      // 2's is the matrix-control number (0 and 1).
+      for channel in two ? [UInt8(0), 1] : [UInt8(1), 2] {
+        volumes[UInt16(11) << 8 | UInt16(channel)] = options.volumeMaximum
+      }
+    }
   }
 
   public override func reset() {
@@ -307,13 +333,51 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
 
   // MARK: Requests
 
-  private func feature(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse {
-    let key = UInt16(setup.index >> 8) << 8 | setup.value & 0xff
-    let selector = setup.value >> 8
+  private func volumeRequest(_ setup: SimulatedSetup, _ data: [UInt8], key: UInt16)
+    -> SimulatedResponse
+  {
     let reads = setup.requestType & 0x80 != 0
     func bytes(_ value: Int16) -> [UInt8] {
       [UInt8(UInt16(bitPattern: value) & 0xff), UInt8(UInt16(bitPattern: value) >> 8)]
     }
+    guard let volume = volumes[key] else { return .stall }
+    if reads {
+      if two {
+        switch setup.request {
+        case 0x01: return .data(bytes(volume))
+        case 0x02:
+          return .data(
+            [1, 0] + bytes(options.volumeMinimum) + bytes(options.volumeMaximum)
+              + bytes(Int16(bitPattern: options.volumeStep)))
+        default: return .stall
+        }
+      }
+      switch setup.request {
+      case 0x81: return .data(bytes(volume))
+      case 0x82: return .data(bytes(options.volumeMinimum))
+      case 0x83:
+        return options.hidesVolumeMaximum ? .stall : .data(bytes(options.volumeMaximum))
+      case 0x84: return .data(bytes(Int16(bitPattern: options.volumeStep)))
+      default: return .stall
+      }
+    }
+    guard setup.request == 0x01, data.count == 2 else {
+      noteProtocolError("a volume that is not two bytes")
+      return .stall
+    }
+    let asked = Int16(bitPattern: UInt16(data[0]) | UInt16(data[1]) << 8)
+    guard asked >= options.volumeMinimum, asked <= options.volumeMaximum else {
+      noteProtocolError("a volume outside the control's range")
+      return .stall
+    }
+    volumes[key] = asked
+    return .ack
+  }
+
+  private func feature(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse {
+    let key = UInt16(setup.index >> 8) << 8 | setup.value & 0xff
+    let selector = setup.value >> 8
+    let reads = setup.requestType & 0x80 != 0
     switch selector {
     case 1:
       guard let muted = mutes[key] else { return .stall }
@@ -328,40 +392,24 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       mutes[key] = data[0] == 1
       return .ack
     case 2:
-      guard let volume = volumes[key] else { return .stall }
-      if reads {
-        if two {
-          switch setup.request {
-          case 0x01: return .data(bytes(volume))
-          case 0x02:
-            return .data(
-              [1, 0] + bytes(options.volumeMinimum) + bytes(options.volumeMaximum)
-                + bytes(Int16(bitPattern: options.volumeStep)))
-          default: return .stall
-          }
-        }
-        switch setup.request {
-        case 0x81: return .data(bytes(volume))
-        case 0x82: return .data(bytes(options.volumeMinimum))
-        case 0x83:
-          return options.hidesVolumeMaximum ? .stall : .data(bytes(options.volumeMaximum))
-        case 0x84: return .data(bytes(Int16(bitPattern: options.volumeStep)))
-        default: return .stall
-        }
-      }
-      guard setup.request == 0x01, data.count == 2 else {
-        noteProtocolError("a volume that is not two bytes")
-        return .stall
-      }
-      let asked = Int16(bitPattern: UInt16(data[0]) | UInt16(data[1]) << 8)
-      guard asked >= options.volumeMinimum, asked <= options.volumeMaximum else {
-        noteProtocolError("a volume outside the control's range")
-        return .stall
-      }
-      volumes[key] = asked
-      return .ack
+      return volumeRequest(setup, data, key: key)
     default: return .stall
     }
+  }
+
+  /// The mixer matrix cells the fixture makes programmable. Revision 1
+  /// addresses input channel 1/output 1 and input channel 2/output 2;
+  /// revision 2 addresses matrix controls 0 and 1 under selector 1.
+  private func mixerRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse {
+    let selector = UInt8(setup.value >> 8)
+    let channel = UInt8(setup.value & 0xff)
+    let valid =
+      two
+      ? selector == 1 && (channel == 0 || channel == 1)
+      : (selector == 1 && channel == 1) || (selector == 2 && channel == 2)
+    guard valid else { return .stall }
+    let key = UInt16(setup.index >> 8) << 8 | setup.value & 0xff
+    return volumeRequest(setup, data, key: key)
   }
 
   /// A selector unit or clock selector's input control: one byte, the
@@ -408,6 +456,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       let entity = UInt8(setup.index >> 8)
       switch entity {
       case 2, 5: return feature(setup, data)
+      case 11 where options.mixer: return mixerRequest(setup, data)
       case 7 where options.selector, 10 where two && options.clockSelector:
         return select(setup, data, entity: entity, pins: entity == 7 ? 2 : 1)
       case 9 where two && setup.value == 0x0100:

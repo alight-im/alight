@@ -353,6 +353,32 @@ final class DriverTests: XCTestCase {
     }
   }
 
+  /// A mixer's matrix controls are read, ranged and written at the
+  /// addresses of the revision, while mute still reaches the feature unit.
+  func testMixerVolumeAndFeatureMuteReachTheirUnits() throws {
+    for two in [false, true] {
+      let rig = try Rig(options { $0.revisionTwo = two; $0.mixer = true })
+      let endpoints = try rig.start()
+      XCTAssertEqual(endpoints[0].volume?.minimum, rig.headset.options.volumeMinimum, "\(two)")
+      XCTAssertTrue(endpoints[0].hasMute, "\(two)")
+      XCTAssertEqual(rig.driver.endpointState(0)?.volume, rig.headset.options.volumeMaximum, "\(two)")
+      let reply = try rig.ask(rig.playback) { .setVolume(-0x1200, tag: $0) }
+      XCTAssertEqual(reply?.status, .done, "\(two)")
+      let low = UInt16(11) << 8
+      if two {
+        XCTAssertEqual(rig.headset.volumes[low | 0], -0x1200)
+        XCTAssertEqual(rig.headset.volumes[low | 1], -0x1200)
+      } else {
+        XCTAssertEqual(rig.headset.volumes[low | 1], -0x1200)
+        XCTAssertEqual(rig.headset.volumes[low | 2], -0x1200)
+      }
+      XCTAssertEqual(rig.headset.volumes[UInt16(2) << 8], rig.headset.options.volumeMaximum)
+      XCTAssertEqual(try rig.ask(rig.playback) { .setMute(true, tag: $0) }?.status, .done)
+      XCTAssertEqual(rig.headset.mutes[UInt16(2) << 8], true)
+      rig.assertClean()
+    }
+  }
+
   /// The headset's own wheel and jack are told to the client.
   func testHardwareChangesAreReported() throws {
     for two in [false, true] {

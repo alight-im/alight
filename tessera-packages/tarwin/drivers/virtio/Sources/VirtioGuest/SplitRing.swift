@@ -35,6 +35,16 @@ public struct UsedBuffer: Equatable {
     self.written = written
   }
 }
+/// How the owner treats a nonzero used length on a buffer that gave the
+/// device no writable segment. The length cannot describe memory written
+/// through that grant. Some independent device models use it as a consumed
+/// byte count instead; discarding it preserves the exact ownership evidence
+/// without accepting any bytes as input.
+enum ReadOnlyCompletionLengthPolicy: Equatable {
+  case reject
+  case discard
+}
+
 public enum UsedResult: Equatable {
   case empty
   case broken
@@ -118,6 +128,14 @@ public struct SplitQueue: Equatable {
   public mutating func consume(
     _ acquireUsed: () -> UInt16, _ usedId: (Int) -> UInt32, _ usedLength: (Int) -> UInt32
   ) -> UsedResult {
+    consume(
+      acquireUsed, usedId, usedLength, readOnlyLengthPolicy: .reject)
+  }
+
+  mutating func consume(
+    _ acquireUsed: () -> UInt16, _ usedId: (Int) -> UInt32, _ usedLength: (Int) -> UInt32,
+    readOnlyLengthPolicy: ReadOnlyCompletionLengthPolicy
+  ) -> UsedResult {
     if broken || size == 0 { return .broken }
     let delta = (acquireUsed() &- consumed)
     if delta == 0 { return .empty }
@@ -133,10 +151,17 @@ public struct SplitQueue: Equatable {
     }
     let head = Int(id)
     let request = requests[head]
-    let written = usedLength(ringSlot)
-    if !request.live || written > request.writable {
+    var written = usedLength(ringSlot)
+    if !request.live {
       broken = true
       return .broken
+    }
+    if written > request.writable {
+      guard readOnlyLengthPolicy == .discard, request.writable == 0 else {
+        broken = true
+        return .broken
+      }
+      written = 0
     }
     var slot = head
     while slot >= 0 {

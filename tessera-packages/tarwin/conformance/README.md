@@ -128,6 +128,18 @@ kernel's whole `TarwindKernelTests` target in the sibling
 That is direct user-mode kernel evidence distinct from
 `integration.tarwind-hosted`, which runs the conformance composition checks.
 
+`integration.hosted-kernel-conformance` is the end-to-end evidence path for
+the sibling `tarwin-arch-hosted/conformance` driver. It builds the real
+`tarwin-hosted-conformance` executable through the compile queue, boots nine
+fresh hosted kernel compositions across objects/IPC, syscall dispatch,
+scheduling, memory, loader integrity, security admission, boot fallback and
+exact limits, then validates the strict `tarwin-hosted-conformance` index and
+one `tarwin-hosted-case` capture per key. The host-suite runner publishes that
+index and every capture from the entry work directory. The supplemental
+`hosted.syscall.*` case is deliberately absent from acceptance traceability;
+all of these rows are hosted development evidence and can never satisfy the
+three-ISA acceptance requirement.
+
 The hosted user-mode ABI lane is part of the same registry rather than only
 the platform gate: `syscall.libtessera-native-backend`,
 `ipc.libtessera-port-rings`, `syscall.libtessera-random-backend` and

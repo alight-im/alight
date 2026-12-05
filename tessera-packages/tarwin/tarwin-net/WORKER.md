@@ -728,6 +728,31 @@ intermediate hosted owner exactly as in NET-122 through NET-125; when the
 pipe layout exists its words become composition owner supply. The checker
 compiles `MpPending` allocation-free for all three targets.
 
+NET-127 continues the pipe conversion with the per-subflow fact
+registries. The old dictionaries and sets held the retryable reset
+obligations (middlebox interference, DSS-format violation, peer and local
+fast-close, fallback and withdrawal), the MP_FAIL checksum-fallback
+exchanges, the removal-probe machines, the reverse-fail acknowledgments
+and the address-id associations, keyed by subflow id. `MpSubflowFacts`
+replaces all of them with fixed owner-supplied words formatted at pipe
+creation: one ten-word entry per subflow the integrity registry can hold,
+carrying the id, the obligation bits and the exact exchange state — fail
+DSN, deadlines, intervals, probe attempts and activity generation — that
+the wire protocol retries. An entry exists exactly while its subflow is
+registered: insertion happens in `addSubflow` beside the integrity
+registration, removal drops every fact before the id can be reused, and
+the capacity matches the registry's, so the table cannot fill in correct
+pipe geometry; insertion failure is owner-memory corruption rather than
+wire pressure. Wire-visible behavior is unchanged: the same obligations
+retry at the same service points with the same backoff arithmetic, the
+probe's activity generation still cancels closure when a valid response
+arrives, and the peer/local address ids still drive withdrawal closures
+and removal probes. What remains hosted in the pipe is the typed control
+FIFO and the address-echo queue — wire-order data for the composition,
+not per-subflow mechanism state. `MpFactsStore` is the intermediate
+hosted owner exactly as in NET-122 through NET-126; the checker compiles
+`MpFacts` allocation-free for all three targets.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

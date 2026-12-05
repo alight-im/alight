@@ -7,36 +7,9 @@ import VirtioGuest
 private func checkScanout(_ dir: URL, _ input: FileHandle, _ output: FileHandle, _ rgb: [UInt8])
   throws
 {
-  func receive(_ key: String) throws {
-    let end = ContinuousClock.now + .seconds(3)
-    var bytes: [UInt8] = []
-    while .now < end && bytes.count < 16384 {
-      var p = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
-      guard poll(&p, 1, 500) >= 0 else { throw Failure("QMP read failed") }
-      var byte: UInt8 = 0
-      if Darwin.read(p.fd, &byte, 1) != 1 { continue }
-      if byte != 10 {
-        bytes.append(byte)
-        continue
-      }
-      guard let msg = try JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
-        msg["error"] == nil
-      else { throw Failure("QMP refused scanout capture") }
-      if msg[key] != nil { return }
-      bytes.removeAll()
-    }
-    throw Failure("Missing QMP " + key)
-  }
-  func send(_ cmd: String, _ args: [String: Any]) throws {
-    var msg = try JSONSerialization.data(withJSONObject: ["execute": cmd, "arguments": args])
-    msg.append(10)
-    try input.write(contentsOf: msg)
-    try receive("return")
-  }
-  try receive("QMP")
-  try send("qmp_capabilities", [:])
+  try qmpConnect(input, output)
   let ppm = dir.appendingPathComponent("scanout.ppm")
-  try send("screendump", ["filename": ppm.path, "format": "ppm"])
+  try qmpExecute(input, output, "screendump", ["filename": ppm.path, "format": "ppm"])
   var expected = Data("P6\n64 48\n255\n".utf8)
   expected.append(contentsOf: rgb)
   guard try Data(contentsOf: ppm) == expected else { throw Failure("Scanout pixels differ") }

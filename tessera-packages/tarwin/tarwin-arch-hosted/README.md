@@ -19,8 +19,9 @@ events between themselves. A user event is the manual completion edge beneath
 hosted kernel work: signalling it wakes a waiter without carrying a message,
 signals already pending coalesce because the waiter drains every completion
 that became ready, delivery resets the edge, and a cancelled or non-user token
-is refused. Linux provides the same edge through an eventfd rather than
-leaving the portable gate surface macOS-only. Timers take absolute nanoseconds in
+is refused. macOS provides the edge through `EVFILT_USER`; Linux provides the
+same edge through an eventfd, so the portable gate surface is not macOS-only.
+Timers take absolute nanoseconds in
 `HostClock.absoluteNanos()`'s epoch (not continuous time). A nanosecond
 deadline converts to the first host tick that does not start before it, so
 no timer fires ahead of its deadline whatever fraction of a tick the
@@ -216,8 +217,8 @@ process with a thread-level exception port, deliberately fault at address
 termination. No fault is deliberately raised in the XCTest process.
 `HostEventQueueBenchmarks` prints the cost of timer, user-event and Mach port
 registration and cancellation, user-event signal and delivery, descriptor
-readiness dispatch and one gate-shape combined
-send and receive at a small and a large size: the first three are the
+readiness dispatch, and one gate-shape combined send and receive at a small
+and a large size: the first three are the
 evidence that registration, cancellation and dispatch do not follow the
 number of registrations the queue holds, and the round trip is the hosted
 evidence for the gate budget of TarwinHosted.md section 6 beside unrelated

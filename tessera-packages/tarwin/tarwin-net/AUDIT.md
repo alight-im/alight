@@ -666,6 +666,17 @@ because registration capacity and pending capacity are the same bound.
 `MpPendingStore` is the intermediate hosted owner until the whole pipe
 layout exists; the checker compiles `MpPending` allocation-free for all
 three targets.
+NET-127 removes the pipe's per-subflow fact dictionaries and sets. Every
+reset obligation, MP_FAIL exchange, removal-probe machine and address-id
+association keyed by subflow moves into `MpSubflowFacts` (`MpFacts`),
+fixed owner-supplied words formatted at pipe creation beside the
+integrity registry: one entry per registrable subflow, inserted at
+registration and dropped before the id can be reused, so correct geometry
+never grows it and the bound is explicit memory rather than lazy growth.
+The hosted control-event FIFO and ADD_ADDR echo queue remain hosted as
+composition-facing wire-order data. `MpFactsStore` is the intermediate
+hosted owner; the checker compiles `MpFacts` allocation-free for all
+three targets.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
