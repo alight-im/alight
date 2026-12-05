@@ -39,6 +39,16 @@ private final class ModelPort: PerformanceRequestPort, @unchecked Sendable {
   func value(_ cpu: Int) -> UInt64 { registers[cpu].load(ordering: .sequentiallyConsistent) }
 }
 
+private struct RecordingObserver: FrequencyWriteObserver {
+  private(set) var cpus: [Int] = []
+  private(set) var frequencies: [UInt64] = []
+
+  mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    cpus.append(cpu)
+    frequencies.append(hz)
+  }
+}
+
 private final class ModelCPUs: FrequencyActuatorCPUs, @unchecked Sendable {
   var current = 0
   var idle: Set<Int> = []
@@ -160,6 +170,76 @@ final class FrequencyActuatorTests: XCTestCase {
     XCTAssertEqual(fixture.actuator.applyPending(cpu: 2), .current)
     XCTAssertEqual(fixture.port.value(2), 0)
     XCTAssertEqual(fixture.actuator.status(cluster: 1)?.pendingCPUs, 0)
+  }
+
+  func testASharedFrequencyWriteIsObservedOnEveryMemberAtItsOwnPass() throws {
+    let fixture = try XCTUnwrap(Fixture([(.anyCPU, [0, 1])], cpuCount: 2))
+    var observer = RecordingObserver()
+    fixture.cpus.current = 0
+
+    XCTAssertNotNil(
+      fixture.actuator.requestFrequency(
+        cluster: 0, hz: 2_000_000_000, now: 0, observer: &observer))
+    XCTAssertEqual(observer.cpus, [0])
+    XCTAssertEqual(observer.frequencies, [2_000_000_000])
+    XCTAssertEqual(fixture.port.writes.count, 1)
+
+    // CPU 1 did not write the shared register, but the write changed its
+    // frequency too. Its own pass is where its per-CPU accounting may be
+    // touched, so that is where it observes the accepted frequency.
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 1, observer: &observer), .current)
+    XCTAssertEqual(observer.cpus, [0, 1])
+    XCTAssertEqual(observer.frequencies, [2_000_000_000, 2_000_000_000])
+    XCTAssertEqual(fixture.port.writes.count, 1)
+
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 1, observer: &observer), .current)
+    XCTAssertEqual(observer.cpus, [0, 1], "an already-observed frequency is not a new boundary")
+  }
+
+  func testASharedFrequencyRefusalCrossesNoAccountingBoundary() throws {
+    let fixture = try XCTUnwrap(Fixture([(.anyCPU, [0, 1])], cpuCount: 3))
+    var observer = RecordingObserver()
+    fixture.cpus.current = 2
+    fixture.port.refusing = [0]
+
+    XCTAssertNotNil(
+      fixture.actuator.requestFrequency(
+        cluster: 0, hz: 1_000_000_000, now: 0, observer: &observer))
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 0, observer: &observer), .refused)
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 1, observer: &observer), .current)
+    XCTAssertTrue(observer.cpus.isEmpty)
+
+    fixture.port.refusing = []
+    fixture.actuator.invalidate(cpu: 0)
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 0, observer: &observer), .applied)
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 1, observer: &observer), .current)
+    XCTAssertEqual(observer.cpus, [0, 1])
+    XCTAssertEqual(observer.frequencies, [1_000_000_000, 1_000_000_000])
+  }
+
+  func testARefusedSharedPublicationDoesNotHideTheAcceptedFrequency() throws {
+    let fixture = try XCTUnwrap(Fixture([(.anyCPU, [0, 1])], cpuCount: 3))
+    var observer = RecordingObserver()
+    fixture.cpus.current = 0
+
+    XCTAssertNotNil(
+      fixture.actuator.requestFrequency(
+        cluster: 0, hz: 2_000_000_000, now: 0, observer: &observer))
+    XCTAssertEqual(observer.cpus, [0])
+
+    // CPU 1 has not reached its own pass when a newer request is published
+    // from outside the cluster. Its refusal of that newer request leaves the
+    // shared hardware at the older accepted frequency, so its next pass still
+    // has to cross that accepted frequency's accounting boundary.
+    fixture.cpus.current = 2
+    fixture.port.refusing = [1]
+    XCTAssertNotNil(fixture.actuator.requestFrequency(cluster: 0, hz: 3_000_000_000, now: 0))
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 1, observer: &observer), .refused)
+    XCTAssertEqual(observer.cpus, [0])
+
+    XCTAssertEqual(fixture.actuator.applyPending(cpu: 1, observer: &observer), .current)
+    XCTAssertEqual(observer.cpus, [0, 1])
+    XCTAssertEqual(observer.frequencies, [2_000_000_000, 2_000_000_000])
   }
 
   func testARequestTheClusterCannotTakeChangesNothing() throws {
@@ -570,12 +650,13 @@ final class PerformanceRegisterTests: XCTestCase {
     let memory = UnsafeMutableRawBufferPointer.allocate(
       byteCount: try XCTUnwrap(Actuator.byteCount(clusterCount: 1, cpuCount: 1)), alignment: 8)
     defer { memory.deallocate() }
-    var actuator = try XCTUnwrap(
+    let actuator = try XCTUnwrap(
       Actuator(
         initializing: memory, clusters: UnsafeBufferPointer(clusters),
         cpuClusters: UnsafeBufferPointer(cpuClusters), points: UnsafeBufferPointer(control),
         remoteDelayNanoseconds: 0, port: MappedPerformancePort(targets: UnsafeBufferPointer(targets)),
         cpus: OneCPU()))
+    var hardware = EnergyFrequencyActuator(actuator: actuator, observer: RecordingObserver())
 
     let points = hz.enumerated().map {
       FrequencyPoint(hz: $0.element, capacity: UInt32($0.offset + 1) * 256, energy: 1)
@@ -589,7 +670,7 @@ final class PerformanceRegisterTests: XCTestCase {
       // The governor wants the fastest point and nothing limits it.
       var step = frequency.apply(
         selection: 3, cluster: 0, now: 0, points: points, thermalCeilingHz: .max,
-        hardware: &actuator)
+        hardware: &hardware)
       XCTAssertEqual(step.outcome, .requested(effectiveAt: 50_000))
       XCTAssertEqual(level().desired, 80)
       XCTAssertEqual(level().maximum, 80)
@@ -597,18 +678,21 @@ final class PerformanceRegisterTests: XCTestCase {
       // brings the cluster under the ceiling.
       step = frequency.apply(
         selection: nil, cluster: 0, now: 1_000, points: points, thermalCeilingHz: 1_500_000_000,
-        hardware: &actuator)
+        hardware: &hardware)
       XCTAssertEqual(step.point, 1)
       XCTAssertEqual(level().desired, 30)
       XCTAssertEqual(level().maximum, 30)
       // A ceiling below every point: the slowest the hardware has.
       step = frequency.apply(
         selection: nil, cluster: 0, now: 2_000, points: points, thermalCeilingHz: 100_000_000,
-        hardware: &actuator)
+        hardware: &hardware)
       XCTAssertTrue(step.ceilingUnmet)
       XCTAssertEqual(level().desired, 10)
       XCTAssertEqual(level().maximum, 10)
     }
-    XCTAssertEqual(actuator.status(cluster: 0)?.requestedHz, 400_000_000)
+    XCTAssertEqual(hardware.status(cluster: 0)?.requestedHz, 400_000_000)
+    XCTAssertEqual(hardware.observer.cpus, [0, 0, 0])
+    XCTAssertEqual(
+      hardware.observer.frequencies, [3_200_000_000, 1_200_000_000, 400_000_000])
   }
 }

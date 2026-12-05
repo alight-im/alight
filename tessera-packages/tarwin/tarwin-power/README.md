@@ -82,23 +82,30 @@ A kernel with more than one CPU does not send its switches through that
 serialized book. It makes an `EnergyRunBook` over pinned, cache-line aligned
 memory and a ledger with `EnergyLedger(id:accounts:runs:counters:)`. Each CPU
 then accounts its own runs: `switchCPU` at dispatch and idle,
-`frequencyChanged` when its performance request is written, `settle` on its
-scheduler tick. The frequency composition supplies that hook at the exact
-accepted register write, never at request publication or after a refusal.
-A switch touches the CPU's own slot and the cells of the two
+`frequencyChanged` when it observes an accepted performance-frequency change,
+`settle` on its scheduler tick. The frequency composition supplies that
+boundary at the exact accepted register write when the CPU writes its own
+request; in a cluster one write changes, every other member observes the
+accepted shared frequency on its own pending-write pass, because only that
+CPU may touch its accounting. Neither request publication nor a refusal is a
+boundary, and the frequency reported is the certified frequency of the point
+accepted. A switch touches the CPU's own slot and the cells of the two
 processes involved, with atomic additions and no lock. The ledger takes what
 the cells hold when an account is sampled or closed, so a sample holds
-everything up to each CPU's last boundary, and a closed process's summary is
-exact. An account cannot close while a CPU runs for it, and a token of a
-closed account charges nothing. Driver reports still go through the ledger.
+everything up to each CPU's last boundary, and a closed process's summary
+contains every boundary observed before it left the CPUs. An account cannot
+close while a CPU runs for it, and a token of a closed account charges
+nothing. Driver reports still go through the ledger.
 
 `EnergyAccountingMachine` joins this to the scheduler: wrapped around a CPU's
 `SchedulerMachine`, it ends the run in `endCPUAccounting` and begins the next
 in `beginCPUAccounting`, for the process of the charging thread. The
 composition supplies an `EnergyDispatchBinding` (Monotonic time, the thread's
 account, the CPU's frequency), calls `settleEnergy()` from the tick and
-passes `frequencyChanged()` as the observer when `KernelFrequencyComposition`
-programs or applies a performance request.
+passes the machine itself as the `FrequencyWriteObserver` when
+`KernelFrequencyComposition` programs or applies a performance request. The
+observer's accepted control-point frequency reaches `frequencyChanged(to:)`
+directly rather than being re-read through the binding.
 
 ### CPU energy model from firmware (§26.5, §12.7)
 
@@ -350,9 +357,11 @@ either: a devicetree machine is driven only where its firmware offers a fast
 channel.
 
 Tests: `FrequencyActuatorTests` and `PerformanceRegisterTests` (including the
-scheduler's frequency pass bringing a ceiling into real register memory, CPUs
-on their own threads converging on the last request, and request and pass
-cost on 16 and 4,096 CPUs), `AcpiFrequencyControlTests` (including domain
+scheduler's frequency pass bringing a ceiling into real register memory while
+its accepted frequencies reach the energy observer, shared-frequency
+observation on every member's own pass, CPUs on their own threads converging
+on the last request, and request and pass cost on 16 and 4,096 CPUs),
+`AcpiFrequencyControlTests` (including domain
 formation and its 64/4,096-CPU scaling), and in `power-ports`
 `X64PerformancePortTests` and `RvPerformancePortTests`. `sh
 power-ports/check-embedded.sh` compiles both ports for their targets and
@@ -383,6 +392,16 @@ actuator against the real hosted machine: shared and per-CPU registers,
 remote convergence, register loss and invalidation, refusal and retry, and an
 undriven cluster.
 
+`EnergyFrequencyActuator` wraps the actuator in the
+`SchedulerFrequencyHardware` interface the governor already consumes. The
+wrapper keeps the scheduler contract unchanged while routing every accepted
+frequency and its certified control point to the composition's inout
+`FrequencyWriteObserver`: synchronously for the CPU that made and wrote a
+request, and from each CPU's own pending-write pass for a remote per-CPU
+write or a shared write another member made. This is how ordinary governor
+frequency selections reach process-energy accounting without asking
+tarwin-sched to know about power accounting.
+
 `KernelFrequencyComposition` in `power-kernel` is the machine-facing half
 above that actuator (PW-157). The platform still owns the governors,
 scheduler serialization and enforcement installation through
@@ -393,11 +412,15 @@ point can satisfy refuses before a write, enforcement evidence is positive
 only when the exact rounded request has converged on every CPU that must
 write it without a current refusal, and scheduler enforcement enters through
 the same access boundary. Its write-observing overloads are the
-energy-accounting boundary of §26.5: a synchronous request reports the
-calling CPU only after its register accepts, `applyPendingFrequency`
-reports each remote CPU only after its own register accepts, and neither a
-refusal nor an already-current register produces a boundary. `swift test
---filter FrequencyCompositionTests` runs that behavior against the real
+energy-accounting boundary of §26.5: a synchronous request notifies the
+calling CPU's inout observer only after its register accepts,
+`applyPendingFrequency` notifies a CPU's observer only after its own register
+accepts or, in a shared-write cluster, when that CPU first observes another
+member's accepted shared write. Neither a refusal nor a frequency the CPU
+already observed produces a boundary. The notification carries the certified
+frequency, so `EnergyAccountingMachine` charges the new interval from exact
+control-point evidence. `swift test --filter FrequencyCompositionTests` runs
+that behavior against the real
 actuator over a register model and measures the ceiling operation at 16 and
 4,096 machine CPUs. No platform kernel composition pins this frequency
 composition with an x64 or rv64 actuator yet. The rv64 port has written SBI

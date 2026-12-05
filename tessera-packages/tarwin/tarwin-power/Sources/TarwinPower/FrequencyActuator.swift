@@ -52,6 +52,30 @@ public protocol PerformanceRequestPort {
   func request(_ control: UInt64, cpu: Int) -> Bool
 }
 
+/// The exact per-CPU accounting boundary an accepted performance request
+/// crossed. The actuator calls this synchronously on `cpu` itself with the
+/// certified frequency of the control point. Where every CPU writes its own
+/// request, the call follows that CPU's accepted register write. Where one
+/// write changes the whole cluster, the writing CPU observes it there and
+/// every other member observes the accepted shared frequency on its own
+/// `applyPending` pass, because only that CPU may touch its own accounting.
+/// Implementations are bounded and non-sleeping; energy accounting uses the
+/// boundary to close the interval charged at the old frequency. `hz` is
+/// nonzero.
+public protocol FrequencyWriteObserver {
+  @_semantics("tarwin.context.any")
+  mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64)
+}
+
+/// The observer for a frequency operation whose caller does not account
+/// energy at the write. It is a value so the operation remains generic and
+/// non-allocating rather than depending on an optional closure.
+public struct NoFrequencyWriteObserver: FrequencyWriteObserver {
+  public init() {}
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyWriteAccepted(cpu: Int, hz: UInt64) {}
+}
+
 /// What the actuator needs to know about the kernel's CPUs.
 public protocol FrequencyActuatorCPUs {
   /// The CPU the caller runs on.
@@ -134,8 +158,8 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     guard clusterCount > 0, cpuCount > 0, clusterCount <= Int(UInt32.max),
       cpuCount <= Int(UInt32.max)
     else { return nil }
-    // Six words per cluster, one per CPU, and the member list.
-    let (clusterBytes, first) = clusterCount.multipliedReportingOverflow(by: 48)
+    // Seven words per cluster, one per CPU, and the member list.
+    let (clusterBytes, first) = clusterCount.multipliedReportingOverflow(by: 56)
     let (cpuBytes, second) = cpuCount.multipliedReportingOverflow(by: 8)
     let memberBytes = (cpuCount &* 4 &+ 7) & ~7
     let (sum, third) = clusterBytes.addingReportingOverflow(cpuBytes)
@@ -151,6 +175,14 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
   /// cluster's shared request, so that the request written last is the
   /// one recorded as applied.
   private let writers: UnsafeMutablePointer<Atomic<UInt64>>
+  /// Per shared cluster: the newest request a write accepted. Unlike the
+  /// applied word, a refused publication never replaces it, so a CPU can
+  /// still observe the frequency the cluster is actually running at after a
+  /// later request is refused.
+  private let accepted: UnsafeMutablePointer<Atomic<UInt64>>
+  /// Per CPU: hardware state in a cluster every CPU writes, and frequency-
+  /// observation state in a cluster one write changes. A CPU belongs to at
+  /// most one cluster, so the word has exactly one of those meanings.
   private let cpuApplied: UnsafeMutablePointer<Atomic<UInt64>>
   /// Per cluster: where its CPUs start in `members` (low half) and how
   /// many they are (high half).
@@ -217,8 +249,8 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     else { return nil }
     let clusterCount = clusters.count
     let cpuCount = cpuClusters.count
-    let words = base.bindMemory(to: Atomic<UInt64>.self, capacity: clusterCount * 5 + cpuCount)
-    for index in 0..<clusterCount * 5 + cpuCount {
+    let words = base.bindMemory(to: Atomic<UInt64>.self, capacity: clusterCount * 6 + cpuCount)
+    for index in 0..<clusterCount * 6 + cpuCount {
       words.advanced(by: index).initialize(to: Atomic(0))
     }
     requests = words
@@ -226,10 +258,11 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     refusedCounts = words + clusterCount * 2
     refusedRequests = words + clusterCount * 3
     writers = words + clusterCount * 4
-    cpuApplied = words + clusterCount * 5
-    let ranges = (base + (clusterCount * 5 + cpuCount) * 8)
+    accepted = words + clusterCount * 5
+    cpuApplied = words + clusterCount * 6
+    let ranges = (base + (clusterCount * 6 + cpuCount) * 8)
       .bindMemory(to: UInt64.self, capacity: clusterCount)
-    let list = (base + (clusterCount * 6 + cpuCount) * 8)
+    let list = (base + (clusterCount * 7 + cpuCount) * 8)
       .bindMemory(to: UInt32.self, capacity: cpuCount)
     // A counting sort of the CPUs by cluster: counts, then starts, then
     // each CPU into its cluster's run in CPU order.
@@ -322,17 +355,20 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
   /// result is `now` plus the point's transition time, plus
   /// `remoteDelayNanoseconds` when another CPU has to write.
   public mutating func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
-    requestFrequency(cluster: cluster, hz: hz, now: now) { _ in }
+    var observer = NoFrequencyWriteObserver()
+    return requestFrequency(cluster: cluster, hz: hz, now: now, observer: &observer)
   }
 
-  /// `requestFrequency` with `wrote` called once after the calling CPU's
-  /// hardware accepted the request and the actuator state records that
-  /// acceptance. The closure is the exact frequency boundary energy
-  /// accounting needs: it is not called for a refused write, for a CPU that
-  /// is not in the cluster, or for a request that never reaches hardware.
-  /// It must be bounded, non-sleeping and must not reenter the actuator.
-  public mutating func requestFrequency(
-    cluster: UInt32, hz: UInt64, now: UInt64, wrote: (Int) -> Void
+  /// `requestFrequency` with `observer` notified once after the calling
+  /// CPU's hardware accepted the request and the actuator state records that
+  /// acceptance. This is the calling CPU's exact frequency-accounting
+  /// boundary: it is not made for a refused write, for a CPU that is not in
+  /// the cluster, or for a request that never reaches hardware. The other
+  /// members of a shared-write cluster observe the same accepted frequency
+  /// from their own `applyPending` passes. The observer must not reenter the
+  /// actuator.
+  public mutating func requestFrequency<Observer: FrequencyWriteObserver>(
+    cluster: UInt32, hz: UInt64, now: UInt64, observer: inout Observer
   ) -> UInt64? {
     guard let clusterIndex = Int(exactly: cluster), clusterIndex < clusters.count else {
       return nil
@@ -365,8 +401,10 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     switch description.coordination {
     case .anyCPU:
       if local {
+        accepted[clusterIndex].store(word, ordering: .sequentiallyConsistent)
         clusterApplied[clusterIndex].store(word, ordering: .sequentiallyConsistent)
-        wrote(cpu)
+        cpuApplied[cpu].store(word, ordering: .sequentiallyConsistent)
+        observer.frequencyWriteAccepted(cpu: cpu, hz: target.hz)
       } else {
         remote = true
         for member in range where cpus.prompt(cpu: Int(members[member])) { break }
@@ -374,7 +412,7 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     case .everyCPU:
       if local {
         cpuApplied[cpu].store(word, ordering: .sequentiallyConsistent)
-        wrote(cpu)
+        observer.frequencyWriteAccepted(cpu: cpu, hz: target.hz)
       }
       for member in range where Int(members[member]) != cpu || !local {
         remote = true
@@ -388,21 +426,52 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     return late ? .max : delayed
   }
 
+
+  /// Record that `cpu` observed the newest accepted shared-cluster frequency.
+  /// `cpuApplied` is hardware state only in an every-CPU cluster; in a
+  /// shared cluster it is this per-CPU observation state. One accepted write
+  /// changes the whole shared frequency domain, but each CPU's accounting
+  /// boundary must still be crossed on that CPU, so the other members reach
+  /// it here on their own passes even though they made no hardware write.
+  /// Reading `accepted` rather than the latest publication matters after a
+  /// later request is refused: the cluster is still running at the older
+  /// accepted frequency, and that is the boundary the CPU has to observe.
+  private func observeSharedFrequencyBoundary<Observer: FrequencyWriteObserver>(
+    cpu: Int, cluster: Int, observer: inout Observer
+  ) {
+    guard clusters[cluster].coordination == .anyCPU else { return }
+    let word = accepted[cluster].load(ordering: .sequentiallyConsistent)
+    guard word != 0,
+      cpuApplied[cpu].load(ordering: .sequentiallyConsistent) != word,
+      let target = point(clusters[cluster], word: word)
+    else { return }
+    cpuApplied[cpu].store(word, ordering: .sequentiallyConsistent)
+    observer.frequencyWriteAccepted(cpu: cpu, hz: target.hz)
+  }
+
   /// Write the cluster's request to the calling CPU's hardware when it
   /// does not have it. `cpu` is the calling CPU, with interrupts masked:
   /// a CPU's `applyPending` and a `requestFrequency` it makes must not
   /// interleave. A CPU whose hardware is current pays two loads.
   public func applyPending(cpu: Int) -> FrequencyApplyOutcome {
-    applyPending(cpu: cpu) { _ in }
+    var observer = NoFrequencyWriteObserver()
+    return applyPending(cpu: cpu, observer: &observer)
   }
 
-  /// `applyPending` with `wrote` called once for every request the CPU's
-  /// hardware accepts in this pass, after the actuator records it. A pass
-  /// that catches up through more than one published request therefore
-  /// reports every frequency boundary, including when a later catch-up
-  /// write is refused. The closure is bounded and non-sleeping and must
-  /// not reenter the actuator.
-  public func applyPending(cpu: Int, wrote: (Int) -> Void) -> FrequencyApplyOutcome {
+  /// `applyPending` with `observer` notified once for every frequency
+  /// boundary this CPU crosses in the pass, after the actuator records the
+  /// accepted state. In a cluster every CPU writes, those are the requests
+  /// its own hardware accepts; a pass that catches up through more than one
+  /// published request reports every boundary, including when a later
+  /// catch-up write is refused. In a cluster one write changes, a CPU also
+  /// observes the newest accepted shared frequency here when another CPU's
+  /// write already made its hardware current, so no member of the shared
+  /// domain is left accounting at the old frequency. Refusals and already
+  /// observed frequencies report nothing. The observer must not reenter the
+  /// actuator.
+  public func applyPending<Observer: FrequencyWriteObserver>(
+    cpu: Int, observer: inout Observer
+  ) -> FrequencyApplyOutcome {
     guard cpu >= 0, cpu < cpuClusters.count, cpuClusters[cpu] != Self.noCluster else {
       return .notDriven
     }
@@ -411,14 +480,18 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     let shared = description.coordination == .anyCPU
     let applied = shared ? clusterApplied + clusterIndex : cpuApplied + cpu
     var outcome = FrequencyApplyOutcome.current
+
     // A request published while this CPU was writing an older one is
     // written in the same call; more than a few are left to the next pass,
     // which sees them as pending.
     for _ in 0..<4 {
-      guard
-        requests[clusterIndex].load(ordering: .sequentiallyConsistent)
-          != applied.pointee.load(ordering: .sequentiallyConsistent)
-      else { return outcome }
+      let published = requests[clusterIndex].load(ordering: .sequentiallyConsistent)
+      guard published != applied.pointee.load(ordering: .sequentiallyConsistent) else {
+        if shared {
+          observeSharedFrequencyBoundary(cpu: cpu, cluster: clusterIndex, observer: &observer)
+        }
+        return outcome
+      }
       // A shared request has one writer at a time. The CPU that is
       // writing looks again when it is done, so this one has nothing to do.
       if shared, !claimWriter(clusterIndex) { return outcome }
@@ -434,8 +507,17 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
           refusedRequests[clusterIndex].store(word, ordering: .sequentiallyConsistent)
           outcome = .refused
         }
+        if accepted, shared {
+          self.accepted[clusterIndex].store(word, ordering: .sequentiallyConsistent)
+        }
         applied.pointee.store(word, ordering: .sequentiallyConsistent)
-        if accepted { wrote(cpu) }
+        if accepted {
+          if shared {
+            observeSharedFrequencyBoundary(cpu: cpu, cluster: clusterIndex, observer: &observer)
+          } else {
+            observer.frequencyWriteAccepted(cpu: cpu, hz: target.hz)
+          }
+        }
       }
       if shared { releaseWriter(clusterIndex) }
       if outcome == .refused { return outcome }
@@ -461,7 +543,9 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     guard cpu >= 0, cpu < cpuClusters.count, cpuClusters[cpu] != Self.noCluster else { return }
     let clusterIndex = Int(cpuClusters[cpu])
     switch clusters[clusterIndex].coordination {
-    case .anyCPU: clusterApplied[clusterIndex].store(0, ordering: .sequentiallyConsistent)
+    case .anyCPU:
+      clusterApplied[clusterIndex].store(0, ordering: .sequentiallyConsistent)
+      cpuApplied[cpu].store(0, ordering: .sequentiallyConsistent)
     case .everyCPU: cpuApplied[cpu].store(0, ordering: .sequentiallyConsistent)
     }
   }
