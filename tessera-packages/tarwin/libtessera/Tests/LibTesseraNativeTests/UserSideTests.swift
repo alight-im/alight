@@ -445,9 +445,18 @@ import Testing
       } catch { return error }
     }
   }
-  for good in ["", "a", "a/b/c", "..hidden", "file.tar.gz", "a/...", "ünï/cödé"] {
+  for good in ["", "a", "a/b/c", "..hidden", "file.tar.gz", "a/...", "a.", "x./y", "ünï/cödé", "\u{7F}"] {
     #expect(check(good) == nil, "\(good)")
   }
+  // A path is UTF-8. The detail is the first byte of malformed input.
+  let malformed: [UInt8] = [0x61, 0x2F, 0xED, 0xA0, 0x80]
+  let malformedError = malformed.withUnsafeBytes { raw -> TesseraError? in
+    do throws(TesseraError) {
+      try Path.validate(raw)
+      return nil
+    } catch { return error }
+  }
+  #expect(malformedError?.code == .invalidPath && malformedError?.detail == 2)
   #expect(check("name", single: true) == nil)
   #expect(check("a/b", single: true)?.code == .invalidPath)
   #expect(check("", single: true)?.code == .invalidPath)
@@ -564,6 +573,24 @@ let elsewhere: [UInt64: UInt32] = [
         Handle(raw: 0x12), first: 100, period: 0, port: Handle(raw: 0x9), key: 201)
     }
     #expect(seen.raw.count == 2)
+  }
+}
+
+@Test func objectAndThreadNamesAreUTF8BeforeEntry() throws {
+  try onEveryISA(raw: elsewhere) { tessera, seen in
+    let malformed: [UInt8] = [0xED, 0xA0, 0x80]
+    try malformed.withUnsafeBytes { name in
+      refused { try tessera.objectSetName(Handle(raw: 0x11), name: name) }
+      refused { _ = try tessera.threadSpawnInKernel(entry: 0x4000, argument: 0, name: name) }
+    }
+    #expect(tessera.gate.entries == 0)
+    #expect(seen.raw.isEmpty)
+
+    try bytes("wörker").withUnsafeBytes { name in
+      try tessera.objectSetName(Handle(raw: 0x11), name: name)
+    }
+    #expect(seen.raw.count == 1)
+    #expect(seen.raw[0].number == TarwinCall.objectSetName)
   }
 }
 

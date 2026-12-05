@@ -115,9 +115,14 @@ private final class RngBackend: VirtioPCIBackend {
 
   // The device holds nothing of its own between requests: its state is
   // where its queue stands.
-  func stoppedState() -> [UInt8]? { encodeQueues([pump], master: master) }
+  func stoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function) else { return nil }
+    return encodeQueues([pump], master: master)
+  }
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
-    guard pump == nil, let state = decodeQueues(bytes, count: 1, layouts: queues) else {
+    guard pump == nil, let state = decodeQueues(bytes, count: 1, layouts: queues),
+      stoppedMasterMatches(state.master, function: function)
+    else {
       return false
     }
     if let position = state.queues[0] {

@@ -154,6 +154,12 @@ private func programMessages(_ machine: Machine) throws {
   // Every truncation, and one byte more.
   for length in 0..<record.count { #expect(try refused(Array(record[..<length]))) }
   #expect(try refused(record + [0]))
+  // The PCI command register and the device model carry the same bus-master
+  // fact. Separating them is not a state the driver could have reached, even
+  // though each half is individually well formed.
+  var splitMaster = record
+  splitMaster[1] &= ~4
+  #expect(try refused(splitMaster))
   // Any single corrupted byte either is refused or gives a function whose
   // own record says what it was given: nothing is half applied.
   for index in record.indices {

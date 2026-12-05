@@ -336,7 +336,11 @@ struct WireValueCursor {
 /// UTF-8 validation without copying the field into a String. The wire
 /// format's String type is defined as UTF-8; accepting an invalid byte string
 /// here would hand the caller a value outside the contract.
-func wireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+/// The offset at which `bytes` stops being well-formed UTF-8, or nil when
+/// the whole buffer is well-formed. For a truncated or structurally invalid
+/// sequence this is the sequence's first byte; for a bad continuation byte it
+/// is that byte.
+func wireInvalidUTF8Offset(_ bytes: UnsafeRawBufferPointer) -> Int? {
   var index = 0
   while index < bytes.count {
     let first = bytes[index]
@@ -361,18 +365,22 @@ func wireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
       code = UInt32(first & 0x07)
       minimum = 0x1_0000
     default:
-      return false
+      return index
     }
-    guard continuationCount < bytes.count - index else { return false }
+    guard continuationCount < bytes.count - index else { return index }
     for continuation in 1...continuationCount {
       let byte = bytes[index + continuation]
-      guard byte & 0xC0 == 0x80 else { return false }
+      guard byte & 0xC0 == 0x80 else { return index + continuation }
       code = (code << 6) | UInt32(byte & 0x3F)
     }
     guard code >= minimum, !(0xD800...0xDFFF).contains(code), code <= 0x10_FFFF else {
-      return false
+      return index
     }
     index += continuationCount + 1
   }
-  return true
+  return nil
+}
+
+func wireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  wireInvalidUTF8Offset(bytes) == nil
 }

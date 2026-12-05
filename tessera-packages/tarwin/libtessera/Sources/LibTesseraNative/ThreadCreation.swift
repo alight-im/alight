@@ -208,6 +208,7 @@ extension LibTessera {
   ) throws(TesseraError) -> Handle {
     guard entry != 0 else { throw TesseraError(.invalidArgument) }
     guard name.count <= 64 else { throw TesseraError(.nameTooLong) }
+    guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
     reclaimExitedThreads(runtime: runtime)
 
     let layout = runtime.layout
