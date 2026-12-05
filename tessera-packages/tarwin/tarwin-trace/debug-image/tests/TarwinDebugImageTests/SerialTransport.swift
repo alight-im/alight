@@ -84,7 +84,10 @@ private final class SerialTransportRig {
   }
 
   @discardableResult
-  func poll(verifiedDebug: Bool = true, exclusiveTransport: Bool = true) -> Bool {
+  func poll(
+    verifiedDebug: Bool = true, exclusiveTransport: Bool = true,
+    textOffset: UInt64? = nil, dataOffset: UInt64? = nil
+  ) -> Bool {
     pollDebugSerialTransport(
       line: line, transport: &transport, output: &output, scratch: &scratch,
       verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport,
@@ -108,15 +111,23 @@ private final class SerialTransportRig {
         return true
       },
       continueAll: { true },
-      stepAll: { true })
+      stepAll: { true },
+      textOffset: textOffset,
+      dataOffset: dataOffset)
   }
 
   @discardableResult
-  func feed(_ bytes: [UInt8], verifiedDebug: Bool = true, exclusiveTransport: Bool = true) -> Bool {
+  func feed(
+    _ bytes: [UInt8], verifiedDebug: Bool = true, exclusiveTransport: Bool = true,
+    textOffset: UInt64? = nil, dataOffset: UInt64? = nil
+  ) -> Bool {
     model.incoming.append(contentsOf: bytes)
     var interrupted = false
     for _ in 0..<bytes.count {
-      if poll(verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport) {
+      if poll(
+        verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport,
+        textOffset: textOffset, dataOffset: dataOffset)
+      {
         interrupted = true
       }
     }
@@ -151,6 +162,18 @@ private final class SerialTransportRig {
   #expect(rig.machine.stops == 1)
   #expect(rig.connected())
   #expect(unpackSerialReply(rig.model.sent) == "abcd")
+}
+
+@Test func serialTransportCarriesTheCompositionLoadOffsetsUnchanged() throws {
+  let rig = try #require(SerialTransportRig())
+  #expect(
+    !rig.feed(
+      serialRSPPacket("qOffsets"), textOffset: 0xffff_8000_0000_0000,
+      dataOffset: 0xffff_8000_0010_0000))
+  #expect(rig.connected())
+  rig.pollIdle(64)
+  #expect(
+    unpackSerialReply(rig.model.sent) == "Text=ffff800000000000;Data=ffff800000100000")
 }
 
 @Test func serialTransportDropsTheFirstByteWhenTheImageOrStopCannotConnect() throws {

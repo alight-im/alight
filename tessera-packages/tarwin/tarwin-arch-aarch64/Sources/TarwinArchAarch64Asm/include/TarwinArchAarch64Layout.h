@@ -116,7 +116,8 @@
 .equ TARWIN_SUSPEND_TFSRE0, 440
 .equ TARWIN_SUSPEND_ZCR, 448
 .equ TARWIN_SUSPEND_SMCR, 456
-.equ TARWIN_SUSPEND_SIZE, 464
+.equ TARWIN_SUSPEND_POR, 464
+.equ TARWIN_SUSPEND_SIZE, 472
 .equ TARWIN_SUSPEND_ARMED, 0x54575350      /* state word while firmware holds the CPU */
 /* Bits of the block's feature word: the optional register banks it holds. */
 .equ TARWIN_SUSPEND_HAS_TCR2, 0
@@ -125,6 +126,7 @@
 .equ TARWIN_SUSPEND_HAS_MTE, 3
 .equ TARWIN_SUSPEND_HAS_SVE, 4
 .equ TARWIN_SUSPEND_HAS_SME, 5
+.equ TARWIN_SUSPEND_HAS_POE, 6
 /* What tarwin_aarch64_cpu_suspend returns. */
 .equ TARWIN_SUSPEND_REFUSED, 0
 .equ TARWIN_SUSPEND_RETURNED, 1

@@ -1309,6 +1309,126 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertTrue(registry.stage(inventory.devices, reason: .orderly))
   }
 
+  /// Direct device-tree `iommus` evidence forms exact aliases, publishes
+  /// the programming specifiers and keeps the translation unit itself out
+  /// of driver hands with its registers reserved.
+  func testDeviceTreeDirectIommusComposeGroupsTranslationsAndUnitOwnership() throws {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("iommu@fd800000")
+    tree.prop("compatible", Array("arm,smmu-v3\0".utf8))
+    tree.prop("phandle", interruptCellsBE(31))
+    tree.prop("#iommu-cells", interruptCellsBE(1))
+    tree.prop("reg", interruptCellsBE(0, 0xfd80_0000, 0x2_0000))
+    tree.end()
+    tree.begin("first@9000000")
+    tree.prop("compatible", Array("vendor,first\0".utf8))
+    tree.prop("reg", interruptCellsBE(0, 0x900_0000, 0x1000))
+    tree.prop("iommus", interruptCellsBE(31, 0x4000, 31, 0x4001))
+    tree.end()
+    tree.begin("second@9010000")
+    tree.prop("compatible", Array("vendor,second\0".utf8))
+    tree.prop("reg", interruptCellsBE(0, 0x901_0000, 0x1000))
+    tree.prop("iommus", interruptCellsBE(31, 0x4001))
+    tree.end()
+    tree.begin("third@9020000")
+    tree.prop("compatible", Array("vendor,third\0".utf8))
+    tree.prop("reg", interruptCellsBE(0, 0x902_0000, 0x1000))
+    tree.prop("iommus", interruptCellsBE(31, 0x4002))
+    tree.end()
+    tree.end()
+
+    let blob = tree.blob()
+    let nodes = try XCTUnwrap(firmwarePlatformNodes(blob))
+    let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let interruptMaps = try XCTUnwrap(FirmwareInterruptMapSet(blob))
+    let iommus = try XCTUnwrap(FirmwareIommuSet(blob))
+    let firmware = nodes.map {
+      MachineFirmwareDevice(
+        deviceTree: $0, source: blob, controllers: controllers, interruptMaps: interruptMaps)
+    }
+    func node(_ name: String) throws -> FirmwarePlatformNode {
+      try XCTUnwrap(nodes.first { String(decoding: $0.path, as: UTF8.self).hasSuffix(name) })
+    }
+    let unitNode = try node("iommu@fd800000")
+    let unitDescription = try XCTUnwrap(firmware.first { $0.id == unitNode.node })
+    XCTAssertTrue(unitDescription.kernelOwned)
+
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: firmware, hosts: [], deviceTreeIommus: iommus, access: &sim,
+      stableIdentity: identities())
+    let firstNode = try node("first@9000000")
+    let secondNode = try node("second@9010000")
+    let thirdNode = try node("third@9020000")
+    let firstLocation = DeviceLocation.firmware(firstNode.node)
+    let secondLocation = DeviceLocation.firmware(secondNode.node)
+    let thirdLocation = DeviceLocation.firmware(thirdNode.node)
+    let first = try XCTUnwrap(inventory.device(firstLocation))
+    let second = try XCTUnwrap(inventory.device(secondLocation))
+    let third = try XCTUnwrap(inventory.device(thirdLocation))
+    XCTAssertNotNil(first.group)
+    XCTAssertEqual(first.group, second.group)
+    XCTAssertNotNil(third.group)
+    XCTAssertNotEqual(first.group, third.group)
+
+    guard case .deviceTreeSpecifiers(let firstSpecifiers) = inventory.iommuTranslations[firstLocation]
+    else { return XCTFail("first device lost its direct translation evidence") }
+    XCTAssertEqual(firstSpecifiers.map(\.cells), [[0x4000], [0x4001]])
+    guard case .deviceTreeSpecifiers(let thirdSpecifiers) = inventory.iommuTranslations[thirdLocation]
+    else { return XCTFail("third device lost its direct translation evidence") }
+    XCTAssertEqual(thirdSpecifiers.map(\.cells), [[0x4002]])
+
+    let unit = try XCTUnwrap(inventory.device(.firmware(unitNode.node)))
+    XCTAssertNil(unit.group)
+    XCTAssertEqual(Array(unit.mmio).count, 0)
+    XCTAssertTrue(inventory.kernelRanges.contains(DeviceRange(base: 0xfd80_0000, length: 0x2_0000)))
+  }
+
+  /// Malformed direct evidence fails exactly that device closed; unrelated
+  /// valid specifiers continue to compose.
+  func testMalformedDeviceTreeDirectIommusUncoversOnlyThatDevice() throws {
+    var tree = InterruptTree()
+    tree.root()
+    tree.begin("iommu@fd800000")
+    tree.prop("compatible", Array("arm,smmu-v3\0".utf8))
+    tree.prop("phandle", interruptCellsBE(31))
+    tree.prop("#iommu-cells", interruptCellsBE(1))
+    tree.end()
+    tree.begin("bad@9000000")
+    tree.prop("compatible", Array("vendor,bad\0".utf8))
+    tree.prop("iommus", interruptCellsBE(99, 0x4000))
+    tree.end()
+    tree.begin("good@9010000")
+    tree.prop("compatible", Array("vendor,good\0".utf8))
+    tree.prop("iommus", interruptCellsBE(31, 0x4000))
+    tree.end()
+    tree.end()
+
+    let blob = tree.blob()
+    let nodes = try XCTUnwrap(firmwarePlatformNodes(blob))
+    let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let interruptMaps = try XCTUnwrap(FirmwareInterruptMapSet(blob))
+    let iommus = try XCTUnwrap(FirmwareIommuSet(blob))
+    let firmware = nodes.map {
+      MachineFirmwareDevice(
+        deviceTree: $0, source: blob, controllers: controllers, interruptMaps: interruptMaps)
+    }
+    func node(_ name: String) throws -> FirmwarePlatformNode {
+      try XCTUnwrap(nodes.first { String(decoding: $0.path, as: UTF8.self).hasSuffix(name) })
+    }
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: firmware, hosts: [], deviceTreeIommus: iommus, access: &sim,
+      stableIdentity: identities())
+    let badLocation = DeviceLocation.firmware(try node("bad@9000000").node)
+    let goodLocation = DeviceLocation.firmware(try node("good@9010000").node)
+    XCTAssertNil(try XCTUnwrap(inventory.device(badLocation)).group)
+    XCTAssertNil(inventory.iommuTranslations[badLocation])
+    XCTAssertNotNil(try XCTUnwrap(inventory.device(goodLocation)).group)
+    XCTAssertNotNil(inventory.iommuTranslations[goodLocation])
+  }
+
   func testMissingOrRepeatedStableIdentityIsRefused() {
     var sim = SimMachine()
     sim.add(endpoint(), bus: 0, device: 1)

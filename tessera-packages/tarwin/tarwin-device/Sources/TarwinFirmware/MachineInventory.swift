@@ -236,7 +236,8 @@ extension MachineFirmwareDevice {
       id: node.node, parent: node.parent, path: node.path,
       identity: firmwareIdentity(identifier), memory: node.registers, interrupts: interrupts,
       powerStates: powerStates, wakeCapable: node.power.wakeupSource,
-      kernelOwned: node.interruptController || node.isProcessor, unusable: undecoded || malformedText,
+      kernelOwned: node.interruptController || node.isProcessor || node.iommuCells != nil,
+      unusable: undecoded || malformedText,
       matchEvidence: .deviceTree(path: node.path, compatibleIDs: compatibleIDs))
   }
 }
@@ -373,6 +374,14 @@ extension MachinePciHost {
 private struct MachinePciStreamKey: Hashable, Sendable {
   let controllerNode: UInt64
   let streamId: UInt32
+}
+
+/// One exact direct device-tree stream specifier. The cells after the
+/// phandle are binding-specific, so aliasing compares the whole specifier
+/// rather than guessing which cell is a stream number.
+private struct MachineFirmwareStreamKey: Hashable, Sendable {
+  let controllerNode: UInt64
+  let cells: [UInt32]
 }
 
 private func pciHostCell<S: ByteSource>(_ source: S, at: UInt64) -> UInt32 {
@@ -569,12 +578,16 @@ public enum MachineEnumerationError: Error, Equatable, Sendable {
 }
 
 /// The exact translation-unit identity firmware gives one covered PCI
-/// requester. The unit identifier is table-relative for ACPI evidence and
-/// the controller's device-tree node for device-tree evidence; it is scoped
-/// to its evidence kind and machine, never a cross-boot identity. The stream
-/// or device-table index is what the unit programs for the requester's DMA.
+/// requester or firmware-described device. The unit identifier is
+/// table-relative for ACPI evidence and the controller's device-tree node
+/// for device-tree evidence; it is scoped to its evidence kind and machine,
+/// never a cross-boot identity. The stream or device-table index is what
+/// the unit programs for the device's DMA. A direct device-tree `iommus`
+/// value keeps every specifier exactly: its cell meaning belongs to the
+/// unit's binding and is not reinterpreted here.
 public enum MachineIommuTranslation: Equatable, Sendable {
   case deviceTreeStream(controllerNode: UInt64, streamId: UInt32)
+  case deviceTreeSpecifiers([FirmwareIommuSpecifier])
   case iortStream(unit: UInt64, streamId: UInt32)
   case vtdRequester(unit: UInt64, requester: UInt16)
   case ivrsDeviceIndex(unit: UInt64, deviceIndex: UInt16)
@@ -593,9 +606,9 @@ public struct MachineInventory: Equatable {
   /// location because the object itself is not a separate hardware node.
   public let matchEvidence: [DeviceLocation: FirmwareMatchEvidence]
   /// The translation-unit programming identity of every covered PCI
-  /// function, by the function's location. Aliased functions of one
-  /// inseparable group normally carry the same stream or device-table index;
-  /// uncovered and malformed functions have no entry.
+  /// function or direct-specifier firmware device, by the device's location.
+  /// Aliased devices of one inseparable group normally carry the same stream
+  /// or device-table index; uncovered and malformed devices have no entry.
   public let iommuTranslations: [DeviceLocation: MachineIommuTranslation]
   /// Every valid MMIO range enumeration knows the kernel owns: the caller's
   /// reserved ranges, kernel-owned firmware devices and the register windows
@@ -654,6 +667,7 @@ private struct Draft {
 public func enumerateMachine<A: PciEnumerationAccess>(
   firmware: [MachineFirmwareDevice], hosts: [MachinePciHost],
   routing: [UInt64: MachinePciRouting] = [:], reserved: [DeviceRange] = [],
+  deviceTreeIommus: FirmwareIommuSet? = nil,
   limit: Int = HardwareRegistry.maximumLimit, access: inout A,
   stableIdentity: ([UInt8]) -> StableDeviceID?
 ) throws(MachineEnumerationError) -> MachineInventory {
@@ -868,6 +882,80 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     return .firmware(parent)
   }
 
+  // Direct device-tree `iommus` evidence is per-device rather than per
+  // host. Decode it once, publish exact specifiers and form the union of
+  // devices which can issue the same (unit, specifier) transaction. Several
+  // specifiers of one device are aliases of each other because that device
+  // may use any of them; explicit `dmaGroup` evidence joins the same union
+  // so a conservative caller-supplied alias cannot split a stream pair.
+  var directSpecifiers: [Int: [FirmwareIommuSpecifier]] = [:]
+  var malformedSpecifiers = Set<Int>()
+  if let deviceTreeIommus {
+    for (index, device) in firmware.enumerated() {
+      switch deviceTreeIommus.specifiers(forNode: device.id) {
+      case .absent:
+        break
+      case .malformed:
+        malformedSpecifiers.insert(index)
+      case .decoded(let specifiers):
+        directSpecifiers[index] = specifiers
+        iommuTranslations[.firmware(device.id)] = .deviceTreeSpecifiers(specifiers)
+      }
+    }
+  }
+
+  var unionParent = Array(firmware.indices)
+  func unionFind(_ index: Int) -> Int {
+    if unionParent[index] == index { return index }
+    var root = index
+    while unionParent[root] != root { root = unionParent[root] }
+    var compress = index
+    while unionParent[compress] != compress {
+      let next = unionParent[compress]
+      unionParent[compress] = root
+      compress = next
+    }
+    return root
+  }
+  func unionDevices(_ first: Int, _ second: Int) {
+    let firstRoot = unionFind(first)
+    let secondRoot = unionFind(second)
+    if firstRoot != secondRoot { unionParent[secondRoot] = firstRoot }
+  }
+
+  var firstSharedGroupDevice: [UInt64: Int] = [:]
+  for (index, device) in firmware.enumerated() {
+    guard let shared = device.dmaGroup else { continue }
+    if let first = firstSharedGroupDevice[shared] {
+      unionDevices(first, index)
+    } else {
+      firstSharedGroupDevice[shared] = index
+    }
+  }
+  var firstStreamDevice: [MachineFirmwareStreamKey: Int] = [:]
+  for (index, specifiers) in directSpecifiers {
+    for specifier in specifiers {
+      let key = MachineFirmwareStreamKey(
+        controllerNode: specifier.controllerNode, cells: specifier.cells)
+      if let first = firstStreamDevice[key] {
+        unionDevices(first, index)
+      } else {
+        firstStreamDevice[key] = index
+      }
+    }
+  }
+  var componentSharedGroup: [Int: UInt64] = [:]
+  for (index, device) in firmware.enumerated() {
+    guard let shared = device.dmaGroup else { continue }
+    let root = unionFind(index)
+    if let existing = componentSharedGroup[root] {
+      componentSharedGroup[root] = min(existing, shared)
+    } else {
+      componentSharedGroup[root] = shared
+    }
+  }
+  var componentGroup: [Int: UInt64] = [:]
+
   var drafts: [Draft] = []
   var matchEvidence: [DeviceLocation: FirmwareMatchEvidence] = [:]
   // In device order within each reason, so the same machine reports the same list.
@@ -896,13 +984,20 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     let usable = !device.kernelOwned && !device.unusable
     if device.kernelOwned { kernelRanges.append(contentsOf: device.memory) }
     var group: UInt64?
-    if usable {
-      if let shared = device.dmaGroup {
-        guard shared <= groupMask else { throw .groupCollision }
-        group = groupShared | shared
+    if usable && !malformedSpecifiers.contains(index) {
+      let root = unionFind(index)
+      if let existing = componentGroup[root] {
+        group = existing
       } else {
-        let number = groupFirmware | (stable.low & groupMask)
-        guard firmwareGroups.insert(number).inserted else { throw .groupCollision }
+        let number: UInt64
+        if let shared = componentSharedGroup[root] {
+          guard shared <= groupMask else { throw .groupCollision }
+          number = groupShared | shared
+        } else {
+          number = groupFirmware | (stable.low & groupMask)
+          guard firmwareGroups.insert(number).inserted else { throw .groupCollision }
+        }
+        componentGroup[root] = number
         group = number
       }
     }

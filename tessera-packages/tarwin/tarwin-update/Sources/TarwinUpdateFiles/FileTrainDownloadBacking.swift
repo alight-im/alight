@@ -20,9 +20,11 @@ import TarwinUpdate
 /// as data is durable before the record that depends on it is acknowledged.
 ///
 /// Initialization consumes `file`: the backing closes it and its private
-/// port when it ends. The update service opens or maps the file before
-/// constructing this adapter; the adapter deliberately does not truncate or
-/// resize it, because those are policy of the service that owns the download.
+/// port when it ends. The node-taking initializer also supplies the storage
+/// policy of the service's download file: read/write open, one exclusive
+/// byte-range owner, growth to the exact required size, durable growth
+/// metadata, and never truncation. Namespace placement remains the caller's;
+/// staging contents are never altered by preparation.
 public final class FileTrainDownloadBacking<G: NativeGate>: TrainDownloadBacking {
   /// The LibTessera instance this backing uses. It is stored rather than
   /// shared so the owner decides which native gate and image supply the
@@ -30,6 +32,9 @@ public final class FileTrainDownloadBacking<G: NativeGate>: TrainDownloadBacking
   public var tessera: LibTessera<G>
   /// The open file behind the download.
   public private(set) var file: Handle
+  /// Bytes of the file's exclusive update-service lock this backing holds,
+  /// or zero when the backing was made from an already open file.
+  public private(set) var lockedBytes: UInt64 = 0
   /// The last structured failure, including a file completion's error.
   public private(set) var lastError: TesseraError?
 
@@ -53,17 +58,123 @@ public final class FileTrainDownloadBacking<G: NativeGate>: TrainDownloadBacking
 
   deinit { close() }
 
+  /// Open `node` as the service's one download backing, hold its exclusive
+  /// byte-range lock, and make sure it can hold the journal and
+  /// `stagingBytes` bytes of staging memory. The file is never truncated: a
+  /// larger file may carry a download in progress, while a smaller one is
+  /// grown exactly once and synchronized before use. Two service processes
+  /// cannot then replace the same journal generations concurrently; a power
+  /// cut can still lose only the newest write the journal itself allows.
+  ///
+  /// The namespace policy — where the file is and whether its node must be
+  /// created — remains the update service's. This is the storage policy of
+  /// the download the node names.
+  public init?(tessera: consuming LibTessera<G>, node: Handle, stagingBytes: Int) {
+    guard node.isValid, stagingBytes >= 0,
+      stagingBytes <= Int.max - trainDownloadStagingOffset
+    else { return nil }
+    self.tessera = tessera
+    file = .invalid
+    do throws(TesseraError) {
+      port = try self.tessera.portCreate()
+    } catch {
+      lastError = error
+      return nil
+    }
+    let required = UInt64(trainDownloadBackingBytes(stagedBytes: stagingBytes))
+    guard let opened = open(node) else {
+      close()
+      return nil
+    }
+    file = opened
+    guard lock(bytes: required), prepareSize(required: required) else {
+      close()
+      return nil
+    }
+  }
+
   /// Close the file and completion port. Close is idempotent and consumes
   /// close errors: after the handles are closed there is no operation left
-  /// for the caller to act on.
+  /// for the caller to act on. The exclusive lock is released first when this
+  /// backing prepared it, so a replacement service never inherits a stale
+  /// owner after the file handle itself is gone.
   public func close() {
     if file.isValid {
+      if lockedBytes != 0 {
+        try? tessera.fileUnlock(file, offset: 0, length: lockedBytes)
+        lockedBytes = 0
+      }
       try? tessera.handleClose(file)
       file = .invalid
     }
     if port.isValid {
       try? tessera.handleClose(port)
       port = .invalid
+    }
+  }
+
+  /// Open the node read/write and answer its File handle. The open is one
+  /// asynchronous operation on this backing's private port exactly like the
+  /// transfers that follow it.
+  private func open(_ node: Handle) -> Handle? {
+    do throws(TesseraError) {
+      let key = takeKey()
+      try tessera.fileOpen(node, mode: [.read, .write], port: port, key: key)
+      guard let done = completion(for: key, kind: .namespace) else { return nil }
+      let opened = Handle(raw: done.result0)
+      guard opened.isValid else {
+        internalFailure()
+        return nil
+      }
+      return opened
+    } catch {
+      lastError = error
+      return nil
+    }
+  }
+
+  /// Take the exclusive lock that serializes every service process using
+  /// this download file. Byte-range locks do not depend on the file already
+  /// being long enough, so the lock is taken before the resize below; taking
+  /// it afterwards would leave exactly the race it exists to prevent.
+  private func lock(bytes: UInt64) -> Bool {
+    guard bytes != 0 else {
+      lastError = TesseraError(.invalidArgument, subsystem: .libTessera)
+      return false
+    }
+    do throws(TesseraError) {
+      let key = takeKey()
+      try tessera.fileLock(file, offset: 0, length: bytes, mode: .exclusive, port: port, key: key)
+      guard completion(for: key) != nil else { return false }
+      lockedBytes = bytes
+      return true
+    } catch {
+      lastError = error
+      return false
+    }
+  }
+
+  /// Grow the file when it cannot hold this download's journal and staging
+  /// bytes. A file already large enough is left exactly as it is: shrinking
+  /// it could destroy the staged bytes or journal of the download being
+  /// resumed. Growth is synchronized before the backing answers because the
+  /// first journal write relies on the file's metadata as well as its data.
+  private func prepareSize(required: UInt64) -> Bool {
+    do throws(TesseraError) {
+      if try tessera.fileInfo(file).size < required {
+        let key = takeKey()
+        try tessera.fileResize(file, size: required, port: port, key: key)
+        guard completion(for: key) != nil else { return false }
+        guard flush() else { return false }
+        guard try tessera.fileInfo(file).size >= required else {
+          internalFailure()
+          return false
+        }
+      }
+      return true
+    } catch {
+      lastError = error
+      return false
     }
   }
 
@@ -80,8 +191,10 @@ public final class FileTrainDownloadBacking<G: NativeGate>: TrainDownloadBacking
 
   /// Wait for the one completion of the operation submitted with `key`.
   /// Operations never overlap, so a different key, split completion, kind or
-  /// missing record is a backing failure rather than something to skip.
-  private func completion(for key: UInt64) -> Completion? {
+  /// missing record is a backing failure rather than something to skip. File
+  /// open is a namespace operation; the operations of the File it yields are
+  /// I/O completions.
+  private func completion(for key: UInt64, kind: CompletionKind = .io) -> Completion? {
     guard port.isValid else {
       internalFailure()
       return nil
@@ -102,7 +215,7 @@ public final class FileTrainDownloadBacking<G: NativeGate>: TrainDownloadBacking
       lastError = failure
       return nil
     }
-    guard count == 1, record.key == key, record.kind == .io, !record.hasMore else {
+    guard count == 1, record.key == key, record.kind == kind, !record.hasMore else {
       internalFailure()
       return nil
     }

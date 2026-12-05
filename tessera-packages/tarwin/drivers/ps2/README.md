@@ -29,14 +29,23 @@ hardware that is not HID is translated to HID).
   the sensor's Y axis inverted, the touch hysteresis the firmware expects,
   the clickpad and wired buttons, and the contact count. Advanced-gesture
   firmware's half-resolution packets supply the second contact; image
-  sensors use their firmware finger count. Hardware-version-4 Elantech
-  touchpads are detected by their magic knock and firmware signature,
-  their range, resolution and sensor-trace geometry are queried, register
-  7 selects absolute mode, and their head, weighted-motion and status
-  packets become a five-contact native HID precision touchpad. Embedded
-  trackpoint packets are not contacts. A broken packet resynchronizes the
-  decoder, and sleep or a device reset first reports every contact and
-  button up.
+  sensors use their firmware finger count. Elantech touchpads are
+  detected by their magic knock and firmware signature. Hardware version
+  1 uses its fixed application-note range, registers 16 and 17 and its
+  parity-checked four-byte packets; version 2 uses its firmware range
+  rules, registers 16, 17 and 33 and its six-byte one- and two-contact
+  packets; version 3 uses its queried range, register 16 and its head and
+  tail packets, which carry one or two contacts; version 4 has its range,
+  resolution and sensor-trace geometry queried, register 7 selects
+  absolute mode, and its head, weighted-motion and status packets become
+  a five-contact native HID precision touchpad. Earlier versions become
+  precision touchpads with as many contacts as their packet form carries.
+  Firmware with jumpy one-finger starts has its first two noisy reports
+  dropped, debounce packets are ignored, and the broken version-3 module
+  whose sample query marks absolute mode unusable remains a plain mouse.
+  Embedded trackpoint packets are not contacts. A broken packet
+  resynchronizes the decoder, and sleep or a device reset first reports
+  every contact and button up.
 - A device that announces itself again (plugged in, or reset by a brown-out)
   is brought up again; held keys are released and lights put back. When it
   is no longer the same kind, `received` says `.replaced`.
@@ -63,9 +72,8 @@ Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
 Not implemented: other vendor touchpad protocols (ALPS, Cypress and their
-pass-through devices, and Elantech hardware versions before 4; such
-touchpads work as plain mice), and the Synaptics or Elantech pass-through
-pointing stick as a second device.
+pass-through devices; such touchpads work as plain mice), and the
+Synaptics or Elantech pass-through pointing stick as a second device.
 
 ## Tests
 

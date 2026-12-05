@@ -157,6 +157,8 @@ uint64_t tarwin_aarch64_read_pir(void);
 void tarwin_aarch64_write_pir(uint64_t value);
 uint64_t tarwin_aarch64_read_pire0(void);
 void tarwin_aarch64_write_pire0(uint64_t value);
+uint64_t tarwin_aarch64_read_por(void);
+void tarwin_aarch64_write_por(uint64_t value);
 void tarwin_aarch64_set_pan(void);
 
 /* Optional FEAT_GCS control state, used only after machine-wide feature proof. */

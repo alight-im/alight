@@ -921,10 +921,29 @@ public struct SVMGuestCpu {
       return .resume
     case .nestedFault(let qualification, let address):
       return memory(qualification: qualification, address: address, &p, &bus, effect)
-    case .avicIncompleteIPI(_, _, _), .avicUnaccelerated(_, _, _):
-      // The AVIC page is not yet composed behind this run path; an AVIC
-      // exit in this configuration is evidence the hardware was given a
-      // backing page it cannot accelerate through the in-kernel model.
+    case .avicIncompleteIPI(let icr, _, let failure):
+      // An incomplete-IPI exit is a trap: the command store and the
+      // instruction containing it are already complete, so there is no
+      // next-RIP step here. Hardware accelerates only fixed edge-triggered
+      // interrupts. For invalid targets or types it leaves the whole IPI
+      // to software, so the in-kernel APIC can store and route the complete
+      // command exactly once. A target-not-running exit is different:
+      // hardware has already marked valid targets' backing pages and only
+      // a wake is missing. Until that backing-page state is composed with
+      // this model, sending the command again could duplicate an interrupt;
+      // the same fail-close rule applies to a backing page the machine
+      // itself made invalid.
+      switch failure {
+      case .invalidType, .invalidTarget:
+        let result = bus.access(cpu: cpu) { $0.writeInterruptCommand(icr) }
+        guard apply(result, &bus, effect) else { return .failed }
+        return .resume
+      case .targetNotRunning, .invalidBackingPage:
+        return .failed
+      }
+    case .avicUnaccelerated(_, _, _):
+      // Register accesses whose value has to be recovered from the AVIC
+      // backing page are not yet composed behind this run path.
       return .failed
     case .exit(let record):
       switch record.reason {

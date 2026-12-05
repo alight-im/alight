@@ -64,7 +64,9 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
   currentThread: UInt64 = 1,
   selectThread: (UInt64) -> Bool = { $0 == 1 },
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
-  selectRunThread: (UInt64) -> Bool = { _ in true }
+  selectRunThread: (UInt64) -> Bool = { _ in true },
+  textOffset: UInt64? = nil,
+  dataOffset: UInt64? = nil
 ) -> Bool {
   drainDebugSerialOutput(line: line, output: &output)
   guard let input = line.receive() else { return false }
@@ -102,6 +104,8 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
     selectThread: selectThread,
     registerSpan: registerSpan,
     selectRunThread: selectRunThread,
+    textOffset: textOffset,
+    dataOffset: dataOffset,
     resumeAll: resumeAll,
     send: { output.write($0) })
   if case .some(.interrupted) = result { interruptRequested = true }

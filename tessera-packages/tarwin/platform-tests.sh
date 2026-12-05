@@ -1090,6 +1090,7 @@ if have_swiftq; then
         tarwin-panic/record \
         tarwin-power \
         tarwin-power/kernel-log \
+        tarwin-power/kernel-net-wake \
         tarwin-power/log \
         tarwin-power/power-kernel \
         tarwin-power/power-ports \

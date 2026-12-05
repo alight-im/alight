@@ -120,7 +120,13 @@ name: CI
 #   detection uses the everything-dirty fallback instead. Each fetch attempt is
 #   bounded so a wedged connection falls through to the retry and the fallback
 #   instead of hanging until the job timeout turns an environmental outage into
-#   a red verdict on the run.
+#   a red verdict on the run. The checkpoint scan itself is bounded the same
+#   way: every API query inside carries its own timeout, and the whole scan is
+#   wrapped in a hard time budget so a degraded — rather than absent — API
+#   cannot stretch its retry and paging cascade across detection's entire job
+#   allowance. An overrun takes the everything-dirty fallback exactly as an
+#   outage does, because a slow API is environmental and never a verdict on
+#   the tested revision.
 # - Incremental verdicts cover only what their validation range dirtied, so
 #   environmental drift in undisturbed packages — a mutable `swift:` container
 #   image update, a runner image change, a retired upstream dependency host —
@@ -636,8 +642,30 @@ jobs:
               print("unrelated")
           }
           SWIFT
-            checkpoint=$(swift .ci-validation-base.swift)
+            # Bound the whole detector script rather than only its network
+            # operations. Every query inside carries its own timeout, but a
+            # degraded API can stretch the scan's retry and paging cascade —
+            # checkpoint queries, ancestry comparisons, the oldest-batch page
+            # scan — close to detection's job budget even though no single
+            # query hangs. An overrun here is environmental, never a verdict
+            # on the tested revision, so a timed-out scan takes the same
+            # everything-dirty fallback an API outage does instead of letting
+            # the job timeout red-mark the run. A non-timeout nonzero exit
+            # stays fatal exactly as before: the script's deliberate paths all
+            # exit zero, so any other failure is a detector defect, and the
+            # empty-output case below fails closed on the same reasoning.
+            checkpoint_rc=0
+            checkpoint=$(timeout 570 swift .ci-validation-base.swift) \
+              || checkpoint_rc=$?
             rm -f .ci-validation-base.swift
+            if [ "$checkpoint_rc" -eq 124 ]; then
+              echo "validation-base scan exceeded its time budget;" \
+                "treating the overrun as an API outage and using the" \
+                "everything-dirty fallback" >&2
+              checkpoint=error
+            elif [ "$checkpoint_rc" -ne 0 ]; then
+              exit "$checkpoint_rc"
+            fi
             case "$checkpoint" in
               covered)
                 # A newer green batch already validated a range the tested

@@ -72,6 +72,8 @@ for symbol in \
   tarwin_aarch64_read_dbgwcr tarwin_aarch64_write_dbgwcr \
   tarwin_aarch64_read_cpacr \
   tarwin_aarch64_write_cpacr \
+  tarwin_aarch64_read_por \
+  tarwin_aarch64_write_por \
   tarwin_aarch64_read_zcr \
   tarwin_aarch64_write_zcr \
   tarwin_aarch64_read_smcr \
@@ -199,6 +201,12 @@ printf '%s\n' "$vector" | grep -Eq 'ldr[[:space:]]+x13,[[:space:]]*\[x9,[[:space
 suspend=$(llvm-objdump -d "$out/Entry.o" \
   | sed -n '/<tarwin_aarch64_cpu_suspend>:/,/<tarwin_aarch64_suspend_resume_entry_address>:/p')
 test "$(printf '%s\n' "$suspend" | grep -cEi '(mrs|msr).*gcscr_el2')" -eq 2
+# POR_EL2 has one read and one write accessor, and a power-down suspend saves
+# and restores it behind the block's permission-overlay bank bit.
+test "$(llvm-objdump -d "$out/Entry.o" \
+  | grep -cEi '(mrs|msr).*(por_el2|s3_4_c10_c2_4)')" -eq 4
+test "$(printf '%s\n' "$suspend" \
+  | grep -cEi '(mrs|msr).*(por_el2|s3_4_c10_c2_4)')" -eq 2
 llvm-objdump -d "$out/Entry.o" | grep -cEi '[[:space:]]gcsb[[:space:]]+dsync' | grep -qx 2
 llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x13,[[:space:]]*\[x0,[[:space:]]*#0x78\]'
 llvm-objdump -d "$out/Entry.o" | grep -Eq 'ldr[[:space:]]+x13,[[:space:]]*\[x1,[[:space:]]*#0x78\]'
