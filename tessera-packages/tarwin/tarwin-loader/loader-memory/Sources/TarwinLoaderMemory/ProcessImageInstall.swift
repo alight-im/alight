@@ -181,6 +181,9 @@ public struct ProcessImageOwner {
 
 /// Why the last install was refused.
 public enum ProcessImageInstallRefusal {
+  /// The installer's pinned memory or the call's import storage is not
+  /// owned exactly. Nothing was touched.
+  case invalid
   /// The image is not one this installer has open, or it is installed.
   case notOpen
   /// The process's address space has no room for the image.
@@ -256,7 +259,12 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
 
   /// The installer of one process over storage the caller pins for the
   /// process's lifetime: `slots` bounds the images the process can have
-  /// open, `layout` is the process's static TLS layout.
+  /// open, `layout` is the process's static TLS layout and `frame` is its
+  /// page of loader scratch. Those three extents must be pairwise disjoint;
+  /// provider resources and operation inputs pinned alongside an image must
+  /// be disjoint from them too. Mutating entry points prove that ownership
+  /// before writing, since even rollback cannot safely write through memory
+  /// whose overlap corrupts the state directing rollback.
   public init(
     protected: KernelProtectedData<Port>, provider: Provider,
     slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>,
@@ -279,6 +287,56 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     free = slots.isEmpty ? -1 : 0
   }
 
+  /// Whether the slots, layout and frame pinned for the process are exact
+  /// separate memory. No mutating entry point may run when they are not:
+  /// even rollback writes memory, so it cannot be used to repair ownership
+  /// whose corruption it would itself write through.
+  var pinnedMemoryIsOwned: Bool {
+    processImageInstallerPinnedMemoryOwnership(slots: slots, layout: layout, frame: frame)
+  }
+
+  func separateFromPinnedMemory(_ extent: Range<UInt>?) -> Bool {
+    processImageInstallerSeparateFromPinnedMemory(
+      extent, slots: slots, layout: layout, frame: frame)
+  }
+
+  /// Whether an extent cannot corrupt persistent installer state. Page-in
+  /// operations never use the installer's own frame, so that pinned page may
+  /// deliberately be passed back as their scratch; slots and the TLS layout
+  /// may not.
+  func separateFromPinnedStateMemory(_ extent: Range<UInt>?) -> Bool {
+    processImageInstallerSeparateFromPinnedStateMemory(
+      extent, slots: slots, layout: layout, frame: frame)
+  }
+
+  /// Whether every byte extent pinned with an opened image is outside the
+  /// installer's own mutable state. Provider memory is authoritative input
+  /// for the whole open/install/close lifetime; if any of it aliases the
+  /// slots, layout or frame, staging or rollback can rewrite the evidence or
+  /// the open-image record while that record is still being used.
+  private func resourcesSeparateFromPinnedMemory(
+    _ resources: ProcessImageResources<Machine>
+  ) -> Bool {
+    guard separateFromPinnedMemory(loaderMemoryExtent(resources.file.baseAddress, resources.file.count)),
+      separateFromPinnedMemory(loaderMemoryExtent(resources.name.baseAddress, resources.name.count)),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.importAddresses)),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.plan)),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.sharingPlan)),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.relroPlan)),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.coverage)),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.protection.output)),
+      separateFromPinnedMemory(
+        loaderMemoryExtent(resources.staging.baseAddress, resources.staging.count)),
+      separateFromPinnedMemory(loaderMemoryPointerExtent(UnsafePointer(resources.data))),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(resources.pageNodes))
+    else { return false }
+    if let validated = resources.validatedLink,
+      !separateFromPinnedMemory(
+        loaderMemoryExtent(validated.section.baseAddress, validated.section.count))
+    { return false }
+    return true
+  }
+
   func opened(_ image: Int) -> ProcessOpenImage<Machine>? {
     guard image >= 0, image < slots.count else { return nil }
     return slots[image].open
@@ -295,6 +353,10 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     _ admission: LoaderExecutionAdmission, _ resources: ProcessImageResources<Machine>,
     owner: ProcessImageOwner?
   ) -> ProcessImageOpen<Int> {
+    guard pinnedMemoryIsOwned, resourcesSeparateFromPinnedMemory(resources) else {
+      provider.giveBack(resources)
+      return .refused(.invalid)
+    }
     let image: InspectedImage
     switch admission {
     case .refused(let refusal):
@@ -361,7 +423,9 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   }
 
   public mutating func open(module: UnsafeRawBufferPointer) -> ProcessImageOpen<Int> {
-    // Nothing is found, judged or pinned for an image there is no slot for.
+    // Nothing is found, judged or pinned for malformed installer memory or
+    // for an image there is no slot for.
+    guard pinnedMemoryIsOwned else { return .refused(.invalid) }
     guard free >= 0 else { return .exhausted }
     switch provider.find(module: module) {
     case .missing: return .missing
@@ -376,9 +440,19 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     opened(image)?.resources.importAddresses
   }
 
+  /// Install one open image. `imports` is immutable resolved-address input
+  /// for the binder and must not share bytes with the installer's slots,
+  /// static-TLS layout or page frame; a violation refuses as `.invalid`
+  /// before placement.
   public mutating func install(_ image: Int, imports: UnsafeBufferPointer<UInt64>)
     -> ProcessImageInstalled?
   {
+    guard pinnedMemoryIsOwned,
+      separateFromPinnedMemory(loaderMemoryTypedExtent(imports))
+    else {
+      lastRefusal = .invalid
+      return nil
+    }
     guard var open = opened(image), open.bound == nil else {
       lastRefusal = .notOpen
       return nil
@@ -516,6 +590,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   }
 
   public mutating func finishLoad(context: ImageInitializerContext) -> Bool {
+    guard pinnedMemoryIsOwned else { return false }
     guard context == .processMainThread else { return true }
     // The surplus is process-lifetime state. Publishing it is idempotent:
     // the set of initial images is closed the first time an initial load
@@ -524,6 +599,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   }
 
   public mutating func remove(_ image: Int) {
+    guard pinnedMemoryIsOwned else { return }
     guard var open = opened(image), let bound = open.bound, let placement = open.placement
     else { return }
     let target = target(open, base: placement.range.lowerBound)
@@ -571,6 +647,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   }
 
   public mutating func close(_ image: Int) {
+    guard pinnedMemoryIsOwned else { return }
     guard opened(image) != nil else { return }
     remove(image)
     guard var open = slots[image].open else { return }
@@ -597,6 +674,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   /// the image is not open and uninstalled, is placed already, or the
   /// process has no room.
   public mutating func placeOpen(_ image: Int) -> Bool {
+    guard pinnedMemoryIsOwned else { return false }
     guard var open = opened(image), open.bound == nil, open.placement == nil else {
       return false
     }
@@ -610,6 +688,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   /// Withdraw the placement of an open image nothing was installed into.
   /// The image stays open.
   public mutating func unplaceOpen(_ image: Int) {
+    guard pinnedMemoryIsOwned else { return }
     guard var open = opened(image), open.bound == nil, let placement = open.placement
     else { return }
     provider.unplace(placement)
@@ -646,7 +725,10 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   public func mapping(of image: Int, frame: UnsafeMutableBufferPointer<UInt8>)
     -> ImageInstanceMapping<Machine>?
   {
-    guard let open = opened(image), let bound = open.bound else { return nil }
+    guard pinnedMemoryIsOwned,
+      separateFromPinnedStateMemory(loaderMemoryTypedExtent(frame)),
+      let open = opened(image), let bound = open.bound
+    else { return nil }
     return ImageInstanceMapping(
       of: bound.instance, code: open.resources.code, objects: objects,
       storage: open.hold.storage, frame: frame, machine: open.resources.machine)
@@ -666,6 +748,11 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     witnessScratch: UnsafeMutableRawBufferPointer, pageBudget: Int
   ) -> ImageCodePopulation? {
     guard var open = opened(image), let bound = open.bound else { return nil }
+    guard pinnedMemoryIsOwned,
+      separateFromPinnedStateMemory(loaderMemoryTypedExtent(frame)),
+      separateFromPinnedStateMemory(
+        loaderMemoryExtent(witnessScratch.baseAddress, witnessScratch.count))
+    else { return .invalid }
     guard imageCodePageInMemoryOwnership(
       file: open.resources.file, frame: frame, witnessScratch: witnessScratch,
       nodes: open.resources.pageNodes)
@@ -714,7 +801,11 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     let codeStart = base + mapping.codeRVA
     let codeBytes = mapping.codePages * mapping.pageSize
     guard address >= codeStart, address - codeStart < codeBytes else { return .notCode }
-    guard imageCodePageInMemoryOwnership(
+    guard pinnedMemoryIsOwned,
+      separateFromPinnedStateMemory(loaderMemoryTypedExtent(frame)),
+      separateFromPinnedStateMemory(
+        loaderMemoryExtent(witnessScratch.baseAddress, witnessScratch.count)),
+      imageCodePageInMemoryOwnership(
       file: open.resources.file, frame: frame, witnessScratch: witnessScratch,
       nodes: open.resources.pageNodes)
     else { return .unavailable }

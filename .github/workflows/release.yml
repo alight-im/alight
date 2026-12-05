@@ -147,9 +147,11 @@ name: Release
 #   making the artifact irreproducible elsewhere. Linker-generated
 #   nondeterminism is removed at its source: debug symbols carrying object
 #   paths are stripped at link time, and macOS links omit the otherwise
-#   random LC_UUID. Input file modification times are deliberately perturbed
-#   differently in the two exports so extraction cannot hide mtime-sensitive
-#   output. The export materialises committed blobs byte-exactly rather than
+#   random LC_UUID. Input file modification times follow the commit's
+#   canonical object order in one export and its exact reverse in the other,
+#   so extraction cannot hide mtime-, newest-input- or ordering-sensitive
+#   output behind a perturbation whose ordering merely happens to change.
+#   The export materialises committed blobs byte-exactly rather than
 #   using git archive, whose attribute conversion, substitution and
 #   export-ignore handling would measure transformed or incomplete source.
 #   Symbolic links, submodules and other non-regular objects are refused

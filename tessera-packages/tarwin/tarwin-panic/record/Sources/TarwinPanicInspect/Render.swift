@@ -20,7 +20,7 @@ private func panicInspectHexString(_ count: Int, _ byte: (Int) -> UInt8) -> Stri
     output.append(panicInspectHex[Int(value >> 4)])
     output.append(panicInspectHex[Int(value & 15)])
   }
-  return lines.joined(separator: "\n") + "\n"
+  return output
 }
 
 private func panicInspectHex(_ value: UInt64) -> String {

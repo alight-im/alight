@@ -77,6 +77,74 @@ private func imageInstancePinnedMemoryExtents(
   return (code, data, record, process, attachments)
 }
 
+/// The extents a `ProcessImageMemoryInstaller` owns for the process's
+/// lifetime: its open-image slots, the static-TLS layout and its page frame.
+/// They are caller-pinned so the installer allocates nothing; their exact
+/// extents are the memory every install, rollback and page-in writeback may
+/// mutate.
+func processImageInstallerPinnedMemoryExtents<Machine: ImageDataMachine>(
+  slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>,
+  layout: UnsafeMutablePointer<StaticTLSLayout>,
+  frame: UnsafeMutableBufferPointer<UInt8>
+) -> (slots: Range<UInt>, layout: Range<UInt>, frame: Range<UInt>)? {
+  guard let slotsExtent = loaderMemoryTypedExtent(slots),
+    let layoutExtent = loaderMemoryPointerExtent(UnsafePointer(layout)),
+    let frameExtent = loaderMemoryTypedExtent(frame)
+  else { return nil }
+  return (slotsExtent, layoutExtent, frameExtent)
+}
+
+/// Whether the installer's three pinned mutable extents are pairwise
+/// disjoint. Overlap is not an image refusal discovered halfway through a
+/// load: it is malformed caller memory that no installer operation may write.
+func processImageInstallerPinnedMemoryOwnership<Machine: ImageDataMachine>(
+  slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>,
+  layout: UnsafeMutablePointer<StaticTLSLayout>,
+  frame: UnsafeMutableBufferPointer<UInt8>
+) -> Bool {
+  guard let extents = processImageInstallerPinnedMemoryExtents(
+    slots: slots, layout: layout, frame: frame)
+  else { return false }
+  return loaderMemorySeparate(extents.slots, extents.layout)
+    && loaderMemorySeparate(extents.slots, extents.frame)
+    && loaderMemorySeparate(extents.layout, extents.frame)
+}
+
+/// Whether one input or output extent is exactly outside every pinned extent
+/// the installer may mutate. Nil is false, as it is elsewhere in the loader:
+/// an extent that cannot be represented cannot be proved owned.
+func processImageInstallerSeparateFromPinnedMemory<Machine: ImageDataMachine>(
+  _ extent: Range<UInt>?,
+  slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>,
+  layout: UnsafeMutablePointer<StaticTLSLayout>,
+  frame: UnsafeMutableBufferPointer<UInt8>
+) -> Bool {
+  guard let extents = processImageInstallerPinnedMemoryExtents(
+    slots: slots, layout: layout, frame: frame)
+  else { return false }
+  return loaderMemorySeparate(extent, extents.slots)
+    && loaderMemorySeparate(extent, extents.layout)
+    && loaderMemorySeparate(extent, extents.frame)
+}
+
+/// Whether one extent is outside the installer's persistent open-image and
+/// TLS state but not necessarily its page frame. Page-in entry points do not
+/// use the installer's own frame, so a caller may deliberately reuse that
+/// pinned page as their page-in scratch; what it may never overlap is state
+/// the same operation reads or writes back.
+func processImageInstallerSeparateFromPinnedStateMemory<Machine: ImageDataMachine>(
+  _ extent: Range<UInt>?,
+  slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>,
+  layout: UnsafeMutablePointer<StaticTLSLayout>,
+  frame: UnsafeMutableBufferPointer<UInt8>
+) -> Bool {
+  guard let extents = processImageInstallerPinnedMemoryExtents(
+    slots: slots, layout: layout, frame: frame)
+  else { return false }
+  return loaderMemorySeparate(extent, extents.slots)
+    && loaderMemorySeparate(extent, extents.layout)
+}
+
 /// Whether the instance state and process record a load mutates are pairwise
 /// disjoint. A shared attachment table is valid; sharing any byte of it with
 /// one of the states is not.

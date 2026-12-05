@@ -776,12 +776,15 @@ public struct JobTree: ~Copyable {
     // silently rewrites the record. A job whose stored policy states a cap
     // therefore cannot reset that axis to inheritance: even when an ancestor
     // currently masks the stored cap, removing it would be a loosening of the
-    // job's own replacement policy. An explicit cap is validated against the
-    // current effective ceiling, exactly like the concrete axes above; that
-    // effective value already includes both this job's stored cap and every
-    // ancestor cap.
+    // job's own replacement policy. Once stated, the cap's monotonic ceiling
+    // is that stored value rather than the currently masked effective value;
+    // otherwise an ancestor tightening would freeze the masked cap forever
+    // and reject even a strictly tighter replacement. Before the first stored
+    // cap, the effective value is exactly the ancestry ceiling the new cap
+    // must not widen.
     if let requestedCap = limits.realtimeLimitPpb {
-      guard requestedCap <= (current.realtimeLimitPpb ?? .max) else { return false }
+      let realtimeCeiling = stored.realtimeLimitPpb ?? current.realtimeLimitPpb ?? .max
+      guard requestedCap <= realtimeCeiling else { return false }
     } else if stored.realtimeLimitPpb != nil {
       return false
     }

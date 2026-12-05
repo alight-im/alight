@@ -17,11 +17,14 @@ public enum ArmPMU {
   /// heartbeat merely to prove that it is healthy.
   public static let cpuCyclesEvent: UInt64 = 0x11
 
-  /// PMEVTYPER filter bits used by the watchdog. P excludes EL1, where only
-  /// guests run; U is clear so user execution counts as x64's source does;
-  /// NSH includes the non-secure EL2 host kernel itself. Every other filter
-  /// bit is left architectural-zero.
+  /// PMEVTYPER filter bits. P excludes EL1, where only guests run, and U
+  /// excludes EL0. The watchdog leaves U clear so user execution counts as
+  /// x64's source does, while the probe instruction meter sets it because
+  /// only kernel-mode retirement is part of a hit's cost. NSH includes the
+  /// non-secure EL2 host kernel itself. Every other filter bit is left
+  /// architectural-zero.
   public static let excludeEL1: UInt64 = 1 << 31
+  public static let excludeEL0: UInt64 = 1 << 30
   public static let includeEL2: UInt64 = 1 << 27
 
   /// Event and filter bits whose exact read-back is evidence. The event field

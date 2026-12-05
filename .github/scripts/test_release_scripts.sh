@@ -913,6 +913,7 @@ make_repro_checkout() {
     printf '// fixture\n' > "$checkout/some/pkg/Package.swift"
     printf 'first mtime witness\n' > "$checkout/some/pkg/mtime-a"
     printf 'second mtime witness\n' > "$checkout/some/pkg/mtime-b"
+    printf 'ordering coverage witness\n' > "$checkout/some/pkg/mtime-c"
     # These attributes make git archive an incorrect witness for the fixture:
     # it would rewrite the committed LF bytes as CRLF and omit the export-
     # ignored file or substitute a placeholder. The release proof must
@@ -931,7 +932,8 @@ make_repro_checkout() {
     git -C "$checkout" config user.email fixture@example.invalid
     git -C "$checkout" config user.name fixture
     git -C "$checkout" add some/pkg/Package.swift \
-        some/pkg/mtime-a some/pkg/mtime-b some/pkg/eol-witness \
+        some/pkg/mtime-a some/pkg/mtime-b some/pkg/mtime-c \
+        some/pkg/eol-witness \
         some/pkg/export-ignored-witness some/pkg/subst-witness \
         some/pkg/.gitattributes some/TARWIN-CHANGES.md 2>/dev/null
     git -C "$checkout" commit -q -m fixture
@@ -1032,6 +1034,15 @@ case "$product" in
             printf 'mtime-order=a-older\n'
         else
             printf 'mtime-order=same\n'
+        fi
+        ;;
+    source-mtime-ordering)
+        if [ mtime-a -nt mtime-c ]; then
+            printf 'mtime-ordering=a-newer-than-c\n'
+        elif [ mtime-a -ot mtime-c ]; then
+            printf 'mtime-ordering=a-older-than-c\n'
+        else
+            printf 'mtime-ordering=same\n'
         fi
         ;;
     inherited)
@@ -1154,13 +1165,18 @@ check "inherited PATH embedding rejected" 1 \
 expect_in "PATH refusal names reproducibility" "not reproducible"
 
 # Archive extraction would otherwise give both independent exports the same
-# commit timestamp on every input. The witness files are named so their
-# pseudorandom perturbed mtimes reverse order across the two variants; a
-# product sensitive to that ordering must therefore be caught instead of
+# extraction-time timestamps. The two passes must reverse the complete input
+# ordering deterministically, not merely perturb timestamps randomly: a/c is
+# a pair a small bucketed permutation can leave in the same order in both
+# passes, so a product sensitive to either pair must be caught instead of
 # passing CI and diverging for anyone who checks the tag out normally.
 check "source mtime embedding rejected" 1 \
     run_repro source-mtime "$work/repro-source-mtime"
 expect_in "mtime refusal names reproducibility" "not reproducible"
+
+check "input mtime ordering embedding rejected" 1 \
+    run_repro source-mtime-ordering "$work/repro-source-mtime-ordering"
+expect_in "mtime ordering refusal names reproducibility" "not reproducible"
 
 # Neither fixture ever exists as a filesystem link: the entries are written
 # straight into the temporary repository index. That keeps the harness itself
