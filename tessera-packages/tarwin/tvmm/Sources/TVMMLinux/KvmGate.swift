@@ -209,10 +209,10 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
   public var showsFiles: Bool { true }
 
   /// Whether the hosting kernel's clocksource is the invariant x86 counter.
-  /// Only then can KVM promise that its kvmclock and counter sample is the
-  /// exact one every vCPU sees; otherwise the device must not advertise the
-  /// capability. This is Linux's clocksource interface, not a machine-local
-  /// configuration path.
+  /// Only then can KVM pair kvmclock, realtime and the host counter at one
+  /// instant, the input the gate needs for a truthful guest-counter
+  /// cross-timestamp. This is Linux's clocksource interface, not a
+  /// machine-local configuration path.
   public var offersCounterClockSamples: Bool {
     let fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC)
     guard fd >= 0 else { return false }
@@ -224,25 +224,52 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       && bytes[2] == UInt8(ascii: "c") && bytes[3] == UInt8(ascii: "\n")
   }
 
-  /// KVM's simultaneous kvmclock/realtime/host-TSC sample. The realtime
-  /// field and counter are trusted only when KVM says they belong to the
-  /// same instant; without those flags tvmm offers no cross-timestamp
-  /// rather than making an approximate pair in user space.
-  public func counterClockSample(machine handle: UInt64) -> TvmmHostClockSample? {
+  /// KVM's simultaneous kvmclock/realtime sample for the machine clock.
+  /// Ordinary clock reads and alarms need no guest-counter translation.
+  public func machineClockSample(machine handle: UInt64) -> TvmmHostTimeSample? {
     let machineFD: Int32? = locked {
       guard case .machine(let machine)? = objects[handle] else { return nil }
       return machine.fd
     }
-    guard let machineFD, let bytes = structure(machineFD, KVM.getClock, 48) else { return nil }
-    func word(_ at: Int) -> UInt64 {
-      bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: UInt64.self) }
+    // Even without the stable-cross-sample flag this is CLOCK_MONOTONIC
+    // plus the machine's kvmclock offset: a valid monotonic physical clock.
+    // Only the counter pair itself needs the exact simultaneous form.
+    guard let machineFD, let data = clockData(machineFD: machineFD) else { return nil }
+    return TvmmHostTimeSample(realtime: data.realtime, monotonic: data.clock)
+  }
+
+  /// KVM's simultaneous kvmclock/realtime/host-TSC sample, with the host
+  /// counter translated to the guest counter the first vCPU reads. KVM does
+  /// not expose that translation at one instant: the vCPU's TSC MSR is read
+  /// inside a host-TSC bracket and half the bracket is backed out, bounding
+  /// the estimation error to half of the small ioctl window. This is a
+  /// truthful approximate cross-timestamp in the virtio sense; using the
+  /// host TSC itself would be wrong by the guest's whole TSC offset.
+  public func counterClockSample(machine handle: UInt64) -> TvmmHostClockSample? {
+    let found: (machine: Machine, cpu: Cpu)? = locked {
+      guard case .machine(let machine)? = objects[handle], let cpu = machine.cpus[0] else {
+        return nil
+      }
+      return (machine, cpu)
     }
-    let flags = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
-    // KVM_CLOCK_TSC_STABLE, KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC.
-    guard flags & 2 != 0, flags & 8 != 0 else { return nil }
+    guard let found,
+      let first = clockData(machineFD: found.machine.fd), first.stable, let firstCounter = first.hostCounter
+    else { return nil }
+    var counter = [UInt64](repeating: 0, count: 1)
+    guard msrs(found.cpu, [0x10], &counter, write: false),
+      let second = clockData(machineFD: found.machine.fd), second.stable,
+      let secondCounter = second.hostCounter
+    else { return nil }
+    // The MSR sample is somewhere between the two host-counter samples. A
+    // midpoint is the minimum-maximum-error estimate, and wrapping cycle
+    // arithmetic preserves the counter's own modular domain.
+    let estimate = counter[0] &- ((secondCounter &- firstCounter) / 2)
+    // The time half belongs at the midpoint of the same bracket. Realtime is
+    // the first simultaneous member because it is not a monotonic ruler from
+    // which an intermediate adjustment can be interpolated.
+    let monotonic = first.clock &+ ((second.clock &- first.clock) / 2)
     return TvmmHostClockSample(
-      realtime: flags & 4 != 0 ? word(16) : nil,
-      monotonic: word(0), counterCycles: word(24))
+      realtime: first.realtime, monotonic: monotonic, counterCycles: estimate)
   }
 
   public func show(
@@ -824,6 +851,22 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
       return KVM.call(fd, request, raw.baseAddress!) == 0
     }
     return ok ? bytes : nil
+  }
+
+  /// One KVM clock-data read. Realtime and the host counter are present only
+  /// when their flags say they belong to the same instant as `clock`.
+  private func clockData(
+    machineFD: Int32
+  ) -> (clock: UInt64, realtime: UInt64?, hostCounter: UInt64?, stable: Bool)? {
+    guard let bytes = structure(machineFD, KVM.getClock, 48) else { return nil }
+    func word(_ at: Int) -> UInt64 {
+      bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: UInt64.self) }
+    }
+    let flags = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
+    // KVM_CLOCK_TSC_STABLE, KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC.
+    return (
+      word(0), flags & 4 != 0 ? word(16) : nil, flags & 8 != 0 ? word(24) : nil,
+      flags & 2 != 0)
   }
 
   /// The guest's counter frequency in hertz.

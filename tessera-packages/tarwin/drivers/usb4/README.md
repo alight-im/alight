@@ -46,23 +46,29 @@ read is listed in `inaccessible` rather than guessed. `readConfig` and
 `writeConfig` are the waited-for form of the channel's operations, pumping
 `service` through a delay source.
 
-`Usb4Tunneling` (`Tunnels.swift`) establishes PCIe tunnels: the lane
-chain to a device router is traced through the topology, both directions
-are programmed as enabled, flow-controlled hop entries at the tunnel's
-hop-ID pair into every adapter the path crosses, both ends' paths are
-enabled, the device end's link training is asked for, and the tunnel is
-in force only when the LTSSM reaches L0 inside its time limit. A failure
-anywhere leaves nothing programmed in force. `Usb4TunnelManager` applies
-the approval of DeviceKit.md 10.2 item 3 through the `Usb4TunnelPolicy`
-protocol: the system service alone decides, a locked system is never even
-asked, and a router the policy does not approve waits in
-`pendingApproval` with nothing programmed.
+`Usb4Tunneling` (`Tunnels.swift`) establishes USB3 and PCIe tunnels: the
+lane chain to a device router is traced through the topology, and both
+directions are programmed as enabled, flow-controlled hop entries in every
+adapter the path crosses. The protocol adapters at the ends use HopID 8;
+a lane in between keeps the tunnel's intermediate HopIDs distinct from
+every other tunnel crossing it, because an input HopID is a resource of
+the adapter it enters. USB3 paths carry the machine's own USB controller
+traffic and need no approval. For PCIe both ends' paths are enabled, the
+device end's link training is asked for, and the tunnel is in force only
+when the LTSSM reaches L0 inside its time limit. A failure anywhere
+leaves nothing programmed in force. `Usb4TunnelManager` establishes USB3
+wherever a device router offers it and applies the PCIe approval of
+DeviceKit.md 10.2 item 3 through the `Usb4TunnelPolicy` protocol: the
+system service alone decides, a locked system is never even asked, and a
+router the policy does not approve waits in `pendingApproval` with no
+PCIe tunnel programmed.
 
 ## What is not here yet
 
-USB3 and DisplayPort tunnels, interdomain service, retimer access, the
-DROM's richer device identity for the approval decision, and the
-DeviceKit driver object that binds this to a PCI function's node.
+DisplayPort tunnels, USB3 isochronous bandwidth allocation and reclaim,
+interdomain service, retimer access, the DROM's richer device identity
+for the approval decision, and the DeviceKit driver object that binds
+this to a PCI function's node.
 
 ## Simulation
 

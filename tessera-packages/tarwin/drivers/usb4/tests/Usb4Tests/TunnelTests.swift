@@ -47,6 +47,39 @@ final class TunnelTests: XCTestCase {
       network.add(device)
       network.plug((.host, 1), (.host.down(1), 0))
     }
+
+    /// A direct device router with a USB3 upstream adapter, optionally
+    /// with a PCIe upstream adapter sharing the same lane.
+    func usb3Fabric(pcieToo: Bool = false) {
+      let host = SimulatedRouter(route: .host, portCount: 4, depth: 0)
+      host.ports[1]?.type = .lane
+      host.ports[2]?.type = .usb3Down
+      if pcieToo { host.ports[3]?.type = .pcieDown }
+      network.add(host)
+      let device = SimulatedRouter(route: .host.down(1), portCount: 3, depth: 1, upstreamPort: 0)
+      device.ports[2]?.type = .usb3Up
+      if pcieToo { device.ports[1]?.type = .pcieUp }
+      network.add(device)
+      network.plug((.host, 1), (.host.down(1), 0))
+    }
+
+    /// A USB3 device router below one intermediate router.
+    func usb3ChainFabric() {
+      let host = SimulatedRouter(route: .host, portCount: 4, depth: 0)
+      host.ports[1]?.type = .lane
+      host.ports[3]?.type = .usb3Down
+      network.add(host)
+      let middleRoute = Usb4Route.host.down(1)
+      let middle = SimulatedRouter(route: middleRoute, portCount: 2, depth: 1, upstreamPort: 0)
+      middle.ports[2]?.type = .lane
+      network.add(middle)
+      let leafRoute = middleRoute.down(2)
+      let leaf = SimulatedRouter(route: leafRoute, portCount: 2, depth: 2, upstreamPort: 0)
+      leaf.ports[1]?.type = .usb3Up
+      network.add(leaf)
+      network.plug((.host, 1), (middleRoute, 0))
+      network.plug((middleRoute, 2), (leafRoute, 0))
+    }
   }
 
   func testHopEntryCodingRoundTrips() {
@@ -129,6 +162,136 @@ final class TunnelTests: XCTestCase {
     let wider = machine.enumerator.enumerate(now: &now)
     XCTAssertFalse(manager.apply(topology: wider, now: &now).contains(.host.down(2)))
     XCTAssertEqual(policy.asked.count, askedBefore, "a locked system must not ask the user")
+  }
+
+  func testUSB3TunnelEnablesBothEndsAndProgramsBothDirections() throws {
+    let machine = try Machine()
+    machine.usb3Fabric()
+    var now: UInt64 = 0
+    let topology = machine.enumerator.enumerate(now: &now)
+    switch machine.tunneling.establishUSB3Tunnel(to: .host.down(1), topology: topology, now: &now) {
+    case .success: break
+    case let .failure(error): XCTFail("USB3 tunnel failed: \(error)")
+    }
+    let host = machine.network.routers[0]!
+    let device = machine.network.routers[Usb4Route.host.down(1).raw]!
+    XCTAssertEqual(host.ports[2]!.space[0] & 1 << 31, 1 << 31)
+    XCTAssertEqual(device.ports[2]!.space[0] & 1 << 31, 1 << 31)
+
+    // Downstream: the host USB3 adapter's input HopID 8 leaves on the
+    // lane; the device's upstream lane input HopID 8 ends at its USB3
+    // adapter. Protocol inputs have seven credits, lane inputs sixteen.
+    let hostHop = Usb4HopEntry(dwords: try XCTUnwrap(host.ports[2]?.hops[16]))
+    XCTAssertTrue(hostHop.enable)
+    XCTAssertEqual(hostHop.outPort, 1)
+    XCTAssertEqual(hostHop.nextHop, 8)
+    XCTAssertEqual(hostHop.initialCredits, 7)
+    XCTAssertEqual(hostHop.weight, 2)
+    XCTAssertEqual(hostHop.priority, 3)
+    let laneHop = Usb4HopEntry(dwords: try XCTUnwrap(device.ports[0]?.hops[16]))
+    XCTAssertTrue(laneHop.enable)
+    XCTAssertEqual(laneHop.outPort, 2)
+    XCTAssertEqual(laneHop.nextHop, 8)
+    XCTAssertEqual(laneHop.initialCredits, 16)
+
+    // Upstream: the device's USB3 adapter is the first input adapter and
+    // the host lane's entry ends at the host USB3 adapter.
+    let upFirst = Usb4HopEntry(dwords: try XCTUnwrap(device.ports[2]?.hops[16]))
+    XCTAssertTrue(upFirst.enable)
+    XCTAssertEqual(upFirst.outPort, 0)
+    let upLast = Usb4HopEntry(dwords: try XCTUnwrap(host.ports[1]?.hops[16]))
+    XCTAssertTrue(upLast.enable)
+    XCTAssertEqual(upLast.outPort, 2)
+    XCTAssertEqual(machine.tunneling.usb3Tunnels, [Usb4Route.host.down(1).raw])
+  }
+
+  func testUSB3AndPCIeSharingALaneUseDistinctIntermediateHopIDs() throws {
+    let machine = try Machine()
+    machine.usb3Fabric(pcieToo: true)
+    var now: UInt64 = 0
+    let topology = machine.enumerator.enumerate(now: &now)
+    guard case .success = machine.tunneling.establishPCIeTunnel(
+      to: .host.down(1), topology: topology, now: &now)
+    else {
+      XCTFail("PCIe tunnel failed")
+      return
+    }
+    guard case .success = machine.tunneling.establishUSB3Tunnel(
+      to: .host.down(1), topology: topology, now: &now)
+    else {
+      XCTFail("USB3 tunnel failed")
+      return
+    }
+    let host = machine.network.routers[0]!
+    let device = machine.network.routers[Usb4Route.host.down(1).raw]!
+
+    // On the device's upstream lane the PCIe downstream path keeps input
+    // HopID 8; USB3's downstream input moves to 9 rather than overwrite it.
+    let pcieDown = Usb4HopEntry(dwords: try XCTUnwrap(device.ports[0]?.hops[16]))
+    XCTAssertEqual(pcieDown.outPort, 1)
+    let usb3Down = Usb4HopEntry(dwords: try XCTUnwrap(device.ports[0]?.hops[18]))
+    XCTAssertEqual(usb3Down.outPort, 2)
+
+    // In the opposite direction the host lane has the same separation.
+    let pcieUp = Usb4HopEntry(dwords: try XCTUnwrap(host.ports[1]?.hops[16]))
+    XCTAssertEqual(pcieUp.outPort, 3)
+    let usb3Up = Usb4HopEntry(dwords: try XCTUnwrap(host.ports[1]?.hops[18]))
+    XCTAssertEqual(usb3Up.outPort, 2)
+  }
+
+  func testAUSB3TunnelCrossingARouterUsesBothLaneDirections() throws {
+    let machine = try Machine()
+    machine.usb3ChainFabric()
+    var now: UInt64 = 0
+    let topology = machine.enumerator.enumerate(now: &now)
+    let leaf = Usb4Route.host.down(1).down(2)
+    switch machine.tunneling.establishUSB3Tunnel(to: leaf, topology: topology, now: &now) {
+    case .success: break
+    case let .failure(error): XCTFail("USB3 chain tunnel failed: \(error)")
+    }
+    let middle = machine.network.routers[Usb4Route.host.down(1).raw]!
+    // Downstream enters the middle router on its upstream lane and leaves
+    // toward the leaf. Upstream enters on the leaf-facing lane and leaves
+    // upstream. The regression this covers put the middle leg on the host.
+    let down = Usb4HopEntry(dwords: try XCTUnwrap(middle.ports[0]?.hops[16]))
+    XCTAssertTrue(down.enable)
+    XCTAssertEqual(down.outPort, 2)
+    let up = Usb4HopEntry(dwords: try XCTUnwrap(middle.ports[2]?.hops[16]))
+    XCTAssertTrue(up.enable)
+    XCTAssertEqual(up.outPort, 0)
+  }
+
+  func testTheManagerEstablishesUSB3WithoutApproval() throws {
+    let machine = try Machine()
+    machine.usb3Fabric()
+    var now: UInt64 = 0
+    let policy = TestPolicy()
+    var manager = Usb4TunnelManager(tunneling: machine.tunneling, policy: policy)
+    let topology = machine.enumerator.enumerate(now: &now)
+    XCTAssertEqual(manager.apply(topology: topology, now: &now), [.host.down(1)])
+    XCTAssertEqual(machine.tunneling.usb3Tunnels, [Usb4Route.host.down(1).raw])
+    XCTAssertTrue(policy.asked.isEmpty, "USB3 is not user-approved PCIe tunneling")
+  }
+
+  func testUSB3RemovalDisablesTheAdaptersAndGivesHopIDsBack() throws {
+    let machine = try Machine()
+    machine.usb3Fabric()
+    var now: UInt64 = 0
+    let topology = machine.enumerator.enumerate(now: &now)
+    guard case .success = machine.tunneling.establishUSB3Tunnel(
+      to: .host.down(1), topology: topology, now: &now)
+    else {
+      XCTFail("USB3 tunnel failed")
+      return
+    }
+    machine.tunneling.removeUSB3Tunnel(to: .host.down(1), topology: topology, now: &now)
+    XCTAssertTrue(machine.tunneling.usb3Tunnels.isEmpty)
+    XCTAssertTrue(machine.tunneling.hopIDsInUse.isEmpty)
+    let host = machine.network.routers[0]!
+    let device = machine.network.routers[Usb4Route.host.down(1).raw]!
+    XCTAssertEqual(host.ports[2]!.space[0] & 1 << 31, 0)
+    XCTAssertEqual(device.ports[2]!.space[0] & 1 << 31, 0)
+    XCTAssertEqual((host.ports[2]!.hops[16]?[0] ?? 0) & 1 << 31, 0)
   }
 
   func testRemovalGivesTheHopIDsBack() throws {

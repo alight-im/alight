@@ -50,6 +50,40 @@ final class VirtTranslationRevocationBatchTests: XCTestCase {
     return share
   }
 
+  /// Find one resident-frame backing key landing in `backingID`'s fixed hash
+  /// bucket at the given table capacity. The search uses the index's observable
+  /// chain length rather than duplicating its hash function.
+  private func collidingResidentIdentity(capacity: Int) -> VirtBackingIdentity? {
+    var records = [VirtShareRecord](repeating: VirtShareRecord(), count: capacity)
+    var state = VirtShareIndexState()
+    var found: VirtBackingIdentity? = nil
+    records.withUnsafeMutableBufferPointer { buffer in
+      let index = VirtShareIndex(records: buffer, state: &state)
+      guard index.insert(
+        backingID, consumer: VirtConsumer.cpu(addressSpace: 70), virtualAddress: 0x1000,
+        write: false, execute: false) != nil
+      else { return }
+      let targetChainLength = index.backingChainProbeCount(backingID)
+      var serial: UInt64 = 1
+      while found == nil && serial < 8192 {
+        let candidate = VirtBackingIdentity(
+          object: 71, page: 0, backing: .residentFrame(serial))
+        if let handle = index.insert(
+          candidate, consumer: VirtConsumer.cpu(addressSpace: 71),
+          virtualAddress: 0x2000 &+ serial, write: false, execute: false)
+        {
+          if index.backingChainProbeCount(backingID) > targetChainLength {
+            found = candidate
+          } else {
+            _ = index.remove(handle)
+          }
+        }
+        serial += 1
+      }
+    }
+    return found
+  }
+
   func testBatchDrainsEveryConsumerOnlyAfterFixedTargetCollection() {
     withDirector { director in
       let device = VirtConsumer.deviceTranslatedAccess(device: 4, pasid: 8, addressSpace: 9)
@@ -379,6 +413,107 @@ final class VirtTranslationRevocationBatchTests: XCTestCase {
       XCTAssertTrue(second.exhaustedTargets)
       XCTAssertEqual(second.lastStatus, .ready)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
+    }
+  }
+
+  func testScanLimitBoundsSparseFanoutAndCursorContinues() {
+    withDirector(shareCapacity: 208) { director in
+      // Writers are inserted first and readers second, so the newest-first
+      // backing chain is a long read-only prefix before every writable target.
+      // One revocation quantum must not hold the memory owner through that
+      // whole prefix merely because no target has appeared yet.
+      for index in 0..<32 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x20_000 + index * 0x1000), write: true)
+      }
+      for index in 0..<160 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x120_000 + index * 0x1000), write: false)
+      }
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .copyOnWrite, lease: nil, mutation: .protectToReadExecute),
+        .revokeRequired(32))
+
+      var cursor = VirtTranslationRevocationCursor()
+      let first = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(first.targetCount, 0)
+      XCTAssertEqual(first.completed, 0)
+      XCTAssertEqual(first.failed, 0)
+      XCTAssertFalse(first.exhaustedTargets)
+      XCTAssertTrue(translationRevocationBatchWorkRemains(first))
+      XCTAssertEqual(
+        director.shares.revocationTargetProbeCount(), Int(translationRevocationScanLimit()))
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 32)
+
+      let second = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(second.targetCount, 32)
+      XCTAssertEqual(second.completed, 32)
+      XCTAssertTrue(second.exhaustedTargets)
+      XCTAssertFalse(translationRevocationBatchWorkRemains(second))
+      // The cursor resumed at the unread chain node: 32 readers remained from
+      // the first bounded scan, followed by the 32 writable targets.
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 64)
+      XCTAssertEqual(second.lastStatus, .ready)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 160)
+      XCTAssertEqual(director.shares.activeCount(), 160)
+    }
+  }
+
+  func testCursorResumesThroughHashCollisionNodes() {
+    let scanLimit = Int(translationRevocationScanLimit())
+    let capacity = scanLimit + 64
+    guard let alien = collidingResidentIdentity(capacity: capacity)
+    else { return XCTFail("no colliding resident backing key found") }
+
+    withDirector(shareCapacity: capacity) { director in
+      // Chain order is newest first. After setup it is exactly: scanLimit
+      // read-only target-backing nodes, one hash-colliding alien node, then
+      // every writable target. The first scan stops with the alien node as
+      // its first unexamined position, so a cursor that requires target
+      // identity at the resume node would restart forever on the readers.
+      for index in 0..<32 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x20_000 + index * 0x1000), write: true)
+      }
+      guard let alienHandoff = director.handoffs.openForPublication(
+        alien, kind: .resident, lease: nil),
+        director.handoffs.publish(alienHandoff, write: false),
+        director.shares.insert(
+          alien, consumer: VirtConsumer.cpu(addressSpace: 72), virtualAddress: 0x9000,
+          write: false, execute: false) != nil
+      else { return XCTFail("failed to admit hash-colliding translation") }
+      for index in 0..<scanLimit {
+        _ = admit(
+          director, virtualAddress: UInt64(0x120_000 + index * 0x1000), write: false)
+      }
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .copyOnWrite, lease: nil, mutation: .protectToReadExecute),
+        .revokeRequired(32))
+
+      var cursor = VirtTranslationRevocationCursor()
+      let first = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(first.targetCount, 0)
+      XCTAssertFalse(first.exhaustedTargets)
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), scanLimit)
+
+      let second = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(second.targetCount, 32)
+      XCTAssertEqual(second.completed, 32)
+      XCTAssertTrue(second.exhaustedTargets)
+      // Resuming at the valid hash-colliding chain node costs that node plus
+      // the writers behind it, not another scanLimit-node reader prefix.
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 33)
+      XCTAssertEqual(second.lastStatus, .ready)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, scanLimit)
+      XCTAssertEqual(director.shares.activeCount(), scanLimit + 1)
     }
   }
 

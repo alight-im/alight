@@ -27,6 +27,10 @@
 //   threads occupy every processor (section 12.2);
 // - with processors offline their threads share the rest, and periodic
 //   balancing spreads them once the processors are back (section 12.8);
+// - on a vulnerable physical core, hardware threads never execute threads of
+//   different jobs at once, a foreign-job hold still receives whole-slice
+//   turns, and it receives the core once the conflicting thread is gone
+//   (section 25.8);
 // - a deadline thread is released ahead of every other class on whichever
 //   processor it wakes on, two deadline threads that together need more
 //   than one processor both get their budget, and admission is against the
@@ -96,9 +100,21 @@ let timerSlots = 16
 let cpuCount = 4
 /// One whole processor, in parts per billion of reserved time.
 let wholeProcessorPpb: UInt64 = 1_000_000_000
-/// Every thread belongs to one job, which caps nothing.
+/// Every thread belongs to one job, which caps nothing. During the
+/// isolated-core scenario one marked thread belongs to a second job.
 let job: UInt64 = 1
 let jobLimitPpb = UInt64(cpuCount) * wholeProcessorPpb
+let foreignCoreThread: UInt64 = 3
+nonisolated(unsafe) var foreignCoreJobEnabled: UInt64 = 0
+/// The job each logical processor last switched to, indexed by processor.
+/// Scheduler events are serialized by the scheduler lock, so this is the
+/// exact sibling-execution overlap evidence of the isolated-core scenario.
+nonisolated(unsafe) var coreRunningJobs = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var coreOverlapViolations: UInt64 = 0
+
+func corePlacementJob(_ thread: UInt64) -> UInt64 {
+  thread == foreignCoreThread && foreignCoreJobEnabled != 0 ? job + 1 : job
+}
 
 /// What a thread does when it runs.
 enum Mode {
@@ -232,8 +248,17 @@ struct ProbeMachine: SchedulerMachine {
       // to the woken thread then is the wake-up's own.
       if to != 0, to == woken, at == wokenAt { word(to, Field.ranAtOnce).pointee &+= 1 }
       woken = 0
-      if to != 0, to < threadLimit, let index = eventProcessor(cpu) {
-        word(to, Field.ranOn).pointee |= 1 << index
+      if let index = eventProcessor(cpu) {
+        let cpuIndex = Int(index)
+        let incomingJob = to == 0 ? 0 : corePlacementJob(to)
+        coreRunningJobs[cpuIndex] = incomingJob
+        if incomingJob != 0 {
+          for other in 0..<cpuCount where other != cpuIndex && other / 2 == cpuIndex / 2 {
+            let siblingJob = coreRunningJobs[other]
+            if siblingJob != 0, siblingJob != incomingJob { coreOverlapViolations &+= 1 }
+          }
+        }
+        if to != 0, to < threadLimit { word(to, Field.ranOn).pointee |= 1 << index }
       }
     case .migration(let thread, let from, let to, _):
       guard thread < threadLimit else { return }
@@ -343,8 +368,8 @@ enum ProbePlatform: KernelSchedulerPlatform {
 
   static func placement(of thread: UInt64) -> SchedulerThreadPlacement {
     SchedulerThreadPlacement(
-      job: job, requiredFeatures: 0, demand: 0, jobUsedPpb: 0, jobLimitPpb: jobLimitPpb,
-      entitled: true)
+      job: corePlacementJob(thread), requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
+      jobLimitPpb: jobLimitPpb, entitled: true)
   }
 
   static func fault(_ fault: KernelSchedulerFault) -> Never {
@@ -793,6 +818,57 @@ func controller() -> Never {
     each { stop($0) }
   }
 
+  // Core scheduling on a vulnerable machine (section 25.8): confine the
+  // machine to the controller's physical core, run a same-job thread there,
+  // then admit a foreign-job thread to the other hardware thread. The two
+  // may alternate the core at slice boundaries but must never execute on its
+  // two hardware threads at once. Once the same-job thread is blocked, the
+  // foreign thread receives the core rather than staying trapped behind a
+  // hold that no longer exists.
+  do {
+    let mask = platformMaskInterrupts()
+    let home = platformCurrentCPU()
+    platformRestoreInterrupts(mask)
+    let pair = home & ~1
+    let awayPair = pair == 0 ? 2 : 0
+    setOnline(awayPair, false)
+    setOnline(awayPair + 1, false)
+
+    foreignCoreJobEnabled = 1
+    resume(2)
+    guard resident(2) == pair || resident(2) == pair + 1 else { fail(0x75) }
+    rest(20 * millisecond)
+    resume(foreignCoreThread)
+    guard resident(foreignCoreThread) == pair || resident(foreignCoreThread) == pair + 1
+    else { fail(0x76) }
+
+    var foreignBefore = service(foreignCoreThread)
+    var began = monotonic()
+    rest(40 * millisecond)
+    var elapsed = monotonic() &- began
+    let contested = service(foreignCoreThread) &- foreignBefore
+    // Equal-class holds alternate whole slices, so the foreign thread makes
+    // progress but cannot use the whole core while thread 2 is runnable.
+    guard contested != 0, contested * 100 <= elapsed * 70 else { fail(0x77) }
+    let contestedPercent = contested * 100 / elapsed
+
+    stop(2)
+    foreignBefore = service(foreignCoreThread)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let alone = service(foreignCoreThread) &- foreignBefore
+    guard alone * 100 >= elapsed * 85 else { fail(0x78) }
+    let alonePercent = alone * 100 / elapsed
+
+    stop(foreignCoreThread)
+    foreignCoreJobEnabled = 0
+    setOnline(awayPair, true)
+    setOnline(awayPair + 1, true)
+    note("isolated.foreign.contested.percent", contestedPercent)
+    note("isolated.foreign.alone.percent", alonePercent)
+  }
+
   // Deadline class across processors (section 12.3 rule 2): with a
   // UserInteractive thread that never yields on every processor, every
   // release of a deadline thread runs ahead of them.
@@ -915,6 +991,8 @@ func controller() -> Never {
   let measuredTargets = aggregateTargets.report()
   scheduler.leave(mask)
   guard consistent else { fail(0x58) }
+  guard coreOverlapViolations == 0 else { fail(0x79) }
+  note("isolated.cross-job.overlaps", coreOverlapViolations)
   // Every reschedule interrupt sent was taken, bar those still on their way.
   guard reschedules != 0, reschedules <= sent, sent &- reschedules <= UInt64(cpuCount) else {
     fail(0x59)
@@ -1004,12 +1082,15 @@ func runProbe() -> UInt64 {
     guard let meter = unsafe SchedulerTargetMeter(storage: storage) else { return 0x0c }
     unsafe (meterHandles + cpu).initialize(to: meter)
   }
-  // One cluster of equal processors.
+  // One cluster of equally capable processors, paired as two vulnerable
+  // physical cores of two hardware threads each.
   let described = reserve(KernelSchedulerCPU.self, cpuCount)
-  unsafe described.initialize(
-    repeating: KernelSchedulerCPU(
-      cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false),
-    count: cpuCount)
+  for cpu in 0..<cpuCount {
+    unsafe (described + cpu).initialize(
+      to: KernelSchedulerCPU(
+        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
+        core: UInt32(cpu / 2), vulnerableToSiblingLeak: true))
+  }
   guard
     let bytes = KernelScheduler<ProbePlatform>.storageBytes(
       cpus: cpuCount, threadsPerCPU: Int(recordLimit), timerSlots: timerSlots)

@@ -253,9 +253,12 @@ Embedded Swift. HLT and port reads themselves are the architecture package's
 the waits the governor uses; `sh
 tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
 port reads through `X64HaltIdlePort` and the idle entry path, emulated and
-under hardware virtualization. QEMU has no processor-control port that stops
-its CPU, so the probe shows everything around such a read and not the stop
-itself. The other ports have not been run on a machine through this
+under hardware virtualization. The probe needs a swift.org toolchain's
+Embedded Swift compiler: `EMBEDDED_SWIFTC` (or `SWIFTC`) names it when the
+`swiftc` on `PATH` is Xcode's, and `EMBEDDED_CLANG` and `EMBEDDED_LLD`
+override the compiler's sibling tools. QEMU has no processor-control port
+that stops its CPU, so the probe shows everything around such a read and not
+the stop itself. The other ports have not been run on a machine through this
 package (the MWAIT entry under `X64IdlePort` has its own probe in
 `tarwin-arch-x64`). The conformance guest's `power.10000-cycles` enters
 the suspend idle state through the kernel's own entry path

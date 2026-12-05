@@ -23,6 +23,11 @@ probe_clock_page:
     adrp x0, clock_page
     add x0, x0, :lo12:clock_page
     ret
+    .globl probe_memory_region
+probe_memory_region:
+    adrp x0, memory_region
+    add x0, x0, :lo12:memory_region
+    ret
 #elif defined(__x86_64__)
     .text
 /* void probe_counter_grant(void): CR4.TSD clear, so RDTSC runs in ring 3. */
@@ -50,6 +55,10 @@ probe_port_out:
 probe_clock_page:
     lea clock_page(%rip), %rax
     ret
+    .globl probe_memory_region
+probe_memory_region:
+    lea memory_region(%rip), %rax
+    ret
 #elif defined(__riscv)
     .text
 /* void probe_counter_grant(void): scounteren.TM. */
@@ -62,9 +71,22 @@ probe_counter_grant:
 probe_clock_page:
     la a0, clock_page
     ret
+    .globl probe_memory_region
+probe_memory_region:
+    la a0, memory_region
+    ret
 #endif
 
     .section .bss.clock_page, "aw", %nobits
     .balign 4096
 clock_page:
     .space 12288
+
+/* The memory-object probe region: the first 16 pages are the backing store
+ * the kernel's memory-object space hands out; the 64 KiB behind them hold
+ * the space's fixed records, the composition and the process's address
+ * space. Page aligned because the backing must be. */
+    .section .bss.memory_region, "aw", %nobits
+    .balign 4096
+memory_region:
+    .space 131072

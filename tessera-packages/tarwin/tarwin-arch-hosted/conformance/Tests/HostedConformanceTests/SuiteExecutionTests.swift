@@ -468,6 +468,20 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testTraceUserRingHolds() {
+    let result = run("trace.user-ring")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "trace user rings wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tfive-operations-published-and-service-decoded\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tper-processor-thread-rings-complete-in-order\tcompleted-passed"
+      })
+  }
+
   func testTraceMonotonicOrderingHolds() {
     let result = run("trace.monotonic")
     XCTAssertEqual(

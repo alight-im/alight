@@ -17,11 +17,24 @@ import TarwinSyscall
 // The monitor holds one machine for its whole life and never closes a
 // vCPU: a gate serves one guest.
 
-/// One simultaneous host sample of physical time and the x86 time-stamp
-/// counter. `realtime` is the host realtime clock when the host can pair it
-/// with the same counter instant; `monotonic` is the machine's monotonic
-/// clock at that instant. A sample is exact only when the host kernel makes
-/// the pair itself; user space never approximates one by sampling twice.
+/// One host sample of the machine's physical-time clocks. `realtime` is the
+/// host realtime clock when the host can pair it with the same instant;
+/// `monotonic` is the machine's monotonic clock at that instant.
+public struct TvmmHostTimeSample: Equatable, Sendable {
+  public let realtime: UInt64?
+  public let monotonic: UInt64
+
+  public init(realtime: UInt64?, monotonic: UInt64) {
+    self.realtime = realtime
+    self.monotonic = monotonic
+  }
+}
+
+/// One host sample of physical time paired with the guest's first-vCPU x86
+/// time-stamp counter. The time/counter pair is as precise as the host
+/// hypervisor can truthfully make it; the virtio contract permits an
+/// approximate counter translation, but never a host counter substituted for
+/// the guest's.
 public struct TvmmHostClockSample: Equatable, Sendable {
   public let realtime: UInt64?
   public let monotonic: UInt64
@@ -74,15 +87,20 @@ public protocol TvmmHostGate: TvmmCallGate {
   /// time-stamp counter at one instant. The composition advertises the
   /// cross-timestamp capability only when this is true.
   var offersCounterClockSamples: Bool { get }
-  /// One simultaneous physical-time/counter sample of `machine`, or nil
-  /// when this host cannot make one exactly. The machine handle is the
-  /// hypervisor object created by the same gate.
+  /// One physical-time sample of `machine`, or nil when this host cannot
+  /// make one truthfully. This reads no guest counter: ordinary clock reads
+  /// and alarms must not pay for counter translation.
+  func machineClockSample(machine handle: UInt64) -> TvmmHostTimeSample?
+  /// One physical-time/guest-counter sample of `machine`, or nil when this
+  /// host cannot make one truthfully. The machine handle is the hypervisor
+  /// object created by the same gate.
   func counterClockSample(machine handle: UInt64) -> TvmmHostClockSample?
 }
 
 extension TvmmHostGate {
   public var showsFiles: Bool { false }
   public var offersCounterClockSamples: Bool { false }
+  public func machineClockSample(machine handle: UInt64) -> TvmmHostTimeSample? { nil }
   public func counterClockSample(machine handle: UInt64) -> TvmmHostClockSample? { nil }
   public func show(
     file descriptor: Int32, fileOffset: UInt64, writable: Bool, inMemory handle: UInt64,
