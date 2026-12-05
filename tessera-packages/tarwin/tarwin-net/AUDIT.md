@@ -550,15 +550,17 @@ capturing mutable state in `RssKey.hash` (the sliding-window step) and
 now, `TcpConnection` is in the compiled list and the shaped-list
 machinery is retired: the whole converted set compiles allocation-free
 for all three targets. NET-114 begins the owner-graph step with
-`TcpListener`: the listener no longer makes a promoted connection.
-`inputPromoting` takes a nonescaping composition factory that creates it
-over memory the owner controls. Fast Open authority is owner policy as
-well: `TcpFastOpenAuthority` carries only the issue/valid operations over
-composition-owned key memory, with the array-keyed authority adapted in
-the hosted forms. `TcpListenerHosted.swift` preserves the hosted surface
-by allocating one slab per connection outside the profile. Refused
-promotion memory commits nothing: an ordinary handshake
-stays retryable, and Fast Open memory is committed before the SYN/ACK so
+`TcpListener`: its half-open and join-reset tables are formatted in
+owner-supplied words under owner-drawn hash keys, and the listener no
+longer makes a promoted connection. `inputPromoting` takes a nonescaping
+composition factory that creates it over memory the owner controls. Fast
+Open authority is owner policy as well: `TcpFastOpenAuthority` carries
+only the issue/valid operations over composition-owned key memory, with
+the array-keyed authority adapted in the hosted forms.
+`TcpListenerHosted.swift` preserves the hosted surface by allocating the
+exact fixed-table backlog storage and one slab per connection outside the
+profile. Refused promotion
+memory commits nothing: an ordinary handshake stays retryable, and Fast Open memory is committed before the SYN/ACK so
 a peer is never answered into a half-established connection. The compiled
 set, listener included, compiles allocation-free for all three targets.
 

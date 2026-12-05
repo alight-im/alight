@@ -326,6 +326,38 @@ final class LifecycleIndexTests: XCTestCase {
     }
   }
 
+  func testUnqueuedMemoryTeardownKeepsRetiredGenerationOwned() {
+    withRegistry(capacity: 4) { registry in
+      let slot = 2
+      registry.records[slot].state = LifecycleProcessRecord.live
+      registry.records[slot].koid = 88
+      registry.records[slot].generation = 5
+      registry.records[slot].process = 1
+      registry.records[slot].hasMap = true
+      registry.records[slot].map = 0x5000_0001
+      // This is the state left when the memory manager refuses the release
+      // edge: the process still owns the map, but no completion can arrive.
+      registry.records[slot].memoryReleaseQueued = false
+      registry.records[slot].addressIndexState = LifecycleProcessRecord.addressNone
+      XCTAssertTrue(registry.index.insert(slot))
+      let token = LifecycleProcessToken(slot: slot, generation: 5)
+
+      XCTAssertTrue(registry.retire(token))
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.retired)
+      XCTAssertEqual(registry.records[slot].generation, 5)
+      XCTAssertFalse(registry.memoryTeardownComplete(of: token))
+
+      withProjection(capacity: 1) { projection in
+        let drain = registry.drainTerminations(maximum: 1, consumer: &projection)
+        XCTAssertEqual(drain.popped, 1)
+      }
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.retired)
+      XCTAssertEqual(registry.records[slot].generation, 5)
+      XCTAssertTrue(registry.records[slot].hasMap)
+      XCTAssertFalse(registry.memoryTeardownComplete(of: token))
+    }
+  }
+
   func testTerminationDrainBenchmarkWithLargeUnrelatedPopulation() {
     withRegistry(capacity: 16_384) { registry in
       withProjection(capacity: 16_384) { projection in

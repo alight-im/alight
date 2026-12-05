@@ -304,6 +304,20 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return state == LifecycleProcessRecord.live && generation == token.generation
   }
 
+  /// Whether the token still names its exact process record, live or retired.
+  /// Memory-release retry after retirement uses this weaker gate: retirement
+  /// must never recycle or reattribute a record whose address-space teardown
+  /// could not even be queued.
+  // Invariant: The token range-checks before the pinned pool is read.
+  @_semantics("tarwin.context.any")
+  func isRegistered(_ token: LifecycleProcessToken) -> Bool {
+    let count = unsafe records.count
+    guard token.slot >= 0, token.slot < count else { return false }
+    let state = unsafe records[token.slot].state
+    return (state == LifecycleProcessRecord.live || state == LifecycleProcessRecord.retired)
+      && unsafe records[token.slot].generation == token.generation
+  }
+
   /// Under `gate`; remove the record from the AVL index and recycle its slot.
   @_semantics("tarwin.context.any")
   mutating func recycleLocked(_ slot: Int) {
@@ -806,8 +820,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[token.slot].terminationQueued = false
     let pressureDone = unsafe records[token.slot].pressureRetired
     let hasMemoryMap = unsafe records[token.slot].hasMap
-    let releaseQueued = unsafe records[token.slot].memoryReleaseQueued
-    if pressureDone && !(hasMemoryMap && releaseQueued) { recycleLocked(token.slot) }
+    if pressureDone && !hasMemoryMap { recycleLocked(token.slot) }
     gate.unlock()
   }
 
@@ -973,8 +986,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
 
   /// Move the record's address node out of the footprint-report index and
   /// into the teardown-completion index. Under `gate`; false leaves every
-  /// index as it was.
-  // Invariant: The record is live, has `map` and is not already queued.
+  /// index as it was, except that a retired record does not re-enter the
+  /// live footprint-report index.
+  // Invariant: The record has `map` and is not already queued.
   @_semantics("tarwin.context.any")
   private mutating func moveAddressNodeToTeardownLocked(
     slot: Int, map: UInt64, memorySlot: Int
@@ -985,8 +999,13 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe addressNodes[slot].map = 0
     unsafe memorySlotNodes[slot].map = UInt64(memorySlot)
     guard memorySlotIndex.insert(slot) else {
-      unsafe addressNodes[slot].map = map
-      _ = addressIndex.insert(slot)
+      unsafe memorySlotNodes[slot].map = 0
+      if unsafe records[slot].state == LifecycleProcessRecord.live {
+        unsafe addressNodes[slot].map = map
+        _ = addressIndex.insert(slot)
+      } else {
+        unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressNone
+      }
       return false
     }
     unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
@@ -997,24 +1016,47 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// memory-manager slot is proved before the release is queued, and the
   /// record keeps that slot in a second AVL index until the memory manager's
   /// completion comes back. Repeated termination callbacks and stale tokens
-  /// cannot release a later process's address space.
+  /// cannot release a later process's address space. A retired generation may
+  /// retry this edge after a refusal; retirement pins the record rather than
+  /// reattributing or recycling its still-owned address space.
   @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func releaseMemory(of token: LifecycleProcessToken) -> Bool {
     gate.lock()
-    guard isLive(token), unsafe records[token.slot].hasMap,
-      !(unsafe records[token.slot].memoryReleaseQueued),
-      unsafe records[token.slot].addressIndexState == LifecycleProcessRecord.addressMap
+    guard isRegistered(token), unsafe records[token.slot].hasMap,
+      !(unsafe records[token.slot].memoryReleaseQueued)
     else { gate.unlock(); return false }
     let map = unsafe records[token.slot].map
     gate.unlock()
 
     guard let memorySlot = unsafe memory.pointee.slot(ofAddressSpace: map) else { return false }
     gate.lock()
-    guard isLive(token), unsafe records[token.slot].hasMap,
+    guard isRegistered(token), unsafe records[token.slot].hasMap,
       !(unsafe records[token.slot].memoryReleaseQueued),
-      unsafe records[token.slot].map == map,
-      moveAddressNodeToTeardownLocked(slot: token.slot, map: map, memorySlot: memorySlot)
+      unsafe records[token.slot].map == map
+    else {
+      gate.unlock()
+      return false
+    }
+    var indexed = false
+    switch unsafe records[token.slot].addressIndexState {
+    case LifecycleProcessRecord.addressMap:
+      indexed = moveAddressNodeToTeardownLocked(slot: token.slot, map: map, memorySlot: memorySlot)
+    case LifecycleProcessRecord.addressNone:
+      // Retirement after a refused release has already removed the live-map
+      // index. A retry still owns the same map in the record, so it inserts
+      // only the teardown-completion half.
+      unsafe memorySlotNodes[token.slot].map = UInt64(memorySlot)
+      indexed = memorySlotIndex.insert(token.slot)
+      if indexed {
+        unsafe records[token.slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+      } else {
+        unsafe memorySlotNodes[token.slot].map = 0
+      }
+    default:
+      break
+    }
+    guard indexed
     else {
       gate.unlock()
       return false
@@ -1100,8 +1142,11 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let count = unsafe records.count
     guard token.slot >= 0, token.slot < count else { return true }
     guard unsafe records[token.slot].generation == token.generation else { return true }
-    return unsafe records[token.slot].pressureRetired
-      && (!(unsafe records[token.slot].hasMap) || !(unsafe records[token.slot].memoryReleaseQueued))
+    // Owning a map means teardown is incomplete until the memory manager's
+    // completion clears that ownership. In particular, a release that could
+    // not even be queued (`memoryReleaseQueued == false`) is still pending
+    // work, never a completed teardown.
+    return unsafe records[token.slot].pressureRetired && !(unsafe records[token.slot].hasMap)
   }
 
   @_semantics("tarwin.context.any")
@@ -1194,9 +1239,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard unsafe records[slot].generation == token.generation else { gate.unlock(); return true }
     unsafe records[slot].pressureRetired = true
     let hasMemoryMap = unsafe records[slot].hasMap
-    let releaseQueued = unsafe records[slot].memoryReleaseQueued
     let terminationQueued = unsafe records[slot].terminationQueued
-    if !(hasMemoryMap && releaseQueued) && !terminationQueued { recycleLocked(slot) }
+    if !hasMemoryMap && !terminationQueued { recycleLocked(slot) }
     gate.unlock()
     liveCount.wrappingSubtract(1, ordering: .releasing)
     noteLifecycleChange()

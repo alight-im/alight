@@ -11,6 +11,15 @@ public enum TcpListenInput: ~Copyable {
 /// A half-open backlog for a single reserved local address, port, interface
 /// and epoch. Serialize with established-connection demux and accept queues.
 public struct TcpListener: ~Copyable {
+  /// Release listener backlog storage only when hosted creation made it.
+  /// A kernel composition's memory outlives every listener formatted in it
+  /// and is never the listener's to release.
+  deinit {
+    if storageOwned {
+      joinResetStorage.deallocate()
+      halfOpenStorage.deallocate()
+    }
+  }
   /// Transmit checksum-offload consumption: set once at creation when
   /// the egress interface completes TCP checksums in hardware; every
   /// promoted connection inherits it on its path (EX-103 contract).
@@ -29,13 +38,19 @@ public struct TcpListener: ~Copyable {
   /// accepts a SYN for any assigned local destination of that family.
   private let wildcard: Bool
   private var clock: UInt64 = 0, closed = false
+  /// Backlog storage and its ownership. The fixed tables below are handles
+  /// formatted in this memory; the memory itself belongs to composition
+  /// unless hosted creation set `storageOwned`.
+  private let halfOpenStorage: UnsafeMutableBufferPointer<UInt64>
+  private let joinResetStorage: UnsafeMutableBufferPointer<UInt64>
+  private let storageOwned: Bool
   /// Half-open handshakes (decision NET-072): every segment finds its own
   /// and nothing reads the others. The table also counts the MP_CAPABLE
   /// receiver tokens they reserve.
-  private var halfOpens = TcpHalfOpens()
+  private let halfOpens: TcpHalfOpenTable
   /// Join resets the transmit path refused (decision NET-073), found by
   /// tuple and kept in admission order, which is their expiry order.
-  private var joinResets = TcpJoinResets()
+  private let joinResets: TcpJoinResetTable
   public var pending: Int { halfOpens.count + joinResets.count }
   /// The only destination port whose segments this listener takes.
   public var localPort: UInt16 { port }
@@ -81,6 +96,24 @@ public struct TcpListener: ~Copyable {
   /// Worker composition can issue nonce and address ID from the matched
   /// session. Without it, the supplied join policy owns both values.
   private let multipathJoinParameters: ((UInt32, NetAddress) -> (nonce: UInt32, addressId: UInt8)?)?
+  /// Words of owner memory the two fixed backlog tables need for `backlog`.
+  /// The tables share the listener's admission limit, so each is sized to
+  /// the whole backlog even though their live entries together never exceed
+  /// it. Nil when the backlog is outside the listener's bounds.
+  public static func storageWords(backlog: Int) -> (halfOpen: Int, joinReset: Int)? {
+    guard (1...1024).contains(backlog),
+      let halfOpen = TcpHalfOpenTable.storageWords(capacity: backlog),
+      let joinReset = TcpJoinResetTable.storageWords(capacity: backlog)
+    else { return nil }
+    return (halfOpen: halfOpen, joinReset: joinReset)
+  }
+  /// A listener whose half-open and join-reset tables are formatted in
+  /// owner memory. Each storage must have at least the corresponding
+  /// `storageWords(backlog:)` words; the keys seed their SipHash indexes and
+  /// are composition-drawn unpredictable material. When `ownsStorage` is
+  /// true the listener releases both buffers at destruction (the hosted
+  /// form); when false they remain composition memory. A nil creation
+  /// leaves both buffers in the caller's hands either way.
   public init?(
     serverEntitled: Bool, local: NetAddress, port: UInt16, interface: UInt64, epoch: UInt64,
     backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr,
@@ -89,11 +122,18 @@ public struct TcpListener: ~Copyable {
     multipathJoin: (
       lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
     )? = nil,
-    multipathJoinParameters: ((UInt32, NetAddress) -> (nonce: UInt32, addressId: UInt8)?)? = nil
+    multipathJoinParameters: ((UInt32, NetAddress) -> (nonce: UInt32, addressId: UInt8)?)? = nil,
+    halfOpenStorage: UnsafeMutableBufferPointer<UInt64>, halfOpenKey: (UInt64, UInt64),
+    joinResetStorage: UnsafeMutableBufferPointer<UInt64>, joinResetKey: (UInt64, UInt64),
+    ownsStorage: Bool
   ) {
     guard serverEntitled, port != 0, interface != 0,
       epoch != 0,
-      (1...1024).contains(backlog), (1...1_048_576).contains(receiveBytes)
+      (1...1024).contains(backlog), (1...1_048_576).contains(receiveBytes),
+      let halfOpens = TcpHalfOpenTable(
+        formatting: halfOpenStorage, capacity: backlog, key: halfOpenKey),
+      let joinResets = TcpJoinResetTable(
+        formatting: joinResetStorage, capacity: backlog, key: joinResetKey)
     else { return nil }
     self.local = local
     wildcard = local.isUnspecified
@@ -103,6 +143,11 @@ public struct TcpListener: ~Copyable {
     limit = backlog
     capacity = receiveBytes
     self.control = control
+    self.halfOpenStorage = halfOpenStorage
+    self.joinResetStorage = joinResetStorage
+    storageOwned = ownsStorage
+    self.halfOpens = halfOpens
+    self.joinResets = joinResets
     self.fastOpen = fastOpen
     self.multipathKeys = multipathKeys
     self.multipathJoin = multipathJoin
@@ -117,8 +162,8 @@ public struct TcpListener: ~Copyable {
       if entry.mpTokenReserved { multipathTokenChange(entry.mpToken, -1) }
       name = halfOpens.newer(than: i)
     }
-    halfOpens = TcpHalfOpens()
-    joinResets = TcpJoinResets()
+    halfOpens.removeAll()
+    joinResets.removeAll()
   }
 
   // MARK: Half-open storage
@@ -160,7 +205,7 @@ public struct TcpListener: ~Copyable {
     let reset = TcpJoinReset(
       path: path, sequence: sequence, acknowledgment: acknowledgment, flags: flags, reason: reason,
       expires: tcpLater(now, 60_000_000_000))
-    if !send(reset, emit: emit), pending < limit { joinResets.insert(reset) }
+    if !send(reset, emit: emit), pending < limit { _ = joinResets.insert(reset) }
     return .pending
   }
   private mutating func reply(_ i: Int, now: UInt64, emit: (TcpPath, PacketBytes) -> Bool) {
@@ -175,7 +220,7 @@ public struct TcpListener: ~Copyable {
         $0.retryAt = tcpLater(now, rto)
       }
       // Its next retry is the latest of the level it enters.
-      halfOpens.enterRetry(i, level: e.sent ? min(TcpHalfOpenTable.retryLevels - 1, level + 1) : 1)
+      _ = halfOpens.enterRetry(i, level: e.sent ? min(TcpHalfOpenTable.retryLevels - 1, level + 1) : 1)
     }
   }
   /// Draw a unique token for this host. The listener checks its own
@@ -230,7 +275,7 @@ public struct TcpListener: ~Copyable {
       path.matches(p.segment), permit(p), advance(now, multipathTokenChange)
     else { return .ignored }
     if let held = joinReset(path) {
-      if p.flags & 4 != 0 || send(held.reset, emit: emit) { joinResets.remove(held.name) }
+      if p.flags & 4 != 0 || send(held.reset, emit: emit) { _ = joinResets.remove(held.name) }
       return .pending
     }
     if let i = halfOpens.find(path.remoteAddress, path.remotePort), let e = halfOpens.entry(i) {
@@ -260,7 +305,9 @@ public struct TcpListener: ~Copyable {
       var joinResponder = e.mpJoinResponder
       if joinResponder != nil {
         joinResponder?.receiveAck(option: p.multipath(1))
-        if joinResponder?.outcome == .failed || p.payload.count > 0 || p.flags & 1 != 0 {
+        if joinResponder?.outcome == MpJoinResponder.Outcome.failed || p.payload.count > 0
+          || p.flags & 1 != 0
+        {
           remove(i, multipathTokenChange)
           return rejectJoin(
             path: path, sequence: p.ack, acknowledgment: 0, flags: 4, now: now, emit: emit)
@@ -308,7 +355,7 @@ public struct TcpListener: ~Copyable {
         localKey: keys.localKey, peerKey: keys.peerKey, nonce: parameters.nonce,
         addressId: parameters.addressId)
       body.with { jr.receiveSyn(option: $0) }
-      guard jr.outcome != .failed else {
+      guard jr.outcome != MpJoinResponder.Outcome.failed else {
         return rejectJoin(
           path: path, sequence: 0, acknowledgment: p.sequence &+ 1 &+ UInt32(p.payload.count),
           flags: 20, now: now, emit: emit)
@@ -374,12 +421,15 @@ public struct TcpListener: ~Copyable {
     // A half-open MP_CAPABLE token is a reservation while the negotiation
     // is live. A fallback responder reserves none: its key was not accepted
     // as multipath state.
-    if let responder, responder.outcome != .fallback {
+    if let responder, responder.outcome != MpHandshake.Outcome.fallback {
       halfOpen.mpTokenReserved = true
       halfOpen.mpToken = mptcpToken(responder.localKey)
       multipathTokenChange(halfOpen.mpToken, 1)
     }
-    reply(halfOpens.insert(halfOpen), now: now, emit: emit)
+    // Admission above proved both a free table slot and the absence of
+    // this peer, so fixed-table insertion cannot refuse.
+    guard let inserted = halfOpens.insert(halfOpen) else { preconditionFailure() }
+    reply(inserted, now: now, emit: emit)
     return .pending
   }
   /// Call on timer and writable notifications. Half-opens expire even when
@@ -393,7 +443,7 @@ public struct TcpListener: ~Copyable {
     var name = joinResets.oldest
     while let i = name, let reset = joinResets.entry(i) {
       name = joinResets.newer(than: i)
-      if send(reset, emit: emit) { joinResets.remove(i) }
+      if send(reset, emit: emit) { _ = joinResets.remove(i) }
     }
     // Within a level the entries come due in order, so each walk ends at
     // the first one still waiting. A reply that left moves its entry to a

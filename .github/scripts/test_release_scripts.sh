@@ -220,15 +220,20 @@ git -C "$client" commit -q --allow-empty -m second
 second_commit=$(git -C "$client" rev-parse HEAD)
 git -C "$client" push -q origin HEAD:main 2>/dev/null
 
+tag_state_output="$work/tag-state-output"
 check "absent tag accepted" 0 \
-    bash -c "cd '$client' && bash '$scripts/check_release_tag.sh' pkg-1.0.0 '$first_commit'"
+    bash -c "cd '$client' && rm -f '$tag_state_output' && EMIT_TAG_STATE=1 GITHUB_OUTPUT='$tag_state_output' bash '$scripts/check_release_tag.sh' pkg-1.0.0 '$first_commit'"
 expect_in "absent tag says so" "does not exist yet"
+check "absent tag records the plan-time state" 0 \
+    grep -Fqx 'state=absent' "$tag_state_output"
 
 git -C "$client" tag pkg-1.0.0 "$first_commit"
 git -C "$client" push -q origin refs/tags/pkg-1.0.0 2>/dev/null
 check "lightweight tag at this commit accepted" 0 \
-    bash -c "cd '$client' && bash '$scripts/check_release_tag.sh' pkg-1.0.0 '$first_commit'"
+    bash -c "cd '$client' && rm -f '$tag_state_output' && EMIT_TAG_STATE=1 GITHUB_OUTPUT='$tag_state_output' bash '$scripts/check_release_tag.sh' pkg-1.0.0 '$first_commit'"
 expect_in "matching tag is resumable" "resumable"
+check "matching tag records the plan-time state" 0 \
+    grep -Fqx 'state=matching' "$tag_state_output"
 
 check "lightweight tag at other commit refused" 1 \
     bash -c "cd '$client' && bash '$scripts/check_release_tag.sh' pkg-1.0.0 '$second_commit'"
@@ -1135,6 +1140,9 @@ echo "== publish_release.sh / reconcile_release_assets.sh / verify_release_asset
 # *-applied variants apply the mutation and then drop the response, the
 # failure mode idempotent retry exists for.
 export RELEASE_RETRY_BACKOFF=0
+export RELEASE_RUN_ID=424242
+export RELEASE_TAG_STATE=absent
+pub_marker="<!-- tarwin-release-automation-run:$RELEASE_RUN_ID -->"
 
 ghbin="$work/gh-bin"
 mkdir -p "$ghbin"
@@ -1142,6 +1150,10 @@ cat > "$ghbin/gh" <<'GHSTUB'
 #!/bin/bash
 set -euo pipefail
 state=$GH_STUB_STATE
+if [ "${1:-}" = api ]; then
+    printf 'generated release notes for fixture\n'
+    exit 0
+fi
 [ "${1:-}" = release ] || exit 2
 op=${2:-}
 shift 2 || exit 2
@@ -1191,6 +1203,10 @@ case $op in
             ls "$state/$tag"
             exit 0
         fi
+        if [ "$json_fields" = body ]; then
+            cat "$state/$tag/.body" 2>/dev/null || true
+            exit 0
+        fi
         draft=false
         prerelease=false
         [ -e "$state/$tag/.draft" ] && draft=true
@@ -1201,6 +1217,9 @@ case $op in
         ;;
     create)
         tag=$1; shift
+        # GitHub's create is the atomic same-tag race point: only one
+        # invocation can create the release for a tag.
+        [ ! -d "$state/$tag" ] || exit 1
         mkdir -p "$state/$tag"
         create_args=("$@")
         while [ "$#" -gt 0 ]; do
@@ -1212,6 +1231,10 @@ case $op in
                 --prerelease)
                     touch "$state/$tag/.prerelease"
                     shift
+                    ;;
+                --notes-file)
+                    cp "$2" "$state/$tag/.body"
+                    shift 2
                     ;;
                 *) shift ;;
             esac
@@ -1292,6 +1315,8 @@ new_pub_fixture() {
 new_pub_fixture
 check "fresh create publishes" 0 \
     bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef "$work/pub-notes.md"
+check "create embeds this run's automation marker" 0 \
+    grep -Fqx -- "$pub_marker" "$pub_state/$pub_tag/.body"
 check "create landed the linux asset" 0 \
     cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
 check "create landed the macos asset" 0 \
@@ -1300,6 +1325,14 @@ check "create landed the macos asset" 0 \
 new_pub_fixture
 check "create without notes uses generated notes" 0 \
     bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+check "generated notes carry the fixture body" 0 \
+    grep -Fqx -- "generated release notes for fixture" "$pub_state/$pub_tag/.body"
+check "generated notes carry this run's automation marker" 0 \
+    grep -Fqx -- "$pub_marker" "$pub_state/$pub_tag/.body"
+
+new_pub_fixture
+check "empty workflow run id rejected" 2 \
+    env RELEASE_RUN_ID= bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
 
 new_pub_fixture
 check "missing arguments rejected" 2 \
@@ -1313,6 +1346,7 @@ check "empty dist refused" 1 \
 new_pub_fixture
 echo stale > "$pub_state/.keep"
 mkdir -p "$pub_state/$pub_tag"
+printf '%s\n' "$pub_marker" > "$pub_state/$pub_tag/.body"
 echo old-bytes > "$pub_state/$pub_tag/tool-linux-arm64"
 check "existing release resumes through clobber upload" 0 \
     bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef "$work/pub-notes.md"
@@ -1346,6 +1380,7 @@ check "created prerelease carries the prerelease flag" 0 \
 new_pub_fixture
 mkdir -p "$pub_state/$pre_tag"
 touch "$pub_state/$pre_tag/.prerelease"
+printf '%s\n' "$pub_marker" > "$pub_state/$pre_tag/.body"
 check "matching prerelease resumes" 0 \
     bash "$scripts/publish_release.sh" "$pre_tag" "$pub_dist" deadbeef
 
@@ -1364,6 +1399,39 @@ expect_in "final mismatch is named" "prerelease=false, expected true"
 
 new_pub_fixture
 mkdir -p "$pub_state/$pub_tag"
+check "existing release without an automation marker refused" 1 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "marker refusal says why" "does not carry a resumable automation marker"
+check "marker refusal uploaded nothing" 1 \
+    test -e "$pub_state/$pub_tag/tool-linux-arm64"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+printf '%s\n' '<!-- tarwin-release-automation-run:999999 -->' \
+    > "$pub_state/$pub_tag/.body"
+check "same-tag race winner's release refused" 1 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "race refusal says why" "same-tag race state"
+check "race refusal uploaded nothing" 1 \
+    test -e "$pub_state/$pub_tag/tool-linux-arm64"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+printf '%s\n' '<!-- tarwin-release-automation-run:999999 -->' \
+    > "$pub_state/$pub_tag/.body"
+check "pre-existing automation release resumes across runs" 0 \
+    env RELEASE_TAG_STATE=matching bash "$scripts/publish_release.sh" \
+        "$pub_tag" "$pub_dist" deadbeef
+check "cross-run resume replaced the assets" 0 \
+    cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
+
+new_pub_fixture
+check "empty plan-time tag state rejected" 2 \
+    env RELEASE_TAG_STATE= bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+printf '%s\n' "$pub_marker" > "$pub_state/$pub_tag/.body"
 check "dropped upload response retried" 0 \
     env GH_STUB_FAIL=upload bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
 check "retried upload landed the assets" 0 \
@@ -1648,6 +1716,14 @@ grep -Fq 'bash .github/scripts/gate_release_results.sh' "$release_workflow" || \
     structural_error "release job does not gate through gate_release_results.sh"
 grep -Fq 'bash .github/scripts/check_release_artifacts.sh' "$release_workflow" || \
     structural_error "release job does not validate through check_release_artifacts.sh"
+grep -Fq 'RELEASE_RUN_ID: ${{ github.run_id }}' "$release_workflow" || \
+    structural_error "publication is not scoped to the workflow run id"
+grep -Fq 'RELEASE_TAG_STATE: ${{ needs.plan.outputs.tag_state }}' "$release_workflow" || \
+    structural_error "publication does not receive the plan-time tag state"
+grep -Fq 'tag_state: ${{ steps.tag-state.outputs.state }}' "$release_workflow" || \
+    structural_error "plan does not output the pre-build tag state"
+grep -Fq 'EMIT_TAG_STATE: "1"' "$release_workflow" || \
+    structural_error "plan does not opt into pre-build tag state output"
 for script in "$extracted_scripts"/script-*.sh; do
     [ -e "$script" ] || continue
     if grep -Fq 'require_success' "$script"; then

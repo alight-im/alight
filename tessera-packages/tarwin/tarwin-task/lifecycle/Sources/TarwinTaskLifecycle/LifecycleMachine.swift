@@ -248,6 +248,10 @@ extension LifecycleMachine: MemoryPressureHost where Base: MemoryPressureHost, B
     else { return false }
     unsafe registry.pointee.waitForRetirement(of: target.token)
     while !(unsafe registry.pointee.memoryTeardownComplete(of: target.token)) {
+      // A teardown that could not be queued at the termination edge remains
+      // exact pending work on the retired generation. Retry it before settling
+      // rather than letting the record either leak silently or recycle early.
+      _ = unsafe registry.pointee.releaseMemory(of: target.token)
       unsafe KernelMemorySpace<Lock>.settle(UnsafePointer(registry.pointee.memory), machine: self)
     }
     return true
