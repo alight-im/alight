@@ -69,8 +69,8 @@ public struct ArmTrapFrame: ~Copyable {
   }
 
   /// FAR_EL2 captured at entry. It is present only when this view covers the
-  /// assembly's complete 848-byte trap allocation; a caller that deliberately
-  /// passes just the 832-byte architectural state cannot prove the metadata
+  /// assembly's complete 864-byte trap allocation; a caller that deliberately
+  /// passes just the 848-byte architectural state cannot prove the metadata
   /// word is in bounds, so absence is explicit rather than a zero invention.
   // Invariant: Reads only the buffer's count before `loadWord`, whose offset is
   // then inside the checked allocation size.
@@ -92,6 +92,13 @@ public struct ArmTrapFrame: ~Copyable {
   /// user continuation pointer.
   @_semantics("tarwin.context.any")
   public var userGCSPointer: UInt64 { loadWord(ArmTrapLayout.userGCSPointer) }
+
+  /// The interrupted user thread's POR_EL0 when FEAT_S1POE state is live,
+  /// zero when the machine-wide feature gate is absent. This register is
+  /// user-writable and is preserved even when the translation overlay itself
+  /// is not enabled for the user half.
+  @_semantics("tarwin.context.any")
+  public var userPermissionOverlay: UInt64 { loadWord(ArmTrapLayout.userPermissionOverlay) }
 
   /// The GCSPR_EL2 this frame interrupted: the thread's kernel shadow stack,
   /// or the exception shadow stack for a nested frame. Zero unless the CPU's

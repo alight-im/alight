@@ -128,6 +128,16 @@ public struct VirtioRTCDevice: Equatable, Sendable {
   private static let maximumMessageBytes = 24
   private static let alarmNotificationBytes = 16
 
+  /// A request whose chain has been consumed but whose response has not yet
+  /// been published. `response` is nil while even the command bytes still
+  /// have to be read; once the host operation has executed, the complete
+  /// response is cached so retrying publication never commits that operation
+  /// a second time.
+  private struct RetainedRequest: Equatable, Sendable {
+    var chain: VirtioDescriptorChain
+    var response: [UInt8]?
+  }
+
   public private(set) var state: VirtioDeviceState
   public private(set) var requestQueue: SplitVirtqueue
   public private(set) var alarmQueue: SplitVirtqueue
@@ -136,6 +146,7 @@ public struct VirtioRTCDevice: Equatable, Sendable {
 
   private var alarms: [VirtioRTCAlarmState]
   private var generations: [UInt64]
+  private var retainedRequest: RetainedRequest?
   private var heldAlarmChain: VirtioDescriptorChain?
 
   /// Whether one alarmq chain is device-owned while it waits for an
@@ -171,6 +182,7 @@ public struct VirtioRTCDevice: Equatable, Sendable {
     alarmQueue.reset()
     alarms = [VirtioRTCAlarmState](repeating: VirtioRTCAlarmState(), count: clocks.count)
     for index in generations.indices { generations[index] &+= 1 }
+    retainedRequest = nil
     heldAlarmChain = nil
   }
 
@@ -388,22 +400,43 @@ public struct VirtioRTCDevice: Equatable, Sendable {
   }
 
   /// Service one requestq chain. The result is nil when no chain is
-  /// available, otherwise whether its completion requires an interrupt.
+  /// available, otherwise whether its completion requires an interrupt. A
+  /// consumed chain remains device-owned until its used record exists: a
+  /// failed memory read retries the same command bytes, and a failed write
+  /// or completion retries the cached response without invoking the time
+  /// service again. Nothing younger is consumed while that retry is pending.
   @discardableResult
   public mutating func processRequest(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioRTCTimeBackend
   ) throws -> Bool? {
-    guard let chain = try requestQueue.pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
-    let command = try VirtioRTCDevice.gatherRequest(chain, memory: memory)
-    let writeCapacity = min(chain.writableBytes, UInt64(VirtioRTCDevice.maximumMessageBytes))
-    let reply = execute(command, writeCapacity: Int(writeCapacity), backend: backend)
-    if !reply.isEmpty { try scatterWritableBytes(reply, into: chain, memory: memory) }
-    return try requestQueue.complete(
-      chain, bytesWritten: UInt64(reply.count), layout: layout,
+    let request: RetainedRequest
+    if let retainedRequest {
+      request = retainedRequest
+    } else {
+      guard let chain = try requestQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return nil }
+      request = RetainedRequest(chain: chain, response: nil)
+      self.retainedRequest = request
+    }
+
+    let reply: [UInt8]
+    if let cached = request.response {
+      reply = cached
+    } else {
+      let command = try VirtioRTCDevice.gatherRequest(request.chain, memory: memory)
+      let writeCapacity = min(
+        request.chain.writableBytes, UInt64(VirtioRTCDevice.maximumMessageBytes))
+      reply = execute(command, writeCapacity: Int(writeCapacity), backend: backend)
+      retainedRequest = RetainedRequest(chain: request.chain, response: reply)
+    }
+    if !reply.isEmpty { try scatterWritableBytes(reply, into: request.chain, memory: memory) }
+    let interrupt = try requestQueue.complete(
+      request.chain, bytesWritten: UInt64(reply.count), layout: layout,
       memory: memory, features: state.acceptedFeatures)
+    retainedRequest = nil
+    return interrupt
   }
 
   private func validateAlarmChain(_ chain: VirtioDescriptorChain) throws {
@@ -434,8 +467,13 @@ public struct VirtioRTCDevice: Equatable, Sendable {
       chain = popped
     }
 
+    // Whether the chain was already held or has just been consumed, it is
+    // device-owned until the notification's used record has been published.
+    // Keeping it across a failed scatter or completion makes the retry use
+    // exactly this buffer instead of leaking the chain and overtaking it
+    // with a younger post.
+    heldAlarmChain = chain
     guard let index = alarms.indices.first(where: { alarms[$0].expirationPending }) else {
-      heldAlarmChain = chain
       return nil
     }
 
@@ -445,11 +483,15 @@ public struct VirtioRTCDevice: Equatable, Sendable {
     appendRTCWord(&bytes, UInt64(index), 2)
     bytes += [UInt8](repeating: 0, count: 6)
     try scatterWritableBytes(bytes, into: chain, memory: memory)
-    alarms[index].expirationPending = false
-    heldAlarmChain = nil
-    return try alarmQueue.complete(
+    let interrupt = try alarmQueue.complete(
       chain, bytesWritten: UInt64(bytes.count), layout: layout,
       memory: memory, features: state.acceptedFeatures)
+    // Expiration evidence is device state until publication. Partial writes
+    // inside an unpublished buffer are not observable, so only now may the
+    // pending notification and buffer ownership end.
+    alarms[index].expirationPending = false
+    heldAlarmChain = nil
+    return interrupt
   }
 
   /// Accept a host expiration only for the exact generation the device last

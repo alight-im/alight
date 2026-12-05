@@ -84,7 +84,7 @@ public struct ArmSuspendRegisterBanks: OptionSet, Sendable {
   public static let scalableVector = Self(rawValue: 1 << 4)
   /// SMCR_EL2.
   public static let scalableMatrix = Self(rawValue: 1 << 5)
-  /// POR_EL2.
+  /// POR_EL2 and the live user thread's POR_EL0.
   public static let permissionOverlay = Self(rawValue: 1 << 6)
 
   static let all = Self(rawValue: 0x7f)
@@ -127,7 +127,7 @@ public enum ArmSuspendContextLayout {
   public static let banks = 48
   /// First register word.
   public static let registers = 56
-  public static let size = 472
+  public static let size = 480
   /// The block starts on a cache line so cleaning it touches nothing else.
   public static let alignment = 64
 

@@ -20,6 +20,7 @@ private func trapFrameAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
   base.storeBytes(of: UInt64(0xdead_beef), toByteOffset: ArmTrapLayout.faultAddress, as: UInt64.self)
   base.storeBytes(of: UInt64(0xfeed), toByteOffset: ArmTrapLayout.tpidr, as: UInt64.self)
   base.storeBytes(of: UInt64(0x0000_4000_8000), toByteOffset: ArmTrapLayout.userGCSPointer, as: UInt64.self)
+  base.storeBytes(of: UInt64(0x0075), toByteOffset: ArmTrapLayout.userPermissionOverlay, as: UInt64.self)
   base.storeBytes(of: UInt64(0x1122_3344_5566_7788), toByteOffset: ArmTrapLayout.vectors, as: UInt64.self)
 
   guard case .some(var view) = ArmTrapFrame(bytes: bytes) else {
@@ -35,6 +36,7 @@ private func trapFrameAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
   let faultAddress = view.faultAddress
   let threadPointer = view.userThreadPointer
   let gcsPointer = view.userGCSPointer
+  let permissionOverlay = view.userPermissionOverlay
   let vector0 = view.vectorHalf(0)
   let vector63 = view.vectorHalf(63)
   let vector64 = view.vectorHalf(64)
@@ -50,6 +52,7 @@ private func trapFrameAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
   #expect(faultAddress == 0xdead_beef)
   #expect(threadPointer == 0xfeed)
   #expect(gcsPointer == 0x0000_4000_8000)
+  #expect(permissionOverlay == 0x0075)
   #expect(vector0 == 0x1122_3344_5566_7788)
   #expect(vector63 == 0)
   #expect(vector64 == nil)

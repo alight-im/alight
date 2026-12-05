@@ -3,9 +3,18 @@
 /// indices in bits 62...60, TCR2_EL2.POE enables the EL2 overlay and each
 /// four-bit field of POR_EL2 says what that index may do on this CPU.
 public enum ArmPermissionOverlay: Sendable {
-  /// TCR2_EL2 bit 3, POE. E0POE is bit 2 and belongs to the user-half
-  /// overlay, not to kernel protected data.
+  /// TCR2_EL2 bit 3, POE, for the kernel half.
   public static let translationControlEnable: UInt64 = 1 << 3
+  /// TCR2_EL2 bit 2, E0POE, for the user half. Enabling it is composition
+  /// policy; the architecture preserves POR_EL0 whenever the feature exists
+  /// because the register itself is user-writable architectural state.
+  public static let userTranslationControlEnable: UInt64 = 1 << 2
+
+  /// The deterministic first-user value of POR_EL0. Index zero names every
+  /// ordinary leaf and must be unrestricted; nonzero indices start closed so
+  /// a process cannot accidentally access overlay-indexed memory before it
+  /// deliberately publishes permission for that index.
+  public static let userInitialRegister: UInt64 = unrestrictedPermission
 
   /// Bits 62...60 of a stage-one leaf name one of eight overlay indices.
   /// Index zero is ordinary memory's default and is therefore never suitable
@@ -82,5 +91,17 @@ public enum ArmPermissionOverlay: Sendable {
   @_semantics("tarwin.context.any")
   public static func translationControlHasOverlay(_ current: UInt64) -> Bool {
     current & translationControlEnable != 0
+  }
+
+  /// TCR2_EL2 with E0POE enabled and every other control preserved.
+  @_semantics("tarwin.context.any")
+  public static func translationControlEnablingUserOverlay(_ current: UInt64) -> UInt64 {
+    current | userTranslationControlEnable
+  }
+
+  /// Whether TCR2_EL2 has E0POE enabled.
+  @_semantics("tarwin.context.any")
+  public static func translationControlHasUserOverlay(_ current: UInt64) -> Bool {
+    current & userTranslationControlEnable != 0
   }
 }

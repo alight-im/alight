@@ -26,6 +26,29 @@ private final class RTCTimeBackend: VirtioRTCTimeBackend, @unchecked Sendable {
   }
 }
 
+private final class FailOnceWriteMemory: VirtioMemory, @unchecked Sendable {
+  let memory: ByteMemory
+  let failingAddress: UInt64
+  var fails = true
+
+  init(memory: ByteMemory, failingAddress: UInt64) {
+    self.memory = memory
+    self.failingAddress = failingAddress
+  }
+
+  func readBytes(at address: UInt64, count: Int) throws -> [UInt8] {
+    try memory.readBytes(at: address, count: count)
+  }
+
+  func writeBytes(at address: UInt64, bytes: [UInt8]) throws {
+    if fails, address == failingAddress {
+      fails = false
+      throw VirtioMemoryError.invalidAddress
+    }
+    try memory.writeBytes(at: address, bytes: bytes)
+  }
+}
+
 private final class RTCHarness {
   let memory = ByteMemory(size: 0x10000)
   let layout: SplitVirtqueueLayout
@@ -71,7 +94,9 @@ private final class RTCHarness {
   }
 
   @discardableResult
-  func offer(request: [UInt8], responseCapacity: Int = 24) throws -> Bool? {
+  func offer(
+    request: [UInt8], responseCapacity: Int = 24, memory overrideMemory: (any VirtioMemory)? = nil
+  ) throws -> Bool? {
     try memory.writeBytes(at: 0x4000, bytes: request)
     try descriptor(0, address: 0x4000, length: UInt32(request.count), flags: 1, next: 1)
     try descriptor(1, address: 0x5000, length: UInt32(responseCapacity), flags: 2)
@@ -79,17 +104,20 @@ private final class RTCHarness {
     try memory.writeUInt16(at: layout.availableRingAddress(slot), value: 0)
     nextAvailable &+= 1
     try memory.writeUInt16(at: layout.availableIndexAddress, value: nextAvailable)
-    return try device.processRequest(layout: layout, memory: memory, backend: backend)
+    return try device.processRequest(
+      layout: layout, memory: overrideMemory ?? memory, backend: backend)
   }
 
   @discardableResult
-  func offerAlarmBuffer(capacity: Int = 16) throws -> Bool? {
+  func offerAlarmBuffer(
+    capacity: Int = 16, memory overrideMemory: (any VirtioMemory)? = nil
+  ) throws -> Bool? {
     try descriptor(0, address: 0x6000, length: UInt32(capacity), flags: 2, table: alarmLayout.descriptorTable)
     let slot = Int(nextAlarmAvailable) % layout.queueSize
     try memory.writeUInt16(at: alarmLayout.availableRingAddress(slot), value: 0)
     nextAlarmAvailable &+= 1
     try memory.writeUInt16(at: alarmLayout.availableIndexAddress, value: nextAlarmAvailable)
-    return try device.processAlarm(layout: alarmLayout, memory: memory)
+    return try device.processAlarm(layout: alarmLayout, memory: overrideMemory ?? memory)
   }
 
   func response(_ count: Int) throws -> [UInt8] {
@@ -190,6 +218,80 @@ final class RTCTests: XCTestCase {
     XCTAssertEqual(le16(notification[8..<10]), 0)
     XCTAssertEqual(
       try harness.memory.readUInt32(at: harness.alarmLayout.usedRingAddress(0) + 4), 16)
+  }
+
+  func testInterruptedAlarmScatterRetriesTheSameHeldBuffer() throws {
+    let harness = try RTCHarness()
+    try harness.offer(request: rtcCommand(0x1004, length: 24) {
+      for index in 0..<8 { $0[8 + index] = UInt8(200 >> (index * 8)) }
+      $0[16] = 0
+      $0[18] = 1
+    }, responseCapacity: 8)
+    harness.backend.readings[0] = 250
+    XCTAssertTrue(harness.device.alarmFired(clockID: 0, generation: 1, backend: harness.backend))
+
+    let failing = FailOnceWriteMemory(memory: harness.memory, failingAddress: 0x6000)
+    XCTAssertThrowsError(try harness.offerAlarmBuffer(memory: failing))
+    XCTAssertTrue(harness.device.alarmBufferHeld)
+    XCTAssertTrue(harness.device.hasPendingAlarmNotification)
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.alarmLayout.usedIndexAddress), 0)
+
+    XCTAssertEqual(
+      try harness.device.processAlarm(layout: harness.alarmLayout, memory: failing), true)
+    XCTAssertFalse(harness.device.alarmBufferHeld)
+    XCTAssertFalse(harness.device.hasPendingAlarmNotification)
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.alarmLayout.usedIndexAddress), 1)
+    let notification = try harness.memory.readBytes(at: 0x6000, count: 16)
+    XCTAssertEqual(le16(notification[0..<2]), 0x2000)
+    XCTAssertNil(try harness.device.processAlarm(layout: harness.alarmLayout, memory: harness.memory))
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.alarmLayout.usedIndexAddress), 1)
+  }
+
+  func testInterruptedAlarmCompletionKeepsExpirationPendingUntilPublication() throws {
+    let harness = try RTCHarness()
+    try harness.offer(request: rtcCommand(0x1004, length: 24) {
+      for index in 0..<8 { $0[8 + index] = UInt8(200 >> (index * 8)) }
+      $0[16] = 0
+      $0[18] = 1
+    }, responseCapacity: 8)
+    XCTAssertNil(try harness.offerAlarmBuffer())
+    harness.backend.readings[0] = 250
+    XCTAssertTrue(harness.device.alarmFired(clockID: 0, generation: 1, backend: harness.backend))
+
+    let failing = FailOnceWriteMemory(
+      memory: harness.memory, failingAddress: harness.alarmLayout.usedRingAddress(0))
+    XCTAssertThrowsError(
+      try harness.device.processAlarm(layout: harness.alarmLayout, memory: failing))
+    XCTAssertTrue(harness.device.alarmBufferHeld)
+    XCTAssertTrue(harness.device.hasPendingAlarmNotification)
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.alarmLayout.usedIndexAddress), 0)
+
+    XCTAssertEqual(
+      try harness.device.processAlarm(layout: harness.alarmLayout, memory: failing), true)
+    XCTAssertFalse(harness.device.alarmBufferHeld)
+    XCTAssertFalse(harness.device.hasPendingAlarmNotification)
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.alarmLayout.usedIndexAddress), 1)
+  }
+
+  func testInterruptedRequestCompletionRetriesCachedResponseWithoutRecommit() throws {
+    let harness = try RTCHarness()
+    let failing = FailOnceWriteMemory(
+      memory: harness.memory, failingAddress: harness.layout.usedRingAddress(0))
+    XCTAssertThrowsError(
+      try harness.offer(request: rtcCommand(0x1004, length: 24) {
+        for index in 0..<8 { $0[8 + index] = UInt8(200 >> (index * 8)) }
+        $0[16] = 0
+        $0[18] = 1
+      }, responseCapacity: 8, memory: failing))
+    XCTAssertEqual(harness.backend.alarms.count, 1)
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.layout.usedIndexAddress), 0)
+
+    XCTAssertEqual(
+      try harness.device.processRequest(
+        layout: harness.layout, memory: failing, backend: harness.backend), true)
+    XCTAssertEqual(harness.backend.alarms.count, 1)
+    XCTAssertEqual(try harness.response(8)[0], VirtioRTCStatus.ok.rawValue)
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.layout.usedIndexAddress), 1)
   }
 
   func testReplacementDisableAndResetCancelStaleAlarmGenerations() throws {

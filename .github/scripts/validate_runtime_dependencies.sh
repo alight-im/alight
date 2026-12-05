@@ -35,19 +35,25 @@ validate_linux() {
         exit 1
     fi
 
-    dynamic=$(LC_ALL=C "$readelf_tool" -d "$file" 2>&1) || {
+    # Inspection output is redirected rather than captured through a command
+    # substitution: with a redirection the inspected tool is a direct child
+    # whose exit status is exact, while a substitution interposes a subshell
+    # whose own death can masquerade as the tool having failed.
+    dynamic=$(mktemp "${TMPDIR:-/tmp}/tarwin-runtime-inspection.XXXXXX")
+    trap 'rm -f "$dynamic"' EXIT
+    if ! LC_ALL=C "$readelf_tool" -d "$file" >"$dynamic" 2>&1; then
         echo "$file: could not inspect ELF dynamic dependencies" >&2
-        printf '%s\n' "$dynamic" >&2
+        cat "$dynamic" >&2
         exit 1
-    }
-    dependencies=$(printf '%s\n' "$dynamic" | awk '
+    fi
+    dependencies=$(awk '
         /\(NEEDED\)/ {
             line = $0
             if (match(line, /\[[^]]+\]/)) {
                 print substr(line, RSTART + 1, RLENGTH - 2)
             }
         }
-    ')
+    ' "$dynamic")
 
     bad_dependencies=
     bad_paths=
@@ -86,19 +92,22 @@ validate_macos() {
         exit 1
     fi
 
-    listing=$(LC_ALL=C otool -L "$file" 2>&1) || {
+    # Same redirection rather than substitution as the Linux inspection above.
+    listing=$(mktemp "${TMPDIR:-/tmp}/tarwin-macho-inspection.XXXXXX")
+    trap 'rm -f "$listing"' EXIT
+    if ! LC_ALL=C otool -L "$file" >"$listing" 2>&1; then
         echo "$file: could not inspect Mach-O dynamic dependencies" >&2
-        printf '%s\n' "$listing" >&2
+        cat "$listing" >&2
         exit 1
-    }
-    dependencies=$(printf '%s\n' "$listing" | awk '
+    fi
+    dependencies=$(awk '
         NR > 1 && $0 ~ /^[[:space:]]/ {
             line = $0
             sub(/^[[:space:]]+/, "", line)
             sub(/[[:space:]]+\([^)]*\).*$/, "", line)
             if (line != "") print line
         }
-    ')
+    ' "$listing")
 
     bad_dependencies=
     while IFS= read -r dependency; do

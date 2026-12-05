@@ -2,7 +2,8 @@
 # Execute rv64 control-flow integrity (Zicfilp landing pads, Zicfiss shadow
 # stacks) on a hart that implements them: the real kernel entry, the
 # observation of what is in force, both kinds of violation, shadow-stack
-# pages under Sv48 and the context switch. See Boot.S and Firmware.S.
+# pages under Sv48 and the context switch, including exact live vector
+# state across 2,048 real hardware switches. See Boot.S and Firmware.S.
 #
 # QEMU has these extensions from 9.2. RV64_QEMU names the emulator to use
 # (default: qemu-system-riscv64 on PATH); one without them cannot run any of
@@ -13,7 +14,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
-cpu=rv64,v=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
+cpu=rv64,v=on,vlen=128,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
   echo "rv64 control-flow integrity: NOT RUN, no $qemu"
@@ -29,7 +30,7 @@ if kill -0 "$probe" 2>/dev/null; then
   wait "$probe" 2>/dev/null || true
 else
   wait "$probe" 2>/dev/null || true
-  echo "rv64 control-flow integrity: NOT RUN, $("$qemu" --version | head -n 1) has no Zicfilp and Zicfiss; set RV64_QEMU to one that does (9.2 or later)"
+  echo "rv64 control-flow integrity: NOT RUN, $("$qemu" --version | head -n 1) lacks VLEN=128 vectors, Zicfilp or Zicfiss; set RV64_QEMU to one that has them (9.2 or later)"
   exit 0
 fi
 
@@ -69,4 +70,4 @@ if [ "$status" -ne 0 ]; then
 fi
 grep -Fx 'RV64-CONTROL-FLOW-INTEGRITY' "$out/qemu.log" >/dev/null
 
-echo "rv64 control-flow integrity: firmware request, landing pads, shadow stacks, shadow pages and the checked context switch passed"
+echo "rv64 control-flow integrity: firmware request, landing pads, shadow stacks, shadow pages, exact floating-point/vector copies and vector state across the checked context switch passed"

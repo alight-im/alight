@@ -39,6 +39,7 @@ import Testing
   #expect(s.elr == code+16 && s.sp == top && s.tpidr == tcb && s.spsr == 0)
   #expect(s.fpcr == 0 && s.fpsr == 0 && s.gpr[0] == 7)
   #expect(s.userGCSPointer == shadow.upperBound - 8)
+  #expect(s.userPermissionOverlay == ArmPermissionOverlay.userInitialRegister)
   for i in 1..<31 { #expect(s.gpr[i] == 0) }
   for i in 0..<64 { #expect(s.vectorHalves[i] == 0) }
 
@@ -59,6 +60,9 @@ import Testing
   #expect(frameBase.load(fromByteOffset: ArmTrapLayout.fpcr, as: UInt64.self) == 0)
   #expect(frameBase.load(fromByteOffset: ArmTrapLayout.fpsr, as: UInt64.self) == 0)
   #expect(frameBase.load(fromByteOffset: ArmTrapLayout.userGCSPointer, as: UInt64.self) == shadow.upperBound - 8)
+  #expect(
+    frameBase.load(fromByteOffset: ArmTrapLayout.userPermissionOverlay, as: UInt64.self)
+      == ArmPermissionOverlay.userInitialRegister)
   #expect(frameBase.load(fromByteOffset: ArmTrapLayout.vectors, as: UInt64.self) == 0)
   let short = UnsafeMutableRawBufferPointer(
     start: frameBase, count: ArmTrapLayout.size - 1)

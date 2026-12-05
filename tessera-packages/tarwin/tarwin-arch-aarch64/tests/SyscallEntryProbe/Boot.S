@@ -104,7 +104,22 @@ _start:
     adr x10, exception_stack_top
     str x10, [x9, #TARWIN_PERCPU_EXCEPTION_TOP]
     str xzr, [x9, #TARWIN_PERCPU_EXCEPTION_NESTING]
-    str xzr, [x9, #TARWIN_PERCPU_USER_GCS]
+    /* Publish the user-state gate only with exact feature evidence; without
+     * it even reading POR_EL0 is undefined. QEMU 11.4 does not implement
+     * FEAT_S1POE, so the probe carries one word below the initial user stack
+     * pointer telling user code whether to exercise the register. Newer QEMU
+     * runs the full evidence; older QEMU still checks the syscall boundary.
+     */
+    mrs x10, s3_0_c0_c7_3          /* ID_AA64MMFR3_EL1 */
+    ubfx x10, x10, #16, #4
+    mov x11, xzr
+    cmp x10, #1
+    b.ne 3f
+    mov x11, #1
+    mov x10, #(1 << TARWIN_PERCPU_POE_USER)
+    str x10, [x9, #TARWIN_PERCPU_USER_GCS]
+3:  adr x10, user_stack_top
+    str x11, [x10, #-16]
     str xzr, [x9, #TARWIN_PERCPU_MTE]
     str xzr, [x9, #TARWIN_PERCPU_SPECULATION]
     msr tpidr_el1, x9
@@ -150,6 +165,8 @@ _start:
     str x10, [x9, #TARWIN_FRAME_FPCR]
     mov x10, #PROBE_FPSR_VALUE
     str x10, [x9, #TARWIN_FRAME_FPSR]
+    mov x10, #7                    /* initial POR_EL0: index zero unrestricted */
+    str x10, [x9, #TARWIN_FRAME_USER_POR]
 
     mov x0, x9
     adr x1, thread_kernel_stack_top
@@ -196,6 +213,20 @@ user_main:
     cmp x10, x9
     b.ne user_fail
 .endr
+
+    /* First entry must have loaded POR_EL0. Replace it at EL0 so the first
+     * svc proves capture of a thread-written value rather than the initial
+     * frame constant.
+     */
+    ldr x9, [sp, #-16]
+    cmp x9, #1
+    b.ne 3f
+    mrs x9, s3_3_c10_c2_4          /* POR_EL0 */
+    cmp x9, #7
+    b.ne user_fail
+    mov x9, #0x175
+    msr s3_3_c10_c2_4, x9          /* POR_EL0 */
+3:
 
     /* Distinct evidence in every scalar register the call itself does not
      * use.  x9...x30 are live at the svc instruction and must return intact. */
@@ -298,6 +329,13 @@ user_main:
     b.ne user_fail
     cmp x30, #0x21e
     b.ne user_fail
+    ldr x0, [sp, #-16]
+    cmp x0, #1
+    b.ne 3f
+    mrs x0, s3_3_c10_c2_4          /* POR_EL0 survived exception return */
+    cmp x0, #0x175
+    b.ne user_fail
+3:
 
     /* The four-register result contract of Tarwin's system-call boundary:
      * status, detail and both value words return in x0...x3.  Distinct
@@ -384,6 +422,14 @@ user_main:
     cmp x1, x0
     b.ne user_fail
 .endr
+
+    ldr x8, [sp, #-16]
+    cmp x8, #1
+    b.ne 3f
+    mrs x8, s3_3_c10_c2_4          /* and survived a second exception return */
+    cmp x8, #0x175
+    b.ne user_fail
+3:
 
     /* Nonzero-immediate evidence: the dispatcher answers the nonzero
      * immediate with its witness constant instead of folding.
@@ -488,7 +534,14 @@ validate_vectors:
     ldr x14, [x0, #TARWIN_FRAME_FPSR]
     cmp x14, #PROBE_FPSR_VALUE
     b.ne fail_dispatch
-
+    adr x15, user_stack_top
+    ldr x15, [x15, #-16]
+    cmp x15, #1
+    b.ne 4f
+    ldr x14, [x0, #TARWIN_FRAME_USER_POR]
+    cmp x14, #0x175
+    b.ne fail_dispatch
+4:
     ubfx x13, x12, #0, #16        /* svc immediate */
     cbnz x13, dispatch_nonzero_immediate
     ldr x14, [x0, #64]            /* user x8: the call selector */

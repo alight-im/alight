@@ -40,4 +40,11 @@ import Testing
   #expect(ArmPermissionOverlay.translationControlHasOverlay(enabled))
   #expect(enabled & ~ArmPermissionOverlay.translationControlEnable == current)
   #expect(!ArmPermissionOverlay.translationControlHasOverlay(current))
+  let userEnabled = ArmPermissionOverlay.translationControlEnablingUserOverlay(current)
+  #expect(ArmPermissionOverlay.translationControlHasUserOverlay(userEnabled))
+  #expect(userEnabled & ~ArmPermissionOverlay.userTranslationControlEnable == current)
+  #expect(!ArmPermissionOverlay.translationControlHasUserOverlay(current))
+  #expect(ArmPermissionOverlay.userInitialRegister == ArmPermissionOverlay.unrestrictedPermission)
+  #expect(ArmPermissionOverlay.permission(in: ArmPermissionOverlay.userInitialRegister, index: 0) == 7)
+  #expect(ArmPermissionOverlay.permission(in: ArmPermissionOverlay.userInitialRegister, index: 1) == 0)
 }

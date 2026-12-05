@@ -9,6 +9,11 @@ public struct ArmInitialState {
   public let fpcr: UInt64 = 0, fpsr: UInt64 = 0, spsr: UInt64 = 0
   public let elr: UInt64, sp: UInt64, tpidr: UInt64
   public let userGCSPointer: UInt64
+  /// Initial POR_EL0: overlay index zero, the index of every ordinary leaf,
+  /// is unrestricted; unused indices start closed. Without FEAT_S1POE the
+  /// frame field is inert, but keeping one deterministic value means first
+  /// user state does not depend on the optional hardware probe.
+  public let userPermissionOverlay = ArmPermissionOverlay.userInitialRegister
 
   /// Supply the verified process entry/RX, the installed bootstrap channel
   /// name (not its address), initialized TCB and committed stack from the
@@ -73,6 +78,9 @@ public struct ArmInitialState {
     unsafe base.storeBytes(of: fpsr, toByteOffset: ArmTrapLayout.fpsr, as: UInt64.self)
     unsafe base.storeBytes(
       of: userGCSPointer, toByteOffset: ArmTrapLayout.userGCSPointer, as: UInt64.self)
+    unsafe base.storeBytes(
+      of: userPermissionOverlay, toByteOffset: ArmTrapLayout.userPermissionOverlay,
+      as: UInt64.self)
     for index in 0..<64 {
       unsafe base.storeBytes(
         of: vectorHalves[index], toByteOffset: ArmTrapLayout.vectors + index * 8,
