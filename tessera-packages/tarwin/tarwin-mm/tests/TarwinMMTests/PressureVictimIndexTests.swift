@@ -121,6 +121,33 @@ private func expectVictim(
 }
 
 
+@Test func pressureVictimIndexReadsAndRemovesTheLargestCandidateOfOneBand() {
+  var storage = [PressureVictimSlot](repeating: PressureVictimSlot(), count: 8)
+  storage.withUnsafeMutableBufferPointer { slots in
+    var index = PressureVictimIndex(slots: slots)
+    #expect(index.insert(koid: 10, band: 0, bytes: 650) != nil)
+    #expect(index.insert(koid: 11, band: 0, bytes: 100) != nil)
+    #expect(index.insert(koid: 30, band: 4, bytes: 900) != nil)
+    #expect(index.insert(koid: 20, band: 4, bytes: 900) != nil)
+    #expect(index.insert(koid: 31, band: 4, bytes: 100) != nil)
+
+    // Inside one band the tree's right spine is largest footprint, with the
+    // lowest koid winning an exact footprint tie. Another band's occupants
+    // are neither reported nor consumed.
+    #expect(index.largest(in: 0)?.koid == 10)
+    #expect(index.largest(in: 4)?.koid == 20)
+    #expect(index.largest(in: 1) == nil)
+    #expect(index.largest(in: 6) == nil)
+    #expect(index.removeLargest(in: 4)?.koid == 20)
+    #expect(index.largest(in: 4)?.koid == 30)
+    #expect(index.largest(in: 0)?.koid == 10)
+    #expect(index.removeLargest(in: 1) == nil)
+    #expect(index.liveCount() == 4)
+    #expect(index.victim()?.koid == 10)
+  }
+}
+
+
 @Test func pressureCompositionSignalsLimitsAndJetsamsExactly() {
   var storage = [PressureVictimSlot](repeating: PressureVictimSlot(), count: 8)
   storage.withUnsafeMutableBufferPointer { slots in

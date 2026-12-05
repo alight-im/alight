@@ -761,21 +761,63 @@ public struct PressureVictimIndex: ~Copyable {
     PressureCandidate(koid: slots[slot].koid, band: slots[slot].band, bytes: slots[slot].bytes)
   }
 
+  private func rightmost(in band: UInt8, probes: inout Int) -> Int? {
+    var node = root(band)
+    guard node >= 0 else { return nil }
+    while node >= 0 {
+      probes += 1
+      if slots[node].treeRight < 0 { break }
+      node = slots[node].treeRight
+    }
+    return node
+  }
+
   private func victimSlot(probes: inout Int) -> Int? {
     var band: UInt8 = 0
     while band < 6 {
-      var node = root(band)
-      if node >= 0 {
-        while node >= 0 {
-          probes += 1
-          if slots[node].treeRight < 0 { break }
-          node = slots[node].treeRight
-        }
-        return node
-      }
+      if let node = rightmost(in: band, probes: &probes) { return node }
       band += 1
     }
     return nil
+  }
+
+  /// The largest-footprint candidate of one band, lowest koid on an exact
+  /// footprint tie. The fixed six-band lookup is how footprint-limit policy
+  /// proves whether any member of a band crosses the limit without scanning
+  /// the process population.
+  public borrowing func largest(in band: UInt8) -> PressureCandidate? {
+    guard band < 6 else { return nil }
+    var probes = 0
+    guard let slot = rightmost(in: band, probes: &probes) else { return nil }
+    return candidate(slot)
+  }
+
+  /// Remove the largest-footprint candidate of one band in one serialized
+  /// policy operation. Unlike `removeVictim`, which is jetsam's whole-system
+  /// priority choice, this is exact band membership maintenance for the
+  /// footprint limit: a lower band's small processes must not be consumed
+  /// when the process over the limit is in a later band.
+  @discardableResult
+  public mutating func removeLargest(in band: UInt8) -> PressureCandidate? {
+    lastMutationProbes = 0
+    guard band < 6 else { return nil }
+    var victimProbes = 0
+    guard let slot = rightmost(in: band, probes: &victimProbes) else { return nil }
+    let removed = candidate(slot)
+    var probes = victimProbes
+    removeTreeMembership(slot, probes: &probes)
+    unlinkHash(slot)
+    slots[slot].active = false
+    slots[slot].koid = 0
+    slots[slot].band = 0
+    slots[slot].bytes = 0
+    if slots[slot].generation != UInt64.max {
+      slots[slot].freeNext = freeHead
+      freeHead = slot
+    }
+    live -= 1
+    lastMutationProbes = probes
+    return removed
   }
 
   private func victimCandidate(probes: inout Int) -> PressureCandidate? {

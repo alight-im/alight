@@ -11,6 +11,11 @@ let package = Package(
   dependencies: [.package(path: "../kcore")],
   targets: [
     .target(name: "TarwinMM", dependencies: [.product(name: "KCore", package: "kcore")]),
-    .testTarget(name: "TarwinMMTests", dependencies: ["TarwinMM"], path: "tests/TarwinMMTests"),
+    // Host-only support for tests that must observe a memory fault in a
+    // child process; never linked into the kernel target.
+    .target(name: "TarwinMMTestSupport", path: "tests/TarwinMMTestSupport"),
+    .testTarget(
+      name: "TarwinMMTests", dependencies: ["TarwinMM", "TarwinMMTestSupport"],
+      path: "tests/TarwinMMTests"),
   ]
 )

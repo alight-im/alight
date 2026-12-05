@@ -1,0 +1,42 @@
+#!/bin/sh
+# Hosted Metal presentation validation on a Metal-capable Mac: the same
+# metal-present-check the QEMU debug guests relay to, run without a guest.
+# The guest-driver presentation encoder, TVMM's grant and sequence checks and
+# the MosaicMetal hosted backend execute against an actual Metal command
+# queue, and every pixel of both the surface and the compositor's offscreen
+# output is read back and compared. This is hosted development evidence on
+# the Mac's own GPU; it is not a booted guest, physical scanout or W4/W11
+# acceptance. Missing Metal is a failure, never a skip.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+nicecmd=$(command -v nice 2>/dev/null || true)
+if [ -z "$nicecmd" ]; then
+  echo "nice is required for shared build machines" >&2
+  exit 2
+fi
+if [ "$(uname -s)" != Darwin ]; then
+  echo "hosted Metal presentation validation requires macOS; not run on $(uname -s)" >&2
+  exit 2
+fi
+build=$(mktemp -d)
+trap 'rm -rf "$build"' EXIT
+trap 'exit 1' INT TERM
+"$nicecmd" -n 10 swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
+checker=$("$nicecmd" -n 10 swift build --package-path "$here/metal-integration" --scratch-path "$build" --show-bin-path)/metal-present-check
+log="$build/hosted.log"
+if ! "$checker" >"$build/out" 2>"$log"; then
+  cat "$log" >&2
+  echo "hosted Metal presentation check failed" >&2
+  exit 1
+fi
+# Both operations must report their pixel-exact pass on the guest surface and
+# the compositor output, in hosted mode rather than against a booted guest.
+grep -F 'Clear passed' "$log" >/dev/null
+grep -F 'Blit passed' "$log" >/dev/null
+grep -F 'Hosted, no booted guest' "$log" >/dev/null
+if grep -F 'NOT VERIFIED' "$log" >/dev/null; then
+  echo "hosted Metal presentation check reported NOT VERIFIED" >&2
+  exit 1
+fi
+cat "$log"
+echo "hosted Metal presentation check: clear and blit pixel-exact on surface and compositor output"

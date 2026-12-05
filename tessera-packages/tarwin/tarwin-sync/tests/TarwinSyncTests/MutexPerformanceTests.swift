@@ -22,7 +22,7 @@ final class MutexPerformanceTests: XCTestCase {
       state.deinitialize(count: 1)
       state.deallocate()
     }
-    guard let mutex = KernelMutex(waiters: waiters, state: state) else {
+    guard var mutex = KernelMutex(waiters: waiters, state: state) else {
       return XCTFail("mutex setup")
     }
 
@@ -40,22 +40,26 @@ final class MutexPerformanceTests: XCTestCase {
     }
 
     var failed = false
-    measure {
-      for round in 0..<512 {
-        let old = owner
-        var next: UInt64 = 0
-        guard case .handedOff(let handoff) = mutex.unlock(thread: old)
-        else {
-          failed = true
-          continue
-        }
-        next = handoff.thread
-        owner = next
-        guard case .queued = mutex.lock(
-          thread: old, context: UInt64(10_000 + round), precedence: precedence(old), ownerRunning: false)
-        else {
-          failed = true
-          continue
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable mutex rather than the mutex itself.
+    withUnsafeMutablePointer(to: &mutex) { mutexPointer in
+      measure {
+        for round in 0..<512 {
+          let old = owner
+          var next: UInt64 = 0
+          guard case .handedOff(let handoff) = mutexPointer.pointee.unlock(thread: old)
+          else {
+            failed = true
+            continue
+          }
+          next = handoff.thread
+          owner = next
+          guard case .queued = mutexPointer.pointee.lock(
+            thread: old, context: UInt64(10_000 + round), precedence: precedence(old), ownerRunning: false)
+          else {
+            failed = true
+            continue
+          }
         }
       }
     }

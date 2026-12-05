@@ -195,16 +195,33 @@ for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-
 done
 swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
 
+# Conformance guest scripts boot one machine for every ISA this host's
+# emulators cover. Missing harness tools are machine-local absence, never a
+# failed kernel assertion.
+run_guest_script() {
+    script=$1
+    if [ -z "$guest_archs" ] || ! have timeout || ! have nice; then
+        echo "$script: not run on this host (no QEMU system emulator, timeout or nice is on PATH)" >&2
+        return 0
+    fi
+    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$script" )
+}
+
 # Boot TarwinBoot's measured slot-selection and fallback behavior in the
 # three-ISA conformance guest. This is a real boot of the guest image under
-# QEMU; it is not a claim that a production kernel image boots yet. The guest
-# plan's TARWIN_GUEST_ARCHS limits the run to the machines this host's
-# emulators cover; with none there is no machine to boot on at all.
-if [ -n "$guest_archs" ] && have timeout && have nice; then
-    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$root/conformance/check-boot-guest.sh" )
-else
-    echo "conformance/check-boot-guest.sh: not run on this host (no QEMU system emulator is on PATH)" >&2
-fi
+# QEMU; it is not a claim that a production kernel image boots yet.
+run_guest_script "$root/conformance/check-boot-guest.sh"
+
+# Core kernel conformance execution: the Objects/IPC and finite Scheduling and
+# Time cases boot on the guest machines and drive the production kernel
+# packages on their virtual CPUs. Their serial captures are scored by the
+# conformance adapter's transcript parser and the controller's own checkers.
+# This is QEMU development evidence beside the freestanding probes above, not
+# signed production-boot or physical-reference acceptance evidence. The
+# machine-clock preemption bound remains its own diagnostic because it needs
+# QEMU's instruction-counting configuration.
+run_guest_script "$root/conformance/check-objects-ipc-guest.sh"
+run_guest_script "$root/conformance/check-scheduling-guest.sh"
 
 # Boot-chain integration: run the whole section 6 validation matrix on one
 # tree snapshot. Composition is host artifact evidence for every accepted
@@ -295,6 +312,11 @@ if [ "$(uname -s)" = Darwin ]; then
         --scratch-path "$out/host-kernel-ports"
     swift test --package-path "$root/tarwin-arch-hosted/conformance" \
         --scratch-path "$out/hosted-conformance"
+    # Hosted Metal presentation validation: the guest-driver presentation
+    # encoder, TVMM and MosaicMetal run against this Mac's actual Metal queue
+    # with every pixel read back. Hosted development evidence, not a booted
+    # guest or physical scanout.
+    run_script "$root/conformance/check-metal-host.sh"
 else
     echo "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)" >&2
 fi

@@ -61,14 +61,23 @@ public protocol DeviceDataPathMachine {
   mutating func signalStreamGap(group: UInt64) -> Bool
   /// The device of a display, audio or input stream service will not serve
   /// it again: complete what its clients wait for as removed, close the
-  /// service object and detach its path. There is deliberately no default:
-  /// a machine that attaches no stream services may write an empty body, but
-  /// a terminal completion is never dropped accidentally.
+  /// service object and detach its path. A machine that attaches one of these
+  /// paths implements it itself; the source-compatible default below is only
+  /// for machines that never attach a stream service.
   mutating func streamEnded(_ name: UInt64, kind: DeviceDataPathKind)
   /// A `TARWIN-D0002` or `TARWIN-D0003` diagnostic (Tarwin §35).
   mutating func report(_ diagnostic: DeviceDiagnostic)
   /// The data paths of `group` are moving again under the lease of `epoch`.
   mutating func resumed(group: UInt64, epoch: UInt64, report: DeviceRestartReport)
+}
+
+extension DeviceDataPathMachine {
+  /// A block/network-only machine has no stream service object to close.
+  /// This empty default exists only to keep those machines source-compatible;
+  /// it is not an implementation for a machine that attaches display, audio
+  /// or input paths. Such a machine implements the requirement itself and owns
+  /// the terminal completion explicitly.
+  public mutating func streamEnded(_ name: UInt64, kind: DeviceDataPathKind) {}
 }
 
 /// Transparent driver restart carried to the block layer's and the network
