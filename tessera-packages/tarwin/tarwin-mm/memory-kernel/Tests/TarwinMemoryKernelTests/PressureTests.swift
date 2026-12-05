@@ -2,6 +2,7 @@ import Foundation
 import KCore
 import TarwinCallKernel
 import TarwinMM
+import TarwinMMReclaim
 import XCTest
 
 @testable import TarwinMemoryKernel
@@ -383,6 +384,57 @@ final class PressureTests: XCTestCase {
     XCTAssertTrue(drained.aged)
     XCTAssertFalse(drained.maintenancePending)
     XCTAssertEqual(client.read(object, offset: 0, count: 1), [0x5150])
+  }
+
+  func testAnAgingEpochCompactsABoundedBatchOfColdBlocks() {
+    let host = Host(
+      objects: 2, pages: 40, pagesPerObject: 40, compressedSlots: 64)
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    var client = Client(host)
+    // Thirty-three cold owners cross the fixed 32-block recompression quantum:
+    // the aging step must not hold the memory lock through the whole backlog,
+    // and the next pressure step must continue it without another aging epoch.
+    let object = client.create(pages: 33).first
+    for page in 0..<33 {
+      XCTAssertEqual(
+        client.write(object, offset: UInt64(page) * Host.pageSize, [UInt64(page) + 1]), 0)
+    }
+    for _ in 0..<33 {
+      XCTAssertEqual(pressure.step().pressure.work, .reclaimed(.compress))
+    }
+
+    pressure.value.kickAgingEpoch()
+    let maintenance = pressure.step()
+    XCTAssertTrue(maintenance.aged)
+    XCTAssertEqual(maintenance.compaction, .recompressed)
+    XCTAssertEqual(maintenance.compactionReport?.attempted, 32)
+    XCTAssertEqual(maintenance.compactionReport?.recompressed, 32)
+    XCTAssertEqual(maintenance.compactionReport?.failed, 0)
+    XCTAssertEqual(maintenance.compactionReport?.exhaustedCandidates, false)
+    XCTAssertTrue(maintenance.compactionWorkRemains)
+    XCTAssertFalse(maintenance.rests)
+
+    let continuation = pressure.step()
+    XCTAssertFalse(continuation.aged)
+    XCTAssertEqual(continuation.compaction, .recompressed)
+    XCTAssertEqual(continuation.compactionReport?.attempted, 1)
+    XCTAssertEqual(continuation.compactionReport?.recompressed, 1)
+    XCTAssertEqual(continuation.compactionReport?.failed, 0)
+    XCTAssertEqual(continuation.compactionReport?.exhaustedCandidates, true)
+    XCTAssertFalse(continuation.compactionWorkRemains)
+
+    // Every compressed owner was converted before the next aging epoch, so
+    // that epoch finds maintenance idle rather than continuing the former
+    // one-block-at-a-time backlog.
+    pressure.value.kickAgingEpoch()
+    let next = pressure.step()
+    XCTAssertTrue(next.aged)
+    XCTAssertEqual(next.compaction, .noCandidate)
+    XCTAssertEqual(next.compactionReport?.attempted, 0)
+    for page in 0..<33 {
+      XCTAssertEqual(
+        client.read(object, offset: UInt64(page) * Host.pageSize, count: 1), [UInt64(page) + 1])
+    }
   }
 
   // MARK: Waiting allocations (section 14.5)

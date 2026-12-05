@@ -986,7 +986,11 @@ if have_swiftq; then
     # machines — against simulated device surfaces. These are portable host
     # component tests of the same driver binaries the QEMU boots and the
     # device-restart guest evidence above load; guest boot evidence never
-    # substitutes for each driver's own unit evidence. drivers/rtc and
+    # substitutes for each driver's own unit evidence. The virtio and tvgpu
+    # paravirtual drivers stand in this portable loop as well: tvgpu's
+    # MosaicMetal cases are behind canImport(Metal), so non-macOS hosts still
+    # exercise its portable guest-driver integration while macOS additionally
+    # reads back through the real queue. drivers/rtc and
     # drivers/usb are absent: their test graphs pull the NativeDriverKit and
     # LibTesseraTarwin packages, whose macOS v15 floor conflicts with the
     # train's macOS v26 products, so their suites cannot compile until those
@@ -1006,6 +1010,7 @@ if have_swiftq; then
         drivers/platform \
         drivers/ps2 \
         drivers/scmi \
+        drivers/tvgpu \
         drivers/ufs \
         drivers/usb-audio \
         drivers/usb-bluetooth \
@@ -1017,7 +1022,8 @@ if have_swiftq; then
         drivers/usb-storage \
         drivers/usb-typec \
         drivers/usb-video \
-        drivers/usb4
+        drivers/usb4 \
+        drivers/virtio
     do
         driver_scratch=$(echo "$driver_package" | tr / -)
         run_swiftq swift test --package-path "$root/$driver_package" \

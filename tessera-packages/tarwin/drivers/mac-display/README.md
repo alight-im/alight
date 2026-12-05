@@ -63,6 +63,67 @@ Producer and import receipts are still returned to the caller for completion
 on their authenticated lanes. This in-process transport does not replace H7's
 authenticated XPC/IOSurface transport across process boundaries.
 
+## Authenticated cross-process scanout transport
+
+`MacDisplayXPCPeer` carries the scanout boundary over one already accepted and
+authenticated XPC connection. H7/Tessera.app still owns service registration,
+peer authentication, connection handoff and restart policy. Supply the
+connection before activating it, construct the scanout or driver binding, and
+let that binding start it. Malformed dictionaries are dropped before touching
+output or GPU state.
+
+`MacDisplayXPCScanoutTransport` is the output-side `MacDisplayTransport`: mode,
+removal, timing and presentation callbacks become XPC messages, while incoming
+frame messages are offered only to the registered live output with the same
+identity. A frame for a missing output or a distinct rejected generation is
+acknowledged as discarded so GPU backing drains. A duplicate frame identity is
+dropped without a second acknowledgement because it cannot be distinguished
+from the frame already using that backing.
+
+`MacDisplayXPCGPUTransport` is the driver-side binding to `HostedMetalGPU`.
+Incoming modes configure its output, removals invalidate them, timing is
+forwarded to its handler, and presentation acknowledgements call
+`finishPresentation`. `offerCompletedFrame(output:)` collects one finished GPU
+copy, serializes its IOSurface as an XPC surface object and transmits it with
+the exact output/generation/serial identity. If that frame cannot be encoded
+it is discarded locally. XPC errors are forwarded through the peer's connection
+error handler; the driver binding also discards exactly its unacknowledged
+offered frames at the GPU, since a lost connection can never supply their
+scanout acknowledgements. When the GPU refuses a mode as stale or replayed, the
+driver returns a generation-seed message; the scanout binding advances the live
+or next replacement output beyond that seed and republishes the unchanged
+physical mode, so generation recovery does not depend on positional screen
+identity or process restart ordering.
+
+Messages are dictionaries with version `tw.display.version` = 1 and kind
+`tw.display.kind`. Integer fields are XPC uint64 values. Frame kind 1 carries
+`output`, `generation`, `serial` and `surface`; the surface must be nonplanar
+BGRA8 with four-byte elements and bounded scanout geometry. Presentation kind
+2 carries the same identity plus `result` (1 presented, 2 discarded) and, for
+presented, positive finite `time`. Mode kind 3 carries output, generation,
+width, height, scale and refresh. Removal kind 4 carries output and generation.
+Timing kind 5 carries output, generation, nonzero deadline and target, with
+target never before deadline. Generation-seed kind 6 carries output and seed.
+
+| Key | Meaning |
+|---|---|
+| `tw.display.version` | wire version, exactly 1 |
+| `tw.display.kind` | message kind above |
+| `tw.display.output` | nonzero output identity |
+| `tw.display.generation` | nonzero mode generation for frame-bearing kinds |
+| `tw.display.serial` | nonzero frame serial |
+| `tw.display.surface` | IOSurface XPC object |
+| `tw.display.result` | 1 presented, 2 discarded |
+| `tw.display.time` | positive finite presented time |
+| `tw.display.width` / `tw.display.height` | mode pixel extent |
+| `tw.display.scale` | positive finite backing scale |
+| `tw.display.refresh` | positive refresh rate in Hz |
+| `tw.display.deadline` / `tw.display.target` | nonzero host deadline and target presentation ticks |
+| `tw.display.seed` | driver-owned minimum initial generation |
+
+Unknown or malformed kinds, versions, values and surface objects are not valid
+messages.
+
 ## Physical screen lifecycle
 
 `MacDisplayScreenService` reconciles the host window server's `NSScreen`

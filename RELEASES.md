@@ -203,11 +203,17 @@ mirror boundary verdict, not a broken export: every other local dependency
 of theirs resolves inside the fully mirrored `tessera-packages` tree.
 
 The high-frequency workflow runs on pull requests, manual dispatches and two
-schedules, never on main pushes. Pull-request runs use the event base for
-incremental detection; pull-request artifacts are review evidence, not the
-binary distribution channel. The hourly schedule uses the checkpoint chain
-described above, so overlapping synthetic mirror commits are covered once in
-one range rather than once each. The weekly schedule and a full manual
+schedules, never on main pushes. A pull request validates its exact merge
+input: when the checkout is the merge commit GitHub created, detection diffs
+that commit against its first parent, the base-branch head GitHub merged
+into, so a base branch that advanced after the event cannot pull unrelated
+base changes into the range. A non-merge head checkout falls back to the
+event's recorded base. Pull-request artifacts are review evidence, not the
+binary distribution channel, and pull requests never become validation
+checkpoints because their merge commits are ephemeral rather than durable
+mirror history. The hourly schedule uses the checkpoint chain described
+above, so overlapping synthetic mirror commits are covered once in one
+range rather than once each. The weekly schedule and a full manual
 dispatch have no validation base, so detection treats every package as dirty.
 A successful full run therefore rebuilds every registered Linux product whose
 package closure is present on both architectures and refreshes the 30-day
@@ -259,16 +265,20 @@ package dependency fetches bytes outside the tagged export at build time and
 a computed local dependency path cannot be statically exported or checked
 against the mirror boundary, so either one refuses the plan before any
 builder starts. Registered Tarwin packages run their release validation
-suites on Linux and macOS before the build matrix starts. A validation
-filter names a whole test target or one suite type, never an individual
-method, so a release runs a complete suite rather than one convenient case,
-and planning resolves every registered filter against the tagged checkout's
-declared test targets and the suite types their sources declare: a filter
-naming no target or suite fails the plan before any matrix starts, so a
-renamed or phantom suite cannot be published past. A suite is evidence, not
-just a zero exit status: a filter that matches no test, a skipped test or a
-known issue each fail the validation, so release tooling is never published
-merely because it compiled.
+suites on Linux and macOS before the build matrix starts. Tarwin packaging
+registers its complete `TarwinPackagingTests` target rather than enumerating
+suites, so every publication, recovery-media, archive and metadata contract
+remains release evidence as the target grows, as does the large-object
+throughput benchmark. A validation filter names a whole test target or one
+suite type, never an individual method, so a release runs a complete target
+or suite rather than one convenient case, and planning resolves every
+registered filter against the tagged checkout's declared test targets and
+the suite types their sources declare: a filter naming no target or suite
+fails the plan before any matrix starts, so a renamed or phantom filter
+cannot be published past. Validation is evidence, not just a zero exit
+status: a filter that matches no test, a skipped test or a known issue each
+fail the validation, so release tooling is never published merely because it
+compiled.
 
 A release build never uses the workflow checkout's working tree or a
 pre-existing build directory. Every release product is built release-mode

@@ -1,7 +1,7 @@
 /// Byte-prefix translation for server catalogs stored beside a device catalog.
 internal enum CatalogKeySpace {
-  private static let localCatalogPrefix = (try? KeyEncoder.encode(.text("c"))) ?? []
-  private static let remoteCatalogPrefix = (try? KeyEncoder.encode(.text("sync-remote-catalog"))) ?? []
+  private static let localCatalogPrefix = KeyEncoder.encodeTextTuple(["c"])
+  private static let remoteCatalogPrefix = KeyEncoder.encodeTextTuple(["sync-remote-catalog"])
 
   static func remoteKey(_ key: [UInt8]) -> [UInt8] {
     guard key.starts(with: localCatalogPrefix) else { return key }

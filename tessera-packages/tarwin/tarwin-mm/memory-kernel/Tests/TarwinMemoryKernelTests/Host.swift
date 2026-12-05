@@ -305,7 +305,8 @@ final class Host: @unchecked Sendable {
   init(
     objects objectCount: Int = 8, pages: Int = 32, pagesPerObject: Int = 8, processes: Int = 4,
     shares: Int = 64, mappingsPerSpace: Int = 16, threads: Int = 8, userWords: Int = 2048,
-    tableFrames tableFrameCount: Int = 64, publishes: Bool = true
+    tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
+    compressedSlots compressedSlotCount: Int = 4
   ) {
     tableFrames = TableFrames(frames: tableFrameCount)
     self.publishes = publishes
@@ -370,7 +371,7 @@ final class Host: @unchecked Sendable {
       to: MemoryComposition(
         objects: objects, bindings: slab(MemoryComposition.Binding.self, objectCount * 2),
         internalObjects: slab(MemoryComposition.InternalObject.self, objectCount),
-        backingProviders: backingProviders()))
+        backingProviders: backingProviders(compressedSlots: compressedSlotCount)))
     let translationRecords = slab(AddressTranslationRecord.self, processes)
     translations = HostTranslations(
       format: PlainFormat(), frameBase: Host.frameBase, records: translationRecords,
@@ -404,12 +405,12 @@ final class Host: @unchecked Sendable {
 
   /// The compressed pool, swap ledger and scratch a fault resolves through:
   /// the production components over host memory.
-  private func backingProviders() -> MemoryBackingProviders {
+  private func backingProviders(compressedSlots compressedSlotCount: Int) -> MemoryBackingProviders {
     let page = Int(Host.pageSize)
     let swapPages = 4
     let poolBytes = slab(UInt8.self, page)
     poolBytes.initialize(repeating: 0)
-    let compressedSlots = slab(CompressedSlot.self, 4)
+    let compressedSlots = slab(CompressedSlot.self, compressedSlotCount)
     compressedSlots.initialize(repeating: CompressedSlot())
     let swapSlots = slab(SwapSlot.self, swapPages)
     swapSlots.initialize(repeating: SwapSlot())

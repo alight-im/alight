@@ -293,9 +293,13 @@ public struct RvProcessorFeatures {
     optionalFeatures = optional
     vectorLengthBytes = unsafe v[6]
 
-    // SBI 2.0: the spec-version return carries major in bits 30...24.
-    let sbiMajor = unsafe (v[4] >> 24) & 0x7f
-    sbi2 = sbiMajor >= 2
+    // SBI 2.0: the spec-version return carries minor in bits 23...0 and
+    // major in bits 30...24. Bit 31 and every bit above it are reserved zero;
+    // a nonzero reserved bit is malformed firmware evidence, not a large major
+    // version or a value admission may ignore.
+    let sbiVersion = unsafe v[4]
+    let sbiMajor = (sbiVersion >> 24) & 0x7f
+    sbi2 = sbiVersion <= 0x7fff_ffff && sbiMajor >= 2
   }
 }
 

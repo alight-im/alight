@@ -1452,3 +1452,174 @@ private func compositionDrive(
   }
   #expect(failure == .composition(.psciNotAdmitted) && doorbells == 0)
 }
+
+private func admitCompositionHSM(
+  into composition: inout EarlyBootComposition,
+  probeError: UInt64 = 0, probeValue: UInt64 = 1
+) -> EarlyBootCompositionFailure? {
+  if case .failure(let failure) = composition.admitRV64SBIHSM(invoke: { _, _, _ in
+    (error: probeError, value: probeValue)
+  }) { return failure }
+  return nil
+}
+
+private func admitCompositionRV64TreeInventory(
+  into composition: inout EarlyBootComposition,
+  scratch: CompositionDeviceTreeInventoryScratch,
+  memory: HostBytes? = nil
+) -> EarlyBootCompositionFailure? {
+  if case .failure(let failure) = composition.admitDeviceTreeProcessorInventory(
+    memory ?? compositionDeviceTreeMemory(), family: .rv64, into: scratch.storage)
+  { return failure }
+  return nil
+}
+
+private func publishRV64CompositionPopulation(
+  inventory: [FirmwareProcessor], composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  var states = [UInt8](repeating: 0, count: inventory.count)
+  var publication = blankCompositionPublication(inventory.count)
+  return inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      publication.withUnsafeMutableBufferPointer { output in
+        guard var controller = CPUStartupController(
+          family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
+          bootHardwareID: 0)
+        else {
+          return .processorPublication(.secondaryNotEntered(inventoryIndex: 0, hardwareID: 0))
+        }
+        let required = CPUStartupSecurityFeatureSet.required(for: .rv64)
+        while let request = controller.nextStartup() {
+          guard controller.securityFeaturesReady(request, features: required),
+            controller.enterKernel(request)
+          else {
+            return .processorPublication(.secondaryNotEntered(
+              inventoryIndex: request.inventoryIndex, hardwareID: request.hardwareID))
+          }
+        }
+        if case .failure(let failure) = composition.publishProcessorPopulation(
+          controller: controller, into: output)
+        { return failure }
+        return nil
+      }
+    }
+  }
+}
+
+@Test func hsmAdmissionRequiresTheHandoffAndIsOneShot() throws {
+  var composition = EarlyBootComposition()
+  #expect(admitCompositionHSM(into: &composition) == .ordering(.handoffNotAdmitted))
+
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(composition.rv64SBIHSMAdmitted == false)
+  try #require(admitCompositionHSM(into: &composition) == nil)
+  #expect(composition.rv64SBIHSMAdmitted)
+  #expect(admitCompositionHSM(into: &composition) == .sbiHSMAlreadyAdmitted)
+}
+
+@Test func hsmProbeAbsenceSurfacesExactlyAndConsumesNothing() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionHSM(into: &composition, probeValue: 0)
+      == .sbiHSMProbe(.hsmExtensionAbsent))
+  #expect(composition.rv64SBIHSMAdmitted == false)
+  // The probe is read-only, so a machine-visible absence consumes no
+  // admission: a later probe answer can still be admitted.
+  try #require(admitCompositionHSM(into: &composition) == nil)
+  #expect(composition.rv64SBIHSMAdmitted)
+}
+
+@Test func hsmProbeRefusalSurfacesExactlyAndConsumesNothing() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionHSM(into: &composition, probeError: UInt64(bitPattern: -2))
+      == .sbiHSMProbe(.probeRefusal(.notSupported)))
+  #expect(composition.rv64SBIHSMAdmitted == false)
+  try #require(admitCompositionHSM(into: &composition) == nil)
+}
+
+@Test func rv64PublicationWithoutTheHSMProbeIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+  #expect(
+    publishRV64CompositionPopulation(
+      inventory: compositionDeviceTreeInventory(), composition: &composition)
+      == .sbiHSMNotAdmitted)
+}
+
+@Test func rv64PublicationReachesTheEstablishedPopulation() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionHSM(into: &composition) == nil)
+  let failure = publishRV64CompositionPopulation(
+    inventory: compositionDeviceTreeInventory(), composition: &composition)
+  #expect(failure == nil && composition.publishedProcessorCount == 2)
+}
+
+@Test func rv64DriveWithoutTheHSMProbeNeverReachesTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var doorbells = 0
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  compositionDeviceTreeInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
+        bootHardwareID: 0)
+      else { return }
+      if case .failure(let exact) = compositionDrive(
+        &composition, controller: &controller,
+        securityEvidence: CPUStartupSecurityFeatureSet.required(for: .rv64),
+        issued: { _ in doorbells += 1 })
+      { failure = exact }
+    }
+  }
+  #expect(failure == .composition(.sbiHSMNotAdmitted) && doorbells == 0)
+}
+
+@Test func rv64DriveReachesTheMachineOnceTheProbeIsAdmitted() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionHSM(into: &composition) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var doorbells: [UInt64] = []
+  var report: SecondaryCPUStartupDriveReport?
+  compositionDeviceTreeInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .rv64, transport: .sbiHartStart, processors: processors, states: state,
+        bootHardwareID: 0)
+      else { return }
+      if case .success(let exact) = compositionDrive(
+        &composition, controller: &controller,
+        securityEvidence: CPUStartupSecurityFeatureSet.required(for: .rv64),
+        issued: { doorbells.append($0) })
+      { report = exact }
+    }
+  }
+  #expect(doorbells == [1] && report?.enteredSecondaryCount == 1)
+}

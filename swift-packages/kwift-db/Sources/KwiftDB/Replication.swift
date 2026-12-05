@@ -368,7 +368,7 @@ public actor ReplicationLog {
   }
 
   private static func stateKey(_ name: String) -> [UInt8] {
-    (try? KeyEncoder.encodeTuple([.text("r"), .text(name)])) ?? []
+    KeyEncoder.encodeTextTuple(["r", name])
   }
 
   private static func entryKey(_ index: Number) throws -> [UInt8] {

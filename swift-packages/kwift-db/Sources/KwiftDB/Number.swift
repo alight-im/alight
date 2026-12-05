@@ -79,17 +79,22 @@ public struct Number: Sendable, Hashable, Comparable, CustomStringConvertible {
 
   /// Creates an exact number from a signed 64-bit integer.
   ///
-  /// This convenience initializer only formats the integer as decimal text;
-  /// it does not convert the value to `Double`.
+  /// The integer's magnitude is normalized directly: trailing zeroes move
+  /// into the scale, exactly as parsing the same decimal text normalizes
+  /// them. No binary floating-point conversion occurs.
   ///
   /// - Parameter value: The integer to represent.
   public init(_ value: Int64) {
-    let text = String(value)
-    if let parsed = try? Number(text) {
-      self = parsed
-    } else {
-      self = Number.zero
+    guard value != 0 else {
+      self = .zero
+      return
     }
+    // `magnitude` is exact even for Int64.min, whose negation overflows.
+    let sourceDigits = Array(String(value.magnitude).utf8)
+    let trailingZeros = sourceDigits.reversed().prefix(while: { $0 == 48 }).count
+    sign = value < 0 ? -1 : 1
+    digits = Array(sourceDigits.dropLast(trailingZeros))
+    scale = DecimalExponent.zero.adding(trailingZeros)
   }
 
   /// The numeric value zero. Positive and negative textual zero parse to this

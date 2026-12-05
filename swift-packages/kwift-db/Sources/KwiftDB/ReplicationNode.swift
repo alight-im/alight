@@ -603,7 +603,7 @@ public actor ReplicationNode {
   }
 
   private static func appliedKey() -> [UInt8] {
-    (try? KeyEncoder.encodeTuple([.text("r"), .text("applied")])) ?? []
+    KeyEncoder.encodeTextTuple(["r", "applied"])
   }
 
   private static func incremented(_ number: Number) throws -> Number {

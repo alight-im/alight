@@ -1,6 +1,7 @@
 import KCore
 import Synchronization
 import TarwinMM
+import TarwinMMReclaim
 import TarwinSync
 
 /// What the memory-pressure thread needs of the machine beyond what the
@@ -88,6 +89,10 @@ public struct KernelMemoryPressureState: ~Copyable {
   var events: JetsamEventLedger
   var tickets = ReclamationTickets()
   var limitHead = -1
+  /// Whether the latest owner-aware recompression quantum spent its budget
+  /// without exhausting cold LZ4 owners. Only the pressure thread, under its
+  /// turn, consumes or publishes this continuation state.
+  var compactionWorkPending = false
 
   /// `victimSlots` holds one slot for each process record handed to
   /// `KernelMemoryPressure`; `events` is the jetsam evidence kept until its
@@ -115,8 +120,16 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   /// Whether this step consumed one aging epoch notice and advanced the
   /// compressed-memory coldness clock (section 13.6).
   public let aged: Bool
-  /// The bounded background-compaction step taken after aging, if any.
+  /// The bounded owner-aware recompression quantum taken in this step, if
+  /// any. Aging starts that maintenance; a full prior quantum continues it
+  /// without waiting for another aging epoch.
   public let compaction: BackgroundCompactionOutcome?
+  /// Exact owner-aware conversion evidence of that compaction batch. The
+  /// bounded executor can retire as many as 32 cold LZ4 owners in one aging
+  /// maintenance step; this report preserves how many it attempted, converted
+  /// and whether it stopped at a failure rather than compressing that scale
+  /// evidence into the single summary outcome above.
+  public let compactionReport: ObjectRecompressionBatchReport?
   /// Aging-epoch notices still waiting after this step.
   public let maintenancePending: Bool
   /// Whether the scan caused by lowering the footprint limit still has a
@@ -125,11 +138,19 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   /// wakes it again.
   public let footprintLimitScanPending: Bool
 
+  /// Whether a full compaction quantum ended before the cold-owner index was
+  /// exhausted. The pressure thread treats that as pending bounded maintenance:
+  /// it handles changed processes and pressure first, then spends another
+  /// fixed quantum rather than either spinning inside one memory-lock hold or
+  /// abandoning cold LZ4 memory until another aging epoch.
+  public let compactionWorkRemains: Bool
+
   /// Whether the thread has nothing to do until it is woken. A step that only
-  /// aged or compacted rests; one that left aging epochs or footprint-limit
-  /// terminations pending does not.
+  /// aged or compacted rests; one that left aging epochs, compaction quanta or
+  /// footprint-limit terminations pending does not.
   public var rests: Bool {
-    pressure.rests && settled == 0 && !maintenancePending && !footprintLimitScanPending
+    pressure.rests && settled == 0 && !maintenancePending && !compactionWorkRemains
+      && !footprintLimitScanPending
   }
 }
 
@@ -713,28 +734,66 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
 
     var aged = false
     var compaction: BackgroundCompactionOutcome? = nil
+    var compactionReport: ObjectRecompressionBatchReport? = nil
+    var compactionWorkRemains = false
     var takeEpoch = false
     while !takeEpoch {
       let pending = agingEpochs.loadSeqCst()
       guard pending != 0 else { break }
       takeEpoch = agingEpochs.compareExchangeSeqCst(expected: pending, desired: pending - 1).exchanged
     }
-    if takeEpoch {
-      let maintenance: (Bool, BackgroundCompactionOutcome)? = unsafe memory.pointee.serialized {
+    let continueCompaction = unsafe state.pointee.compactionWorkPending
+    compactionWorkRemains = continueCompaction
+    if takeEpoch || continueCompaction {
+      let maintenance: (
+        aged: Bool, outcome: BackgroundCompactionOutcome?,
+        report: ObjectRecompressionBatchReport?, workPending: Bool
+      )? = unsafe memory.pointee.serialized {
         var didAge = false
-        if host.collectMemoryAccesses() {
+        if takeEpoch, host.collectMemoryAccesses() {
           didAge = unsafe memory.pointee.memory.ageMemoryColdness()
         }
+        var outcome: BackgroundCompactionOutcome? = nil
+        var batchReport: ObjectRecompressionBatchReport? = nil
+        var workPending = false
+        // An aging epoch starts one fixed owner-aware recompression quantum,
+        // and a full prior quantum continues in this step without waiting for
+        // another epoch. The reclaim executor owns the exact cursor/failure
+        // rules; the pressure thread only supplies the composition's pinned
+        // pool, scratch and codec workspace under the memory lock.
+        if didAge || continueCompaction {
+          if let providers = unsafe memory.pointee.memory.backingProviders {
+            let batch = unsafe executeObjectRecompressionBatch(
+              space: memory.pointee.memory.objects,
+              pool: &providers.compressedPool.pointee,
+              coldThreshold: coldThreshold,
+              blocks: recompressionExecutionLimit(),
+              scratch: providers.frameScratch,
+              table: &providers.matchTable.pointee,
+              workspace: &providers.zstdWorkspace.pointee)
+            if batch.recompressed != 0 {
+              outcome = .recompressed
+            } else if batch.failed != 0 {
+              outcome = .failed
+            } else {
+              outcome = .noCandidate
+            }
+            workPending = objectRecompressionBatchWorkRemains(
+              batch, budget: recompressionExecutionLimit())
+            batchReport = batch
+          } else {
+            outcome = .noComposition
+          }
+        }
         return (
-          didAge,
-          didAge
-            ? unsafe memory.pointee.memory.backgroundCompactionStep(coldThreshold: coldThreshold)
-            : .noComposition
-        )
+          aged: didAge, outcome: outcome, report: batchReport, workPending: workPending)
       }
       if let maintenance {
-        aged = maintenance.0
-        compaction = maintenance.0 ? maintenance.1 : nil
+        aged = maintenance.aged
+        compaction = maintenance.outcome
+        compactionReport = maintenance.report
+        compactionWorkRemains = maintenance.workPending
+        unsafe state.pointee.compactionWorkPending = maintenance.workPending
         // Recompression changes the compressed-size term of the footprint of
         // every process that maps the page (section 13.13).
         unsafe memory.pointee.takeFootprintChanges { slot, map, bytes in
@@ -744,8 +803,10 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     }
     return KernelMemoryPressureStep(
       settled: settled, overLimit: overLimit, pressure: report,
-      aged: aged, compaction: compaction, maintenancePending: agingEpochs.loadSeqCst() != 0,
-      footprintLimitScanPending: loweredLimit.pending)
+      aged: aged, compaction: compaction, compactionReport: compactionReport,
+      maintenancePending: agingEpochs.loadSeqCst() != 0,
+      footprintLimitScanPending: loweredLimit.pending,
+      compactionWorkRemains: compactionWorkRemains)
   }
 
   /// The body of the pressure thread (Tarwin section 14.5: jetsam "runs in

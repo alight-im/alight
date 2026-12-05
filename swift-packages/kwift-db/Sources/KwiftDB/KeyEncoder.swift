@@ -32,6 +32,20 @@ public enum KeyEncoder {
     return output
   }
 
+  /// Encodes a tuple of text components. The bytes are exactly those
+  /// ``encodeTuple(_:)`` produces for the same components as `.text` values.
+  ///
+  /// Text encoding cannot fail: the format's throwing cases are non-orderable
+  /// values and out-of-range number exponents, neither of which a text
+  /// component carries. Keys built from fixed text — catalog and replication
+  /// state keys — use this so a failure they can never have is not silently
+  /// replaced with an empty key.
+  static func encodeTextTuple(_ texts: [String]) -> [UInt8] {
+    var output: [UInt8] = []
+    for text in texts { appendText(text, to: &output) }
+    return output
+  }
+
   /// Appends the type tag and body for one supported value.
   private static func append(_ value: Value, to output: inout [UInt8]) throws {
     switch value {
@@ -44,8 +58,7 @@ public enum KeyEncoder {
     case .number(let number):
       try append(number, to: &output)
     case .text(let text):
-      output.append(32)
-      appendEscaped(text.utf8, to: &output)
+      appendText(text, to: &output)
     case .bytes(let bytes):
       output.append(48)
       appendEscaped(bytes, to: &output)
@@ -56,6 +69,13 @@ public enum KeyEncoder {
     case .stream:
       throw KwiftDBError.unsupportedKeyValue("streams are not orderable")
     }
+  }
+
+  /// Appends the text tag and the escaped component bytes. Never throws:
+  /// every UTF-8 string has a key encoding.
+  private static func appendText(_ text: String, to output: inout [UInt8]) {
+    output.append(32)
+    appendEscaped(text.utf8, to: &output)
   }
 
   /// Writes numeric sign, exponent, and digits in sortable order.

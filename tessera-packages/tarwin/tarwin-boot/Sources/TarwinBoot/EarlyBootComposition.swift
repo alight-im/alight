@@ -128,6 +128,18 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of fixed-ACPI-table PSCI validation
   /// when the handoff carries only the ACPI root.
   case psciACPIAdmission(AArch64PSCIACPIFailure)
+  /// rv64 publication over the SBI HSM `hart_start` transport requires the
+  /// admitted HSM presence evidence. Startup over a machine-mode interface
+  /// whose extension was never probed present is not exact evidence.
+  case sbiHSMNotAdmitted
+  /// The HSM presence evidence is already admitted. Admission is the probe
+  /// answer itself, so re-admission cannot replace the first answer the
+  /// machine gave; a probe refusal or absence is not consumed and may be
+  /// retried because the probe changes no machine state.
+  case sbiHSMAlreadyAdmitted
+  /// The unchanged failure evidence of the base-extension probe for the
+  /// HSM extension identifier.
+  case sbiHSMProbe(RV64SBIHSMProbeFailure)
   /// The composition's one secondary-startup drive attempt is already
   /// consumed. Consumption happens before the first machine-visible
   /// doorbell and is never reset, whether the drive completed or failed:
@@ -270,6 +282,12 @@ public struct EarlyBootComposition {
   /// table has proven the interface's presence and SMC conduit. Machines
   /// of every other family carry no such object.
   public private(set) var aarch64PSCIDiscovery: AArch64PSCIDiscoveryPath?
+  /// Whether the machine's SBI HSM extension has been probed present.
+  /// SBI carries no table or memory artifact to bind: the probe answer is
+  /// the entire mechanism evidence, read through exactly one ECALL at
+  /// admission. The probe is read-only, so only a present answer is
+  /// admitted state; machines of every other family never carry it.
+  public private(set) var rv64SBIHSMAdmitted = false
   /// Whether the seed words of the immutable admitted block have been
   /// proven nonzero. Validation is one-shot and changes no machine state,
   /// so it is not an IM-044 phase, but heap establishment cannot occur
@@ -495,6 +513,31 @@ public struct EarlyBootComposition {
     }
   }
 
+  /// Admit the rv64 SBI HSM mechanism as boot evidence through exactly one
+  /// probe ECALL. SBI has no firmware table or memory artifact: the base
+  /// extension's `sbi_probe_extension` answer for the HSM identifier is
+  /// the whole mechanism evidence, and it is read at the point of
+  /// admission because nothing earlier can prove firmware still answers
+  /// the same way. A present answer is admitted one-shot; a refusal or
+  /// absent answer is exact failure evidence but consumes nothing, because
+  /// the probe is read-only and a retried probe cannot start a hart.
+  /// Admission is not an IM-044 phase, but rv64 publication or the startup
+  /// drive over `.sbiHartStart` cannot occur without this evidence.
+  @_semantics("tarwin.context.any")
+  public mutating func admitRV64SBIHSM(
+    invoke: (UInt64, UInt64, UInt64) -> (error: UInt64, value: UInt64)
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard !rv64SBIHSMAdmitted else { return .failure(.sbiHSMAlreadyAdmitted) }
+    switch RV64SBIHSMProbe.probeHSM(invoke: invoke) {
+    case .failure(let failure):
+      return .failure(.sbiHSMProbe(failure))
+    case .success:
+      rv64SBIHSMAdmitted = true
+      return .success(())
+    }
+  }
+
   /// Admit the boot entropy seed of the immutable handoff block as boot
   /// evidence. The seed needs no firmware table or pinned memory beyond the
   /// block itself: admission proves only that the words are not all zero,
@@ -716,6 +759,9 @@ public struct EarlyBootComposition {
     }
     if controller.transport == .psciCPUOn, aarch64PSCIDiscovery == nil {
       return .psciNotAdmitted
+    }
+    if controller.transport == .sbiHartStart, !rv64SBIHSMAdmitted {
+      return .sbiHSMNotAdmitted
     }
     guard inventoryFamily == controller.family else {
       return .processorInventoryFamilyMismatch(

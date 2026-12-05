@@ -50,7 +50,8 @@ public actor TableCatalog {
   public func drop(_ table: Table) async throws {
     try await ensureCurrent(table)
     var batch = WriteBatch()
-    for prefix in [Self.rowPrefix(table.id)] + table.indexIDs.map(Self.indexPrefix) {
+    let prefixes = try [Self.rowPrefix(table.id)] + table.indexIDs.map { try Self.indexPrefix($0) }
+    for prefix in prefixes {
       let end = try DocumentCollection.upperBound(after: prefix)
       for item in try await session.scanKeys(from: prefix, to: end) { batch.delete(item.key) }
     }
@@ -380,15 +381,15 @@ public actor TableCatalog {
   }
 
   private static func catalogKey(_ name: String) -> [UInt8] {
-    (try? KeyEncoder.encodeTuple([.text("c"), .text("table"), .text(name)])) ?? []
+    KeyEncoder.encodeTextTuple(["c", "table", name])
   }
 
-  private static func rowPrefix(_ id: Number) -> [UInt8] {
-    (try? KeyEncoder.encodeTuple([.text("t"), .number(id)])) ?? []
+  private static func rowPrefix(_ id: Number) throws -> [UInt8] {
+    try KeyEncoder.encodeTuple([.text("t"), .number(id)])
   }
 
-  private static func indexPrefix(_ id: Number) -> [UInt8] {
-    (try? KeyEncoder.encodeTuple([.text("i"), .number(id)])) ?? []
+  private static func indexPrefix(_ id: Number) throws -> [UInt8] {
+    try KeyEncoder.encodeTuple([.text("i"), .number(id)])
   }
 
   private static func rowKey(_ table: Table, _ values: [Value]) throws -> [UInt8] {

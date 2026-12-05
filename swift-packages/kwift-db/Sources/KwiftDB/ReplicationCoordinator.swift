@@ -306,6 +306,10 @@ public actor ReplicationCoordinator {
         return nil
       }
       group.addTask {
+        // `Task.sleep` raises only CancellationError, when the stream has
+        // answered first and the group has cancelled this timer. Either end
+        // of the wait — elapsed or cancelled — is the timeout answer, so the
+        // error is expected and the task answers nil.
         try? await Task.sleep(for: timeout)
         return nil
       }
