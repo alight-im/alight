@@ -189,6 +189,20 @@ public struct KernelFileContext<M: FileCallMachine> {
 
   // MARK: Shared parts
 
+  /// The Appendix A.3 argument-tail copy both the namespace and the file-I/O
+  /// context require: the call context's fault-recoverable unprivileged user
+  /// accessor, which confines the span to the user range. The provider's
+  /// fail-closed default is never acceptable here because the composition's
+  /// calls carry tails.
+  // Invariant: `destination` is the provider's kernel scratch; the user
+  // address goes only to the machine's fault-recoverable accessors.
+  @_semantics("tarwin.context.any")
+  public mutating func readBytes(
+    from address: UInt64, into destination: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    unsafe calls.readBytes(from: address, into: destination)
+  }
+
   /// Wake the waiters of an object whose signals changed.
   // Invariant: `header` is a live header of the file space, held by it.
   @_semantics("tarwin.context.any")

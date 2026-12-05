@@ -639,8 +639,7 @@ public enum Cli {
       flags: [
         jsonFlag,
         Flag(long: "path", value: "P", help: "add: the folder to mirror (default: the whole repository)"),
-        Flag(long: "remote", value: "R", help: "set: the destination Git repository"),
-        Flag(long: "branch", value: "B", help: "add/set: the remote branch (default: main)"),
+        Flag(long: "branch", value: "B", help: "add: the remote branch (default: main)"),
         Flag(long: "allow-list", value: "FILE", help: "add/set: publish only what this repository file lists"),
         Flag(long: "whole", help: "set: drop the allow list and publish the whole folder"),
         Flag(long: "from", value: "start|now", help: "add: replay the whole history (start, default) or begin at main"),

@@ -252,6 +252,139 @@ final class PinnedClosureImage {
   }
 }
 
+/// A dependency-chain closure in pinned storage: the empty-named root
+/// imports the chain end's object, and every framework past the first
+/// imports its predecessor's object, so dependency order is the chain in
+/// order with the root last. One `cycle` is a complete resolution of the
+/// closure against a module table followed by the exact install-rollback
+/// withdrawal, so scale tests can measure resolution cost as the closure
+/// grows without leaving anything bound.
+private final class ChainClosureCycle {
+  /// Images in the closure: the root plus the chain's frameworks.
+  let count: Int
+  let importTotal: Int
+  private let pinnedImages: [(image: PinnedClosureImage, name: String)]
+  private let pinnedNames: [UnsafeMutableRawBufferPointer]
+  private let imageStorage: UnsafeMutableBufferPointer<LinkClosureImage>
+  private let stepStorage: UnsafeMutableBufferPointer<LoaderImageLoadStep>
+  private let startStorage: UnsafeMutableBufferPointer<UInt64>
+  private let wordStorage: UnsafeMutableBufferPointer<UInt64>
+  private let handleStorage: UnsafeMutableBufferPointer<ImageModuleHandle?>
+  private let markStorage: UnsafeMutableBufferPointer<UInt32>
+
+  private static func frameworkName(_ index: Int) -> String {
+    "f" + (index < 10 ? "0\(index)" : "\(index)")
+  }
+
+  /// Whether every image of the chain validated. False only for a malformed
+  /// fixture, which is a test bug rather than a resolution outcome.
+  let valid: Bool
+
+  init(frameworkCount: Int, reservationBytes: UInt64) {
+    var images: [(image: PinnedClosureImage, name: String)] = [
+      (PinnedClosureImage(
+        fixture: ClosureFixture(
+          imports: [
+            (ClosureFixture.importSlot(0), Self.frameworkName(frameworkCount - 1), "object")
+          ]),
+        reservationBytes: reservationBytes), "")
+    ]
+    for index in 0..<frameworkCount {
+      let imports: [(slot: UInt64, module: String, symbol: String)] = index == 0
+        ? []
+        : [(ClosureFixture.importSlot(0), Self.frameworkName(index - 1), "object")]
+      images.append(
+        (PinnedClosureImage(
+          fixture: ClosureFixture(imports: imports, exports: ["object"]),
+          reservationBytes: reservationBytes), Self.frameworkName(index)))
+    }
+    valid = images.allSatisfy { $0.image.validated != nil }
+    pinnedImages = images
+    let count = images.count
+    self.count = count
+
+    // Pinned module-name bytes for the whole closure: the table records them
+    // by reference across every resolve/withdraw cycle.
+    var names: [UnsafeMutableRawBufferPointer] = []
+    for element in images {
+      let copy = UnsafeMutableBufferPointer<UInt8>.allocate(
+        capacity: max(element.name.utf8.count, 1))
+      copy.initialize(repeating: 0)
+      for (at, byte) in element.name.utf8.enumerated() { copy[at] = byte }
+      names.append(UnsafeMutableRawBufferPointer(copy))
+    }
+    pinnedNames = names
+
+    imageStorage = .allocate(capacity: count)
+    imageStorage.initialize(
+      repeating: LinkClosureImage(
+        validated: images[0].image.validated!,
+        name: UnsafeRawBufferPointer(start: nil, count: 0), exports: nil, base: 0))
+    for index in 0..<count {
+      let element = images[index]
+      imageStorage[index] = LinkClosureImage(
+        validated: element.image.validated!,
+        name: UnsafeRawBufferPointer(
+          start: names[index].baseAddress, count: element.name.utf8.count),
+        exports: element.image.exports, base: 0x4000_0000 + UInt64(index) * 0x1_0000)
+    }
+
+    stepStorage = .allocate(capacity: count)
+    stepStorage.initialize(repeating: LoaderImageLoadStep(image: 0, reuseExisting: false))
+    for index in 0..<frameworkCount {
+      stepStorage[index] = LoaderImageLoadStep(image: UInt32(index + 1), reuseExisting: false)
+    }
+    stepStorage[frameworkCount] = LoaderImageLoadStep(image: 0, reuseExisting: false)
+
+    var importTotal = 0
+    var startValues = [UInt64](repeating: 0, count: count + 1)
+    for index in 0..<count {
+      let imports = index == 1 ? 0 : 1
+      importTotal += imports
+      startValues[index + 1] = UInt64(importTotal)
+    }
+    self.importTotal = importTotal
+    startStorage = .allocate(capacity: count + 1)
+    startStorage.initialize(repeating: 0)
+    for index in 0...count { startStorage[index] = startValues[index] }
+    wordStorage = .allocate(capacity: max(importTotal, 1))
+    wordStorage.initialize(repeating: 0)
+    handleStorage = .allocate(capacity: count)
+    handleStorage.initialize(repeating: nil)
+    markStorage = .allocate(capacity: count)
+    markStorage.initialize(repeating: 0)
+  }
+
+  deinit {
+    for name in pinnedNames { name.deallocate() }
+    imageStorage.deallocate()
+    stepStorage.deallocate()
+    startStorage.deallocate()
+    wordStorage.deallocate()
+    handleStorage.deallocate()
+    markStorage.deallocate()
+  }
+
+  /// One complete resolution of the closure against `modules` followed by
+  /// the exact install-rollback withdrawal. False when the resolution was
+  /// not exact; a false return leaves the measurement meaningless.
+  func cycle(modules: inout ImageModuleTable) -> Bool {
+    let result = resolveLinkClosure(
+      images: UnsafeBufferPointer(imageStorage),
+      order: UnsafeBufferPointer(stepStorage),
+      addresses: LinkClosureImportAddresses(
+        words: wordStorage, starts: UnsafeBufferPointer(startStorage)),
+      handles: handleStorage, orderMarks: markStorage, modules: &modules)
+    guard result == .resolved else { return false }
+    withdrawLinkClosureBindings(
+      handles: handleStorage, order: UnsafeBufferPointer(stepStorage), modules: &modules)
+    return true
+  }
+
+  /// The module capacity a table needs to take the whole closure.
+  var tableCapacity: Int { count + 2 }
+}
+
 final class LinkClosureResolutionTests: XCTestCase {
   private let reservationBytes: UInt64 = 0x10000 + 16384
 
@@ -904,5 +1037,58 @@ final class LinkClosureResolutionTests: XCTestCase {
     let late = round(30)
     XCTAssertEqual(table.count, 0)
     XCTAssertLessThan(late, early * 4 + .milliseconds(50))
+  }
+
+  func testResolutionCostPerImageDoesNotGrowWithClosureSize() {
+    // Section 7.2 step 3 binds each image's imports in one pass against the
+    // modules bound before it: the closure never costs the product of images
+    // and imports. The same dependency chain at two sizes must therefore cost
+    // the same per image; a resolution that rescans the closure per image or
+    // per import would multiply the per-image cost by the closure's size and
+    // break the bound. Exactness is checked on every cycle — a cycle that
+    // fails to resolve, or a withdrawal that leaves a module behind, is a
+    // failure of the evidence, not a slow measurement.
+    func measurement(frameworkCount: Int, repetitions: Int) -> (perImageNanos: Double, exact: Bool)? {
+      let assembly = ChainClosureCycle(
+        frameworkCount: frameworkCount, reservationBytes: reservationBytes)
+      guard assembly.valid else {
+        XCTFail("chain closure fixtures do not validate")
+        return nil
+      }
+      let moduleRecords = UnsafeMutableBufferPointer<ImageModuleRecord>.allocate(
+        capacity: assembly.tableCapacity)
+      moduleRecords.initialize(repeating: ImageModuleRecord())
+      defer { moduleRecords.deallocate() }
+      var table = ImageModuleTable(records: moduleRecords)
+      // Warm up before measuring so first-touch costs do not count.
+      for _ in 0..<2 {
+        guard assembly.cycle(modules: &table) else {
+          XCTFail("a chain closure resolution cycle did not resolve exactly")
+          return nil
+        }
+      }
+      var exact = true
+      let elapsed = ContinuousClock().measure {
+        for _ in 0..<repetitions {
+          guard assembly.cycle(modules: &table) else {
+            XCTFail("a chain closure resolution cycle did not resolve exactly")
+            exact = false
+            return
+          }
+        }
+      }
+      guard table.count == 0 else {
+        XCTFail("withdrawal left modules bound in the table")
+        return nil
+      }
+      let nanos = Double(elapsed.components.seconds) * 1_000_000_000
+        + Double(elapsed.components.attoseconds) / 1_000_000_000
+      return (nanos / Double(repetitions * assembly.count), exact)
+    }
+    guard let small = measurement(frameworkCount: 16, repetitions: 24),
+      let large = measurement(frameworkCount: 64, repetitions: 8),
+      small.exact, large.exact
+    else { return }
+    XCTAssertLessThan(large.perImageNanos, small.perImageNanos * 4 + 2_000)
   }
 }

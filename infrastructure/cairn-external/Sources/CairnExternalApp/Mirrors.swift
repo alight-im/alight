@@ -33,12 +33,10 @@ func mirrorsCommand(api: ClientApi, _ arguments: Cli.Args, json: Bool) async thr
     }
     if arguments.has("enable") { body["enabled"] = .bool(true) }
     if arguments.has("disable") { body["enabled"] = .bool(false) }
-    if let remote = arguments.value("remote") { body["remote"] = .string(remote) }
-    if let branch = arguments.value("branch") { body["branch"] = .string(branch) }
     if let allowList = arguments.value("allow-list") { body["allowList"] = .string(allowList) }
     if arguments.has("whole") { body["allowList"] = .null }
     if let history = arguments.value("history") { body["history"] = .string(history) }
-    guard !body.isEmpty else { throw usage("set needs --enable, --disable, --remote, --branch, --allow-list, --whole or --history") }
+    guard !body.isEmpty else { throw usage("set needs --enable, --disable, --allow-list, --whole or --history") }
     let result = try await api.post("\(base)/\(mirrorId)", body: .object(body))
     if json { return try printJson(result) }
     if let mirror = result["mirror"] { printMirror(mirror) }
