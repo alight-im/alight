@@ -129,15 +129,17 @@ final class HostedQosLoopbackTests: XCTestCase {
   /// same ring; this is only the composition's wire evidence.
   private func observeRequests(
     _ rings: inout LoopbackRings, epoch: UInt64, count: Int
-  ) -> [(id: UInt64, qos: IoQos)]? {
-    var observed: [(id: UInt64, qos: IoQos)] = []
+  ) -> [(id: UInt64, qos: IoQos, op: BlockOp, lba: UInt64, blocks: UInt64)]? {
+    var observed: [(id: UInt64, qos: IoQos, op: BlockOp, lba: UInt64, blocks: UInt64)] = []
     var records: [RingRecord] = []
     for _ in 0..<count {
       var record = RingRecord()
       guard case .transferred = rings.requestReader.pop(into: &record),
         let request = BlockRequest(record: record, epoch: epoch, queue: 0)
       else { return nil }
-      observed.append((id: request.id, qos: request.qos))
+      observed.append(
+        (id: request.id, qos: request.qos, op: request.op, lba: request.lba,
+         blocks: request.blocks))
       records.append(record)
     }
     for record in records {
@@ -314,5 +316,149 @@ final class HostedQosLoopbackTests: XCTestCase {
     XCTAssertEqual(ports.retained, 0)
     XCTAssertEqual(publishOne(&queue, rings: &rings, grants: grants, log: log), .idle)
     XCTAssertEqual(log.order, [background, urgent, capped])
+  }
+
+  /// A driver restart replays exactly the command enforcement stamped at
+  /// submission. Re-authenticating on replay would be wrong twice over: the
+  /// ceiling or even the whole process projection can change or vanish while
+  /// the operation is outstanding, and the class a command already carries is
+  /// the truth the scheduler ordered other work around. This loopback stops
+  /// the queue with a stamped write in flight and one still pending, removes
+  /// the process projection entirely and then recovers: the replayed wire
+  /// records carry the original stamped classes and byte-exact media shape
+  /// under the new epoch, the payload grant is resolved again, and the old
+  /// driver's late epoch-1 completion is refused.
+  func testStampedReplayKeepsTheAuthenticatedClassAcrossRestart() throws {
+    let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
+    defer { ringMemory.deallocate() }
+    guard var rings = LoopbackRings(memory: ringMemory) else {
+      return XCTFail("ring mapping rejected")
+    }
+    let memory = LoopbackMemory()
+    let device = try HostedBlockDevice.create(path: dir + "/qos-replay.img", blocks: 24)
+    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let queueSlots = makeSlots(8)
+    defer {
+      queueSlots.deinitialize()
+      queueSlots.deallocate()
+    }
+    var queue = PortBlockQueue(
+      limits: schedulerLimits(device), queueCount: 1, depth: 4, slots: queueSlots)!
+    let portSlab = LoopbackPortSlab(count: 8)
+    var ports = LoopbackPorts(port: CompletionPort(storage: portSlab.slots)!)
+    let ceilingStorage = LoopbackCeilingStorage(count: 4)
+    guard let ceilings = BlockQosProcessCeilings(
+      slots: ceilingStorage.slots, buckets: ceilingStorage.buckets)
+    else { return XCTFail("ceiling storage rejected") }
+    var threading = BlockQosProcessThreading(
+      context: LoopbackExecutionContext(
+        report: BlockQosExecutionReport(
+          effectiveClass: BlockThreadClass.interactive, process: 42)),
+      ceilings: ceilings)
+    XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.utility, process: 42))
+
+    func write(_ lba: UInt64, _ qos: IoQos) -> BlockCommand {
+      BlockCommand(op: .write, lba: lba, blocks: 1, qos: qos, queue: 0)
+    }
+    var grants: [UInt64: LoopbackGrant] = [:]
+    let log = LoopbackPublicationLog()
+
+    let backgroundGrant = writeGrant(memory: memory, seed: 41)
+    guard let background = BlockQosSubmission.stamped(
+      &queue, write(0, .background), object: 101, key: 1, port: 7,
+      ports: &ports, threading: &threading), background != 0
+    else { return XCTFail("background submission refused") }
+    grants[background] = backgroundGrant
+
+    // The background write reaches the wire first and occupies the one
+    // low-class lane, so the capped write submitted after it stays pending.
+    XCTAssertEqual(
+      publishOne(&queue, rings: &rings, grants: grants, log: log),
+      .ring(.transferred(notifyPeer: false)))
+    XCTAssertEqual(log.order, [background])
+
+    let cappedGrant = writeGrant(memory: memory, seed: 83)
+    guard let capped = BlockQosSubmission.stamped(
+      &queue, write(8, .interactive), object: 102, key: 2, port: 7,
+      ports: &ports, threading: &threading), capped != 0
+    else { return XCTFail("ceiling-capped submission refused") }
+    grants[capped] = cappedGrant
+    XCTAssertEqual(publishOne(&queue, rings: &rings, grants: grants, log: log), .idle)
+    XCTAssertEqual(log.order, [background])
+
+    // The restart happens with the background write in flight. Draining the
+    // old backend consumes its unconsumed request and produces the late
+    // epoch-1 completion a dying driver could still publish.
+    queue.stop()
+    XCTAssertTrue(threading.remove(process: 42))
+    var drained = false
+    XCTAssertTrue(queue.recover(removed: false) {
+      var record = RingRecord()
+      guard case .transferred = rings.requestReader.pop(into: &record),
+        let dying = BlockRequest(record: record, epoch: 1, queue: 0)
+      else { return false }
+      guard case .transferred = rings.replyWriter.push(
+        BlockCompletion(id: dying.id, epoch: 1, queue: 0, status: .ok).record())
+      else { return false }
+      drained = true
+      return true
+    })
+    XCTAssertTrue(drained)
+    XCTAssertEqual(queue.epoch, 2)
+
+    // The late completion names the old epoch: it completes nothing, and the
+    // operation it tries to steal is still live for replay.
+    var staleRecord = RingRecord()
+    guard case .transferred = rings.replyReader.pop(into: &staleRecord) else {
+      return XCTFail("the drained backend produced no stale completion")
+    }
+    XCTAssertNil(queue.receive(queue: 0, record: staleRecord))
+
+    // Replay publishes both operations in acceptance order under epoch 2 —
+    // in-flight and merely pending alike — and resolves each payload grant
+    // again, because a restarted driver never inherits old IOVAs.
+    XCTAssertEqual(
+      publishOne(&queue, rings: &rings, grants: grants, log: log),
+      .ring(.transferred(notifyPeer: false)))
+    XCTAssertEqual(
+      publishOne(&queue, rings: &rings, grants: grants, log: log),
+      .ring(.transferred(notifyPeer: false)))
+    XCTAssertEqual(log.order, [background, background, capped])
+
+    guard let replayedWire = observeRequests(&rings, epoch: queue.epoch, count: 2) else {
+      return XCTFail("the replayed wire records did not decode")
+    }
+    XCTAssertEqual(replayedWire.map { $0.id }, [background, capped])
+    // The classes are the ones stamped at submission: background by the
+    // tenant's own lowering, utility by the ceiling of a projection that no
+    // longer exists. Nothing re-authenticated them, and the media shape is
+    // byte-exact.
+    XCTAssertEqual(replayedWire.map { $0.qos }, [.background, .utility])
+    XCTAssertEqual(replayedWire.map { $0.op }, [.write, .write])
+    XCTAssertEqual(replayedWire.map { $0.lba }, [0, 8])
+    XCTAssertEqual(replayedWire.map { $0.blocks }, [1, 1])
+
+    // Both operations complete against the real image through the new epoch
+    // and retire through the completion port in order.
+    for (expected, key) in [(background, UInt64(1)), (capped, UInt64(2))] {
+      guard let result = serveOne(&queue, service: service, rings: &rings, memory: memory)
+      else { return XCTFail("replayed completion never returned") }
+      XCTAssertEqual(result.id, expected)
+      XCTAssertEqual(result.status, .ok)
+      XCTAssertTrue(queue.release(
+        id: expected, at: 20, ports: &ports, retireBuffers: { _ in true }))
+      let packet = ports.port.take()
+      XCTAssertEqual(packet?.key, key)
+      XCTAssertEqual(packet?.result0, UInt64(HostedBlockDevice.blockBytes))
+    }
+    XCTAssertEqual(ports.retained, 0)
+
+    let check = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: HostedBlockDevice.blockBytes, alignment: 4096)
+    defer { check.deallocate() }
+    for (lba, grant) in [(UInt64(0), backgroundGrant), (UInt64(8), cappedGrant)] {
+      XCTAssertTrue(device.read(lba, into: check))
+      XCTAssertEqual(Array(check), Array(grant.buffer))
+    }
   }
 }

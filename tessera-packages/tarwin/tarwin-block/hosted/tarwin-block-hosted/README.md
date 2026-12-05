@@ -39,7 +39,14 @@ ceiling projection and authenticated port submission in front of the same
 wire: a ceiling-capped interactive request is published as utility work
 behind the low-class lane, a ceiling update admits later interactive work
 in wire order, completions retire through the completion port, and removing
-the process projection authenticates no further request.
+the process projection authenticates no further request. The same loopback
+restarts the driver with a stamped write in flight and one pending behind
+the low-class lane: the replayed wire records carry exactly the classes
+stamped at submission even with the process projection removed before
+recovery (replay never re-authenticates), each payload grant is resolved
+again under the new epoch, the old driver's late epoch-1 completion is
+refused and both operations retire through the completion port against the
+real image.
 
 The package lives one level down (`hosted/tarwin-block-hosted/`) so its
 SwiftPM identity does not clash with the other `hosted/` packages.

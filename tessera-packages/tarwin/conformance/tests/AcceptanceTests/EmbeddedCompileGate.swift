@@ -23,8 +23,8 @@ import Testing
   ] {
     #expect(script.contains(flag))
   }
-  #expect(script.contains("command -v nice"))
-  #expect(script.contains("\"$nicecmd\" -n 10 \"$compiler\" \"$@\""))
+  #expect(script.contains(". \"$root/conformance/swiftq.sh\""))
+  #expect(script.contains("tarwin_conformance_swiftq \"$compiler\" \"$@\""))
   #expect(script.contains("echo \"COMPILE $target:$module\""))
   #expect(!script.contains("/home/"))
   #expect(!script.contains("/Users/"))
@@ -120,46 +120,73 @@ import Testing
   }
 }
 
-// Shared-machine discipline is part of the harness contract. These scripts
-// compile Swift and boot emulators; an uncapped child can saturate the eight
-// cores every agent shares. The static check also keeps a bare full `swift
-// test` from returning under the guise of a conformance check.
-@Test func conformanceScriptsCapMachineUseAndFilterTests() throws {
+// Shared-machine discipline is part of the harness contract. Every Swift
+// compile, build or test a conformance script starts goes through the
+// machine-wide queue. Emulators, debuggers and already-built executables are
+// ordinary child processes instead; the static check also keeps a bare full
+// `swift test` from returning under the guise of a conformance check.
+@Test func conformanceScriptsQueueSwiftWorkAndFilterTests() throws {
   let conformance = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()  // AcceptanceTests
     .deletingLastPathComponent()  // tests
     .deletingLastPathComponent()  // conformance
-  let scripts = [
-    "check-embedded.sh",
-    "check-guest-entry.sh",
-    "check-metal-guest.sh",
-    "check-storage-guest.sh",
-    "hosted-e2e/check.sh",
-  ]
-  for name in scripts {
-    let text = try String(
-      contentsOf: conformance.appendingPathComponent(name), encoding: .utf8)
-    #expect(text.contains("command -v nice"), Comment(rawValue: name))
-    #expect(text.contains("-n 10"), Comment(rawValue: name))
+  let helper = try String(
+    contentsOf: conformance.appendingPathComponent("swiftq.sh"), encoding: .utf8)
+  #expect(helper.contains("command -v swiftq"))
+  #expect(helper.contains("\"$tarwin_conformance_queue\" run \"$@\""))
+  #expect(helper.contains("TARWIN_SWIFTQ"))
+
+  let enumerator = FileManager.default.enumerator(
+    at: conformance, includingPropertiesForKeys: nil)!
+  var scripts: [String] = []
+  for case let url as URL in enumerator {
+    let path = url.path
+    if url.lastPathComponent == ".build" { enumerator.skipDescendants(); continue }
+    if url.pathExtension == "sh" { scripts.append(path) }
+  }
+  for required in [
+    "check-embedded.sh", "guest/build.sh", "hosted-e2e/check.sh", "e2e/run.sh",
+  ] {
+    #expect(scripts.contains(conformance.path + "/" + required), Comment(rawValue: required))
+  }
+  for path in scripts {
+    let name = path.replacingOccurrences(of: conformance.path + "/", with: "")
+    let text = try String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8)
     #expect(!text.contains("/home/"), Comment(rawValue: name))
     #expect(!text.contains("/Users/"), Comment(rawValue: name))
-    for line in text.components(separatedBy: .newlines) {
+    let logicalText = text.replacingOccurrences(of: "\\\n", with: " ")
+    for line in logicalText.components(separatedBy: .newlines) {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
       guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+      if trimmed.contains("swift test") || trimmed.contains("swift build")
+        || trimmed.contains("make-system-image.swift")
+      {
+        #expect(
+          trimmed.contains("tarwin_conformance_swiftq"),
+          Comment(rawValue: "unqueued Swift invocation in \(name): \(trimmed)"))
+      }
       if trimmed.contains("swift test") {
         #expect(trimmed.contains("--filter"), Comment(rawValue: "\(name): \(trimmed)"))
         #expect(trimmed.contains("-j 2"), Comment(rawValue: "\(name): \(trimmed)"))
-        #expect(trimmed.contains("$nicecmd"), Comment(rawValue: "\(name): \(trimmed)"))
       }
       if trimmed.contains("swift build"), !trimmed.contains("--show-bin-path") {
         #expect(trimmed.contains("-j 2"), Comment(rawValue: "\(name): \(trimmed)"))
-        #expect(trimmed.contains("$nicecmd"), Comment(rawValue: "\(name): \(trimmed)"))
-      }
-      if trimmed.contains("StageTwoHarness/run.sh") || trimmed.contains("VMXStageTwoProbe/bochs.sh")
-        || trimmed.contains("make-system-image.swift")
-      {
-        #expect(trimmed.contains("$nicecmd"), Comment(rawValue: "\(name): \(trimmed)"))
       }
     }
   }
+
+  // The helper is visible through the root scripts that compile directly and
+  // through the end-to-end toolchain every boot-validation script sources.
+  for name in [
+    "check-embedded.sh", "check-entry-assembly.sh", "check-metal-guest.sh", "check-metal-host.sh",
+    "guest/build.sh", "guest/run-plan.sh", "hosted-e2e/check.sh",
+  ] {
+    let text = try String(
+      contentsOf: conformance.appendingPathComponent(name), encoding: .utf8)
+    #expect(text.contains("swiftq.sh"), Comment(rawValue: name))
+  }
+  let toolchain = try String(
+    contentsOf: conformance.appendingPathComponent("e2e/toolchain.sh"), encoding: .utf8)
+  #expect(toolchain.contains("../swiftq.sh"))
+  #expect(toolchain.contains("tarwin_conformance_swiftq \"$swiftc\" \"$@\""))
 }

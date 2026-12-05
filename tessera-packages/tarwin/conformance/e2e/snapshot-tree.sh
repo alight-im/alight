@@ -43,7 +43,7 @@ seeds=("$@")
 if ((${#seeds[@]} == 0)); then
     seeds=(tessera-packages/tarwin tessera-packages/tessera/build)
 else
-    seeds+=(tessera-packages/tarwin/conformance/e2e)
+    seeds+=(tessera-packages/tarwin/conformance/e2e tessera-packages/tarwin/conformance/swiftq.sh)
 fi
 entries=()
 covered() {  # <relative path>: already inside a directory to copy

@@ -10,6 +10,7 @@ let package = Package(
     .executable(name: "tarwin-package-pack", targets: ["tarwin-package-pack"]),
   ],
   dependencies: [
+    .package(path: "../kcore"),
     .package(path: "../tarboot"),
     .package(path: "../tarwin-boot"),
     .package(path: "../tarwin-security"),
@@ -19,6 +20,7 @@ let package = Package(
     .target(
       name: "TarwinPackaging",
       dependencies: [
+        .product(name: "KCore", package: "kcore"),
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
@@ -49,7 +51,8 @@ let package = Package(
         .product(name: "TarwinUpdate", package: "tarwin-update"),
         .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
       ],
-      path: "tests/TarwinPackagingTests"),
+      path: "tests/TarwinPackagingTests",
+      resources: [.copy("Fixtures")]),
   ],
   swiftLanguageModes: [.v6]
 )

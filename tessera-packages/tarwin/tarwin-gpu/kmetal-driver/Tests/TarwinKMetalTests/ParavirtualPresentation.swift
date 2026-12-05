@@ -76,6 +76,9 @@ final class KMetalParavirtualPresentationTests: XCTestCase {
       XCTAssertFalse(
         textures.destroy(texture, drained: { true }),
         "a texture was destroyed under a copy that had not completed")
+      XCTAssertNil(
+        textures.resolve(texture, context: context),
+        "a destroyed in-flight texture still admitted new work")
       XCTAssertEqual(
         lane.pollCommand(now: 8, resolveRead: sourceGrant(memory, grant), interrupt: &interrupt),
         .accepted)

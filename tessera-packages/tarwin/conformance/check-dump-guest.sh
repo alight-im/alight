@@ -14,6 +14,7 @@
 # QEMU has a UFS device from 8.2 on.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/swiftq.sh"
 archs=${TARWIN_GUEST_ARCHS:-aarch64 x64 rv64}
 for arch in $archs; do
     case $arch in
@@ -48,7 +49,10 @@ for arch in $archs; do
         nice -n 10 sh "$here/guest/run-plan.sh" "dump guest" trace.debug-dump
 done
 
-TARWIN_DUMP_EVIDENCE="$work" nice -n 10 swift test \
-    --package-path "$here/../tarwin-trace/debug-image" -j 2 \
-    --filter guestDumpsOnQemuDevicesHoldTheMemoryTheGuestDumped
+(
+    export TARWIN_DUMP_EVIDENCE="$work"
+    tarwin_conformance_swiftq swift test \
+        --package-path "$here/../tarwin-trace/debug-image" -j 2 \
+        --filter guestDumpsOnQemuDevicesHoldTheMemoryTheGuestDumped
+)
 echo "dump guest: every disk holds the dump its guest wrote, and nothing else changed"

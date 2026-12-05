@@ -454,3 +454,103 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   bad[88 + 1] = 0xff
   #expect(!accepts(bad, map))
 }
+
+@Test func completeHandoffPublishesThePanicRecordRegionExactly() {
+  let p = UInt64(4096)
+  let handoffMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 4096)
+  let archiveMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  let kernelMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  let panicMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer {
+    handoffMemory.deallocate()
+    archiveMemory.deallocate()
+    kernelMemory.deallocate()
+    panicMemory.deallocate()
+  }
+  let handoffBase = UInt64(UInt(bitPattern: handoffMemory.baseAddress!))
+  let archiveBase = UInt64(UInt(bitPattern: archiveMemory.baseAddress!))
+  let kernelBase = UInt64(UInt(bitPattern: kernelMemory.baseAddress!))
+  let panicBase = UInt64(UInt(bitPattern: panicMemory.baseAddress!))
+
+  var info = emptyBootInfo()
+  info.year = 26
+  info.month = 11
+  info.week = 1
+  info.rsdp = p
+  info.kernelVirtual = 0xffff_8000_0000_0000
+  info.kernelPhysical = kernelBase
+
+  func regions(panicType: UInt32 = 2, panicAt: UInt64 = panicBase) -> [FirmwareRegion] {
+    [
+      record(p, p, type: 0),
+      record(handoffBase, 2 * p, type: 2),
+      record(archiveBase, p, type: 2),
+      record(kernelBase, p, type: 2),
+      record(panicAt, p, type: panicType),
+    ].sorted { $0.base < $1.base }
+  }
+  func write(_ input: [FirmwareRegion], _ bootInfo: BootInfo, panic: UInt64?) -> WrittenHandoff? {
+    input.withUnsafeBufferPointer { regions in
+      writeCompleteHandoff(
+        bootInfo,
+        regions: regions,
+        handoffMemory: handoffMemory,
+        handoffPhysicalBase: handoffBase,
+        archive: LoaderExtent(base: archiveBase, length: p, kind: 7),
+        archiveBytes: 1,
+        kernel: LoaderExtent(base: kernelBase, length: p, kind: 1),
+        panicRecord: panic.map { LoaderExtent(base: $0, length: p, kind: 9) })
+    }
+  }
+  func refused(_ input: [FirmwareRegion], _ bootInfo: BootInfo, panic: UInt64?) -> Bool {
+    for index in handoffMemory.indices { handoffMemory[index] = 0xa5 }
+    let before = Array(UnsafeRawBufferPointer(handoffMemory))
+    return write(input, bootInfo, panic: panic) == nil
+      && Array(UnsafeRawBufferPointer(handoffMemory)) == before
+  }
+
+  // No committed previous record: offset 208 is zero, yet the region is
+  // still published with the map's panic-record type so the entered kernel
+  // has somewhere to write one.
+  for index in handoffMemory.indices { handoffMemory[index] = 0xa5 }
+  guard let written = write(regions(), info, panic: panicBase) else {
+    Issue.record("a handoff with a panic record region did not publish")
+    return
+  }
+  #expect(written.info.panicRecord == 0)
+  let mapBytes = UnsafeRawBufferPointer(
+    start: handoffMemory.baseAddress!.advanced(by: 4096), count: written.mapCount * 32)
+  var typed = false
+  var pinsUsable = false
+  for index in 0..<written.mapCount {
+    let at = index * 32
+    let base = mapBytes.loadUnaligned(fromByteOffset: at, as: UInt64.self)
+    let length = mapBytes.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self)
+    if base == panicBase, length == p {
+      #expect(mapBytes[at + 16] == 9)
+      typed = true
+    }
+    if base <= panicBase, panicBase + p <= base + length, mapBytes[at + 16] == 0 {
+      pinsUsable = true
+    }
+  }
+  #expect(typed && !pinsUsable)
+
+  // A committed previous record is exactly offset 208's region base.
+  var committed = info
+  committed.panicRecord = panicBase
+  #expect(write(regions(), committed, panic: panicBase)?.info.panicRecord == panicBase)
+
+  // Offset 208 may never name memory outside the published region, nor the
+  // region when no region is published at all. Either refusal is atomic.
+  var foreign = info
+  foreign.panicRecord = panicBase + p
+  #expect(refused(regions(), foreign, panic: panicBase))
+  #expect(refused(regions(), committed, panic: nil))
+
+  // The region is an independent physical object: overlap with the kernel
+  // reservation, or backing outside the loader's own pages, is impossible
+  // ownership evidence and refuses before a byte is written.
+  #expect(refused(regions(panicAt: kernelBase), info, panic: kernelBase))
+  #expect(refused(regions(panicType: 7), info, panic: panicBase))
+}
