@@ -83,6 +83,13 @@ public final class KernelGateDispatch: Sendable {
     }
   }
 
+  /// The number of continuations whose replies are still owned by this gate.
+  /// The composition uses it only to choose its polling quantum; dispatch and
+  /// completion remain exact under the gate lock.
+  public var waitingCount: Int {
+    state.withLock { $0.waiting.count }
+  }
+
   /// Nonblocking pump for the host event loop. Pending replies do not hold workers.
   /// Completion ownership is settled in two passes: mutating the waiting table
   /// while iterating it is not valid Swift and can skip a reply that was ready.

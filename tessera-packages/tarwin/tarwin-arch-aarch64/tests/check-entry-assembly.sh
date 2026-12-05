@@ -58,6 +58,10 @@ for symbol in \
   tarwin_aarch64_gcsb_dsync \
   tarwin_aarch64_gcs_enter \
   tarwin_aarch64_read_cntpct \
+  tarwin_aarch64_read_cnthctl \
+  tarwin_aarch64_write_cnthctl \
+  tarwin_aarch64_read_cntvoff \
+  tarwin_aarch64_write_cntvoff \
   tarwin_aarch64_read_cnthp_ctl \
   tarwin_aarch64_write_cnthp_ctl \
   tarwin_aarch64_read_cnthp_cval \

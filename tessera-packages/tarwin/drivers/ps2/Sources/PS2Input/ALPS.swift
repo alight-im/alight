@@ -78,18 +78,21 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
 
   var packetBytes: Int { protocolVersion == 4 ? 8 : 6 }
 
-  /// The number of positions the packet form can carry. Versions 3, 4
-  /// and 5 are semi-multi-touch: one exact position plus one corner of the
-  /// contact bitmap. Version 7 carries two positions whose contact slots
-  /// the driver tracks. Earlier and version-6 forms carry one position.
+  /// The number of contact slots the translated surface carries. Versions
+  /// 3, 4 and 5 are semi-multi-touch: one exact position plus one corner of
+  /// the contact bitmap. Version 7 carries only two positions in a packet,
+  /// but four tracking slots let a replacement contact start under an
+  /// unused identity instead of stealing a continuing one. Earlier and
+  /// version-6 forms carry one position.
   var contactCount: Int {
-    protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5
-      || protocolVersion == 7 ? 2 : 1
+    if protocolVersion == 7 { return 4 }
+    return protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 2 : 1
   }
 
   /// The number of contacts the firmware counts. Semi-multi-touch bitmaps
   /// can name four contacts even though only two positions are derivable
-  /// from them.
+  /// from them. Version 7's three-to-six-contact count can include two
+  /// more resting in a clickpad's button areas.
   var firmwareContactCount: Int {
     if protocolVersion == 7 { return 8 }
     return protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 4 : 1
@@ -707,12 +710,11 @@ struct PS2ALPSDecoder {
     return .report(report())
   }
 
-  /// Assigns version 7's positions to the two contact slots by the same
-  /// nearest-position matching the input consumer uses: a continuing
-  /// contact keeps its identity even when the firmware exchanges the
-  /// positions' order, while a position with no continuity takes the first
-  /// unused slot. Only two positions ever arrive in one packet, so the
-  /// balanced two-assignment comparison is exact rather than a heuristic.
+  /// Assigns version 7's positions with the balanced reduced-matrix
+  /// matching a multitouch input consumer uses. Four tracking slots exist
+  /// even though one packet carries at most two positions: when neither
+  /// continuing contact is a good owner of a position, it starts in an
+  /// unused slot instead of stealing a continuing contact's identity.
   private mutating func assignV7Contacts(_ positions: [(x: Int, y: Int)]) {
     func distance(_ position: (x: Int, y: Int), slot: Int) -> Int {
       let dx = contacts[slot].x - position.x
@@ -720,34 +722,73 @@ struct PS2ALPSDecoder {
       return dx * dx + dy * dy
     }
 
+    /// One reduction pass over a row or column of the squared-distance
+    /// matrix. The displacement limit is zero, so the matrix adjustment
+    /// subtracts half of the best two entries and negative cells mark the
+    /// balanced assignments. Integer division truncates toward zero.
+    func adjust(
+      _ weights: inout [Int], _ begin: Int, _ step: Int, _ end: Int, equal: Bool
+    ) -> Int {
+      if begin == end { return 0 }
+      var first = weights[begin]
+      var point = begin + step
+      var second = point == end ? first + 1 : weights[point]
+      while point != end {
+        if weights[point] < first {
+          second = first
+          first = weights[point]
+        } else if weights[point] < second {
+          second = weights[point]
+        }
+        point += step
+      }
+
+      var cut = (first + second + 1) / 2
+      if cut == 0 || (cut > 0 && !equal) { return 0 }
+      if second < 0 { cut *= 2 }
+      point = begin
+      while point != end {
+        weights[point] -= cut
+        point += step
+      }
+      return (cut < second && second <= 0) || (first >= 0 && first < cut) ? 1 : 0
+    }
+
     var slots = [Int?](repeating: nil, count: positions.count)
     let active = contacts.indices.filter { contacts[$0].active }
-    if positions.count == 1 {
-      let position = positions[0]
-      slots[0] = active.min(by: { distance(position, slot: $0) < distance(position, slot: $1) })
-        ?? contacts.indices.first { !contacts[$0].active }
-    } else if positions.count == 2 {
-      if active.isEmpty {
-        slots[0] = 0
-        slots[1] = 1
-      } else if active.count == 1, let slot = active.first {
-        let zero = distance(positions[0], slot: slot)
-        let one = distance(positions[1], slot: slot)
-        let matched = zero <= one ? 0 : 1
-        slots[matched] = slot
-        slots[1 - matched] = contacts.indices.first { $0 != slot }
-      } else if active.count >= 2 {
-        let first = active[0]
-        let second = active[1]
-        let direct = distance(positions[0], slot: first) + distance(positions[1], slot: second)
-        let swapped = distance(positions[1], slot: first) + distance(positions[0], slot: second)
-        if direct <= swapped {
-          slots[0] = first
-          slots[1] = second
-        } else {
-          slots[0] = second
-          slots[1] = first
+    if !positions.isEmpty {
+      var weights: [Int] = []
+      for slot in active {
+        for position in positions { weights.append(distance(position, slot: slot)) }
+      }
+      let width = positions.count
+      let entries = weights.count
+      let rows = active.count
+      for _ in 0..<entries {
+        for positionIndex in 0..<width {
+          _ = adjust(
+            &weights, positionIndex, width, positionIndex + entries, equal: width <= rows)
         }
+        var changed = 0
+        var rowStart = 0
+        while rowStart < entries {
+          changed += adjust(&weights, rowStart, 1, rowStart + width, equal: rows <= width)
+          rowStart += width
+        }
+        if changed == 0 { break }
+      }
+
+      for (row, slot) in active.enumerated() {
+        for positionIndex in 0..<width where weights[row * width + positionIndex] < 0 {
+          slots[positionIndex] = slot
+          break
+        }
+      }
+    }
+    for slot in contacts.indices where !contacts[slot].active {
+      for positionIndex in slots.indices where slots[positionIndex] == nil {
+        slots[positionIndex] = slot
+        break
       }
     }
 

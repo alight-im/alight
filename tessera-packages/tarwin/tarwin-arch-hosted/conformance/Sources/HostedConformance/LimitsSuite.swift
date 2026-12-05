@@ -4,18 +4,21 @@ import TarwinArchHostedMachine
 import TarwinIPC
 import TarwinIPCChannels
 import TarwinObject
+import TarwinTime
 
 // The section 32 limits cases of section 34.1 that hosted execution can
 // drive through production IPC admission paths: the ring geometry range and
 // power-of-two rule of Appendix A.4 through the production ring endpoint's
 // attach validation, the message byte and handle maxima through the
 // production channel pair's write admission, channel queue depths through
-// the production queue's own storage admission and FIFO, and port packet
-// depth through the production credit accounting. Each capture states the
-// exact accepted boundary, the exact rejected step beyond it, that rejection
-// was whole (no partial success, cleanup complete) and that simultaneous
-// actors on separate virtual CPUs exercised the boundary without overcommit,
-// in the outcome vocabulary the acceptance limit evidence uses.
+// the production queue's own storage admission and FIFO, port packet depth
+// through the production credit accounting and the per-process timer width
+// through tarwin-time's production fixed-slot queue. Each capture
+// states the exact accepted boundary, the exact rejected step beyond it,
+// that rejection was whole (no partial success, cleanup complete) and that
+// simultaneous actors on separate virtual CPUs exercised the boundary
+// without overcommit, in the outcome vocabulary the acceptance limit
+// evidence uses.
 
 /// One production channel pair harness sized for a limits case: enough
 /// handle cells for the batch under test and byte storage at the exact
@@ -928,6 +931,166 @@ func makePortPacketLimitCase() -> HostedCase {
     if passed {
       return .passed(
         "the 65536-packet port depth held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+private func timerLimitSample(_ monotonic: UInt64) -> SystemTime {
+  SystemTime(
+    monotonic: monotonic, boot: monotonic, utc: nil, threadCpu: nil, processCpu: nil)
+}
+
+/// Run a body against one process-owned production timer queue backed by
+/// exactly `capacity` fixed slots. The queue identity stands for the process
+/// owner and independent storage keeps simultaneous owners independent.
+private func withTimerLimitQueue<T>(
+  capacity: Int, identity: UInt64 = 41, _ body: (inout OneShotTimers) -> T
+) -> T? {
+  let storage = UnsafeMutableBufferPointer<TimerSlot>.allocate(capacity: capacity)
+  storage.initialize(repeating: TimerSlot())
+  defer {
+    storage.deinitialize()
+    storage.deallocate()
+  }
+  guard var queue = OneShotTimers(
+    storage: storage, identity: identity, domain: .monotonic, wakesSystem: false)
+  else { return nil }
+  return body(&queue)
+}
+
+/// Fill one process timer queue in reverse deadline order, refuse the first
+/// timer beyond the exact section 32 width without consuming a slot, drain
+/// every admitted timer in deadline order and prove the cleaned queue accepts
+/// a later generation. Returning the full result rather than stopping at the
+/// first mistake keeps a failure capture specific about which behavior broke.
+private func timerLimitBoundaryEvidence(
+  identity: UInt64 = 41, atFull: () -> Void = {}
+) -> (Bool, Bool, Bool) {
+  guard let evidence = withTimerLimitQueue(
+    capacity: OneShotTimers.maximumSlots, identity: identity, { queue in
+      var boundaryAccepted = true
+      for step in 0..<OneShotTimers.maximumSlots {
+        let deadline = UInt64(OneShotTimers.maximumSlots - step)
+        if queue.arm(
+          deadline: deadline, at: timerLimitSample(0), tolerance: .strict,
+          cookie: deadline) == nil
+        {
+          boundaryAccepted = false
+          break
+        }
+      }
+      boundaryAccepted = boundaryAccepted && queue.count == OneShotTimers.maximumSlots
+      atFull()
+
+      let beyond = queue.arm(
+        deadline: UInt64(OneShotTimers.maximumSlots + 1), at: timerLimitSample(0),
+        tolerance: .strict, cookie: UInt64(OneShotTimers.maximumSlots + 1))
+      let beyondRejected = beyond == nil
+      var rejectionWhole = beyondRejected && queue.count == OneShotTimers.maximumSlots
+
+      var exactDrain = boundaryAccepted
+      if boundaryAccepted {
+        for expected in 1...OneShotTimers.maximumSlots {
+          guard queue.takeExpiration(
+            at: timerLimitSample(UInt64(OneShotTimers.maximumSlots)))?.cookie == UInt64(expected)
+          else {
+            exactDrain = false
+            break
+          }
+        }
+      }
+      rejectionWhole = rejectionWhole && exactDrain && queue.count == 0
+      if rejectionWhole {
+        guard let replacement = queue.arm(
+          deadline: 1, at: timerLimitSample(0), tolerance: .strict, cookie: 1)
+        else { return (false, beyondRejected, false) }
+        rejectionWhole = queue.cancel(replacement) && queue.count == 0
+      }
+      return (boundaryAccepted, beyondRejected, rejectionWhole)
+    })
+  else {
+    atFull()
+    return (false, false, false)
+  }
+  return evidence
+}
+
+/// Storage one slot wider than the section 32 width is not a timer queue at
+/// all: the production constructor refuses it before a timer can be armed.
+private func timerStorageBeyondLimitRefused() -> Bool {
+  withTimerLimitQueue(capacity: OneShotTimers.maximumSlots + 1, { _ in true }) == nil
+}
+
+/// Both concurrent actors fill independent process queues together. The
+/// barrier makes the overlap deliberate rather than an artifact of which
+/// virtual CPU happened to enter its workload first.
+private func timerLimitConcurrentActor(
+  state: HostedLimitConcurrencyState, identity: UInt64
+) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  let evidence = timerLimitBoundaryEvidence(identity: identity) {
+    state.finished.wrappingAdd(1, ordering: .releasing)
+    while state.finished.load(ordering: .acquiring) < 2 {}
+  }
+  return evidence.0 && evidence.1 && evidence.2
+}
+
+/// `limits.timers`: the 65,536-timer-per-process maximum through the
+/// production timer queue. The exact boundary arms and drains in order, the
+/// 65,537th arming and storage one slot deeper are refused whole, and two
+/// simultaneous process owners on separate virtual CPUs exercise the same
+/// boundary without overcommit.
+func makeTimerLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.timers", suite: HostedSuiteName.limits,
+    title: "process timer maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, { timerLimitBoundaryEvidence() })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, armingBeyondRejected, rejectionWhole) = sequential
+    let beyondRejected = armingBeyondRejected && timerStorageBeyondLimitRefused()
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: { timerLimitConcurrentActor(state: state, identity: 101) },
+        second: { timerLimitConcurrentActor(state: state, identity: 102) })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\ttimers-per-process")
+    rows.append("boundary-accepted\t65536")
+    rows.append("beyond-rejected\t65537")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\ttimers\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 65536-timer process maximum held exactly for simultaneous actors",
         rows: rows)
     }
     if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }

@@ -42,6 +42,22 @@ before the matching Mach request can enter `TarwindKernel`. The authorization
 is single-use. The event loop calls `completeReady()` to consume ready kernel
 continuations and reply without making a gate worker wait.
 
+`HostedSystemCallGate` is the complete hosted composition. `boot` creates a
+kernel with verified rewrite, enrollment and trap-authorization hooks already
+installed; `spawn` creates the kernel exception send right, spawns the
+cooperating task host, registers its audited gate endpoint and transfers task
+lifetime to the kernel in that order. The service's receive worker validates
+each Mach request through the per-process single-use dispatcher and never
+parks for a blocked Tarwin thread. Ready continuations are pumped at the
+kernel tick while any wait is outstanding because the hosted kernel presently
+has no completion-ready wake edge; an idle service sleeps in its port set. A
+fault that is not a verified gate breakpoint falls through to ordinary process
+termination.
+A process-exit edge withdraws the dead task's registration automatically;
+`removeProcess` or `close` handles launch failure and shutdown ordering. Every
+path withdraws port-set membership, cancels unreplied send-once rights and
+removes verified trap enrollment exactly once.
+
 A gate answer is owed exactly once for every request the kernel accepted, on
 the send-once right the request carried. A client whose receive fails after
 its request was sent — a timeout, an interruption or a malformed arrival —

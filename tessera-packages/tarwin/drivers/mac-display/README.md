@@ -13,11 +13,14 @@ and frame identity. Scanout is registered as a command-buffer completion
 handler before that same blit command buffer commits, never through an
 independent immediate `MTLDrawable.present` or Metal's schedule-time
 convenience presentation, either of which could expose the target while its
-copy is still running. The view reports presentation only after both the window
-blit has completed on the GPU and the matching drawable callback carries a
-finite, positive `presentedTime`, in either callback order. The driver copy
-and the window blit alone are not presentation. Host transport (including
-XPC authorization and IOSurface transfer) is provided by Tessera.app.
+copy is still running. The completion edge also revalidates the frame's mode
+generation before invoking the drawable: Metal cannot cancel a committed copy,
+but a frame invalidated by resize, removal or output shutdown never reaches
+scanout. The view reports presentation only after both the window blit has
+completed on the GPU and the matching drawable callback carries a finite,
+positive `presentedTime`, in either callback order. The driver copy and the
+window blit alone are not presentation. Host transport (including XPC
+authorization and IOSurface transfer) is provided by Tessera.app.
 
 ## Scanout input capture
 

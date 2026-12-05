@@ -56,6 +56,13 @@ public struct BlockQosProcessCeilings: ~Copyable {
   /// exact teardown removal. Public because capacity admission is part of
   /// the fixed-storage contract a composition validates at boot.
   public private(set) var count = 0
+  /// Whether fixed storage ever refused admission of a new process
+  /// projection. This is historical boot-capacity evidence, not transient
+  /// fullness: consumer protocols such as lifecycle policy publication have
+  /// no failure result, so the refusal must remain observable instead of
+  /// disappearing into a dropped Boolean. Updates of admitted processes and
+  /// later successful admissions do not clear it.
+  public private(set) var didOverflow = false
 
   /// Make a directory over caller-pinned storage. `slots` are initialized
   /// empty (`BlockQosCeilingSlot()`); `buckets` need only be initialized
@@ -142,7 +149,10 @@ public struct BlockQosProcessCeilings: ~Copyable {
       if terminating { unsafe slots[existing].terminating = true }
       return true
     }
-    guard vacantHead >= 0 else { return false }
+    guard vacantHead >= 0 else {
+      didOverflow = true
+      return false
+    }
     let index = Int(vacantHead)
     vacantHead = unsafe slots[index].next
     let bucket = bucketIndex(of: process)
@@ -243,6 +253,12 @@ public struct BlockQosProcessThreading<Context: BlockQosExecutionContext & ~Copy
   /// Projections now live in this threading adapter. The process count is
   /// the count of admitted projections, not historical publications.
   public var processCount: Int { ceilings.count }
+
+  /// Whether fixed ceiling storage ever refused admission of a new process.
+  /// Compositions inspect this after lifecycle worker drains; a true value is
+  /// a capacity-contract failure and never means another projection was
+  /// displaced or corrupted.
+  public var didOverflow: Bool { ceilings.didOverflow }
 
   /// Publish or replace the job I/O ceiling and terminating bit of one
   /// process. False is fixed-capacity refusal (or process ID zero) and means

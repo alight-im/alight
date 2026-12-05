@@ -106,6 +106,14 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.rows.contains { $0 == "limit-behavior\tport-packets\tcompleted-passed" })
   }
 
+  func testTimerLimitHolds() {
+    let result = run("limits.timers")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "timer limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\ttimers\tcompleted-passed" })
+  }
+
   func testMeasuredFirmwareHolds() {
     let result = run("security.measured-firmware")
     XCTAssertEqual(

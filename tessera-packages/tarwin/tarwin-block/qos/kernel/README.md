@@ -15,7 +15,9 @@ the integration. A job-tree standing's `ioRank` is published under the process
 object's KOID; a terminating gate unauthenticates new mediated client work at
 once, while exact removal remains the lifecycle owner's teardown operation.
 `applyStanding(of:tasks:)` is intended for the queued work a `CallMachine.kick`
-implementation runs outside the job-tree lock.
+implementation runs outside the job-tree lock. Its fixed-capacity refusal also
+sets the projection's `didOverflow` evidence, so the refusal remains visible
+when publication is composed through lifecycle's resultless consumer edge.
 
 Run filtered package tests on the host. These tests compose the native
 scheduler on a single host processor model, use a real job tree for the

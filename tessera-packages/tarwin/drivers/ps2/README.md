@@ -70,16 +70,17 @@ hardware that is not HID is translated to HID).
   selects absolute packets with its stream and rate sequence; version 6
   uses its monitor-mode register write. Version 7 reads its sensor pitch
   registers, writes its mode register and decodes the two positions of its
-  TWO and MULTI packets, tracking contact identities by nearest position;
-  its NEW discontinuity packets are ignored, its false-positive maximum
-  second position is dropped, and a clickpad's button-area bits count
+  TWO and MULTI packets, tracking contact identities by balanced position
+  matching; its NEW discontinuity packets are ignored, its false-positive
+  maximum second position is dropped, and a clickpad's button-area bits count
   contacts rather than becoming right and middle buttons. Bare pass-through
   PS/2 packets are dropped whole. Versions 1, 2 and 6 become a one-contact
-  precision touchpad with pressure; versions 3, 4, 5 and 7 become
-  two-contact ones, the exact position followed by the bounding-box corner
-  their semi-multi-touch bitmaps give the second contact in versions 3
-  through 5, or the nearest-position tracked second contact in version 7.
-  Version 4 spreads one
+  precision touchpad with pressure; versions 3, 4 and 5 become two-contact
+  ones, the exact position followed by the bounding-box corner their
+  semi-multi-touch bitmaps give the second contact. Version 7 becomes a
+  four-slot precision touchpad even though each packet positions at most
+  two contacts, so balanced tracking can start a replacement contact in
+  an unused slot instead of forcing it over a continuing contact. Version 4 spreads one
   bitmap over three packets and keeps the last whole bitmap in force
   while the next one assembles. Version 5's bitmap packet is one compressed
   palm image whose X profile runs opposite its sensor coordinates. Version

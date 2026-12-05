@@ -20,6 +20,14 @@ import KCore
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cntpct") private func readCNTPCT() -> UInt64
   @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_read_cnthctl") private func readCNTHCTL() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_write_cnthctl") private func writeCNTHCTL(_ value: UInt64)
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_read_cntvoff") private func readCNTVOFF() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_write_cntvoff") private func writeCNTVOFF(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_cnthp_ctl") private func readCNTHPControl() -> UInt64
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_cnthp_ctl") private func writeCNTHPControl(_ value: UInt64)
@@ -218,12 +226,51 @@ import KCore
   @_semantics("tarwin.context.any")
   public func armVirtualCounter() -> UInt64 { readCNTVCT() }
 
-  /// Physical counter used as host monotonic time evidence. CNTVCT remains
-  /// available for composition code that has proved the virtual offset; the
-  /// timer itself is the EL2 physical CNTHP timer, not an EL1 timer owned by
-  /// a guest or lower-level runtime.
+  /// Physical counter used as host monotonic time evidence. In the fixed
+  /// E2H+TGE host regime direct CNTVCT reads use this same time base: the
+  /// guest-virtualization offset is not applied to host or process counter
+  /// reads. The deadline timer itself is the EL2 physical CNTHP timer, not an
+  /// EL1 timer owned by a guest or lower-level runtime.
   @_semantics("tarwin.context.any")
   public func armPhysicalCounter() -> UInt64 { readCNTPCT() }
+
+  /// The EL0 counter/timer grants currently published for the fixed host
+  /// regime. Only the owned access field is reported; optional virtualization
+  /// controls in the rest of CNTHCTL_EL2 are not user-counter evidence.
+  @_semantics("tarwin.context.any")
+  public func armUserCounterAccess() -> ArmUserCounterAccess {
+    ArmUserCounterAccess(rawValue: readCNTHCTL() & ArmUserCounterAccess.validBits)
+  }
+
+  /// Replace exactly the EL0 counter/timer access field of CNTHCTL_EL2,
+  /// preserving every other control. Returns false without changing machine
+  /// state when the requested grant carries a bit outside the owned field, or
+  /// when the readback does not prove the exact complete write.
+  @_semantics("tarwin.context.any")
+  public func armPublishUserCounterAccess(_ access: ArmUserCounterAccess) -> Bool {
+    guard let write = armCounterControlWriteValue(current: readCNTHCTL(), access: access)
+    else { return false }
+    writeCNTHCTL(write)
+    return readCNTHCTL() == write
+  }
+
+  /// The exact CNTVOFF_EL2 evidence. In the fixed E2H+TGE host regime the
+  /// offset does not apply to direct host or process counter reads; it is
+  /// owned machine state rather than a §17.1 zero-offset prerequisite.
+  @_semantics("tarwin.context.any")
+  public func armVirtualCounterOffset() -> ArmVirtualCounterOffset {
+    ArmVirtualCounterOffset(rawValue: readCNTVOFF())
+  }
+
+  /// Publish an exact virtual-counter offset and prove it by readback. Every
+  /// bit pattern is architecturally valid; whether the machine may carry one
+  /// for nested or lower-level virtualization policy belongs to the caller.
+  @_semantics("tarwin.context.any")
+  public func armPublishVirtualCounterOffset(_ offset: ArmVirtualCounterOffset) -> Bool {
+    writeCNTVOFF(offset.rawValue)
+    return readCNTVOFF() == offset.rawValue
+  }
+
   @_semantics("tarwin.context.any")
   public func armEL2PhysicalTimerControl() -> UInt64 { readCNTHPControl() }
   @_semantics("tarwin.context.any")

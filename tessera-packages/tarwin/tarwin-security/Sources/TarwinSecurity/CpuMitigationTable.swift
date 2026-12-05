@@ -191,85 +191,90 @@ public func seedMitigationTable(train: UInt32) -> CpuMitigationTable {
       | SpeculativeMitigations.guestExitFlush.rawValue)
   let fullBoundary = fullUserBoundary.union(fullGuest)
   var table = CpuMitigationTable(train: train)
-  func appendSeed(_ row: CpuMitigationRow) {
+  func appendSeed(_ row: CpuMitigationRow, into table: inout CpuMitigationTable) {
     // Seed composition is fixed source, not runtime input. A capacity failure
     // is a kernel build defect and must trap in development rather than drop
     // a row and admit a CPU whose mitigation rule disappeared.
     precondition(table.append(row), "CPU mitigation seed exceeds fixed table capacity")
   }
-  func x64(_ vendor: UInt32, family: UInt32) {
+  func x64(_ vendor: UInt32, family: UInt32, into table: inout CpuMitigationTable) {
     appendSeed(
       CpuMitigationRow(
         architecture: .x64,
         x64Vendor: vendor, x64Family: family, x64ModelLow: 0, x64ModelHigh: 0xFF,
-        required: fullBoundary, vulnerableToSiblingLeak: true))
+        required: fullBoundary, vulnerableToSiblingLeak: true),
+      into: &table)
   }
-  func arm(_ implementer: UInt8, _ part: UInt16, threaded: Bool = false) {
+  func arm(
+    _ implementer: UInt8, _ part: UInt16, into table: inout CpuMitigationTable,
+    threaded: Bool = false
+  ) {
     appendSeed(
       CpuMitigationRow(
         architecture: .aarch64,
         armImplementer: implementer, armPart: part,
-        required: fullBoundary, vulnerableToSiblingLeak: threaded))
+        required: fullBoundary, vulnerableToSiblingLeak: threaded),
+      into: &table)
   }
 
   // x64. Intel family 6 is every Core, Xeon and Atom line since 2006; the
   // per-model differences (which branch-history sequence, whether IBRS is
   // always on) are enumerated by the CPU and resolved by the architecture
   // package. Most of the family is hyper-threaded.
-  x64(x64VendorIntel, family: 6)
+  x64(x64VendorIntel, family: 6, into: &table)
   // AMD Zen through Zen 2 (0x17), Zen 3 and Zen 4 (0x19), Zen 5 (0x1A); all
   // have two threads per core.
-  x64(x64VendorAMD, family: 0x17)
-  x64(x64VendorAMD, family: 0x19)
-  x64(x64VendorAMD, family: 0x1A)
+  x64(x64VendorAMD, family: 0x17, into: &table)
+  x64(x64VendorAMD, family: 0x19, into: &table)
+  x64(x64VendorAMD, family: 0x1A, into: &table)
 
   // aarch64, implementer 0x41 (Arm). The three Arm-designed cores with two
   // threads per core come first.
-  arm(0x41, 0xD06, threaded: true)  // Cortex-A65
-  arm(0x41, 0xD43, threaded: true)  // Cortex-A65AE
-  arm(0x41, 0xD4A, threaded: true)  // Neoverse E1
+  arm(0x41, 0xD06, into: &table, threaded: true)  // Cortex-A65
+  arm(0x41, 0xD43, into: &table, threaded: true)  // Cortex-A65AE
+  arm(0x41, 0xD4A, into: &table, threaded: true)  // Neoverse E1
   // Single-threaded Arm-designed cores.
-  arm(0x41, 0xD05)  // Cortex-A55
-  arm(0x41, 0xD07)  // Cortex-A57
-  arm(0x41, 0xD08)  // Cortex-A72
-  arm(0x41, 0xD0A)  // Cortex-A75
-  arm(0x41, 0xD0B)  // Cortex-A76
-  arm(0x41, 0xD0E)  // Cortex-A76AE
-  arm(0x41, 0xD0D)  // Cortex-A77
-  arm(0x41, 0xD41)  // Cortex-A78
-  arm(0x41, 0xD42)  // Cortex-A78AE
-  arm(0x41, 0xD4B)  // Cortex-A78C
-  arm(0x41, 0xD46)  // Cortex-A510
-  arm(0x41, 0xD80)  // Cortex-A520
-  arm(0x41, 0xD47)  // Cortex-A710
-  arm(0x41, 0xD4D)  // Cortex-A715
-  arm(0x41, 0xD81)  // Cortex-A720
-  arm(0x41, 0xD87)  // Cortex-A725
-  arm(0x41, 0xD44)  // Cortex-X1
-  arm(0x41, 0xD4C)  // Cortex-X1C
-  arm(0x41, 0xD48)  // Cortex-X2
-  arm(0x41, 0xD4E)  // Cortex-X3
-  arm(0x41, 0xD82)  // Cortex-X4
-  arm(0x41, 0xD85)  // Cortex-X925
-  arm(0x41, 0xD0C)  // Neoverse N1
-  arm(0x41, 0xD49)  // Neoverse N2
-  arm(0x41, 0xD8E)  // Neoverse N3
-  arm(0x41, 0xD40)  // Neoverse V1
-  arm(0x41, 0xD4F)  // Neoverse V2
-  arm(0x41, 0xD84)  // Neoverse V3
-  arm(0x41, 0xD83)  // Neoverse V3AE
+  arm(0x41, 0xD05, into: &table)  // Cortex-A55
+  arm(0x41, 0xD07, into: &table)  // Cortex-A57
+  arm(0x41, 0xD08, into: &table)  // Cortex-A72
+  arm(0x41, 0xD0A, into: &table)  // Cortex-A75
+  arm(0x41, 0xD0B, into: &table)  // Cortex-A76
+  arm(0x41, 0xD0E, into: &table)  // Cortex-A76AE
+  arm(0x41, 0xD0D, into: &table)  // Cortex-A77
+  arm(0x41, 0xD41, into: &table)  // Cortex-A78
+  arm(0x41, 0xD42, into: &table)  // Cortex-A78AE
+  arm(0x41, 0xD4B, into: &table)  // Cortex-A78C
+  arm(0x41, 0xD46, into: &table)  // Cortex-A510
+  arm(0x41, 0xD80, into: &table)  // Cortex-A520
+  arm(0x41, 0xD47, into: &table)  // Cortex-A710
+  arm(0x41, 0xD4D, into: &table)  // Cortex-A715
+  arm(0x41, 0xD81, into: &table)  // Cortex-A720
+  arm(0x41, 0xD87, into: &table)  // Cortex-A725
+  arm(0x41, 0xD44, into: &table)  // Cortex-X1
+  arm(0x41, 0xD4C, into: &table)  // Cortex-X1C
+  arm(0x41, 0xD48, into: &table)  // Cortex-X2
+  arm(0x41, 0xD4E, into: &table)  // Cortex-X3
+  arm(0x41, 0xD82, into: &table)  // Cortex-X4
+  arm(0x41, 0xD85, into: &table)  // Cortex-X925
+  arm(0x41, 0xD0C, into: &table)  // Neoverse N1
+  arm(0x41, 0xD49, into: &table)  // Neoverse N2
+  arm(0x41, 0xD8E, into: &table)  // Neoverse N3
+  arm(0x41, 0xD40, into: &table)  // Neoverse V1
+  arm(0x41, 0xD4F, into: &table)  // Neoverse V2
+  arm(0x41, 0xD84, into: &table)  // Neoverse V3
+  arm(0x41, 0xD83, into: &table)  // Neoverse V3AE
   // Implementer 0x51 (Qualcomm).
-  arm(0x51, 0x804)  // Kryo 4xx Gold
-  arm(0x51, 0x805)  // Kryo 4xx Silver
-  arm(0x51, 0x001)  // Oryon
+  arm(0x51, 0x804, into: &table)  // Kryo 4xx Gold
+  arm(0x51, 0x805, into: &table)  // Kryo 4xx Silver
+  arm(0x51, 0x001, into: &table)  // Oryon
   // Implementer 0xC0 (Ampere).
-  arm(0xC0, 0xAC3)  // Ampere-1
-  arm(0xC0, 0xAC4)  // Ampere-1A
+  arm(0xC0, 0xAC3, into: &table)  // Ampere-1
+  arm(0xC0, 0xAC4, into: &table)  // Ampere-1A
   // Implementer 0x00 is reserved for software models. Part 0x051 is the
   // QEMU `max` CPU, which the emulator suites boot. It does not speculate,
   // but the kernel under test runs the same paths as on hardware, so the row
   // asks for everything, core scheduling included.
-  arm(0x00, 0x051, threaded: true)
+  arm(0x00, 0x051, into: &table, threaded: true)
 
   // rv64. No commercial part with the mandatory column of section 5 has
   // published speculation guidance, so no vendor has a row and its CPUs are
@@ -280,7 +285,8 @@ public func seedMitigationTable(train: UInt32) -> CpuMitigationTable {
   appendSeed(
     CpuMitigationRow(
       architecture: .rv64, rvVendor: 0,
-      required: fullBoundary, vulnerableToSiblingLeak: true))
+      required: fullBoundary, vulnerableToSiblingLeak: true),
+    into: &table)
   return table
 }
 

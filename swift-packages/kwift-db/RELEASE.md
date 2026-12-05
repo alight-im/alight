@@ -23,6 +23,8 @@
 
 - Replication-log suffix reads, conflict truncation and snapshot retention now scan only the numeric entry range they act on. Compacting or following a long log no longer reads entries that the operation is guaranteed to ignore.
 
+- Replication append messages carry one byte-bounded piece of a long log suffix rather than the whole tail in one frame. Oversized single entries still replicate whole because entries are atomic, acknowledgements chain the next piece immediately instead of waiting for one heartbeat per piece, and commit advancement reads only the log prefix that can already have a majority.
+
 ## Added
 
 - `Replica.keepLingering(_:)`: keeps up to a given number of queries subscribed after `unsubscribe`, newest kept. Subscribing again with the same name and arguments takes the lingering query back with its current result and readiness, so a page opened again shows at once with no round trip. Lingering queries report no events; the oldest past the limit are unsubscribed for real. The default, 0, keeps the spec's behaviour. `names` limits it to some queries, so one-off subscriptions (a search per keystroke) end at once instead of pushing the others out.

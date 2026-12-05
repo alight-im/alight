@@ -683,8 +683,8 @@ final class ALPSTests: XCTestCase {
     XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 500)
     XCTAssertEqual(down[6], 0, "version 7 carries no pressure")
     XCTAssertEqual(down[7], 0x04, "the second contact is absent but keeps its identity")
-    XCTAssertEqual(down[13], 1)
-    XCTAssertEqual(down[14], 3)
+    XCTAssertEqual(down[25], 1)
+    XCTAssertEqual(down[26], 3)
   }
 
   func testVersionSevenContactIdentitiesFollowPositionsAcrossPacketOrder() throws {
@@ -696,7 +696,21 @@ final class ALPSTests: XCTestCase {
     XCTAssertEqual(moved[7], 0x07)
     XCTAssertEqual(Int(moved[8]) | Int(moved[9]) << 8, 528)
     XCTAssertEqual(Int(moved[10]) | Int(moved[11]) << 8, 528)
-    XCTAssertEqual(moved[13], 2)
+    XCTAssertEqual(moved[25], 2)
+  }
+
+  func testAVersionSevenPoorlyMatchingPositionStartsInAnUnusedSlot() throws {
+    var decoder = PS2ALPSDecoder(info: infoV7())
+    _ = feed(&decoder, packetV7Two(x0: 64, y0: 64, x1: 64, y1: 448))
+    let moved = report(feed(&decoder, packetV7Two(x0: 128, y0: 512, x1: 64, y1: 576)))
+    XCTAssertEqual(moved[1], 0, "the first contact ends rather than being force-matched")
+    XCTAssertEqual(moved[7], 0x07)
+    XCTAssertEqual(Int(moved[8]) | Int(moved[9]) << 8, 64)
+    XCTAssertEqual(Int(moved[10]) | Int(moved[11]) << 8, 576)
+    XCTAssertEqual(moved[13], 0x0b, "the replacement contact uses the first unused identity")
+    XCTAssertEqual(Int(moved[14]) | Int(moved[15]) << 8, 128)
+    XCTAssertEqual(Int(moved[16]) | Int(moved[17]) << 8, 512)
+    XCTAssertEqual(moved[25], 2)
   }
 
   func testAVersionSevenIdlePacketLiftsContactsAndButtons() throws {
@@ -705,8 +719,8 @@ final class ALPSTests: XCTestCase {
     let idle = report(feed(&decoder, [0x48, 0x00, 0x40, 0x48, 0x00, 0x00]))
     XCTAssertEqual(idle[1], 0)
     XCTAssertEqual(idle[7], 0x04)
-    XCTAssertEqual(idle[13], 0)
-    XCTAssertEqual(idle[14], 0)
+    XCTAssertEqual(idle[25], 0)
+    XCTAssertEqual(idle[26], 0)
     XCTAssertEqual(Int(idle[2]) | Int(idle[3]) << 8, 1000,
       "an inactive contact keeps its last position in the fixed HID report")
   }
@@ -722,14 +736,14 @@ final class ALPSTests: XCTestCase {
     var decoder = PS2ALPSDecoder(info: infoV7())
     let down = report(feed(&decoder, packetV7Two(x0: 1000, y0: 500, x1: 0xff0, y1: 0)))
     XCTAssertEqual(down[7], 0x04)
-    XCTAssertEqual(down[13], 1)
+    XCTAssertEqual(down[25], 1)
   }
 
   func testAVersionSevenClickpadCountsButtonAreaContactsSeparately() throws {
     var decoder = PS2ALPSDecoder(info: infoV7(buttonPad: true))
     let down = report(feed(&decoder, packetV7Multi(fingers: 4, buttonAreaBits: 0x30)))
-    XCTAssertEqual(down[13], 6)
-    XCTAssertEqual(down[14] & 0x06, 0, "the button-area bits are not right and middle buttons")
+    XCTAssertEqual(down[25], 6)
+    XCTAssertEqual(down[26] & 0x06, 0, "the button-area bits are not right and middle buttons")
   }
 
   func testAVersionSevenTrackstickPacketMovesNoContactButReportsItsButtons() throws {
@@ -738,8 +752,8 @@ final class ALPSTests: XCTestCase {
     let stick = report(feed(&decoder, [0x48, 0xc9, 0x40, 0x48, 0x06, 0x00]))
     XCTAssertEqual(Int(stick[2]) | Int(stick[3]) << 8, 1000)
     XCTAssertEqual(Int(stick[4]) | Int(stick[5]) << 8, 500)
-    XCTAssertEqual(stick[13], 1)
-    XCTAssertEqual(stick[14], 1)
+    XCTAssertEqual(stick[25], 1)
+    XCTAssertEqual(stick[26], 1)
   }
 
   func testResumeRewritesVersionSevenRegisters() throws {

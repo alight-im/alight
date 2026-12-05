@@ -1,10 +1,7 @@
 import Darwin
-import Dispatch
 import Foundation
-import Synchronization
 import TarwinABI
 import TarwinArchHosted
-import TarwinGateTransport
 import TarwinHostedGate
 import TarwinHostedImage
 import TarwinKernelGate
@@ -21,70 +18,21 @@ private final class TestHost: TarwindHost {
   func panic(record: [UInt8]) { Issue.record("kernel panicked") }
 }
 
-private final class HookTrapSink: HostExceptionSink {
-  let hooks: TarwindLaunchHooks
-  let process: TarwindProcessID
-  let wrongThreadProcess: TarwindProcessID
-  let gates: [UInt64: UInt64]
-  let fatalSite: UInt64
-  let stopped = DispatchSemaphore(value: 0)
-  let dispatcher = Mutex<KernelGateDispatch?>(nil)
-  let faultThread = Mutex<UInt64?>(nil)
-
-  init(hooks: TarwindLaunchHooks, process: TarwindProcessID, wrongThreadProcess: TarwindProcessID,
-    gates: [UInt64: UInt64], fatalSite: UInt64
-  ) {
-    self.hooks = hooks
-    self.process = process
-    self.wrongThreadProcess = wrongThreadProcess
-    self.gates = gates
-    self.fatalSite = fatalSite
-  }
-
-  func handle(_ fault: HostException) -> HostExceptionDisposition {
-    if let authorization = hooks.authorizeTrap(process, fault) {
-      faultThread.withLock { $0 = fault.thread.threadID }
-      #expect(hooks.authorizeTrap(wrongThreadProcess, fault) == nil)
-      #expect(gates[fault.pc] == authorization.originalPC)
-      let x = authorization.arguments
-      let request = GateRequest(threadID: authorization.threadID, number: authorization.number,
-        arguments: CallRegisters(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]))
-      guard dispatcher.withLock({ $0?.authorizeTrap(request) == true }) else { return .terminate }
-      var resumed = fault.state
-      resumed.pc = authorization.resumePC
-      return .resume(resumed)
-    }
-    #expect(fault.kind == .breakpoint)
-    #expect(fault.pc == fatalSite)
-    return .terminate
-  }
-
-  func taskTerminationFinished(_ exception: HostException, status: Int32) {
-    #expect(status == KERN_SUCCESS)
-    #expect(exception.handlingError == KERN_SUCCESS)
-    stopped.signal()
-  }
-}
-
 @Test func spawnedTaskTrapsWaitsInKernelAndReadsTLSAfterReply() throws {
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
   defer { try? FileManager.default.removeItem(at: directory) }
   let executable = try taskExecutable()
-  let adapter = HostedKernelLaunchHooks()
-  let hooks = adapter.hooks
-  let kernel = try Tarwind.boot(.init(
+  let service = try HostedSystemCallGate.boot(.init(
     diskPath: directory.appendingPathComponent("disk").path,
     systemImagePath: directory.appendingPathComponent("image").path,
     panicRecordPath: directory.appendingPathComponent("panic").path,
-    taskExecutablePath: executable), host: TestHost(), devices: HostDeviceRegistry(), hooks: hooks)
-  defer { kernel.shutdown() }
+    taskExecutablePath: executable), host: TestHost(), devices: HostDeviceRegistry())
+  defer { service.kernel.shutdown() }
+  defer { service.close() }
+  let kernel = service.kernel
+  let hooks = service.hooks
   let process = kernel.createKernelProcess(name: "hosted-trap-test")
-  let wrongThreadProcess = kernel.createKernelProcess(name: "wrong-thread-test")
-  defer {
-    adapter.removeProcess(process)
-    adapter.removeProcess(wrongThreadProcess)
-  }
   var create = TarwinCallRegisters(number: TarwinCall.eventCreate)
   guard case .completed(let event) = kernel.gate.call(process: process, registers: &create),
     event.status == 0 else { Issue.record("event creation failed"); return }
@@ -108,27 +56,7 @@ private final class HookTrapSink: HostExceptionSink {
     0xd400_1001,  // unlisted svc #0x80; must never reach XNU
   ], at: text, listedTraps: [text + 8], veneersAt: veneer)
 
-  let sink = HookTrapSink(hooks: hooks, process: process, wrongThreadProcess: wrongThreadProcess,
-    gates: image.gateTrapSites, fatalSite: text + 32)
-  let exceptionPort = try HostExceptionPort(sink: sink)
-  let exceptionSend = try exceptionPort.makeSend()
-  let task = try TaskSpawner.spawn(executable: executable, exceptionPort: exceptionSend.rawName)
-  defer {
-    if waitpid(task.pid, nil, WNOHANG) == 0 {
-      kill(task.pid, SIGKILL)
-      while waitpid(task.pid, nil, 0) == -1 && errno == EINTR {}
-    }
-    withExtendedLifetime(exceptionPort) {}
-  }
-  let dispatcher = KernelGateDispatch(
-    gate: kernel.gate, process: process, port: task.gateReceive, pid: task.pid)
-  defer {
-    sink.dispatcher.withLock { $0 = nil }
-    dispatcher.close()
-  }
-  sink.dispatcher.withLock { $0 = dispatcher }
-  let ports = try GatePortSet()
-  try #require(ports.insert(task.gateReceive) == KERN_SUCCESS)
+  let task = try service.spawn(process: process, executable: executable)
 
   func command(_ command: TaskCommand, entry: mach_port_t = 0) throws {
     try #require(try task.command(command, memoryEntry: entry, timeout: 2_000).get().status == KERN_SUCCESS)
@@ -150,7 +78,6 @@ private final class HookTrapSink: HostExceptionSink {
   try command(.createThread(id: 1, entry: text, argument: 0, stack: stack, tls: tcb))
   let kernelThreadID = try task.threadIdentity(id: 1).get()
   hooks.enroll(process, image.gateTrapSites, [kernelThreadID: 1])
-  hooks.enroll(wrongThreadProcess, image.gateTrapSites, [kernelThreadID == 1 ? 2 : 1: 1])
   var registers = InlineArray<31, UInt64>(repeating: 0)
   registers[0] = event.first
   registers[1] = 8
@@ -162,22 +89,31 @@ private final class HookTrapSink: HostExceptionSink {
     registers: registers, stack: stack, pc: text, cpsr: 0)))
   try command(.resumeThread(id: 1))
 
-  let call = try ports.receive(timeout: 2_000).get()
-  #expect(sink.faultThread.withLock { $0 } == kernelThreadID)
-  #expect(call.senderPID == task.pid)
-  #expect(report[0] == tcb)
-  try #require(dispatcher.dispatch(call) == .blocked)
-  #expect(dispatcher.completeReady() == 0)
-  #expect(sink.stopped.wait(timeout: .now()) == .timedOut)
+  // The gate must have parked the thread in the kernel before the test signals;
+  // otherwise this would only exercise a wait that happened to complete at entry.
+  try #require(waitUntil(2) { report[0] == tcb })
+  try #require(waitUntil(2) { service.waitingCount(for: process) == 1 })
+  #expect(report[2] & 8 == 0)
   var signal = TarwinCallRegisters(number: TarwinCall.objectSignal, arguments: CallRegisters(event.first, 8))
   guard case .completed(let result) = kernel.gate.call(process: process, registers: &signal),
     result.status == 0 else { Issue.record("event signal failed"); return }
-  try #require(dispatcher.completeReady() == 1)
-  try #require(sink.stopped.wait(timeout: .now() + 2) == .success)
+
+  // Completion is pumped by the composed gate service rather than by this test.
+  try #require(waitUntil(2) { report[2] & 8 == 8 })
+  try #require(waitUntil(4) { !kernel.containsProcess(process) })
+  try #require(waitUntil(2) { !service.isRegistered(process: process) })
   #expect(report[1] == 0)
-  #expect(report[2] & 8 == 8)
   #expect(report[3] == tcb)
   #expect(report[4] == scratchValue)
+}
+
+private func waitUntil(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+  let deadline = Date().addingTimeInterval(timeout)
+  while Date() < deadline {
+    if condition() { return true }
+    usleep(1_000)
+  }
+  return condition()
 }
 
 private func mapCode(
