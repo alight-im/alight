@@ -925,6 +925,13 @@ if have nice; then
     # machine-local LLVM binutils beside the compiler. A host without them
     # reports harness absence rather than failing the kernel property.
     if llvm_tool llvm-objdump; then
+        # Memory reclamation and virtualization are kernel composition code
+        # beside the memory-call and memory-port gates above. Their gates
+        # compile the split modules with the real TarwinMM dependency and
+        # disassemble the objects for the kernel-profile register and unwind
+        # rules, so they stand in the object-disassembling half of this set.
+        run_embedded_script "$root/tarwin-mm/reclaim/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+        run_embedded_script "$root/tarwin-mm/virt/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
         run_embedded_script "$root/tarwin-sync/advanced/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
         run_embedded_script "$root/tarwin-time/deep/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
         run_embedded_script "$root/tarwin-panic/record/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi

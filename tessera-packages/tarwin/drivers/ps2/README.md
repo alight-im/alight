@@ -56,8 +56,8 @@ hardware that is not HID is translated to HID).
   packet, a multi-finger tap in a button zone is not a wired click, and a
   header with the forbidden absolute-mode bit resynchronizes the decoder.
   A broken packet resynchronizes the decoder, and sleep or a device reset
-  first reports every contact and button up. ALPS protocol versions 1, 2,
-  3, 4, 5, 6 and 7 are detected by their E6, E7 and EC reports, the model
+  first reports every contact and button up. ALPS protocol versions 1
+  through 8 are detected by their E6, E7 and EC reports, the model
   signature table and the command-mode firmware response. Versions 1 and 2
   have their tapping and absolute-mode knocks selected. Version 3's
   Pinnacle and Rushmore generations are distinguished, their trackstick
@@ -68,7 +68,9 @@ hardware that is not HID is translated to HID).
   5 reads its Dolphin electrode counts through the command-mode geometry
   query, derives its coordinate range and bitmap widths from them and
   selects absolute packets with its stream and rate sequence; version 6
-  uses its monitor-mode register write. Version 7 reads its sensor pitch
+  uses its monitor-mode register write. Version 8 selects its SS4 absolute
+  form with its stream and rate sequence and lowers its noise-packet rate
+  in register 0x001d. Version 7 reads its sensor pitch
   registers, writes its mode register and decodes the two positions of its
   TWO and MULTI packets, tracking contact identities by balanced position
   matching; its NEW discontinuity packets are ignored, its false-positive
@@ -99,7 +101,14 @@ hardware that is not HID is translated to HID).
   position in the release packet. The hardware tap is the pressure
   the firmware means by it, a tap becoming a drag inserts the zero-pressure
   break the hardware omits, and a model's hardware wheel is its signed
-  relative wheel field. DualPoint stick movement packets are not contacts,
+  relative wheel field. Version 8's SS4 and SS4+ geometry, clickpad shape
+  and DualPoint facts come from its one-time programmable rows and, when
+  those do not name a stick, the 0x00d7 register. Its one-contact packets
+  carry pressure, its two-contact packets start a two-packet sequence when
+  three or more contacts follow, its MULTI packets supply positions three
+  and four and the three-to-five-contact count, and positions without
+  hardware identities are tracked across packets by balanced nearest
+  matching. DualPoint stick movement packets are not contacts,
   though their shared button bits still reach the pad.
 - A device that announces itself again (plugged in, or reset by a brown-out)
   is brought up again; held keys are released and lights put back. When it
@@ -126,7 +135,7 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: ALPS protocol versions 8 and later, and the Synaptics,
+Not implemented: ALPS protocol versions 9 and later, and the Synaptics,
 Cypress, Elantech or ALPS pass-through pointing stick as a second device
 (its movement is unserved; its buttons reach the pad as the combined
 state the hardware means them to be).

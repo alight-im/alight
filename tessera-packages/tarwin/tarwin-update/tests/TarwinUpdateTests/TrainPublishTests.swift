@@ -564,4 +564,25 @@ final class ReleaseWorld {
     }
     #expect(found == whole.objects.filter { $0.key.hasPrefix("BOOT-") })
   }
+
+  @Test func anInterruptedPartialIsReplacedExactly() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let final = root.appendingPathComponent("IMAGE-A.TDL")
+    let partial = final.appendingPathExtension("partial")
+    try Data([UInt8](repeating: 0xAA, count: 32)).write(to: partial)
+
+    var directory = TrainDirectory(path: root.path)
+    let began = directory.begin("IMAGE-A.TDL")
+    #expect(began)
+    let replacement = [UInt8](repeating: 0x5A, count: 8)
+    let appended = replacement.withUnsafeBytes { directory.append($0) }
+    let ended = directory.end()
+    #expect(appended && ended)
+    let published = try Data(contentsOf: final)
+    #expect(published == Data(replacement))
+    #expect(!FileManager.default.fileExists(atPath: partial.path))
+  }
 }

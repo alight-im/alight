@@ -161,13 +161,14 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertNil(window.read(at: 4096, count: 1))
   }
 
-  /// A minimal empty FAT12 volume, written as bytes over the hosted sector
-  /// medium. Its first allocation-table entry carries the media descriptor
-  /// that the independent format layout requires; every other root and data
-  /// byte is the zero state of the fresh hosted image.
-  private func writeEmptyFat12(
+  /// A minimal empty FAT volume, written as bytes over the hosted sector
+  /// medium. Its first allocation-table entries carry the media descriptor
+  /// and the format's clean state; every other root and data byte is the zero
+  /// state of the fresh hosted image. The default geometry is FAT12, while
+  /// 4,200 sectors with a 17-sector allocation table is the FAT16 fixture.
+  private func writeEmptyFat(
     to media: inout SectorVolumeMedia<HostedBlockSectorMedia>, at: UInt64 = 0,
-    totalSectors: Int = 100
+    totalSectors: Int = 100, fatSectors: Int = 1
   ) {
     func put(_ bytes: inout [UInt8], _ at: Int, _ value: Int, _ count: Int) {
       for index in 0..<count {
@@ -185,7 +186,7 @@ final class HostedSectorMediaTests: XCTestCase {
     put(&boot, 17, 16, 2)
     put(&boot, 19, totalSectors, 2)
     boot[21] = 0xf8
-    put(&boot, 22, 1, 2)
+    put(&boot, 22, fatSectors, 2)
     boot[510] = 0x55
     boot[511] = 0xaa
     XCTAssertTrue(media.write(at: at, bytes: boot))
@@ -193,6 +194,8 @@ final class HostedSectorMediaTests: XCTestCase {
     table[0] = 0xf8
     table[1] = 0xff
     table[2] = 0xff
+    let dataSectors = totalSectors - fatSectors - 2
+    if dataSectors >= 4085 { table[3] = 0xff }
     XCTAssertTrue(media.write(at: at + 512, bytes: table))
   }
 
@@ -200,7 +203,7 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/fat.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media)
+    writeEmptyFat(to: &media)
 
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
     defer { raw.deallocate() }
@@ -276,7 +279,7 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/partitioned-fat.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media, at: 4096)
+    writeEmptyFat(to: &media, at: 4096)
     writeMBR(to: &media, entries: [(0x0b, 1, 13)])
 
     let probed = HostedRemovableProbe.volumes(device: device)
@@ -302,8 +305,8 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/two-partitions.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 32)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media, at: 4096, totalSectors: 100)
-    writeEmptyFat12(to: &media, at: 15 * 4096, totalSectors: 80)
+    writeEmptyFat(to: &media, at: 4096, totalSectors: 100)
+    writeEmptyFat(to: &media, at: 15 * 4096, totalSectors: 80)
     writeMBR(to: &media, entries: [(0x0b, 1, 13), (0x0c, 15, 13)])
 
     let probed = HostedRemovableProbe.volumes(device: device)
@@ -345,8 +348,8 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/batch-partitions.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 32)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media, at: 4096, totalSectors: 100)
-    writeEmptyFat12(to: &media, at: 15 * 4096, totalSectors: 80)
+    writeEmptyFat(to: &media, at: 4096, totalSectors: 100)
+    writeEmptyFat(to: &media, at: 15 * 4096, totalSectors: 80)
     writeMBR(to: &media, entries: [(0x0b, 1, 13), (0x0c, 15, 13)])
 
     var raws: [UnsafeMutableRawBufferPointer] = []
@@ -410,7 +413,7 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/invalid-batch-partition.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media, at: 4096, totalSectors: 120)
+    writeEmptyFat(to: &media, at: 4096, totalSectors: 120)
     writeMBR(to: &media, entries: [(0x0b, 1, 13)])
     let volume = try XCTUnwrap(HostedRemovableProbe.volumes(device: device).first)
 
@@ -435,7 +438,7 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/identity-partition.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media, at: 4096)
+    writeEmptyFat(to: &media, at: 4096)
     writeMBR(to: &media, entries: [(0x0b, 1, 13)])
     let probed = try XCTUnwrap(HostedRemovableProbe.volumes(device: device).first)
     let wrongFormat = HostedRemovableVolume(range: probed.range, format: .exFat)
@@ -456,7 +459,7 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/malformed-partitioned-fat.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media)
+    writeEmptyFat(to: &media)
     writeMBR(to: &media, entries: [(0x0b, 1, 8), (0x0c, 7, 8)])
 
     XCTAssertEqual(HostedRemovableProbe.volumes(device: device), [])
@@ -498,8 +501,8 @@ final class HostedSectorMediaTests: XCTestCase {
   private func twoPartitionDevice(_ path: String) throws -> HostedBlockDevice {
     let device = try HostedBlockDevice.create(path: path, blocks: 32)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media, at: 4096, totalSectors: 100)
-    writeEmptyFat12(to: &media, at: 15 * 4096, totalSectors: 80)
+    writeEmptyFat(to: &media, at: 4096, totalSectors: 100)
+    writeEmptyFat(to: &media, at: 15 * 4096, totalSectors: 80)
     writeMBR(to: &media, entries: [(0x0b, 1, 13), (0x0c, 15, 13)])
     return device
   }
@@ -636,7 +639,7 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertNil(supervisor.attach(device: device))
 
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media, at: 4096)
+    writeEmptyFat(to: &media, at: 4096)
     writeMBR(to: &media, entries: [(0x0b, 1, 13)])
     let recovered = try XCTUnwrap(supervisor.change(device: device))
 
@@ -649,7 +652,7 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/worker.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media)
+    writeEmptyFat(to: &media)
 
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
     defer { raw.deallocate() }
@@ -729,7 +732,7 @@ final class HostedSectorMediaTests: XCTestCase {
     let path = dir + "/worker-protocol-stop.img"
     let device = try HostedBlockDevice.create(path: path, blocks: 16)
     var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
-    writeEmptyFat12(to: &media)
+    writeEmptyFat(to: &media)
 
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
     defer { raw.deallocate() }
@@ -838,6 +841,68 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertEqual(stopped.count, 2)
     XCTAssertTrue(service.activeLaunches.isEmpty)
     XCTAssertNil(service.pushClient(ordinal: relaunched.ordinal, record: RingRecord()))
+  }
+
+  func testInProcessCompositionEjectsOnlyAfterRepliesAreConsumed() throws {
+    let path = dir + "/in-process-eject.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 525)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat(to: &media, totalSectors: 4200, fatSectors: 17)
+
+    let name = Array("ejected.txt".utf8)
+    let output = WorkerShares()
+    let service = try XCTUnwrap(HostedRemovableInProcess(
+      loadShare: { _, share, length in
+        guard share == 1, Int(length) == name.count else { return nil }
+        return name
+      },
+      storeShare: output.store))
+    _ = try XCTUnwrap(service.attach(device: device))
+    let launch = try XCTUnwrap(service.activeLaunches.first)
+
+    // A creation marks a FAT16 volume in use. Until its reply is consumed the
+    // client still owns part of the operation and eject must not begin.
+    let create = FsRecord(
+      op: .create, id: 1, node: 1, other: 0, offset: 1,
+      input: 1, output: 2, inputBytes: UInt32(name.count), outputBytes: 8)
+    guard case .transferred? = service.pushClient(
+      ordinal: launch.ordinal, record: create.record())
+    else {
+      XCTFail("the create request did not reach the server ring")
+      return
+    }
+    XCTAssertEqual(service.eject(ordinal: launch.ordinal), .busy)
+
+    var answer: FsReply?
+    for _ in 0..<1000 {
+      var wire = RingRecord()
+      if case .transferred? = service.popClient(ordinal: launch.ordinal, into: &wire),
+        let parsed = FsReply(record: wire)
+      {
+        answer = parsed
+        break
+      }
+      usleep(1000)
+    }
+    XCTAssertEqual(try XCTUnwrap(answer).status, .ok)
+    XCTAssertEqual(output.output().count, 8)
+    XCTAssertEqual(media.read(at: 512, count: 4), [0xf8, 0xff, 0xff, 0x7f])
+
+    switch service.eject(ordinal: launch.ordinal) {
+    case .withdrawn(let ended):
+      XCTAssertEqual(ended.launch, launch)
+      XCTAssertEqual(ended.end, .ejected)
+    default:
+      XCTFail("an idle server did not complete its administrative eject")
+    }
+
+    // Sync restored the FAT16 clean bit before the server was withdrawn.
+    XCTAssertEqual(media.read(at: 512, count: 4), [0xf8, 0xff, 0xff, 0xff])
+    XCTAssertEqual(service.serverState(ordinal: launch.ordinal), .inactive)
+    XCTAssertTrue(service.activeLaunches.isEmpty)
+    XCTAssertNil(service.pushClient(ordinal: launch.ordinal, record: create.record()))
+    XCTAssertEqual(service.eject(ordinal: launch.ordinal), .unavailable)
+    XCTAssertEqual(try XCTUnwrap(service.detach()), [])
   }
 
   func testInProcessCompositionWithdrawsEndedServersExactlyOnce() throws {

@@ -207,7 +207,7 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
   @_semantics("tarwin.context.any")
   public func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {
     _ = unsafe registry.pointee.memoryFootprintChanged(
-      slot: slot, addressSpace: addressSpace, bytes: bytes, tasks: tasks)
+      slot: slot, addressSpace: addressSpace, bytes: bytes, tasks: tasks, machine: self)
   }
 
   @_semantics("tarwin.context.any")

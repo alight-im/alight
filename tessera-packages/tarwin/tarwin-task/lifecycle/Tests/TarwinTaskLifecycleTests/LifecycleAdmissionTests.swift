@@ -380,7 +380,8 @@ final class LifecycleAdmissionTests: XCTestCase {
       XCTAssertEqual(process.pointee.member.fixedFootprint, backing)
       switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
       case .success(let token):
-        let application = registry.setExternalFootprint(of: token, to: 0, tasks: fixture.tasks)
+        let application = registry.setExternalFootprint(
+          of: token, to: 0, tasks: fixture.tasks, machine: AdmissionMachine())
         let expected = processRegistrationCharge + backing
         XCTAssertEqual(application?.memoryBytes, 0)
         XCTAssertEqual(application?.externalBytes, 0)
@@ -394,6 +395,80 @@ final class LifecycleAdmissionTests: XCTestCase {
         }
       case .failure(let failure):
         XCTFail("zero-image admission failed: \(failure)")
+      }
+    }
+  }
+
+  func testMemoryFootprintAccountingRunsInsideTheObjectReadEpoch() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      let process = fixture.makeProcess()
+      guard let standing = fixture.tasks.pointee.standing(of: process) else {
+        XCTFail("the created process has no standing")
+        return
+      }
+      let map: UInt64 = 0x5a000
+      var admitted: LifecycleProcessToken?
+      switch registry.admit(
+        koid: process.pointee.koid, process: process, map: map, standing: standing,
+        memoryFootprint: 0, backingFootprint: process.pointee.member.fixedFootprint)
+      {
+      case .success(let token): admitted = token
+      case .failure(let failure): XCTFail("admission failed: \(failure)")
+      }
+      guard admitted != nil else { return }
+
+      let space = UnsafePointer(fixture.objectSpace)
+      var ticket: UInt64?
+      var finishInsideAccounting: Bool?
+      let application = registry.memoryFootprintChanged(
+        slot: 7, addressSpace: map, bytes: 128, tasks: fixture.tasks,
+        machine: AdmissionMachine(),
+        observingAccounting: {
+          guard let started = space.pointee.reclaimer.domain.beginGracePeriod() else { return }
+          ticket = started
+          finishInsideAccounting = space.pointee.reclaimer.domain.finishGracePeriod(started)
+        })
+
+      XCTAssertEqual(application?.memorySlotMatched, true)
+      XCTAssertEqual(application?.jobAccountingApplied, true)
+      XCTAssertEqual(finishInsideAccounting, false)
+      if let ticket {
+        XCTAssertTrue(space.pointee.reclaimer.domain.finishGracePeriod(ticket))
+      } else {
+        XCTFail("the accounting probe did not start a grace period")
+      }
+    }
+  }
+
+  func testExternalFootprintAccountingRunsInsideTheObjectReadEpoch() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      let process = fixture.makeProcess()
+      var admitted: LifecycleProcessToken?
+      switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+      case .success(let token): admitted = token
+      case .failure(let failure): XCTFail("admission failed: \(failure)")
+      }
+      guard let token = admitted else { return }
+
+      let space = UnsafePointer(fixture.objectSpace)
+      var ticket: UInt64?
+      var finishInsideAccounting: Bool?
+      let application = registry.setExternalFootprint(
+        of: token, to: 128, tasks: fixture.tasks, machine: AdmissionMachine(),
+        observingAccounting: {
+          guard let started = space.pointee.reclaimer.domain.beginGracePeriod() else { return }
+          ticket = started
+          finishInsideAccounting = space.pointee.reclaimer.domain.finishGracePeriod(started)
+        })
+
+      XCTAssertEqual(application?.jobAccountingApplied, true)
+      XCTAssertEqual(finishInsideAccounting, false)
+      if let ticket {
+        XCTAssertTrue(space.pointee.reclaimer.domain.finishGracePeriod(ticket))
+      } else {
+        XCTFail("the accounting probe did not start a grace period")
       }
     }
   }

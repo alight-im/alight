@@ -1,3 +1,12 @@
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#elseif canImport(Bionic)
+  import Bionic
+#endif
 import Foundation
 import TarwinReadOnlyFS
 import TarwinUpdate
@@ -114,12 +123,56 @@ public final class MutableVolumeImageFile: MutableVolumeMedia {
 /// A directory as the sink of a publication. An object is written beside its
 /// name and takes the name when it is whole, so a server that serves the
 /// directory never serves part of an object, and publishing a train again
-/// replaces each object in one step.
+/// replaces each object in one step. The replacement is durable in the same
+/// order: object bytes first, then the rename and every directory entry that
+/// leads to it. A partial object left by an interrupted publication is
+/// unlinked before streaming starts, never overwritten in place where a short
+/// new object could inherit trailing bytes of the interrupted one.
 public struct TrainDirectory: TrainPublishSink {
   let directory: URL
-  private var open: (file: FileHandle, partial: URL, final: URL)? = nil
+  private var currentObject: (file: FileHandle, partial: URL, final: URL)? = nil
 
   public init(path: String) { directory = URL(fileURLWithPath: path, isDirectory: true) }
+
+  /// Remove a file or symbolic link without following it. Publication
+  /// temporary names are never directories; unlike `removeItem`, `unlink`
+  /// cannot recursively remove one if damage or interference put one there.
+  @discardableResult
+  private func unlinkObject(at url: URL) -> Bool {
+    url.withUnsafeFileSystemRepresentation { name in
+      guard let name else { return false }
+      return unlink(name) == 0
+    }
+  }
+
+  /// Synchronize one file-system object already present at `url`. Directories
+  /// use the same call as files: after a rename this is what makes the
+  /// directory entry itself durable, not only the bytes it names.
+  private func synchronizeObject(at url: URL) -> Bool {
+    url.withUnsafeFileSystemRepresentation { name in
+      guard let name else { return false }
+      let descriptor = open(name, O_RDONLY)
+      guard descriptor >= 0 else { return false }
+      defer { _ = close(descriptor) }
+      return fsync(descriptor) == 0
+    }
+  }
+
+  /// Synchronize the directory holding `file` and then every ancestor. A
+  /// rename inside a newly made edition directory is durable only when that
+  /// directory's own entry is durable as well, and the publication root can
+  /// itself be one of the directories `begin` made. Ancestors that already
+  /// existed are clean after the first synchronization, so this is a constant
+  /// path-depth cost rather than one that grows with the publication.
+  private func synchronizePublicationDirectories(for file: URL) -> Bool {
+    var current = file.deletingLastPathComponent().standardizedFileURL
+    while true {
+      guard synchronizeObject(at: current) else { return false }
+      let parent = current.deletingLastPathComponent().standardizedFileURL
+      guard parent.path != current.path else { return true }
+      current = parent
+    }
+  }
 
   private func location(_ path: String) -> URL? {
     // Object names are the publisher's: plain components, never a way out
@@ -134,10 +187,10 @@ public struct TrainDirectory: TrainPublishSink {
   }
 
   public mutating func abandon() {
-    guard let current = open else { return }
+    guard let current = currentObject else { return }
     try? current.file.close()
-    try? FileManager.default.removeItem(at: current.partial)
-    open = nil
+    unlinkObject(at: current.partial)
+    currentObject = nil
   }
 
   public mutating func withdrawTrain() -> Bool {
@@ -172,14 +225,24 @@ public struct TrainDirectory: TrainPublishSink {
     do {
       try FileManager.default.createDirectory(
         at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
-      guard FileManager.default.createFile(atPath: partial.path, contents: nil) else { return false }
-      open = (try FileHandle(forWritingTo: partial), partial, final)
+      // A crash-interrupted publication can leave this name behind. Remove it
+      // before streaming: overwriting a longer partial in place would leave
+      // bytes after the new object's end, and those bytes are not part of the
+      // signed object.
+      unlinkObject(at: partial)
+      guard !FileManager.default.fileExists(atPath: partial.path),
+        FileManager.default.createFile(atPath: partial.path, contents: nil)
+      else { return false }
+      currentObject = (try FileHandle(forWritingTo: partial), partial, final)
       return true
-    } catch { return false }
+    } catch {
+      unlinkObject(at: partial)
+      return false
+    }
   }
 
   public mutating func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    guard let current = open else { return false }
+    guard let current = currentObject else { return false }
     do {
       try current.file.write(contentsOf: Data(bytes))
       return true
@@ -190,12 +253,20 @@ public struct TrainDirectory: TrainPublishSink {
   }
 
   public mutating func end() -> Bool {
-    guard let current = open else { return false }
+    guard let current = currentObject else { return false }
     do {
       try current.file.synchronize()
       try current.file.close()
-      open = nil
-      return rename(current.partial.path, current.final.path) == 0
+      currentObject = nil
+      guard rename(current.partial.path, current.final.path) == 0 else {
+        unlinkObject(at: current.partial)
+        return false
+      }
+      guard synchronizePublicationDirectories(for: current.final) else {
+        unlinkObject(at: current.final)
+        return false
+      }
+      return true
     } catch {
       abandon()
       return false
@@ -205,15 +276,30 @@ public struct TrainDirectory: TrainPublishSink {
   public mutating func alias(_ path: String, of existing: String) -> Bool {
     guard let final = location(path), let source = location(existing) else { return false }
     let partial = final.appendingPathExtension("partial")
-    try? FileManager.default.removeItem(at: partial)
+    unlinkObject(at: partial)
+    guard !FileManager.default.fileExists(atPath: partial.path) else { return false }
     do {
       // The same bytes under a second name; a copy where the file system
       // has no links.
       do { try FileManager.default.linkItem(at: source, to: partial) } catch {
         try FileManager.default.copyItem(at: source, to: partial)
       }
-      return rename(partial.path, final.path) == 0
-    } catch { return false }
+      // A copied object is not durable because its source was. A hard link is
+      // synchronized as well: the inode's bytes are shared, but the temporary
+      // directory entry is not yet ordered before the rename below.
+      guard synchronizeObject(at: partial), rename(partial.path, final.path) == 0 else {
+        unlinkObject(at: partial)
+        return false
+      }
+      guard synchronizePublicationDirectories(for: final) else {
+        unlinkObject(at: final)
+        return false
+      }
+      return true
+    } catch {
+      unlinkObject(at: partial)
+      return false
+    }
   }
 }
 
