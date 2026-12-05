@@ -75,18 +75,24 @@ public struct GpuMediatedQueue: ~Copyable {
   public private(set) var count: Int = 0
   public private(set) var disconnected = false
 
+  /// Publish one fixed-geometry queue generation for `client`. The copied
+  /// context proof supplies identity and epoch, while operation and realtime
+  /// priority authority are queried from the live executable/job intersection
+  /// at publication rather than inherited from the proof's creation time.
   public init?(
     queue: UInt64, context: GpuContextProof, allocation: borrowing GpuAllocation,
     operation: UInt64,
     slotBytes: Int,
     slots storage: UnsafeMutableRawBufferPointer,
     lengths: UnsafeMutableBufferPointer<UInt16>,
-    priority: GpuQueuePriority = .default
+    priority: GpuQueuePriority = .default,
+    client: borrowing ProcessExecution, tree: borrowing JobTree
   ) {
     guard queue != 0, operation != 0, operation & ~GpuOperationClass.validMask == 0,
       operation & (operation - 1) == 0, context.permits(operation),
-      priority != .realtime
-        || context.effectiveEntitlements & TarwinEntitlement.schedulingRealtime != 0,
+      context.process == client.member,
+      GpuOperationClass.liveAndPermitted(operation, client: client, tree: tree),
+      GpuQueuePriority.currentlyPermitted(priority, client: client, tree: tree),
       slotBytes >= 64, slotBytes <= 4096, slotBytes % 64 == 0,
       !lengths.isEmpty, lengths.count <= 4096,
       lengths.count & (lengths.count - 1) == 0,

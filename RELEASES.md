@@ -146,6 +146,38 @@ intentionally does not tolerate `.DS_Store` or `._*` metadata spill; those
 host artifacts must be excluded rather than carried into the mirror
 namespace.
 
+`mirrorstage` prepares one train's object tree, but the mirror root a device
+discovers is larger than any one object tree: the fixed discovery catalog
+`catalog.trc`, then for every catalog release prefix the canonical
+`<prefix>train.trm` metadata object and the train object tree at
+`<prefix>objects/`. `tarwin-package-pack mirrorrelease` stages that complete
+document tree for one or more trains in a single authenticated operation
+rather than leaving operators to assemble three separately correct pieces
+into an incorrect namespace. Each package is extracted only inside a hidden
+staging sibling of the output, authenticated end to end under installation
+trust with its archive header cross-checked, and its `TRM1` metadata is
+derived from those same extracted bytes, never from a second copy of the
+package. The catalog is then derived from exactly those metadata bytes, and
+the root appears at the operator-visible output only by one atomic rename
+after every object, metadata object and the catalog is complete; the output
+must not already exist, so a partially staged or unauthenticated release set
+never becomes visible. Release prefixes are disjoint URL namespaces: each
+must satisfy the catalog prefix spelling, duplicates are refused and one
+prefix may not nest inside another, because a nested release would appear
+inside another release's fixed `train.trm`/`objects/` contract.
+`tarwin-package-pack mirrorreleasecheck` validates a prepared or served-tree
+mirror root against the same authenticated packages: each `<prefix>train.trm`
+must reproduce byte for byte before the large object tree is examined, every
+object tree is byte-compared under the exact `mirrorlayoutcheck` streaming
+contract, the whole root must be exactly the expected namespace of catalog,
+metadata and objects — a foreign file, foreign directory, metadata spill,
+link or other non-regular entry fails validation rather than being uploaded
+as part of the machine contract — and `catalog.trc` must reproduce from the
+releases it discovers. Both operations report the canonical catalog, the
+authenticated train reports in catalog entry order and the object, metadata
+and catalog byte counts, so the run summary is itself evidence of what the
+mirror carries.
+
 Neither the package archive nor its self-contained release layout is what a
 device downloads: update objects are served behind an HTTP/1.1 mirror.
 `tarwin-package-pack mirrorcheck` closes that distribution loop. It

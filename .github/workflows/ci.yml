@@ -67,10 +67,12 @@ name: CI
 #   with several executables pays one container, checkout and incremental
 #   release compile per chunk rather than one per product, while the upload
 #   fanout still publishes one `<product>-linux-<arch>` artifact per product.
-# - SwiftPM caches are keyed with the toolchain's own version fingerprint
-#   (`swift:` image tags are mutable) and split per purpose, so a debug
-#   build never restores release objects or vice versa and a container
-#   image update can never hand a stale object tree to a new compiler.
+# - SwiftPM caches are split per purpose and keyed with a content
+#   fingerprint of the compiler, linker, Swift runtime modules and clang
+#   resources plus the system package inventory. `swift:` image tags are
+#   mutable even when their version text is not, so a debug build never
+#   restores release objects or vice versa and a container image update can
+#   never hand a stale object tree to a new toolchain.
 #   Cache generations carry a fingerprint of the package and its local
 #   dependency closure. Restore prefers the newest generation with exactly
 #   that fingerprint, then any generation for the same package and toolchain,
@@ -1598,7 +1600,60 @@ jobs:
         uses: actions/checkout@v7
       - id: toolchain
         run: |
-          fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
+          set -euo pipefail
+          # Mutable `swift:` tags can move to a new build while reporting the
+          # same version string, so the cache namespace fingerprints the
+          # compiler, linker, Swift runtime modules and clang resources that
+          # actually shaped the objects. Hashing this toolchain slice once per
+          # leg is small beside the compile it protects, and it keeps a mutable
+          # image update from handing an old object tree to a new toolchain.
+          swift_bin=$(type -P swift)
+          swift_real=$(readlink -f "$swift_bin")
+          toolchain_bin=$(dirname "$swift_real")
+          toolchain_root=$(dirname "$toolchain_bin")
+          files="$RUNNER_TEMP/toolchain-files"
+          : > "$files"
+          for tool in \
+            swift swiftc swift-frontend swift-driver swift-build swift-package \
+            clang clang++ ld.lld; do
+            if [ -f "$toolchain_bin/$tool" ] ||
+               [ -L "$toolchain_bin/$tool" ]; then
+              printf '%s\0' "$toolchain_bin/$tool" >> "$files"
+            fi
+          done
+          # SwiftPM can also use the image's linker and archiver rather than
+          # copies inside the toolchain tree. Resolve the tools PATH supplies
+          # instead of assuming either layout.
+          for tool in ld ar ranlib; do
+            if tool_path=$(type -P "$tool"); then
+              tool_real=$(readlink -f "$tool_path")
+              printf '%s\0' "$tool_real" >> "$files"
+            fi
+          done
+          for dir in \
+            "$toolchain_root/lib/swift" \
+            "$toolchain_root/lib/clang" \
+            "$toolchain_root/libexec"; do
+            if [ -d "$dir" ]; then
+              find "$dir" \( -type f -o -type l \) -print0 >> "$files"
+            fi
+          done
+          fingerprint=$(
+            {
+              swift --version 2>&1 || exit 1
+              uname -m || exit 1
+              printf 'toolchain=%s\n' "$toolchain_root"
+              # C targets and linking also read the noble image's headers and
+              # runtime support. The dpkg inventory is the cheap whole-image
+              # input for those system files; the compiler tree above is
+              # content-hashed because the mutable Swift tarball is not a dpkg
+              # package. The inventory must exist in the noble container:
+              # omitting it silently would weaken exactly this fingerprint.
+              dpkg-query -W -f='${binary:Package} ${Version}\n' | sort || exit 1
+              sort -uz "$files" | xargs -r -0 sha256sum
+            } | sha256sum | cut -d' ' -f1
+          )
+          [ -n "$fingerprint" ]
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - id: cache-restore
         if: needs.detect.outputs.cold-cache != '1'
@@ -1732,7 +1787,60 @@ jobs:
         uses: actions/checkout@v7
       - id: toolchain
         run: |
-          fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
+          set -euo pipefail
+          # Mutable `swift:` tags can move to a new build while reporting the
+          # same version string, so the cache namespace fingerprints the
+          # compiler, linker, Swift runtime modules and clang resources that
+          # actually shaped the objects. Hashing this toolchain slice once per
+          # leg is small beside the compile it protects, and it keeps a mutable
+          # image update from handing an old object tree to a new toolchain.
+          swift_bin=$(type -P swift)
+          swift_real=$(readlink -f "$swift_bin")
+          toolchain_bin=$(dirname "$swift_real")
+          toolchain_root=$(dirname "$toolchain_bin")
+          files="$RUNNER_TEMP/toolchain-files"
+          : > "$files"
+          for tool in \
+            swift swiftc swift-frontend swift-driver swift-build swift-package \
+            clang clang++ ld.lld; do
+            if [ -f "$toolchain_bin/$tool" ] ||
+               [ -L "$toolchain_bin/$tool" ]; then
+              printf '%s\0' "$toolchain_bin/$tool" >> "$files"
+            fi
+          done
+          # SwiftPM can also use the image's linker and archiver rather than
+          # copies inside the toolchain tree. Resolve the tools PATH supplies
+          # instead of assuming either layout.
+          for tool in ld ar ranlib; do
+            if tool_path=$(type -P "$tool"); then
+              tool_real=$(readlink -f "$tool_path")
+              printf '%s\0' "$tool_real" >> "$files"
+            fi
+          done
+          for dir in \
+            "$toolchain_root/lib/swift" \
+            "$toolchain_root/lib/clang" \
+            "$toolchain_root/libexec"; do
+            if [ -d "$dir" ]; then
+              find "$dir" \( -type f -o -type l \) -print0 >> "$files"
+            fi
+          done
+          fingerprint=$(
+            {
+              swift --version 2>&1 || exit 1
+              uname -m || exit 1
+              printf 'toolchain=%s\n' "$toolchain_root"
+              # C targets and linking also read the noble image's headers and
+              # runtime support. The dpkg inventory is the cheap whole-image
+              # input for those system files; the compiler tree above is
+              # content-hashed because the mutable Swift tarball is not a dpkg
+              # package. The inventory must exist in the noble container:
+              # omitting it silently would weaken exactly this fingerprint.
+              dpkg-query -W -f='${binary:Package} ${Version}\n' | sort || exit 1
+              sort -uz "$files" | xargs -r -0 sha256sum
+            } | sha256sum | cut -d' ' -f1
+          )
+          [ -n "$fingerprint" ]
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - id: cache-restore
         if: needs.detect.outputs.cold-cache != '1'

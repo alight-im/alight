@@ -56,9 +56,11 @@ hardware that is not HID is translated to HID).
   packet, a multi-finger tap in a button zone is not a wired click, and a
   header with the forbidden absolute-mode bit resynchronizes the decoder.
   A broken packet resynchronizes the decoder, and sleep or a device reset
-  first reports every contact and button up. ALPS protocol versions 1 and
-  2 are detected by their E6, E7 and EC reports and the model signature
-  table. Their tapping and absolute-mode knocks are selected, bare
+  first reports every contact and button up. ALPS protocol versions 1, 2
+  and 6 are detected by their E6, E7 and EC reports and the model signature
+  table. Versions 1 and 2 have their tapping and absolute-mode knocks
+  selected; version 6 puts its DualPoint stick in extended form, enters
+  monitor mode and writes the register selecting absolute packets. Bare
   pass-through PS/2 packets are dropped whole, and the six-byte absolute
   packets become a one-contact precision touchpad with pressure. The
   pressure hysteresis is the tip switch and nonzero pressure is the
@@ -93,10 +95,10 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: ALPS protocol versions 3 and later, ALPS models whose
-pass-through traffic is interleaved into absolute packets (such touchpads
-work as plain mice), and the Synaptics, Cypress, Elantech or ALPS
-pass-through pointing stick as a second device.
+Not implemented: ALPS protocol versions 3, 4, 5, 7 and later, ALPS models
+whose pass-through traffic is interleaved into absolute packets (such
+touchpads work as plain mice), and the Synaptics, Cypress, Elantech or
+ALPS pass-through pointing stick as a second device.
 
 ## Tests
 

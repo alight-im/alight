@@ -29,13 +29,16 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
   /// Whether the model can insert a bare PS/2 packet into the middle of an
   /// absolute packet. Such models are not selected by this driver yet.
   public let usesInterleavedPackets: Bool
+  public let xMaximum: Int
+  public let yMaximum: Int
 
   public init(
     protocolVersion: Int, deviceID: UInt32, firmwareVersion: UInt32,
     byte0: UInt8, mask0: UInt8, hasPassThrough: Bool = false,
     hasDualPoint: Bool = false, hasWheel: Bool = false,
     frontBackButtons: PS2ALPSFrontBackButtons = .none,
-    hasFourButtons: Bool = false, usesInterleavedPackets: Bool = false
+    hasFourButtons: Bool = false, usesInterleavedPackets: Bool = false,
+    xMaximum: Int = 1023, yMaximum: Int = 767
   ) {
     self.protocolVersion = protocolVersion
     self.deviceID = deviceID
@@ -48,10 +51,9 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
     self.frontBackButtons = frontBackButtons
     self.hasFourButtons = hasFourButtons
     self.usesInterleavedPackets = usesInterleavedPackets
+    self.xMaximum = xMaximum
+    self.yMaximum = yMaximum
   }
-
-  public let xMaximum = 1023
-  public let yMaximum = 767
 
   /// A product identity the pass-through PS/2 identity cannot carry: the
   /// model signature's low two bytes.
@@ -65,6 +67,7 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
   /// forward and back. A four-direction model has left and right followed
   /// by its four direction buttons and no middle.
   var buttonCount: Int {
+    if protocolVersion == 6 { return 2 }
     if hasFourButtons { return 6 }
     if frontBackButtons != .none { return 5 }
     return 3
@@ -267,10 +270,48 @@ struct PS2ALPSDecoder {
     return value
   }
 
+  /// Turns one whole version 6 absolute packet into the next contact
+  /// state. Its X and Y fields are not in the version 2 bytes, it has no
+  /// middle button, and a pressure byte of 127 names a trackstick packet.
+  /// Trackstick movement is not served as a touch; the packet's button bits
+  /// still reach the pad because no separate stick device exists yet.
+  private mutating func processV6(_ bytes: [UInt8]) -> PS2DecoderEvent? {
+    let nowButtons = bytes[3] & 0x03
+    if info.hasDualPoint, bytes[5] == 0x7f {
+      // 127 in all three movement fields is the end-of-stream marker.
+      guard bytes[1] != 0x7f || bytes[2] != 0x7f || bytes[4] != 0x7f,
+        nowButtons != buttonState
+      else { return nil }
+      buttonState = nowButtons
+      wheelDelta = 0
+      return .report(report())
+    }
+
+    let x = clampedX(Int(bytes[1]) | Int(bytes[3] & 0x78) << 4)
+    let y = clampedY(Int(bytes[2]) | Int(bytes[4] & 0x78) << 4)
+    let z = min(127, Int(bytes[5]))
+
+    var touching = contact.active
+    if z > 30 { touching = true }
+    if z < 25 { touching = false }
+    let present = z > 0
+
+    // As in versions 1 and 2, a release packet's coordinates are noise and
+    // the last position stays put.
+    contact = PS2ALPSContact(
+      active: touching, confident: present,
+      x: present ? x : contact.x, y: present ? y : contact.y, pressure: z)
+    reportedContactCount = present ? 1 : 0
+    wheelDelta = 0
+    buttonState = nowButtons
+    return .report(report())
+  }
+
   /// Turns one whole absolute packet into the next contact state. A
   /// DualPoint stick packet has pressure 127: its movement is not served as
   /// a touch, while its shared button bits still reach the touchpad.
   private mutating func process(_ bytes: [UInt8]) -> PS2DecoderEvent? {
+    if info.protocolVersion == 6 { return processV6(bytes) }
     let versionOne = info.protocolVersion == 1
     var x: Int
     var y: Int
@@ -380,9 +421,10 @@ struct PS2ALPSDecoder {
       return nil
     }
 
-    // Bytes after the first of an absolute packet have their top bit clear.
-    // A set bit is the start of another packet, not a valid continuation.
-    if byte & 0x80 != 0 {
+    // Bytes after the first of a version 5-or-earlier absolute packet
+    // have their top bit clear. A set bit is the start of another packet,
+    // not a valid continuation. Version 6 does not have that framing rule.
+    if info.protocolVersion < 5, byte & 0x80 != 0 {
       packet.removeAll(keepingCapacity: true)
       if byte & 0xc8 == 0x08 {
         barePacketBytes = 2

@@ -51,7 +51,7 @@ private func tld1(imports: [(slot: UInt64, module: String, symbol: String)]) -> 
 /// of `.rodata`, and the hybrid-envelope note the signing identifier reads.
 struct ClosureImageFixture {
   static let base: UInt64 = 0x10000
-  static let textAt = 256
+  static let textAt = 512
   static let textBytes = 16
   static let roAt = 4096
   static let rwAt = 8192
@@ -72,7 +72,10 @@ struct ClosureImageFixture {
     base + UInt64(importAt) + 16 + index * 8
   }
 
-  init(imports: [(slot: UInt64, module: String, symbol: String)], exports: [String]) throws {
+  init(
+    imports: [(slot: UInt64, module: String, symbol: String)], exports: [String],
+    tls: Bool = false
+  ) throws {
     let records = tld1(imports: imports)
     var file = [UInt8](repeating: 0, count: Self.notesAt)
     func put(_ value: UInt64, _ at: Int, _ n: Int) {
@@ -86,7 +89,7 @@ struct ClosureImageFixture {
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
-    put(5, 56, 2)
+    put(tls ? 6 : 5, 56, 2)
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
       let at = 64 + index * 56
       put(type, at, 4)
@@ -150,6 +153,20 @@ struct ClosureImageFixture {
     note(5, field("x64.avx2") + [UInt8(features.count), 0] + features.flatMap(field) + [1, 1])
     note(7, [1, 1])
     program(4, 4, 4, Self.notesAt, file.count - Self.notesAt)
+    if tls {
+      // A small template inside the writable data segment: sixteen bytes of
+      // file initializer followed by eight bytes of BSS. Its PT_TLS header
+      // uses the exact same displacement in file and image memory.
+      let header = 64 + 5 * 56
+      put(7, header, 4)
+      put(4, header + 4, 4)
+      put(UInt64(Self.rwAt + 32), header + 8, 8)
+      put(Self.base + UInt64(Self.rwAt + 32), header + 16, 8)
+      put(16, header + 32, 8)
+      put(24, header + 40, 8)
+      put(8, header + 48, 8)
+      for index in 0..<16 { file[Self.rwAt + 32 + index] = UInt8(0x40 + index) }
+    }
 
     var symbols = [UInt8](repeating: 0, count: 24)
     var strings: [UInt8] = [0]
@@ -398,6 +415,8 @@ private final class ClosureProvider: ProcessImageProvider {
   var serial = 0
   var scratchBuffers: [UnsafeMutableRawBufferPointer] = []
   var noBinderToken: UInt64?
+  var lateTLSCalls = 0
+  var lateTLSFailuresLeft = 0
   var space: UnsafePointer<UserAddressSpace>?
 
   private func scratch(_ bytes: Int) -> UnsafeMutableRawBufferPointer {
@@ -488,7 +507,14 @@ private final class ClosureProvider: ProcessImageProvider {
       rollback: scratch(Int(rollbackBytes)), provider: NullFeatureProvider())
   }
 
-  func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool { true }
+  func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool {
+    lateTLSCalls += 1
+    guard lateTLSFailuresLeft == 0 else {
+      lateTLSFailuresLeft -= 1
+      return false
+    }
+    return true
+  }
 }
 
 /// A trivially open in-memory protected-memory port: one CPU, every gate
@@ -674,16 +700,16 @@ final class ProcessImageClosureLoadTests: XCTestCase {
   /// the installer and ready for the batch. Nil when a fixture does not build.
   private func openedClosure(
     _ harness: Harness, installer: inout ProcessImageMemoryInstaller<ArrayPort, ClosureProvider>,
-    missingImport: Bool = false
+    missingImport: Bool = false, tls: Bool = false
   ) -> (
     images: [ClosureImage], slots: [Int], closure: [LinkClosureImage],
     order: [LoaderImageLoadStep], starts: [UInt64]
   )? {
     guard
-      let aaaFixture = try? ClosureImageFixture(imports: [], exports: ["object"]),
+      let aaaFixture = try? ClosureImageFixture(imports: [], exports: ["object"], tls: tls),
       let bbbFixture = try? ClosureImageFixture(
         imports: [(ClosureImageFixture.importSlot(0), missingImport ? "absent" : "aaa", "object")],
-        exports: ["other"]),
+        exports: ["other"], tls: tls),
       let aaa = ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes),
       let bbb = ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes)
     else { return nil }
@@ -857,6 +883,73 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     for name in ["aaa", "bbb"] {
       XCTAssertEqual(Array(name.utf8).withUnsafeBytes { modules.state(of: $0) }, .absent)
     }
+  }
+
+  func testLateTLSImagesInitializeBeforeALoadingThreadBatchAnswers() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    installer.context = .loadingThread
+    XCTAssertTrue(harness.layout.pointee.reserveSurplus())
+    guard
+      let opened = openedClosure(harness, installer: &installer, tls: true)
+    else { throw XCTSkip("TLS closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, installed, _, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+
+    XCTAssertEqual(result, .installed)
+    XCTAssertEqual(harness.provider.lateTLSCalls, 2)
+    XCTAssertEqual(installed.count, 2)
+  }
+
+  func testLateTLSFailureRollsBackTheClosureBeforeAnswering() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    installer.context = .loadingThread
+    XCTAssertTrue(harness.layout.pointee.reserveSurplus())
+    harness.provider.lateTLSFailuresLeft = 1
+    guard
+      let opened = openedClosure(harness, installer: &installer, tls: true)
+    else { throw XCTSkip("TLS closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, installed, _, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+
+    guard case .installRefused(let image) = result else {
+      XCTFail("expected late TLS initialization to refuse the first install, got \(result)")
+      return
+    }
+    XCTAssertEqual(image, 0)
+    guard case .threadInitialization = installer.lastRefusal else {
+      XCTFail("expected the exact thread-initialization refusal")
+      return
+    }
+    XCTAssertEqual(harness.provider.lateTLSCalls, 1)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    let unplaces = harness.provider.events.compactMap { event -> UInt64? in
+      if case .unplace(let base) = event { return base }
+      return nil
+    }
+    XCTAssertEqual(unplaces.count, 2)
+    let giveBacks = harness.provider.events.compactMap { event -> UInt64? in
+      if case .giveBack(let token) = event { return token }
+      return nil
+    }
+    XCTAssertEqual(giveBacks.sorted(), [1, 2])
+    for name in ["aaa", "bbb"] {
+      XCTAssertEqual(Array(name.utf8).withUnsafeBytes { modules.state(of: $0) }, .absent)
+    }
+    XCTAssertEqual(installer.openCount, 0)
   }
 
   func testAClosureBatchInstallsRealMemoryAndResolvesImports() throws {

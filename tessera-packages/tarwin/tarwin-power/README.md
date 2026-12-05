@@ -340,7 +340,14 @@ QEMU against a machine-mode SBI CPPC stand-in and makes requests through
 write reaches firmware before the desired write with its value intact,
 over-wide requests never reach firmware, a desired-register refusal follows
 the maximum write, a maximum-register refusal suppresses the desired write,
-and the working target still requests after those refusals.
+and the working target still requests after those refusals. `sh
+power-ports/Tests/Aarch64PerformanceProbe/run.sh` boots the production
+`MappedPerformancePort` on bare-metal aarch64 QEMU. QEMU's virt machine has
+no SCMI fast channel, so the probe maps ordinary RAM where a kernel would
+map the channel registers and proves the port's real embedded accesses:
+byte, word, double-word and quad-word units, read-merge-write field
+preservation, refusal before a partial write, maximum-before-desired
+ordering, maximum-only operation and whole-register writes.
 
 `HostedFrequencyActuator` in `TarwinPowerHosted` is the hosted kernel
 composition's actuator (PW-130). Once the hosted machine's clusters and
