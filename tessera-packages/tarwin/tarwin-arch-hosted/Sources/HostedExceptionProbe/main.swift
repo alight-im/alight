@@ -8,6 +8,9 @@ if CommandLine.arguments.contains("--fault-only") {
   th_deliberate_fault()
   _exit(7)
 }
+if CommandLine.arguments.contains("--usage-probe") {
+  runUsageProbe()
+}
 if CommandLine.arguments.contains("--remote-terminate") {
   try runRemoteTerminationProbe()
   exit(0)
@@ -161,6 +164,26 @@ private func expectBadAccessHandler(target: mach_port_t, taskScope: Bool, expect
   let handler = copiedBadAccessHandler(target: target, taskScope: taskScope)
   if handler != MACH_PORT_NULL { mach_port_deallocate(mach_task_self_, handler) }
   guard handler == expected else { _exit(code) }
+}
+
+/// Spends observable user CPU while holding dirty resident pages through
+/// exit, giving the parent's final wait accounting real work to report.
+private func runUsageProbe() -> Never {
+  let byteCount = 2 * 1024 * 1024
+  var firstByte: UInt64 = 0
+  if let allocation = malloc(byteCount) {
+    let words = allocation.assumingMemoryBound(to: UInt64.self)
+    let wordCount = byteCount / MemoryLayout<UInt64>.size
+    for index in 0..<wordCount {
+      words[index] = UInt64(index) &* 0x9e37_79b9_7f4a_7c15
+    }
+    var checksum: UInt64 = 0
+    for index in 0..<wordCount {
+      checksum = checksum &+ words[index]
+    }
+    firstByte = checksum
+  }
+  _exit(firstByte == UInt64.max ? 1 : 0)
 }
 
 /// Validates the exact launch environment of `HostProcess` without relying on

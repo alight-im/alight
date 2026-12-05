@@ -196,11 +196,15 @@ borrowed send right in the same spawn, in the
 `HostExceptionPort` serves, so the first user instruction cannot fault before
 its handler exists. The same ordering lets the owner register the
 process-exit edge before user code resumes; the edge does not reap the child.
-`reap` is nonblocking, caches the exact wait status once, decodes either an
-exit code or terminating signal, and refuses external reaping rather than
-accepting a recycled process number. `terminate` sends SIGKILL without hiding
-the later exit status, and destroying an unreaped owner kills and reaps its
-child so neither a running task nor a zombie escapes Tarwin process ownership.
+`reap` is nonblocking, uses `wait4` so the wait status and final `rusage`
+belong to the same reap, caches both once, decodes either an exit code or
+terminating signal, and exposes user CPU time, system CPU time and the peak
+resident set in exact nanosecond and byte units. It refuses external reaping
+rather than accepting a recycled process number, and a process-exit
+registration after the owner's reap is refused for the same reason.
+`terminate` sends SIGKILL without hiding the later exit status, and
+destroying an unreaped owner kills and reaps its child so neither a running
+task nor a zombie escapes Tarwin process ownership.
 
 Exceptions use `EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES`, retrieving
 `ARM_THREAD_STATE64` from the supplied faulting thread right. This avoids
@@ -246,8 +250,9 @@ queued traffic. `HostWorkIntervalBenchmarks` prints start, update and finish
 progress reporting beside unrelated live workgroups, the evidence that XNU's
 work interval path does not scan the process's other workgroups.
 `HostProcessBenchmarks` prints exact child launch cost, including launch with
-its exception port installed, beside unrelated live processes, the evidence
-that process supervision does not scan the tasks already launched.
+its exception port installed, and final reap cost beside unrelated live
+processes, the evidence that process supervision does not scan the tasks
+already launched.
 
 ## The hosted architecture port
 

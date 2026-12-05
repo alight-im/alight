@@ -743,6 +743,16 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testGpuMemoryChargingHolds() {
+    let result = run("gpu.memory-charging")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "GPU memory charging wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "gpu-behavior\tmemory-charging-and-aliasing\tcompleted-passed"
+      })
+  }
+
   func testBootABFallbackHolds() {
     let result = run("boot.ab-fallback")
     XCTAssertEqual(

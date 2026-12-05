@@ -60,7 +60,15 @@ request, owner cancellation selects exactly the mediated operation whose
 reservation carries that owner, a driver restart replays the stamped
 command byte-identically under the new epoch without reserving a second
 credit, a completion of the dead driver's epoch is refused, and the
-terminal packet returns through the exact retained port object. These are
+terminal packet returns through the exact retained port object.
+`CallMachineTests` composes `BlockKernelPortCallMachine` with a real kernel
+object space, a real object wait table and real object headers: a readiness
+publication readies exactly the `Object.wait` sleepers whose armed mask
+intersects the object's signal word and hands the exact object to observer
+delivery, ring traffic reaches the port machine's event hook without waking
+or signalling, and `wakeBlockPort` readies `Port.wait` sleepers by the port
+wait key in arming order bounded by the completion count — never a sleeper
+of another port's key, never a degenerate count. These are
 host compositions over the native objects; they do not boot a Tarwin
 kernel.
 

@@ -13,6 +13,12 @@ public API.
   gone, so an interrupted creation never leaves a partial final image.
   An existing image is only mounted and never reformatted, so a damaged
   disk fails instead of losing data.
+  Volume names admitted by `imagePath` are exact file-name components under
+  the byte grammar of one TRFS name, bounded so the fixed `.trfs` extension
+  still fits one host file-name component: empty or overlong names, `.`, `..`,
+  slashes and control bytes are refused before a host path is constructed, so
+  a label can never choose bytes outside `<Disks>` or change meaning at the
+  host C-string boundary.
   `openSystem` mounts the signed system volume read-only through
   `mountSystem(bootSetRoot:measure:)` and fails closed. Each live volume
   has its own 4096-byte scratch page, and `withVolume` serializes access.

@@ -168,7 +168,11 @@ name: Release
 #   multi-architecture Swift image through its immutable digest, then
 #   validate the active compiler as a Linux Swift 6.4.2 toolchain before
 #   evidence runs. A mutable image tag cannot move the compiler underneath
-#   one release or turn a wrong image into matching two-pass evidence;
+#   one release or turn a wrong image into matching two-pass evidence. Cairn's
+#   FUSE headers are environmental system input rather than tagged source, so
+#   their Ubuntu installation retries once as a whole update/install pair: a
+#   transient archive outage cannot red-mark a sound release, while genuine
+#   package breakage fails the retry exactly as it failed the first attempt;
 # - checkout and artifact transfer use the current Node action generation,
 #   with every action reference pinned to the immutable commit for its v7
 #   release rather than a mutable major-version tag: a retargeted tag cannot
@@ -368,9 +372,7 @@ jobs:
         run: bash .github/scripts/check_linux_toolchain.sh
       - name: Install Cairn FUSE headers
         if: inputs.package == 'infrastructure/cairn-external'
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends libfuse3-dev
+        run: bash .github/scripts/install_cairn_fuse_headers.sh
       - name: Run the registered validation suites
         env:
           PKG: ${{ inputs.package }}
@@ -414,9 +416,7 @@ jobs:
         run: bash .github/scripts/check_linux_toolchain.sh
       - name: Install Cairn FUSE headers
         if: matrix.bin.path == 'infrastructure/cairn-external'
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends libfuse3-dev
+        run: bash .github/scripts/install_cairn_fuse_headers.sh
       - name: Build ${{ matrix.bin.product }} reproducibly
         env:
           RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}

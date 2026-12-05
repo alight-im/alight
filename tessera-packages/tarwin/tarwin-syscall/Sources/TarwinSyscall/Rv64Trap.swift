@@ -1,14 +1,23 @@
 import TarwinABI
 
+/// The control-flow decision produced by the rv64 user `ecall` dispatcher.
+///
+/// `resumeUser` returns to user mode after writing the logical call result
+/// into a0...a3 and restoring x0 to zero. `stopCaller` means a successful
+/// process or thread exit consumed the calling context. `terminateBadOrigin`
+/// means `sepc` does not identify an in-LibTessera `ecall` instruction.
+/// `otherSynchronousException` routes a non-user-ecall trap to the ordinary
+/// synchronous-exception path, and `invalidKernelFrame` means the captured
+/// register frame does not contain exactly x0...x31.
 public enum Rv64TrapOutcome {
   case resumeUser, stopCaller, terminateBadOrigin, otherSynchronousException, invalidKernelFrame
 }
 
+// Invariant: The buffers are handed on unchanged under the observed entry's
+// contract.
 /// Dispatch one rv64 user `ecall`. `gprs` is x0...x31 in order as captured by
 /// the privileged entry body; x0 is restored to zero before user return.
 /// sepc points at the ecall, matching the riscv exception contract.
-// Invariant: The buffers are handed on unchanged under the observed entry's
-// contract.
 public func dispatchRv64EL0<P: CallProvider>(
   scause: UInt64, sstatus: UInt64, sepc: UInt64,
   gprs: UnsafeMutableBufferPointer<UInt64>, libraryCode: Range<UInt64>, userRange: Range<UInt64>,
@@ -20,9 +29,9 @@ public func dispatchRv64EL0<P: CallProvider>(
     userRange: userRange, scratch: scratch, provider: &provider, observer: &observer)
 }
 
-/// `dispatchRv64EL0` with the call reported to `observer` (`CallObserver`).
 // Invariant: `gprs` holds exactly 32 registers (the first guard), so indices 0
 // to 17 are inside it; `scratch` is handed on under dispatchCall's contract.
+/// `dispatchRv64EL0` with the call reported to `observer` (`CallObserver`).
 @inlinable @inline(__always)
 public func dispatchRv64EL0<P: CallProvider, O: CallObserver>(
   scause: UInt64, sstatus: UInt64, sepc: UInt64,

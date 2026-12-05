@@ -54,15 +54,122 @@
 # and the run exits nonzero either way. The report write is part of the
 # run's evidence: when the operator names a report the run cannot write,
 # the run fails closed rather than letting automation read a missing or
-# truncated report as a green one. Unset, no report is written and the
-# run's behavior is unchanged.
+# truncated report as a green one. Its destination is probed before the
+# first gate executes, so a CI invocation with an unwritable artifact path
+# fails as harness configuration rather than spending the whole matrix to
+# discover the same fact at the end. Publication is atomic on the report's
+# own filesystem: the complete document is written to a temporary sibling
+# and then renamed over the destination, so a consumer never reads a
+# truncated prefix of an otherwise passing or failing run. If the harness
+# itself exits before final verdict publication, its exit trap attempts to
+# publish the minimal harness-error document by the same atomic rule; when
+# that write succeeds the abnormal termination is machine-distinguishable
+# from automation that never ran at all. Unset, no report is written and
+# the run's behavior is unchanged.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# verdict_report_finalized records that a complete verdict document — the
+# ordinary passed/failed one or the minimal harness-error one — has been
+# atomically renamed into place. verdict_report_abandoned suppresses the
+# exit trap's second diagnostic where preflight has already proved the
+# named destination impossible; in that case no document can be written
+# there by definition. Both variables are harness state rather than gate
+# evidence, so they live outside the verdict accounting directory whose
+# disappearance is itself one of the failures the trap reports.
+verdict_report_finalized=
+verdict_report_abandoned=
+
+# publish_harness_error_verdict_report writes the two-line document that is
+# still evidence when the run never reaches verdict accounting: the schema
+# header and `run	harness-error`. It deliberately does not depend on the
+# gate accounting directory or the final counts, either of which may be the
+# broken half of the harness that caused the exit. The write is a temporary
+# sibling plus rename, never a direct prefix write to the consuming path.
+publish_harness_error_verdict_report() {
+    [ -n "${TARWIN_VERDICT_REPORT:-}" ] || return 0
+    harness_report_path=$TARWIN_VERDICT_REPORT
+    [ ! -d "$harness_report_path" ] || return 1
+    harness_report_directory=$(dirname -- "$harness_report_path") || return 1
+    harness_report_name=$(basename -- "$harness_report_path") || return 1
+    [ -d "$harness_report_directory" ] || return 1
+    harness_report_temporary=$(mktemp "$harness_report_directory/.${harness_report_name}.harness-error.XXXXXX") || return 1
+    if {
+        printf '# tarwin platform-tests verdict report\tv1\n'
+        printf 'run\tharness-error\n'
+    } > "$harness_report_temporary" 2>/dev/null &&
+        [ -s "$harness_report_temporary" ] &&
+        mv -f -- "$harness_report_temporary" "$harness_report_path" 2>/dev/null &&
+        [ -f "$harness_report_path" ] && [ -s "$harness_report_path" ]; then
+        verdict_report_finalized=yes
+        return 0
+    fi
+    rm -f "$harness_report_temporary"
+    return 1
+}
+
+platform_tests_exit_trap() {
+    platform_tests_exit_status=$?
+    trap - EXIT
+    if [ -n "${TARWIN_VERDICT_REPORT:-}" ] &&
+        [ -z "$verdict_report_finalized" ] && [ -z "$verdict_report_abandoned" ]; then
+        if publish_harness_error_verdict_report; then
+            echo "platform-tests.sh: the run exited before final verdict publication; wrote harness-error verdict report" >&2
+        else
+            echo "platform-tests.sh: the run exited before final verdict publication, and the harness-error verdict report could not be written" >&2
+        fi
+        # A zero status here cannot be a green run: the operator named a
+        # machine-readable verdict artifact and the run never produced its
+        # final verdict. Preserve every real failure status, but never let
+        # a missing final report pass as success because the abnormal exit
+        # happened to unwind through status zero.
+        if [ "$platform_tests_exit_status" -eq 0 ]; then
+            platform_tests_exit_status=1
+        fi
+    fi
+    if [ -n "${out:-}" ]; then
+        rm -rf "$out"
+    fi
+    exit "$platform_tests_exit_status"
+}
+trap platform_tests_exit_trap EXIT
+
 out=$(mktemp -d) || {
     echo "platform-tests.sh: cannot create the verdict accounting directory" >&2
     exit 1
 }
-trap 'rm -rf "$out"' EXIT
+
+# Probe the report destination before executing any gate. Creating and
+# writing a sibling exercises the directory ownership and permission shape
+# the final atomic rename needs without overwriting the previous report
+# with a placeholder that automation could mistake for this run. A report
+# path naming a directory can never be replaced by a file, so it is invalid
+# even when that directory is writable.
+if [ -n "${TARWIN_VERDICT_REPORT:-}" ]; then
+    report_preflight_path=$TARWIN_VERDICT_REPORT
+    report_preflight_directory=$(dirname -- "$report_preflight_path")
+    report_preflight_name=$(basename -- "$report_preflight_path")
+    report_preflight_temporary=
+    if [ -d "$report_preflight_path" ] || [ ! -d "$report_preflight_directory" ]; then
+        :
+    else
+        report_preflight_temporary=$(mktemp "$report_preflight_directory/.${report_preflight_name}.preflight.XXXXXX" 2>/dev/null || true)
+        if [ -n "$report_preflight_temporary" ]; then
+            if ! printf 'preflight\n' > "$report_preflight_temporary" 2>/dev/null; then
+                rm -f "$report_preflight_temporary"
+                report_preflight_temporary=
+            else
+                rm -f "$report_preflight_temporary"
+            fi
+        fi
+    fi
+    if [ -z "$report_preflight_temporary" ]; then
+        echo "platform-tests.sh: cannot write the verdict report $report_preflight_path" >&2
+        echo "platform-tests.sh: the destination is invalid before the first gate executes" >&2
+        verdict_report_abandoned=yes
+        exit 1
+    fi
+fi
 
 # Gate verdict accounting is itself part of the harness's evidence. The
 # marker below is inverted deliberately: once it has been created, removing
@@ -3381,6 +3488,29 @@ write_verdict_report() {
     [ -n "${TARWIN_VERDICT_REPORT:-}" ] || return 0
     report_path=$TARWIN_VERDICT_REPORT
     report_verdict=$1
+    if [ -d "$report_path" ]; then
+        echo "platform-tests.sh: cannot write the verdict report $report_path" >&2
+        return 1
+    fi
+    report_directory=$(dirname -- "$report_path") || {
+        echo "platform-tests.sh: cannot write the verdict report $report_path" >&2
+        return 1
+    }
+    report_name=$(basename -- "$report_path") || {
+        echo "platform-tests.sh: cannot write the verdict report $report_path" >&2
+        return 1
+    }
+    report_temporary=$(mktemp "$report_directory/.${report_name}.verdict.XXXXXX") || {
+        echo "platform-tests.sh: cannot write the verdict report $report_path" >&2
+        return 1
+    }
+    # Build the complete document beside the destination and rename it only
+    # after every record has been written. Directly truncating the named
+    # report would let automation concurrently consume a prefix as a complete
+    # verdict; the sibling plus rename keeps the old complete report or the
+    # new complete report visible at the path, never a partial one. The
+    # temporary and destination are in one directory, so the rename cannot
+    # degenerate into a copy across filesystems.
     if (
         printf '# tarwin platform-tests verdict report\tv1\n'
         printf 'run\t%s\n' "$report_verdict"
@@ -3404,9 +3534,14 @@ write_verdict_report() {
                 fi
             done
         fi
-    ) > "$report_path" 2>/dev/null && [ -s "$report_path" ]; then
+    ) > "$report_temporary" 2>/dev/null &&
+        [ -s "$report_temporary" ] &&
+        mv -f -- "$report_temporary" "$report_path" 2>/dev/null &&
+        [ -f "$report_path" ] && [ -s "$report_path" ]; then
+        verdict_report_finalized=yes
         return 0
     fi
+    rm -f "$report_temporary"
     echo "platform-tests.sh: cannot write the verdict report $report_path" >&2
     return 1
 }

@@ -73,6 +73,9 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.devices,
       cases: deviceCases()),
     HostedSuite(
+      name: HostedSuiteName.gpu,
+      cases: [makeGpuMemoryChargingCase()]),
+    HostedSuite(
       name: HostedSuiteName.probes,
       cases: probeConformanceCases()),
     HostedSuite(

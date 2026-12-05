@@ -3,6 +3,12 @@ import TarwinABI
 /// The composition layer supplies only registered handlers. A handler must
 /// enforce its authority checks before operating on any kernel object.
 public protocol CallProvider {
+  /// Return the number of logical argument words accepted by `number`, or nil
+  /// when this provider does not implement that call.
+  ///
+  /// The count is part of the provider's trusted static signature. Dispatch
+  /// uses it to decide how many register words to gather and whether a
+  /// user-memory tail block must be copied before invocation.
   func argumentCount(for number: UInt64) -> UInt32?
   /// Must use the platform's fault-recoverable unprivileged copy. Never
   /// construct a Swift pointer directly from the user's integer address.
@@ -14,10 +20,25 @@ public protocol CallProvider {
   mutating func copyUserWords(
     number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool
+  /// Invoke the implementation of `number` with its gathered logical argument
+  /// words.
+  ///
+  /// The buffer contains exactly the word count previously returned by
+  /// `argumentCount(for:)`, in the ABI's logical order. It is kernel scratch
+  /// valid only for this invocation. Implementations must perform their own
+  /// authority checks before operating on any object named by those words and
+  /// must return all results in the architecture-independent `CallResult`
+  /// representation.
   mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult
 }
 
 public extension CallProvider {
+  /// Default number-aware tail copy hook for providers that implement only the
+  /// original copy operation.
+  ///
+  /// The default intentionally ignores the call number and delegates to
+  /// `copyUserWords(from:into:)`. Providers whose copy behavior depends on the
+  /// exact call override the number-aware requirement instead.
   mutating func copyUserWords(
     number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
@@ -27,9 +48,23 @@ public extension CallProvider {
   }
 }
 
+/// The control-flow outcome of one validated system-call dispatch.
+///
+/// Architecture entry code uses this result to decide whether it may write
+/// user-visible result registers and resume the caller, must switch away from
+/// a successfully exited thread or process, or must terminate the caller for
+/// a forbidden instruction origin.
 public enum DispatchResult {
+  /// The entry instruction did not originate in executable LibTessera code.
+  ///
+  /// This is TARWIN-S0001; the trap path must not resume this process.
   case terminateBadOrigin  // TARWIN-S0001; the trap path must not resume this process.
+  /// A successful process or thread exit consumed the calling context.
+  ///
+  /// The kernel must switch off this stack before acknowledging the exit.
   case stopCaller  // Successful process/thread exit. Switch off this stack before acknowledging it.
+  /// Dispatch completed or was refused with an ordinary call result that can
+  /// be returned to user code.
   case returned(CallResult)
 }
 
@@ -77,10 +112,26 @@ struct NoCallObserver: CallObserver {
   ) {}
 }
 
-/// Gate metadata and scratch are private to this entry. Pass the executable
-/// LibTessera mapping, not a span that includes other images or data.
 // Invariant: `scratch` is handed on unchanged under the observed dispatch's
 // contract.
+/// Dispatch one system call without an observer.
+///
+/// Gate metadata and scratch are private to this entry. Pass the executable
+/// LibTessera mapping, not a span that includes other images or data. The
+/// function validates the instruction origin, gathers direct and tail argument
+/// words into `scratch`, invokes the provider that owns `number`, and reports
+/// whether user execution may resume.
+///
+/// - Parameters:
+///   - isa: Architecture ABI used to interpret `savedPC` and direct registers.
+///   - savedPC: Architecture-specific saved program counter at trap entry.
+///   - libraryCode: Verified executable LibTessera byte range.
+///   - userRange: Caller user-address range used to validate tail blocks.
+///   - number: Assigned Tarwin system-call number.
+///   - registers: Logical direct argument words captured at entry.
+///   - scratch: Private kernel word storage large enough for the call's
+///     signature.
+///   - provider: Composed provider that implements the call.
 public func dispatchCall<P: CallProvider>(
   isa: CallISA, savedPC: UInt64, libraryCode: Range<UInt64>,
   userRange: Range<UInt64>, number: UInt64, registers: CallRegisters,
@@ -108,10 +159,18 @@ func refuseCall<O: CallObserver>(
   return .returned(result)
 }
 
-/// `dispatchCall` with the call reported to `observer` (`CallObserver`).
 // Invariant: `scratch` is private kernel storage of at least n words (the guard
 // below); every index written is below n, and the rebased slices handed to the
 // provider and the observer lie inside it.
+/// Dispatch one system call and report its entry and exit to `observer`.
+///
+/// This is the observed form of `dispatchCall`: after the instruction-origin
+/// proof succeeds, every assigned or refused dispatch reports entry and exit
+/// exactly once in the `CallObserver` contract. A forbidden origin is not a
+/// system call and produces no observer events.
+///
+/// The observer receives only slices of private kernel scratch. Those slices
+/// are valid for the duration of each callback and must not be stored.
 @inlinable @inline(__always)
 public func dispatchCall<P: CallProvider, O: CallObserver>(
   isa: CallISA, savedPC: UInt64, libraryCode: Range<UInt64>,

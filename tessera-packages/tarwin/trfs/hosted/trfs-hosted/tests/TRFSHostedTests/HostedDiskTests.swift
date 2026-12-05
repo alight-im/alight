@@ -14,6 +14,28 @@ final class HostedDiskTests: XCTestCase {
   override func setUp() { dir = tempDir() }
   override func tearDown() { removeTree(dir) }
 
+  /// A volume label is not a host path. Names that would escape the disks
+  /// directory, disappear at the C-string boundary or carry control bytes are
+  /// refused before an image location exists; ordinary byte-exact Unicode and
+  /// punctuation remain valid volume names.
+  func testImageNamesAreConfinedToTheDisksDirectory() throws {
+    let base = try HostedBlockDevice.disksDirectory(home: dir)
+    let ordinary = try HostedTrfsDisk.imagePath(name: "Data Ω.1", home: dir)
+    XCTAssertTrue(ordinary.hasPrefix(base + "/"))
+    XCTAssertFalse(String(ordinary.dropFirst((base + "/").count)).contains("/"))
+    XCTAssertTrue(ordinary.hasSuffix(".trfs"))
+    XCTAssertNoThrow(try HostedTrfsDisk.imagePath(name: String(repeating: "a", count: 250), home: dir))
+
+    for name in [
+      "", ".", "..", "../outside", "a/b", "bad\u{0}name", "bad\u{1f}name",
+      String(repeating: "a", count: 251),
+    ] {
+      XCTAssertThrowsError(try HostedTrfsDisk.imagePath(name: name, home: dir), name) {
+        XCTAssertEqual($0 as? HostedTrfsError, .badImageName)
+      }
+    }
+  }
+
   func testFirstStartFormatsThenRemountsWithData() throws {
     let path = try HostedTrfsDisk.imagePath(name: "Data", home: dir)
     XCTAssertTrue(path.hasSuffix("/Library/Application Support/Tessera/Disks/Data.trfs"))

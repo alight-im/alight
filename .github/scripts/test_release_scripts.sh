@@ -569,6 +569,93 @@ expect_in "Swift toolchain failure says so" "swift --version failed"
 check "Linux toolchain validation rejects arguments" 2 \
     bash "$scripts/check_linux_toolchain.sh" unexpected
 
+echo "== install_cairn_fuse_headers.sh =="
+
+# Ubuntu's archive is outside the tagged checkout, so the installer must
+# absorb one transient package-service failure without turning it into a
+# release verdict. The fixture apt-get is stateful across invocations and
+# records only the operation verb; RELEASE_RETRY_BACKOFF=0 keeps the retry
+# immediate while preserving the production script's backoff path.
+apt_tools="$work/apt-tools"
+mkdir -p "$apt_tools"
+apt_log="$work/apt-log"
+apt_state="$work/apt-state"
+cat > "$apt_tools/apt-get" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$1" >> "$APT_FIXTURE_LOG"
+count=0
+if [ -f "$APT_FIXTURE_STATE" ]; then
+    count=$(cat "$APT_FIXTURE_STATE")
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$APT_FIXTURE_STATE"
+case "${APT_FIXTURE_MODE:-good}" in
+    good)
+        exit 0
+        ;;
+    install-flaky)
+        if [ "$1" = install ] && [ "$count" -eq 2 ]; then
+            echo "temporary archive failure" >&2
+            exit 1
+        fi
+        exit 0
+        ;;
+    update-flaky)
+        if [ "$1" = update ] && [ "$count" -eq 1 ]; then
+            echo "temporary mirror failure" >&2
+            exit 1
+        fi
+        exit 0
+        ;;
+    broken)
+        if [ "$1" = install ]; then
+            echo "permanent package failure" >&2
+            exit 1
+        fi
+        exit 0
+        ;;
+esac
+EOF
+chmod +x "$apt_tools/apt-get"
+
+apt_install() {
+    mode=$1
+    : > "$apt_log"
+    rm -f "$apt_state"
+    env PATH="$apt_tools:$path_before_runtime_fixtures" \
+        APT_FIXTURE_MODE="$mode" APT_FIXTURE_LOG="$apt_log" \
+        APT_FIXTURE_STATE="$apt_state" RELEASE_RETRY_BACKOFF=0 \
+        bash "$scripts/install_cairn_fuse_headers.sh"
+}
+
+check "FUSE headers install without retry on first success" 0 \
+    apt_install good
+printf 'update\ninstall\n' > "$work/apt-expected"
+check "successful installation runs update then install once" 0 \
+    cmp "$work/apt-expected" "$apt_log"
+
+check "dropped install response retries the whole package pair" 0 \
+    apt_install install-flaky
+expect_in "install retry is reported" "after one retry"
+printf 'update\ninstall\nupdate\ninstall\n' > "$work/apt-expected"
+check "install retry repeats update before install" 0 \
+    cmp "$work/apt-expected" "$apt_log"
+
+check "dropped update response retries the whole package pair" 0 \
+    apt_install update-flaky
+printf 'update\nupdate\ninstall\n' > "$work/apt-expected"
+check "update retry completes the pair in order" 0 \
+    cmp "$work/apt-expected" "$apt_log"
+
+check "persistent package failure refuses after one retry" 1 \
+    apt_install broken
+expect_in "persistent package failure names both attempts" "after two attempts"
+printf 'update\ninstall\nupdate\ninstall\n' > "$work/apt-expected"
+check "persistent failure does not retry forever" 0 \
+    cmp "$work/apt-expected" "$apt_log"
+check "FUSE header installation rejects arguments" 2 \
+    bash "$scripts/install_cairn_fuse_headers.sh" unexpected
+
 echo "== check_release_tag.sh =="
 
 # A local bare remote plus a client clone: ls-remote resolves `origin`
@@ -3534,6 +3621,13 @@ fi
 if [ "$(grep -Fc 'bash .github/scripts/check_linux_toolchain.sh' \
         "$release_workflow")" -ne 5 ]; then
     structural_error "Linux automation, smoke, planning, validation and build legs do not all validate the active Swift 6.4.2 toolchain"
+fi
+if [ "$(grep -Fc 'bash .github/scripts/install_cairn_fuse_headers.sh' \
+        "$release_workflow")" -ne 2 ]; then
+    structural_error "Cairn validation and build legs do not both install FUSE headers through the retried script"
+fi
+if grep -Eq '^[[:space:]]+apt-get([[:space:]]|$)' "$release_workflow"; then
+    structural_error "release.yml installs system packages inline without the retried script"
 fi
 container_refs="$work/release-container-refs"
 awk '$1 == "container:" { print $2 }' "$release_workflow" > "$container_refs"

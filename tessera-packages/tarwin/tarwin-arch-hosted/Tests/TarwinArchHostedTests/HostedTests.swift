@@ -202,6 +202,33 @@ final class HostedTests: XCTestCase {
     XCTAssertEqual(try process.reap()?.exitCode, 0)
   }
 
+  /// Reaping is also the process's final accounting edge: the owner receives
+  /// the CPU time and resident high-water mark XNU returned with that exact
+  /// wait status, and repeating the nonblocking reap returns the cached edge
+  /// rather than consulting a reusable process number.
+  func testHostProcessExitResources() throws {
+    let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent()
+      .appendingPathComponent("HostedExceptionProbe")
+    let bootstrap = try HostPort.receive()
+    let bootstrapSend = try bootstrap.makeSend()
+    let process = try HostProcess.spawn(
+      executable: binary.path, arguments: ["--usage-probe"], bootstrapPort: bootstrapSend)
+    let queue = try HostEventQueue()
+    let exitToken = try process.registerExit(on: queue)
+    try process.resume()
+    let events = try queue.wait(timeoutNanos: 2_000_000_000)
+    XCTAssertEqual(events.first?.token, exitToken)
+    let exit = try XCTUnwrap(process.reap())
+    XCTAssertEqual(exit.exitCode, 0)
+    XCTAssertGreaterThan(exit.resources.userTimeNanoseconds, 0)
+    XCTAssertGreaterThanOrEqual(exit.resources.maximumResidentSetBytes, 2 * 1024 * 1024)
+    let cached = try XCTUnwrap(process.reap())
+    XCTAssertEqual(cached.rawStatus, exit.rawStatus)
+    XCTAssertEqual(cached.resources.userTimeNanoseconds, exit.resources.userTimeNanoseconds)
+    XCTAssertEqual(cached.resources.systemTimeNanoseconds, exit.resources.systemTimeNanoseconds)
+    XCTAssertEqual(cached.resources.maximumResidentSetBytes, exit.resources.maximumResidentSetBytes)
+  }
+
   func testHostProcessTerminationAndValidation() throws {
     let bootstrap = try HostPort.receive()
     let bootstrapSend = try bootstrap.makeSend()
@@ -215,6 +242,7 @@ final class HostedTests: XCTestCase {
     XCTAssertEqual(exit.terminatingSignal, SIGKILL)
     XCTAssertNil(exit.exitCode)
     try process.terminate()
+    XCTAssertThrowsError(try process.registerExit(on: queue))
 
     let receive = try HostPort.receive()
     XCTAssertThrowsError(try HostProcess.spawn(
