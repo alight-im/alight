@@ -34,12 +34,14 @@ private output storage, not producer memory. Output generation state survives
 removal so a reattached output identity cannot replay stale frames;
 `requiredInitialGeneration(output:)` is the authoritative seed a replacement
 host output object must use before publishing its first new mode. Each output
-generation keeps at
-most two private backings: one may be latched for scanout while the other is
-copied or offered. A backing is reused only after the state that retained it
-drains: presentation discard, replacement by the next successful latch, or
-generation retirement. Queueing alone is never drain evidence. Send the
-frame over the trusted display transport with its output/generation/serial
+uses `MosaicMetalOutput` as its generation-owned pool of at most two private
+backings: one may be latched for scanout while the other is copied or offered.
+Guest compositions complete through the owner's exact `MosaicComposition`
+receipts; trusted host-import copies are bound as external copies with one
+terminal completion answer. A backing is reused only after the state that
+retained it drains: presentation discard, replacement by the next successful
+latch, or generation retirement. Queueing alone is never drain evidence. Send
+the frame over the trusted display transport with its output/generation/serial
 identity. Keep the last latched hit map until a valid presented
 acknowledgement arrives, or retire it on a mode change. The transport must
 discard or acknowledge each offered frame; on a lost connection it must

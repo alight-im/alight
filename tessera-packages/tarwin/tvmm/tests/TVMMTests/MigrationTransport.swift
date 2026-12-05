@@ -373,6 +373,11 @@ private func transportNanoseconds() -> UInt64 {
         Issue.record("interleaved state envelope was rejected: \(error)")
         return
       }
+    case .control:
+      // No control record is part of this exchange; the demultiplexer frames
+      // every stream, and this test's stream carries only machine state.
+      Issue.record("unexpected control envelope in a memory/state stream")
+      return
     }
   }
   #expect(memoryReceiver.finished && stateReceiver.finished)

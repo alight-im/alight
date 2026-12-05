@@ -145,12 +145,23 @@ public enum Rv64TimerRetirement: Equatable, Sendable {
   }
 }
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_extern(c, "tarwin_rv64_read_stimecmp")
+  @_semantics("tarwin.context.any")
+  private func readSupervisorTimeCompareAssembly() -> UInt64
   @_extern(c, "tarwin_rv64_read_scounteren")
   @_semantics("tarwin.context.any")
   private func readCounterEnableAssembly() -> UInt64
   @_extern(c, "tarwin_rv64_write_scounteren")
   @_semantics("tarwin.context.any")
   private func writeCounterEnableAssembly(_ value: UInt64)
+
+  /// The live Sstc comparator value. One readback after
+  /// `rv64WriteSupervisorTimeCompare` proves the exact deadline word the hart
+  /// holds; extension or device-tree evidence alone cannot prove that state.
+  @_semantics("tarwin.context.any")
+  public func rv64ReadSupervisorTimeCompare() -> UInt64 {
+    readSupervisorTimeCompareAssembly()
+  }
 
   /// This hart's scounteren as architectural evidence. Nil means the readback
   /// carried upper-half bits no 32-bit counter-enable register can hold, which

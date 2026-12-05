@@ -80,11 +80,10 @@ changing the release-blocked status.
   drain batch at one wake-up instant, and after the batch the comparator
   stays disarmed however far the counter runs.
 
-- Objects and IPC evidence: a blocking `Channel.call` start is kept outside
-  the memory serialization critical section in the large-message IPC
-  composition. The hosted conformance harness gained an IPC depth-limits suite that
-  drives the archived §32 depth boundaries on the hosted machine, including
-  concurrent exercise of the shared depth limits across independent callers.
+- Objects and IPC evidence: the hosted conformance harness gained an IPC
+  depth-limits suite that drives the archived §32 depth boundaries on the
+  hosted machine, including concurrent exercise of the shared depth limits
+  across independent callers.
   The libtessera target probe now arms signal waits through the kernel
   observer ring backend, settles observer reports on call return and proves
   delayed and immediate signal completions through the submission and

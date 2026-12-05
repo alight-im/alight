@@ -57,6 +57,7 @@ for symbol in \
   tarwin_rv64_install_percpu_base \
   tarwin_rv64_read_tp \
   tarwin_rv64_write_stimecmp \
+  tarwin_rv64_read_stimecmp \
   tarwin_rv64_read_scounteren \
   tarwin_rv64_write_scounteren \
   tarwin_rv64_fence_i \
@@ -157,6 +158,7 @@ grep -q ssrdp "$out/disassembly"
 grep -q "csrr.*ssp" "$out/disassembly"
 grep -q "csrw.*ssp" "$out/disassembly"
 grep -q "csrw.*stimecmp" "$out/disassembly"
+grep -q "csrr.*stimecmp" "$out/disassembly"
 # Written-instruction synchronization is the architecture's exact operations:
 # local FENCE.I and SBI RFNC function zero, with no invented cache geometry or
 # replacement firmware contract.

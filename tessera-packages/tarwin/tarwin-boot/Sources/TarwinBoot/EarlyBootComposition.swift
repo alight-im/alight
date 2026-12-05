@@ -1109,6 +1109,11 @@ public struct EarlyBootComposition {
   private func validateStartupControllerAgainstInventory(
     _ controller: CPUStartupController
   ) -> EarlyBootCompositionFailure? {
+    // The overlap proof outranks every comparison below: a state scratch
+    // overlapping immutable evidence is the root cause of any corruption
+    // the drive already wrote, while a family, population or identity
+    // mismatch after such corruption is only its downstream symptom.
+    if let refusal = startupStateOverlapFailure(controller) { return refusal }
     let inventory: UnsafeBufferPointer<FirmwareProcessor>
     let inventoryFamily: ProcessorFamily
     switch controller.family {
@@ -1164,7 +1169,7 @@ public struct EarlyBootComposition {
         return .processorInventoryIdentityMismatch(inventoryIndex: index)
       }
     }
-    return startupStateOverlapFailure(controller)
+    return nil
   }
 
   /// Bind the controller's mutable startup-state scratch against every boot
