@@ -15,6 +15,10 @@ import Foundation
 //   binaries-macos  [{name, path, slug, product}]       release binaries
 //   binaries-linux  [{name, path, slug, product, runner, arch}]
 //
+// `--release-info` instead emits the release matrices as `macos` and `linux`,
+// the exact artifact names as `artifacts`, and the validation filters as the
+// line-separated multiline output `validations`.
+//
 // Usage:
 //   swift detect_dirty.swift --before <sha> --after <sha>   diff two commits
 //   swift detect_dirty.swift --changed-files <file>         take a file list
@@ -63,6 +67,24 @@ let releaseProducts: [String: [String: [String]]] = [
     "tessera-packages/tarwin/tarwin-image": [
         "macos": ["tarwin-image-link", "tarwin-image-sign", "tarwin-image-stage"],
         "linux": ["tarwin-image-link", "tarwin-image-sign", "tarwin-image-stage"],
+    ],
+    "tessera-packages/tarwin/packaging": [
+        "macos": ["tarwin-package-check", "tarwin-package-pack"],
+        "linux": ["tarwin-package-check", "tarwin-package-pack"],
+    ],
+]
+
+// Test-suite filters release.yml runs before building a package for
+// publication. Tarwin releases publish image and train-package tooling whose
+// behavioral contracts are the release artifact's contract, so publication
+// does not start until those suites pass at the tagged commit.
+let releaseValidationFilters: [String: [String]] = [
+    "tessera-packages/tarwin/tarwin-image": [
+        "TarwinImageTests", "TarwinImageLinkTests",
+    ],
+    "tessera-packages/tarwin/packaging": [
+        "PublicationValidationTests", "TrainPackageArchiveTests",
+        "TrainReleaseMetadataTests", "LargePublicationBenchmarkTests",
     ],
 ]
 
@@ -121,9 +143,13 @@ func coveredPlatforms(_ path: String) -> Set<String>? {
     case "infrastructure": return linuxInfra.contains(path) ? macosLinux : macos
     case "languages": return macosLinux
     case "tessera-packages":
-        // tarwin-image publishes Linux host tools, so its tests run there
-        // too rather than letting the release matrix be the first Linux build.
-        return path == "tessera-packages/tarwin/tarwin-image" ? macosLinux : macos
+        // Tarwin's release tooling publishes Linux host tools, so its tests
+        // run there too rather than letting the release matrix be the first
+        // Linux build.
+        return [
+            "tessera-packages/tarwin/tarwin-image",
+            "tessera-packages/tarwin/packaging",
+        ].contains(path) ? macosLinux : macos
     default: return nil
     }
 }
@@ -201,6 +227,21 @@ func changedFilesGit(before: String, after: String) throws -> [String] {
         .split(separator: "\n").map(String.init)
 }
 
+func appendGitHubOutput(_ text: String) {
+    guard let output = ProcessInfo.processInfo.environment["GITHUB_OUTPUT"]
+    else { return }
+    if !FileManager.default.fileExists(atPath: output),
+       !FileManager.default.createFile(atPath: output, contents: nil) {
+        fatalError("cannot create GitHub output file \(output)")
+    }
+    guard let handle = FileHandle(forWritingAtPath: output) else {
+        fatalError("cannot open GitHub output file \(output)")
+    }
+    handle.seekToEndOfFile()
+    handle.write(Data(text.utf8))
+    handle.closeFile()
+}
+
 func emit(_ name: String, _ value: Any) {
     let text: String
     if let data = try? JSONSerialization.data(
@@ -210,14 +251,25 @@ func emit(_ name: String, _ value: Any) {
     } else {
         text = "\(value)"
     }
-    if let output = ProcessInfo.processInfo.environment["GITHUB_OUTPUT"] {
-        if let handle = FileHandle(forWritingAtPath: output) {
-            handle.seekToEndOfFile()
-            handle.write(Data("\(name)=\(text)\n".utf8))
-            handle.closeFile()
-        }
-    }
+    appendGitHubOutput("\(name)=\(text)\n")
     print("\(name)=\(text)")
+}
+
+// Emits one shell-readable value per line through GitHub's multiline output
+// form. The validation job consumes this without jq, which the Swift release
+// container does not guarantee.
+func emitLines(_ name: String, _ values: [String]) {
+    let marker = "TARWIN_RELEASE_OUTPUT_END"
+    for value in values where value.contains("\n") || value == marker {
+        fatalError("multiline output \(name) cannot carry \(value)")
+    }
+    var output = "\(name)<<\(marker)\n"
+    if !values.isEmpty {
+        output += values.joined(separator: "\n") + "\n"
+    }
+    output += marker + "\n"
+    appendGitHubOutput(output)
+    print("\(name)=\(values.joined(separator: " "))")
 }
 
 // --- main -------------------------------------------------------------------
@@ -392,6 +444,7 @@ if let releaseInfo = releaseInfoPath {
     emit("macos", macosEntries)
     emit("linux", linuxEntries)
     emit("artifacts", artifactNames)
+    emitLines("validations", releaseValidationFilters[releaseInfo] ?? [])
     exit(0)
 }
 

@@ -1,6 +1,8 @@
 import Foundation
+import Tarboot
 import TarwinPackaging
 import TarwinUpdate
+import TarwinUpdateAuthority
 
 func stop(_ status: Int32, _ message: String) -> Never {
   FileHandle.standardError.write(Data("tarwin-package-pack: \(message)\n".utf8))
@@ -14,6 +16,11 @@ let usageText = """
          tarwin-package-pack extract --package <archive> --directory <directory>
          tarwin-package-pack metadata --package <archive> --output <metadata>
          tarwin-package-pack metacheck --package <archive> --metadata <metadata>
+         tarwin-package-pack validate --package <archive>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -56,7 +63,7 @@ func printMetadata(_ metadata: TrainReleaseMetadata) {
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 guard let mode = arguments.first,
-  ["pack", "verify", "contents", "extract", "metadata", "metacheck"].contains(mode)
+  ["pack", "verify", "contents", "extract", "metadata", "metacheck", "validate"].contains(mode)
 else { usage() }
 arguments.removeFirst()
 
@@ -65,6 +72,12 @@ var output: String?
 var package: String?
 var directory: String?
 var metadataPath: String?
+var drivers: [String] = []
+var roots: [TrustedSigningRoot] = []
+var revocations: [UInt8]?
+var trustText = "certified"
+var now = Int64(Date().timeIntervalSince1970)
+var securityFloor: UInt64 = 0
 while !arguments.isEmpty {
   let name = arguments.removeFirst()
   guard !arguments.isEmpty else { stop(2, "\(name) needs a value") }
@@ -75,8 +88,28 @@ while !arguments.isEmpty {
   case "--package": package = value
   case "--directory": directory = value
   case "--metadata": metadataPath = value
+  case "--boot-driver": drivers.append(value)
+  case "--release-root":
+    roots.append(TrustedSigningRoot(der: objectBytes(value), signerClass: .tesseraRelease))
+  case "--platform-root":
+    roots.append(TrustedSigningRoot(der: objectBytes(value), signerClass: .userPlatform))
+  case "--revocations": revocations = objectBytes(value)
+  case "--trust": trustText = value
+  case "--now":
+    guard let instant = Int64(value) else { stop(2, "--now is not an integer") }
+    now = instant
+  case "--security-floor":
+    guard let floor = Int64(value), floor >= 0 else { stop(2, "--security-floor is not a version") }
+    securityFloor = UInt64(floor)
   default: stop(2, "unknown option \(name)")
   }
+}
+
+func objectBytes(_ path: String) -> [UInt8] {
+  guard let data = FileManager.default.contents(atPath: path) else {
+    stop(1, "cannot read \(path)")
+  }
+  return [UInt8](data)
 }
 
 do {
@@ -103,11 +136,35 @@ do {
   case "metacheck":
     guard let package, let metadataPath else { usage() }
     printMetadata(try checkTrainReleaseMetadata(metadata: metadataPath, package: package))
+  case "validate":
+    guard let package else { usage() }
+    guard !roots.isEmpty else { stop(2, "at least one --release-root or --platform-root is required") }
+    guard !drivers.isEmpty else { stop(2, "at least one --boot-driver is required") }
+    let trust: InstallationTrust
+    switch trustText {
+    case "certified": trust = .certified
+    case "standard": trust = .standard
+    default: stop(2, "--trust is certified or standard")
+    }
+    let report = try validateTrainPackage(
+      path: package,
+      options: TrainPublicationValidationOptions(
+        trustedRoots: roots, trust: trust, bootDrivers: drivers, revocations: revocations,
+        now: now, securityFloor: securityFloor))
+    print("train \(report.train.year).\(report.train.month).\(report.train.week)")
+    print("system root \(hex(report.systemRoot))")
+    print("security version \(report.securityVersion)")
+    print("whole image \(report.wholeImageBytes) bytes")
+    print("delta editions \(report.deltaBases.count)")
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {
   stop(1, error.description)
 } catch let error as TrainReleaseMetadataError {
+  stop(1, error.description)
+} catch let error as TrainPublicationValidationError {
+  stop(1, error.description)
+} catch let error as TrainPackageValidationError {
   stop(1, error.description)
 } catch {
   stop(1, "\(error)")

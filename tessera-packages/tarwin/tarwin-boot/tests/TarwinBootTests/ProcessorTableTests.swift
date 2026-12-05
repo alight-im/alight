@@ -38,6 +38,20 @@ private func ids(_ data: [UInt8], _ family: ProcessorFamily, capacity: Int = 4) 
   }
 }
 
+private func checkedMADTFailure(
+  _ data: [UInt8], _ family: ProcessorFamily, capacity: Int = 4
+) -> MADTProcessorInventoryFailure? {
+  var output = Array(repeating: FirmwareProcessor.empty, count: capacity)
+  return output.withUnsafeMutableBufferPointer {
+    if case .failure(let failure) = admitMADTProcessors(
+      HostBytes(data), family: family, into: $0)
+    {
+      return failure
+    }
+    return nil
+  }
+}
+
 @Test func apicIDsBoundsAndAliases() {
   let local: [UInt8] = [0, 8, 7, 11, 1, 0, 0, 0]
   let extended: [UInt8] = [9, 16, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
@@ -58,6 +72,20 @@ private func ids(_ data: [UInt8], _ family: ProcessorFamily, capacity: Int = 4) 
   var corrupt = good
   corrupt[9] ^= 1
   #expect(ids(corrupt, .x64) == nil && ids(madt(disabled), .x64) == nil)
+}
+
+@Test func checkedMADTReportsAWrongFamilyProcessorRecordExactly() {
+  let local: [UInt8] = [0, 8, 7, 11, 1, 0, 0, 0]
+  #expect(
+    checkedMADTFailure(madt(local), .arm64)
+      == .processorRecordFamilyMismatch(recordType: 0, offset: 44))
+}
+
+@Test func checkedMADTReportsAMalformedProcessorRecordLengthExactly() {
+  let local: [UInt8] = [0, 7, 7, 11, 1, 0, 0]
+  #expect(
+    checkedMADTFailure(madt(local), .x64)
+      == .invalidProcessorRecordLength(recordType: 0, offset: 44, length: 7))
 }
 
 @Test func firmwareProcessorInventoryEnforcesTheTarwinCPULimit() {

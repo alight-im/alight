@@ -165,4 +165,105 @@ final class WalkerTests: XCTestCase {
         privilege: .user, stage2: stage2, memory: memory),
       .fault(.stage1Permission(va, .execute)))
   }
+
+  private func rvTable(_ next: UInt64) -> UInt64 { ((next >> 12) << 10) | 1 }
+  private func rvLeaf(_ physical: UInt64, flags: UInt64) -> UInt64 {
+    ((physical >> 12) << 10) | 1 | flags
+  }
+
+  private func makeRVTables(
+    _ memory: FlatMemory, leaf: UInt64, va: UInt64 = 0x678
+  ) -> (root: UInt64, leafEntryAddress: UInt64) {
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x11000
+    let level0: UInt64 = 0x12000
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    _ = memory.store64(root + index(2) * 8, rvTable(level1))
+    _ = memory.store64(level1 + index(1) * 8, rvTable(level0))
+    let leafEntryAddress = level0 + index(0) * 8
+    _ = memory.store64(leafEntryAddress, leaf)
+    return (root, leafEntryAddress)
+  }
+
+  func testRVWritableLeafTranslatesAndUpdatesAccessDirtyState() {
+    let (memory, stage2) = makeIdentityMachine()
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x678
+    let leaf = rvLeaf(data, flags: 1 << 1 | 1 << 2 | 1 << 4)
+    let table = makeRVTables(memory, leaf: leaf, va: va)
+    let walker = RVStageOneWalker(configuration: RVStageOneConfiguration(levels: 3))
+
+    let result = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
+      privilege: .user, stage2: stage2, memory: memory)
+
+    XCTAssertEqual(
+      result,
+      .translated(hostAddress: data + va, intermediateAddress: data + va, permissions: [.read, .write]))
+    XCTAssertTrue(memory.readWord(table.leafEntryAddress) & (1 << 6 | 1 << 7) == (1 << 6 | 1 << 7))
+  }
+
+  func testRVTableEncodingAtLeafLevelIsReserved() {
+    let (memory, stage2) = makeIdentityMachine()
+    let va: UInt64 = 0x678
+    let table = makeRVTables(memory, leaf: rvTable(0x13000), va: va)
+    let walker = RVStageOneWalker(configuration: RVStageOneConfiguration(levels: 3))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
+  func testRVShadowStackEncodingIsValidButRefusesOrdinaryWrite() {
+    let (memory, stage2) = makeIdentityMachine()
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x678
+    // R=0/W=1/X=0 at the leaf level is the Zicfiss shadow-stack encoding.
+    let leaf = rvLeaf(data, flags: 1 << 2 | 1 << 4)
+    let table = makeRVTables(memory, leaf: leaf, va: va)
+    let walker = RVStageOneWalker(configuration: RVStageOneConfiguration(levels: 3))
+
+    let result = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
+      privilege: .user, stage2: stage2, memory: memory)
+
+    XCTAssertEqual(result, .fault(.stage1Permission(va, .write)))
+    XCTAssertEqual(memory.readWord(table.leafEntryAddress), leaf)
+  }
+
+  func testRVWriteWithoutReadWithExecuteOrAboveLeafIsReserved() {
+    let (memory, stage2) = makeIdentityMachine()
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x678
+    let executableWriteOnly = rvLeaf(data, flags: 1 << 2 | 1 << 3 | 1 << 4)
+    let table = makeRVTables(memory, leaf: executableWriteOnly, va: va)
+    let walker = RVStageOneWalker(configuration: RVStageOneConfiguration(levels: 3))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
+  func testArm16KDescriptorAddressHoleIsReservedNotOutputAddress() {
+    let (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x14000
+    let va: UInt64 = 0x2000
+    // With a 16 KiB granule the next-table output field starts at bit 14.
+    // Bits 12 and 13 are holes in the descriptor, not low physical-address
+    // bits, so this encoding must not be walked as level1 + 0x2000.
+    _ = memory.store64(root, armTable(level1) | 0x2000)
+    let walker = ArmStageOneWalker(configuration: ArmStageOneConfiguration(granuleShift: 14))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
 }

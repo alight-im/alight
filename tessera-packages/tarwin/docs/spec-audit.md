@@ -1,4 +1,57 @@
 # Tarwin specification audit
+Round 120, first increment, at 16338: fold the Tarwin-affecting landed
+changes of 16313 to 16338. They are 16313 (hosted block write-zeroes and
+discard execution coverage, including partial-range and past-end refusal;
+section 20), 16315 (TCP receive reassembly and zero-copy reference holds
+over owner-supplied slab storage fixed at creation, recorded centrally as
+NET-105 and NET-106; section 21), 16318 (tvmm migration source
+cancellation made terminal exact-transfer state consulted before every
+accepted frame; section 24), 16319 (machine-wide host virtualization
+capability composition over per-processor architecture evidence; section
+23), 16322 (UEFI runtime services admitted through one total validation
+inside the pinned physical window, recorded centrally as BO-106; sections
+4 and 6), 16323 (the LibTessera shared generation page's owning writer,
+with an explicit restore window and fail-closed sequence exhaustion;
+section 31), 16324 (canonical kernel trace and log service rings exported
+as Perfetto tracks with declaration ordering and backpressure exact,
+OB-109; section 28), 16325 (canonical TRM1 train release metadata emitted
+from verified train package archives; section 29), 16326 (the remaining
+pure-boot conformance guests wired into platform tests; section 34),
+16327 (loader linking and loader memory compiled as allocation-free
+Embedded Swift gates for every kernel target; sections 7 and 8), 16329
+(reclaim pass execution ordered so the availability snapshot and plan
+follow the pass's aging epoch and jetsam is judged from post-pass
+availability; section 13), 16331 (KMetal ordered driver logging control
+as exact subsystem, category and level triples; section 22), 16332 (large
+blocking IPC requests precaptured before the CPU, handle-table, service
+and channel commit work; section 16), 16333 (production x64 secondary-CPU
+startup proved end to end through the real trampoline; sections 6 and
+34), 16334 (signed production kernel images staged only after structure,
+signing identifier, transcript and hybrid proof verify against the chain
+they carry; sections 7 and 25), 16336 (USB CCID protocol and speed
+negotiated with a negotiable-mode card before parameters are set;
+section 19) and 16338 (the remaining conformance guest boot suites wired
+into platform tests; section 34). Sequence 16317 is a merged repetition
+of the terminal job standing attribution already folded at 16299; its
+rebased revision lists no remaining file change. Sequence 16328 repairs
+the migration-cancellation compile failure and changes no rule. Sequence
+16337 is this audit's round-119 increment landing and has no
+implementation change. The swift-packages macOS floor landing at 16330
+changes host-build requirements and no Tarwin rule. Sequences 16314,
+16316, 16320, 16321 and 16335 have no Tarwin implementation change in
+their landed paths. Sequences from 16339 remain unaudited. Run here:
+nothing; every fold is read-only source evidence. No status word changed.
+No specification text changed; the implementation-decision repair is
+recorded below.
+
+Decision-log integrity repaired in this increment: OB-109 is copied from
+`tarwin-trace/decisions.md`. The unnumbered tarwin-boot bullet for UEFI
+runtime services admission is recorded centrally as BO-106. NET-105 and
+NET-106 are reconstructed centrally from the implementation contract
+their sources already cite; tarwin-net carries no package decision log of
+its own. Distinct colliding identifiers AR-045, RC-014 and SY-001 still
+require implementer renumbering.
+
 Round 119, first increment, at 16312: fold the Tarwin-affecting landed
 changes of 16283 to 16312. They are 16283 (KMetal hardware performance
 counters as exclusive device resources, with the counter-authority

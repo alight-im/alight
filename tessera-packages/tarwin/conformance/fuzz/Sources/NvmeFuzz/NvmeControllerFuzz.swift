@@ -90,6 +90,9 @@ public enum NvmeControllerFuzz: FuzzTarget {
     let totalLimit = reader.u8()
     shape.totalLimit =
       totalLimit == 0 ? UInt64(shape.rangeLimit) * 4 : totalLimit == 1 ? 0 : UInt64(totalLimit)
+    // Mostly the conservative one-page ceiling, then growing WZSL values up
+    // to far beyond what the sixteen-bit block count can ever admit.
+    shape.zeroShift = [0, 0, 1, 3, 8, 20, 255, 2][Int(reader.u8()) % 8]
     let layout = reader.u8()
     shape.namespaces = Array([UInt32(1), 2, 5, 9].prefix([1, 2, 4, 0][Int(layout & 3)]))
     if layout & 4 != 0 { shape.namespaces.reverse() }
@@ -196,7 +199,8 @@ public enum NvmeControllerFuzz: FuzzTarget {
         device: device, epoch: epoch, depth: depth, reversed: reversed,
         blockBytes: UInt64(controller.limits.blockBytes), capacity: controller.limits.capacity,
         limits: controller.limits, transferBytes: controller.maxTransferBytes,
-        discardBlocks: UInt64(controller.maxDiscardBlocks))
+        discardBlocks: UInt64(controller.maxDiscardBlocks),
+        zeroBlocks: effectiveZeroes(device).blocks)
       var steps = 0
       while !reader.exhausted, steps < 16 {
         steps += 1
@@ -220,6 +224,20 @@ public enum NvmeControllerFuzz: FuzzTarget {
     return result
   }
 
+  /// The Write Zeroes basis a correct driver derives from what it was
+  /// actually told: a tolerated refusal of the command-set-specific page —
+  /// the device's own answer without the limits, or a completion lied to
+  /// status 1 or 2 — leaves the ONCS bit and the conservative one-page
+  /// ceiling whatever the controller would have answered, and a driver that
+  /// never asked at all is held to the page the controller honestly has.
+  static func effectiveZeroes(_ device: NvmeDevice) -> (offered: Bool, blocks: UInt64) {
+    var shape = device.shape
+    if let completion = device.commandSetLimitsCompletion, [1, 2].contains(completion & 0x7ff) {
+      shape.zeroShift = 0
+    }
+    return (shape.writeZeroesOffered, shape.zeroBlockLimit(blockShift: shape.blockShift))
+  }
+
   /// What a started driver reports has to be what Identify said.
   static func started(
     _ controller: inout NVMeController, _ device: NvmeDevice, wanted: UInt32?, listed: [UInt32],
@@ -230,11 +248,13 @@ public enum NvmeControllerFuzz: FuzzTarget {
       wanted == controller.namespace && shape.namespaces.contains(controller.namespace)
         && listed.contains(controller.namespace), "started-on-absent-namespace")
     let limits = controller.limits
+    let zeroes = effectiveZeroes(device)
     result.require(
       limits.capacity == shape.size && UInt64(limits.blockBytes) == 1 << UInt64(shape.blockShift)
-        && limits.readOnly == shape.writeProtected && limits.zero == (shape.optional & 8 != 0)
+        && limits.readOnly == shape.writeProtected && limits.zero == zeroes.offered
         && (!limits.discard || shape.optional & 4 != 0)
-        && limits.discard == (controller.maxDiscardBlocks != 0),
+        && limits.discard == (controller.maxDiscardBlocks != 0)
+        && UInt64(controller.maxZeroBlocks) == zeroes.blocks,
       "limits-differ-from-identify")
     if shape.transferShift != 0 {
       result.require(
@@ -248,6 +268,13 @@ public enum NvmeControllerFuzz: FuzzTarget {
           && (shape.totalLimit == 0 || most <= shape.totalLimit), "discard-limit-over-controller")
     }
     result.edge("disk:ro:\(limits.readOnly):zero:\(limits.zero):discard:\(limits.discard)")
+    if limits.zero {
+      result.edge(
+        shape.optional & 8 != 0
+          ? (shape.commandSetLimits && shape.zeroShift != 0 ? "zero-source:both" : "zero-source:oncs")
+          : "zero-source:wzsl")
+      result.edge("zero-ceiling:\(zeroes.blocks >= 65536 ? "capped" : "page")")
+    }
     result.edge("lists:\(device.pages.lists.count)")
   }
 
@@ -262,6 +289,10 @@ public enum NvmeControllerFuzz: FuzzTarget {
     let limits: BlockLimits
     let transferBytes: UInt64
     let discardBlocks: UInt64
+    /// The ceiling a correct driver derives from Identify, independent of
+    /// what this driver reports, so an oversized ceiling cannot hide the
+    /// refusal a request beyond the real one is owed.
+    let zeroBlocks: UInt64
     var next: UInt64 = 1
     var outstanding: [UInt64] = []
     /// Requests the driver still holds one of its list pages for.
@@ -349,6 +380,15 @@ public enum NvmeControllerFuzz: FuzzTarget {
       case 4: lba = raw
       case 5: lba = raw << 20
       default: lba = raw % capacity
+      }
+      // Zeroing is sized against the controller's Write Zeroes ceiling one
+      // time in four: under, exactly at and one beyond it.
+      if operation == .zero, form & 3 != 0 {
+        switch form & 3 {
+        case 1: blocks = zeroBlocks > 1 ? zeroBlocks - 1 : 1
+        case 2: blocks = zeroBlocks
+        default: blocks = zeroBlocks + 1
+        }
       }
       if operation == .flush { (lba, blocks) = (0, 0) }
       // The spans are laid out for the transfer the client meant.
@@ -501,7 +541,7 @@ public enum NvmeControllerFuzz: FuzzTarget {
       }
       let most: UInt64 = device.pages.lists.isEmpty ? 2 : 513
       if data, pageCount > most || bytes > transferBytes { sound = false }
-      if operation == .zero, bytes > 4096 { sound = false }
+      if operation == .zero, blocks > zeroBlocks { sound = false }
       if operation == .discard, blocks > discardBlocks { sound = false }
       let needsList = operation == .discard || pageCount > 2
       if needsList, holding.count >= device.pages.lists.count { sound = false }

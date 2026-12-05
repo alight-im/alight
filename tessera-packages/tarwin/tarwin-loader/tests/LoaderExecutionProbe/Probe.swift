@@ -569,9 +569,12 @@ public func probeMain(
         inspected, file: pristine, memoryBytes: reservationBytes),
       rollbackBytes <= UInt64(Int.max),
       let rollback = arena.bytes(Int(rollbackBytes)),
-      let importResolution = arena.values(UInt64.self, 1)
+      let importResolution = arena.values(UInt64.self, 1),
+      let runtimeResolution = arena.values(ResolvedRuntimeBinding.self, 1)
     {
       importResolution[0] = 0x0000_007f_0000_0000
+      runtimeResolution[0] = ResolvedRuntimeBinding(
+        identifier: 0x0050, address: 0x0000_005d_0000_0000)
       var provider = ProbeFeatureProvider()
       let signedImageBase: UInt64 = 0x0000_0040_0000_0000
       let emptyScratch = UnsafeMutableRawBufferPointer(start: nil, count: 0)
@@ -616,32 +619,47 @@ public func probeMain(
       }
       #else
       let emptyRuntime = UnsafeBufferPointer<ResolvedRuntimeBinding>(start: nil, count: 0)
-      func bind(_ addresses: UnsafeBufferPointer<UInt64>) -> Bool {
+      let resolvedRuntime = UnsafeBufferPointer(runtimeResolution)
+      func bind(
+        _ addresses: UnsafeBufferPointer<UInt64>,
+        _ runtimes: UnsafeBufferPointer<ResolvedRuntimeBinding>
+      ) -> Bool {
         applyPlainImageBindings(
           inspected, directory: signedDirectory, file: pristine, section: signedSection,
           memory: signedMemory, imageBase: signedImageBase, machine: ownMachine,
           importAddresses: addresses,
-          runtimeBindings: emptyRuntime, trustedFeatures: trustedFeatureSet, tlsBlockOffset: 0,
+          runtimeBindings: runtimes, trustedFeatures: trustedFeatureSet, tlsBlockOffset: 0,
           dispatchScratch: emptyScratch, featureScratch: emptyScratch,
           rollback: rollback, provider: &provider)
       }
-      // A missing resolution refuses after RELR and authenticated writes;
-      // every writable file-backed byte returns to its signed image state.
-      let rolledBack = staged && writeSet && !bind(emptyImport)
-        && word(boundMemory, 0x8100, 8) == inspected.entry
-        && word(boundMemory, 0x8108, 8) == inspected.entry + 4
-        && word(boundMemory, 0x8200, 8) == inspected.entry + 0x10
-        && word(boundMemory, 0x8208, 8) == inspected.entry + 0x20
-        && word(boundMemory, 0x8010, 8) == 0
-      let restaged = rolledBack
+      func signedBytesRemain() -> Bool {
+        word(boundMemory, 0x8100, 8) == inspected.entry
+          && word(boundMemory, 0x8108, 8) == inspected.entry + 4
+          && word(boundMemory, 0x8200, 8) == inspected.entry + 0x10
+          && word(boundMemory, 0x8208, 8) == inspected.entry + 0x20
+          && word(boundMemory, 0x8010, 8) == 0
+          && word(boundMemory, 0x8018, 8) == 0
+      }
+      // A missing import resolution refuses after RELR and authenticated
+      // writes; every writable file-backed byte returns to its signed state.
+      let importRolledBack = staged && writeSet && !bind(emptyImport, resolvedRuntime)
+        && signedBytesRemain()
+      let restagedForRuntime = importRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
-      let applied = restaged && bind(UnsafeBufferPointer(importResolution))
+      // With the import resolved but no runtime resolution, refusal happens
+      // one table later and still rolls the import write back too.
+      let runtimeRolledBack = restagedForRuntime
+        && !bind(UnsafeBufferPointer(importResolution), emptyRuntime) && signedBytesRemain()
+      let restaged = runtimeRolledBack
+        && installImageSegments(inspected, file: pristine, memory: signedMemory)
+      let applied = restaged && bind(UnsafeBufferPointer(importResolution), resolvedRuntime)
       signedImageBindings = applied
         && word(boundMemory, 0x8100, 8) == signedImageBase + inspected.entry
         && word(boundMemory, 0x8108, 8) == signedImageBase + inspected.entry + 4
         && word(boundMemory, 0x8200, 8) == signedImageBase + inspected.entry + 0x10
         && word(boundMemory, 0x8208, 8) == signedImageBase + inspected.entry + 0x20
         && word(boundMemory, 0x8010, 8) == 0x0000_007f_0000_0000
+        && word(boundMemory, 0x8018, 8) == 0x0000_005d_0000_0000
       #endif
     }
   }
@@ -651,7 +669,7 @@ public func probeMain(
     signedImageBindings)
   #else
   probe.record(
-    "loader-binding", "signed-image-records", "relr-authenticated-import-applied",
+    "loader-binding", "signed-image-records", "relr-authenticated-import-runtime-applied",
     signedImageBindings)
   #endif
 

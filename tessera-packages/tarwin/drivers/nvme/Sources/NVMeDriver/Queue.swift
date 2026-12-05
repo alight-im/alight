@@ -62,9 +62,10 @@ struct Queue: ~Copyable {
   )] = [:]
   private let listPages: [UInt64], commandTimeoutNs: UInt64
   private var issued: UInt64 = 0, fetched: UInt64 = 0
+  private var pending: [Done] = []
   private(set) var poisoned = false
   private(set) var timedOut = false
-  var idle: Bool { live.isEmpty }
+  var idle: Bool { live.isEmpty && pending.isEmpty }
   init(
     id: Int, depth: Int, sq: UInt64, cq: UInt64, stride: UInt64, lists: [UInt64] = [],
     commandTimeoutNs: UInt64 = defaultNVMeCommandTimeoutNs
@@ -88,6 +89,11 @@ struct Queue: ~Copyable {
   ) throws {
     guard !poisoned else { throw NVMeError.protocolFault }
     guard !timedOut else { throw NVMeError.timeout }
+    // Admission first takes every completion the device has already made
+    // visible. Only then is a live command's deadline judged; this keeps a
+    // completion the caller had not yet polled from being misread as a
+    // timeout, and frees that completion's queue credit and private list.
+    try reapVisible(io)
     if expired(io) {
       timedOut = true
       throw NVMeError.timeout
@@ -156,20 +162,10 @@ struct Queue: ~Copyable {
     io.setRegister(db, UInt32(tail))
     live[cid] = (token, issued, list, io.nowNs())
   }
-  mutating func poll(_ io: any NVMeAccess) throws -> Done? {
-    guard !poisoned else { throw NVMeError.protocolFault }
-    guard !timedOut else { throw NVMeError.timeout }
+  private mutating func reap(_ io: any NVMeAccess) throws -> Done? {
     let entry = cq + UInt64(head * 16)
     let last = io.load(entry + 12)
-    guard (last >> 16) & 1 == phase else {
-      // Completion evidence observed at the queue wins the race with a
-      // deadline expiring while the driver was not looking at it.
-      if expired(io) {
-        timedOut = true
-        throw NVMeError.timeout
-      }
-      return nil
-    }
+    guard (last >> 16) & 1 == phase else { return nil }
     io.acquire()
     let sqInfo = io.load(entry + 8)
     let new = Int(sqInfo & 0xffff)
@@ -193,5 +189,26 @@ struct Queue: ~Copyable {
     io.release()
     io.setRegister(db + stride, UInt32(head))
     return result
+  }
+  private mutating func reapVisible(_ io: any NVMeAccess) throws {
+    while let done = try reap(io) { pending.append(done) }
+  }
+  mutating func poll(_ io: any NVMeAccess) throws -> Done? {
+    if poisoned || timedOut {
+      // Validated completions taken before the terminal evidence are exact
+      // evidence and cost no device access.
+      if !pending.isEmpty { return pending.removeFirst() }
+      throw poisoned ? NVMeError.protocolFault : .timeout
+    }
+    try reapVisible(io)
+    // Every completion visible at this sample has been taken before deadlines
+    // are judged, so a visible completion cannot be mistaken for a timeout
+    // and unrelated completions cannot starve timeout detection.
+    if expired(io) {
+      timedOut = true
+      throw NVMeError.timeout
+    }
+    if !pending.isEmpty { return pending.removeFirst() }
+    return nil
   }
 }

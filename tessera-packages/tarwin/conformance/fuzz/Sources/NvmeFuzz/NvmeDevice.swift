@@ -31,6 +31,7 @@ final class NvmeDevice: NVMeAccess {
     var commandSetLimits = true  // Identify CNS 06h
     var rangeLimit: UInt32 = 256  // DMRSL
     var totalLimit: UInt64 = 1024  // DMSL
+    var zeroShift: UInt8 = 0  // WZSL, a power of two of 4 KiB controller pages
     var namespaces: [UInt32] = [1]
     var size: UInt64 = 4096  // NSZE
     var capacity: UInt64 = 4096  // NCAP
@@ -40,6 +41,26 @@ final class NvmeDevice: NVMeAccess {
     var metadataBytes: UInt16 = 0
     var protection: UInt8 = 0  // DPS
     var writeProtected = false  // NSATTR bit 0
+
+    /// Write Zeroes as a driver must see it (NVM Command Set 1.0): the ONCS
+    /// bit, or a nonzero WZSL in the command-set-specific Identify page of a
+    /// controller new enough to be asked, where a nonzero WZSL with the ONCS
+    /// bit clear is itself the support indication.
+    var writeZeroesOffered: Bool {
+      optional & 8 != 0 || (version >= 0x10400 && commandSetLimits && zeroShift != 0)
+    }
+
+    /// The largest logical-block count one Write Zeroes command may carry:
+    /// 2^WZSL controller pages of 4 KiB, one page conservatively without a
+    /// nonzero WZSL, against the command's sixteen-bit block count. Zero
+    /// when Write Zeroes is not offered at all.
+    func zeroBlockLimit(blockShift: UInt8) -> UInt64 {
+      guard writeZeroesOffered else { return 0 }
+      let pages = version >= 0x10400 && commandSetLimits ? Int(zeroShift) : 0
+      let shift = pages + 12 - Int(blockShift)
+      if shift < 0 { return 0 }
+      return shift >= 16 ? 65536 : UInt64(1) << shift
+    }
   }
 
   enum Lie: UInt8, CaseIterable {
@@ -132,6 +153,12 @@ final class NvmeDevice: NVMeAccess {
   private(set) var stores = 0
   private(set) var doorbells = 0
   private(set) var identified: [UInt32: [UInt32]] = [:]
+  /// The status in the first visible, possible completion of the
+  /// command-set-specific Identify command, as the driver would accept it;
+  /// nil when none was posted. A completion that carries another command's
+  /// identifier never completes it for the driver either, so a start over
+  /// such a lie fails before this is read.
+  private(set) var commandSetLimitsCompletion: UInt16?
   private(set) var shutdownAsked = false
 
   private var memory: [UInt64: [UInt32]] = [:]
@@ -367,6 +394,7 @@ final class NvmeDevice: NVMeAccess {
         data[129] = shape.namespaceCount
         data[130] = UInt32(shape.optional)
       case 6 where shape.commandSetLimits && words[11] >> 24 == 0:
+        data[0] = UInt32(shape.zeroShift) << 8
         data[1] = shape.rangeLimit
         data[2] = UInt32(truncatingIfNeeded: shape.totalLimit)
         data[3] = UInt32(shape.totalLimit >> 32)
@@ -547,7 +575,7 @@ final class NvmeDevice: NVMeAccess {
       }
       range(lba, blocks)
       if shape.writeProtected { fail("write-to-read-only-namespace") }
-      if shape.optional & 8 == 0 { fail("write-zeroes-not-offered") }
+      if !shape.writeZeroesOffered { fail("write-zeroes-not-offered") }
     case 9:
       let page = UInt64(words[6]) | UInt64(words[7]) << 32
       if shape.optional & 4 == 0 { fail("dataset-management-not-offered") }
@@ -683,6 +711,9 @@ final class NvmeDevice: NVMeAccess {
         queues[index].phase ^= 1
       }
       guard visible else { continue }
+      if item.forgiving, !impossible, !second, commandSetLimitsCompletion == nil {
+        commandSetLimitsCompletion = status
+      }
       if impossible || second {
         if !entry.admin, impossibleAfter == nil { impossibleAfter = outcomes.count }
         if entry.admin, impossible { adminFailed = true }

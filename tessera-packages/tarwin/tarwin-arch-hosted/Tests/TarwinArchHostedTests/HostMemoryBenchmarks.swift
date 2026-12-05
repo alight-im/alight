@@ -74,5 +74,27 @@ final class HostMemoryBenchmarks: XCTestCase {
     print("benchmark memory entry subentry+clone+map+protect+unmap: small \(Int(small)) ns/op, large \(Int(large)) ns/op")
     XCTAssertLessThan(large, small * 8 + 10_000, "memory entry lifecycle grows with existing mappings")
   }
+
+  #if arch(arm64)
+  func testSealedImageCreationDoesNotGrowWithExistingMappings() throws {
+    let input = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 16)
+    defer { input.deallocate() }
+    for (index, byte) in [UInt8(0x40), 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6].enumerated() {
+      input[index] = byte
+    }
+    func measure(existingCount: Int) throws -> Double {
+      let existing = try makeExistingMappings(existingCount)
+      defer { releaseExistingMappings(existing) }
+      return try nanosPerOperation(50) {
+        let image = try HostMemory.sealedImage(contents: UnsafeRawBufferPointer(input))
+        _ = try image.map(access: [.read, .execute])
+      }
+    }
+    let small = try measure(existingCount: 8)
+    let large = try measure(existingCount: 256)
+    print("benchmark sealed image create+map+unmap: small \(Int(small)) ns/op, large \(Int(large)) ns/op")
+    XCTAssertLessThan(large, small * 8 + 20_000, "sealed image creation grows with existing mappings")
+  }
+  #endif
 }
 #endif

@@ -11,7 +11,7 @@ public struct NVMeController: ~Copyable {
   public let maxDiscardBlocks: UInt32
   /// Largest logical-block count admitted in one Write Zeroes command.
   public let maxZeroBlocks: UInt32
-  private var stopped = false, timedOut = false
+  private var stopped = false, timedOut = false, queuePoisoned = false
   private init(
     io: any NVMeAccess, pages: NVMePages, queue: consuming Queue, namespace: UInt32,
     limits: BlockLimits, epoch: UInt64, maxTransferBytes: UInt64, maxDiscardBlocks: UInt32,
@@ -188,6 +188,7 @@ public struct NVMeController: ~Copyable {
     readVector: (UInt64) -> BlockDmaVector?
   ) throws {
     guard !timedOut else { throw NVMeError.timeout }
+    guard !queuePoisoned else { throw NVMeError.protocolFault }
     guard !stopped, io.register(28) & 3 == 1 else {
       stopped = true
       throw NVMeError.device
@@ -251,17 +252,21 @@ public struct NVMeController: ~Copyable {
   private mutating func stopIfTerminal(_ error: Error) -> Error {
     if let nvmeError = error as? NVMeError {
       switch nvmeError {
-      case .timeout:
-        timedOut = true
-        stopped = true
-      case .protocolFault: stopped = true
+      case .timeout: timedOut = true
+      case .protocolFault: queuePoisoned = true
       default: break
       }
     }
     return error
   }
   public mutating func poll() throws -> BlockCompletion? {
-    guard !timedOut else { throw NVMeError.timeout }
+    if timedOut || queuePoisoned {
+      // A completion validated before terminal evidence was latched is exact
+      // evidence and does not require another controller read.
+      guard let done = try queue.poll(io) else { return nil }
+      return BlockCompletion(
+        id: done.token, epoch: epoch, queue: 0, status: done.status == 0 ? .ok : .media)
+    }
     guard !stopped, io.register(28) & 3 == 1 else {
       stopped = true
       throw NVMeError.device

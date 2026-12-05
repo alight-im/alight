@@ -82,6 +82,34 @@ bytes without holding an image in memory. `pack` refuses incomplete
 `TRAIN-A.MAN` is not one decodable train manifest.
 
 
+## End-to-end archive authentication
+
+`verify` proves an archive's bytes are the bytes its index names and
+`tarwin-package-check` proves a publication directory authenticates under
+installation trust, but neither alone is the release gate: a mirror ships
+the archive, so the question is whether the artifact itself, unpacked, is a
+train a device may install. `tarwin-package-pack validate` closes that loop.
+
+```
+tarwin-package-pack validate --package <archive> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+Extraction itself verifies the archive end to end before one object is
+written - a tampered object never reaches authentication - so the single
+pass into a private temporary directory (removed on every path) is all the
+archive I/O the gate needs, and the extraction is validated
+exactly as `tarwin-package-check` validates a served publication, with the
+same trust options. Finally the archive's self-describing header is
+cross-checked against what the signed manifests inside it claim, so an
+artifact that misdescribes its train is rejected. Because the archive
+format carries objects without authenticating the layout, an incomplete
+publication still packs; this validation is the gate that keeps such an
+artifact from distribution.
+
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
@@ -109,7 +137,8 @@ roots remains `tarwin-package-check`'s contract.
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
-`TrainPublicationValidationError` cases a caller can present, plus
+`TrainPublicationValidationError` cases a caller can present,
+`validateTrainPackage` for the end-to-end artifact gate, plus
 `packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage` for
 the reproducible artifact, and `emitTrainReleaseMetadata`,
 `verifyTrainReleaseMetadata`, `checkTrainReleaseMetadata` and the

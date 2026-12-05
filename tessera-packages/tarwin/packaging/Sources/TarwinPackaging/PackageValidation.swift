@@ -1,0 +1,102 @@
+import Foundation
+import Tarboot
+import TarwinBoot
+import TarwinUpdate
+
+// End-to-end archive authentication. `verifyTrainPackage` proves an
+// archive's bytes are the bytes its index and trailer name, and
+// `validateTrainPublication` proves a publication directory authenticates
+// under installation trust. Neither alone is the release gate automation
+// needs: a mirror serves the archive, and the question that gate answers is
+// whether the artifact itself, unpacked, is a train a device may install.
+// `validateTrainPackage` closes that loop: it verifies the archive
+// cryptographically, extracts it once into a private temporary directory,
+// validates the extraction exactly as a served publication is validated,
+// and cross-checks the archive's self-describing header against what the
+// signed manifests inside it actually claim. The extraction is digest-bound
+// to the verified index, so validation cannot read bytes the archive did
+// not carry; the temporary directory is removed whether validation passes
+// or fails.
+
+/// The first way a train package fails end-to-end authentication past the
+/// archive and publication contracts themselves.
+public enum TrainPackageValidationError: Error, Equatable, CustomStringConvertible {
+  /// The archive's self-describing header is not what the authenticated
+  /// publication inside it claims: the artifact misdescribes its train.
+  case archiveHeaderMismatch(String)
+
+  public var description: String {
+    switch self {
+    case .archiveHeaderMismatch(let detail):
+      return "archive header disagrees with its authenticated publication: \(detail)"
+    }
+  }
+}
+
+private func checkArchiveHeader(
+  contents: TrainPackageContents, report: TrainPublicationReport
+) throws {
+  guard contents.train == report.train else {
+    throw TrainPackageValidationError.archiveHeaderMismatch("train")
+  }
+  guard contents.securityVersion == report.securityVersion else {
+    throw TrainPackageValidationError.archiveHeaderMismatch("security version")
+  }
+  guard contents.systemRoot == report.systemRoot else {
+    throw TrainPackageValidationError.archiveHeaderMismatch("system root")
+  }
+}
+
+/// Validate one verified archive by extracting it into a private temporary
+/// directory and authenticating the extraction. The directory is removed on
+/// every path, and the archive header is cross-checked against the report
+/// the signed manifests produce.
+private func validateExtractedArchive(
+  path: String, validate: (URL) throws -> TrainPublicationReport
+) throws -> TrainPublicationReport {
+  let extraction = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: extraction) }
+  // Extraction verifies the archive end to end before writing one object,
+  // so everything validation later reads is digest-bound to the verified
+  // index in this one pass over the archive.
+  let contents = try extractTrainPackage(path: path, directory: extraction.path)
+  let report = try validate(extraction)
+  try checkArchiveHeader(contents: contents, report: report)
+  return report
+}
+
+/// Validate a train package end to end with an already composed train
+/// authority. This is the artifact contract independent of how the
+/// cryptographic authority is constructed.
+func validateTrainPackage(
+  path: String, authority: TrainPackageAuthority, securityFloor: UInt64 = 0
+) throws -> TrainPublicationReport {
+  try validateExtractedArchive(path: path) { extraction in
+    try validateTrainPublication(
+      directory: extraction, authority: authority, securityFloor: securityFloor)
+  }
+}
+
+/// Validate a train package archive end to end under explicit installation
+/// trust: the archive's digests verify, and the publication it carries
+/// authenticates exactly as `validateTrainPublication` authenticates a
+/// served directory. Release automation runs this on the artifact itself
+/// before distribution, after `tarwin-package-check` has passed the
+/// publication it was packed from.
+public func validateTrainPackage(
+  path: String, options: TrainPublicationValidationOptions
+) throws -> TrainPublicationReport {
+  try validatedOptions(options)
+  return try validateExtractedArchive(path: path) { extraction in
+    guard let train = preliminaryTrain(extraction) else {
+      throw TrainPublicationValidationError.malformedManifest("TRAIN-A.MAN")
+    }
+    return try withPlatformAuthority(
+      options: options, train: train, signatureBytes: maximumSignatureBytes(extraction)
+    ) { authority in
+      try validateTrainPublication(
+        directory: extraction, authority: authority, securityFloor: options.securityFloor)
+    }
+  }
+}

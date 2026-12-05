@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-  name: "TarwinSyscall",
+  name: "TarwinSyscall", platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinABI", targets: ["TarwinABI"]),
     .library(name: "TarwinSyscall", targets: ["TarwinSyscall"]),

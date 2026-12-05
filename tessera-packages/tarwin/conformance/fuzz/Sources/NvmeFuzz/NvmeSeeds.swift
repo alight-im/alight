@@ -16,15 +16,16 @@ enum NvmeSeeds {
     flags: UInt8 = 0, stride: UInt8 = 0, queueLimit: UInt8 = 0, version: UInt8 = 0,
     depth: UInt8 = 0, epoch: UInt8 = 0, lists: UInt8 = 0, transferShift: UInt8 = 0,
     submissionEntry: UInt8 = 0, completionEntry: UInt8 = 0, count: UInt8 = 0,
-    optional: UInt8 = 0, rangeLimit: UInt8 = 0, totalLimit: UInt8 = 0, layout: UInt8 = 0,
+    optional: UInt8 = 0, rangeLimit: UInt8 = 0, totalLimit: UInt8 = 0, zeroShift: UInt8 = 0,
+    layout: UInt8 = 0,
     choice: UInt8 = 0, size: UInt8 = 0, capacity: UInt8 = 0, format: UInt8 = 0,
     writeProtected: UInt8 = 0, lies: [(UInt8, NvmeDevice.Lie, UInt16)] = [], _ steps: [Step] = []
   ) -> [UInt8] {
     var writer = FuzzWriter()
     for byte in [
       flags, stride, queueLimit, version, depth, epoch, lists, transferShift, submissionEntry,
-      completionEntry, count, optional, rangeLimit, totalLimit, layout, choice, size, capacity,
-      format, writeProtected, UInt8(lies.count),
+      completionEntry, count, optional, rangeLimit, totalLimit, zeroShift, layout, choice, size,
+      capacity, format, writeProtected, UInt8(lies.count),
     ] { writer.u8(byte) }
     for (ordinal, lie, argument) in lies {
       writer.u8(ordinal)
@@ -64,6 +65,34 @@ enum NvmeSeeds {
       input(transferShift: 1, everything), input(optional: 0x0c, everything),
       input(format: 1, everything), input(version: 1, everything),
       input(flags: 0x80, everything), input(stride: 2, depth: 2, pair),
+      // Write Zeroes ceilings: a nonzero WZSL beside the ONCS bit and as the
+      // only support indication, an old controller that cannot be asked, and
+      // zeroing requests sized under, exactly at and one beyond the ceiling.
+      input(zeroShift: 4, everything), input(optional: 8, zeroShift: 4, everything),
+      input(optional: 8, zeroShift: 5, everything), input(zeroShift: 6, everything),
+      input(version: 1, zeroShift: 4, everything), input(flags: 0x80, zeroShift: 4, everything),
+      // The command-set-specific page refused as a lie (status 1) and as the
+      // controller's own answer: the conservative ceiling and, with the ONCS
+      // bit clear, no Write Zeroes at all is what the driver may derive.
+      input(zeroShift: 4, lies: [(1, .status, 0)], everything),
+      input(optional: 8, zeroShift: 4, lies: [(1, .status, 1)], everything),
+      input(flags: 0x80, optional: 8, zeroShift: 4, everything),
+      input(zeroShift: 3, [
+        Step(kind: 4, place: 0x01, form: 1), Step(kind: 4, place: 0x11, form: 2),
+        Step(kind: 4, place: 0x21, form: 3), drain,
+      ]),
+      input(zeroShift: 2, format: 1, [
+        Step(kind: 4, place: 0x01, form: 2), Step(kind: 4, place: 0x11, form: 3), drain,
+      ]),
+      input([
+        Step(kind: 4, place: 0x01, form: 1), Step(kind: 4, place: 0x11, form: 2),
+        Step(kind: 4, place: 0x21, form: 3), drain,
+      ]),
+      // A namespace large enough for the sixteen-bit ceiling: exactly
+      // 65,536 blocks zeroes, one more is refused.
+      input(zeroShift: 5, size: 17, [
+        Step(kind: 4, place: 0x11, form: 2), Step(kind: 4, place: 0x21, form: 3), drain,
+      ]),
       input(depth: 64, layout: 2, choice: 1, three), input(size: 39, capacity: 3, pair),
     ]
     // Controllers no driver can start on.
