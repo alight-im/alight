@@ -36,6 +36,7 @@ let package = Package(
       dependencies: [
         "TarwinLoaderMemory",
         .product(name: "TarwinLoader", package: "tarwin-loader"),
+        .product(name: "TarwinLoaderLinking", package: "TarwinLoaderLinking"),
         .product(name: "TarwinMM", package: "TarwinMM"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ])

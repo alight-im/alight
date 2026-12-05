@@ -319,6 +319,33 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testRemoteWakePutsTheTransportBackOnTheBus() throws {
+    var options = SimulatedBluetoothController.Options()
+    options.remoteWake = true
+    let rig = try Rig(options)
+    XCTAssertNotNil(try rig.start())
+    rig.collect(rig.driver.suspend())
+    for _ in 0..<20 { try rig.turn() }
+    XCTAssertTrue(try rig.controller.suspend(slot: rig.info.slot, remoteWakeup: true).get())
+    XCTAssertTrue(rig.adapter.suspended && rig.adapter.remoteWakeArmed)
+
+    // A command the service sends while the controller sleeps waits in
+    // the transport. The controller's own resume, not a later host resume,
+    // puts the pipes back and carries it.
+    try rig.send(.command, reset)
+    for _ in 0..<20 { try rig.turn() }
+    XCTAssertEqual(rig.adapter.commands, [])
+    XCTAssertTrue(rig.adapter.signalWake())
+    XCTAssertTrue(
+      try rig.run {
+        rig.events.contains(.wokeUp) && rig.driver.state == .running
+          && rig.adapter.commands == [reset] && !rig.client.events.isEmpty
+      })
+    XCTAssertFalse(rig.adapter.remoteWakeArmed)
+    XCTAssertEqual(rig.client.lost, [])
+    rig.assertClean()
+  }
+
   // MARK: Failures
 
   func testAHaltedEndpointIsRecovered() throws {

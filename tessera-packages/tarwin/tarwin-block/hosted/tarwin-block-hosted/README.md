@@ -28,6 +28,14 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   backpressure neither drops nor duplicates a terminal reply. Wake obligations
   for the request producer and completion consumer are returned separately.
 
+`HostedLoopbackTests` wires the real pieces together the way a booted
+composition does: the in-kernel `BlockQueue` scheduler publishes into one
+end of a real ring pair, the hosted service serves the other end against a
+real sparse image and completions return to the scheduler through `finish`.
+It checks byte-exact write/flush/read round-trips, QoS bypass visible in
+wire order, and restart replay under a new epoch with stale-epoch
+completions refused.
+
 The package lives one level down (`hosted/tarwin-block-hosted/`) so its
 SwiftPM identity does not clash with the other `hosted/` packages.
 Run `swift test` here.

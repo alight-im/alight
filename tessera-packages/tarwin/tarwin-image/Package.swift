@@ -12,6 +12,7 @@ let package = Package(
     .executable(name: "tarwin-image-stage", targets: ["tarwin-image-stage"]),
   ],
   dependencies: [
+    .package(path: "../kcore"),
     .package(path: "../tarwin-loader"),
     .package(path: "../tarboot"),
     .package(path: "../tarwin-boot"),
@@ -29,12 +30,20 @@ let package = Package(
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),
     // Hosted: adds the signature note to a linked image; holds no key.
     .executableTarget(name: "tarwin-image-sign", dependencies: ["TarwinImageLink"]),
+    // Hosted staging artifact proofs shared by the tool and its tests.
+    .target(
+      name: "TarwinImageStage",
+      dependencies: [
+        "TarwinImage",
+        .product(name: "KCore", package: "kcore"),
+        .product(name: "Tarboot", package: "tarboot"),
+      ]),
     // Hosted: stages a kernel image into a flat memory image the way tarboot
     // hands it off, for booting a linked kernel under an emulator.
     .executableTarget(
       name: "tarwin-image-stage",
       dependencies: [
-        "TarwinImage", "TarwinImageLink",
+        "TarwinImage", "TarwinImageLink", "TarwinImageStage",
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
@@ -43,9 +52,10 @@ let package = Package(
     .testTarget(
       name: "TarwinImageLinkTests",
       dependencies: [
-        "TarwinImage", "TarwinImageLink",
+        "TarwinImage", "TarwinImageLink", "TarwinImageStage",
         .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
       path: "tests/TarwinImageLinkTests",

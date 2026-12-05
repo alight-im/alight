@@ -4,8 +4,12 @@ import Testing
 private struct Frozen: PanicSnapshots {
   var cpuCount: UInt32 = 2
   var frames: UInt16 = 1
+  var firstStatus: UInt8? = nil
   func registerByteCount(cpu: UInt32) -> UInt32 { 2 }
-  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 { UInt8(truncatingIfNeeded: cpu + offset) }
+  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
+    if offset == 0 { return firstStatus ?? (cpu == 0 ? 1 : 2) }
+    return UInt8(truncatingIfNeeded: cpu + offset)
+  }
   func frameCount(cpu: UInt32) -> UInt16 { frames }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { UInt64(cpu + 77) }
   let logBytes: UInt64 = 10, traceBytes: UInt64 = 8
@@ -23,7 +27,7 @@ private struct Frozen: PanicSnapshots {
     persist: {}, mirrorCommitted: { _ in false }) == .ramOnly)
   #expect(panicSize(UInt64(count), { bytes[Int($0)] }) == UInt64(count))
   #expect(panicRecordCause(UInt64(count), { bytes[Int($0)] }) == .lockupDetected)
-  #expect(bytes[2] == 0 && bytes[3] == 16)  // 4,096 online CPUs in the fixed header
+  #expect(bytes[2] == 0 && bytes[3] == 16)  // 4,096 CPU slots in the fixed header
   #expect(bytes[12] == 5 && bytes[13] == 12)
   #expect(Array(bytes[17..<29]) == Array("TARWIN-P0006".utf8))
   for cpu in [0, 512, 4095] {
@@ -40,6 +44,11 @@ private struct Frozen: PanicSnapshots {
   var forbiddenWrites = 0
   #expect(capturePanic(
     .entitlementMissing, snapshots, capacity: UInt64(count),
+    put: { _, _ in forbiddenWrites += 1 }, persist: {},
+    mirrorCommitted: { _ in true }) == .unavailable)
+  #expect(forbiddenWrites == 0)
+  #expect(capturePanic(
+    .lockupDetected, Frozen(cpuCount: 1, firstStatus: 0), capacity: UInt64(count),
     put: { _, _ in forbiddenWrites += 1 }, persist: {},
     mirrorCommitted: { _ in true }) == .unavailable)
   #expect(forbiddenWrites == 0)
@@ -77,7 +86,7 @@ private struct Frozen: PanicSnapshots {
     101, read, beginArchive: { _ in true }, archiveByte: { _, _ in true },
     finishArchive: { false }, put, {}))
   #expect(panicSize(101, read) == 101)
-  // The fixed header carries the machine's online-CPU count and the checksum
+  // The fixed header carries the machine's CPU-slot count and the checksum
   // covers it, so rewriting that count is torn evidence rather than a complete
   // smaller-machine capture.
   #expect(bytes[2] == 2 && bytes[3] == 0)

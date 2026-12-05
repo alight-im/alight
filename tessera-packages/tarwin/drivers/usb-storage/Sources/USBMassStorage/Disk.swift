@@ -18,6 +18,12 @@ public struct USBDisk: ~Copyable {
     try self.init(scsiTransport: transport)
   }
 
+  /// A disk behind UAS carried by a `UsbDevice` ring session. The transport
+  /// has already selected the interface's UAS setting and streams it uses.
+  public init(ringUAS transport: UsbRingUASTransport) throws {
+    try self.init(scsiTransport: transport)
+  }
+
   private init(scsiTransport initial: any SCSICommandTransport) throws {
     var t = initial
     let inquiry = try t.run([0x12, 0, 0, 0, 36, 0], .input(36))

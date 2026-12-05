@@ -332,6 +332,37 @@ and neither architecture port has written a register on a machine: QEMU's
 CPUs have none of the x64 registers and its firmware has no SBI CPPC
 extension.
 
+### Thermal-pressure propagation (§26.4)
+
+The nested package `thermal` (product `TarwinThermal`) is the fixed-capacity
+fan-out above the zone registry and below the kernel composition and power
+service. `ThermalPropagationTable` numbers compact frequency clusters
+directly and propagates one evaluation in two phases: first every cluster's
+governor programs its frequency ceiling, then the resulting per-cluster
+decision installs scheduler class enforcement. This keeps the specification's
+frequency-before-class order at machine scope. `frequencyKept` is positive
+evidence from the frequency pass; without it the decision escalates to the
+next enforcement band internally while the measured band visible to processes
+is unchanged. `refreshFrequencyEvidence` recomputes one cluster when later
+hardware evidence arrives or is lost, without inventing a new thermal state.
+
+`ThermalPressureBroadcaster` carries the same visible state to
+System-channel subscribers. Publication under the thermal serialization only
+links subscribers into a pending ring; a later bounded `drain` offers at most
+its limit the newest state. Backpressure goes to the tail, superseded
+transitions coalesce because pressure is state rather than a journal, gone
+channels retire immediately, and process teardown follows owner hash chains.
+`ThermalChangedEventWire` owns the exact 32-byte version-1
+`thermalChanged` event encoding. `PowerPageWriter.publishThermalEvaluation`
+uses the fail-closed visible band for the power page, never the stricter
+internal escalation caused by unenforced frequency hardware.
+
+Run `swift test --filter TarwinThermalTests` in `thermal/` (behavior, wire
+parity with the independent LibTessera decoder, power-page revision and scale
+benchmarks) and `SWIFTC=swiftc sh check-profile.sh` there for the
+non-allocating three-ISA object check. The composition still owns the channel
+objects, governors, frequency hardware, scheduler coordinators and locks.
+
 ### The kind of machine (§26.1, §26.4 rule 3)
 
 `MachineForm` says what the firmware calls the machine. Read it once at boot

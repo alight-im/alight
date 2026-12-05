@@ -244,7 +244,7 @@ final class SimulatedMassStorage: SimulatedUsbDevice {
 /// command-tag stream and data transfers are posted before the command; in
 /// high-speed mode every transfer uses stream zero and a readiness IU comes
 /// before either data direction.
-private final class SimulatedUASStorage: SimulatedUsbDevice {
+final class SimulatedUASStorage: SimulatedUsbDevice {
   static let blockBytes = 512
   private var medium: [UInt8]
   private let streamed: Bool

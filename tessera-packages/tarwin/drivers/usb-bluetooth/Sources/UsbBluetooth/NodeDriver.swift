@@ -382,6 +382,9 @@ public final class UsbBluetoothNodeDriver: Driver {
     let endpoint = UsbBluetoothTransportEndpoint(
       core: core,
       description: BluetoothTransportDescription(dataPacketBytes: registration.dataPacketBytes))
+    if usb.device.configuration.remoteWakeup {
+      context.setProperty(key: "power.wakeCapable", value: .bool(true))
+    }
     if case .failure(let error) = context.register(
       node: own, implementation: endpoint, as: BluetoothFamily.self)
     {

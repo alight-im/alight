@@ -41,6 +41,17 @@ completion detaches the transport, and a host that stops servicing the
 session ends the wait in the transport's time limit rather than blocking
 the worker forever.
 
+`UsbRingUASTransport` carries USB Attached SCSI over the same `UsbDevice`
+ring session form as `UsbRingStoragePipes`. Status, command and data
+information units have fixed lanes in the transfer region; completions are
+matched by transport-owned tags so a late answer after cancellation cannot be
+taken for the next command. At SuperSpeed the transport enables streams on
+the status and data pipes and posts tagged data before the command; at USB 2
+speeds it waits for READ_READY or WRITE_READY. Recovery cancels the pipes and
+waits for the transfers' own completions before reusing the region, because
+only those completions prove the host has finished writing into it, then
+clears halted endpoints and performs a UAS logical-unit reset.
+
 `XHCIUASTransport` carries the same serialized SCSI command contract over USB
 Attached SCSI (mass-storage subclass 6, protocol 0x62). `UASInterface` reads
 pipe-usage descriptors from the raw configuration and requires separate bulk
@@ -89,7 +100,9 @@ runs Bulk-Only and UAS disks through the real xHCI core on the register-level
 simulated controller, including SuperSpeed UAS streams and high-speed
 stream-less operation, and drives the same disk through the ring session
 transport: probe, reads and writes, a removal that detaches the transport
-and a host that stops answering, then uses a QEMU UHCI controller and USB disk for scatter
+and a host that stops answering. UAS is driven through the ring host at
+SuperSpeed with streams and at high speed without them, including automatic
+sense, protocol-error recovery and removal, then the package uses a QEMU UHCI controller and USB disk for scatter
 I/O through the block rings and completion port. The separate q35 check uses translated
 private pages, verifies with qemu-img that only the requested 4 KiB cluster
 was deallocated in a fully allocated qcow2 image, compares the complete

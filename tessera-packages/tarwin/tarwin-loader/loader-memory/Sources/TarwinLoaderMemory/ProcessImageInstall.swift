@@ -410,6 +410,11 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       lastRefusal = .noBinder
       return nil
     }
+    if let validated = open.resources.validatedLink, !binder.validateLinkage(validated) {
+      provider.unplace(placement)
+      lastRefusal = .noBinder
+      return nil
+    }
 
     let target = target(open, base: placement.range.lowerBound)
     let bound: ImageBoundProcess

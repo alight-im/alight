@@ -18,6 +18,7 @@ private struct CountingFrozen: PanicSnapshots {
   }
   func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
     reads.count += 1
+    if offset == 0 { return cpu == 0 ? 1 : 2 }
     return UInt8(truncatingIfNeeded: cpu + offset)
   }
   func frameCount(cpu: UInt32) -> UInt16 {

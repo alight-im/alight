@@ -15,7 +15,8 @@ public protocol PanicSnapshots {
 }
 
 // TLV 5 is the twelve-byte TARWIN-P cause and is first. TLV 1: cpu:u32,
-// register bytes; TLV 2: cpu:u32, backtrace PCs:u64; TLVs 3 and 4: newest
+// the capture status byte and any architecture register bytes; TLV 2:
+// cpu:u32, backtrace PCs:u64; TLVs 3 and 4: newest
 // log and trace bytes. Integers are little endian. Reserve record headers
 // for *every* CPU before obtaining payload data. A missing CPU snapshot
 // never becomes a successful all-CPU panic capture.
@@ -38,6 +39,16 @@ public func capturePanic(
     let bytes = snapshots.registerByteCount(cpu: cpu)
     let frames = snapshots.frameCount(cpu: cpu)
     guard bytes > 0, frames <= 256 else { return .unavailable }
+    let status = snapshots.registerByte(cpu: cpu, offset: 0)
+    if status == PanicLayout.offlineStatus || status == PanicLayout.unresponsiveStatus {
+      guard bytes == 1 else { return .unavailable }
+    } else if status >= PanicLayout.capturedStopSourceLowest
+      && status <= PanicLayout.capturedStopSourceHighest
+    {
+      guard bytes > 1 else { return .unavailable }
+    } else {
+      return .unavailable
+    }
     let first = min(frames, 1)
     needed += UInt64(bytes) + UInt64(first) * 8
     extraFrames += UInt64(frames - first)
