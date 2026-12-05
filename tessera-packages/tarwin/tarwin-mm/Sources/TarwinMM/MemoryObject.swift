@@ -3517,6 +3517,19 @@ public struct MemoryObjectSpace: ~Copyable {
     index.pointee.cleanFileEvictCount
   }
 
+  /// Number of resident pages currently eligible for compression: privately
+  /// owned, unpinned anonymous or clone frames, first-in-line frozen pages
+  /// included. The count is maintained incrementally with backing, sharing,
+  /// pin and frozen-state transitions — every mutation reclassifies its
+  /// frame's candidate in the same serialized operation — so the pressure
+  /// thread's availability snapshot is constant time rather than a scan of
+  /// resident memory. Compression and swap remove a page from the class;
+  /// decompression, copy-on-write unsharing, unpinning and fault-in restore
+  /// it exactly when the frame again meets the candidate rule.
+  public borrowing func compressionReclaimCandidateCount() -> Int {
+    index.pointee.compressionCandidateCount
+  }
+
   /// Entries inspected by the most recent clean-file eviction attempt. This
   /// is scale evidence for the indexed mechanism: unrelated objects, holes
   /// and noncandidate backing never enter the count.

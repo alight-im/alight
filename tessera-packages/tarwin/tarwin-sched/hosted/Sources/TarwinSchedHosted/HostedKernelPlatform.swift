@@ -18,12 +18,32 @@ import TarwinTimeDeep
 /// at one address for the scheduler's lifetime.
 ///
 /// Frequency capacities are normalized to parts per billion of each cluster's
-/// fastest point, as the cluster governor measures demand. Idle power is not
-/// a fact the hosted machine acts on, so the power composer passes one value
-/// per state of each CPU, exactly as it does from firmware on hardware.
+/// fastest point, as the cluster governor measures demand, while energy is
+/// power per machine-reference CPU of throughput so heterogeneous clusters are
+/// comparable. Idle power is not a fact the hosted machine acts on, so the
+/// power composer passes one value per state of each CPU, exactly as it does
+/// from firmware on hardware.
 public final class HostedKernelSchedulerTables: @unchecked Sendable {
+  private struct CopiedTables {
+    var frequency: [UnsafeMutableBufferPointer<FrequencyPoint>] = []
+    var idle: [UnsafeMutableBufferPointer<IdleState>] = []
+    var capacities: [CPUCapacityModel] = []
+    var staticEnergy: [CPUStaticEnergyModel] = []
+    var clusters: [UInt32] = []
+    var cores: [UInt32] = []
+    var vulnerableToSiblingLeak: [Bool] = []
+  }
+
   private let frequencyPointStorage: [UnsafeMutableBufferPointer<FrequencyPoint>]
   private let idleStateStorage: [UnsafeMutableBufferPointer<IdleState>]
+  /// Machine-wide normalized capacity of every CPU, empty when the hosted
+  /// machine has no frequency model from which capacity can be derived.
+  public let capacityModels: [CPUCapacityModel]
+  /// Each CPU's best operating point measured per machine-reference CPU.
+  public let staticEnergyModels: [CPUStaticEnergyModel]
+  private let cpuClusters: [UInt32]
+  private let cpuCores: [UInt32]
+  private let cpuVulnerableToSiblingLeak: [Bool]
 
   /// QoS boosts used in every frequency domain this machine has.
   public let frequencyBoost: FrequencyBoostPolicy
@@ -42,19 +62,27 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     guard let copied = Self.copyTables(machine: machine, idlePower: idlePower) else {
       frequencyPointStorage = []
       idleStateStorage = []
+      capacityModels = []
+      staticEnergyModels = []
+      cpuClusters = []
+      cpuCores = []
+      cpuVulnerableToSiblingLeak = []
       return nil
     }
     frequencyPointStorage = copied.frequency
     idleStateStorage = copied.idle
+    capacityModels = copied.capacities
+    staticEnergyModels = copied.staticEnergy
+    cpuClusters = copied.clusters
+    cpuCores = copied.cores
+    cpuVulnerableToSiblingLeak = copied.vulnerableToSiblingLeak
   }
 
   private static func copyTables(
     machine: HostedMachine, idlePower: [[UInt32]]
-  ) -> (
-    frequency: [UnsafeMutableBufferPointer<FrequencyPoint>],
-    idle: [UnsafeMutableBufferPointer<IdleState>]
-  )? {
+  ) -> CopiedTables? {
     guard idlePower.count == machine.cpuCount else { return nil }
+    var copied = CopiedTables()
     var frequencyBuffers: [UnsafeMutableBufferPointer<FrequencyPoint>] = []
     var idleBuffers: [UnsafeMutableBufferPointer<IdleState>] = []
     var complete = false
@@ -79,12 +107,46 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       return buffer
     }
 
+    if machine.clusterCount == 0 {
+      copied.capacities = []
+      copied.staticEnergy = []
+    } else {
+      guard let capacities = hostedSchedulerCapacityModels(machine: machine) else { return nil }
+      copied.capacities = capacities
+      copied.staticEnergy = [CPUStaticEnergyModel](
+        repeating: CPUStaticEnergyModel(
+          capacityPpb: 0, efficientCapacityPpb: 0, energyMicrowattsPerReferenceCPU: 0),
+        count: machine.cpuCount)
+    }
+    copied.clusters.reserveCapacity(machine.cpuCount)
+    copied.cores.reserveCapacity(machine.cpuCount)
+    copied.vulnerableToSiblingLeak.reserveCapacity(machine.cpuCount)
+    for cpu in 0..<machine.cpuCount {
+      guard let core = machine.core(ofCPU: cpu), let coreID = UInt32(exactly: core)
+      else { return nil }
+      if machine.clusterCount == 0 {
+        copied.clusters.append(0)
+      } else {
+        guard let cluster = machine.cluster(ofCPU: cpu),
+          let clusterID = UInt32(exactly: cluster)
+        else { return nil }
+        copied.clusters.append(clusterID)
+      }
+      copied.cores.append(coreID)
+      copied.vulnerableToSiblingLeak.append(machine.vulnerableToSiblingLeak(cpu: cpu))
+    }
+
     frequencyBuffers.reserveCapacity(machine.clusterCount)
     for cluster in 0..<machine.clusterCount {
-      guard let points = machine.schedulerNormalizedFrequencyPoints(cluster: cluster),
-        !points.isEmpty
+      guard let cpus = machine.clusterCPUs(cluster), let representative = cpus.first,
+        representative >= 0, representative < copied.capacities.count,
+        let conversion = hostedSchedulerFrequencyConversion(
+          machine: machine, cluster: cluster,
+          cpuCapacityPpb: copied.capacities[representative].capacityPpb),
+        !conversion.points.isEmpty
       else { return nil }
-      frequencyBuffers.append(copy(points))
+      frequencyBuffers.append(copy(conversion.points))
+      for cpu in cpus { copied.staticEnergy[cpu] = conversion.staticEnergy }
     }
     idleBuffers.reserveCapacity(machine.cpuCount)
     for cpu in 0..<machine.cpuCount {
@@ -94,7 +156,9 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       idleBuffers.append(copy(states))
     }
     complete = true
-    return (frequencyBuffers, idleBuffers)
+    copied.frequency = frequencyBuffers
+    copied.idle = idleBuffers
+    return copied
   }
 
   deinit {
@@ -124,6 +188,30 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
       return UnsafeBufferPointer(start: nil, count: 0)
     }
     return UnsafeBufferPointer(idleStateStorage[cpu])
+  }
+
+  /// Processor descriptions for `KernelScheduler.compose` from the copied
+  /// machine facts. Instruction-feature and efficiency-class bits are not
+  /// facts the hosted frequency or core model carries, so the kernel supplies
+  /// both explicitly, one value per CPU. Nil when the counts differ or the
+  /// machine had no exact capacity model.
+  public func kernelSchedulerCPUs(features: [UInt64], efficiency: [Bool]) -> [KernelSchedulerCPU]? {
+    let count = capacityModels.count
+    guard count != 0, count == staticEnergyModels.count, count == cpuClusters.count,
+      count == cpuCores.count, count == cpuVulnerableToSiblingLeak.count,
+      features.count == count, efficiency.count == count
+    else { return nil }
+    var cpus: [KernelSchedulerCPU] = []
+    cpus.reserveCapacity(count)
+    for cpu in 0..<count {
+      cpus.append(KernelSchedulerCPU(
+        cluster: cpuClusters[cpu], features: features[cpu],
+        capacity: capacityModels[cpu].capacityPpb,
+        energy: staticEnergyModels[cpu].energyMicrowattsPerReferenceCPU,
+        efficiency: efficiency[cpu], core: cpuCores[cpu],
+        vulnerableToSiblingLeak: cpuVulnerableToSiblingLeak[cpu]))
+    }
+    return cpus
   }
 }
 
@@ -396,6 +484,15 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
 
   public static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<Self>) {
     Owner.directWaitExpired(thread, on: &queue)
+  }
+
+  /// Defer preemption work exactly as the hosted exception stack does on
+  /// hardware: a handler on the per-CPU stack only marks the work, and the
+  /// outermost exit runs it on the interrupted thread's stack. A machine
+  /// without exception stacks cannot provide that ordering, so it is a
+  /// composition fault rather than a request that may be dropped.
+  public static func requestThreadWork() {
+    guard machine.requestThreadWork() else { Owner.fault(.threadWorkRefused) }
   }
 
   public static func fault(_ fault: KernelSchedulerFault) -> Never {
