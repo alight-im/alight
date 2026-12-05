@@ -19,11 +19,11 @@ import XCTest
 // the real socket transport and the device's own `HttpTrainSource` fetch
 // logic.
 
-private enum MirrorFixtureFailure: Error {
+enum MirrorFixtureFailure: Error {
   case invalid
 }
 
-private final class MirrorFixtureAuthority: TrainPackageAuthority {
+final class MirrorFixtureAuthority: TrainPackageAuthority {
   var targetRoot: Digest256
   var kernelDigest: Digest256
   var securityVersion: UInt64
@@ -58,15 +58,15 @@ private final class MirrorFixtureAuthority: TrainPackageAuthority {
   }
 }
 
-private func mirrorSha256(_ bytes: [UInt8]) -> Digest256 {
+func mirrorSha256(_ bytes: [UInt8]) -> Digest256 {
   bytes.withUnsafeBytes { SHA256.hash($0) }
 }
 
-private func mirrorDigestBytes(_ digest: Digest256) -> [UInt8] {
+func mirrorDigestBytes(_ digest: Digest256) -> [UInt8] {
   (0..<32).map { digest.byte($0) }
 }
 
-private func mirrorDigestHex(_ digest: Digest256) -> String {
+func mirrorDigestHex(_ digest: Digest256) -> String {
   var text = ""
   for index in 0..<32 {
     let byte = digest.byte(index)
@@ -77,14 +77,14 @@ private func mirrorDigestHex(_ digest: Digest256) -> String {
   return text
 }
 
-private func mirrorWrite(_ root: URL, _ path: String, _ bytes: [UInt8]) throws {
+func mirrorWrite(_ root: URL, _ path: String, _ bytes: [UInt8]) throws {
   let url = root.appendingPathComponent(path)
   try FileManager.default.createDirectory(
     at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
   try Data(bytes).write(to: url, options: .atomic)
 }
 
-private func mirrorMakeDelta(
+func mirrorMakeDelta(
   baseRoot: Digest256, baseTail: UInt64, targetRoot: Digest256, targetHead: UInt64,
   targetTail: UInt64, sectors: [UInt64: [UInt8]]
 ) throws -> [UInt8] {
@@ -106,7 +106,7 @@ private func mirrorMakeDelta(
   return output
 }
 
-private func mirrorMakeBootSet(slot: String, targetRoot: Digest256) throws -> [UInt8] {
+func mirrorMakeBootSet(slot: String, targetRoot: Digest256) throws -> [UInt8] {
   let configuration = Array(
     "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":7,\"slot\":\"\(slot)\"}".utf8)
   return try packBootSetArchive([
@@ -120,7 +120,7 @@ private func mirrorMakeBootSet(slot: String, targetRoot: Digest256) throws -> [U
   ])
 }
 
-private func mirrorMakeManifest(
+func mirrorMakeManifest(
   train: TarwinTrainVersion, slot: BootSlot, bootSet: [UInt8], bootSignature: [UInt8],
   kernelDigest: Digest256, systemCallTable: Digest256, baseRoot: Digest256,
   targetRoot: Digest256, deltaSize: UInt64, deltaDigest: Digest256
@@ -140,7 +140,7 @@ private func mirrorMakeManifest(
   return record
 }
 
-private struct MirrorPackageFixture {
+struct MirrorPackageFixture {
   var publication: URL
   var archive: String
   var authority: MirrorFixtureAuthority
@@ -150,7 +150,7 @@ private struct MirrorPackageFixture {
   var objectBytes: UInt64
 }
 
-private func prepareMirrorPackage(wholeImageSectors: UInt64 = 2) throws -> MirrorPackageFixture {
+func prepareMirrorPackage(wholeImageSectors: UInt64 = 2) throws -> MirrorPackageFixture {
   guard wholeImageSectors >= 2 else { throw MirrorFixtureFailure.invalid }
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -235,19 +235,19 @@ private func prepareMirrorPackage(wholeImageSectors: UInt64 = 2) throws -> Mirro
     objects: objects, objectBytes: bytes)
 }
 
-private func removeMirrorFixture(_ fixture: MirrorPackageFixture) {
+func removeMirrorFixture(_ fixture: MirrorPackageFixture) {
   try? FileManager.default.removeItem(at: fixture.publication)
   try? FileManager.default.removeItem(atPath: fixture.archive)
 }
 
-private func copyMirrorFixtureTree(_ fixture: MirrorPackageFixture) throws -> URL {
+func copyMirrorFixtureTree(_ fixture: MirrorPackageFixture) throws -> URL {
   let mirror = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   try FileManager.default.copyItem(at: fixture.publication, to: mirror)
   return mirror
 }
 
-private func mirrorTreeFiles(_ root: URL) throws -> [String: [UInt8]] {
+func mirrorTreeFiles(_ root: URL) throws -> [String: [UInt8]] {
   var result: [String: [UInt8]] = [:]
   guard let enumerator = FileManager.default.enumerator(atPath: root.path)
   else { throw MirrorFixtureFailure.invalid }
@@ -264,7 +264,7 @@ private func mirrorTreeFiles(_ root: URL) throws -> [String: [UInt8]] {
 
 // MARK: - Loopback mirror server
 
-private enum MirrorBehavior {
+enum MirrorBehavior {
   /// The object's exact bytes.
   case exact
   /// One byte in the middle differs.
@@ -283,7 +283,7 @@ private enum MirrorBehavior {
 /// from scripted objects. It implements correct range semantics for the
 /// exact behavior so a pass proves validation against a conforming mirror,
 /// not against a lenient one.
-private final class MirrorServer: @unchecked Sendable {
+final class MirrorServer: @unchecked Sendable {
   let prefix: String
   private var objects: [String: (bytes: [UInt8], behavior: MirrorBehavior)] = [:]
   private var listener: Int32 = -1
@@ -438,7 +438,7 @@ private final class MirrorServer: @unchecked Sendable {
         haveRange = true
       }
     }
-    guard !target.isEmpty, haveRange else { return nil }
+    guard !target.isEmpty else { return nil }
     guard let entry = objects[target], entry.behavior != .missing else {
       return Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8)
     }
@@ -465,6 +465,11 @@ private final class MirrorServer: @unchecked Sendable {
       response += chunk[0..<size]
       response += [0x0d, 0x0a, 0x30, 0x0d, 0x0a, 0x0d, 0x0a]
       return response
+    }
+    if !haveRange {
+      // A whole-document GET: discovery documents are served this way.
+      let text = "HTTP/1.1 200 OK\r\nContent-Length: \(bytes.count)\r\n\r\n"
+      return Array(text.utf8) + bytes
     }
     if rangeStart >= UInt64(bytes.count) {
       return Array("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".utf8)

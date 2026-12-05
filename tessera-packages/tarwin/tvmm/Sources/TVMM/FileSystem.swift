@@ -427,7 +427,8 @@ public struct VirtioFS {
   /// reply is written atomically as one used element.
   static func transfer(
     segments: [Segment], highPriority: Bool, host: any FileSystemHost,
-    state: FuseSessionState, dax: VirtioFSDaxState? = nil
+    state: FuseSessionState, dax: VirtioFSDaxState? = nil,
+    inputOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     guard !segments.isEmpty, segments.count <= 128 else { return .invalid }
     var readableTotal: UInt64 = 0
@@ -452,9 +453,17 @@ public struct VirtioFS {
     else { return .invalid }
 
     return host.withPinnedPayload(segments) {
-      guard let input = gather(segments, host), input.count == Int(readableTotal),
-        let opcodes = opcodeBytes(input)
-      else { return .invalid }
+      let input: [UInt8]
+      if let inputOverride {
+        guard UInt64(inputOverride.count) == readableTotal else { return .invalid }
+        input = inputOverride
+      } else {
+        guard let gathered = gather(segments, host), gathered.count == Int(readableTotal)
+        else { return .invalid }
+        input = gathered
+        snapshot?(gathered)
+      }
+      guard let opcodes = opcodeBytes(input) else { return .invalid }
 
       let initLittle = opcodes.little == 26
       let initBig = opcodes.big == 26
@@ -666,6 +675,10 @@ private final class FileSystemBackend: VirtioPCIBackend {
   let requestQueues: Int
   weak var function: VirtioPCIFunction?
   var pumps: [Int: QueuePump] = [:]
+  /// The exact FUSE frame of each queue's retained head. Folder-service
+  /// `.wait` is pre-effect backpressure, so a retry must not reinterpret
+  /// memory the still-uncompleted driver could have overwritten.
+  var retainedInputs: [Int: [UInt8]] = [:]
   var master = false
   var configuration: [UInt8]
   var session = FuseSessionState()
@@ -703,6 +716,10 @@ private final class FileSystemBackend: VirtioPCIBackend {
     guard host.reset() else { return false }
     dax?.window.live = []
     pumps.removeAll()
+    // Reset is the cancellation point of pre-effect backpressure: no frame
+    // moved to the folder service, so these snapshots are dropped with the
+    // queue pumps rather than replayed into the next session.
+    retainedInputs.removeAll()
     session.reset()
     return true
   }
@@ -721,9 +738,17 @@ private final class FileSystemBackend: VirtioPCIBackend {
     var delivered = true
     let result = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: {
-        VirtioFS.transfer(
-          segments: $0, highPriority: queue == 0, host: host, state: session, dax: dax)
+      attempt: { segments in
+        var gathered: [UInt8]?
+        let transfer = VirtioFS.transfer(
+          segments: segments, highPriority: queue == 0, host: host, state: session,
+          dax: dax, inputOverride: retainedInputs[queue], snapshot: { gathered = $0 })
+        if transfer == .waitForHost {
+          if retainedInputs[queue] == nil { retainedInputs[queue] = gathered }
+        } else {
+          retainedInputs[queue] = nil
+        }
+        return transfer
       },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump
