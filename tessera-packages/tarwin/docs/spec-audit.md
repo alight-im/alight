@@ -1,5 +1,151 @@
 # Tarwin specification audit
 
+Documentation fold at 18486: fold the Tarwin-affecting landed changes of
+18365 to 18486. They are 18367 (nested virtualization control admission is
+validated exactly: a control write outside the admitted shape is refused
+before any nested state changes rather than being masked into partial
+evidence; sections 23 and 34), 18372 (stranded swap revocation epochs are
+cancelled exactly — a victim pass whose backing epoch can no longer
+complete closes that epoch instead of leaving production uncounted, so the
+reclamation ladder neither waits on a dead epoch nor double-counts its
+backing; sections 13 and 32), 18373 (the conformance harness wires its own
+self-validation as a suite, so a harness that stops validating itself
+becomes missing evidence rather than a silent gap; section 34), 18378
+(the remaining boot probes are wired into the root platform gate, so the
+x64 and aarch64 probe binaries that exist in the tree are actually executed
+by the gate rather than bit-rotting unwired; sections 5, 6 and 34), 18379
+(the tarwin-power profile-checking scripts route their compiler
+invocations through the compile queue, keeping the power package's
+embedded kernel-profile audits correct on shared build machines; sections
+8, 26 and 34), 18381 (the memory coordination packages gain embedded
+kernel-profile checking, wired so allocation-growing regressions in the
+reclamation path are caught as compile evidence; sections 8, 13 and 34),
+18382 (the hosted scheduler composes homogeneous hosted machines through
+the hosted kernel platform, so multi-processor hosted scheduling evidence
+no longer depends on a hand-assembled machine composition; sections 12 and
+34), 18388 (train publication is crash durable — `TarwinTrainPublish`
+writes the objects a device asks for in an order where a power cut leaves
+either the old or the new state, never a torn publication; the contract is
+documented centrally at 18428; sections 29 and 33), 18389 (lifecycle
+footprint identity is protected in the lifecycle machine and registry, so
+queued footprint work cannot be redirected to a later process reusing a
+recycled slot; section 11), 18390 (the Secure Boot varstore tooling under
+`tarboot/uefi/qemu` is self-contained, so the measured-boot emulator chain
+no longer depends on artifacts outside the tree; sections 6 and 34), 18391
+(user key enrollment closes its write boundary: transcript construction
+proves exact length, output and disjointness before the first byte is
+committed; sections 8 and 25), 18392 (hosted TRFS removable servers eject
+cleanly instead of remaining silent rings, so eject is observable machine
+evidence rather than a leak; section 20), 18393 (ALPS SS4 touchpads are
+supported by the PS/2 controller and decoder within the device-class
+inventory; sections 5 and 19), 18395 (packaging carries the macOS UDIF
+release disk image transport: a read-only uncompressed disk image whose
+deterministic MBR-partitioned FAT payload carries exactly the six release
+artifacts followed by `release.trl`, with noncanonical transport bytes
+rejected before installation validation; the format is documented in the
+package at 18405; sections 34 and 36), 18397 (the x64 lazy AMX state probe
+boots real machine code and proves lazy tile state preservation across
+context switches, wired into the platform gate at 18431; sections 5 and
+34), 18402 (tarwin-mm's reclaim and virt packages gain embedded
+kernel-profile audit scripts wired into the platform gate; sections 8, 13
+and 34), 18408 (the rv64 user-fault probe round-trips user control-flow
+exceptions through the production exception path, and 18411 closes the
+resume side: a faulting user thread's control-flow state is delivered,
+repaired and resumed; sections 18 and 34), 18415 (packaging's attach test
+drains the host-tool pipe so a verbose tool cannot deadlock validation — a
+harness correctness fix, not a new machine rule; sections 34 and 36),
+18417 (nested intercept mask bits are validated bit by bit, so no
+unadmitted intercept reaches the nested machine; sections 23 and 34),
+18419 (mac-power publication carries constant-at-scale benchmarks, proving
+its cost does not grow with machine size; sections 26 and 34), 18421 (the
+aarch64 hardware access-flag probe proves the walker's hardware
+access-flag update on target, wired into the platform gate at 18464;
+sections 13 and 34), 18422 (the kernel IPC ring enforces the one
+`Channel.call` operand rule — a call carries its operand-selected form and
+no second operand shape is admitted — with async-call tests pinning the
+refusal; sections 10 and 16), 18423 (the LibTessera target probe covers
+ring timer completion: timer completion arrives through the ring contract
+on the user side; sections 17, 31 and 34), 18427 (tvmm snapshots machines
+whose folder devices are idle, composing the exactness condition into the
+host run specification and the Linux host machine; section 24), 18433 (the
+hosted machine advances clocked devices with machine time, so NVMe and
+other device timing follows the machine clock rather than host wall time;
+sections 17, 19 and 34), 18434 (the loader's closure resolution rejects
+unordered closure batches before any placement, so a malformed dependency
+order never reaches process image memory; section 7), 18437 (the loader
+execution probe runs its dependency-closure execution on aarch64 as well
+as x64 and rv64; sections 7 and 34), 18438 (QoS-stamped replay is covered
+across a driver restart in the block kernel ports; sections 12 and 20),
+18440 (PCI message-signaled interrupt allocation is owned exactly — vector
+ordinals are allocated, owned and corrected for ordinal ownership so two
+functions cannot share a vector; section 19), 18441 (the multipath pipe
+subflow registry is converted to fixed memory with an integrity table
+pinning the wire contract, so subflow state no longer allocates per
+connection in the kernel profile; sections 8 and 21), 18442 (the platform
+gate records skipped gates in its summary instead of letting them pass
+silently; section 34), 18444 (sealed storage closes its write boundary
+with memory-disjointness evidence in the keyring before the first byte is
+committed; sections 8 and 25), 18451 (the usb-storage package gains a
+mass-storage class driver implemented as a DeviceKit node driver with its
+own tests; sections 19 and 20), 18452 (tarboot's raw-SoC kernel boot
+preparation accepts piecewise pinned ownership instead of requiring one
+contiguous allocation; section 6), 18454 (TarwinBoot binds the aarch64 and
+rv64 secondary-startup drives to exactly their admitted artifacts,
+refusing cross-transport substitution before any doorbell; sections 5 and
+6), 18458 (compressed and swap restoration are joined to faults through
+one restore-handoff composition in the virtual-memory reclamation path;
+section 13), 18461 (the LibTessera target probe covers startup entitlement
+memory: the memory a process is launched with is probed for its exact
+layout; sections 9, 31 and 34), 18462 (the x64 nested walker faults
+software-managed access state through the production path; section 23),
+18463 (mac-display scanout paths carry constant-at-scale benchmarks;
+sections 22 and 34), 18466 (PCI vector ordinal ownership is corrected so
+allocation, ownership and retirement agree on one ordinal model; section
+19), 18467 (the conformance host-suite registry wires every on-target
+probe as a suite, so a probe that stops being wired becomes missing
+evidence rather than a silent gap; section 34), 18469 (the hosted memory
+manager indexes guest memory ranges in a fixed structure so hosted
+address-space operations stay proportional to live ranges rather than
+scanning; sections 13 and 34), 18470 (tarboot releases carry tarboot-set,
+the streaming boot-set archive packer, in the release workflow's validated
+artifact set; sections 6 and 36), 18473 (UP-074, copied centrally: the
+previous train's kernel and system-call-table facts are release-signing
+authority, not unsigned release input. `publishTrain` authenticates the
+previous manifest and its detached signature exactly as a device does,
+within the same `trainSignatureCapacity` bound, before decoding or using
+any fact of it; a missing, oversized, malformed, substituted or
+differently signed pair refuses as `previousTrain` before any output
+object is withdrawn or written, so corrupted release input cannot mark a
+kernel-changing train as unchanged; sections 29 and 33), 18475 (PCI
+message-signaled interrupt vector retirement orders its failures exactly:
+every ordinal in a retired batch is proven known before batch-exactness
+and MSI vector-identity consistency are judged, so an unknown ordinal is
+never misreported as inconsistent vector ownership; section 19), 18478
+(the platform gate's suite coverage audit is exact: package-list loops
+count as suite wiring only while their bodies invoke `swift test`, the
+audit extracts exactly those loop entries, and deleting the invocation
+makes every entry unwired again rather than silently passing; section 34),
+18482 (hosted conformance proves four section 32 limit rows through
+production admission: the 2^46-byte memory-object size ceiling through
+tarwin-mm's object-space capacity admission at both architecture page
+sizes, the 1,048,576-mapping per-process maximum through the production
+user address space with complete drain admitting a later generation, the
+1,000,000-instruction worst-case probe maximum through tarwin-probe's cost
+algebra with one beyond poisoning the algebra before anything publishes,
+and the 16,777,216-entry probe map maximum through integer-exact
+byte-quota division — each with exact boundary acceptance, whole refusal
+one element beyond and simultaneous actors on separate hosted processors;
+sections 32 and 34), and 18486 (hotplug evacuation scans make progress
+exactly: the resident scan rotates past the window it copied, so an
+unmigratable resident at the front of narrow storage cannot hide
+migratable residents behind it forever, and each scan reads at most the
+storage capacity in resident slots of the one queue; sections 12 and 34).
+
+None of these changes moves the release state. The range strengthens exact
+host, hosted, emulator and firmware evidence and harness coverage, but it is
+not native hardware acceptance, not completion of the section 34 suites or
+performance gates and not a W0-W12 milestone exit.
+
 Documentation fold at 18364: fold the Tarwin-affecting landed changes of
 18293 to 18364. They are 18298 (the x64 APX context probe's XSAVE image is
 64 KiB rather than the 8 KiB sufficient for AVX-512, because APX can be

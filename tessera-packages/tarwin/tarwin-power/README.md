@@ -358,11 +358,25 @@ other CPUs' `applyPending` passes. A cluster with no request register keeps
 its cluster number but is not driven. `HostedFrequencyActuatorTests` runs the
 actuator against the real hosted machine: shared and per-CPU registers,
 remote convergence, register loss and invalidation, refusal and retry, and an
-undriven cluster. No kernel composition builds an x64 or rv64 actuator yet.
-The rv64 port has written SBI CPPC registers through the probe above, whose
-firmware stand-in supplies the extension QEMU's firmware does not; the x64
-port still has no machine register evidence because QEMU's CPUs have none
-of its request registers.
+undriven cluster.
+
+`KernelFrequencyComposition` in `power-kernel` is the machine-facing half
+above that actuator (PW-157). The platform still owns the governors,
+scheduler serialization and enforcement installation through
+`KernelFrequencyClusterAccess`; the composition centralizes the behavior
+that must not diverge: continuous service and thermal ceilings round down to
+the actuator's certified control points, a thermal or policy maximum no
+point can satisfy refuses before a write, enforcement evidence is positive
+only when the exact rounded request has converged on every CPU that must
+write it without a current refusal, and scheduler enforcement enters through
+the same access boundary. `swift test --filter FrequencyCompositionTests`
+runs that behavior against the real actuator over a register model and
+measures the ceiling operation at 16 and 4,096 machine CPUs. No platform
+kernel composition pins this frequency composition with an x64 or rv64
+actuator yet. The rv64 port has written SBI CPPC registers through the probe
+above, whose firmware stand-in supplies the extension QEMU's firmware does
+not; the x64 port still has no machine register evidence because QEMU's CPUs
+have none of its request registers.
 
 ### Thermal-pressure propagation (§26.4)
 
