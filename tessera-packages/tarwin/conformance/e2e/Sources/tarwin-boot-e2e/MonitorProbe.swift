@@ -110,7 +110,7 @@ func kernelStage(_ arguments: [String]) -> Never {
     text.hasPrefix("0x") ? UInt64(text.dropFirst(2), radix: 16) : UInt64(text)
   }
   guard positional.count == 4, let base = parse(positional[2]), let size = parse(positional[3]),
-    size > 0
+    size > 0, base <= UInt64.max - size
   else { fail("usage: kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]") }
   let scratch = positional[1]
   let table = kernelStageTable()
@@ -124,15 +124,15 @@ func kernelStage(_ arguments: [String]) -> Never {
   let end = base + size
   /// The stage word in [start, start + count), clipped to memory.
   func find(_ start: UInt64, _ count: UInt64) -> (KernelStage, UInt64)? {
-    let low = max(start, base) & ~(granule - 1)
-    let high = min(start + count, end)
-    guard low < high else { return nil }
+    guard let span = KernelMemoryScan.range(
+      start: start, count: count, memoryBase: base, memoryEnd: end, granule: granule)
+    else { return nil }
     try? FileManager.default.removeItem(atPath: scratch)
-    guard monitor.command("pmemsave 0x\(String(low, radix: 16)) \(high - low) \"\(scratch)\"") != nil,
+    guard monitor.command("pmemsave 0x\(String(span.offset, radix: 16)) \(span.length) \"\(scratch)\"") != nil,
       let memory = try? Data(contentsOf: URL(fileURLWithPath: scratch), options: .mappedIfSafe)
     else { return nil }
     return memory.withUnsafeBytes { bytes in
-      KernelStage.find(inPages: bytes, table: table).map { ($0.stage, low + UInt64($0.offset)) }
+      KernelStage.find(inPages: bytes, table: table).map { ($0.stage, span.offset + UInt64($0.offset)) }
     }
   }
 
@@ -155,7 +155,7 @@ func kernelStage(_ arguments: [String]) -> Never {
     var start = base
     while start < end, found == nil {
       found = find(start, piece)
-      start += piece
+      start += min(piece, end - start)
     }
   }
   if quit { monitor.last("quit") } else { _ = monitor.command("cont") }

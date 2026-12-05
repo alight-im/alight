@@ -81,6 +81,29 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4010)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 1)
+    XCTAssertEqual(state.executed, 2, "enterGuest and the outer hypercall both completed")
+  }
+
+  func testReflectedEnterGuestConsumesOuterBudget() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: stage2, memory: memory, hardware: &hardware,
+      instructionBudget: 2)
+
+    XCTAssertEqual(result, .exit(.budget))
+    XCTAssertEqual(state.pc, 16, "enterGuest completed but the outer hypercall did not start")
+    XCTAssertEqual(state.executed, 1)
   }
 
   func testOuterInterceptWinsAndEnterGuestIsNotSkipped() {
@@ -102,6 +125,7 @@ final class NestedRunTests: XCTestCase {
 
     XCTAssertEqual(result, .exit(.hypercall(3)))
     XCTAssertEqual(state.pc, 0, "an outer-consumed nested exit does not complete enterGuest")
+    XCTAssertEqual(state.executed, 0)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4010)
   }
 
@@ -154,6 +178,27 @@ final class NestedRunTests: XCTestCase {
     XCTAssertEqual(error.slot, NestedRegisterLayout.firstListRegister)
     XCTAssertEqual(error.reason, .badListRegister)
     XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.executed * 8), 0)
+  }
+
+  func testEnterGuestControlReadFaultIsOrdinaryMemoryFault() {
+    var (memory, stage2) = makeIdentityMachine()
+    stage2.unmap(intermediate: 0x1000, length: 0x1000)
+    memory.writeInstruction(0, .enterGuest)
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+    guard case .exit(.memoryFault(let fault)) = result else {
+      XCTFail("expected memory fault, got \(result)")
+      return
+    }
+    XCTAssertEqual(fault.address, 0x1000)
+    XCTAssertEqual(fault.operation, .read)
+    XCTAssertEqual(fault.width, 0)
+    XCTAssertEqual(fault.register, 0)
+    XCTAssertFalse(fault.isPermission)
+    XCTAssertEqual(state.pc, 0)
+    XCTAssertEqual(state.executed, 0)
   }
 
   func testNestedRegisterPageFaultIsOrdinaryMemoryFault() {

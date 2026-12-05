@@ -6,6 +6,7 @@ import PackageDescription
 // for the three bare-metal targets and is not a SwiftPM target.
 let package = Package(
   name: "TarwinBootE2E",
+  platforms: [.macOS(.v13)],
   targets: [
     .target(name: "BootChainEvidence"),
     .executableTarget(name: "tarwin-boot-e2e", dependencies: ["BootChainEvidence"]),

@@ -171,7 +171,19 @@ public struct NestedOuterCoordinator: Sendable {
         case .unsupported:
           return .unsupported
         case .controlFailure(let failure):
-          return .controlFailure(failure)
+          switch failure {
+          case .memory(let fault):
+            // Reading the register page is part of the outer guest's own
+            // memory access footprint. Its stage-two failure is the read
+            // fault the outer VMM must service, with no fabricated guest
+            // destination register; only malformed control is a nested-entry
+            // failure.
+            return .exit(.memoryFault(memoryFault(
+              fault, address: registerPageBase, operation: .read, width: 0,
+              register: 0, value: 0)))
+          case .control:
+            return .controlFailure(failure)
+          }
         case .writebackFailure(let fault, let innerExit):
           return .writebackFailure(fault, exit: innerExit)
         case .exit(let innerExit, let reflection, _, let innerInstructions):
@@ -180,8 +192,13 @@ public struct NestedOuterCoordinator: Sendable {
           }
           // A reflected exit completes the outer guest hypervisor's
           // enterGuest. The hypervisor reads the cause and the inner state
-          // from its register page and resumes after the instruction.
+          // from its register page and resumes after the instruction. The
+          // completed enterGuest itself consumes one outer instruction and
+          // budget quantum; instructions the inner vCPU executed are budgeted
+          // machine work but are not instructions of the outer vCPU.
           state.skipInstruction()
+          state.executed &+= 1
+          remaining = remaining == 0 ? 0 : remaining - 1
           remaining = innerInstructions >= remaining ? 0 : remaining - innerInstructions
           if remaining == 0 { return .exit(.budget) }
           continue

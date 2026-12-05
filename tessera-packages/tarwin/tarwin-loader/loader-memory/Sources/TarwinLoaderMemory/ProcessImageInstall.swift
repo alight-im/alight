@@ -1,5 +1,6 @@
 import TarwinLoader
 import TarwinLoaderKernel
+import TarwinLoaderLinking
 import TarwinMM
 import TarwinSecurity
 import TarwinSecurityKernel
@@ -59,6 +60,10 @@ public struct ProcessImageResources<Machine: ImageDataMachine> {
   public var data: UnsafeMutablePointer<ImageProcessData>
   /// Reads the image's storage and revokes translations.
   public var machine: Machine
+  /// The whole-image linkage proof made before these resources were pinned.
+  /// A provider that does not prove linkage leaves this nil; the catalog
+  /// provider never does.
+  public var validatedLink: LinkValidatedImage?
   /// The provider's own name for these resources.
   public var token: UInt64
 
@@ -67,7 +72,7 @@ public struct ProcessImageResources<Machine: ImageDataMachine> {
     exports: ImageExportIndex?, importAddresses: UnsafeMutableBufferPointer<UInt64>,
     plan: UnsafeMutableBufferPointer<UInt8>, protection: ImageProtectionPlanBuffers,
     staging: UnsafeMutableRawBufferPointer, data: UnsafeMutablePointer<ImageProcessData>,
-    machine: Machine, token: UInt64
+    machine: Machine, validatedLink: LinkValidatedImage? = nil, token: UInt64
   ) {
     self.file = file
     self.code = code
@@ -79,6 +84,7 @@ public struct ProcessImageResources<Machine: ImageDataMachine> {
     self.staging = staging
     self.data = data
     self.machine = machine
+    self.validatedLink = validatedLink
     self.token = token
   }
 }
@@ -304,6 +310,17 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       return .refused(.invalid)
     }
     let section = UnsafeRawBufferPointer(rebasing: resources.file[range])
+    if let validated = resources.validatedLink {
+      guard validated.file.baseAddress == resources.file.baseAddress,
+        validated.file.count == resources.file.count,
+        validated.section.baseAddress == section.baseAddress,
+        validated.section.count == section.count,
+        validated.reservationBytes == UInt64(resources.staging.count)
+      else {
+        provider.giveBack(resources)
+        return .refused(.invalid)
+      }
+    }
     guard
       let directory = inspectLoaderRecords(
         section, addressLimit: UInt64(resources.staging.count))

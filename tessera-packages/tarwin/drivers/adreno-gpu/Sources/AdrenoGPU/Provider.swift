@@ -16,7 +16,14 @@ public struct AdrenoGPUFacts: Equatable, @unchecked Sendable {
   public let chipID: UInt64
   public let gpuAddresses: DeviceRange
   public let page: UInt64
+  /// On-chip tile memory extent in the GPU's own address space. Reported so a
+  /// client of the KMetal kernel contract can build its device facts; the
+  /// provider never places a ring, memstore or buffer inside it.
+  public let gmemBase: UInt64
+  public let gmemBytes: UInt64
   public let counterHz: UInt64?
+  /// Meaningful low bits of the always-on counter, if the profile knows them.
+  public let counterBits: Int?
 }
 
 public struct AdrenoGPUGrant: @unchecked Sendable {
@@ -101,21 +108,32 @@ public final class AdrenoGPUProvider: Sendable {
     let ringBytes = profile.ringBytes
     guard candidate.chipID == profile.chipID, profile.gpuAddresses.valid(), profile.page >= 4096,
       profile.page & (profile.page - 1) == 0, ringBytes >= 4096, ringBytes & (ringBytes - 1) == 0,
-      UInt64(ringBytes) % profile.page == 0, ringBytes / 8 <= 1 << 31
+      UInt64(ringBytes) % profile.page == 0, ringBytes / 8 <= 1 << 31,
+      // A profile that cannot say where the tile memory sits, or claims a
+      // counter width no register can have, is malformed: refuse it before
+      // touching the platform.
+      DeviceRange(base: profile.gmemBase, length: profile.gmemBytes).valid(),
+      profile.counterBits.map({ (1...64).contains($0) }) ?? true
     else { throw .invalidArgument }
     guard platform.mapRegisters(candidate.registers) else { throw .system(Self.EIO) }
     self.platform = platform
     self.profile = profile
     facts = AdrenoGPUFacts(
       chipID: profile.chipID, gpuAddresses: profile.gpuAddresses, page: profile.page,
-      counterHz: profile.counterHz)
+      gmemBase: profile.gmemBase, gmemBytes: profile.gmemBytes,
+      counterHz: profile.counterHz, counterBits: profile.counterBits)
     var fixed: [DmaRetirement] = []
+    // GMEM occupies its own extent of the GPU's address space; nothing the
+    // provider places may overlap it whether or not it intersects the DMA
+    // aperture the profile grants for client memory.
+    let gmem = DeviceRange(base: profile.gmemBase, length: profile.gmemBytes)
     let ringMap = try Self.map(
-      platform, profile, occupied: [], bytes: UInt64(ringBytes), cache: .writeCombined,
+      platform, profile, occupied: [gmem], bytes: UInt64(ringBytes), cache: .writeCombined,
       access: .deviceRead)
     fixed.append(ringMap.1)
     let storeMap = try Self.map(
-      platform, profile, occupied: [Self.range(ringMap.1)], bytes: profile.page, cache: .uncached,
+      platform, profile, occupied: [gmem, Self.range(ringMap.1)], bytes: profile.page,
+      cache: .uncached,
       access: .both)
     fixed.append(storeMap.1)
     ring = ringMap.0
@@ -187,7 +205,8 @@ public final class AdrenoGPUProvider: Sendable {
   }
 
   private func occupied(_ state: State) -> [DeviceRange] {
-    state.fixed.map(Self.range) + state.buffers.values.map { Self.range($0.retirement) }
+    [DeviceRange(base: profile.gmemBase, length: profile.gmemBytes)]
+      + state.fixed.map(Self.range) + state.buffers.values.map { Self.range($0.retirement) }
   }
 
   public func createBuffer(length: UInt64, cache: AdrenoCacheMode, gpuReadOnly: Bool)

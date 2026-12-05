@@ -33,6 +33,10 @@ jobs:
         with:
           repository: tessera-os/model-board
           path: swift-packages/model-board
+      - uses: actions/checkout@v4
+        with:
+          repository: tessera-os/swallowed-error-check
+          path: swift-packages/swallowed-error-check
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
       - name: Test
@@ -54,6 +58,10 @@ jobs:
         with:
           repository: tessera-os/model-board
           path: swift-packages/model-board
+      - uses: actions/checkout@v4
+        with:
+          repository: tessera-os/swallowed-error-check
+          path: swift-packages/swallowed-error-check
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
       - name: Test on the iOS simulator
@@ -64,17 +72,40 @@ jobs:
           set -euo pipefail
           platform=$(xcrun --sdk iphonesimulator --show-sdk-platform-path)
           swift build --build-tests --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" --triple arm64-apple-ios27.0-simulator
-          device=$(xcrun simctl list devices available -j \
-            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
-          xcrun simctl boot "$device"
-          xcrun simctl bootstatus "$device"
+          runtimes=$(xcrun simctl list runtimes -j)
+          runtime=$(jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable and (.version | startswith("27.")))] | last | .identifier' <<<"$runtimes")
+          device_type=$(jq -r --arg runtime "$runtime" '.runtimes[] | select(.identifier == $runtime) | [.supportedDeviceTypes[] | select(.productFamily == "iPhone")] | first | .identifier' <<<"$runtimes")
+          if [ "$runtime" = null ] || [ "$device_type" = null ]; then
+            echo "an available iOS 27 runtime with an iPhone device type is required" >&2
+            exit 1
+          fi
+          name="ci-${{ github.run_id }}-${{ github.run_attempt }}-$RANDOM"
+          device=$(xcrun simctl create "$name" "$device_type" "$runtime")
+          cleanup() {
+            xcrun simctl shutdown "$device" &>/dev/null || true
+            xcrun simctl delete "$device" &>/dev/null || true
+          }
+          trap cleanup EXIT
+          xcrun simctl bootstatus "$device" -b
           export SIMCTL_CHILD_DYLD_FRAMEWORK_PATH="$platform/Developer/Library/Frameworks"
           export SIMCTL_CHILD_DYLD_LIBRARY_PATH="$platform/Developer/usr/lib"
-          find .build -maxdepth 5 -name '*.xctest' -path '*iphonesimulator*' -print0 \
-            | while IFS= read -r -d '' bundle; do
-                echo "Running $bundle on simulator $device"
-                xcrun simctl spawn "$device" "$platform/Developer/Library/Xcode/Agents/xctest" "$PWD/$bundle"
-              done
+          found=0
+          failures=0
+          while IFS= read -r -d '' bundle; do
+            found=$((found + 1))
+            echo "Running $bundle on simulator $device"
+            if ! xcrun simctl spawn "$device" "$platform/Developer/Library/Xcode/Agents/xctest" "$PWD/$bundle"; then
+              failures=$((failures + 1))
+            fi
+          done < <(find .build -maxdepth 5 -name '*.xctest' -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "no iOS simulator test bundle was produced" >&2
+            exit 1
+          fi
+          if [ "$failures" -ne 0 ]; then
+            echo "$failures of $found iOS test bundles failed" >&2
+            exit 1
+          fi
 
   linux:
     name: Linux ${{ matrix.package }} (${{ matrix.runner }})
@@ -93,6 +124,10 @@ jobs:
         with:
           repository: tessera-os/model-board
           path: swift-packages/model-board
+      - uses: actions/checkout@v4
+        with:
+          repository: tessera-os/swallowed-error-check
+          path: swift-packages/swallowed-error-check
       - name: Test
         working-directory: swift-packages/ai-sdk/${{ matrix.package }}
         run: swift test

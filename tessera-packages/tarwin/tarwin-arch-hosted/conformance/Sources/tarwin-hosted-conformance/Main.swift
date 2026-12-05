@@ -4,13 +4,18 @@ import HostedConformance
 // `tarwin-hosted-conformance` — the hosted conformance execution driver.
 //
 //   tarwin-hosted-conformance --list
-//   tarwin-hosted-conformance --output <new-dir> [--build <id>] [--suite <name>] [--case <key>]
+//   tarwin-hosted-conformance --output <new-dir> [--build <id>]
+//     [--suite <name>] [--case <key>] [--timeout <seconds>] [--in-process]
 //
 // `--list` emits the machine-readable wiring: one row per case with its
 // acceptance-catalog key, suite, title and virtual CPU count. A run executes
 // the selected cases sequentially, each on its own freshly booted hosted
-// machine, and writes the hosted evidence envelope into the output
-// directory, which must not already exist.
+// machine inside a child process, and writes the hosted evidence envelope
+// into the output directory, which must not already exist. Isolation keeps a
+// crashing or hanging case from taking the rest of the validation run with
+// it; `--in-process` remains for a debugger that deliberately wants the
+// direct in-process runner. `--timeout` is the per-case wall-clock bound in
+// seconds, not a kernel measurement.
 //
 // Exit: 0 every executed case passed, 1 any case failed or is not verified,
 // 2 invocation error. A green run is hosted development evidence only
@@ -39,9 +44,40 @@ private func safeID(_ value: String) -> Bool {
     }
 }
 
+private func currentExecutableURL() throws -> URL {
+  guard let invoked = CommandLine.arguments.first, !invoked.isEmpty else {
+    throw InvocationError("the executable was invoked without a path")
+  }
+  let manager = FileManager.default
+  if invoked.contains("/") {
+    let url = URL(fileURLWithPath: invoked).standardizedFileURL
+    guard manager.isExecutableFile(atPath: url.path) else {
+      throw InvocationError("the running executable is not available for isolated cases")
+    }
+    return url
+  }
+  for directory in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+    let path = String(directory) + "/" + invoked
+    if manager.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
+  }
+  throw InvocationError("the running executable is not on PATH for isolated cases")
+}
+
+private func runChildReport(arguments: [String]) throws -> Bool {
+  guard arguments.count == 2, arguments[0] == "--child-report" else { return false }
+  let key = arguments[1]
+  guard let kase = allHostedCases().first(where: { $0.key == key }) else {
+    throw InvocationError("no case \(key)")
+  }
+  let result = HostedRunner().run(kase)
+  FileHandle.standardOutput.write(Data(renderHostedChildReport(result).utf8))
+  return true
+}
+
 @main enum HostedConformanceMain {
   static func main() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
+    if try runChildReport(arguments: arguments) { return }
     if arguments.contains("--list") {
       for suite in hostedSuites() {
         for kase in suite.cases {
@@ -53,6 +89,16 @@ private func safeID(_ value: String) -> Bool {
 
     let output = try value(of: "--output", in: &arguments)
     let build = try (arguments.contains("--build") ? value(of: "--build", in: &arguments) : "development")
+    var timeoutSeconds = 120.0
+    if arguments.contains("--timeout") {
+      let raw = try value(of: "--timeout", in: &arguments)
+      guard let parsed = Double(raw), parsed.isFinite, parsed >= 1, parsed <= 3_600 else {
+        throw InvocationError("--timeout must be a finite number of seconds from 1 to 3600")
+      }
+      timeoutSeconds = parsed
+    }
+    let inProcess = arguments.contains("--in-process")
+    if inProcess { arguments.removeAll { $0 == "--in-process" } }
     var suites: [String] = []
     var cases: [String] = []
     while arguments.contains("--suite") { suites.append(try value(of: "--suite", in: &arguments)) }
@@ -83,9 +129,16 @@ private func safeID(_ value: String) -> Bool {
     let identity = HostedEvidenceIdentity(
       collection: UUID().uuidString, arch: HostedEvidenceIdentity.hostArch, build: build)
     let runner = HostedRunner()
+    let isolated: HostedIsolatedRunner?
+    if inProcess {
+      isolated = nil
+    } else {
+      isolated = HostedIsolatedRunner(
+        executableURL: try currentExecutableURL(), timeoutSeconds: timeoutSeconds)
+    }
     var results: [HostedCaseResult] = []
     for kase in selected {
-      let result = runner.run(kase)
+      let result = isolated?.run(kase) ?? runner.run(kase)
       results.append(result)
       FileHandle.standardOutput.write(
         Data(
