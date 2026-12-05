@@ -20,6 +20,48 @@ public enum HIDKeycodes {
   }
 }
 
+/// The Consumer-page controls exposed as bits 0...14 of the two-byte
+/// consumer report, in report order. Bit 15 is reserved zero.
+public enum HIDConsumerControl {
+  public static let bitOrder: [UInt16] = [
+    0x30, 0x6f, 0x70, 0x79, 0x7a, 0x35, 0xe2, 0xe9,
+    0xea, 0xcd, 0xb5, 0xb6, 0xb3, 0xb4, 0xb8,
+  ]
+
+  /// Map an NX special key number to its report bit. These are the media,
+  /// display brightness, keyboard illumination, power and eject keys delivered
+  /// in system-defined subtype-8 events.
+  public static func bit(forNXKey key: Int) -> UInt16? {
+    switch key {
+    case 6: return 1 << 0       // power
+    case 2: return 1 << 1       // display brightness up
+    case 3: return 1 << 2       // display brightness down
+    case 21: return 1 << 3      // keyboard illumination up
+    case 22: return 1 << 4      // keyboard illumination down
+    case 23: return 1 << 5      // keyboard illumination toggle
+    case 7: return 1 << 6       // mute
+    case 0: return 1 << 7       // volume up
+    case 1: return 1 << 8       // volume down
+    case 16: return 1 << 9      // play/pause
+    case 17: return 1 << 10     // next track
+    case 18: return 1 << 11     // previous track
+    case 19: return 1 << 12     // fast forward
+    case 20: return 1 << 13     // rewind
+    case 14: return 1 << 14     // eject
+    default: return nil
+    }
+  }
+
+  /// Subtype-8 data1 carries the special key in its high half-word and the
+  /// key state in the high byte of its low half-word; state 0x0a is down.
+  public static func press(data1: Int) -> (key: Int, pressed: Bool)? {
+    let key = (data1 >> 16) & 0xffff
+    guard bit(forNXKey: key) != nil else { return nil }
+    let state = (data1 & 0xff00) >> 8
+    return (key, state == 0x0a)
+  }
+}
+
 @MainActor public final class HIDEventTranslator {
   public var onLEDs: ((UInt8) -> Void)?
   public private(set) var focused = false
@@ -29,6 +71,7 @@ public enum HIDKeycodes {
   private var buttons: UInt8 = 0
   private var sequence: UInt64 = 0
   private var tabletInRange = false
+  private var consumer: UInt16 = 0
   public init(channel: any HostedDeviceChannel) {
     self.channel = channel
   }
@@ -44,11 +87,12 @@ public enum HIDKeycodes {
   public func setFocused(_ value: Bool, timestampNs: UInt64? = nil) {
     if focused && !value {
       for i in 0..<256 { held[i] = false }
-      modifiers = 0; buttons = 0
+      modifiers = 0; buttons = 0; consumer = 0
       keyboard(timestampNs ?? Self.nowNs())
       emit(HIDKind.pointer, size: 17, time: timestampNs ?? Self.nowNs()) { _ in }
       tabletInRange = false
       emit(HIDKind.tablet, size: 13, time: timestampNs ?? Self.nowNs()) { _ in }
+      emit(HIDKind.consumer, size: 2, time: timestampNs ?? Self.nowNs()) { _ in }
     }
     focused = value
   }
@@ -66,6 +110,11 @@ public enum HIDKeycodes {
           channel.send(frame: UnsafeRawBufferPointer(rebasing: out[..<count]))
         }
       }
+    }
+  }
+  private func consumerReport(_ time: UInt64) {
+    emit(HIDKind.consumer, size: 2, time: time) { p in
+      Wire.write(UInt64(consumer), to: p, at: 0, width: 2)
     }
   }
   private func keyboard(_ time: UInt64) {
@@ -176,6 +225,14 @@ public enum HIDKeycodes {
         Wire.write(fixed(Double(event.stageTransition)), to: p, at: 5, width: 4)
         Wire.write(UInt64(UInt32(clamping: event.stage)), to: p, at: 9, width: 4)
       }
+    case .systemDefined:
+      guard event.subtype.rawValue == 8,
+        let press = HIDConsumerControl.press(data1: event.data1),
+        let bit = HIDConsumerControl.bit(forNXKey: press.key)
+      else { return }
+      let before = consumer
+      if press.pressed { consumer |= bit } else { consumer &= ~bit }
+      if consumer != before { consumerReport(time) }
     case .tabletPoint, .tabletProximity:
       if event.type == .tabletProximity { tabletInRange = event.isEnteringProximity }
       else { tabletInRange = true }

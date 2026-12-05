@@ -243,6 +243,103 @@ final class DiceAttestationTests: XCTestCase {
     XCTAssertNil(diceEvidenceByteCount(layers: diceMaximumLayers + 1))
   }
 
+  func testLayerPublicKeyRefusesOverlappingSecretAndOutputBeforeWriting() {
+    let secret = cdi(3)
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 48, alignment: 1)
+    defer { storage.deallocate() }
+    storage.initializeMemory(as: UInt8.self, repeating: 0)
+    for index in 0..<32 { storage[index] = secret[index] }
+    let expected = (0..<storage.count).map { storage[$0] }
+    let secretBytes = UnsafeRawBufferPointer(rebasing: storage[0..<32])
+    let output = UnsafeMutableRawBufferPointer(rebasing: storage[16..<48])
+    let written = diceLayerPublicKey(cdi: secretBytes, into: output)
+    let unchanged = (0..<storage.count).map { storage[$0] } == expected
+    XCTAssertTrue(!written && unchanged)
+  }
+
+  func testCertificateIssuanceRefusesOverlappingSecretAndOutputBeforeWriting() {
+    let issuer = cdi(3)
+    let subject = publicKey(cdi(9))
+    let storage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: 16 + diceLayerCertificateBytes, alignment: 1)
+    defer { storage.deallocate() }
+    storage.initializeMemory(as: UInt8.self, repeating: 0)
+    for index in 0..<32 { storage[index] = issuer[index] }
+    let expected = (0..<storage.count).map { storage[$0] }
+    let issuerBytes = UnsafeRawBufferPointer(rebasing: storage[0..<32])
+    let output = UnsafeMutableRawBufferPointer(
+      rebasing: storage[16..<(16 + diceLayerCertificateBytes)])
+    let issued = subject.withUnsafeBytes { subject in
+      issueDiceLayerCertificate(
+        issuerCDI: issuerBytes, layer: 0, first: 0, count: 2,
+        measurements: diceMeasurements(), subjectPublicKey: subject, into: output)
+    }
+    let unchanged = (0..<storage.count).map { storage[$0] } == expected
+    XCTAssertTrue(!issued && unchanged)
+  }
+
+  func testCertificateIssuanceAcceptsInputEndingExactlyWhereOutputStarts() {
+    let issuer = cdi(3)
+    let subject = publicKey(cdi(9))
+    let storage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: 32 + diceLayerCertificateBytes, alignment: 1)
+    defer { storage.deallocate() }
+    storage.initializeMemory(as: UInt8.self, repeating: 0)
+    for index in 0..<32 { storage[index] = issuer[index] }
+    let issuerBytes = UnsafeRawBufferPointer(rebasing: storage[0..<32])
+    let output = UnsafeMutableRawBufferPointer(
+      rebasing: storage[32..<(32 + diceLayerCertificateBytes)])
+    let issued = subject.withUnsafeBytes { subject in
+      issueDiceLayerCertificate(
+        issuerCDI: issuerBytes, layer: 0, first: 0, count: 2,
+        measurements: diceMeasurements(), subjectPublicKey: subject, into: output)
+    }
+    XCTAssertTrue(issued)
+  }
+
+  func testEvidenceIssuanceRefusesOverlappingSecretAndOutputBeforeWriting() throws {
+    let device = standardDevice()
+    let chain = device.certificates()
+    let evidenceBytes = try XCTUnwrap(diceEvidenceByteCount(layers: 2))
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16 + evidenceBytes, alignment: 1)
+    defer { storage.deallocate() }
+    storage.initializeMemory(as: UInt8.self, repeating: 0)
+    let leaf = device.cdis[2]
+    for index in 0..<32 { storage[index] = leaf[index] }
+    let expected = (0..<storage.count).map { storage[$0] }
+    let leafBytes = UnsafeRawBufferPointer(rebasing: storage[0..<32])
+    let output = UnsafeMutableRawBufferPointer(rebasing: storage[16..<(16 + evidenceBytes)])
+    let written = chain.withUnsafeBytes { chain in
+      transcript.withUnsafeBytes { transcript in
+        writeDiceEvidence(cdi: leafBytes, certificates: chain, transcript: transcript, into: output)
+      }
+    }
+    let unchanged = (0..<storage.count).map { storage[$0] } == expected
+    XCTAssertTrue(written == nil && unchanged)
+  }
+
+  func testEvidenceIssuanceRefusesOverlappingCertificateInputAndOutputBeforeWriting() throws {
+    let device = standardDevice()
+    let chain = device.certificates()
+    let evidenceBytes = try XCTUnwrap(diceEvidenceByteCount(layers: 2))
+    let storage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: 16 + chain.count + evidenceBytes, alignment: 1)
+    defer { storage.deallocate() }
+    storage.initializeMemory(as: UInt8.self, repeating: 0)
+    for index in 0..<chain.count { storage[index] = chain[index] }
+    let expected = (0..<storage.count).map { storage[$0] }
+    let chainBytes = UnsafeRawBufferPointer(rebasing: storage[0..<chain.count])
+    let output = UnsafeMutableRawBufferPointer(
+      rebasing: storage[16..<(16 + evidenceBytes)])
+    let written = device.cdis[2].withUnsafeBytes { leaf in
+      transcript.withUnsafeBytes { transcript in
+        writeDiceEvidence(cdi: leaf, certificates: chainBytes, transcript: transcript, into: output)
+      }
+    }
+    let unchanged = (0..<storage.count).map { storage[$0] } == expected
+    XCTAssertTrue(written == nil && unchanged)
+  }
+
   func testStatementWithDiceEvidenceVerifiesEndToEndAndBindsTheIdentityKey() throws {
     let device = standardDevice()
     let nonce: [UInt8] = (0..<attestationNonceMinimumBytes).map { UInt8(3 &+ $0) }

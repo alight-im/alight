@@ -29,6 +29,18 @@
 public let diceLayerCertificateBytes = 97
 public let diceMaximumLayers = 5
 
+/// Whether one evidence input remains disjoint from the whole output the
+/// operation may write. Secret inputs are checked even when the present
+/// construction reads them before the first output byte: the operation's
+/// contract is independent of that pass order.
+private func diceInputDisjoint(
+  _ input: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  memoryRegionsDisjoint(
+    input.baseAddress, input.count,
+    UnsafeRawPointer(output.baseAddress), output.count)
+}
+
 /// Bytes of evidence holding `layers` certificates, or nil when the count is
 /// not one a chain can have.
 public func diceEvidenceByteCount(layers: Int) -> Int? {
@@ -144,7 +156,8 @@ private func withLayerKey<Result>(
 public func diceLayerPublicKey(
   cdi: UnsafeRawBufferPointer, into publicKey: UnsafeMutableRawBufferPointer
 ) -> Bool {
-  withLayerKey(cdi: cdi) { $0.copyPublicKey(into: publicKey) } ?? false
+  guard diceInputDisjoint(cdi, into: publicKey) else { return false }
+  return withLayerKey(cdi: cdi) { $0.copyPublicKey(into: publicKey) } ?? false
 }
 
 /// As the layer holding `issuerCDI`, certify the next layer: bind
@@ -160,7 +173,9 @@ public func issueDiceLayerCertificate(
   into certificate: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard layer >= 0, layer < diceMaximumLayers, first >= 0, count >= 1, count <= 5 - first,
-    subjectPublicKey.count == 32, certificate.count == diceLayerCertificateBytes
+    subjectPublicKey.count == 32, certificate.count == diceLayerCertificateBytes,
+    diceInputDisjoint(issuerCDI, into: certificate),
+    diceInputDisjoint(subjectPublicKey, into: certificate)
   else { return false }
   var message = InlineArray<256, UInt8>(repeating: 0)
   let messageBytes = layerMessage(
@@ -187,7 +202,10 @@ public func writeDiceEvidence(
 ) -> Int? {
   guard certificates.count % diceLayerCertificateBytes == 0,
     let total = diceEvidenceByteCount(layers: certificates.count / diceLayerCertificateBytes),
-    evidence.count >= total
+    evidence.count >= total,
+    diceInputDisjoint(cdi, into: evidence),
+    diceInputDisjoint(certificates, into: evidence),
+    diceInputDisjoint(transcript, into: evidence)
   else { return nil }
   var message = InlineArray<256, UInt8>(repeating: 0)
   let messageBytes = quoteMessage(transcript: transcript, into: &message)

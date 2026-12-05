@@ -1,30 +1,31 @@
 // Pin control through SCMI. The protocol speaks in pins, groups and
-// functions; the PinControl family speaks in firmware states. The driver
-// environment resolves the state nodes firmware shows a consumer into the
-// platform's numeric pin, group and function identifiers, and this layer
-// applies those states with the family's pin-ownership rules.
+// functions; the PinControl family speaks in firmware states. Firmware's
+// device-tree states name those resources by string, and the platform layer
+// resolves the names through the resource descriptions the platform itself
+// reports before applying the states with the family's pin-ownership rules.
 
 import PlatformServices
 import TarwinDeviceKit
 
-/// One firmware pin-control state, already resolved to SCMI resource
-/// numbers. `pins` are individually named pins and `groups` groups whose
-/// member pins the state holds. `function` is the platform function selected
-/// for those pins and groups; nil leaves multiplexing alone. The one
-/// `configuration` applies to every pin and group of the state, as the
-/// generic pin-control binding describes it.
+/// One firmware pin-control state as the device tree describes it. `pins`
+/// are individually named pins and `groups` groups whose member pins the
+/// state holds; both are the platform's resource-name strings, not protocol
+/// numbers. `function` is the platform function selected for those pins and
+/// groups; nil leaves multiplexing alone. The one `configuration` applies to
+/// every pin and group of the state, as the generic pin-control binding
+/// describes it.
 public struct SCMIPinControlStateDescription: Equatable, Sendable {
   public let name: String
   /// The phandle consumers use for the state, when firmware gives one.
   public let firmwareHandle: UInt32?
-  public let pins: [Int]
-  public let groups: [Int]
-  public let function: Int?
+  public let pins: [String]
+  public let groups: [String]
+  public let function: String?
   public let configuration: PinConfiguration
 
   public init(
-    name: String, firmwareHandle: UInt32? = nil, pins: [Int] = [], groups: [Int] = [],
-    function: Int? = nil, configuration: PinConfiguration = PinConfiguration()
+    name: String, firmwareHandle: UInt32? = nil, pins: [String] = [], groups: [String] = [],
+    function: String? = nil, configuration: PinConfiguration = PinConfiguration()
   ) {
     self.name = name
     self.firmwareHandle = firmwareHandle
@@ -33,6 +34,16 @@ public struct SCMIPinControlStateDescription: Equatable, Sendable {
     self.function = function
     self.configuration = configuration
   }
+}
+
+/// A state after its resource names have been resolved against the platform.
+struct SCMIResolvedPinControlStateDescription: Equatable, Sendable {
+  let name: String
+  let firmwareHandle: UInt32?
+  let pins: [Int]
+  let groups: [Int]
+  let function: Int?
+  let configuration: PinConfiguration
 }
 
 /// The pin-control firmware description of one SCMI interface. State order

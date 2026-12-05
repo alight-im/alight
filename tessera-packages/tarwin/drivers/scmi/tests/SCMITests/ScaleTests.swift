@@ -50,11 +50,11 @@ final class ScaleTests: XCTestCase {
     let handles = (1...count).map { UInt32($0) }
     let states = [
       SCMIPinControlStateDescription(
-        name: "active", firmwareHandle: 0x1_0000, groups: [1], function: 0,
+        name: "active", firmwareHandle: 0x1_0000, groups: ["last-pin"], function: "signal",
         configuration: PinConfiguration(driveStrength: 1))
     ] + (0..<count).map {
       SCMIPinControlStateDescription(
-        name: "pin-state-\($0)", firmwareHandle: handles[$0], pins: [$0])
+        name: "pin-state-\($0)", firmwareHandle: handles[$0], pins: ["pin\($0)"])
     }
     let bench = Bench(pinScaleConfiguration(count))
     bench.environment.pinDescription = SCMIPinControlDescription(states: states)

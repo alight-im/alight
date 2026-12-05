@@ -336,77 +336,390 @@ func emitLines(_ name: String, _ values: [String]) {
     print("\(name)=\(values.joined(separator: " "))")
 }
 
+struct ManifestCallScan {
+    let blocks: [String]
+    let errors: [String]
+}
+
+enum ManifestAscii {
+    static let tab: UInt8 = 9
+    static let lineFeed: UInt8 = 10
+    static let carriageReturn: UInt8 = 13
+    static let space: UInt8 = 32
+    static let quote: UInt8 = 34
+    static let hash: UInt8 = 35
+    static let openParen: UInt8 = 40
+    static let closeParen: UInt8 = 41
+    static let star: UInt8 = 42
+    static let comma: UInt8 = 44
+    static let slash: UInt8 = 47
+    static let colon: UInt8 = 58
+    static let openBracket: UInt8 = 91
+    static let backslash: UInt8 = 92
+    static let closeBracket: UInt8 = 93
+    static let openBrace: UInt8 = 123
+    static let closeBrace: UInt8 = 125
+}
+
+// Lex just enough Swift to find manifest API calls without mistaking comment
+// or string-literal text for source structure. This matters to the release
+// boundary, not only to parser accuracy: a parenthesis inside a comment or a
+// multiline string can otherwise unbalance a `.package` call so completely
+// that the scan never records its remote dependency at all. Raw and ordinary
+// strings are recognised together with multiline strings, nested block
+// comments and string interpolation. Anything malformed is reported to the
+// caller, which fails release planning closed rather than guessing where the
+// call ends.
+struct SwiftManifestLexer {
+    let bytes: [UInt8]
+    var errors: [String] = []
+
+    var count: Int { bytes.count }
+
+    func isWhitespace(_ byte: UInt8) -> Bool {
+        byte == ManifestAscii.space || byte == ManifestAscii.tab ||
+            byte == ManifestAscii.lineFeed || byte == ManifestAscii.carriageReturn
+    }
+
+    mutating func skippedCommentEnd(at index: Int) -> Int? {
+        guard index + 1 < count,
+              bytes[index] == ManifestAscii.slash else { return nil }
+        if bytes[index + 1] == ManifestAscii.slash {
+            var cursor = index + 2
+            while cursor < count && bytes[cursor] != ManifestAscii.lineFeed {
+                cursor += 1
+            }
+            return cursor
+        }
+        guard bytes[index + 1] == ManifestAscii.star else { return nil }
+        var cursor = index + 2
+        var depth = 1
+        while cursor + 1 < count {
+            if bytes[cursor] == ManifestAscii.slash &&
+                bytes[cursor + 1] == ManifestAscii.star {
+                depth += 1
+                cursor += 2
+            } else if bytes[cursor] == ManifestAscii.star &&
+                bytes[cursor + 1] == ManifestAscii.slash {
+                depth -= 1
+                cursor += 2
+                if depth == 0 { return cursor }
+            } else {
+                cursor += 1
+            }
+        }
+        errors.append("an unterminated block comment")
+        return count
+    }
+
+    mutating func skippedTriviaEnd(at index: Int, limit: Int) -> Int {
+        var cursor = index
+        while cursor < limit {
+            if isWhitespace(bytes[cursor]) {
+                cursor += 1
+                continue
+            }
+            guard let end = skippedCommentEnd(at: cursor), end <= limit else {
+                break
+            }
+            cursor = end
+        }
+        return cursor
+    }
+
+    func stringStart(at index: Int)
+        -> (contentStart: Int, hashes: Int, multiline: Bool)? {
+        var cursor = index
+        var hashes = 0
+        while cursor < count && bytes[cursor] == ManifestAscii.hash {
+            hashes += 1
+            cursor += 1
+        }
+        guard cursor < count && bytes[cursor] == ManifestAscii.quote else {
+            return nil
+        }
+        if cursor + 2 < count &&
+            bytes[cursor + 1] == ManifestAscii.quote &&
+            bytes[cursor + 2] == ManifestAscii.quote {
+            return (cursor + 3, hashes, true)
+        }
+        return (cursor + 1, hashes, false)
+    }
+
+    func closingDelimiterHasCorrectHashes(quoteIndex: Int, hashes: Int) -> Bool {
+        var cursor = quoteIndex + 1
+        for _ in 0..<hashes {
+            guard cursor < count && bytes[cursor] == ManifestAscii.hash else {
+                return false
+            }
+            cursor += 1
+        }
+        return true
+    }
+
+    // Length of the backslash-and-hash prefix that introduces an escape or
+    // interpolation in this string. In a raw string a plain backslash is just
+    // contents; only one followed by the delimiter's hash count is significant.
+    func backslashPrefixLength(at index: Int, hashes: Int) -> Int? {
+        guard index < count && bytes[index] == ManifestAscii.backslash else {
+            return nil
+        }
+        if hashes == 0 { return 1 }
+        var cursor = index + 1
+        for _ in 0..<hashes {
+            guard cursor < count && bytes[cursor] == ManifestAscii.hash else {
+                return nil
+            }
+            cursor += 1
+        }
+        return cursor - index
+    }
+
+    mutating func balancedParenthesisEnd(openingAt index: Int) -> Int? {
+        var cursor = index
+        var depth = 0
+        while cursor < count {
+            if let end = skippedCommentEnd(at: cursor) {
+                cursor = end
+                continue
+            }
+            if stringStart(at: cursor) != nil {
+                guard let end = skipString(startingAt: cursor) else { return nil }
+                cursor = end
+                continue
+            }
+            if bytes[cursor] == ManifestAscii.openParen {
+                depth += 1
+            } else if bytes[cursor] == ManifestAscii.closeParen {
+                depth -= 1
+                if depth == 0 { return cursor + 1 }
+                if depth < 0 {
+                    errors.append("a closing parenthesis without its opening parenthesis")
+                    return nil
+                }
+            }
+            cursor += 1
+        }
+        errors.append("an unterminated parenthesised expression")
+        return nil
+    }
+
+    mutating func skipString(startingAt index: Int) -> Int? {
+        guard let start = stringStart(at: index) else { return nil }
+        var cursor = start.contentStart
+        while cursor < count {
+            if !start.multiline &&
+                (bytes[cursor] == ManifestAscii.lineFeed ||
+                 bytes[cursor] == ManifestAscii.carriageReturn) {
+                errors.append("an unterminated string literal")
+                return nil
+            }
+            if let prefix = backslashPrefixLength(at: cursor, hashes: start.hashes),
+               cursor + prefix < count {
+                let escaped = bytes[cursor + prefix]
+                if escaped == ManifestAscii.openParen {
+                    guard let end = balancedParenthesisEnd(openingAt: cursor + prefix)
+                    else { return nil }
+                    cursor = end
+                    continue
+                }
+                cursor += prefix + 1
+                continue
+            }
+            if start.multiline {
+                if bytes[cursor] == ManifestAscii.quote,
+                   cursor + 2 < count,
+                   bytes[cursor + 1] == ManifestAscii.quote,
+                   bytes[cursor + 2] == ManifestAscii.quote,
+                   closingDelimiterHasCorrectHashes(
+                       quoteIndex: cursor + 2, hashes: start.hashes) {
+                    return cursor + 3 + start.hashes
+                }
+            } else if bytes[cursor] == ManifestAscii.quote,
+                closingDelimiterHasCorrectHashes(
+                    quoteIndex: cursor, hashes: start.hashes) {
+                return cursor + 1 + start.hashes
+            }
+            cursor += 1
+        }
+        errors.append("an unterminated string literal")
+        return nil
+    }
+
+    mutating func scanBlocks(named needle: String) -> [Range<Int>] {
+        let needleBytes = Array(needle.utf8)
+        func needleMatches(at index: Int) -> Bool {
+            guard index + needleBytes.count <= count else { return false }
+            var offset = 0
+            while offset < needleBytes.count {
+                if bytes[index + offset] != needleBytes[offset] { return false }
+                offset += 1
+            }
+            return true
+        }
+        var ranges: [Range<Int>] = []
+        var cursor = 0
+        while cursor < count {
+            if let end = skippedCommentEnd(at: cursor) {
+                cursor = end
+                continue
+            }
+            if stringStart(at: cursor) != nil {
+                guard let end = skipString(startingAt: cursor) else { break }
+                cursor = end
+                continue
+            }
+            if needleMatches(at: cursor) {
+                let open = skippedTriviaEnd(
+                    at: cursor + needleBytes.count, limit: count)
+                if open < count && bytes[open] == ManifestAscii.openParen {
+                    guard let end = balancedParenthesisEnd(openingAt: open)
+                    else { break }
+                    ranges.append(open..<end)
+                    cursor = end
+                    continue
+                }
+            }
+            cursor += 1
+        }
+        return ranges
+    }
+}
+
+func scanCallBlocks(named needle: String, in manifest: String) -> ManifestCallScan {
+    var lexer = SwiftManifestLexer(bytes: Array(manifest.utf8))
+    let ranges = lexer.scanBlocks(named: needle)
+    let blocks = ranges.map { range in
+        String(decoding: lexer.bytes[range], as: UTF8.self)
+    }
+    return ManifestCallScan(blocks: blocks, errors: lexer.errors)
+}
+
+// Read the direct labelled arguments of one call block. The scan is lexical
+// for the same reason the call-boundary scan is: a `path:` token inside a
+// comment, an interpolation or a raw/multiline string is not an argument
+// label, and treating it as one can disguise a remote dependency as a static
+// local one. Only commas at the call's own nesting level separate arguments.
+func callArguments(in block: String) -> [String: String]? {
+    var lexer = SwiftManifestLexer(bytes: Array(block.utf8))
+    let bytes = lexer.bytes
+    guard bytes.count >= 2,
+          bytes.first == ManifestAscii.openParen,
+          bytes.last == ManifestAscii.closeParen else { return nil }
+
+    var segments: [Range<Int>] = []
+    var segmentStart = 1
+    var cursor = 1
+    let endLimit = bytes.count - 1
+    var depth = 0
+    while cursor < endLimit {
+        if let end = lexer.skippedCommentEnd(at: cursor) {
+            cursor = end
+            continue
+        }
+        if lexer.stringStart(at: cursor) != nil {
+            guard let end = lexer.skipString(startingAt: cursor) else { return nil }
+            cursor = end
+            continue
+        }
+        let byte = bytes[cursor]
+        if byte == ManifestAscii.openParen ||
+            byte == ManifestAscii.openBracket ||
+            byte == ManifestAscii.openBrace {
+            depth += 1
+        } else if byte == ManifestAscii.closeParen ||
+            byte == ManifestAscii.closeBracket ||
+            byte == ManifestAscii.closeBrace {
+            depth -= 1
+            if depth < 0 { return nil }
+        } else if byte == ManifestAscii.comma && depth == 0 {
+            segments.append(segmentStart..<cursor)
+            segmentStart = cursor + 1
+        }
+        cursor += 1
+    }
+    if depth != 0 { return nil }
+    segments.append(segmentStart..<endLimit)
+
+    func whitespaceTrimmedUpperBound(_ range: Range<Int>) -> Int {
+        var upper = range.upperBound
+        while upper > range.lowerBound && lexer.isWhitespace(bytes[upper - 1]) {
+            upper -= 1
+        }
+        return upper
+    }
+    func identifierStart(_ byte: UInt8) -> Bool {
+        (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+    }
+    func identifierContinue(_ byte: UInt8) -> Bool {
+        identifierStart(byte) || (byte >= 48 && byte <= 57)
+    }
+
+    var arguments: [String: String] = [:]
+    for segment in segments {
+        let upper = whitespaceTrimmedUpperBound(segment)
+        var lower = lexer.skippedTriviaEnd(at: segment.lowerBound, limit: upper)
+        guard lower < upper, identifierStart(bytes[lower]) else { continue }
+        var labelEnd = lower + 1
+        while labelEnd < upper && identifierContinue(bytes[labelEnd]) {
+            labelEnd += 1
+        }
+        let label = String(decoding: bytes[lower..<labelEnd], as: UTF8.self)
+        lower = labelEnd
+        while lower < upper && lexer.isWhitespace(bytes[lower]) { lower += 1 }
+        guard lower < upper, bytes[lower] == ManifestAscii.colon else { continue }
+        lower += 1
+        while lower < upper && lexer.isWhitespace(bytes[lower]) { lower += 1 }
+        guard lower < upper else { return nil }
+        if arguments[label] != nil { return nil }
+        arguments[label] = String(decoding: bytes[lower..<upper], as: UTF8.self)
+    }
+    return arguments
+}
+
+// Accept exactly one ordinary single-line string literal as a static value.
+// Raw strings, multiline strings, interpolation and concatenation are all
+// refused as dynamic input: even when some of them are constant in isolation,
+// the release boundary deliberately keeps the static grammar narrow rather
+// than reimplementing SwiftPM's evaluator.
+func staticStringLiteral(_ expression: String) -> String? {
+    var lexer = SwiftManifestLexer(bytes: Array(expression.utf8))
+    let bytes = lexer.bytes
+    let start = lexer.skippedTriviaEnd(at: 0, limit: bytes.count)
+    guard let literal = lexer.stringStart(at: start),
+          !literal.multiline, literal.hashes == 0 else { return nil }
+    var cursor = literal.contentStart
+    while cursor < bytes.count {
+        if bytes[cursor] == ManifestAscii.backslash {
+            // Interpolation and escaped spelling both make this something
+            // other than one plainly inspectable literal for this boundary.
+            return nil
+        }
+        if bytes[cursor] == ManifestAscii.lineFeed ||
+            bytes[cursor] == ManifestAscii.carriageReturn {
+            return nil
+        }
+        if bytes[cursor] == ManifestAscii.quote {
+            let end = lexer.skippedTriviaEnd(at: cursor + 1, limit: bytes.count)
+            guard end == bytes.count else { return nil }
+            return String(decoding: bytes[literal.contentStart..<cursor],
+                          as: UTF8.self)
+        }
+        cursor += 1
+    }
+    return nil
+}
+
 // Extract the parenthesised body of each call to one manifest API. Manifests
 // nest arrays and product references inside those calls, so a regex that
 // stops at the first closing parenthesis cannot reliably find a target's
-// custom path or a dependency's location. String contents do not count toward
-// the nesting: interpolation in a manifest string is data to this static
-// scan, not a checkout path.
+// custom path or a dependency's location.
 func callBlocks(named needle: String, in manifest: String) -> [String] {
-    var blocks: [String] = []
-    var searchStart = manifest.startIndex
-    while let needleRange = manifest.range(
-        of: needle, range: searchStart..<manifest.endIndex) {
-        var index = needleRange.upperBound
-        while index < manifest.endIndex && manifest[index].isWhitespace {
-            index = manifest.index(after: index)
-        }
-        guard index < manifest.endIndex && manifest[index] == "(" else {
-            searchStart = needleRange.upperBound
-            continue
-        }
-        let blockStart = index
-        var depth = 0
-        var inString = false
-        var escaped = false
-        var blockEnd: String.Index?
-        while index < manifest.endIndex {
-            let character = manifest[index]
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if character == "\\" {
-                    escaped = true
-                } else if character == "\"" {
-                    inString = false
-                }
-            } else if character == "\"" {
-                inString = true
-            } else if character == "(" {
-                depth += 1
-            } else if character == ")" {
-                depth -= 1
-                if depth == 0 {
-                    blockEnd = index
-                    break
-                }
-            }
-            index = manifest.index(after: index)
-        }
-        guard let end = blockEnd else { break }
-        blocks.append(String(manifest[blockStart...end]))
-        searchStart = manifest.index(after: end)
-    }
-    return blocks
-}
-
-// Extract a path argument only when the argument is exactly one ordinary
-// string literal. A regex that accepts the first literal without checking
-// where it ends mistakes `path: "mirrored" + "/../private"` for the static
-// mirrored prefix even though SwiftPM evaluates the concatenated path when
-// it runs the manifest. The closing comma or parenthesis is part of the
-// match, so every computed expression falls back to the caller's dynamic-
-// path refusal instead of being partially interpreted.
-func staticPathArgument(in block: String) -> String? {
-    groups("path\\s*:\\s*\"([^\"]+)\"\\s*[,)]", in: block).first
+    scanCallBlocks(named: needle, in: manifest).blocks
 }
 
 func testTargetBlocks(in manifest: String) -> [String] {
     callBlocks(named: ".testTarget", in: manifest)
-}
-
-func packageDependencyBlocks(in manifest: String) -> [String] {
-    callBlocks(named: ".package", in: manifest)
 }
 
 // The test identifiers a release-validation filter may name: whole test
@@ -477,10 +790,17 @@ for (package, manifest) in manifests {
     var packageDeps: Set<String> = []
     var missing: Set<String> = []
     var nonExportable: Set<String> = []
-    for block in packageDependencyBlocks(in: manifest) {
-        let declaresLocalPath = !groups("path\\s*:", in: block).isEmpty
-        if declaresLocalPath {
-            if let relative = staticPathArgument(in: block) {
+    var scanErrors: [String] = []
+    let packageScan = scanCallBlocks(named: ".package", in: manifest)
+    scanErrors.append(contentsOf: packageScan.errors)
+    for block in packageScan.blocks {
+        guard let arguments = callArguments(in: block) else {
+            nonExportable.insert(
+                "a dependency call whose arguments are not statically scannable")
+            continue
+        }
+        if let pathExpression = arguments["path"] {
+            if let relative = staticStringLiteral(pathExpression) {
                 if relative.contains("\\") {
                     nonExportable.insert(
                         "dynamic local dependency path \(relative)")
@@ -499,8 +819,14 @@ for (package, manifest) in manifests {
                 nonExportable.insert("a dynamic local dependency path")
             }
         } else {
-            let identity = groups("(?:url|id)\\s*:\\s*\"([^\"]+)\"", in: block).first
-                ?? "an external dependency with no literal identity"
+            var identity = "an external dependency with no static literal identity"
+            for key in ["url", "id"] {
+                if let expression = arguments[key],
+                   let literal = staticStringLiteral(expression) {
+                    identity = literal
+                    break
+                }
+            }
             nonExportable.insert(identity)
         }
     }
@@ -509,11 +835,20 @@ for (package, manifest) in manifests {
     // when the build runs; a computed or package-escaping binary path cannot
     // be exported or mirror-checked statically. A literal binary-target path
     // inside its own package is already part of that package's exported tree.
-    for block in callBlocks(named: ".binaryTarget", in: manifest) {
-        if let url = groups("url\\s*:\\s*\"([^\"]+)\"", in: block).first {
+    let binaryScan = scanCallBlocks(named: ".binaryTarget", in: manifest)
+    scanErrors.append(contentsOf: binaryScan.errors)
+    for block in binaryScan.blocks {
+        guard let arguments = callArguments(in: block) else {
+            nonExportable.insert(
+                "a binary target call whose arguments are not statically scannable")
+            continue
+        }
+        if let urlExpression = arguments["url"] {
+            let url = staticStringLiteral(urlExpression)
+                ?? "with a dynamic location"
             nonExportable.insert("remote binary target \(url)")
-        } else if !groups("path\\s*:", in: block).isEmpty {
-            if let relative = staticPathArgument(in: block),
+        } else if let pathExpression = arguments["path"] {
+            if let relative = staticStringLiteral(pathExpression),
                !relative.contains("\\") {
                 let resolved = resolvePath(package, relative)
                 if relative.hasPrefix("/") ||
@@ -533,19 +868,27 @@ for (package, manifest) in manifests {
     // paths or linker inputs the static export cannot enumerate. A release
     // closure must be source-contained and statically inspectable, so these
     // inputs fail planning before any builder starts.
-    if !callBlocks(named: ".systemLibrary", in: manifest).isEmpty ||
+    let systemScan = scanCallBlocks(named: ".systemLibrary", in: manifest)
+    scanErrors.append(contentsOf: systemScan.errors)
+    if !systemScan.blocks.isEmpty ||
         !groups("pkgConfig\\s*:", in: manifest).isEmpty {
         nonExportable.insert("a system-library or pkg-config build input")
     }
     // Unsafe flags need the explicit input-free vetting above: every other
     // flag can inject a search path, library, linker object or toolchain
     // detail the tagged export does not carry.
-    for block in callBlocks(named: ".unsafeFlags", in: manifest) {
+    let unsafeScan = scanCallBlocks(named: ".unsafeFlags", in: manifest)
+    scanErrors.append(contentsOf: unsafeScan.errors)
+    for block in unsafeScan.blocks {
         let flags = groups("\"([^\"]*)\"", in: block)
         if flags.isEmpty ||
             flags.contains(where: { !inputFreeUnsafeBuildFlags.contains($0) }) {
             nonExportable.insert("unvetted unsafe build flags")
         }
+    }
+    if !scanErrors.isEmpty {
+        nonExportable.insert(
+            "a manifest whose lexical structure is not statically scannable")
     }
     deps[package] = packageDeps
     unresolvedDeps[package] = missing

@@ -54,4 +54,3 @@ is written from the binding and nothing holds it to real hardware.
 - A conformer of `PinctrlSingleEnvironment`, and the manager code that
   maps a device's `pinctrl-N` properties onto states: the driver runtime
   does not exist yet.
-- Pin control through SCMI.

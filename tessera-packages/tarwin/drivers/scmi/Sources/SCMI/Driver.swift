@@ -20,8 +20,9 @@ public protocol SCMIEnvironment: Sendable {
   /// The longest firmware says the platform takes to answer, when it says.
   func responseMicroseconds(_ slot: DeviceSlotHandle) -> UInt32?
   /// The pin-control states firmware describes below the interface, with
-  /// their pins, groups and function already resolved to SCMI numbers. This
-  /// is asked for only when the platform implements the pin-control protocol.
+  /// their pins, groups and function named as the platform names those
+  /// resources. This is asked for only when the platform implements the
+  /// pin-control protocol.
   func pinControlDescription(
     _ slot: DeviceSlotHandle
   ) -> Result<SCMIPinControlDescription, DriverError>

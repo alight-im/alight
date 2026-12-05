@@ -104,7 +104,8 @@ already been converted into that same coordinate system (for example a scanout
 view below the window origin), pass it as `location`; otherwise the event's
 `locationInWindow` is used. Call `setFocused(false)` on resign-key,
 view removal, or disconnect *before* closing the channel. It emits all-released
-keyboard, pointer, and tablet reports and clears local held state. Translation
+keyboard, pointer, tablet, and consumer-control reports and clears local held
+state. Translation
 while unfocused is ignored. The translator does not consume or install a global
 event monitor. Forward received LED frames to `translator.receive` on the main
 actor (copy the borrowed frame before a queue hop), and handle `onLEDs` to reflect
@@ -113,7 +114,8 @@ caps-lock (bit 1); this package does not modify global macOS keyboard LEDs.
 On the driver side retain `MacHIDDriver(channel:ring:)`. It installs the receive
 callback. One receive producer and one input-service consumer own the SPSC ring.
 Descriptors correspond to device IDs 1 keyboard, 2 relative pointer, 3 tablet,
-4 gestures; no report IDs are prepended. Deliver LED output via `setLEDs`.
+4 gestures, and 6 consumer control; no report IDs are prepended. Deliver LED
+output via `setLEDs`.
 
 ## Frame wire format, version 1
 
@@ -148,6 +150,7 @@ pong echoes the ping's sequence and timestamp. The host should ping input every
 | 3 tablet | 13 bytes: flags u8, X u16, Y u16, pressure u16, tilt X i16, tilt Y i16, twist u16 |
 | 4 gesture | 17 bytes: type u8, delta X i32, delta Y i32, phase u32, momentum phase u32 |
 | 5 LEDs | 1 byte: standard boot-keyboard LED bitmap (Num/Caps/Scroll/Compose/Kana bits 0–4) |
+| 6 consumer | 2 bytes: little-endian bitmap of the 15 consumer controls below; bit 15 zero |
 
 Keyboard modifier bits 0–7 mean left Control/Shift/Alt/GUI, right
 Control/Shift/Alt/GUI (usages E0–E7). Six-key overflow emits ErrorRollOver (1)
@@ -176,6 +179,16 @@ Gesture types: 1 magnify, 2 rotate, 3 swipe, 4 smartMagnify, 5 force pressure.
 Deltas are signed
 16.16 (magnification factor delta, rotation degrees, or swipe X/Y respectively).
 SmartMagnify has no delta semantics. Phase fields contain NSEvent phase bits.
+System-defined subtype-8 special keys are consumer controls. `data1` carries
+the NX special key in its high half-word and the key state in the high byte of
+its low half-word; state `0x0a` is down. The report bitmap order is power,
+display brightness increment/decrement, keyboard illumination
+increment/decrement/toggle, mute, volume increment/decrement, play-or-pause,
+next/previous track, fast-forward, rewind and eject. Their HID Consumer-page
+usages are, in the same order, `0x30`, `0x6f`, `0x70`, `0x79`, `0x7a`,
+`0x35`, `0xe2`, `0xe9`, `0xea`, `0xcd`, `0xb5`, `0xb6`, `0xb3`, `0xb4` and
+`0xb8`; the report descriptor exposes those one-bit usages in that order.
+Repeated events that do not change a control's pressed state emit no report.
 Type 5 reinterprets the fields for Force Touch trackpad pressure gestures:
 delta X is the pressure magnitude in signed 16.16 (1.0 at a full stage-1 press),
 delta Y is the fractional stage transition in signed 16.16 (positive while
