@@ -117,7 +117,7 @@ private struct PinTreeReader {
       guard bytes.count < 255 else { throw .tooLarge }
       bytes.append(byte)
     }
-    guard let name = String(bytes: bytes, encoding: .utf8) else {
+    guard let name = String(validating: bytes, as: UTF8.self) else {
       throw .malformed(at: stringsStart + Int(offset))
     }
     return name
@@ -131,7 +131,7 @@ private func pinTreeStringList(
   var strings: [String] = []
   var start = 0
   for index in value.indices where value[index] == 0 {
-    guard index > start, let string = String(bytes: value[start..<index], encoding: .utf8) else {
+    guard index > start, let string = String(validating: value[start..<index], as: UTF8.self) else {
       return .failure(.badState(state, property))
     }
     strings.append(string)
@@ -205,7 +205,7 @@ public func scmiPinControlDescription(
   func parseState(_ nameBytes: [UInt8]) throws(SCMIPinControlTreeRefusal)
     -> SCMIPinControlStateDescription?
   {
-    guard let name = String(bytes: nameBytes, encoding: .utf8) else {
+    guard let name = String(validating: nameBytes, as: UTF8.self) else {
       throw .badState(String(decoding: nameBytes, as: UTF8.self), "name")
     }
     var properties: [String: [UInt8]] = [:]

@@ -1535,7 +1535,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// process termination as `.jobKilled`. If exit, a direct kill, a crash or
   /// jetsam won first, the task space refuses this claimant and its existing
   /// attribution remains authoritative.
-  // Invariant: `tasks` is the kernel's pinned task space.
+  // Invariant: `tasks` is the kernel's pinned task space and `machine.cpuSlot`
+  // is the current CPU's epoch-reader slot.
   @_semantics("tarwin.context.any")
   @discardableResult
   mutating func terminateForTerminalStanding<M: CallMachine>(
@@ -1543,15 +1544,24 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
   ) -> Bool {
     guard application.current.gate == .terminate else { return false }
-    gate.lock()
-    guard isLive(token) else { gate.unlock(); return false }
-    let address = unsafe records[token.slot].process
-    gate.unlock()
-    guard address != 0,
-      let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: address)
-    else { return false }
-    return unsafe tasks.pointee.terminate(
-      process, cause: TaskExit(.jobKilled, code: 0), machine: machine)
+    // The generation proof under `gate` ends when the gate is released, so
+    // the attribution attempt runs inside one object-space read epoch exactly
+    // like the jetsam edge: a concurrent exit can retire the fixed slot but
+    // cannot recycle it beneath this attempt, and `terminate` then loses the
+    // first-claimant race on the still-unrecycled slot rather than killing a
+    // later occupant (TA-020).
+    let space = unsafe tasks.pointee.space
+    return unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) { () -> Bool in
+      gate.lock()
+      guard isLive(token) else { gate.unlock(); return false }
+      let address = unsafe records[token.slot].process
+      gate.unlock()
+      guard address != 0,
+        let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: address)
+      else { return false }
+      return unsafe tasks.pointee.terminate(
+        process, cause: TaskExit(.jobKilled, code: 0), machine: machine)
+    }
   }
 
   /// Drain standing synchronizations, invoking `publish` for each application

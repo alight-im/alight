@@ -108,8 +108,10 @@ public final class HostedRemovableHotplug {
   /// or after every candidate failed to launch: those media still require a
   /// change or removal event rather than a second attach.
   public private(set) var mediumPresent = false
-  /// Exactly the launches whose `start` hook accepted ownership and whose
-  /// `stop` hook has not yet run, in start order.
+  /// Exactly the launches the supervisor still owns, in start order. A
+  /// launch leaves this list when its `stop` hook runs or when composition
+  /// reports that the server already reached its own synchronous terminal
+  /// withdrawal; neither path can be stopped again by a later medium event.
   public private(set) var activeLaunches: [HostedRemovableHotplugLaunch] = []
 
   public init(
@@ -169,6 +171,22 @@ public final class HostedRemovableHotplug {
     mediumPresent = false
     self.device = nil
     return stopped
+  }
+
+  /// Remove one launch after composition has already proved the server's
+  /// synchronous terminal withdrawal. This is module-internal because it
+  /// must never substitute for the public stop hook: a live worker or server
+  /// process still has to be stopped through that hook before the supervisor
+  /// may drop its ownership. The exact two-part launch identity prevents a
+  /// stale ordinal report from withdrawing a later incarnation.
+  @discardableResult
+  func withdrawAfterSynchronousStop(
+    incarnation: UInt64, ordinal: UInt64
+  ) -> HostedRemovableHotplugLaunch? {
+    guard let index = activeLaunches.firstIndex(where: {
+      $0.incarnation == incarnation && $0.ordinal == ordinal
+    }) else { return nil }
+    return activeLaunches.remove(at: index)
   }
 
   private func stopActive(

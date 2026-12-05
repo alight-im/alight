@@ -459,6 +459,52 @@ final class MachineInventoryTests: XCTestCase {
       [false, false, false, true])
   }
 
+  /// Enumeration keeps the exact capability offset, bus-state mask, version
+  /// and wake evidence the power endpoint needs, so control composition does
+  /// not rescan a capability list the device may later mutate.
+  func testInventoryPublishesValidatedPciPowerFacts() throws {
+    var sim = SimMachine()
+    sim.add(
+      SimFunction(device: 0x1043, classCode: 0x020000).power(d1: true, pme: 0x10).express(0),
+      bus: 0, device: 3)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciPowerFacts[pci(0, 3)],
+      PciPowerFacts(
+        capability: 0x40,
+        busSupported: DevicePowerState.d0.bit | DevicePowerState.d1.bit
+          | DevicePowerState.d3hot.bit,
+        version: 3, pmeSupport: 0x10))
+  }
+
+  /// A valid capability chain without PCI power management is exact evidence
+  /// too: the function supports D0 rather than being confused with malformed
+  /// power evidence.
+  func testInventoryPublishesAbsentPciPowerCapabilityExactly() throws {
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 2)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciPowerFacts[pci(0, 2)],
+      PciPowerFacts(
+        capability: 0, busSupported: DevicePowerState.d0.bit, version: 0, pmeSupport: 0))
+  }
+
+  /// A looping capability chain leaves the function enumerated but gives its
+  /// location no power facts: composition fails power access closed instead
+  /// of guessing register rules.
+  func testInventoryOmitsMalformedPciPowerFacts() throws {
+    var sim = SimMachine()
+    var function = SimFunction(device: 0x1040, classCode: 0x020000).power(d1: true, pme: 0x10)
+    function.words[0x40 / 4] = 0x0000_4001
+    sim.add(function, bus: 0, device: 4)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertNil(inventory.pciPowerFacts[pci(0, 4)])
+  }
+
   /// The probe keeps the exact function-level reset capability offsets it
   /// decoded; topology cannot yet prove the bus bit in a per-function probe.
   func testProbeCarriesFunctionResetCapabilityRoutes() {

@@ -125,13 +125,16 @@ public func epochStride(freePages: UInt64, watermarks: ReclaimWatermarks) -> UIn
 }
 
 /// The epoch counter in depth: a monotonically advancing clock the pressure
-/// thread owns. `advance` answers whether this pass runs an aging epoch and
-/// the count resets; the clock carries its phase so the stride changes with
-/// pressure without jitter — a machine hovering at a watermark boundary
-/// still ages at a steady rate rather than alternating halvings.
+/// thread owns. `phase` counts passes since the last aging epoch, so making
+/// pressure more urgent can open an epoch immediately while making it less
+/// urgent preserves the silence already accrued. Carrying elapsed passes
+/// rather than a countdown is what keeps a machine hovering at a watermark
+/// boundary steady: it neither delays critical aging behind a stale idle
+/// countdown nor doubles halvings when the boundary is crossed back.
 public struct AgingClock {
   public private(set) var phase: UInt8
   public private(set) var epoch: UInt64
+  private var started = false
 
   public init() {
     phase = 0
@@ -143,12 +146,15 @@ public struct AgingClock {
   /// arithmetic: a machine up for centuries does not wrap.
   public mutating func advance(freePages: UInt64, watermarks: ReclaimWatermarks) -> Bool {
     let stride = epochStride(freePages: freePages, watermarks: watermarks)
-    if phase == 0 {
-      phase = stride - 1
+    if !started {
+      started = true
       if epoch != UInt64.max { epoch += 1 }
       return true
     }
-    phase -= 1
-    return false
+    if phase != UInt8.max { phase += 1 }
+    guard phase >= stride else { return false }
+    phase = 0
+    if epoch != UInt64.max { epoch += 1 }
+    return true
   }
 }

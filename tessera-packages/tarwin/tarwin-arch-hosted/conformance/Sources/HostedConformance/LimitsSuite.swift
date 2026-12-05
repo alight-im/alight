@@ -938,6 +938,284 @@ func makePortPacketLimitCase() -> HostedCase {
   }
 }
 
+/// Run a body against one production process execution whose fixed handle
+/// backing has exactly `capacity` cells beneath a job policy `policyWidth`
+/// wide. The process owns one unused thread slot because launch backing is
+/// fixed even when the limit case never joins a thread. The object passed to
+/// the body is independent kernel object storage retained by its initial
+/// reference for the whole fixture; handle installation and process-exit
+/// drain therefore exercise the production closeable-handle accounting rather
+/// than object destruction.
+private func withHandleLimitProcess<R>(
+  capacity: Int, policyWidth: UInt32, salt: UInt8,
+  _ body: (inout ProcessExecution, borrowing JobTree, UnsafePointer<ObjectHeader>) -> R
+) -> R? {
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  let slots = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: 1)
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: capacity)
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 3)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  slots.initialize(repeating: ThreadSlot())
+  var cellsInitialized = false
+  var initializedHeaders = 0
+  defer {
+    if cellsInitialized { cells.deinitialize() }
+    cells.deallocate()
+    if let first = headers.baseAddress {
+      for index in 0..<initializedHeaders {
+        (first + index).deinitialize(count: 1)
+      }
+    }
+    headers.deallocate()
+    slots.deinitialize()
+    slots.deallocate()
+    members.deinitialize()
+    members.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+  }
+  guard let root = headers.baseAddress else { return nil }
+  let ids = KoidSource()
+  guard
+    let rootObject = ObjectHeader(
+      source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)
+  else { return nil }
+  root.initialize(to: rootObject)
+  initializedHeaders = 1
+  guard
+    let processObject = ObjectHeader(
+      source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process,
+      maximumRights: TarwinRights.genericMask),
+    let handleObject = ObjectHeader(
+      source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.port,
+      maximumRights: TarwinRights.genericMask)
+  else { return nil }
+  let processHeader = root + 1
+  processHeader.initialize(to: processObject)
+  initializedHeaders = 2
+  let objectHeader = root + 2
+  objectHeader.initialize(to: handleObject)
+  initializedHeaders = 3
+
+  let limits = JobLimits(
+    processes: 1, threadsPerProcess: 1, handlesPerProcess: policyWidth,
+    footprint: .max, cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2,
+    entitlements: .max, denials: 0, killOnClose: false)
+  guard
+    let tree = JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits)
+  else { return nil }
+  cellsInitialized = capacity <= Int(policyWidth)
+    && capacity <= Int(HandleLayout.maximumSlots)
+  guard
+    var process = ProcessExecution(
+      header: .init(processHeader), job: tree.root, tree: tree,
+      slots: slots, cells: cells, salt: salt)
+  else { return nil }
+  return body(&process, tree, UnsafePointer(objectHeader))
+}
+
+/// Fill one process's production handle table to the exact boundary with
+/// distinct closeable names, prove both edge names resolve before refusal,
+/// refuse one more installation without consuming a cell and then use the
+/// production process-exit cleanup path as the drain evidence. The same
+/// object backs every name deliberately: the last close must publish the
+/// object's one-to-zero handle transition exactly once.
+private func handleLimitBoundaryEvidence(
+  capacity: Int, policyWidth: UInt32, salt: UInt8, atFull: () -> Void = {}
+) -> (Bool, Bool, Bool) {
+  guard
+    let evidence = withHandleLimitProcess(
+      capacity: capacity, policyWidth: policyWidth, salt: salt
+    ) { process, tree, object in
+      var boundaryAccepted = false
+      var beyondRejected = false
+      var refusalLeftPopulation = false
+      var liveAtRefusal = 0
+      let admission = process.withHandles(tree: tree) { table in
+        var installed = 0
+        var firstName: UInt64 = 0
+        var lastName: UInt64 = 0
+        var installFailed = false
+        installLoop: while installed < capacity {
+          switch table.install(object, rights: TarwinRights.genericMask) {
+          case .installed(let name):
+            if installed == 0 { firstName = name }
+            lastName = name
+            installed += 1
+          case .invalidHandle, .accessDenied, .limit:
+            installFailed = true
+            break installLoop
+          }
+        }
+
+        var edgeNamesResolve = installed == capacity && firstName != lastName
+        if installed == capacity {
+          for name in [firstName, lastName] {
+            guard
+              case .found(let pin) = table.reader.pinWithinEpoch(
+                name, kind: TarwinKind.port, need: 0)
+            else {
+              edgeNamesResolve = false
+              continue
+            }
+            edgeNamesResolve = edgeNamesResolve && pin.header == object
+              && pin.rights == TarwinRights.genericMask
+            _ = pin.drop { _ in }
+          }
+        }
+        boundaryAccepted = !installFailed && installed == capacity
+          && table.count == capacity && table.freeCount == 0 && edgeNamesResolve
+        atFull()
+
+        let beyond = table.install(object, rights: TarwinRights.genericMask)
+        if case .limit = beyond { beyondRejected = true }
+        liveAtRefusal = table.count
+        refusalLeftPopulation = beyondRejected && liveAtRefusal == capacity
+          && table.freeCount == 0
+      }
+      if admission == nil { atFull() }
+
+      var invalidations = 0
+      var unexpectedRetire = false
+      var lastHandlePublishes = 0
+      var correctLastHandle = false
+      let exitAccepted = process.requestExit(TaskExit(.exited, code: 0), tree: tree) { _ in }
+      let cleanupBegan = process.beginCleanup(
+        invalidate: { _ in invalidations += 1 },
+        retire: { _ in unexpectedRetire = true },
+        lastHandle: { koid, kind in
+          lastHandlePublishes += 1
+          correctLastHandle = koid == object.pointee.koid && kind == TarwinKind.port
+        })
+      let tableEmpty = process.withHandlesWriter { table in
+        table.count == 0 && table.freeCount == capacity
+      }
+      let objectAccountsDrained = object.pointee.handleReferenceCount == 0
+      let memoryCommitted = process.commitCleanupMemory { true }
+      let finished = memoryCommitted
+        && process.finishCleanupAfterMemory(tree: tree, notify: { _ in })
+      let rejectionWhole = refusalLeftPopulation && exitAccepted && cleanupBegan
+        && invalidations == liveAtRefusal && tableEmpty && objectAccountsDrained
+        && lastHandlePublishes == 1 && correctLastHandle && !unexpectedRetire
+        && memoryCommitted && finished
+      return (boundaryAccepted, beyondRejected, rejectionWhole)
+    }
+  else {
+    atFull()
+    return (false, false, false)
+  }
+  return evidence
+}
+
+/// A process whose fixed backing is one cell wider than its job's handle
+/// width is not published at all: production process construction refuses it
+/// before the backing becomes a handle table.
+private func handleStorageBeyondPolicyRefused(policyWidth: UInt32) -> Bool {
+  withHandleLimitProcess(
+    capacity: Int(policyWidth) + 1, policyWidth: policyWidth, salt: 90
+  ) { _, _, _ in true } == nil
+}
+
+/// Both concurrent actors fill independent process tables together. The
+/// barrier is deliberately after exact boundary admission and before the
+/// beyond-boundary probe, so the two owners are simultaneously at width
+/// rather than merely overlapping somewhere in their setup or teardown.
+private func handleLimitConcurrentActor(
+  state: HostedLimitConcurrencyState, capacity: Int, policyWidth: UInt32, salt: UInt8
+) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  let evidence = handleLimitBoundaryEvidence(
+    capacity: capacity, policyWidth: policyWidth, salt: salt
+  ) {
+    state.finished.wrappingAdd(1, ordering: .releasing)
+    while state.finished.load(ordering: .acquiring) < 2 {}
+  }
+  return evidence.0 && evidence.1 && evidence.2
+}
+
+/// `limits.handles-default`: the 65,536-handle per-process default through
+/// production job-width resolution, process backing admission and handle-table
+/// installation. The exact boundary accepts distinct usable names, the
+/// 65,537th install and one-deeper backing are refused whole, process-exit
+/// cleanup drains every admitted handle with exact last-handle accounting,
+/// and two simultaneous process owners on separate virtual CPUs exercise the
+/// boundary without overcommit.
+func makeHandleDefaultLimitCase() -> HostedCase {
+  let resolvedWidth = JobLimits.handlesPerProcess(
+    requested: 0, ceiling: HandleLayout.maximumSlots)
+  return HostedCase(
+    key: "limits.handles-default", suite: HostedSuiteName.limits,
+    title: "process default handle maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+    let widthIsDefault = resolvedWidth == HandleLayout.defaultSlots
+
+    guard
+      let sequential = machine.run(cpu: 0, {
+        handleLimitBoundaryEvidence(
+          capacity: Int(HandleLayout.defaultSlots), policyWidth: resolvedWidth, salt: 53)
+      })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (fullBoundary, fullRefusal, rejectionWhole) = sequential
+    let boundaryAccepted = fullBoundary && widthIsDefault
+    let beyondRejected = fullRefusal && handleStorageBeyondPolicyRefused(
+      policyWidth: resolvedWidth)
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          handleLimitConcurrentActor(
+            state: state, capacity: Int(HandleLayout.defaultSlots),
+            policyWidth: resolvedWidth, salt: 61)
+        },
+        second: {
+          handleLimitConcurrentActor(
+            state: state, capacity: Int(HandleLayout.defaultSlots),
+            policyWidth: resolvedWidth, salt: 62)
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && concurrentCleanup && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\thandles-per-process")
+    rows.append("boundary-accepted\t65536")
+    rows.append("beyond-rejected\t65537")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\thandles-default\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 65536-handle process default held exactly for simultaneous owners",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
 private func timerLimitSample(_ monotonic: UInt64) -> SystemTime {
   SystemTime(
     monotonic: monotonic, boot: monotonic, utc: nil, threadCpu: nil, processCpu: nil)
