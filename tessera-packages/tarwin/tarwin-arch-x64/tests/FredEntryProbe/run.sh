@@ -1,8 +1,10 @@
 #!/bin/sh
-# Execute the real x64 FRED event-entry and ERETU user-return objects in QEMU.
-# The harness supplies only composition-owned machine state; the measured path
-# is a ring-3 SYSCALL delivered through FRED, dispatch validating its exact
-# architectural evidence, and ERETU restoring the user integer/vector state.
+# Execute the real x64 FRED event-entry and ERETU/ERETS return objects in QEMU.
+# The harness supplies only composition-owned machine state; the measured paths
+# are a ring-3 SYSCALL delivered through FRED, a nested kernel external
+# interrupt returned by ERETS, a user external interrupt returned by ERETU,
+# dispatch validating their exact architectural evidence, and restoration of
+# the user integer/vector state.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -58,4 +60,4 @@ if grep -Fq 'X64-FRED-ENTRY-FAIL' "$out/uart"; then
   exit 1
 fi
 
-echo "x64 FRED entry: user ERETU, syscall event evidence and integer/vector round trip passed ($accel)"
+echo "x64 FRED entry: syscall evidence, kernel ERETS/user ERETU external interrupts and integer/vector round trip passed ($accel)"

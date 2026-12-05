@@ -35,6 +35,10 @@ public struct UsbNetworkConfiguration: Equatable, Sendable {
   /// Most frame records of one kind (posted buffers, frames waiting for a
   /// lane) held at a time; the frame ring's entry count.
   public var frameBacklog = 256
+  /// Whether NCM datagrams the driver sends carry the 802.3 frame check.
+  /// A function with the CRC-mode control is asked to do the same in the
+  /// blocks it sends; one without it keeps its default of sending none.
+  public var frameChecks = false
   public init() {}
 
   /// How large the session's transfer region has to be.
@@ -170,7 +174,8 @@ public final class UsbNetworkDriver {
   private var outboxHead = 0
 
   private enum Purpose {
-    case languages, address, parameters, format, inputSize, datagramSize, multicastFilters, packetFilter
+    case languages, address, parameters, format, inputSize, datagramSize, frameCheckMode, multicastFilters,
+      packetFilter
   }
   private struct Control {
     let setup: UsbSetup
@@ -524,6 +529,15 @@ public final class UsbNetworkDriver {
     case .datagramSize:
       // A function that refuses keeps its own limit, which is no larger.
       guard ok || refused else { return broken("setting the frame size failed") }
+      frameCheckMode(&result)
+    case .frameCheckMode:
+      // Refusing to switch checks off leaves the function at the same
+      // default; refusing to switch them on means they are not in force.
+      if configuration.frameChecks {
+        guard ok else { return broken("the function refused frame checks") }
+      } else {
+        guard ok || refused else { return broken("setting the frame check mode failed") }
+      }
       select(&result)
     case .multicastFilters:
       guard ok || refused else { return broken("setting the multicast filters failed") }
@@ -586,7 +600,7 @@ public final class UsbNetworkDriver {
     transmitBytes = configuration.blockBytes
     let probe = NetworkBlockWriter(
       parameters: parameters, limit: transmitBytes, packetBytes: Int(function.bulkOut.maxPacketBytes),
-      format: blockFormat)
+      format: blockFormat, frameChecks: configuration.frameChecks)
     guard probe.fits(maximumFrame) else {
       return fail(.unsupported("the function's blocks cannot hold a whole frame"), &result)
     }
@@ -598,8 +612,23 @@ public final class UsbNetworkDriver {
           output: [UInt8(maximumFrame & 0xff), UInt8(maximumFrame >> 8)], inputLength: 0,
           purpose: .datagramSize))
     } else {
-      select(&result)
+      frameCheckMode(&result)
     }
+  }
+
+  /// Asks an NCM function for the frame-check mode the driver uses in its
+  /// own blocks. The control exists only when bit D4 says so; without it
+  /// the function's reset default is already not to append them.
+  private func frameCheckMode(_ result: inout UsbNetworkService) {
+    guard function.model == .networkControl,
+      function.capabilities & UsbNetworkFunction.canSetFrameCheckMode != 0
+    else { return select(&result) }
+    enqueue(
+      Control(
+        setup: UsbSetup(
+          requestType: 0x21, request: 0x8a, value: configuration.frameChecks ? 1 : 0,
+          index: UInt16(function.controlInterface)),
+        output: [], inputLength: 0, purpose: .frameCheckMode))
   }
 
   private func select(_ result: inout UsbNetworkService) {
@@ -779,8 +808,11 @@ public final class UsbNetworkDriver {
       case .ethernetControl:
         if count >= 14, count <= maximumFrame { frames = [0..<count] } else { statistics.receiveErrors += 1 }
       case .networkControl:
-        if let found = networkBlockFrames(bytes, maximumFrameBytes: maximumFrame, expectedFormat: blockFormat) {
-          frames = found
+        if let found = networkBlockFrameParts(
+          bytes, maximumFrameBytes: maximumFrame, expectedFormat: blockFormat)
+        {
+          frames = found.frames
+          statistics.receiveErrors += UInt64(found.frameCheckErrors)
         } else {
           statistics.receiveErrors += 1
         }
@@ -922,7 +954,8 @@ public final class UsbNetworkDriver {
         guard let parameters else { return }
         var writer = NetworkBlockWriter(
           parameters: parameters, limit: transmitBytes,
-          packetBytes: Int(function.bulkOut.maxPacketBytes), format: blockFormat)
+          packetBytes: Int(function.bulkOut.maxPacketBytes), format: blockFormat,
+          frameChecks: configuration.frameChecks)
         var frames: [NetFrame] = []
         while waitingHead < waiting.count {
           guard writer.fits(Int(waiting[waitingHead].bytes)) else {

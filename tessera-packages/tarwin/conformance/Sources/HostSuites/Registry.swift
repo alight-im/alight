@@ -1827,6 +1827,24 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/e2e/check-w0-boundaries.sh",
     relatedCases: ["boot.live-update", "boot.rollback"],
     additionalSuites: ["platform"], takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "boot.section6-chain", suite: "boot-update",
+    path: "conformance/e2e/check-section6-boot-chain.sh",
+    relatedCases: ["boot.rollback", "boot.recovery", "security.measured-firmware"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout],
+    takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "boot.section6-scenarios", suite: "boot-update",
+    path: "conformance/e2e/check-section6-scenarios.sh",
+    relatedCases: ["boot.ab-fallback", "boot.rollback", "boot.recovery"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout],
+    takesWorkDirectory: true),
+  HostSuiteEntry(
+    script: "boot.section6-probes", suite: "boot-update",
+    path: "conformance/e2e/check-section6-probes.sh",
+    relatedCases: ["boot.soft-reboot", "boot.recovery", "sched.heterogeneous-placement"],
+    additionalSuites: ["platform", "scheduling"], requirements: [.qemu, .timeout],
+    takesWorkDirectory: true),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

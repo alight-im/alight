@@ -5,12 +5,24 @@ import Synchronization
 // the first asks for a stop and signals the others (an inter-processor
 // interrupt the composition sends); each signalled processor enters `park`
 // from its interrupt with the registers it was interrupted with, and stays
-// there until the debugger leaves. While the machine is stopped the debugger
-// reads and writes each processor's registers in the board; a processor
-// takes its registers back from the board when it resumes.
+// there until the debugger leaves. A processor that does not answer the
+// interrupt within the composition's first budget — one running with
+// interrupts masked is the case a debugger exists for — is then interrupted
+// once non-maskably and given a second budget; a processor that answers
+// neither leaves no partly stopped machine: the stop is withdrawn whole.
+// While the machine is stopped the debugger reads and writes each
+// processor's registers in the board; a processor takes its registers back
+// from the board when it resumes.
 //
 // The composition owns the memory: one slot per processor, a state word and
-// the processor's register set in the debugger's byte order.
+// the processor's register set in the debugger's byte order. The state word
+// is zero while the processor is outside the stop, the stop's generation
+// while it is held, and the generation with the top bit set for the few
+// instructions between the processor's atomic entry and the end of its
+// register copy, so a reader never takes a half-written register set for a
+// held processor's and a second entry — the non-maskable signal landing
+// while the maskable one's entry is still copying — is refused instead of
+// counting the processor twice.
 /// How a processor left `DebugStopBoard.hold`.
 public enum DebugHold: UInt8, Sendable {
   /// No stop was in force; the processor was not held.
@@ -31,6 +43,11 @@ public struct DebugStopBoard: ~Copyable {
   public let cpus: UInt32
   public let registerBytes: UInt32
   private let slotBytes: Int
+  /// The state-word bit of a processor's first entry instructions: set with
+  /// the stop's generation while the interrupted registers are still being
+  /// copied onto the board, so the entering value is neither zero nor the
+  /// generation itself.
+  private static var entering: UInt64 { 1 << 63 }
 
   /// The memory a board for `cpus` processors needs, or nil for a machine
   /// or register set no debugger connection describes.
@@ -73,12 +90,19 @@ public struct DebugStopBoard: ~Copyable {
   /// Stops the machine from processor `cpu`, which keeps running the stub.
   /// `registers` is that processor's own register set, `signal` interrupts
   /// one other processor, and `wait` is one bounded step of waiting that
-  /// returns false when the composition will wait no longer. True when every
+  /// returns false when the composition will wait no longer. A processor
+  /// that has not answered when the first budget ends — one running with
+  /// its interrupts masked, the case a debugger exists for — is interrupted
+  /// once through `force`, the composition's non-maskable signal, and the
+  /// machine waits for it the second budget `forceWait` bounds. A
+  /// composition without a non-maskable signal passes no `force` and the
+  /// first budget is the whole wait, exactly as before. True when every
   /// other processor is held with its registers on the board. Otherwise the
   /// request is withdrawn, the processors that had stopped resume, and
   /// nothing is published: there is no partly stopped machine.
   public func stopAll(
-    from cpu: UInt32, registers: (UInt32) -> UInt8, signal: (UInt32) -> Void, wait: () -> Bool
+    from cpu: UInt32, registers: (UInt32) -> UInt8, signal: (UInt32) -> Void,
+    force: (UInt32) -> Void = { _ in }, wait: () -> Bool, forceWait: () -> Bool = { false }
   ) -> Bool {
     guard cpu < cpus else { return false }
     let before = generation.load(ordering: .acquiring)
@@ -100,13 +124,28 @@ public struct DebugStopBoard: ~Copyable {
       if other != cpu { signal(other) }
       other += 1
     }
-    var held = true
     while parked.load(ordering: .acquiring) != cpus - 1 {
-      if !wait() {
-        held = false
-        break
+      if !wait() { break }
+    }
+    if parked.load(ordering: .acquiring) != cpus - 1 {
+      // Escalate once: a processor that never took the interrupt — its
+      // state word untouched — is interrupted non-maskably. One already on
+      // its way in is left alone: forcing it would only make its entry
+      // race the signal. The wait covers the second budget whether or not
+      // any processor needed forcing, because an entry already in flight
+      // when the first budget ended is a slow answer, not a failure.
+      other = 0
+      while other < cpus {
+        if other != cpu, state(other).pointee.load(ordering: .acquiring) == 0 {
+          force(other)
+        }
+        other += 1
+      }
+      while parked.load(ordering: .acquiring) != cpus - 1 {
+        if !forceWait() { break }
       }
     }
+    var held = parked.load(ordering: .acquiring) == cpus - 1
     // A processor still leaving an earlier stop is counted but not held.
     other = 0
     while held, other < cpus {
@@ -152,9 +191,19 @@ public struct DebugStopBoard: ~Copyable {
   ) -> DebugHold {
     guard cpu < cpus else { return .notStopped }
     let stop = generation.load(ordering: .acquiring)
-    guard stop & 1 == 1, state(cpu).pointee.load(ordering: .acquiring) != stop else {
-      return .notStopped
-    }
+    guard stop & 1 == 1 else { return .notStopped }
+    // Enter once, atomically. A processor's state word is zero whenever it
+    // is outside every stop — each exit stores zero — so the first entrant
+    // takes the slot with one compare-and-exchange and everyone else
+    // leaves: a processor already held for this stop, one whose entry is
+    // still copying its registers, and above all the second of the two
+    // entries the maskable and the non-maskable signal can race to make.
+    // Without the single exchange the second entry would count the
+    // processor twice and overwrite the first entry's interrupted
+    // registers with the interruption's own.
+    guard state(cpu).pointee.compareExchange(
+      expected: 0, desired: stop | Self.entering, ordering: .sequentiallyConsistent
+    ).exchanged else { return .notStopped }
     var offset: UInt32 = 0
     while offset < registerBytes {
       register(cpu, offset).pointee = registers(offset)

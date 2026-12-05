@@ -20,6 +20,8 @@ import TarwinBoot
 func serialByte(_ byte: UInt64)
 @_silgen_name("probe_control")
 func controlRegister(_ which: UInt64) -> UInt64
+@_silgen_name("probe_enable_global_pages")
+func enableGlobalPages()
 @_silgen_name("probe_five_level")
 func fiveLevelRoutine(_ count: UnsafeMutablePointer<UInt64>) -> UnsafeRawPointer
 @_silgen_name("probe_kernel_address")
@@ -152,6 +154,11 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
   serial("X64-PROBE processors-held\r\n")
   line("X64-PROBE before-cr3=", controlRegister(0))
   line("X64-PROBE before-cr4=", controlRegister(1))
+  // Firmware may run with global paging on. Engage it here whether or not
+  // this firmware did, so the transfer cannot pass by leaving that state
+  // and its translations behind.
+  enableGlobalPages()
+  line("X64-PROBE forced-cr4=", controlRegister(1))
   guard let memory = enterIdentityMap(plan) else { fail("identity map") }
   line("X64-PROBE cr3=", controlRegister(0))
   line("X64-PROBE cr4=", controlRegister(1))

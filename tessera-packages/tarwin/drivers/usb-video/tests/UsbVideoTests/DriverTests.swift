@@ -42,6 +42,25 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(control(description, .exposureAutomatic)?.initial, 1)
     XCTAssertEqual(control(description, .privacyShutter)?.settable, false)
     XCTAssertEqual(control(description, .whiteBalanceAutomatic)?.maximum, 1)
+    XCTAssertEqual(
+      control(description, .scanningMode),
+      CameraControlDescription(
+        control: .scanningMode, minimum: 0, maximum: 1, step: 1, initial: 1, settable: true))
+    XCTAssertEqual(
+      control(description, .iris),
+      CameraControlDescription(
+        control: .iris, minimum: 100, maximum: 1100, step: 50, initial: 400, settable: true))
+    XCTAssertEqual(
+      control(description, .roll),
+      CameraControlDescription(
+        control: .roll, minimum: -1800, maximum: 1800, step: 10, initial: 0, settable: true))
+    XCTAssertEqual(
+      control(description, .digitalMultiplier),
+      CameraControlDescription(
+        control: .digitalMultiplier, minimum: 100, maximum: 800, step: 5, initial: 100,
+        settable: true))
+    XCTAssertEqual(control(description, .hueAutomatic)?.initial, 0)
+    XCTAssertEqual(control(description, .hueAutomatic)?.settable, true)
     // What the function does not list is not there.
     XCTAssertNil(control(description, .zoom))
     XCTAssertNil(control(description, .gain))
@@ -382,6 +401,28 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(reply?.value, 40)
     XCTAssertEqual(rig.camera.values[0x0203], 40)
     XCTAssertEqual(rig.driver.cameraState(0)?.controls[.contrast], 40)
+    // A signed control carries its sign both ways.
+    reply = try rig.ask { .setControl(.roll, -2000, tag: $0) }
+    XCTAssertEqual(reply?.value, -1800)
+    XCTAssertEqual(rig.camera.values[0x010f], -1800)
+    reply = try rig.ask { .setControl(.roll, -37, tag: $0) }
+    XCTAssertEqual(reply?.value, -40)
+    XCTAssertEqual(rig.camera.values[0x010f], -40)
+    XCTAssertEqual(rig.driver.cameraState(0)?.controls[.roll], -40)
+    // The scanning mode, iris and digital multiplier are the camera's own.
+    reply = try rig.ask { .setControl(.scanningMode, 0, tag: $0) }
+    XCTAssertEqual(reply?.status, .done)
+    XCTAssertEqual(rig.camera.values[0x0101], 0)
+    reply = try rig.ask { .setControl(.iris, 1000, tag: $0) }
+    XCTAssertEqual(reply?.status, .done)
+    XCTAssertEqual(rig.camera.values[0x0109], 1000)
+    reply = try rig.ask { .setControl(.digitalMultiplier, 400, tag: $0) }
+    XCTAssertEqual(reply?.value, 400)
+    XCTAssertEqual(rig.camera.values[0x020e], 400)
+    // An automatic mode is a flag: what is asked of it comes out 0 or 1.
+    reply = try rig.ask { .setControl(.hueAutomatic, 1, tag: $0) }
+    XCTAssertEqual(reply?.status, .done)
+    XCTAssertEqual(rig.camera.values[0x0210], 1)
     // What the camera only reports, or does not have.
     XCTAssertEqual(try rig.ask { .setControl(.privacyShutter, 1, tag: $0) }?.status, .unsupported)
     XCTAssertEqual(try rig.ask { .setControl(.zoom, 1, tag: $0) }?.status, .unsupported)

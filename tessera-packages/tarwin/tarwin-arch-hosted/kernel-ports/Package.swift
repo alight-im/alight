@@ -24,7 +24,11 @@ import PackageDescription
 //   the boot information block's seeded hardware entropy (section 5.2).
 // - `TarwinArchHostedDevice`: the hosted PCI Express hierarchy as
 //   tarwin-device's enumeration access, with the bus walk and function probe
-//   of section 19.1 running over it.
+//   of section 19.1 running over it, and the hosted IOMMU as tarwin-device's
+//   `DmaTranslation` unit (section 19.4 rule 1): kernel-chosen domains,
+//   blocked-then-activated requester bindings, exact-access page
+//   installation and the detach/invalidate quarantine sequence, with the
+//   machine's own DMA as the evidence of what was installed.
 // - `TarwinArchHostedSched`: the hosted machine boundary and machine counter
 //   as tarwin-sched's `SchedulerMachine` and `SchedulerCounterSource`
 //   (sections 11.3, 12.10 and 17.1).

@@ -16,6 +16,9 @@ name: Release
 # - the plan job refuses unknown packages, malformed tags and tags that
 #   conflict with another commit, so a bad invocation fails in seconds instead
 #   of after the whole build matrix has run;
+# - the plan first runs the release automation's fixture regression suite, so
+#   a validator that stopped refusing bad input cannot be used to publish a
+#   release merely because the workflow itself still parses;
 # - stored release notes are validated before the matrix starts; Tarwin
 #   releases cite the exact train section named by the tag instead of using
 #   generated notes that omit the release record;
@@ -105,6 +108,8 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
+      - name: Regression-test the release automation
+        run: bash .github/scripts/test_release_scripts.sh
       - id: info
         env:
           PKG: ${{ inputs.package }}

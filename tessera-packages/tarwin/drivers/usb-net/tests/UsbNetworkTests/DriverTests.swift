@@ -66,6 +66,7 @@ final class DriverTests: XCTestCase {
     // which frames to pass: directed, broadcast and every group.
     XCTAssertEqual(Int(rig.adapter.inputBytes), rig.driver.configuration.blockBytes)
     XCTAssertEqual(rig.adapter.packetFilter, 0b01110)
+    XCTAssertFalse(rig.adapter.frameChecks)
     XCTAssertEqual(rig.adapter.alternates[1], 1)
     rig.assertClean()
   }
@@ -146,6 +147,25 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(rig.driver.statistics.transmitErrors, 0)
     // Every frame's buffer came back exactly once.
     XCTAssertEqual(Set(rig.done.map(\.id)).count, 200)
+    rig.assertClean()
+  }
+
+  func testNetworkControlFrameChecksInBothDirections() throws {
+    var configuration = UsbNetworkConfiguration()
+    configuration.frameChecks = true
+    var options = SimulatedNetworkAdapter.Options()
+    // The frame-check control is independent of the datagram-size control.
+    options.capabilities = 0b1_0001
+    let rig = try readyRig(options, configuration: configuration)
+    XCTAssertTrue(rig.adapter.frameChecks)
+    // At and above the 802.3 minimum a frame comes through unchanged;
+    // the wire form's padding and check never reach either peer.
+    let frames = [60, 61, 300, 1514].enumerated().map { frame($1, seed: 700 + $0) }
+    try roundTrip(rig, frames)
+    XCTAssertEqual(rig.adapter.sent, frames)
+    for incomingFrame in frames { rig.adapter.receive(incomingFrame) }
+    XCTAssertEqual(try take(rig, frames.count), frames)
+    XCTAssertEqual(rig.driver.statistics.receiveErrors, 0)
     rig.assertClean()
   }
 

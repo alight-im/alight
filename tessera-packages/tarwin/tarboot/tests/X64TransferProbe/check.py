@@ -41,7 +41,9 @@ need(one("kernel-cr3") == one("cr3"), "the kernel was not entered on the map che
 need(one("cr3") != one("before-cr3"), "still on the map tarboot was started on")
 deep = one("before-cr4") & (1 << 12) != 0
 need(deep == five, "the probe did not start from the paging depth asked for")
+need(one("forced-cr4") & (1 << 7) != 0, "the probe did not engage global paging before the switch")
 need(one("kernel-cr4") & (1 << 12) == 0, "five-level paging is still on")
+need(one("kernel-cr4") & (1 << 7) == 0, "firmware global translations were not evicted")
 need({"firmware-exited", "processors-held", "entry-state-valid"} <= flags, "a step is missing")
 
 # What the machine itself says of each processor.

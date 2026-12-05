@@ -383,6 +383,87 @@ check "package missing from the checkout refused" 1 \
     bash -c "cd '$repro' && RELEASE_PATHS='absent/pkg' \
         bash '$scripts/verify_reproducible_build.sh' absent/pkg product"
 
+# Exercise the complete reproducibility proof without two real compilation
+# runs: this fake SwiftPM driver writes the product byte stream according to
+# the fixture mode. A host-detail-sensitive stream must fail the proof, which
+# is what keeps the verifier from passing merely because both builds shared
+# one runner's HOME, user name, locale and timezone.
+reprobin="$work/reprobin"
+mkdir -p "$reprobin"
+cat > "$reprobin/swift" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+show_path=0
+product=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --show-bin-path)
+            show_path=1
+            ;;
+        --product)
+            shift
+            product=${1:-}
+            ;;
+    esac
+    shift || break
+done
+
+if [ "$show_path" -eq 1 ]; then
+    printf '%s\n' "$PWD/.build/release"
+    exit 0
+fi
+
+[ -n "$product" ] || exit 2
+mkdir -p .build/release
+case "${FAKE_BINARY_MODE:-constant}" in
+    constant)
+        printf 'reproducible fixture binary\n'
+        ;;
+    home)
+        printf 'home=%s\n' "$HOME"
+        ;;
+    environment)
+        printf 'user=%s tz=%s locale=%s\n' \
+            "${USER:-}" "${TZ:-}" "${LC_ALL:-${LANG:-}}"
+        ;;
+    path)
+        printf 'path=%s\n' "$PWD"
+        ;;
+    *)
+        exit 2
+        ;;
+esac > ".build/release/$product"
+EOF
+chmod +x "$reprobin/swift"
+
+run_repro() {
+    mode=$1
+    output=$2
+    (cd "$repro" && PATH="$reprobin:$PATH" \
+        FAKE_BINARY_MODE="$mode" RELEASE_PATHS=some/pkg \
+        bash "$scripts/verify_reproducible_build.sh" \
+        some/pkg product "$output")
+}
+
+check "constant independent builds accepted" 0 \
+    run_repro constant "$work/repro-constant"
+expect_in "accepted proof says reproducible" "is reproducible"
+check "verified binary copied to its output" 0 \
+    test -f "$work/repro-constant"
+
+check "embedded home path rejected" 1 \
+    run_repro home "$work/repro-home"
+expect_in "home refusal names reproducibility" "not reproducible"
+
+check "host-environment embedding rejected" 1 \
+    run_repro environment "$work/repro-environment"
+expect_in "environment refusal names reproducibility" "not reproducible"
+
+check "checkout-path embedding rejected" 1 \
+    run_repro path "$work/repro-path"
+expect_in "path refusal names reproducibility" "not reproducible"
+
 echo "== detect_dirty.swift --release-info =="
 
 if command -v swift >/dev/null 2>&1; then
@@ -511,6 +592,7 @@ fi
 
 echo "== release.yml structural checks =="
 
+set +e
 python3 - "$scripts/../workflows/release.yml" <<'EOF'
 import subprocess
 import sys
@@ -558,6 +640,11 @@ for name, job in jobs.items():
 if workflow.get("permissions", {}).get("contents") != "write":
     failures.append("release publication needs explicit contents: write")
 
+plan_steps = jobs.get("plan", {}).get("steps", [])
+if not any("test_release_scripts.sh" in step.get("run", "")
+           for step in plan_steps):
+    failures.append("plan does not regression-test the release automation")
+
 on = workflow.get(True) or workflow.get("on", {})
 if "workflow_dispatch" not in on:
     failures.append("release.yml is not manually dispatched")
@@ -569,7 +656,9 @@ if failures:
 print(f"ok   release.yml: {len(jobs)} jobs carry timeouts, "
       "every embedded script parses and inputs pass through the environment")
 EOF
-if [ $? -eq 0 ]; then
+structural_status=$?
+set -e
+if [ "$structural_status" -eq 0 ]; then
     passes=$((passes + 1))
 else
     failures=$((failures + 1))

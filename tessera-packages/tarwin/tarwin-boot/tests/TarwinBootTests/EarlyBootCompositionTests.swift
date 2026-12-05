@@ -12,7 +12,7 @@ private struct CompositionFixture {
 }
 
 private func compositionFixture(
-  usableRegions: [PhysicalRegion]
+  usableRegions: [PhysicalRegion], extraRegions: [PhysicalRegion] = []
 ) -> CompositionFixture {
   var regions = [
     PhysicalRegion(base: 0x10000, length: 0x1000, kind: 8, attributes: 0),
@@ -24,6 +24,7 @@ private func compositionFixture(
     PhysicalRegion(base: 0x50000, length: 0x1000, kind: 1, attributes: 0),
   ]
   regions.append(contentsOf: usableRegions)
+  regions.append(contentsOf: extraRegions)
   regions.sort { $0.base < $1.base }
   var info = emptyBootInfo()
   info.year = 26
@@ -174,8 +175,8 @@ private func compositionGICC(mpidr: UInt64, uid: UInt32) -> [UInt8] {
   return record
 }
 
-private func compositionACPIMemory(records: [UInt8]? = nil) -> HostBytes {
-  var memory = HostBytes(count: 0x51000)
+private func compositionACPIMemory(records: [UInt8]? = nil, count: Int = 0x51000) -> HostBytes {
+  var memory = HostBytes(count: count)
   let records = records
     ?? (compositionLocalAPIC(uid: 11, id: 11) + compositionLocalAPIC(uid: 22, id: 22))
 
@@ -253,13 +254,14 @@ private func startupController(
 private func enteredController(
   _ inventory: [FirmwareProcessor], states: inout [UInt8],
   publication: inout [PublishedCPU],
+  transport: CPUStartupTransport = .x64InitSipiSipi,
   body: (CPUStartupController, UnsafeMutableBufferPointer<PublishedCPU>) -> Void
 ) {
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
       publication.withUnsafeMutableBufferPointer { output in
         guard var controller = CPUStartupController(
-          family: .x64, transport: .x64InitSipiSipi, processors: processors, states: state,
+          family: .x64, transport: transport, processors: processors, states: state,
           bootHardwareID: 11)
         else { return }
         let required = CPUStartupSecurityFeatureSet.required(for: .x64)
@@ -881,4 +883,187 @@ private func publishARMCompositionPopulation(
     publishARMCompositionPopulation(
       inventory: compositionDeviceTreeInventory(), composition: &composition)
       == .processorInventoryFamilyMismatch(admitted: .rv64, startup: .arm64))
+}
+
+private let compositionMailboxPage: UInt64 = 0x60000
+
+private func compositionWakeupRecord(mailbox: UInt64) -> [UInt8] {
+  var record = [UInt8(0x10), 24, 1, 0, 0, 0, 0, 0]
+  for shift in stride(from: 0, through: 56, by: 8) {
+    record.append(UInt8(truncatingIfNeeded: mailbox >> UInt64(shift)))
+  }
+  for _ in 0..<8 { record.append(0) }
+  return record
+}
+
+private func compositionWakeupMemory(
+  command: UInt16 = 0, includeRecord: Bool = true
+) -> HostBytes {
+  var records = compositionLocalAPIC(uid: 11, id: 11) + compositionLocalAPIC(uid: 22, id: 22)
+  if includeRecord { records += compositionWakeupRecord(mailbox: compositionMailboxPage) }
+  var memory = compositionACPIMemory(records: records, count: 0x62000)
+  memory.putByte(compositionMailboxPage, value: UInt8(command & 255))
+  memory.putByte(compositionMailboxPage + 1, value: UInt8(command >> 8))
+  return memory
+}
+
+private func wakeupCompositionFixture(mailboxKind: UInt32 = 5) -> CompositionFixture {
+  compositionFixture(
+    usableRegions: twoUsableRegions(),
+    extraRegions: [
+      PhysicalRegion(base: compositionMailboxPage, length: 0x1000, kind: mailboxKind, attributes: 0)
+    ])
+}
+
+private func admitCompositionWakeupMailbox(
+  into composition: inout EarlyBootComposition,
+  fixture: CompositionFixture,
+  memory: HostBytes,
+  mapAddress: UInt64? = nil
+) -> EarlyBootCompositionFailure? {
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitX64WakeupMailbox(
+      memory, map: map, at: mapAddress ?? fixture.mapAddress)
+    { return failure }
+    return nil
+  }
+}
+
+@Test func mailboxTransportPublicationReachesTheEstablishedPopulation() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(into: &composition, scratch: acpiScratch, memory: memory) == nil)
+  try #require(
+    admitCompositionWakeupMailbox(into: &composition, fixture: fixture, memory: memory) == nil)
+  #expect(composition.x64WakeupMailbox?.mailbox.mailboxAddress == compositionMailboxPage)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(
+    compositionInventory(), states: &states, publication: &publication,
+    transport: .x64AcpiWakeupMailbox
+  ) { controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  #expect(published && composition.publishedProcessorCount == 2)
+}
+
+@Test func mailboxTransportPublicationWithoutTheBindingIsNamedExactly() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(into: &composition, scratch: acpiScratch, memory: memory) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  enteredController(
+    compositionInventory(), states: &states, publication: &publication,
+    transport: .x64AcpiWakeupMailbox
+  ) { controller, output in
+    if case .failure(let exact) = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { failure = exact }
+  }
+  #expect(failure == .wakeupMailboxNotAdmitted && composition.publishedProcessorCount == nil)
+}
+
+@Test func mailboxAdmissionOnAHandoffWithoutACPIIsNamedExactly() throws {
+  var fixture = wakeupCompositionFixture()
+  fixture.info.rsdp = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionWakeupMailbox(
+      into: &composition, fixture: fixture, memory: compositionWakeupMemory())
+      == .wakeupMailboxAbsentInHandoff)
+}
+
+@Test func mailboxAdmissionIsOneShot() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  try #require(
+    admitCompositionWakeupMailbox(into: &composition, fixture: fixture, memory: memory) == nil)
+  #expect(
+    admitCompositionWakeupMailbox(into: &composition, fixture: fixture, memory: memory)
+      == .wakeupMailboxAlreadyAdmitted)
+}
+
+@Test func aMADTWithoutTheWakeupRecordIsAbsentMechanismEvidence() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionWakeupMailbox(
+      into: &composition, fixture: fixture, memory: compositionWakeupMemory(includeRecord: false))
+      == .wakeupMailboxAbsentInFirmware)
+}
+
+@Test func mailboxAdmissionAtAWrongMapAddressIsSubstitutionEvidence() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionWakeupMailbox(
+      into: &composition, fixture: fixture, memory: compositionWakeupMemory(),
+      mapAddress: fixture.mapAddress + 0x1000)
+      == .memoryMapAddressMismatch(
+        admitted: fixture.mapAddress, presented: fixture.mapAddress + 0x1000))
+}
+
+@Test func mailboxCoverageOfTheWrongKindIsBindingEvidence() throws {
+  let fixture = wakeupCompositionFixture(mailboxKind: 1)
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionWakeupMailbox(
+      into: &composition, fixture: fixture, memory: compositionWakeupMemory())
+      == .wakeupMailboxBinding(.mailboxCoverageNotNVS(kind: 1)))
+}
+
+@Test func aNonNoopMailboxCommandIsFirstUseEvidence() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionWakeupMailbox(
+      into: &composition, fixture: fixture, memory: compositionWakeupMemory(command: 1))
+      == .wakeupMailboxBinding(.mailboxCommandNotNoop(command: 1)))
+}
+
+@Test func sipiPublicationNeedsNoMailboxBinding() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(into: &composition, scratch: acpiScratch, memory: memory) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  #expect(published && composition.publishedProcessorCount == 2)
 }

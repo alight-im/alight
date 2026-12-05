@@ -1,10 +1,10 @@
-/* Bare-metal execution probe for x64 FRED user entry, syscall delivery and
- * ERETU return. QEMU's PVH entry starts this trusted harness in protected
- * mode. The harness supplies only the machine state a Tarwin composition
- * owns: flat segmentation, long-mode translation, the per-CPU control block,
- * the architectural FRED MSRs and one first-user frame. The measured paths
- * are Entry.S's real tarwin_x64_iret_frame, FRED event entry and common
- * frame return.
+/* Bare-metal execution probe for x64 FRED user entry, syscall delivery,
+ * external interrupts and ERETU/ERETS returns. QEMU's PVH entry starts this
+ * trusted harness in protected mode. The harness supplies only the machine
+ * state a Tarwin composition owns: flat segmentation, long-mode translation,
+ * the per-CPU control block, the architectural FRED MSRs, the x2APIC self-IPI
+ * source and one first-user frame. The measured paths are Entry.S's real
+ * tarwin_x64_iret_frame, FRED event entry and common frame return.
  */
 
 .section .note.Xen,"a",@note
@@ -42,7 +42,10 @@
 .equ FRAME_FRED_CS, 216
 .equ FRAME_ALLOC, 1408
 .equ SYSCALL_VECTOR, 256
+.equ EXTERNAL_VECTOR, 0x30
 
+.equ KERNEL_CODE, 0x08
+.equ KERNEL_DATA, 0x10
 .equ USER_CODE, 0x1b
 .equ USER_DATA, 0x23
 
@@ -69,8 +72,14 @@
 .equ SECOND_FAIL, 0xfeedface00000000
 
 /* USER_DATA, software-event bit, vector one, type OTHER, long mode and a
- * two-byte SYSCALL instruction; IF/STI state is clear in this probe. */
+ * two-byte SYSCALL instruction; STI-shadow state is clear in this probe. The
+ * external forms carry the interrupted kernel or user SS selector, vector
+ * 0x30, type EXTERNAL and long mode; bit 16 is masked during validation
+ * because the kernel-side event is deliberately raised beside an STI. */
 .equ FRED_SYSCALL_INFO, 0x2207000100020023
+.equ FRED_KERNEL_EXTERNAL_INFO, 0x0200003000000010
+.equ FRED_USER_EXTERNAL_INFO, 0x0200003000000023
+.equ FRED_NO_STI_MASK, 0xfffffffffffeffff
 
 .section .text.entry,"ax",@progbits
 .code32
@@ -122,6 +131,23 @@ long_entry:
     cpuid
     bt $17, %eax
     jnc no_fred
+
+    /* The probe's only asynchronous interrupt source is the architectural
+       x2APIC self-IPI MSR. x2APIC is mandatory for Tarwin and is part of the
+       machine evidence this harness assembles before enabling FRED. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $21, %ecx                  /* CPUID.1:ECX.x2APIC */
+    jnc no_fred
+    mov $0x1b, %ecx               /* IA32_APIC_BASE */
+    rdmsr
+    orl $0xc00, %eax              /* global enable and x2APIC enable */
+    wrmsr
+    mov $0x80f, %ecx              /* x2APIC spurious-vector register */
+    mov $0x1ff, %eax              /* software enable, architecturally valid vector */
+    xor %edx, %edx
+    wrmsr
 
     /* Publish the per-CPU block as the kernel GS base. FRED event delivery
        performs the ring-3 GS transition itself; the initial ERETU moves this
@@ -185,7 +211,7 @@ long_entry:
     lea initial_frame(%rip), %rdi
     lea user_entry(%rip), %rax
     mov %rax, FRAME_RIP(%rdi)
-    movq $0x2, FRAME_RFLAGS(%rdi)   /* user interrupts stay masked in this probe */
+    movq $0x202, FRAME_RFLAGS(%rdi) /* user IF admits the second external interrupt */
     movq $USER_CODE, FRAME_CS(%rdi)
     movq $USER_DATA, FRAME_SS(%rdi)
     lea user_stack_top(%rip), %rax
@@ -295,7 +321,9 @@ tarwin_x64_exception_dispatch:
     sub $8192, %rax
     cmp %rax, %rbx
     jb fail
-    cmpq $1, %gs:8                    /* exception nesting depth */
+    cmp $EXTERNAL_VECTOR, %rsi
+    je external_event
+    cmpq $1, %gs:8                    /* a syscall itself is first-level */
     jne fail
     cmp $SYSCALL_VECTOR, %rsi
     jne fail
@@ -344,7 +372,7 @@ tarwin_x64_exception_dispatch:
 .endm
 
 first_call:
-    cmpq $2, FRAME_RFLAGS(%rbx)         /* initial user flags before any arithmetic */
+    cmpq $0x202, FRAME_RFLAGS(%rbx)     /* initial user flags before any arithmetic */
     jne fail
     CHECKFRAMEQ ARG_RAX, FRAME_RAX
     CHECKFRAMEQ ARG_RDI, FRAME_RDI
@@ -369,9 +397,111 @@ first_call:
     mov %rax, FRAME_RSI(%rbx)
     movabs $RESULT_RDI, %rax
     mov %rax, FRAME_RDI(%rbx)
+
+    /* Raise vector 0x30 once with interrupts enabled in kernel context. This
+       nested event must enter through the kernel FRED entry point and return
+       with ERETS before this outer syscall dispatch continues. Then arm one
+       second self-IPI while IF is clear; it stays pending in the local APIC
+       until ERETU restores user RFLAGS.IF and must reenter through the user
+       FRED entry/ERETU path without disturbing the user state being checked. */
+    mov $0x83f, %ecx              /* x2APIC self-IPI */
+    mov $EXTERNAL_VECTOR, %eax
+    xor %edx, %edx
+    wrmsr
+    sti
+1:  cmpq $1, kernel_external_seen(%rip)
+    je 2f
+    pause
+    jmp 1b                         /* self-IPI latency is architectural, not one NOP */
+2:  cli
+    mov $0x83f, %ecx
+    mov $EXTERNAL_VECTOR, %eax
+    xor %edx, %edx
+    wrmsr
+    ret
+
+/* One external interrupt, either nested in the kernel-side syscall dispatch
+ * or delivered to user context after the second self-IPI is armed. In both
+ * cases the frame must retain FRED's exact event type, vector, event data,
+ * privilege evidence and integer state; the user-side round trip is proven by
+ * the unaltered user checks reaching the final syscall. */
+external_event:
+    cmpq $EXTERNAL_VECTOR, FRAME_VECTOR(%rbx)
+    jne fail
+    cmpq $1, FRAME_FRED(%rbx)
+    jne fail
+    cmpq $0, FRAME_ERROR(%rbx)
+    jne fail
+    cmpq $0, FRAME_FRED_EVENT_DATA(%rbx)
+    jne fail
+    testq $0x200, FRAME_RFLAGS(%rbx)  /* maskable delivery requires interrupted IF */
+    je fail
+    cmpq $1, FRAME_FROM_USER(%rbx)
+    je external_from_user
+    cmpq $0, FRAME_FROM_USER(%rbx)
+    jne fail
+    cmpq $KERNEL_CODE, FRAME_CS(%rbx)
+    jne fail
+    cmpq $KERNEL_DATA, FRAME_SS(%rbx)
+    jne fail
+    cmpq $2, %gs:8                    /* nested below the first syscall entry */
+    jne fail
+    mov FRAME_FRED_EVENT_INFO(%rbx), %rax
+    movabs $FRED_NO_STI_MASK, %rcx
+    and %rcx, %rax
+    movabs $FRED_KERNEL_EXTERNAL_INFO, %rcx
+    cmp %rcx, %rax
+    jne fail
+    mov FRAME_FRED_CS(%rbx), %rax
+    movzwl %ax, %ecx
+    cmp $KERNEL_CODE, %ecx
+    jne fail
+    shr $16, %rax
+    and $3, %eax
+    jne fail
+    cmpq $0, kernel_external_seen(%rip)
+    jne fail
+    movq $1, kernel_external_seen(%rip)
+    jmp external_done
+
+external_from_user:
+    cmpq $USER_CODE, FRAME_CS(%rbx)
+    jne fail
+    cmpq $USER_DATA, FRAME_SS(%rbx)
+    jne fail
+    cmpq $1, %gs:8                    /* user delivery is a first-level event */
+    jne fail
+    mov FRAME_FRED_EVENT_INFO(%rbx), %rax
+    movabs $FRED_NO_STI_MASK, %rcx
+    and %rcx, %rax
+    movabs $FRED_USER_EXTERNAL_INFO, %rcx
+    cmp %rcx, %rax
+    jne fail
+    mov FRAME_FRED_CS(%rbx), %rax
+    movzwl %ax, %ecx
+    cmp $USER_CODE, %ecx
+    jne fail
+    shr $16, %rax
+    and $3, %eax
+    jne fail
+    cmpq $1, kernel_external_seen(%rip)
+    jne fail
+    cmpq $0, user_external_seen(%rip)
+    jne fail
+    movq $1, user_external_seen(%rip)
+
+external_done:
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x80b, %ecx              /* x2APIC EOI */
+    wrmsr
     ret
 
 second_call_frame:
+    cmpq $1, kernel_external_seen(%rip)
+    jne fail
+    cmpq $1, user_external_seen(%rip)
+    jne fail
     mov second_expected_flags(%rip), %rax
     cmp %rax, FRAME_RFLAGS(%rbx)        /* exact live user flags at the second SYSCALL */
     jne fail
@@ -487,6 +617,8 @@ percpu:
 xmm0_after:  .quad 0, 0
 first_result_rax: .quad 0
 second_expected_flags: .quad 0
+kernel_external_seen: .quad 0
+user_external_seen: .quad 0
 
 .section .bss,"aw",@nobits
 .balign 16

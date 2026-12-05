@@ -77,6 +77,17 @@ every capability a row needs appears, the row fails as
 `boundary-no-longer-exact` until the scenario is implemented and the matrix
 is updated in the same change.
 
+The host-suite runner wires the matrix as three script entries, each given a
+fresh work directory and the tools of a shared build machine:
+`boot.section6-chain` runs the boot-chain boundary boots,
+`boot.section6-scenarios` the boot-configuration, handoff and slot scenarios
+and `boot.section6-probes` the soft-reboot, recovery and CPU bring-up probes.
+The composition rows are the separate `platform.composition-boundaries` and
+`boot.w0-boundaries` entries, so no matrix row is run twice. A full area
+compile and boot cycle can outlast the runner's default per-entry bound;
+`TARWIN_HOST_SUITE_TIMEOUT_SECONDS` raises it and `TARWIN_E2E_TOOLS` names a
+persistent tool cache so a rerun does not recompile what it can reuse.
+
 ## What runs
 
 For each architecture `run.sh`:

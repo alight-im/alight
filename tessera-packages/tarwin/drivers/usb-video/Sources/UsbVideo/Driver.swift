@@ -95,6 +95,11 @@ private struct ControlShape {
   let kind: Kind
 
   static let all: [ControlShape] = [
+    .init(control: .scanningMode, onCamera: true, selector: 0x01, bit: 0, size: 1, signed: false, kind: .ranged),
+    .init(control: .iris, onCamera: true, selector: 0x09, bit: 7, size: 2, signed: false, kind: .ranged),
+    .init(control: .roll, onCamera: true, selector: 0x0f, bit: 13, size: 2, signed: true, kind: .ranged),
+    .init(control: .hueAutomatic, onCamera: false, selector: 0x10, bit: 11, size: 1, signed: false, kind: .flag),
+    .init(control: .digitalMultiplier, onCamera: false, selector: 0x0e, bit: 14, size: 2, signed: false, kind: .ranged),
     .init(control: .brightness, onCamera: false, selector: 0x02, bit: 0, size: 2, signed: true, kind: .ranged),
     .init(control: .contrast, onCamera: false, selector: 0x03, bit: 1, size: 2, signed: false, kind: .ranged),
     .init(control: .hue, onCamera: false, selector: 0x06, bit: 2, size: 2, signed: true, kind: .ranged),

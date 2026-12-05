@@ -66,6 +66,28 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// One startup-controller entry does not carry the admitted inventory's
   /// exact hardware and ACPI identities at the same immutable index.
   case processorInventoryIdentityMismatch(inventoryIndex: Int)
+  /// x64 publication over the ACPI multiprocessor-wakeup mailbox transport
+  /// requires the mailbox binding artifact. Startup over a doorbell whose
+  /// ownership and first-use state were never proven is not exact evidence.
+  case wakeupMailboxNotAdmitted
+  /// Wakeup-mailbox admission was requested on a handoff whose ACPI root is
+  /// absent. x64 has no other firmware table the mailbox record can live in.
+  case wakeupMailboxAbsentInHandoff
+  /// The complete mailbox binding artifact already exists. Re-validation
+  /// cannot replace it because the boot's authority is the first validated
+  /// mechanism, not whichever bytes a later caller pins.
+  case wakeupMailboxAlreadyAdmitted
+  /// The checksum-valid MADT carries no multiprocessor-wakeup record. The
+  /// machine's x64 startup transport is INIT-SIPI-SIPI; asking the mailbox
+  /// phase to produce a mechanism firmware never offered is exact evidence
+  /// of a caller mistake, not an empty artifact.
+  case wakeupMailboxAbsentInFirmware
+  /// The unchanged failure evidence of ACPI root-chain and MADT
+  /// multiprocessor-wakeup record validation.
+  case wakeupMailboxDiscovery(ACPIX64WakeupMailboxDiscoveryFailure)
+  /// The unchanged failure evidence of mailbox binding against the
+  /// immutable handoff memory map and caller-pinned physical memory.
+  case wakeupMailboxBinding(X64WakeupMailboxBindingFailure)
 }
 
 /// The kernel's early-boot composition: the one machine-reaching sequence
@@ -78,8 +100,9 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
 /// pinned map bytes admission validated, the processor inventory admitted
 /// through the immutable RSDP root on x64 or through the immutable flattened
 /// device-tree root on arm64 and rv64 (falling back to RSDP when the handoff
-/// has no device tree), the all-or-nothing CPU publication of that inventory,
-/// the completed machine-wide capability
+/// has no device tree), the x64 multiprocessor-wakeup mailbox binding of an
+/// x64 mailbox-transport boot, the all-or-nothing CPU publication of that
+/// inventory, the completed machine-wide capability
 /// reduction and finally the heap layout whose sizing derives from the
 /// admitted inventory rather than from any caller assertion.
 ///
@@ -113,6 +136,12 @@ public struct EarlyBootComposition {
   public private(set) var admittedDeviceTreeProcessorCount: Int?
   private var deviceTreeProcessorInventory: UnsafeBufferPointer<FirmwareProcessor>?
   private var deviceTreeProcessorInventoryFamily: ProcessorFamily?
+  /// The bound x64 multiprocessor-wakeup mailbox, present only after the
+  /// mechanism has been discovered through the immutable handoff RSDP root
+  /// and proven against the immutable handoff memory map and caller-pinned
+  /// physical memory. Machines without the mechanism, and every non-x64
+  /// machine, carry no such object.
+  public private(set) var x64WakeupMailbox: X64WakeupMailboxBinding?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The established heap layout, present once the heap is established.
@@ -222,6 +251,49 @@ public struct EarlyBootComposition {
     }
   }
 
+  /// Admit x64's ACPI multiprocessor-wakeup mailbox as boot evidence through
+  /// the immutable handoff RSDP root and the immutable handoff memory map.
+  /// The system discovers the mechanism at the point of use, revalidating
+  /// the complete root chain rather than trusting bytes located earlier;
+  /// the binding then proves the admitted mailbox against the same pinned
+  /// map bytes handoff admission validated, so `map` must begin at the
+  /// block's immutable map address. `source` is stable caller-pinned memory
+  /// indexed by physical address. A checksum-valid MADT without the
+  /// type-0x10 record is exact absent-mechanism evidence rather than an
+  /// empty artifact. Validation changes no machine state and is therefore
+  /// not an IM-044 phase, but x64 publication over the mailbox transport
+  /// cannot occur without this artifact.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitX64WakeupMailbox<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<X64WakeupMailboxBinding, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.rsdp != 0 else { return .failure(.wakeupMailboxAbsentInHandoff) }
+    guard x64WakeupMailbox == nil else { return .failure(.wakeupMailboxAlreadyAdmitted) }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    let mailbox: ACPIMultiprocessorWakeupMailbox
+    switch TarwinBoot.admitACPIX64WakeupMailbox(source, rsdp: info.rsdp) {
+    case .failure(let failure):
+      return .failure(.wakeupMailboxDiscovery(failure))
+    case .success(.none):
+      return .failure(.wakeupMailboxAbsentInFirmware)
+    case .success(.some(let admitted)):
+      mailbox = admitted
+    }
+    switch X64WakeupMailboxBinding.admit(
+      mailbox: mailbox, map: map, mapCount: info.mapCount, source: source)
+    {
+    case .failure(let failure):
+      return .failure(.wakeupMailboxBinding(failure))
+    case .success(let binding):
+      x64WakeupMailbox = binding
+      return .success(binding)
+    }
+  }
+
   /// Establish the physical memory inventory from the same pinned map bytes
   /// admission validated, computing the machine's usable-memory total from
   /// the kind-0 descriptors. The sum is checked arithmetic: an overflowing
@@ -302,6 +374,9 @@ public struct EarlyBootComposition {
       guard let acpiInventory = acpiProcessorInventory,
         let acpiFamily = acpiProcessorInventoryFamily
       else { return .failure(.processorInventoryNotAdmitted) }
+      if controller.transport == .x64AcpiWakeupMailbox, x64WakeupMailbox == nil {
+        return .failure(.wakeupMailboxNotAdmitted)
+      }
       inventory = acpiInventory
       inventoryFamily = acpiFamily
     case .arm64, .rv64:

@@ -12,7 +12,8 @@
 # requires:
 #   - every processor reported its own evidence,
 #   - the stand-in kernel was entered with rdi = the boot information block,
-#     on tarboot's own four-level map (CR3 changed, CR4.LA57 clear),
+#     on tarboot's own four-level map (CR3 changed, CR4.LA57 clear) with
+#     firmware's global translations evicted (CR4.PGE clear),
 #   - QEMU itself shows every other processor in the state INIT leaves it
 #     in: at the reset vector, protected mode off.
 # Exit status 0 only then.
