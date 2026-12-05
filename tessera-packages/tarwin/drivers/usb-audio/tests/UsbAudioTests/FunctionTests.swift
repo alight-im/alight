@@ -135,6 +135,33 @@ final class FunctionTests: XCTestCase {
     }
   }
 
+  /// A mixer in the playback path supplies the volume cells of the input
+  /// that carries the stream, addressed as the revision carries them;
+  /// the mute of the feature unit upstream still belongs to the endpoint.
+  func testAMixerInThePathNamesItsMatrixControls() throws {
+    for two in [false, true] {
+      var options = SimulatedHeadset.Options()
+      options.revisionTwo = two
+      options.mixer = true
+      let (_, function) = try function(options)
+      let control = try XCTUnwrap(function.streams[0].control)
+      XCTAssertEqual(control.volumeUnit, 11, "\(two)")
+      XCTAssertEqual(
+        control.volumeTargets,
+        two
+          ? [
+            UsbAudioControlTarget(selector: 1, channel: 0),
+            UsbAudioControlTarget(selector: 1, channel: 1),
+          ]
+          : [
+            UsbAudioControlTarget(selector: 1, channel: 1),
+            UsbAudioControlTarget(selector: 2, channel: 2),
+          ], "\(two)")
+      XCTAssertEqual(control.muteUnit, 2, "\(two)")
+      XCTAssertEqual(control.muteChannels, [0], "\(two)")
+    }
+  }
+
   /// A clock selector between the terminals and the clock source is
   /// walked through: the stream's clock is the source behind it, and
   /// the pin that reaches it is the host's to take. Without the walk

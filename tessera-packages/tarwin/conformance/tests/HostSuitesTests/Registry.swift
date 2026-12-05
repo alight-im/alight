@@ -126,7 +126,8 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "integration.qemu-dump-guest", "integration.qemu-stop-guest",
     "integration.qemu-boot-guest", "integration.qemu-syscalls-guest",
     "integration.qemu-network-guest", "integration.metal-hosted",
-    "integration.hosted-io-preflight", "platform.composition-boundaries", "boot.w0-boundaries",
+    "integration.hosted-io-preflight", "integration.hosted-kernel-conformance",
+    "platform.composition-boundaries", "boot.w0-boundaries",
     "boot.section6-chain", "boot.section6-scenarios", "boot.section6-probes",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
@@ -146,6 +147,46 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   let hostedIO = try #require(scripts.first { $0.id == "integration.hosted-io-preflight" })
   #expect(hostedIO.requirements == [.apple])
   #expect(!hostedIO.requirements.contains(.qemu))
+}
+
+@Test func hostedKernelConformancePublishesFreshMachineEvidence() throws {
+  let entry = try #require(hostSuiteEntry(id: "integration.hosted-kernel-conformance"))
+  guard case .script(let path) = entry.execution else {
+    Issue.record("hosted kernel conformance is not registered as a script")
+    return
+  }
+  #expect(path == "conformance/check-hosted-kernel-conformance.sh")
+  #expect(entry.suite == "system-calls")
+  #expect(entry.requirements == [.apple])
+  #expect(entry.takesWorkDirectory)
+  let captures = [
+    "objects.handle-lifetime", "ipc.ring", "hosted.syscall.dispatch-origin-arguments",
+    "sched.precedence-starvation", "memory.cow", "loader.image-integrity",
+    "security.cpu-admission", "boot.ab-fallback", "limits.cpus",
+  ]
+  #expect(entry.workEvidenceFiles.count == captures.count + 1)
+  #expect(entry.workEvidenceFiles.contains("evidence/hosted-conformance.tsv"))
+  for key in captures {
+    #expect(entry.workEvidenceFiles.contains("evidence/\(key).log"), Comment(rawValue: key))
+  }
+  // The supplemental hosted syscall key is intentionally not acceptance
+  // traceability. The index must still trace the catalogued behavior the
+  // smoke run exercises.
+  for key in captures where !key.hasPrefix("hosted.") {
+    #expect(entry.relatedCases.contains(key), Comment(rawValue: key))
+  }
+  for suite in ["objects-ipc", "scheduling", "memory", "loader-signing", "security", "boot-update", "limits"] {
+    #expect(entry.additionalSuites.contains(suite), Comment(rawValue: suite))
+  }
+
+  let script = try String(
+    contentsOf: tarwinRoot().appendingPathComponent(path), encoding: .utf8)
+  for key in captures {
+    #expect(script.contains(key), Comment(rawValue: key))
+  }
+  #expect(script.contains("--output \"$evidence\""))
+  #expect(script.contains("tarwin-hosted-conformance"))
+  #expect(script.contains("tarwin-hosted-case"))
 }
 
 // Every conformance-owned check script is a runner entry. The scripts are

@@ -306,6 +306,8 @@ struct DeviceTransport {
   let features: UInt64
   let configBytes: UInt64, generation: () -> UInt32
   let config: (Int) -> UInt8
+  /// Writes one device configuration byte.
+  let writeConfig: (Int, UInt8) -> Void
   let notify: (Int) -> Void
   let acknowledge: () -> Void
 }
@@ -338,6 +340,7 @@ func transport(
   return DeviceTransport(
     features: features, configBytes: window.length - 0x100, generation: { read(0xfc) },
     config: { UInt8(q.read("b", base + 0x100 + UInt64($0))) },
+    writeConfig: { q.write("b", base + 0x100 + UInt64($0), $1) },
     notify: { write(0x50, UInt32($0)) },
     acknowledge: {
       let irq = read(0x60)
@@ -813,12 +816,13 @@ func run() throws {
   let trfs = measured || (CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--trfs-nvme-xts")
   let usb = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--usb-vtd"
   let gpu = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--gpu"
+  let input = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--input"
   let udp6 = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--udp6-padding"
   let ufs =
     CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd", "--ufs-provisioning"].contains(CommandLine.arguments[2])
   guard
     CommandLine.arguments.count == 2 || translated || neighbors || streams || tcp || listen || intx
-      || blockMQ || netTap || nvmeMQ || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
+      || blockMQ || netTap || nvmeMQ || nvme || ufs || coldPCI || gpu || input || udp6 || usb || trfs,
     let machine = Machine(
       rawValue: URL(fileURLWithPath: CommandLine.arguments[1]).lastPathComponent)
   else {
@@ -888,6 +892,10 @@ func run() throws {
   }
   if gpu {
     try testGPU(binary: CommandLine.arguments[1], disk: disk, machine: machine)
+    return
+  }
+  if input {
+    try testInput(binary: CommandLine.arguments[1], disk: disk, machine: machine)
     return
   }
   if ufs {
@@ -1023,6 +1031,8 @@ do {
       ? "PASS: IPv6 UDP across isolated NICs with two padding headers, peer address and guarded scatter receive"
       : CommandLine.arguments.last == "--gpu"
       ? "PASS: virtio-gpu fenced 2D scanout, all 3072 pixels matched QEMU display capture; backing retired"
+      : CommandLine.arguments.last == "--input"
+      ? "PASS: virtio-input inventory, QMP-injected KEY_A press/release and reverse-direction LED status queue completed exactly under QEMU"
       : CommandLine.arguments.last == "--ufs-provisioning"
       ? "PASS: q35 UFS transported NDOB WRITE SAME and one private-list UNMAP; SCSI traces matched and adjacent backing bytes survived"
       : CommandLine.arguments.last == "--ufs-vtd"

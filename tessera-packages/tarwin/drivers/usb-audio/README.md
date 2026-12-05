@@ -14,7 +14,7 @@ Audio 1.0 and 2.0) and the `Audio` family it offers.
   configuration descriptor: the AudioControl interface's terminals, units
   and clocks, and each AudioStreaming interface's settings, with the path
   from a stream's USB terminal to the speaker or microphone at its other
-  end and the feature unit on the way. Selector units are walked through
+  end and the feature or mixer controls on the way. Selector units are walked through
   rather than stopping the path: the stream names the pin its terminal
   enters on (`UsbAudioSelection`), as revision 2's clock selectors name
   the pin that reaches the stream's clock, because a stream whose
@@ -51,8 +51,10 @@ Audio 1.0 and 2.0) and the `Audio` family it offers.
   specifications: stereo playback and mono capture in either revision,
   adaptive or on its own clock with an explicit or implicit feedback
   endpoint, optionally behind a selector unit that powers up on its other
-  input and a clock selector, both of which take what the host selects and
-  answer what they stand on. It checks packet sizes, rates and requests
+  input, a clock selector, and a mixer whose matrix carries the playback
+  volume while the feature unit carries mute. The selectors take what the
+  host selects and answer what they stand on; the mixer answers its
+  matrix-control addresses exactly. It checks packet sizes, rates and requests
   against the class rules.
 
 ## Tests
@@ -70,5 +72,4 @@ period however long the streams have run.
 
 - A conformer of `UsbAudioEnvironment` over the driver runtime, which does
   not exist yet.
-- Revision 3, compressed formats, mixer controls, DSP offload (13.1
-  item 3).
+- Revision 3, compressed formats, DSP offload (13.1 item 3).

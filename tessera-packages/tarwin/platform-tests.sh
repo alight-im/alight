@@ -354,6 +354,39 @@ llvm_tool() {
     return 1
 }
 
+# Execution probes report a machine-feature boundary in band: the probe
+# cannot publish architectural performance monitoring, a vector extension,
+# control-flow enforcement or another processor facility on this emulator,
+# so it prints `<probe>: NOT RUN` and exits zero. Zero alone is not evidence:
+# without accounting that line the gate would read as a passed probe even
+# though the machine contract never executed. Capture each probe's output,
+# replay it unchanged, and record the whole-probe boundary form as missing
+# harness evidence. The match is deliberately the label form immediately
+# after the colon rather than any `NOT RUN` substring: several probes print
+# partial optional-boundary lines after positive evidence (for example a KVM
+# half or an optional wake form), and those lines must not erase the evidence
+# the probe did produce. The summary can then carry both the executed probe
+# and its missing-equipment record, exactly as it already does for a gate
+# whose equipment probe is missing.
+run_probe_script_accounted() {
+    probe_runner=$1
+    script=$2
+    shift 2
+    if ! probe_log=$(mktemp "$out/probe-output.XXXXXX"); then
+        echo "platform-tests.sh: cannot create probe output accounting for $script" >&2
+        note_gate_failure "$script (probe output accounting)"
+        return 1
+    fi
+    "$probe_runner" "$script" "$@" >"$probe_log" 2>&1
+    probe_status=$?
+    cat "$probe_log"
+    if [ "$probe_status" -eq 0 ] &&
+        grep -Eq '^[[:space:]]*[^:]{1,160}: NOT RUN([,() ]|$)' "$probe_log"; then
+        skip_gate "$script: not run on this host (the probe reported NOT RUN; its output names the absent machine equipment or feature)"
+    fi
+    return "$probe_status"
+}
+
 # Every execution probe boots its kernel image under one ISA's QEMU system
 # emulator. The emulator is machine-local harness equipment: a host without
 # it cannot execute the probe at all, so the probe is reported rather than
@@ -372,7 +405,7 @@ run_probe() {
         skip_gate "$script: not run on this host ($qemu or timeout is not on PATH)"
         return 0
     fi
-    run_script "$script" "$@"
+    run_probe_script_accounted run_script "$script" "$@"
 }
 
 # Machine-code gates and execution probes compile production Swift for
@@ -656,7 +689,7 @@ run_embedded_probe() {
         skip_gate "$script: not run on this host (swiftc cannot compile Embedded Swift for $target)"
         return 0
     fi
-    run_script_embedded "$script"
+    run_probe_script_accounted run_script_embedded "$script"
 }
 
 # A compile-time kernel-profile or embedded-code gate is not parameterized by
@@ -1414,6 +1447,13 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserFaultProbe/ru
 # fixed host regime keeps the process counter on the host time base. The
 # probe is assembly-only like the user-copy and guarded-control probes above.
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCounterProbe/run.sh"
+# The retired-instruction meter is the architecture-private measurement half
+# beside the user counter grant above: discovery below the watchdog
+# reservation, exact kernel-only event programming, user-mode exclusion and
+# the stopped-counter guarantee execute on QEMU's precise icount machine.
+# It is assembly-only, so it uses the assembly-probe path rather than
+# requiring an Embedded Swift capability it never consumes.
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/InstructionMeterProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh"
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/InstructionCacheProbe/run.sh" aarch64-none-none-elf
@@ -1754,21 +1794,11 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-trace/counters/tests/Rv64Co
 # filtering, overflow sampling and the stopped-counter guarantee boot on
 # QEMU's q35 machine. Its emulator-feature boundary is inside the probe: a
 # QEMU whose CPU model cannot publish architectural performance monitoring
-# prints `x64 counters: NOT RUN` and exits zero. Capture that one probe's
-# output so the boundary is recorded as missing harness evidence rather than
-# reading as a passed counter verdict; the positive form prints no such
-# marker. The probe's own build pipeline already queues its compiler and
-# linker invocations.
-x64_counter_probe=$root/tarwin-trace/counters/tests/X64CounterProbe/run.sh
-x64_counter_log=$out/x64-counter-probe.log
-run_embedded_probe qemu-system-x86_64 "$x64_counter_probe" x86_64-unknown-none-elf \
-    >"$x64_counter_log" 2>&1
-x64_counter_status=$?
-cat "$x64_counter_log"
-if [ "$x64_counter_status" -eq 0 ] &&
-    grep -Fq 'x64 counters: NOT RUN' "$x64_counter_log"; then
-    skip_gate "$x64_counter_probe: not run on this host (QEMU has no CPU model with architectural performance monitoring)"
-fi
+# prints `x64 counters: NOT RUN` and exits zero, which the common probe
+# accounting above records as missing harness evidence rather than a passed
+# counter verdict. The probe's own build pipeline already queues its compiler
+# and linker invocations.
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-trace/counters/tests/X64CounterProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"
 # The rv64 G-stage invalidation probe boots the production HFENCE.GVMA

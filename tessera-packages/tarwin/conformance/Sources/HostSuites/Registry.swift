@@ -546,6 +546,29 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.apple]),
   HostSuiteEntry(
+    script: "integration.hosted-kernel-conformance", suite: "system-calls",
+    path: "conformance/check-hosted-kernel-conformance.sh",
+    relatedCases: [
+      "objects.handle-lifetime", "ipc.ring", "sched.precedence-starvation", "memory.cow",
+      "loader.image-integrity", "security.cpu-admission", "boot.ab-fallback", "limits.cpus",
+    ],
+    additionalSuites: [
+      "objects-ipc", "scheduling", "memory", "loader-signing", "security", "boot-update", "limits",
+    ],
+    requirements: [.apple], takesWorkDirectory: true,
+    workEvidenceFiles: [
+      "evidence/hosted-conformance.tsv",
+      "evidence/objects.handle-lifetime.log",
+      "evidence/ipc.ring.log",
+      "evidence/hosted.syscall.dispatch-origin-arguments.log",
+      "evidence/sched.precedence-starvation.log",
+      "evidence/memory.cow.log",
+      "evidence/loader.image-integrity.log",
+      "evidence/security.cpu-admission.log",
+      "evidence/boot.ab-fallback.log",
+      "evidence/limits.cpus.log",
+    ]),
+  HostSuiteEntry(
     "platform.arch-hosted-machine", suite: "platform", package: "tarwin-arch-hosted",
     filter: "TarwinArchHostedMachineTests", relatedCases: platformCases + ["limits.numa-nodes"],
     additionalSuites: ["scheduling", "limits"]),
