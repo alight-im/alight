@@ -24,7 +24,7 @@ trap 'exit 1' INT TERM
 "$nicecmd" -n 10 swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
 checker=$("$nicecmd" -n 10 swift build --package-path "$here/metal-integration" --scratch-path "$build" --show-bin-path)/metal-present-check
 log="$build/hosted.log"
-if ! "$checker" >"$build/out" 2>"$log"; then
+if ! "$checker" >"$build/hosted.out" 2>"$log"; then
   cat "$log" >&2
   echo "hosted Metal presentation check failed" >&2
   exit 1
@@ -34,6 +34,15 @@ fi
 grep -F 'Clear passed' "$log" >/dev/null
 grep -F 'Blit passed' "$log" >/dev/null
 grep -F 'Hosted, no booted guest' "$log" >/dev/null
+# The bounded failure-recovery cases are part of the hosted pass: stale
+# completions, an out-of-order release, an indeterminate submission, an
+# expired deadline, a GPU failure event and a drain timeout.
+grep -F 'Stale-completion recovery passed' "$log" >/dev/null
+grep -F 'Out-of-order release recovery passed' "$log" >/dev/null
+grep -F 'Indeterminate submission recovery passed' "$log" >/dev/null
+grep -F 'Deadline refusal passed' "$log" >/dev/null
+grep -F 'GPU failure recovery passed' "$log" >/dev/null
+grep -F 'Drain-timeout recovery passed' "$log" >/dev/null
 if grep -F 'NOT VERIFIED' "$log" >/dev/null; then
   echo "hosted Metal presentation check reported NOT VERIFIED" >&2
   exit 1

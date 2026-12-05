@@ -1406,6 +1406,43 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return commit(head, a, tree)
   }
 
+  /// Allocate every unmapped page in the inclusive page range, skipping pages
+  /// that already have backing. Unlike `allocateZeroPages`, the holes need
+  /// not be contiguous. The whole allocation is one transaction: page blobs,
+  /// page mappings and the terminal inode record are published under one
+  /// anchor. That inode repeats the length unchanged because a transaction's
+  /// index reference belongs on its last record; it is not a size mutation.
+  mutating func allocateZeroPageHoles(_ file: UInt64, first: UInt64, last: UInt64) -> Bool {
+    guard first <= last, let (a, base) = begin(), let size = length(file, in: a.head)
+    else { return false }
+    var head = a.head
+    var tree = base
+    var wrote = false
+    var index = first
+    while true {
+      guard let mapped = pageIsMapped(file, index: index, in: a.head) else { return false }
+      if !mapped {
+        clear()
+        guard let blob = appendPage(p),
+          indexSet(&tree, Self.pageEntry(file, index, blob)),
+          let data = appendBytes(
+            head, tag: 3, id: file, key: index, name: Self.emptyBytes, blob: blob)
+        else { return false }
+        head = data
+        wrote = true
+      }
+      if index == last { break }
+      index += 1
+    }
+    guard wrote else { return true }
+    guard indexSet(&tree, Self.fileEntry(file, length: size)),
+      let inode = appendBytes(
+        head, tag: 2, id: file, value: size, name: Self.emptyBytes, kind: 1, index: tree),
+      commit(inode, a, tree)
+    else { return false }
+    return true
+  }
+
   /// src is private cache memory, disjoint from volume scratch. Bytes past
   /// EOF are always canonical zeros; callers may extend sparsely.
   public mutating func writePage(_ file: UInt64, index: UInt64, bytes: UnsafeRawBufferPointer)
@@ -1497,6 +1534,58 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     else { return false }
     return commit(last, a, tree)
   }
+
+  /// Publish canonical zeros over one existing byte range under one anchor.
+  /// This is the write-range algorithm specialized for a zero fill, keeping a
+  /// full UInt64 range rather than imposing the byte count of a memory buffer.
+  /// Edge bytes outside the caller's range keep their committed contents.
+  mutating func zeroRange(
+    _ file: UInt64, start: UInt64, count: UInt64, mergePage: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let (a, base) = begin(), let size = length(file, in: a.head), count > 0,
+      mergePage.count == 4096, count <= UInt64.max - start
+    else { return false }
+    let end = start + count
+    guard end <= size else { return false }
+    var head = a.head
+    var tree = base
+    var done: UInt64 = 0
+    while done < count {
+      let position = start + done
+      let index = position / 4096
+      let interior = Int(position % 4096)
+      let part = Int(min(UInt64(4096 - interior), count - done))
+      if part == 4096 {
+        clear()
+      } else {
+        // The committed root, not this transaction: no page is written twice.
+        guard readPage(file, index: index, in: a.head, into: mergePage) != nil else {
+          return false
+        }
+        for byte in interior..<(interior + part) { mergePage[byte] = 0 }
+        // The file's committed prefix of the page and the bytes written, never
+        // what the page held past both.
+        let pageStart = index * 4096
+        let live = pageStart >= size ? 0 : Int(min(UInt64(4096), size - pageStart))
+        let keep = max(interior + part, live)
+        clear()
+        page.copyMemory(from: UnsafeRawBufferPointer(rebasing: mergePage[..<keep]))
+      }
+      guard let blob = appendPage(p),
+        let data = appendBytes(
+          head, tag: 3, id: file, key: index, name: Self.emptyBytes, blob: blob),
+        indexSet(&tree, Self.pageEntry(file, index, blob))
+      else { return false }
+      head = data
+      done += UInt64(part)
+    }
+    guard indexSet(&tree, Self.fileEntry(file, length: size)),
+      let last = appendBytes(
+        head, tag: 2, id: file, value: size, name: Self.emptyBytes, kind: 1, index: tree)
+    else { return false }
+    return commit(last, a, tree)
+  }
+
   /// Returns valid bytes (including zero for EOF); errors never expose a
   /// partial or unauthenticated block. dst and scratch must not alias.
   public func readPage(

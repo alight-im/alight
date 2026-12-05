@@ -2,6 +2,7 @@
 public enum VirtioNetworkFeature {
   public static let checksum: UInt64 = 1 << 0
   public static let guestChecksum: UInt64 = 1 << 1
+  public static let guestTso4: UInt64 = 1 << 7
   public static let mtu: UInt64 = 1 << 3
   public static let mac: UInt64 = 1 << 5
   public static let mergeableReceiveBuffers: UInt64 = 1 << 15
@@ -43,21 +44,45 @@ extension VirtioNetworkBackend {
 
 public struct VirtioNetworkRxPacket: Equatable, Sendable {
   public var frame: [UInt8]
+  /// The host has already validated the complete transport checksum.
   public var checksumValid: Bool
+  /// `.max` means the checksum is complete. Otherwise this is the offset of
+  /// the transport header and the checksum field holds its pseudo-header sum.
+  public var checksumStart: UInt16
+  public var checksumOffset: UInt16
+  /// TCP/IPv4 large-packet description: header bytes before the first
+  /// payload byte, and the payload bytes in each non-final segment.
+  public var headerLength: UInt16
+  public var segmentSize: UInt16
 
-  public init(frame: [UInt8], checksumValid: Bool = false) {
+  public init(
+    frame: [UInt8], checksumValid: Bool = false,
+    checksumStart: UInt16 = .max, checksumOffset: UInt16 = 0,
+    headerLength: UInt16 = 0, segmentSize: UInt16 = 0
+  ) {
     self.frame = frame
     self.checksumValid = checksumValid
+    self.checksumStart = checksumStart
+    self.checksumOffset = checksumOffset
+    self.headerLength = headerLength
+    self.segmentSize = segmentSize
+  }
+
+  public var partialChecksum: Bool { checksumStart != .max }
+  public var large: Bool { segmentSize != 0 }
+
+  public static func plain(_ frame: [UInt8], checksumValid: Bool = false) -> VirtioNetworkRxPacket {
+    VirtioNetworkRxPacket(frame: frame, checksumValid: checksumValid)
   }
 }
 
 /// virtio-net device ID 1. This reference configuration implements modern
 /// 12-byte headers, transmit checksum completion, receive checksum validation
-/// signalling, mergeable receive buffers, multi-queue automatic steering,
-/// status/announce, MAC/RX/VLAN filtering and speed/duplex reporting. It
-/// deliberately does not offer GSO, RSS or notification coalescing; frames
-/// needing segmentation are segmented by the host link before entering this
-/// model.
+/// and completion signalling, TCP/IPv4 receive segmentation offload, mergeable
+/// receive buffers, multi-queue automatic steering, status/announce, MAC/RX/VLAN
+/// filtering and speed/duplex reporting. It deliberately does not offer
+/// transmit GSO, IPv6/UDP receive GSO, ECN marking, RSS or notification
+/// coalescing.
 public struct VirtioNetworkDevice: Equatable, Sendable {
   public static let deviceID: UInt16 = 1
 
@@ -98,7 +123,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     precondition(mac.count == 6)
     precondition(maximumQueuePairs >= 1 && maximumQueuePairs <= 0x8000)
     var features = commonFeatures | VirtioNetworkFeature.checksum
-      | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.mtu
+      | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.guestTso4
+      | VirtioNetworkFeature.mtu
       | VirtioNetworkFeature.mac | VirtioNetworkFeature.mergeableReceiveBuffers
       | VirtioNetworkFeature.status
       | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
@@ -145,6 +171,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     // virtio. Rejecting them here is more exact than operating a controlq
     // whose dependent bits cannot be honored.
     let pairs: [(UInt64, UInt64)] = [
+      (VirtioNetworkFeature.guestTso4, VirtioNetworkFeature.guestChecksum),
       (VirtioNetworkFeature.controlReceive, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.controlVLAN, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.guestAnnounce, VirtioNetworkFeature.controlQueue),
@@ -286,14 +313,42 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     return allUnicast || destination == mac || unicastFilter.contains(destination)
   }
 
+  /// Put a host packet in the form the negotiated driver can consume.
+  /// Large TCP/IPv4 packets stay whole only when GUEST_TSO4 and its required
+  /// checksum offload were accepted; otherwise the device performs the same
+  /// segmentation here. A partial checksum left to a driver that did not take
+  /// the checksum offload is completed here. Malformed offload descriptions
+  /// are consumed by the virtual link, never reinterpreted as plain packets.
+  private func normalizedForReceive(_ packet: VirtioNetworkRxPacket) -> [VirtioNetworkRxPacket] {
+    let guestChecksum = state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
+    let guestLarge = guestChecksum
+      && state.acceptedFeatures & VirtioNetworkFeature.guestTso4 != 0
+    if packet.large {
+      guard VirtioNetworkOffload.validLargePacket(packet) else { return [] }
+      if guestLarge { return [packet] }
+      guard let frames = VirtioNetworkOffload.segmentFrames(of: packet),
+        frames.allSatisfy({ frameLengthValid($0.count) })
+      else { return [] }
+      return frames.map { .plain($0) }
+    }
+    guard frameLengthValid(packet.frame.count) else { return [] }
+    if packet.partialChecksum {
+      guard VirtioNetworkOffload.checksumInside(packet) else { return [] }
+      if guestChecksum { return [packet] }
+      guard let completed = VirtioNetworkOffload.completedChecksum(packet) else { return [] }
+      return [.plain(completed)]
+    }
+    return [packet]
+  }
+
   /// Enqueue a host frame for an automatic-steering queue pair. Packets the
   /// active filters reject are consumed by the virtual link and never become
   /// device-visible receive work.
   public mutating func enqueueReceive(_ packet: VirtioNetworkRxPacket, queuePair: Int, vlan: UInt16? = nil) {
     guard queuePair >= 0 && queuePair < activeQueuePairs,
-      frameLengthValid(packet.frame.count), acceptsForReceive(packet.frame, vlan: vlan)
+      acceptsForReceive(packet.frame, vlan: vlan)
     else { return }
-    pendingReceive[queuePair].append(packet)
+    pendingReceive[queuePair].append(contentsOf: normalizedForReceive(packet))
   }
 
   /// Fill receive buffers with the packet at the head of the host link.
@@ -333,11 +388,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       guard UInt64(needed) <= chain.writableBytes else {
         throw VirtioNetworkError.receiveBufferTooSmall
       }
-      var header = [UInt8](repeating: 0, count: 12)
-      if packet.checksumValid,
+      var header = VirtioNetworkOffload.receiveHeader(packet, buffers: 1)
+      if packet.checksumValid, !packet.partialChecksum,
         state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
-      { header[0] = 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
-      header[10] = 1
+      { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
       try writeWritableBytes(header + packet.frame, at: 0, into: chain, memory: memory)
       _ = pendingReceive[queuePair].removeFirst()
       return try receiveQueues[queuePair].complete(
@@ -360,12 +414,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     }
     guard let first = buffers.first else { throw VirtioNetworkError.receiveBufferTooSmall }
 
-    var header = [UInt8](repeating: 0, count: 12)
-    if packet.checksumValid,
+    var header = VirtioNetworkOffload.receiveHeader(packet, buffers: buffers.count)
+    if packet.checksumValid, !packet.partialChecksum,
       state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
-    { header[0] = 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
-    header[10] = UInt8(buffers.count & 0xff)
-    header[11] = UInt8((buffers.count >> 8) & 0xff)
+    { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
 
     var completions: [(chain: VirtioDescriptorChain, bytesWritten: UInt64)] = []
     completions.reserveCapacity(buffers.count)
