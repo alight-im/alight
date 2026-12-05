@@ -28,7 +28,20 @@ _start:
     la a6, probe_library
     la a7, probe_library_bytes
     ld a7, 0(a7)
+    # Arguments nine through twelve are the closure image and its root.
+    addi sp, sp, -32
+    la t0, probe_closure_image
+    sd t0, 0(sp)
+    la t0, probe_closure_image_bytes
+    ld t0, 0(t0)
+    sd t0, 8(sp)
+    la t0, probe_closure_root
+    sd t0, 16(sp)
+    la t0, probe_closure_root_bytes
+    ld t0, 0(t0)
+    sd t0, 24(sp)
     call probe_main
+    addi sp, sp, 32
     bnez a0, fail
     la a0, pass_message
     call probe_write

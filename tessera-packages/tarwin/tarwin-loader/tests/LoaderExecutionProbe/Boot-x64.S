@@ -53,12 +53,20 @@ long_entry:
     mov $0x1000000, %ecx
     lea probe_root(%rip), %r8
     mov probe_root_bytes(%rip), %r9
+    mov probe_closure_root_bytes(%rip), %rax
+    push %rax                      /* argument twelve */
+    lea probe_closure_root(%rip), %rax
+    push %rax                      /* argument eleven */
+    mov probe_closure_image_bytes(%rip), %rax
+    push %rax                      /* argument ten */
+    lea probe_closure_image(%rip), %rax
+    push %rax                      /* argument nine */
     mov probe_library_bytes(%rip), %rax
     push %rax                      /* argument eight */
     lea probe_library(%rip), %rax
     push %rax                      /* argument seven */
     call probe_main
-    add $16, %rsp
+    add $48, %rsp
     test %rax, %rax
     jnz fail
     lea pass_message(%rip), %rdi

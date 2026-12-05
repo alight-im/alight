@@ -517,12 +517,16 @@ public func probeMain(
   _ imageStart: UnsafeRawPointer, _ imageBytes: Int,
   _ arenaStart: UnsafeMutableRawPointer, _ arenaBytes: Int,
   _ rootStart: UnsafeRawPointer, _ rootBytes: Int,
-  _ libraryStart: UnsafeRawPointer, _ libraryBytes: Int
+  _ libraryStart: UnsafeRawPointer, _ libraryBytes: Int,
+  _ closureImageStart: UnsafeRawPointer, _ closureImageBytes: Int,
+  _ closureRootStart: UnsafeRawPointer, _ closureRootBytes: Int
 ) -> Int {
   var arena = Arena(next: arenaStart, remaining: arenaBytes)
   let pristine = UnsafeRawBufferPointer(start: imageStart, count: imageBytes)
   let root = UnsafeRawBufferPointer(start: rootStart, count: rootBytes)
   let library = UnsafeRawBufferPointer(start: libraryStart, count: libraryBytes)
+  let closureFile = UnsafeRawBufferPointer(start: closureImageStart, count: closureImageBytes)
+  let closureRoot = UnsafeRawBufferPointer(start: closureRootStart, count: closureRootBytes)
   guard let lineStorage = arena.values(UInt8.self, 256)?.baseAddress else { return 1 }
   var probe = Probe(line: Line(lineStorage))
 
@@ -532,24 +536,31 @@ public func probeMain(
     let inspected = inspectELF(
       pristine, target: ownMachine, addressLimit: UInt64.max, finalized: false,
       requiresEntry: true),
+    let closureInspected = inspectELF(
+      closureFile, target: ownMachine, addressLimit: UInt64.max, finalized: false,
+      requiresEntry: true),
     let sizes = nativeImageAuthenticationBufferSizes(pristine, image: inspected),
-    let scratchCount = signingInspectionScratchCount(
+    let closureSizes = nativeImageAuthenticationBufferSizes(closureFile, image: closureInspected),
+    let pristineScratchCount = signingInspectionScratchCount(
       pristine, machine: ownMachine, addressLimit: UInt64.max, finalized: false,
+      requiresEntry: true),
+    let closureScratchCount = signingInspectionScratchCount(
+      closureFile, machine: ownMachine, addressLimit: UInt64.max, finalized: false,
       requiresEntry: true),
     let entitlementRange = inspected.notes.entitlements,
     let identifierRange = inspected.notes.buildID,
     let signatureRange = inspected.notes.signature,
     let trainRange = inspected.notes.train,
-    let scratch = arena.values(BlakeCv.self, scratchCount),
-    let message = arena.bytes(sizes.signingMessageBytes),
+    let scratch = arena.values(BlakeCv.self, max(pristineScratchCount, closureScratchCount)),
+    let message = arena.bytes(max(sizes.signingMessageBytes, closureSizes.signingMessageBytes)),
     let identityScratch = arena.values(BlakeCv.self, 54),
-    let edCertificate = arena.bytes(sizes.ed25519LeafCertificateBytes),
-    let mlCertificate = arena.bytes(sizes.mldsa65LeafCertificateBytes),
-    let rootCertificate = arena.bytes(sizes.rootCertificateBytes),
-    let edSubject = arena.bytes(sizes.ed25519LeafSubjectBytes),
-    let mlSubject = arena.bytes(sizes.mldsa65LeafSubjectBytes),
-    let chainWorkA = arena.bytes(sizes.chainWorkBytes),
-    let chainWorkB = arena.bytes(sizes.chainWorkBytes),
+    let edCertificate = arena.bytes(max(sizes.ed25519LeafCertificateBytes, closureSizes.ed25519LeafCertificateBytes)),
+    let mlCertificate = arena.bytes(max(sizes.mldsa65LeafCertificateBytes, closureSizes.mldsa65LeafCertificateBytes)),
+    let rootCertificate = arena.bytes(max(sizes.rootCertificateBytes, closureSizes.rootCertificateBytes)),
+    let edSubject = arena.bytes(max(sizes.ed25519LeafSubjectBytes, closureSizes.ed25519LeafSubjectBytes)),
+    let mlSubject = arena.bytes(max(sizes.mldsa65LeafSubjectBytes, closureSizes.mldsa65LeafSubjectBytes)),
+    let chainWorkA = arena.bytes(max(sizes.chainWorkBytes, closureSizes.chainWorkBytes)),
+    let chainWorkB = arena.bytes(max(sizes.chainWorkBytes, closureSizes.chainWorkBytes)),
     let mldsaWork = arena.values(Int32.self, 2048),
     let features = arena.bytes(512), let reducedFeatures = arena.bytes(512),
     let fallbackFeatures = arena.bytes(512),
@@ -584,6 +595,21 @@ public func probeMain(
     features: UnsafeRawBufferPointer(rebasing: features[0..<featureBytes]),
     noRevocations: UnsafeRawBufferPointer(rebasing: noRevocations[0..<emptyListBytes]),
     root: root)
+  // The closure fixture is independently signed by the probe identity. On
+  // aarch64 that is deliberately a second admission beside the independent W1
+  // image, so dependency resolution never weakens the independent-signer case.
+  let closureBench = AdmissionBench(
+    scratch: scratch,
+    workspace: NativeImageAuthenticationWorkspace(
+      signingMessage: message, identityScratch: identityScratch,
+      ed25519LeafCertificate: edCertificate, mldsa65LeafCertificate: mlCertificate,
+      rootCertificate: rootCertificate, ed25519LeafSubject: edSubject,
+      mldsa65LeafSubject: mlSubject, chainWorkA: chainWorkA, chainWorkB: chainWorkB,
+      mldsaWork: mldsaWork),
+    entitlements: UnsafeRawBufferPointer(policy),
+    features: UnsafeRawBufferPointer(rebasing: features[0..<featureBytes]),
+    noRevocations: UnsafeRawBufferPointer(rebasing: noRevocations[0..<emptyListBytes]),
+    root: closureRoot)
 
   // The executable segment: the first loadable program header with exactly
   // read and execute rights.
@@ -1059,6 +1085,7 @@ public func probeMain(
   probe.record(
     "loader-initializers", "signed-image-plan", "sealed-then-canonical-order",
     initializersSealedInOrder)
+  #endif
 
   // --- A signed dependency closure and process-start handoff (7.2 steps 3
   // to 5). ProbeLib is a real signed framework image: the process loader
@@ -1072,12 +1099,12 @@ public func probeMain(
     let libraryInspected = inspectELF(
       library, target: ownMachine, addressLimit: UInt64.max, finalized: false,
       requiresEntry: false, requiresLoaderRecords: true),
-    let executableRecordBytes = inspected.loaderRecords,
+    let executableRecordBytes = closureInspected.loaderRecords,
     let libraryRecordBytes = libraryInspected.loaderRecords,
-    let executableSpan = probeReservationBytes(of: inspected, file: pristine, machine: ownMachine),
+    let executableSpan = probeReservationBytes(of: closureInspected, file: closureFile, machine: ownMachine),
     let librarySpan = probeReservationBytes(of: libraryInspected, file: library, machine: ownMachine)
   {
-    let executableSection = UnsafeRawBufferPointer(rebasing: pristine[executableRecordBytes])
+    let executableSection = UnsafeRawBufferPointer(rebasing: closureFile[executableRecordBytes])
     let librarySection = UnsafeRawBufferPointer(rebasing: library[libraryRecordBytes])
     if let executableDirectory = inspectLoaderRecords(executableSection, addressLimit: executableSpan),
       let libraryDirectory = inspectLoaderRecords(librarySection, addressLimit: librarySpan),
@@ -1112,7 +1139,7 @@ public func probeMain(
         directory: libraryDirectory, section: librarySection,
         name: UnsafeRawBufferPointer(moduleBytes))
       var installer = ProbeClosureInstaller(
-        bench: bench, executableFile: pristine, executableInspected: inspected,
+        bench: closureBench, executableFile: closureFile, executableInspected: closureInspected,
         executableSpan: executableSpan, libraryFile: library,
         libraryInspected: libraryInspected, libraryRecords: libraryRecords,
         libraryExports: exportIndex, librarySpan: librarySpan, machine: ownMachine,
@@ -1136,7 +1163,8 @@ public func probeMain(
         0, records: executableRecords, context: .processMainThread, installer: &installer)
       var loadedClosure = false
       if case .loaded(first: 0, count: 2) = loaded {
-        loadedClosure = process.count == 2 && installer.finished
+        loadedClosure = closureBench.admit(closureFile) == nil
+          && process.count == 2 && installer.finished
           && installer.libraryBase != 0 && installer.executableBase != 0
           && installer.executableImport == installer.libraryBase + 0x4010
       }
@@ -1156,10 +1184,10 @@ public func probeMain(
           && firstRun.image == 0 && firstRun.address == installer.libraryBase + 0x4010
           && firstRun.typeTag == 0xd441_5060 && firstRun.priority == 3
           && secondRun.image == 1
-          && secondRun.address == installer.executableBase + inspected.entry + 0x30
+          && secondRun.address == installer.executableBase + closureInspected.entry + 0x30
           && secondRun.typeTag == 0xd441_5060 && secondRun.priority == 4
           && thirdRun.image == 1
-          && thirdRun.address == installer.executableBase + inspected.entry + 0x10
+          && thirdRun.address == installer.executableBase + closureInspected.entry + 0x10
           && thirdRun.typeTag == 0xd441_5060 && thirdRun.priority == 4
           && fourthStep == .done
       }
@@ -1181,7 +1209,6 @@ public func probeMain(
   probe.record(
     "loader-process", "process-unload", "images-removed-and-closed-newest-first",
     closureUnloadNewestFirst)
-  #endif
 
   // --- Every relocation kind (section 7.3). --------------------------------
   let imageBase: UInt64 = 0x0000_0040_0000_0000

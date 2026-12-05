@@ -632,6 +632,27 @@ The checker compiles `MpReadable` allocation-free for all three targets.
 The conversion also ends the array's quadratic head removal: reads now
 advance a cursor rather than shifting every retained byte.
 
+NET-123 continues the pipe conversion with its subflow registry. The
+RFC 8684 §3.7 integrity machines — which subflows the session carries
+and the fallback decision each has reached — move from a growing
+dictionary into `MpIntegrityTable`, fixed owner-supplied word memory
+formatted at pipe creation. One entry is two words (the subflow's id and
+its machine's scalar decisions), found by walking the entries exactly as
+the coupled scheduler's flight words are walked, and the machine is
+reconstructed for mutation and carried back rather than living outside
+the memory. A full table refuses a further registration: the refusal is
+memory geometry like the connection table's slots, so `addSubflow`
+answers false before the scheduler or any pipe state changes, and the
+pump refuses the join before anything binds — the peer's handshake
+simply never completes, exactly as a full connection table refuses a
+connection. Re-registration of a live id restarts its machine without
+consuming a further entry, exactly as overwriting the dictionary entry
+did. `MpIntegrityStore` is the intermediate hosted owner (32 subflows,
+single-digit counts being what sessions carry in practice); when the
+rest of the pipe converts, that memory becomes the composition owner's
+supply exactly as the mailbox conversions did. The checker compiles
+`MpSubflowStates` allocation-free for all three targets.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

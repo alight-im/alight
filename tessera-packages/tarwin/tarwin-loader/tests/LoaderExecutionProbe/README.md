@@ -23,9 +23,11 @@ root as its only trust anchor.
 - aarch64: `tessera.init` from the interop fixture archive, signed outside
   this repository's code. `Extract.swift` takes it and its root certificate
   out of the archive on the host.
-- x64 and rv64: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
+- every machine: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
   executable of the machine and the signed `ProbeLib` framework its one
-  package import resolves. The executable carries one executable page with a
+  package import resolves. On aarch64 this is a second executable beside the
+  independently signed image; on x64 and rv64 it is the image under test. The
+  executable carries one executable page with a
   landing pad and a return; a writable data fragment with RELR, authenticated,
   function-import, runtime-entry, dispatch and TLS slots, one CPU feature byte
   and one DISPATCH64 data field; file and zero-filled TLS storage described by
@@ -46,7 +48,7 @@ root as its only trust anchor.
 | `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS, feature and DISPATCH64 field records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the slot and referring data field receive the same selected virtual address, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back including the field; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
 | `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; after the initial layout closes its 64 KiB surplus, a late block gets a distinct signed TP-relative offset and initializes both existing thread blocks, while overlapping thread blocks are refused before any write |
 | `loader-initializers` | on x64/rv64 the signed `.tirinit` plan emits nothing before its one-way seal, then emits exactly the signed canonical `(priority, function index)` order rather than text order |
-| `loader-process` | on x64/rv64 a missing `ProbeLib` is refused as `TIR-RT-0200` with nothing installed; the signed `ProbeLib` framework is then admitted, opened and installed before the executable, the executable import resolves through the framework's real dynamic export index, the process main thread receives the framework initializer before the executable's two canonical initializers, and process unload removes and closes images newest first |
+| `loader-process` | on every machine a missing `ProbeLib` is refused as `TIR-RT-0200` with nothing installed; the signed `ProbeLib` framework is then admitted, opened and installed before the executable, the executable import resolves through the framework's real dynamic export index, the process main thread receives the framework initializer before the executable's two canonical initializers, and process unload removes and closes images newest first |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -58,9 +60,9 @@ count of admission, a refusal, one page-in and each relocation pass
 
 ## Limits
 
-- The x64 and rv64 images are signed by this repository's own signing code,
-  so on those two machines signer and verifier share an implementation; only
-  the aarch64 image has an independent signer. Their import resolution input
+- The repository-generated closure images are signed by this repository's own
+  signing code, so signer and verifier share an implementation for them; the
+  aarch64 image-integrity input keeps its independent signer. Their import resolution input
   is the probe's trusted constant in the direct-binding suite; the process-closure
   suite separately resolves the same import through the signed framework's real
   export index. GPU records remain absent. Dispatch and feature-byte state are
@@ -71,10 +73,12 @@ count of admission, a refusal, one page-in and each relocation pass
   authenticated template shape rather than loading a second framework through
   a dependency closure, and its two destinations are quiescent by construction
   rather than running threads stopped and resumed by process management. The
-  independent aarch64 image has no
-  relocation write before its import, so its
+  independent aarch64 image has no relocation write before its import, so its
   rollback case proves a refusal leaves that slot in its signed state;
-  rollback of earlier relocation writes is the x64/rv64 case above.
+  rollback of earlier relocation writes is the x64/rv64 case above. The
+  aarch64 closure suite uses the repository-signed executable only for closure
+  resolution and initializer ordering; it does not replace the independent
+  image's authentication, page-integrity or process-key import evidence.
 - On aarch64 authenticated relocations are signed with `pacia` under a key
   the boot code installs, and checked with `autia`. The kernel-facing
   implementation is `TarwinProcessKeys.ArmProcessKeySigner` over the security

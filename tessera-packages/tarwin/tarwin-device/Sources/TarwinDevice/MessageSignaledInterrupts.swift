@@ -391,6 +391,410 @@ public struct MsiXVectorAllocator: Equatable, Sendable {
   }
 }
 
+/// The message-signaled mechanism selected for one device lease. MSI and
+/// MSI-X are never mixed on one lease: existing vectors must keep their exact
+/// meaning while later batches are added, and the architecture does not give
+/// the kernel a safe serialized way to change a live function from one
+/// mechanism to the other.
+public enum PciMessageInterruptMechanism: Equatable, Sendable {
+  case msi
+  case msix
+}
+
+/// The controller owner's deterministic mechanism policy. Preferring MSI-X is
+/// the usual PCI policy because it carries non-power-of-two counts, sparse
+/// table indices and up to 2,048 vectors. The fallback is considered only
+/// before the first live vector exists; once a mechanism is selected it is
+/// locked until every vector of the lease generation using it has retired.
+public enum PciMessageInterruptMechanismPreference: Equatable, Sendable {
+  case preferMsiX
+  case preferMsi
+  case msiXOnly
+  case msiOnly
+}
+
+public enum PciMessageVectorAllocationRefusal: Error, Equatable, Sendable {
+  /// The policy has no present capability it may use at all.
+  case noUsableCapability
+  /// The requested count or ordinal range can never be represented, even in
+  /// a completely unused capability.
+  case unsupportedCount
+  /// `firstOrdinal + count` crosses the architecture's 2,048-entry vector
+  /// ordinal space.
+  case invalidOrdinalRange
+  /// An ordinal in the batch is already live. The caller's ordinal stream is
+  /// kernel-owned, so this is malformed composition evidence, not exhaustion.
+  case ordinalInUse
+  /// The output storage does not exactly match the requested batch.
+  case outputMismatch
+  /// The selected mechanism is structurally able to carry the count but its
+  /// remaining table/vector state cannot carry this batch now.
+  case exhausted
+}
+
+public enum PciMessageVectorRetirementRejection: Error, Equatable, Sendable {
+  case invalidOrdinalRange
+  case outputMismatch
+  case unknownOrdinal
+  /// The ordinal map, mechanism or MSI-X index owner disagree. Such state is
+  /// never partially repaired by retirement.
+  case inconsistentVectorOwnership
+}
+
+/// The live binding of one kernel interrupt ordinal to the function-local
+/// MSI/MSI-X vector index that hardware programming and activation must use.
+/// Ordinals are dense in allocation order for the kernel; vector indices are
+/// hardware table positions and need not equal them after a failed batch is
+/// retired and later indices are reused.
+public struct PciMessageVectorBinding: Equatable, Sendable {
+  public let ordinal: UInt16
+  public let vector: UInt16
+  public let mechanism: PciMessageInterruptMechanism
+
+  public init(ordinal: UInt16, vector: UInt16, mechanism: PciMessageInterruptMechanism) {
+    self.ordinal = ordinal
+    self.vector = vector
+    self.mechanism = mechanism
+  }
+}
+
+/// Packed ordinal-to-vector ownership for the architecture's 2,048 vector
+/// ordinals. Each vector index needs eleven bits, so the complete arbitrary
+/// map is exactly 352 words plus 32-word liveness and batch-boundary bitmaps.
+/// This is constant storage and constant-time lookup; activation never scans
+/// the MSI-X table.
+private struct PciVectorOrdinalMap: Equatable, Sendable {
+  private var values = InlineArray<352, UInt64>(repeating: 0)
+  private var live = InlineArray<32, UInt64>(repeating: 0)
+  private var batchStarts = InlineArray<32, UInt64>(repeating: 0)
+  private var batchEnds = InlineArray<32, UInt64>(repeating: 0)
+
+  init() {}
+
+  static func == (left: PciVectorOrdinalMap, right: PciVectorOrdinalMap) -> Bool {
+    for word in 0..<352 where left.values[word] != right.values[word] { return false }
+    for word in 0..<32
+    where left.live[word] != right.live[word]
+      || left.batchStarts[word] != right.batchStarts[word]
+      || left.batchEnds[word] != right.batchEnds[word]
+    { return false }
+    return true
+  }
+
+  private func bit(_ bitmap: borrowing InlineArray<32, UInt64>, _ ordinal: UInt16) -> Bool {
+    bitmap[Int(ordinal >> 6)] & (UInt64(1) << UInt64(ordinal & 63)) != 0
+  }
+
+  private mutating func setBit(
+    _ bitmap: inout InlineArray<32, UInt64>, _ ordinal: UInt16, _ value: Bool
+  ) {
+    let bit = UInt64(1) << UInt64(ordinal & 63)
+    if value {
+      bitmap[Int(ordinal >> 6)] |= bit
+    } else {
+      bitmap[Int(ordinal >> 6)] &= ~bit
+    }
+  }
+
+  func isLive(_ ordinal: UInt16) -> Bool {
+    guard ordinal < 2048 else { return false }
+    return live[Int(ordinal >> 6)] & (UInt64(1) << UInt64(ordinal & 63)) != 0
+  }
+
+  func isExactBatch(firstOrdinal: UInt32, count: UInt16) -> Bool {
+    guard count != 0, UInt64(firstOrdinal) + UInt64(count) <= 2048 else { return false }
+    let first = UInt16(firstOrdinal)
+    let last = UInt16(firstOrdinal + UInt32(count - 1))
+    guard bit(batchStarts, first), bit(batchEnds, last) else { return false }
+    for offset in 0..<Int(count) {
+      let ordinal = UInt16(firstOrdinal + UInt32(offset))
+      if ordinal != first, bit(batchStarts, ordinal) { return false }
+      if ordinal != last, bit(batchEnds, ordinal) { return false }
+    }
+    return true
+  }
+
+  mutating func markBatch(firstOrdinal: UInt32, count: UInt16) {
+    let first = UInt16(firstOrdinal)
+    let last = UInt16(firstOrdinal + UInt32(count - 1))
+    setBit(&batchStarts, first, true)
+    setBit(&batchEnds, last, true)
+  }
+
+  mutating func clearBatch(firstOrdinal: UInt32, count: UInt16) {
+    let first = UInt16(firstOrdinal)
+    let last = UInt16(firstOrdinal + UInt32(count - 1))
+    setBit(&batchStarts, first, false)
+    setBit(&batchEnds, last, false)
+  }
+
+  private func packedVector(at ordinal: UInt16) -> UInt16 {
+    let bit = Int(ordinal) * 11
+    let word = bit >> 6
+    let shift = bit & 63
+    var value = (values[word] >> shift) & 0x7ff
+    if shift > 53 {
+      let lowBits = 64 - shift
+      let highBits = 11 - lowBits
+      value |= (values[word + 1] & ((UInt64(1) << highBits) - 1)) << lowBits
+    }
+    return UInt16(value)
+  }
+
+  private mutating func writeVector(_ vector: UInt16, at ordinal: UInt16) {
+    let bit = Int(ordinal) * 11
+    let word = bit >> 6
+    let shift = bit & 63
+    values[word] &= ~(UInt64(0x7ff) << shift)
+    values[word] |= UInt64(vector) << shift
+    if shift > 53 {
+      let lowBits = 64 - shift
+      let highBits = 11 - lowBits
+      let highMask = (UInt64(1) << highBits) - 1
+      values[word + 1] &= ~highMask
+      values[word + 1] |= UInt64(vector) >> lowBits
+    }
+  }
+
+  mutating func insert(ordinal: UInt16, vector: UInt16) -> Bool {
+    guard ordinal < 2048, vector < 2048, !isLive(ordinal) else { return false }
+    writeVector(vector, at: ordinal)
+    live[Int(ordinal >> 6)] |= UInt64(1) << UInt64(ordinal & 63)
+    return true
+  }
+
+  mutating func clear(ordinal: UInt16) -> Bool {
+    guard ordinal < 2048, isLive(ordinal) else { return false }
+    live[Int(ordinal >> 6)] &= ~(UInt64(1) << UInt64(ordinal & 63))
+    writeVector(0, at: ordinal)
+    return true
+  }
+
+  func vector(for ordinal: UInt16) -> UInt16? {
+    guard isLive(ordinal) else { return nil }
+    return packedVector(at: ordinal)
+  }
+}
+
+/// Per-lease owner of message-signaled vector geometry. The inventory proves
+/// the immutable capability shape; this value owns the live mechanism choice,
+/// MSI's function-wide allocation, MSI-X's sparse table indices and the exact
+/// ordinal-to-vector map used by later activation and retirement. Selection,
+/// failure and retirement are atomic: a refused operation changes no index,
+/// ordinal or mechanism state.
+public struct PciMessageVectorAllocator: Equatable, Sendable {
+  public let inventory: MessageSignaledInterruptInventory
+  public let preference: PciMessageInterruptMechanismPreference
+  public private(set) var activeMechanism: PciMessageInterruptMechanism?
+  private var msiAllocatedCount: UInt16 = 0
+  private var msixAllocator: MsiXVectorAllocator?
+  private var ordinals = PciVectorOrdinalMap()
+  private var liveVectorCount: UInt16 = 0
+
+  public init(
+    inventory: MessageSignaledInterruptInventory,
+    preference: PciMessageInterruptMechanismPreference = .preferMsiX
+  ) {
+    self.inventory = inventory
+    self.preference = preference
+    if let msix = inventory.msix {
+      msixAllocator = MsiXVectorAllocator(tableSize: msix.tableSize)
+    }
+  }
+
+  public static func == (left: PciMessageVectorAllocator, right: PciMessageVectorAllocator)
+    -> Bool
+  {
+    left.inventory == right.inventory && left.preference == right.preference
+      && left.activeMechanism == right.activeMechanism
+      && left.msiAllocatedCount == right.msiAllocatedCount
+      && left.msixAllocator == right.msixAllocator
+      && left.ordinals == right.ordinals
+      && left.liveVectorCount == right.liveVectorCount
+  }
+
+  /// How many ordinals currently have live vector bindings.
+  public var liveCount: UInt16 { liveVectorCount }
+
+  private func allows(_ mechanism: PciMessageInterruptMechanism) -> Bool {
+    switch (preference, mechanism) {
+    case (.preferMsiX, _), (.preferMsi, _), (.msiXOnly, .msix), (.msiOnly, .msi):
+      return true
+    default:
+      return false
+    }
+  }
+
+  private func mechanismOrder()
+    -> (PciMessageInterruptMechanism, PciMessageInterruptMechanism?)
+  {
+    switch preference {
+    case .preferMsiX: return (.msix, .msi)
+    case .preferMsi: return (.msi, .msix)
+    case .msiXOnly: return (.msix, nil)
+    case .msiOnly: return (.msi, nil)
+    }
+  }
+
+  private func structurallySupports(
+    _ mechanism: PciMessageInterruptMechanism, count: UInt16
+  ) -> Bool {
+    switch mechanism {
+    case .msi:
+      inventory.msi?.supportsExactAllocation(count: count) ?? false
+    case .msix:
+      inventory.msix.map { count <= $0.tableSize } ?? false
+    }
+  }
+
+  private func presentlySupports(
+    _ mechanism: PciMessageInterruptMechanism, count: UInt16
+  ) -> Bool {
+    guard structurallySupports(mechanism, count: count) else { return false }
+    switch mechanism {
+    case .msi:
+      return msiAllocatedCount == 0
+    case .msix:
+      guard let msixAllocator else { return false }
+      return count <= msixAllocator.freeCount
+    }
+  }
+
+  private func candidate(for count: UInt16) -> PciMessageInterruptMechanism? {
+    let (first, second) = mechanismOrder()
+    if allows(first), presentlySupports(first, count: count) { return first }
+    if let second, allows(second), presentlySupports(second, count: count) { return second }
+    return nil
+  }
+
+  private func selectionRefusal(for count: UInt16) -> PciMessageVectorAllocationRefusal {
+    let usable = (allows(.msi) && inventory.msi != nil)
+      || (allows(.msix) && inventory.msix != nil)
+    guard usable else { return .noUsableCapability }
+    let representable = (allows(.msi) && structurallySupports(.msi, count: count))
+      || (allows(.msix) && structurallySupports(.msix, count: count))
+    return representable ? .exhausted : .unsupportedCount
+  }
+
+  /// Allocate exactly `count` vectors beginning at kernel ordinal
+  /// `firstOrdinal`, writing their function-local vector indices in ordinal
+  /// order. `vectors.count` must be exactly `count`; the caller owns that
+  /// storage. A failure writes no ownership state. When the batch is later
+  /// released or retired, `retire` uses the same ordinal range and recovers
+  /// these hardware indices rather than assuming they equal the ordinals.
+  public mutating func allocate(
+    firstOrdinal: UInt32, count: UInt16,
+    into vectors: UnsafeMutableBufferPointer<UInt16>
+  ) -> Result<PciMessageInterruptMechanism, PciMessageVectorAllocationRefusal> {
+    guard count != 0, count <= 2048 else { return .failure(.unsupportedCount) }
+    guard vectors.count == Int(count) else { return .failure(.outputMismatch) }
+    guard UInt64(firstOrdinal) + UInt64(count) <= 2048 else {
+      return .failure(.invalidOrdinalRange)
+    }
+    for index in 0..<Int(count) {
+      let ordinal = UInt16(firstOrdinal + UInt32(index))
+      guard !ordinals.isLive(ordinal) else { return .failure(.ordinalInUse) }
+    }
+
+    let mechanism: PciMessageInterruptMechanism
+    if let activeMechanism {
+      mechanism = activeMechanism
+      guard structurallySupports(mechanism, count: count) else {
+        return .failure(.unsupportedCount)
+      }
+      guard presentlySupports(mechanism, count: count) else { return .failure(.exhausted) }
+    } else {
+      guard let selected = candidate(for: count) else {
+        return .failure(selectionRefusal(for: count))
+      }
+      mechanism = selected
+    }
+
+    switch mechanism {
+    case .msi:
+      for index in 0..<Int(count) { vectors[index] = UInt16(index) }
+    case .msix:
+      guard var owner = msixAllocator, owner.allocate(into: vectors) else {
+        return .failure(.exhausted)
+      }
+      msixAllocator = owner
+    }
+    for index in 0..<Int(count) {
+      let ordinal = UInt16(firstOrdinal + UInt32(index))
+      // The whole range was validated before any vector index or ordinal was
+      // consumed, so insertion cannot fail here.
+      let inserted = ordinals.insert(ordinal: ordinal, vector: vectors[index])
+      precondition(inserted)
+    }
+    ordinals.markBatch(firstOrdinal: firstOrdinal, count: count)
+    liveVectorCount += count
+    activeMechanism = mechanism
+    if mechanism == .msi { msiAllocatedCount = count }
+    return .success(mechanism)
+  }
+
+  /// Retire the exact allocation batch beginning at `firstOrdinal`, writing
+  /// the hardware vector indices it owned in ordinal order. The batch is
+  /// validated as a whole before any MSI-X index or ordinal becomes reusable.
+  /// When it is the last live batch the mechanism lock is released too: this
+  /// is the failed-publication path, while lease teardown destroys the whole
+  /// allocator rather than reusing its epoch.
+  public mutating func retire(
+    firstOrdinal: UInt32, count: UInt16,
+    into vectors: UnsafeMutableBufferPointer<UInt16>
+  ) -> Result<PciMessageInterruptMechanism, PciMessageVectorRetirementRejection> {
+    guard count != 0, count <= 2048, UInt64(firstOrdinal) + UInt64(count) <= 2048 else {
+      return .failure(.invalidOrdinalRange)
+    }
+    guard vectors.count == Int(count) else { return .failure(.outputMismatch) }
+    guard let mechanism = activeMechanism else { return .failure(.unknownOrdinal) }
+    guard ordinals.isExactBatch(firstOrdinal: firstOrdinal, count: count) else {
+      return .failure(.inconsistentVectorOwnership)
+    }
+    if mechanism == .msi, count != msiAllocatedCount {
+      return .failure(.inconsistentVectorOwnership)
+    }
+    for index in 0..<Int(count) {
+      let ordinal = UInt16(firstOrdinal + UInt32(index))
+      guard let vector = ordinals.vector(for: ordinal) else { return .failure(.unknownOrdinal) }
+      if mechanism == .msi, vector != UInt16(index) {
+        return .failure(.inconsistentVectorOwnership)
+      }
+    }
+    for index in 0..<Int(count) {
+      let ordinal = UInt16(firstOrdinal + UInt32(index))
+      vectors[index] = ordinals.vector(for: ordinal) ?? 0
+    }
+    if mechanism == .msix {
+      guard var owner = msixAllocator,
+        owner.retire(UnsafeBufferPointer(rebasing: vectors[0..<Int(count)]))
+      else { return .failure(.inconsistentVectorOwnership) }
+      msixAllocator = owner
+    }
+    for index in 0..<Int(count) {
+      let ordinal = UInt16(firstOrdinal + UInt32(index))
+      let cleared = ordinals.clear(ordinal: ordinal)
+      precondition(cleared)
+    }
+    ordinals.clearBatch(firstOrdinal: firstOrdinal, count: count)
+    liveVectorCount -= count
+    if mechanism == .msi { msiAllocatedCount = 0 }
+    if liveVectorCount == 0 { activeMechanism = nil }
+    return .success(mechanism)
+  }
+
+  /// The live vector binding activation must program or unmask for one kernel
+  /// ordinal, or nil when the ordinal is outside the architecture or has no
+  /// live vector. This is the constant-time reverse of allocation's sparse
+  /// MSI-X index ownership.
+  public func binding(ordinal: UInt32) -> PciMessageVectorBinding? {
+    guard ordinal < 2048, let mechanism = activeMechanism else { return nil }
+    let narrow = UInt16(ordinal)
+    guard let vector = ordinals.vector(for: narrow) else { return nil }
+    return PciMessageVectorBinding(ordinal: narrow, vector: vector, mechanism: mechanism)
+  }
+}
+
 #if !hasFeature(Embedded)
   // Hosted conveniences for tools and tests; each calls the fixed-storage
   // entry point above.

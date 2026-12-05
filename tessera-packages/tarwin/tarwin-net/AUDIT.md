@@ -622,6 +622,17 @@ tag scratch and output framing scratch in owner memory fixed before the
 link exists. Neighbor runtimes and route storage remain owner composition
 state behind explicit access. The class facade, runtime array, allocations
 and packet copies move to `EthernetLinkHosted.swift` outside the profile.
+NET-122 opens the multipath pipe's conversion member by member, exactly as
+the connection's went: the session's ordered reassembly output is
+`MpReadableRing` over byte memory fixed at pipe creation, sized to the
+initial receive budget so wire admission is exact memory accounting.
+NET-123 converts the pipe's subflow registry: the RFC 8684 §3.7 integrity
+machines move from a growing dictionary into `MpIntegrityTable`
+(`MpSubflowStates`), fixed owner-supplied words formatted at pipe
+creation. A full table refuses a further registration before any pipe or
+scheduler state changes, and the pump refuses such a join before anything
+binds — memory geometry backpressure exactly like a full connection
+table. `MpIntegrityStore` is the intermediate hosted owner at 32 subflows.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

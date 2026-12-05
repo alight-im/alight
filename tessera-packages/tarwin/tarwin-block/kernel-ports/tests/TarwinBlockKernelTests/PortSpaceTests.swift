@@ -498,4 +498,109 @@ final class KernelPortsTests: XCTestCase {
     XCTAssertEqual(record.close(), .destroy)
   }
 
+  /// Enforcement is decided once, at submission: a driver restart replays
+  /// exactly the stamped command, so the wire class of the replay is the
+  /// authenticated class of the original submission — never the client's
+  /// request byte and never a restamped answer from a later machine state.
+  /// The replay keeps the one port credit the operation was reserved with,
+  /// a reply of the dead driver's epoch is not a completion, and the
+  /// operation still finishes through the exact retained port object.
+  func testQosStampedReplayKeepsTheEnforcedClassAcrossDriverRestart() {
+    let spacePointer = fakeSpace()
+    defer { releaseFakeSpace(spacePointer) }
+    let space = spacePointer.pointee
+    let ids = KoidSource()
+    guard let record = space.makePort(koidSource: ids) else { return XCTFail("fake port rejected") }
+    let machine = KernelPortFakeMachine()
+    let (portSlots, portBuckets) = adapterStorage(2, 4)
+    let queueSlots = initializedBlockSlots(8)
+    let (ceilingSlots, ceilingBuckets) = initializedCeilingStorage(4)
+    let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096 + 8192, alignment: 4096)
+    defer {
+      portSlots.deallocate()
+      portBuckets.deallocate()
+      queueSlots.deinitialize()
+      queueSlots.deallocate()
+      ceilingSlots.deinitialize()
+      ceilingSlots.deallocate()
+      ceilingBuckets.deinitialize()
+      ceilingBuckets.deallocate()
+      ringMemory.deallocate()
+    }
+    guard var ports = BlockKernelPorts(
+      space: UnsafePointer(spacePointer), machine: machine, slots: portSlots, buckets: portBuckets)
+    else { return XCTFail("adapter storage rejected") }
+    guard let limits = BlockLimits(
+      capacity: 64, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false),
+      var queue = PortBlockQueue(limits: limits, queueCount: 1, depth: 4, slots: queueSlots),
+      let ceilings = BlockQosProcessCeilings(slots: ceilingSlots, buckets: ceilingBuckets),
+      let mapping = IoRingMapping(initializing: ringMemory, count: 64, stride: 64),
+      var requestWriter = mapping.endpoint(completion: false, producer: true),
+      var requestReader = mapping.endpoint(completion: false, producer: false)
+    else { return XCTFail("fixture storage rejected") }
+    var threading = BlockQosProcessThreading(
+      context: KernelPortExecutionContext(
+        effectiveClass: BlockThreadClass.interactive, process: 44),
+      ceilings: ceilings)
+    XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.utility, process: 44))
+
+    let submitted = BlockQosSubmission.stamped(
+      &queue,
+      BlockCommand(op: .read, lba: 4, blocks: 2, qos: .background, queue: 0),
+      requested: .deadline, object: 9, key: 11, port: record.koid,
+      ports: &ports, threading: &threading)
+    guard let id = submitted, id != 0 else { return XCTFail("stamped submission rejected") }
+    let firstEpoch = queue.epoch
+
+    guard case .ring(.transferred) = queue.publish(
+      queue: 0,
+      payload: { _, _ in BlockPayload(list: 16, vectors: 1) },
+      ring: &requestWriter)
+    else { return XCTFail("stamped command did not publish") }
+    var firstRecord = RingRecord()
+    guard case .transferred = requestReader.pop(into: &firstRecord),
+      let firstWire = BlockRequest(record: firstRecord, epoch: firstEpoch, queue: 0)
+    else { return XCTFail("published request did not decode") }
+    XCTAssertEqual(firstWire.id, id)
+    XCTAssertEqual(firstWire.qos, .utility)
+
+    queue.stop()
+    XCTAssertTrue(queue.recover(removed: false) { true })
+    XCTAssertNotEqual(queue.epoch, firstEpoch)
+    XCTAssertEqual(ports.count, 1, "replay must not reserve a second port credit")
+
+    let staleReply = BlockCompletion(id: id, epoch: firstEpoch, queue: 0, status: .ok).record()
+    XCTAssertNil(queue.receive(queue: 0, record: staleReply))
+
+    guard case .ring(.transferred) = queue.publish(
+      queue: 0,
+      payload: { _, _ in BlockPayload(list: 16, vectors: 1) },
+      ring: &requestWriter)
+    else { return XCTFail("replay did not publish") }
+    var replayRecord = RingRecord()
+    guard case .transferred = requestReader.pop(into: &replayRecord),
+      let replay = BlockRequest(record: replayRecord, epoch: queue.epoch, queue: 0)
+    else { return XCTFail("replayed request did not decode") }
+    XCTAssertEqual(replay.id, id)
+    XCTAssertEqual(replay.lba, 4)
+    XCTAssertEqual(replay.blocks, 2)
+    XCTAssertEqual(replay.qos, .utility, "replay carries the enforced class, byte-exactly")
+    var extraRecord = RingRecord()
+    if case .transferred = requestReader.pop(into: &extraRecord) {
+      XCTFail("restart republished work the driver never accepted")
+    }
+
+    let reply = BlockCompletion(id: id, epoch: queue.epoch, queue: 0, status: .ok).record()
+    XCTAssertEqual(queue.receive(queue: 0, record: reply), id)
+    XCTAssertEqual(
+      queue.release(id: id, at: 41, ports: &ports) { retiring in retiring == id }, true)
+    XCTAssertEqual(ports.count, 0)
+    let packet = record.port.pointee.take()
+    XCTAssertEqual(packet?.key, 11)
+    XCTAssertEqual(packet?.result0, 1024)
+    XCTAssertEqual(machine.wakes.map(\.port), [record.koid])
+    XCTAssertEqual(record.close(), .destroy)
+  }
+
 }

@@ -29,6 +29,20 @@ note_gate_failure() {
     printf '%s\n' "$1" >> "$out/gate-failures"
 }
 
+# Machine-local absence is evidence of a different kind: a gate the host
+# cannot execute is missing harness evidence, never a failure, but the run
+# still records it in gate-skipped. Without that record the closing summary
+# reads "none failed" on a host where half the matrix never executed, which
+# is indistinguishable from a full green run. The helper emits the same
+# skip line the gates always printed, so the interleaved reporting of which
+# gate missed which equipment is unchanged; the accounting is what is new.
+# Every skip message names its gate before the first colon, and that label
+# is what the file records.
+skip_gate() {
+    echo "$1" >&2
+    printf '%s\n' "${1%%:*}" >> "$out/gate-skipped"
+}
+
 # The host SwiftPM suites are gates exactly like the scripts below: a
 # failing test target is the failure of that package's evidence, never a
 # reason the remaining packages lose theirs. The failure record names the
@@ -70,7 +84,7 @@ run_script() {
     # 77 is the probes' own skip verdict: the host cannot execute the probe
     # (no KVM, a missing accelerator), so it is reported rather than failed.
     if [ "$status" -eq 77 ]; then
-        echo "$script: not run on this host (exit 77)" >&2
+        skip_gate "$script: not run on this host (exit 77)"
         return 0
     fi
     if [ "$status" -ne 0 ] && [ "${tarwin_gate_no_record:-}" != yes ]; then
@@ -167,7 +181,7 @@ run_probe() {
     script=$2
     shift 2
     if ! have "$qemu" || ! have timeout; then
-        echo "$script: not run on this host ($qemu or timeout is not on PATH)" >&2
+        skip_gate "$script: not run on this host ($qemu or timeout is not on PATH)"
         return 0
     fi
     run_script "$script" "$@"
@@ -429,15 +443,15 @@ run_embedded_probe() {
     script=$2
     target=$3
     if ! have_swiftq; then
-        echo "$script: not run on this host (the swiftq compile queue is not available)" >&2
+        skip_gate "$script: not run on this host (the swiftq compile queue is not available)"
         return 0
     fi
     if ! have "$qemu" || ! have timeout; then
-        echo "$script: not run on this host ($qemu or timeout is not on PATH)" >&2
+        skip_gate "$script: not run on this host ($qemu or timeout is not on PATH)"
         return 0
     fi
     if ! embedded_swift_capable "$target"; then
-        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for $target)" >&2
+        skip_gate "$script: not run on this host (swiftc cannot compile Embedded Swift for $target)"
         return 0
     fi
     run_script_embedded "$script"
@@ -468,7 +482,7 @@ run_compile_script() {
     script=$1
     shift
     if ! have_swiftq; then
-        echo "$script: not run on this host (the swiftq compile queue is not available)" >&2
+        skip_gate "$script: not run on this host (the swiftq compile queue is not available)"
         return 0
     fi
     if script_queues_compiles "$script"; then
@@ -482,7 +496,7 @@ run_embedded_script() {
     script=$1
     shift
     if ! have_swiftq; then
-        echo "$script: not run on this host (the swiftq compile queue is not available)" >&2
+        skip_gate "$script: not run on this host (the swiftq compile queue is not available)"
         return 0
     fi
     embedded_missing_targets=""
@@ -492,7 +506,7 @@ run_embedded_script() {
         fi
     done
     if [ -n "$embedded_missing_targets" ]; then
-        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for$embedded_missing_targets)" >&2
+        skip_gate "$script: not run on this host (swiftc cannot compile Embedded Swift for$embedded_missing_targets)"
         return 0
     fi
     if script_queues_compiles "$script"; then
@@ -514,7 +528,7 @@ guest_archs=${guest_archs# }
 run_multiarch_probe() {
     script=$1
     if [ -z "$guest_archs" ] || ! have timeout; then
-        echo "$script: not run on this host (no QEMU system emulator or timeout is on PATH)" >&2
+        skip_gate "$script: not run on this host (no QEMU system emulator or timeout is on PATH)"
         return 0
     fi
     # The architecture list is a deliberate word split: one argument per ISA.
@@ -552,7 +566,7 @@ select_embedded_archs() {
 run_embedded_multiarch_probe() {
     script=$1
     if [ -z "$guest_archs" ] || ! have timeout; then
-        echo "$script: not run on this host (no QEMU system emulator or timeout is on PATH)" >&2
+        skip_gate "$script: not run on this host (no QEMU system emulator or timeout is on PATH)"
         return 0
     fi
     # The architecture list is a deliberate word split: one argument per ISA.
@@ -564,11 +578,11 @@ run_embedded_multiarch_probe() {
         embedded_missing=" $embedded_missing"
     fi
     if [ -z "$embedded_archs" ]; then
-        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)" >&2
+        skip_gate "$script: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)"
         return 0
     fi
     if [ -n "$embedded_missing" ]; then
-        echo "$script: not run for$embedded_missing on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+        skip_gate "$script: not run for$embedded_missing on this host (swiftc cannot compile that ISA's Embedded Swift target)"
     fi
     # The architecture list is a deliberate word split: one argument per ISA.
     # shellcheck disable=SC2086
@@ -797,7 +811,7 @@ run_embedded_script "$root/tarwin-panic/faults/check-kernel-profile.sh" aarch64-
 if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
     run_embedded_script "$root/tarwin-panic/recovery/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
-    echo "recovery embedded compile and link: not run on this host (no complete swift, swiftc, clang, ld.lld and llvm-nm toolchain)" >&2
+    skip_gate "recovery embedded compile and link: not run on this host (no complete swift, swiftc, clang, ld.lld and llvm-nm toolchain)"
 fi
 run_embedded_script "$root/tarwin-panic/recovery/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-device/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
@@ -840,7 +854,7 @@ if have nice; then
     run_embedded_script "$root/tarwin-power/check-firmware-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-power/check-policy-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
-    echo "power embedded profile gates: not run on this host (nice is not on PATH)" >&2
+    skip_gate "power embedded profile gates: not run on this host (nice is not on PATH)"
 fi
 
 # The tree-wide freestanding compile gate compiles the whole kernel module
@@ -858,7 +872,7 @@ fi
 if have nice && { have swiftq || [ -n "${TARWIN_SWIFTQ:-}" ]; }; then
     run_embedded_script "$root/conformance/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
-    echo "freestanding compile gate: not run on this host (nice or the swiftq compile queue is not available)" >&2
+    skip_gate "freestanding compile gate: not run on this host (nice or the swiftq compile queue is not available)"
 fi
 
 # The kernel-composition module gates. The kernel-profile gates above hold
@@ -938,18 +952,18 @@ if have nice; then
         run_embedded_script "$root/tarwin-gpu/gpu-donation/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
         run_embedded_script "$root/tarwin-gpu/gpu-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     else
-        echo "object-disassembling embedded gates: not run on this host (llvm-objdump is not available)" >&2
+        skip_gate "object-disassembling embedded gates: not run on this host (llvm-objdump is not available)"
     fi
     if llvm_tool llvm-nm; then
         run_embedded_script "$root/tarwin-sched/ports/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
         run_embedded_script "$root/tarwin-power/power-ports/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     else
-        echo "symbol-inspecting embedded gates: not run on this host (llvm-nm is not available)" >&2
+        skip_gate "symbol-inspecting embedded gates: not run on this host (llvm-nm is not available)"
     fi
     if llvm_tool llvm-nm && llvm_tool llvm-objdump; then
         run_embedded_script "$root/tarwin-panic/faults/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     else
-        echo "panic faults embedded gate: not run on this host (llvm-nm or llvm-objdump is not available)" >&2
+        skip_gate "panic faults embedded gate: not run on this host (llvm-nm or llvm-objdump is not available)"
     fi
     # The panic subsystem gate links its kernel panic entries against the
     # stack protector's runtime with the ld.lld beside the compiler, so it
@@ -958,10 +972,10 @@ if have nice; then
     if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
         run_embedded_script "$root/tarwin-panic/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     else
-        echo "panic subsystem embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)" >&2
+        skip_gate "panic subsystem embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)"
     fi
 else
-    echo "kernel-composition module embedded gates: not run on this host (nice is not on PATH)" >&2
+    skip_gate "kernel-composition module embedded gates: not run on this host (nice is not on PATH)"
 fi
 
 # The guest presentation encoder and shared-memory transport of the tvgpu
@@ -990,7 +1004,7 @@ done
 if [ -n "$libtessera_compile_tools" ] && have nice; then
     run_embedded_script "$root/libtessera/Tests/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
-    echo "LibTessera embedded compile: not run on this host (clang, ld.lld, llvm-nm, llvm-objdump or nice is not available)" >&2
+    skip_gate "LibTessera embedded compile: not run on this host (clang, ld.lld, llvm-nm, llvm-objdump or nice is not available)"
 fi
 
 # The speculation-index and stack-protector gates inspect the compiled
@@ -1009,12 +1023,12 @@ done
 if [ -n "$security_object_tools" ]; then
     run_embedded_script "$root/tarwin-security/check-speculation-index-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
-    echo "speculation-index embedded gate: not run on this host (llvm-nm or llvm-objdump is not available)" >&2
+    skip_gate "speculation-index embedded gate: not run on this host (llvm-nm or llvm-objdump is not available)"
 fi
 if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
     run_embedded_script "$root/tarwin-security/check-stack-protector-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
-    echo "stack-protector embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)" >&2
+    skip_gate "stack-protector embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)"
 fi
 
 entry_assembly_tools=yes
@@ -1028,7 +1042,7 @@ if [ -n "$entry_assembly_tools" ]; then
     run_compile_script "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
     run_compile_script "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
 else
-    echo "entry assembly checks: not run on this host (clang, llvm-nm or llvm-objdump is not available)" >&2
+    skip_gate "entry assembly checks: not run on this host (clang, llvm-nm or llvm-objdump is not available)"
 fi
 run_embedded_script "$root/tarwin-arch-x64/tests/check-embedded.sh" x86_64-unknown-none-elf
 run_embedded_script "$root/tarwin-arch-rv64/tests/check-embedded.sh" riscv64-none-none-eabi
@@ -1300,7 +1314,7 @@ if [ -n "$libtessera_probe_tools" ]; then
     # real trap decoder, dispatcher and call providers.
     run_embedded_multiarch_probe "$root/libtessera/Tests/TargetProbe/run.sh"
 else
-    echo "LibTessera target probe: not run on this host (swiftc, clang, ld.lld or llvm-objcopy is not available)" >&2
+    skip_gate "LibTessera target probe: not run on this host (swiftc, clang, ld.lld or llvm-objcopy is not available)"
 fi
 run_embedded_multiarch_probe "$root/tarwin-probe/tests/NativeHitProbe/run.sh"
 run_embedded_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
@@ -1312,16 +1326,16 @@ run_embedded_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
 # panic probe above and the section 6 recovery-chain matrix below, never
 # host-only wire evidence.
 if [ -z "$guest_archs" ] || ! have timeout || ! have nice; then
-    echo "live recovery probe: not run on this host (no QEMU system emulator, timeout or nice is on PATH)" >&2
+    skip_gate "live recovery probe: not run on this host (no QEMU system emulator, timeout or nice is on PATH)"
 else
     # The architecture list is a deliberate word split: one argument per ISA.
     # shellcheck disable=SC2086
     select_embedded_archs $guest_archs
     if [ -n "$embedded_missing_archs" ]; then
-        echo "live recovery probe: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+        skip_gate "live recovery probe: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
     fi
     if [ -z "$embedded_selected_archs" ]; then
-        echo "live recovery probe: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)" >&2
+        skip_gate "live recovery probe: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)"
     elif embedded_toolchain; then
         recovery_probe_archs=
         recovery_probe_objcopy_missing=
@@ -1334,7 +1348,7 @@ else
         done
         recovery_probe_archs=${recovery_probe_archs# }
         if [ -n "$recovery_probe_objcopy_missing" ]; then
-            echo "live recovery probe: not run for x64 on this host (llvm-objcopy is not available)" >&2
+            skip_gate "live recovery probe: not run for x64 on this host (llvm-objcopy is not available)"
         fi
         if [ -n "$recovery_probe_archs" ]; then
             mkdir -p "$out/recovery-probe-build"
@@ -1344,7 +1358,7 @@ else
               run_script_embedded "$root/tarwin-panic/recovery/LiveRecoveryProbe/run.sh" $recovery_probe_archs )
         fi
     else
-        echo "live recovery probe: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)" >&2
+        skip_gate "live recovery probe: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)"
     fi
 fi
 
@@ -1373,7 +1387,7 @@ if [ -z "$recovery_set_openssl" ] || ! "$recovery_set_openssl" list -signature-a
     recovery_set_tools=
 fi
 if [ -z "$recovery_set_tools" ]; then
-    echo "recovery boot set probe: not run on this host (swtpm, python3, timeout, nice or an ML-DSA-65 OpenSSL is not on PATH)" >&2
+    skip_gate "recovery boot set probe: not run on this host (swtpm, python3, timeout, nice or an ML-DSA-65 OpenSSL is not on PATH)"
 else
     recovery_set_archs=
     recovery_set_missing=
@@ -1405,10 +1419,10 @@ else
     recovery_set_archs=${recovery_set_archs# }
     recovery_set_missing=${recovery_set_missing# }
     if [ -n "$recovery_set_missing" ]; then
-        echo "recovery boot set probe: not run for $recovery_set_missing on this host (swiftc cannot compile that ISA's Embedded Swift target, or the rv64 firmware is too old for landing pads and shadow stacks)" >&2
+        skip_gate "recovery boot set probe: not run for $recovery_set_missing on this host (swiftc cannot compile that ISA's Embedded Swift target, or the rv64 firmware is too old for landing pads and shadow stacks)"
     fi
     if [ -z "$recovery_set_archs" ]; then
-        echo "recovery boot set probe: not run on this host (no QEMU system emulator for aarch64 or rv64)" >&2
+        skip_gate "recovery boot set probe: not run on this host (no QEMU system emulator for aarch64 or rv64)"
     elif embedded_toolchain; then
         for recovery_set_arch in $recovery_set_archs; do
             mkdir -p "$out/recovery-set-build-$recovery_set_arch"
@@ -1416,7 +1430,7 @@ else
               run_script_embedded "$root/tarwin-panic/recovery/RecoveryBootSet/run.sh" "$recovery_set_arch" )
         done
     else
-        echo "recovery boot set probe: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)" >&2
+        skip_gate "recovery boot set probe: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)"
     fi
 fi
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh" aarch64-none-none-elf
@@ -1459,15 +1473,15 @@ if [ -z "$bochs_share" ] ||
     stage_two_entry_tools=
 fi
 if [ -z "$stage_two_entry_tools" ]; then
-    echo "stage-two guest-entry matrix: not run on this host (all three QEMU system emulators, nice, bochs or the Bochs BIOS/VGA ROM images are not available)" >&2
+    skip_gate "stage-two guest-entry matrix: not run on this host (all three QEMU system emulators, nice, bochs or the Bochs BIOS/VGA ROM images are not available)"
 else
     select_embedded_archs aarch64 x64 rv64
     if [ -n "$embedded_missing_archs" ]; then
-        echo "stage-two guest-entry matrix: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+        skip_gate "stage-two guest-entry matrix: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)"
     elif embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ] && [ -n "$embedded_toolchain_llvm_objcopy" ]; then
         run_script_embedded "$root/conformance/check-guest-entry.sh"
     else
-        echo "stage-two guest-entry matrix: not run on this host (no complete swift, swiftc, clang, ld.lld, llvm-nm and llvm-objcopy toolchain)" >&2
+        skip_gate "stage-two guest-entry matrix: not run on this host (no complete swift, swiftc, clang, ld.lld, llvm-nm and llvm-objcopy toolchain)"
     fi
 fi
 run_embedded_multiarch_probe "$root/tarwin-update/tests/SoftRebootProbe/run.sh"
@@ -1584,7 +1598,7 @@ if have_swiftq; then
     # still declares a pre-macOS-26 floor the suite cannot compile on macOS,
     # and it enters automatically once that root cause is fixed.
     if native_driverkit_suite_blocked ../devicekit; then
-        echo "NativeDriverKit host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+        skip_gate "NativeDriverKit host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
     else
         run_swift_gate swift test --package-path "$root/../devicekit" \
             --scratch-path "$out/host-native-driverkit" --filter NativeDriverKitTests
@@ -1636,7 +1650,7 @@ if have_swiftq; then
         drivers/virtio
     do
         if native_driverkit_suite_blocked "$driver_package"; then
-            echo "$driver_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+            skip_gate "$driver_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
             continue
         fi
         driver_scratch=$(echo "$driver_package" | tr / -)
@@ -1769,7 +1783,7 @@ if have_swiftq; then
         tvmm/devices
     do
         if native_driverkit_suite_blocked "$unit_package"; then
-            echo "$unit_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+            skip_gate "$unit_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
             continue
         fi
         unit_scratch=$(echo "$unit_package" | tr / -)
@@ -1804,10 +1818,10 @@ if have_swiftq; then
             ( export TRFS_XREF_VENV="$xref_venv" PATH="$xref_shim:$PATH"
               run_script "$root/trfs/external-reference/run.sh" )
         else
-            echo "TRFS external-reference conformance: not run on this host (python3 cannot prepare the pinned cryptography reference of run.sh)" >&2
+            skip_gate "TRFS external-reference conformance: not run on this host (python3 cannot prepare the pinned cryptography reference of run.sh)"
         fi
     else
-        echo "TRFS external-reference conformance: not run on this host (python3 or swift is not on PATH)" >&2
+        skip_gate "TRFS external-reference conformance: not run on this host (python3 or swift is not on PATH)"
     fi
 
     # Hardware-validated Linux guest integration: the reference VMM boots a
@@ -1864,10 +1878,10 @@ if have_swiftq; then
         ( export TVMM_KVM_WORK="$kvm_guest_work" PATH="$kvm_guest_shim:$PATH"
           run_script "$root/tvmm/tests/linux-guest/run-kvm-tests.sh" )
     else
-        echo "hardware-validated Linux guest integration: not run on this host (requires Linux x86-64 with a writable /dev/kvm, a readable or TVMM_LINUX_KERNEL-named guest kernel, swift and nice, plus busybox, cpio and gzip unless TVMM_LINUX_INITRD is set)" >&2
+        skip_gate "hardware-validated Linux guest integration: not run on this host (requires Linux x86-64 with a writable /dev/kvm, a readable or TVMM_LINUX_KERNEL-named guest kernel, swift and nice, plus busybox, cpio and gzip unless TVMM_LINUX_INITRD is set)"
     fi
 else
-    echo "host SwiftPM and release packaging integration: not run on this host (the swiftq compile queue is not available)" >&2
+    skip_gate "host SwiftPM and release packaging integration: not run on this host (the swiftq compile queue is not available)"
 fi
 
 # Conformance guest scripts boot one machine for every ISA this host's
@@ -1876,7 +1890,7 @@ fi
 run_guest_script() {
     script=$1
     if [ -z "$guest_archs" ] || ! have timeout || ! have nice; then
-        echo "$script: not run on this host (no QEMU system emulator, timeout or nice is on PATH)" >&2
+        skip_gate "$script: not run on this host (no QEMU system emulator, timeout or nice is on PATH)"
         return 0
     fi
     # The architecture list is a deliberate word split: one argument per ISA.
@@ -1888,11 +1902,11 @@ run_guest_script() {
         guest_embedded_missing=" $guest_embedded_missing"
     fi
     if [ -z "$guest_embedded_archs" ]; then
-        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)" >&2
+        skip_gate "$script: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)"
         return 0
     fi
     if [ -n "$guest_embedded_missing" ]; then
-        echo "$script: not run for$guest_embedded_missing on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+        skip_gate "$script: not run for$guest_embedded_missing on this host (swiftc cannot compile that ISA's Embedded Swift target)"
     fi
     ( export TARWIN_GUEST_ARCHS="$guest_embedded_archs"; run_script_embedded "$script" )
 }
@@ -1963,13 +1977,13 @@ if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv
         if [ -z "$embedded_missing_archs" ]; then
             run_script_embedded "$root/conformance/check-storage-guest.sh"
         else
-            echo "storage guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+            skip_gate "storage guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)"
         fi
     else
-        echo "storage guest: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)" >&2
+        skip_gate "storage guest: not run on this host (no complete swift, swiftc, clang and ld.lld toolchain)"
     fi
 else
-    echo "storage guest: not run on this host (not all three QEMU system emulators or nice are on PATH)" >&2
+    skip_gate "storage guest: not run on this host (not all three QEMU system emulators or nice are on PATH)"
 fi
 run_guest_script "$root/conformance/check-storage-suite-guest.sh"
 
@@ -1996,7 +2010,7 @@ if have nice; then
     run_embedded_script "$root/trfs/journal/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/trfs/kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
-    echo "TRFS journal and kernel embedded gates: not run on this host (nice is not on PATH)" >&2
+    skip_gate "TRFS journal and kernel embedded gates: not run on this host (nice is not on PATH)"
 fi
 run_compile_script "$root/trfs/tests/GuestIO/check.sh"
 
@@ -2014,7 +2028,7 @@ run_compile_script "$root/trfs/tests/GuestIO/check.sh"
 if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout; then
     select_embedded_archs aarch64 x64 rv64
     if [ -n "$embedded_missing_archs" ]; then
-        echo "TRFS guest boots: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+        skip_gate "TRFS guest boots: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)"
     elif embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
         run_script_embedded "$root/trfs/tests/BlockGuest/check.sh"
         # The CPU-cipher guest enters its rv64 machine with zkne and zknd on,
@@ -2027,13 +2041,13 @@ if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv
         if [ "$qemu_rv64_major" -ge 7 ]; then
             run_script_embedded "$root/trfs/tests/CpuAesGuest/check.sh"
         else
-            echo "TRFS CPU-cipher guest: not run on this host (qemu-system-riscv64 7.0 or later is required for Zkne and Zknd)" >&2
+            skip_gate "TRFS CPU-cipher guest: not run on this host (qemu-system-riscv64 7.0 or later is required for Zkne and Zknd)"
         fi
     else
-        echo "TRFS guest boots: not run on this host (no complete swift, swiftc, clang, ld.lld and llvm-nm toolchain)" >&2
+        skip_gate "TRFS guest boots: not run on this host (no complete swift, swiftc, clang, ld.lld and llvm-nm toolchain)"
     fi
 else
-    echo "TRFS guest boots: not run on this host (not all three QEMU system emulators or timeout are on PATH)" >&2
+    skip_gate "TRFS guest boots: not run on this host (not all three QEMU system emulators or timeout are on PATH)"
 fi
 
 # The machine-clock preemption bound is its own diagnostic because it needs
@@ -2056,10 +2070,10 @@ if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv
     if [ -z "$embedded_missing_archs" ]; then
         ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script_embedded "$root/conformance/check-gpu-guest.sh" )
     else
-        echo "gpu guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+        skip_gate "gpu guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)"
     fi
 else
-    echo "gpu guest: not run on this host (not all three QEMU system emulators, timeout or nice are on PATH)" >&2
+    skip_gate "gpu guest: not run on this host (not all three QEMU system emulators, timeout or nice are on PATH)"
 fi
 
 # The Devices cases need an aarch64 machine whose SMMUv3 has the global
@@ -2079,7 +2093,7 @@ if [ "$qemu_aarch64_major" -ge 8 ] && have timeout && have nice && embedded_swif
     run_script_embedded "$root/conformance/check-device-restart-guest.sh"
     run_script_embedded "$root/conformance/check-device-hotplug-guest.sh"
 else
-    echo "devices, device restart and device hot-plug guests: not run on this host (no qemu-system-aarch64 8.0 or later, timeout, nice or embedded aarch64 Swift)" >&2
+    skip_gate "devices, device restart and device hot-plug guests: not run on this host (no qemu-system-aarch64 8.0 or later, timeout, nice or embedded aarch64 Swift)"
 fi
 
 # The debug-dump guest writes a kernel memory dump through QEMU's NVMe,
@@ -2106,13 +2120,13 @@ if [ -n "$dump_archs" ]; then
     select_embedded_archs $dump_archs
     dump_archs=$embedded_selected_archs
     if [ -n "$embedded_missing_archs" ]; then
-        echo "dump guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+        skip_gate "dump guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
     fi
 fi
 if [ -n "$dump_archs" ] && have timeout && have nice; then
     ( export TARWIN_GUEST_ARCHS="$dump_archs"; run_script_embedded "$root/conformance/check-dump-guest.sh" )
 else
-    echo "dump guest: not run on this host (no QEMU with a UFS device and embedded Swift target, timeout or nice)" >&2
+    skip_gate "dump guest: not run on this host (no QEMU with a UFS device and embedded Swift target, timeout or nice)"
 fi
 
 # The section 34.2 round-trip comparator measures the host Linux kernel's
@@ -2123,7 +2137,7 @@ fi
 # builds with, the host is missing harness evidence rather than a failed
 # measurement.
 if [ "$(uname -s)" = Linux ] && ! have "${CC:-cc}"; then
-    echo "ipc round-trip comparator: not run on this host (no C compiler)" >&2
+    skip_gate "ipc round-trip comparator: not run on this host (no C compiler)"
 else
     ipc_round_trip_work=$out/ipc-round-trip
     mkdir "$ipc_round_trip_work"
@@ -2145,7 +2159,7 @@ if [ -n "$guest_archs" ]; then
     select_embedded_archs aarch64 x64 rv64
     boot_embedded_archs=$embedded_selected_archs
     if [ -n "$embedded_missing_archs" ]; then
-        echo "boot-tests.sh: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+        skip_gate "boot-tests.sh: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
     fi
     boot_work=$out/boot-tests
     mkdir "$boot_work"
@@ -2161,7 +2175,7 @@ if [ -n "$guest_archs" ]; then
         ( export TARWIN_BOOT_TESTS_WORK="$boot_work"; tarwin_gate_no_record=yes
           run_script_embedded "$root/boot-tests.sh" $boot_embedded_archs ) || boot_status=$?
     else
-        echo "boot-tests.sh: not run on this host (swiftc cannot compile Embedded Swift for any boot architecture)" >&2
+        skip_gate "boot-tests.sh: not run on this host (swiftc cannot compile Embedded Swift for any boot architecture)"
     fi
     boot_report=$boot_work/section6-validation.tsv
     core_rows=0
@@ -2206,23 +2220,23 @@ if [ -n "$guest_archs" ]; then
                 echo "boot-tests.sh: composition or an available boot chain produced no verdict" >&2
                 note_gate_failure "$root/boot-tests.sh (composition or an available boot chain produced no verdict)"
             else
-                echo "boot-tests.sh: $missing section 6 row(s) not run on this host (missing emulator, firmware or boot harness tools)" >&2
+                skip_gate "boot-tests.sh: $missing section 6 row(s) not run on this host (missing emulator, firmware or boot harness tools)"
             fi
             ;;
         *) note_gate_failure "$root/boot-tests.sh" ;;
     esac
 else
-    echo "boot-tests.sh boot matrix: not run on this host (no QEMU system emulator is on PATH)" >&2
+    skip_gate "boot-tests.sh boot matrix: not run on this host (no QEMU system emulator is on PATH)"
     select_embedded_archs aarch64 x64 rv64
     if [ -n "$embedded_missing_archs" ]; then
-        echo "boot-tests.sh composition: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+        skip_gate "boot-tests.sh composition: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
     fi
     if [ -n "$embedded_selected_archs" ]; then
         # The architecture list is a deliberate word split: one argument per ISA.
         # shellcheck disable=SC2086
         run_script_embedded "$root/boot-tests.sh" --only=composition $embedded_selected_archs
     else
-        echo "boot-tests.sh composition: not run on this host (swiftc cannot compile Embedded Swift for any boot architecture)" >&2
+        skip_gate "boot-tests.sh composition: not run on this host (swiftc cannot compile Embedded Swift for any boot architecture)"
     fi
 fi
 
@@ -2230,7 +2244,7 @@ fi
 # paths. They boot Tarwind in user mode, exercise its syscall gate and start
 # the real tarwin-task executable; they are not native-boot evidence.
 if [ "$(uname -s)" = Darwin ] && ! have_swiftq; then
-    echo "hosted user-mode Tarwin and macOS integration: not run on this host (the swiftq compile queue is not available)" >&2
+    skip_gate "hosted user-mode Tarwin and macOS integration: not run on this host (the swiftq compile queue is not available)"
 elif [ "$(uname -s)" = Darwin ]; then
     run_swift_gate swift test --package-path "$root/conformance/tarwind-hosted" \
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
@@ -2381,7 +2395,7 @@ elif [ "$(uname -s)" = Darwin ]; then
         package=${conformance_package%%:*}
         scratch=${conformance_package#*:}
         if native_driverkit_suite_blocked "$package"; then
-            echo "$package hosted conformance suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+            skip_gate "$package hosted conformance suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
             continue
         fi
         run_swift_gate swift test --package-path "$root/$package" \
@@ -2456,10 +2470,10 @@ elif [ "$(uname -s)" = Darwin ]; then
     if have nice; then
         run_script "$root/conformance/check-metal-host.sh"
     else
-        echo "hosted Metal presentation validation: not run on this host (nice is not on PATH)" >&2
+        skip_gate "hosted Metal presentation validation: not run on this host (nice is not on PATH)"
     fi
 else
-    echo "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)" >&2
+    skip_gate "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)"
 fi
 
 if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
@@ -2505,7 +2519,7 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
     run_embedded_probe qemu-system-riscv64 "$root/tarwin-time/tests/RvDeadlineProbe/run.sh" riscv64-none-none-eabi
     run_embedded_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh" aarch64-none-none-elf
 elif [ -n "${EMBEDDED_SWIFTC:-}" ]; then
-    echo "Embedded Swift composition and deadline probes: not run on this host (the swiftq compile queue is not available)" >&2
+    skip_gate "Embedded Swift composition and deadline probes: not run on this host (the swiftq compile queue is not available)"
 fi
 
 # Firmware interop probes: tarboot's FirmwareProbe, tarwin-syscall's
@@ -2571,7 +2585,7 @@ if [ -n "$firmware_probe_archs" ]; then
     ( export TARWIN_EMBEDDED_COMPILE_QUEUE=yes
       run_script_embedded "$root/drivers/virtio/tests/GuestController/run.sh" $firmware_probe_archs )
 else
-    echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI) and the virtio guest controller probe: not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images, per-ISA QEMU, the swiftq compile queue or a complete embedded toolchain is missing)" >&2
+    skip_gate "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI) and the virtio guest controller probe: not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images, per-ISA QEMU, the swiftq compile queue or a complete embedded toolchain is missing)"
 fi
 
 # Measured-boot cold-remount integration: the BlockQTest host harness
@@ -2601,7 +2615,7 @@ if [ "$(uname -s)" = Darwin ] && have_swiftq && have swift && have qemu-system-x
         note_gate_failure "BlockQTest host tool build"
     fi
 else
-    echo "measured-boot cold-remount qtest: not run on this host (requires macOS with the swiftq compile queue, swift, qemu-system-x86_64 and swtpm)" >&2
+    skip_gate "measured-boot cold-remount qtest: not run on this host (requires macOS with the swiftq compile queue, swift, qemu-system-x86_64 and swtpm)"
 fi
 
 # The UEFI platform stand-in's device-tree check is host integration
@@ -2613,7 +2627,7 @@ fi
 if have swiftc && have python3; then
     run_compile_script "$root/tarboot/uefi/qemu/platform/check-tree.sh"
 else
-    echo "platform stand-in device-tree check: not run on this host (swiftc or python3 is not on PATH)" >&2
+    skip_gate "platform stand-in device-tree check: not run on this host (swiftc or python3 is not on PATH)"
 fi
 
 # tarboot's aarch64, x64 and rv64 transfer probes boot tarboot's real UEFI
@@ -2657,10 +2671,10 @@ if [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
             ( export EDK2_CODE="$aarch64_code" EDK2_VARS="$aarch64_vars" TARWIN_EMBEDDED_COMPILE_QUEUE=yes
               run_script_embedded "$root/tarboot/tests/AArch64TransferProbe/run.sh" "$aarch64_transfer_work" )
         else
-            echo "aarch64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 aarch64 images)" >&2
+            skip_gate "aarch64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 aarch64 images)"
         fi
     else
-        echo "aarch64 transfer probe: not run on this host (qemu-system-aarch64 is missing, swiftc cannot compile Embedded Swift for aarch64-none-none-elf or the embedded toolchain has no lld-link)" >&2
+        skip_gate "aarch64 transfer probe: not run on this host (qemu-system-aarch64 is missing, swiftc cannot compile Embedded Swift for aarch64-none-none-elf or the embedded toolchain has no lld-link)"
     fi
     if have qemu-system-x86_64 && [ -n "$embedded_toolchain_lld_link" ] &&
         embedded_swift_capable x86_64-unknown-none-elf; then
@@ -2685,10 +2699,10 @@ if [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
             ( export EDK2_CODE="$x64_code" EDK2_VARS="$x64_vars" TARWIN_EMBEDDED_COMPILE_QUEUE=yes
               run_script_embedded "$root/tarboot/tests/X64TransferProbe/run.sh" "$x64_transfer_work" )
         else
-            echo "x64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 x64 images)" >&2
+            skip_gate "x64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 x64 images)"
         fi
     else
-        echo "x64 transfer probe: not run on this host (qemu-system-x86_64 is missing, swiftc cannot compile Embedded Swift for x86_64-unknown-none-elf or the embedded toolchain has no lld-link)" >&2
+        skip_gate "x64 transfer probe: not run on this host (qemu-system-x86_64 is missing, swiftc cannot compile Embedded Swift for x86_64-unknown-none-elf or the embedded toolchain has no lld-link)"
     fi
     if have qemu-system-riscv64 && [ -n "$embedded_toolchain_llvm_objcopy" ] &&
         [ -n "$embedded_toolchain_llvm_objdump" ] && embedded_swift_capable riscv64-none-none-eabi; then
@@ -2713,13 +2727,13 @@ if [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
             ( export EDK2_CODE="$rv64_code" EDK2_VARS="$rv64_vars" TARWIN_EMBEDDED_COMPILE_QUEUE=yes
               run_script_embedded "$root/tarboot/tests/RV64TransferProbe/run.sh" "$rv64_transfer_work" )
         else
-            echo "rv64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 riscv images)" >&2
+            skip_gate "rv64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 riscv images)"
         fi
     else
-        echo "rv64 transfer probe: not run on this host (qemu-system-riscv64 is missing, swiftc cannot compile Embedded Swift for riscv64-none-none-eabi or the embedded toolchain has no llvm-objcopy/llvm-objdump)" >&2
+        skip_gate "rv64 transfer probe: not run on this host (qemu-system-riscv64 is missing, swiftc cannot compile Embedded Swift for riscv64-none-none-eabi or the embedded toolchain has no llvm-objcopy/llvm-objdump)"
     fi
 else
-    echo "aarch64/x64/rv64 transfer probes: not run on this host (mtools, openssl, python3, truncate or nice is not on PATH, or the swiftq compile queue and complete embedded toolchain are unavailable)" >&2
+    skip_gate "aarch64/x64/rv64 transfer probes: not run on this host (mtools, openssl, python3, truncate or nice is not on PATH, or the swiftq compile queue and complete embedded toolchain are unavailable)"
 fi
 
 # The stop guest boots the conformance guest under QEMU and drives the debug
@@ -2746,13 +2760,13 @@ if [ -n "$lldb_available" ] && [ -n "$guest_archs" ] && have timeout && have nic
     # shellcheck disable=SC2086
     select_embedded_archs $guest_archs
     if [ -n "$embedded_missing_archs" ]; then
-        echo "stop guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+        skip_gate "stop guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
     fi
     if [ -n "$embedded_selected_archs" ]; then
         ( export TARWIN_GUEST_ARCHS="$embedded_selected_archs"; run_script_embedded "$root/conformance/check-stop-guest.sh" )
     fi
 else
-    echo "stop guest: not run on this host (no LLDB, QEMU system emulator, timeout or nice)" >&2
+    skip_gate "stop guest: not run on this host (no LLDB, QEMU system emulator, timeout or nice)"
 fi
 
 # The Metal presentation guest builds the metal-integration checker against
@@ -2765,10 +2779,10 @@ if [ "$(uname -s)" = Darwin ] && have qemu-system-aarch64 && have qemu-system-x8
     if [ -z "$embedded_missing_archs" ]; then
         run_script_embedded "$root/conformance/check-metal-guest.sh"
     else
-        echo "metal guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+        skip_gate "metal guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)"
     fi
 else
-    echo "metal guest: not run on this host (requires macOS with a Metal queue, all three QEMU system emulators, timeout and nice)" >&2
+    skip_gate "metal guest: not run on this host (requires macOS with a Metal queue, all three QEMU system emulators, timeout and nice)"
 fi
 
 
@@ -2783,12 +2797,16 @@ gates_executed=0
 if [ -f "$out/gate-executed" ]; then
     gates_executed=$(wc -l < "$out/gate-executed" | tr -d ' ')
 fi
+gates_skipped=0
+if [ -f "$out/gate-skipped" ]; then
+    gates_skipped=$(wc -l < "$out/gate-skipped" | tr -d ' ')
+fi
 if [ -s "$out/gate-failures" ]; then
     gates_failed=$(wc -l < "$out/gate-failures" | tr -d ' ')
-    echo "platform-tests.sh: $gates_failed of $gates_executed executed gate(s) failed:" >&2
+    echo "platform-tests.sh: $gates_failed of $gates_executed executed gate(s) failed ($gates_skipped gate(s) skipped for missing host equipment):" >&2
     while IFS= read -r gate_failure; do
         echo "  $gate_failure" >&2
     done < "$out/gate-failures"
     exit 1
 fi
-echo "platform-tests.sh: $gates_executed gate(s) executed, none failed"
+echo "platform-tests.sh: $gates_executed gate(s) executed, $gates_skipped gate(s) skipped for missing host equipment, none failed"
