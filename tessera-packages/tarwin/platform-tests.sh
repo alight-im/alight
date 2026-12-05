@@ -753,6 +753,7 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdl
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv64IdleProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ProcessorAdmissionProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/HardLockupProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
 

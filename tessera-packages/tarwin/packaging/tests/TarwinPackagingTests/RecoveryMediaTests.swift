@@ -1103,6 +1103,28 @@ final class RecoveryMediaTests: XCTestCase {
         targetRoot: fixture.targetRoot, kernel: input.kernel))
   }
 
+  private func stageMacOSArchiveFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    release: URL, output: URL
+  ) throws -> MacOSReleaseArchiveReport {
+    try stageMacOSTrainReleaseArchive(
+      release: release.path, output: output.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
+  private func validateMacOSArchiveFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    archive: URL
+  ) throws -> TrainReleaseLayoutReport {
+    try validateMacOSTrainReleaseArchive(
+      path: archive.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
   func testTrainReleaseLayoutStagesAndValidatesEndToEnd() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -1344,6 +1366,146 @@ final class RecoveryMediaTests: XCTestCase {
       original,
       FileManager.default.contents(
         atPath: output.appendingPathComponent(trainReleaseRecoveryArchiveObjectName).path))
+  }
+
+  func testMacOSArchiveStagesAndValidatesEndToEnd() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let archive = release.deletingLastPathComponent().appendingPathComponent("release.zip")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+
+    let staged = try stageMacOSArchiveFixture(
+      fixture: fixture, input: input, release: release, output: archive)
+    let size = try XCTUnwrap(
+      FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)
+    XCTAssertEqual(staged.archiveBytes, size.uint64Value)
+
+    let validated = try validateMacOSArchiveFixture(fixture: fixture, input: input, archive: archive)
+    XCTAssertEqual(validated.inventory, staged.release.inventory)
+    XCTAssertEqual(validated.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testMacOSArchiveBytesAreReproducible() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let first = parent.appendingPathComponent("first.zip")
+    let second = parent.appendingPathComponent("second.zip")
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: first)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: second)
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: first.path),
+      FileManager.default.contents(atPath: second.path))
+  }
+
+  func testMacOSArchiveOutputConflictDoesNotReplaceExistingBytes() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let archive = release.deletingLastPathComponent().appendingPathComponent("release.zip")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    try Data([55, 66]).write(to: archive)
+
+    XCTAssertThrowsError(
+      try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+    ) { error in
+      XCTAssertEqual(error as? MacOSReleaseArchiveError, .outputConflict(archive.path))
+    }
+    XCTAssertEqual(FileManager.default.contents(atPath: archive.path), Data([55, 66]))
+  }
+
+  func testATamperedMacOSArchiveMemberFailsTransportIntegrity() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let archive = release.deletingLastPathComponent().appendingPathComponent("release.zip")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+
+    let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: archive.path))
+    defer { try? handle.close() }
+    // `train.tpk` is the first entry. Its canonical local record is 59 bytes,
+    // so this is the first byte of member data rather than a header field.
+    try handle.seek(toOffset: 59)
+    let byte = try XCTUnwrap(try handle.read(upToCount: 1))
+    try handle.seek(toOffset: 59)
+    try handle.write(contentsOf: Data([byte[0] ^ 0xff]))
+    try handle.synchronize()
+
+    XCTAssertThrowsError(
+      try validateMacOSArchiveFixture(fixture: fixture, input: input, archive: archive)
+    ) { error in
+      XCTAssertEqual(
+        error as? MacOSReleaseArchiveError,
+        .entryChecksumMismatch(trainReleasePackageObjectName))
+    }
+  }
+
+  func testANoncanonicalMacOSArchiveTrailingByteIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let archive = release.deletingLastPathComponent().appendingPathComponent("release.zip")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+    let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: archive.path))
+    defer { try? handle.close() }
+    _ = try handle.seekToEnd()
+    try handle.write(contentsOf: Data([0]))
+    try handle.synchronize()
+
+    XCTAssertThrowsError(
+      try validateMacOSArchiveFixture(fixture: fixture, input: input, archive: archive)
+    ) { error in
+      guard case MacOSReleaseArchiveError.malformedArchive = error else {
+        return XCTFail("expected malformedArchive, got \(error)")
+      }
+    }
+  }
+
+  func testMacOSArchiveStagingAndValidationBenchmark() throws {
+    let fixture = try preparePackage(imageSectors: 128)
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let archive = release.deletingLastPathComponent().appendingPathComponent("release.zip")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    let stagedRelease = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    let bytes = stagedRelease.inventory.objectsInCanonicalOrder.reduce(UInt64(0)) { $0 + $1.size }
+    let megabytes = Double(bytes) / (1024 * 1024)
+
+    var start = Date()
+    _ = try stageMacOSArchiveFixture(fixture: fixture, input: input, release: release, output: archive)
+    let stagedElapsed = Date().timeIntervalSince(start)
+    print(
+      "macOS archive staging benchmark: wrote \(megabytes) MB in \(stagedElapsed)s "
+        + "(\(megabytes / stagedElapsed) MB/s)")
+    start = Date()
+    _ = try validateMacOSArchiveFixture(fixture: fixture, input: input, archive: archive)
+    let validationElapsed = Date().timeIntervalSince(start)
+    print(
+      "macOS archive validation benchmark: checked \(megabytes) MB in \(validationElapsed)s "
+        + "(\(megabytes / validationElapsed) MB/s)")
   }
 
   func testTrainReleaseLayoutStagingAndValidationBenchmark() throws {

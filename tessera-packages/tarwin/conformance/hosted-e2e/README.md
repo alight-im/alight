@@ -4,8 +4,10 @@ Run `sh ./check.sh` in this directory on Apple Silicon macOS 26 with Swift 6.2+
 and the neighboring Tarwin packages present. It builds **the real sandboxed
 tarwin-task executable**, boots TarwindKernel over a fresh disposable data disk
 and a repository-generated read-only TRFS system fixture, checks its known
-metadata root, receives the child's Mach check-in, terminates and reaps it.
-It repeats with an absent image and with both anchors damaged; neither may pass.
+metadata root and exact ordered stage/measurement witness, receives the child's
+Mach check-in, terminates and reaps it, writes one authenticated data file,
+shuts down, reboots the same data image and reads that file back. It repeats
+with an absent image and with both anchors damaged; neither may pass.
 The fixture pin is only for this preflight; it does not authorize a signed app.
 
 The separate unit tests exercise the proof code using a local TCP test peer
@@ -15,9 +17,9 @@ file/network dispatch and exit are wired. A successful preflight, signer
 test or SDK source file is not guest I/O.
 
 The host-suite runner wires this script as `integration.hosted-io-preflight`.
-That entry is macOS boot and task-lifecycle development evidence; the
-`integration.hosted-io` SwiftPM entry remains the separate proof-code unit
-suite, and neither claims the unavailable guest application run.
+That entry is macOS boot, warm-remount and task-lifecycle development
+evidence; the `integration.hosted-io` SwiftPM entry remains the separate
+proof-code unit suite, and neither claims the unavailable guest application run.
 
 ## Signed application trial
 

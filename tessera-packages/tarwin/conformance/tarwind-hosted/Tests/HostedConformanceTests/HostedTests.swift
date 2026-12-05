@@ -27,7 +27,7 @@ final class HostedTests: XCTestCase {
     let host = RecordingHost()
     let kernel = try Tarwind.boot(.init(diskPath: directory.appendingPathComponent("disk").path, systemImagePath: directory.appendingPathComponent("image").path,
       panicRecordPath: "unused.panic", taskExecutablePath: "unused.task"), host: host)
-    XCTAssertEqual(host.stages, ["time", "objects", "syscalls", "storage", "network", "scheduler", "ready"])
+    XCTAssertEqual(host.stages, ["time", "objects", "memory", "syscalls", "storage", "network", "scheduler", "ready"])
     XCTAssertEqual(host.readyCount, 1)
     return (kernel, host, kernel.createKernelProcess(name: "conformance"))
   }
