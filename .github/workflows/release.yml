@@ -37,9 +37,12 @@ name: Release
 #   package-escaping local paths — including expressions that merely begin
 #   with a plausible literal before concatenating another path — system-
 #   library/pkg-config inputs and unvetted unsafe build flags are refused
-#   outright: their bytes or meaning are not statically carried by the
-#   tagged export, so they can never be mirror-checked or rebuilt from the
-#   release commit alone. Manifest calls are found with a lexical scanner
+#   outright. Build-tool plugins run package code during the build, so only
+#   exactly vetted plugin targets are admitted and every input file their
+#   generated commands read joins the tagged export; compiler macro targets
+#   remain unvetted. Anything whose bytes or meaning are not statically
+#   carried by the tagged export can never be mirror-checked or rebuilt from
+#   the release commit alone. Manifest calls are found with a lexical scanner
 #   rather than a parenthesis count: comments and ordinary, raw or multiline
 #   string contents cannot unbalance a dependency call and hide one of those
 #   inputs from the boundary;

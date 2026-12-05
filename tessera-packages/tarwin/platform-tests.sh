@@ -10,6 +10,19 @@
 # accounting the summary at the end of the run reports — and a failing
 # gate never prevents the remaining ones. `set -u` stays: an unset harness
 # variable is harness breakage, not evidence.
+#
+# TARWIN_GATE_SELECT scopes the run to a subset of gates: a comma-separated
+# list of case-insensitive substrings matched against each gate's recorded
+# name — the script path for script gates, `swift suite <package path>`
+# for host suites. A boot-chain-only validation
+# (TARWIN_GATE_SELECT=boot-tests), one package's evidence or one
+# architecture's probes then cost minutes rather than the whole matrix,
+# which is how a scoped change is validated without losing the independence
+# of the full run every gate executes in. The selection never changes a
+# verdict: a deselected gate is recorded in gate-deselected rather than
+# executed, and the closing summary counts the deselection beside the
+# executed and skipped gates so a scoped green run never reads as a full
+# one. Unset or empty, every gate runs.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
@@ -43,6 +56,46 @@ skip_gate() {
     printf '%s\n' "${1%%:*}" >> "$out/gate-skipped"
 }
 
+# TARWIN_GATE_SELECT deselects a gate before it executes: the recorded name
+# — the script path or `swift suite <package path>` — matched case-
+# insensitively against each comma-separated substring selects the gate
+# when any one matches. Commas are the only separator: gate names carry
+# spaces (`W1 embedded composition (aarch64-none-none-elf)`), so a space
+# inside one selector is part of the substring rather than a split. A
+# deselected gate is missing evidence of a third kind: neither executed nor
+# failed nor skipped for missing host equipment, but set aside by the
+# operator, which gate-deselected records so the closing summary's count
+# keeps a scoped run distinguishable from a full one. The test sits inside
+# the execution helpers rather than at each gate, so a gate whose host
+# lacks its equipment still reports that absence first: equipment probing
+# is what decides whether the selection even reaches an execution.
+gate_selected() {
+    [ -z "${TARWIN_GATE_SELECT:-}" ] && return 0
+    gate_select_name=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+    gate_select_verdict=1
+    # Word splitting never enters the parse: each comma-separated selector
+    # is one substring exactly as written, spaces included. The trailing
+    # comma makes the last selector end the same way every earlier one does.
+    gate_select_rest=$(printf '%s' "$TARWIN_GATE_SELECT" | tr 'A-Z' 'a-z'),
+    while [ -n "$gate_select_rest" ]; do
+        gate_select_word=${gate_select_rest%%,*}
+        gate_select_rest=${gate_select_rest#*,}
+        # Marginal whitespace is the operator's list formatting, never part
+        # of the substring: internal spaces of a gate name stay significant.
+        gate_select_word=$(printf '%s' "$gate_select_word" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ -n "$gate_select_word" ]; then
+            case $gate_select_name in
+                *"$gate_select_word"*) gate_select_verdict=0 ;;
+            esac
+        fi
+    done
+    return "$gate_select_verdict"
+}
+
+note_gate_deselected() {
+    printf '%s\n' "$1" >> "$out/gate-deselected"
+}
+
 # The host SwiftPM suites are gates exactly like the scripts below: a
 # failing test target is the failure of that package's evidence, never a
 # reason the remaining packages lose theirs. The failure record names the
@@ -57,6 +110,10 @@ run_swift_gate() {
         fi
         gate_previous=$gate_argument
     done
+    if ! gate_selected "swift suite $gate_package"; then
+        note_gate_deselected "swift suite $gate_package"
+        return 0
+    fi
     printf '%s\n' "swift suite $gate_package" >> "$out/gate-executed"
     if ! run_swiftq "$@"; then
         note_gate_failure "swift suite $gate_package"
@@ -74,6 +131,10 @@ run_script() {
         *bash*) interpreter=bash ;;
         *) interpreter=sh ;;
     esac
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     printf '%s\n' "$script" >> "$out/gate-executed"
     if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ]; then
         run_swiftq "$interpreter" "$script" "$@"
@@ -2538,6 +2599,10 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
         # higher-level device registries allocate; the checked roots below cannot.
         set -- --package-path "$composition" --scratch-path "$dest/build" \
             --triple "$target" --toolchain "$bin/.." -c release
+        if ! gate_selected "W1 embedded composition ($target)"; then
+            note_gate_deselected "W1 embedded composition ($target)"
+            continue
+        fi
         printf '%s\n' "W1 embedded composition ($target)" >> "$out/gate-executed"
         if run_swiftq "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
             -Xswiftc -enable-experimental-feature -Xswiftc Embedded \
@@ -2654,17 +2719,25 @@ fi
 # with the tool itself built through the compile queue. A host without them
 # is reported rather than failed, exactly as a missing emulator is.
 if [ "$(uname -s)" = Darwin ] && have_swiftq && have swift && have qemu-system-x86_64 && have swtpm; then
-    qtest_scratch=$out/block-qtest
-    if run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
-        --scratch-path "$qtest_scratch" -c release; then
-        qtest_bin=$(run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
-            --scratch-path "$qtest_scratch" -c release --show-bin-path)/BlockQTest
-        qtest_qemu=$(command -v qemu-system-x86_64)
-        run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu"
-        ( export TARWIN_QTEST_SIGNED_SET=1
-          run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu" )
+    if gate_selected "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh"; then
+        qtest_scratch=$out/block-qtest
+        if run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
+            --scratch-path "$qtest_scratch" -c release; then
+            qtest_bin=$(run_swiftq swift build --package-path "$root/drivers/virtio/Tools/BlockQTest" \
+                --scratch-path "$qtest_scratch" -c release --show-bin-path)/BlockQTest
+            qtest_qemu=$(command -v qemu-system-x86_64)
+            run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu"
+            ( export TARWIN_QTEST_SIGNED_SET=1
+              run_script "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh" "$qtest_bin" "$qtest_qemu" )
+        else
+            note_gate_failure "BlockQTest host tool build"
+        fi
     else
-        note_gate_failure "BlockQTest host tool build"
+        # Both invocations below deselect together: the host tool's build
+        # is their preparation, so the selection spares it and the record
+        # mirrors the two executions the selection set aside.
+        note_gate_deselected "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh"
+        note_gate_deselected "$root/drivers/virtio/Tools/BlockQTest/test-measured-volume.sh"
     fi
 else
     skip_gate "measured-boot cold-remount qtest: not run on this host (requires macOS with the swiftq compile queue, swift, qemu-system-x86_64 and swtpm)"
@@ -2853,12 +2926,20 @@ gates_skipped=0
 if [ -f "$out/gate-skipped" ]; then
     gates_skipped=$(wc -l < "$out/gate-skipped" | tr -d ' ')
 fi
+gates_deselected=0
+if [ -f "$out/gate-deselected" ]; then
+    gates_deselected=$(wc -l < "$out/gate-deselected" | tr -d ' ')
+fi
+gates_selection=
+if [ "$gates_deselected" -ne 0 ]; then
+    gates_selection=", $gates_deselected gate(s) deselected by TARWIN_GATE_SELECT"
+fi
 if [ -s "$out/gate-failures" ]; then
     gates_failed=$(wc -l < "$out/gate-failures" | tr -d ' ')
-    echo "platform-tests.sh: $gates_failed of $gates_executed executed gate(s) failed ($gates_skipped gate(s) skipped for missing host equipment):" >&2
+    echo "platform-tests.sh: $gates_failed of $gates_executed executed gate(s) failed ($gates_skipped gate(s) skipped for missing host equipment$gates_selection):" >&2
     while IFS= read -r gate_failure; do
         echo "  $gate_failure" >&2
     done < "$out/gate-failures"
     exit 1
 fi
-echo "platform-tests.sh: $gates_executed gate(s) executed, $gates_skipped gate(s) skipped for missing host equipment, none failed"
+echo "platform-tests.sh: $gates_executed gate(s) executed, $gates_skipped gate(s) skipped for missing host equipment$gates_selection, none failed"

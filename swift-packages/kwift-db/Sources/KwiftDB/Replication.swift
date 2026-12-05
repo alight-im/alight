@@ -318,10 +318,20 @@ public actor ReplicationLog {
 
     let snapshotValue = try await readValue(Self.stateKey("snapshot"))
     let snapshot = try snapshotValue.map { try Self.decodeSnapshot($0) }
-    let entries = try await entries(after: snapshot?.index ?? .zero)
-    let membershipEntry = entries.last(where: { $0.members != nil })
+    let afterSnapshot = snapshot?.index ?? .zero
+    let (start, end) = try suffixRange(after: afterSnapshot)
+    var tip: ReplicationEntry?
+    var membershipEntry: ReplicationEntry?
+    // The compatibility scan is linear once, but it does not materialize the
+    // log a second time in memory while looking for two positions.
+    try await database.scan(from: start, to: end) { row in
+      guard let entry = try Self.decodeEntryRow(row, after: afterSnapshot) else { return true }
+      tip = entry
+      if entry.members != nil { membershipEntry = entry }
+      return true
+    }
     let position: ReplicationLogPosition
-    if let tip = entries.last {
+    if let tip {
       position = ReplicationLogPosition(
         index: tip.index,
         term: tip.term,
@@ -364,9 +374,13 @@ public actor ReplicationLog {
   /// the retained log.
   public func append(contentsOf entries: [ReplicationEntry]) async throws {
     guard !entries.isEmpty else { return }
-    let currentPosition = try await readPosition()
-    var membershipIndex = currentPosition?.membershipIndex
-    var members = currentPosition?.members
+    // A legacy log can meet its first new-format append before recovery has
+    // migrated its metadata. `position()` performs that one scan first; using
+    // the absent record as an empty log would rewind the durable tip and drop
+    // the retained membership.
+    let currentPosition = try await position()
+    var membershipIndex = currentPosition.membershipIndex
+    var members = currentPosition.members
     var tip = entries[0]
     for entry in entries {
       if entry.index > tip.index { tip = entry }
@@ -377,7 +391,7 @@ public actor ReplicationLog {
     }
 
     let position: ReplicationLogPosition
-    if let currentPosition, currentPosition.index > tip.index {
+    if currentPosition.index > tip.index {
       position = currentPosition
     } else {
       position = ReplicationLogPosition(index: tip.index, term: tip.term, membershipIndex: membershipIndex, members: members)
@@ -452,13 +466,14 @@ public actor ReplicationLog {
     var membershipIndex: Number?
     var members: [Member]?
     if firstRetained < index {
-      for row in try await database.scanKeys(from: try Self.entryKey(firstRetained), to: try Self.entryKey(index)) {
-        guard let entry = try Self.decodeEntryRow(row, after: .zero), entry.index < index else { continue }
+      try await database.scan(from: try Self.entryKey(firstRetained), to: try Self.entryKey(index)) { row in
+        guard let entry = try Self.decodeEntryRow(row, after: .zero), entry.index < index else { return true }
         tipEntry = entry
         if let entryMembers = entry.members {
           membershipIndex = entry.index
           members = entryMembers
         }
+        return true
       }
     }
 
@@ -472,9 +487,10 @@ public actor ReplicationLog {
     }
 
     var batch = WriteBatch()
-    for row in try await database.scanKeys(from: try Self.entryKey(index), to: DocumentCollection.upperBound(after: prefix)) {
+    try await database.scan(from: try Self.entryKey(index), to: DocumentCollection.upperBound(after: prefix)) { row in
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number >= index { batch.delete(row.key) }
+      return true
     }
     try putPosition(position, into: &batch)
     try await database.writeBatch(batch)
@@ -491,26 +507,27 @@ public actor ReplicationLog {
     var batch = WriteBatch()
     batch.put(Array(try ValueCodec.encode(value)), for: Self.stateKey("snapshot"))
 
-    if var position = try await readPosition() {
-      if snapshot.index >= position.index {
-        position = ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil)
-      } else if let membershipIndex = position.membershipIndex, membershipIndex <= snapshot.index {
-        position.membershipIndex = nil
-        position.members = nil
-      }
-      try putPosition(position, into: &batch)
-    } else {
-      try putPosition(ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil), into: &batch)
+    // Compaction can also be the first new-format write to a legacy log.
+    // Migrate before moving the snapshot marker so a live tail after the
+    // snapshot keeps its durable tip instead of being mistaken for absent.
+    var position = try await position()
+    if snapshot.index >= position.index {
+      position = ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil)
+    } else if let membershipIndex = position.membershipIndex, membershipIndex <= snapshot.index {
+      position.membershipIndex = nil
+      position.members = nil
     }
+    try putPosition(position, into: &batch)
 
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
     // The upper bound is immediately after the snapshot's own hypothetical
     // entry key. Retained entries after it, including the live tail that can
     // be arbitrarily large, are outside the scan rather than read and filtered.
     let end = try Self.entryKey(snapshot.index) + [0]
-    for row in try await database.scanKeys(from: prefix, to: end) {
+    try await database.scan(from: prefix, to: end) { row in
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number <= snapshot.index { batch.delete(row.key) }
+      return true
     }
     try await database.writeBatch(batch)
   }
@@ -526,8 +543,9 @@ public actor ReplicationLog {
     batch.put(Array(try ValueCodec.encode(value)), for: Self.stateKey("snapshot"))
     try putPosition(ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil), into: &batch)
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    for row in try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix)) {
+    try await database.scan(from: prefix, to: DocumentCollection.upperBound(after: prefix)) { row in
       batch.delete(row.key)
+      return true
     }
     try await database.writeBatch(batch)
   }
