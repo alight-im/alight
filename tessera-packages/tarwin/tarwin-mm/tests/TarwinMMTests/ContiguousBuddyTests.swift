@@ -153,12 +153,8 @@ private func withBuddy<R>(
   let arenaCount = arenaStorage.count
   let outcome: Bool? = withBuddy(arenas: &arenaStorage, cpuCount: 2) { buddy in
     let reserveCount = bootContiguousReserveLeafCount(arenaCount: arenaCount)
-    guard reserveCount > 0, reserveCount < arenaCount else { return false }
+    guard reserveCount > 0, reserveCount < arenaCount, buddy.assignBoot() else { return false }
     let firstReserve = arenaCount - reserveCount
-    for arena in 0..<arenaCount {
-      let use: ArenaUse = arena >= firstReserve ? .contiguousReserve : .ordinary
-      guard buddy.assign(arena, cpu: arena % 2, use: use) else { return false }
-    }
     let ordinary = buddy.allocate(cpu: 0, order: 6)
     let contiguous = buddy.allocateContiguous(cpu: 0, order: 6)
     guard ordinary.ok, contiguous.ok else { return false }
@@ -170,4 +166,38 @@ private func withBuddy<R>(
     return true
   }
   #expect(outcome == true)
+}
+
+@Test func bootAssignmentSelectsTheHighestSuffixOrPublishesNothing() {
+  var arenaStorage = (0..<8).map { index in
+    makeArena(0x400000 + UInt64(index) * 0x40000, pageSize: 4096, usable: .max)
+  }
+  let arenaCount = arenaStorage.count
+  let assigned: Bool? = withBuddy(arenas: &arenaStorage, cpuCount: 2) { buddy in
+    guard buddy.assignBoot() else { return false }
+    let reserveCount = bootContiguousReserveLeafCount(arenaCount: arenaCount)
+    guard reserveCount == 1 else { return false }
+    let contiguous = buddy.allocateContiguous(cpu: 0, order: 6)
+    guard contiguous.ok, contiguous.address == 0x400000 + UInt64(7) * 0x40000 else { return false }
+    guard buddy.free(address: contiguous.address, order: 6) else { return false }
+    let ordinary = buddy.allocate(cpu: 0, order: 6)
+    guard ordinary.ok, ordinary.address < 0x400000 + UInt64(7) * 0x40000 else { return false }
+    return buddy.free(address: ordinary.address, order: 6)
+  }
+  #expect(assigned == true)
+
+  var unordered = [
+    makeArena(0x800000, pageSize: 4096, usable: .max),
+    makeArena(0x400000, pageSize: 4096, usable: .max),
+  ]
+  let refused: Bool? = withBuddy(arenas: &unordered, cpuCount: 1) { buddy in
+    guard !buddy.assignBoot() else { return false }
+    // The refusal is atomic: neither leaf was assigned before the ordering
+    // failure, so explicit composition can still assign one correctly.
+    guard buddy.assign(0, cpu: 0, use: .ordinary) else { return false }
+    let page = buddy.allocate(cpu: 0, order: 0)
+    guard page.ok, page.address == 0x800000 else { return false }
+    return buddy.free(address: page.address, order: 0)
+  }
+  #expect(refused == true)
 }

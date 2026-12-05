@@ -29,6 +29,12 @@ private func testCounterTrack(
   #expect(declaration.uuid == first.uuid)
   #expect(declaration.packet == perfettoTrack(first.uuid, "net/packets", true))
 
+  // Interning alone does not retire the descriptor: a retry after output
+  // backpressure is offered the same declaration. Only its acceptance does.
+  let unacceptedRetry = try #require(testCounterTrack(&table, "net", "packets"))
+  #expect(unacceptedRetry.uuid == first.uuid && unacceptedRetry.declaration?.packet == declaration.packet)
+  let acceptedDeclaration = table.acceptCounterDeclaration(category: "net", name: "packets")
+  #expect(acceptedDeclaration)
   let again = try #require(testCounterTrack(&table, "net", "packets"))
   #expect(again.uuid == first.uuid && again.declaration == nil)
   let otherName = try #require(testCounterTrack(&table, "net", "drops"))
@@ -67,7 +73,12 @@ private func testCounterTrack(
     copyByte: { _, index in record[Int(index)] },
     counterTrack: { category, name in
       let resolved = table.counterTrack(category: category, name: name)
-      if let declaration = resolved?.declaration { packets.append(declaration.packet) }
+      if let declaration = resolved?.declaration {
+        packets.append(declaration.packet)
+        // Appending here is the test's accepted descriptor output; the
+        // drain's own sink below accepts the event packet too.
+        _ = table.acceptCounterDeclaration(category: category, name: name)
+      }
       counterUUID = resolved?.uuid ?? 0
       return resolved?.uuid
     },

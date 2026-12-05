@@ -75,5 +75,6 @@ Files at the top:
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
 - `RELEASES.md`: the release policy: CI publication gates, Tarwin train
-  metadata, package versions and release-note rotation.
+  layout, metadata and served-mirror validation, package versions and
+  release-note rotation.
 - `GITHUB_MIRROR_ALLOW_LIST.txt`: what this mirror publishes.

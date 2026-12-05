@@ -356,4 +356,79 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
       attachmentSerial: serial, machine: OwnershipMachine()))
     _ = mapping.detach()
   }
+
+  // The frame that verification proved is the only frame publication may
+  // write into the code object. A same-sized foreign frame is neither
+  // published nor cleared as rollback scratch.
+  func testCodePublicationAcceptsOnlyThePinnedPageInFrame() throws {
+    let segment = try codeSegment()
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let state = UnsafeMutablePointer<ImageCodeState>.allocate(capacity: 1)
+    state.initialize(to: ImageCodeState())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 1)
+    attachments.initialize(repeating: ImageAttachment())
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    frame.initialize(repeating: 0)
+    let foreign = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    foreign.initialize(repeating: 0)
+    defer {
+      foreign.deallocate()
+      frame.deallocate()
+      attachments.deallocate()
+      state.deallocate()
+    }
+
+    let slot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: state, attachments: attachments))
+    var mapping = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: slot, frame: frame,
+      machine: OwnershipMachine()))
+
+    XCTAssertFalse(mapping.publishCodePage(pageRVA: segment.rva, frame: foreign))
+    XCTAssertEqual(mapping.populatedPages, 0)
+    foreign[0] = 0x5a
+    mapping.discardCodePage(foreign)
+    XCTAssertEqual(foreign[0], 0x5a)
+
+    XCTAssertTrue(mapping.publishCodePage(pageRVA: segment.rva, frame: frame))
+    XCTAssertEqual(mapping.populatedPages, 1)
+    _ = mapping.detach()
+  }
+
+  // Page-in ownership is a three-way separation proof: the page frame,
+  // witness output and immutable chaining-value input. Each overlapping pair
+  // is refused before any population read or write.
+  func testPageInMemoryOwnershipRejectsEveryOverlappingPair() throws {
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4096)
+    frame.initialize(repeating: 0)
+    let witness = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 8)
+    witness.initializeMemory(as: UInt8.self, repeating: 0)
+    let nodes = UnsafeMutableBufferPointer<BlakeCv>.allocate(capacity: 1)
+    nodes.initialize(repeating: BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0))
+    defer {
+      nodes.deallocate()
+      witness.deallocate()
+      frame.deallocate()
+    }
+
+    XCTAssertTrue(imagePageInMemoryOwnership(
+      frame: frame, witnessScratch: witness, nodes: UnsafeBufferPointer(nodes)))
+    XCTAssertFalse(imagePageInMemoryOwnership(
+      frame: frame,
+      witnessScratch: UnsafeMutableRawBufferPointer(start: frame.baseAddress, count: 32),
+      nodes: UnsafeBufferPointer(nodes)))
+
+    let nodeInFrame = UnsafeBufferPointer(
+      start: UnsafeRawPointer(frame.baseAddress)?.bindMemory(to: BlakeCv.self, capacity: 1),
+      count: 1)
+    XCTAssertFalse(imagePageInMemoryOwnership(
+      frame: frame, witnessScratch: witness, nodes: nodeInFrame))
+
+    let witnessAtNodes = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(nodes.baseAddress), count: 32)
+    XCTAssertFalse(imagePageInMemoryOwnership(
+      frame: frame, witnessScratch: witnessAtNodes, nodes: UnsafeBufferPointer(nodes)))
+  }
 }

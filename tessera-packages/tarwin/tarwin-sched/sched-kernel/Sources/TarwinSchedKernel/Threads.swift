@@ -157,13 +157,28 @@ extension KernelScheduler {
     unsafe record.pointee.sleepTimer = nil
     unsafe record.pointee.sleepDeadline = .max
     let armedOn = unsafe record.pointee.sleepCPU
-    _ = unsafe timers(armedOn).pointee.cancel(armed)
-    // This processor's timer no longer waits for it. Another processor's
-    // finds its queue changed at its next scheduler operation or interrupt,
-    // which costs no more than the interrupt that would tell it.
-    let here = Platform.currentCPU()
-    if armedOn == here { settle(here) }
+    cancelArmedSleepTimer(armed, on: armedOn, from: Platform.currentCPU())
     return .woken
+  }
+
+  /// Cancel an armed sleep or direct-wait timer and make the processor
+  /// whose queue held it replan its tickless comparator. A cancellation on
+  /// the caller's processor is settled here; one on another processor sends
+  /// that processor the scheduler interrupt. Without the interrupt the old
+  /// deadline would remain in the comparator and wake an idle processor for
+  /// a timer that no longer exists, breaking the tickless idle rule of
+  /// section 12.7 rule 2. False cancellation evidence means the timer was
+  /// already gone or delivered, so no reprogramming is owed.
+  // Invariant: as this file's header states; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  func cancelArmedSleepTimer(_ key: TimerKey, on cpu: Int, from here: Int) {
+    guard cpu >= 0, cpu < cpuCount else { return }
+    guard unsafe timers(cpu).pointee.cancel(key) else { return }
+    if cpu == here {
+      settle(cpu)
+    } else {
+      notify(cpu, from: here)
+    }
   }
 
   /// Take a thread off the run queue where it stands, as if it slept, and
@@ -309,7 +324,7 @@ extension KernelScheduler {
     if let armed = unsafe record.pointee.sleepTimer {
       unsafe record.pointee.sleepTimer = nil
       unsafe record.pointee.sleepDeadline = .max
-      _ = unsafe timers(record.pointee.sleepCPU).pointee.cancel(armed)
+      cancelArmedSleepTimer(armed, on: unsafe record.pointee.sleepCPU, from: cpu)
     }
     // A wait the thread was still in lends nothing from now on (section
     // 12.2 rule 3: the class is lent while the wait lasts).

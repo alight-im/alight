@@ -642,8 +642,18 @@ public struct KernelChannelCalls<
   public func argumentCount(for number: UInt64) -> UInt32? {
     number == TarwinCall.channelCall ? 12 : nil
   }
-  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
-    false
+  /// Copy the twelve-word call's Appendix A.3 tail through the same
+  /// immutable-input boundary the request uses, before invocation can take
+  /// a port, table or channel lock. The memory owner can be value state, so
+  /// it is written back after the capture attempt.
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    var memory = asynchronous.memory
+    let copied = unsafe memory.copyUserWordsThroughImmutableInput(
+      from: address, into: destination)
+    asynchronous.memory = memory
+    return copied
   }
 
   // Invariant: `words` is the dispatcher's kernel copy of the arguments.

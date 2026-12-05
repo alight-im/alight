@@ -225,7 +225,69 @@ private func submitLargeRingCall(_ user: CallUser, channel: UInt64, key: UInt64)
     Host.userBase + UInt64(LargeCallLayout.blockAt), 64, 0, 0, deadline: .max)
 }
 
+/// A blocking side the asynchronous dispatch test never selects. The port
+/// word is nonzero there, so any use of this context is a test failure.
+private struct UnusedBlockingCaller: BlockingChannelCallCaller {
+  var userRange: Range<UInt64> { 0..<0 }
+  mutating func authorizeChannel(_ name: UInt64) -> UInt32 { 1 }
+  mutating func startCall(
+    channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
+  ) -> BlockingCallStart { .failed(code: 1) }
+  mutating func parkCaller(_ wait: BlockingCallWait) -> BlockingCallWake { .cancelled }
+  mutating func collectCall(_ wait: BlockingCallWait) -> BlockingCallCollect {
+    .failed(code: 1, detail: 0)
+  }
+  mutating func endCall(_ wait: BlockingCallWait) {}
+}
+
 final class AsyncCallTests: XCTestCase {
+  /// Appendix A.3 and §16.4: the native kernel's `Channel.call` provider
+  /// copies the five argument words beyond aarch64's register split before
+  /// invocation, and the copied port and key select and complete the call.
+  func testChannelCallSystemCallCopiesItsArgumentTail() {
+    let kernel = CallHost(channels: 2)
+    let process = kernel.host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    let request = CallUser.message(31, reply: false, body: [9])
+    for (index, byte) in request.enumerated() {
+      user.memory.storeBytes(of: byte, toByteOffset: CallUser.requestAt + index, as: UInt8.self)
+    }
+    let tailAt = 6656
+    let tail: [UInt64] = [
+      Host.userBase + UInt64(CallUser.responseNamesAt), 4, .max, port, 71,
+    ]
+    for (index, word) in tail.enumerated() {
+      user.memory.storeBytes(of: word, toByteOffset: tailAt + index * 8, as: UInt64.self)
+    }
+    var provider = KernelChannelCalls(
+      asynchronous: snapshotRingPorts(kernel.host, process, thread: 0, routing: kernel.routing),
+      blocking: UnusedBlockingCaller())
+    let registers = CallRegisters(
+      a, Host.userBase + UInt64(CallUser.requestAt), UInt64(request.count), 0, 0,
+      Host.userBase + UInt64(CallUser.responseAt), 256,
+      Host.userBase + UInt64(tailAt))
+    var scratch = [UInt64](repeating: 0, count: 12)
+
+    let outcome = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .aarch64, savedPC: 0x1004, libraryCode: 0x1000..<0x1010,
+        userRange: Memory(host: kernel.host).userRange, number: TarwinCall.channelCall,
+        registers: registers, scratch: storage, provider: &provider)
+    }
+
+    guard case .returned(let submitted) = outcome else {
+      return XCTFail("the channel call returns")
+    }
+    XCTAssertEqual(submitted.status, 0)
+    user.serve(b, body: [6])
+    let waited = user.wait(port)
+    XCTAssertEqual(waited.status, 0)
+    XCTAssertEqual(waited.done.first?.key, 71)
+    XCTAssertEqual(waited.done.first?.error, 0)
+  }
+
   /// §16.1 and §16.4: the system-call form of an asynchronous large call
   /// prepares its sleeping capture before the channel commit and consumes
   /// that one preparation in the commit.

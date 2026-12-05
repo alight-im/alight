@@ -25,7 +25,11 @@ private func trackBenchmarkNanoseconds() -> UInt64 {
     for index in 0..<interned {
       let key = ("category\(index % 17)", "counter\(index)")
       keys.append(key)
-      #expect(table.counterTrack(category: key.0, name: key.1)?.uuid != nil)
+      let resolved = table.counterTrack(category: key.0, name: key.1)
+      #expect(resolved?.uuid != nil)
+      if resolved?.declaration != nil {
+        _ = table.acceptCounterDeclaration(category: key.0, name: key.1)
+      }
     }
     var missing = 0
     for iteration in 0..<history {

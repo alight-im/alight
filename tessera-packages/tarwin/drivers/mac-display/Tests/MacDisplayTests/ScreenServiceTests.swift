@@ -76,6 +76,10 @@ final class MacDisplayScreenServiceTests: XCTestCase {
     service.reconcileScreens()
     let replacement = try XCTUnwrap(service.outputs[41])
     XCTAssertFalse(replacement === firstOutput)
+    let replacementMode = try await poll("Reattached output did not advance its generation") {
+      probe.modes.last { $0.output == 41 && $0.generation > firstGeneration }
+    }
+    XCTAssertEqual(replacementMode.generation, replacement.generation)
   }
 
   @MainActor

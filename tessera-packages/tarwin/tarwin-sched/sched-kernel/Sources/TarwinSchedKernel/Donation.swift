@@ -308,9 +308,7 @@ extension KernelScheduler {
       if let armed = unsafe record.pointee.sleepTimer {
         unsafe record.pointee.sleepTimer = nil
         let armedOn = unsafe record.pointee.sleepCPU
-        _ = unsafe timers(armedOn).pointee.cancel(armed)
-        let here = Platform.currentCPU()
-        if armedOn == here { settle(here) }
+        cancelArmedSleepTimer(armed, on: armedOn, from: Platform.currentCPU())
       }
     }
     leave(mask)

@@ -10,6 +10,12 @@ import TarwinTrace
 // its own association state, because writable user memory cannot
 // authenticate itself.
 
+private struct UserEventPacket {
+  let packet: [UInt8]
+  let counterKey: PerfettoCounterKey?
+  let counterDeclaration: PerfettoTrackDeclaration?
+}
+
 /// One canonical per-thread user trace ring as a Perfetto track.
 ///
 /// `step` borrows the service's one track allocator because counter tracks
@@ -47,14 +53,13 @@ public struct PerfettoUserTraceRing: ~Copyable {
 
   /// The packet of one validated user record for `threadTrack`, or nil when
   /// the record is not exportable evidence: bad UTF-8 in the category or
-  /// name, or a counter the allocator cannot intern. `declarations` collects
-  /// any counter declaration this event needs, so a descriptor never enters
-  /// the output twice and never after its first event.
+  /// name, or a counter the allocator cannot intern. A counter carries its
+  /// interning key and unaccepted descriptor with it so output acceptance,
+  /// not interning or construction, retires the descriptor.
   private static func packet(
     _ record: borrowing UserTraceRecord, threadTrack: UInt64,
-    allocator: inout PerfettoTrackAllocator,
-    declarations: inout [[UInt8]]
-  ) -> [UInt8]? {
+    allocator: inout PerfettoTrackAllocator
+  ) -> UserEventPacket? {
     let header = record.header
     var categoryBytes: [UInt8] = []
     var nameBytes: [UInt8] = []
@@ -81,6 +86,8 @@ public struct PerfettoUserTraceRing: ~Copyable {
     var track = threadTrack
     var flow: UInt64? = nil
     var terminate = false
+    var counterKey: PerfettoCounterKey?
+    var counterDeclaration: PerfettoTrackDeclaration?
     switch header.kind {
     case .begin: type = .begin
     case .end: type = .end
@@ -93,16 +100,18 @@ public struct PerfettoUserTraceRing: ~Copyable {
       guard let interned = allocator.counterTrack(category: category, name: name),
         interned.uuid != threadTrack
       else { return nil }
-      if let counterDeclaration = interned.declaration {
-        declarations.append(counterDeclaration.packet)
-      }
+      counterKey = PerfettoCounterKey(category: category, name: name)
+      counterDeclaration = interned.declaration
       type = .counter
       track = interned.uuid
     }
-    return perfettoEvent(
-      track, header.monotonicNanos, type, category, name, header.value,
-      flow: flow, terminateFlow: terminate,
-      argsHex: argBytes.isEmpty ? nil : hexEncoded(argBytes))
+    return UserEventPacket(
+      packet: perfettoEvent(
+        track, header.monotonicNanos, type, category, name, header.value,
+        flow: flow, terminateFlow: terminate,
+        argsHex: argBytes.isEmpty ? nil : hexEncoded(argBytes)),
+      counterKey: counterKey,
+      counterDeclaration: counterDeclaration)
   }
 
   /// Export at most one record under the same whole-packet backpressure
@@ -123,9 +132,8 @@ public struct PerfettoUserTraceRing: ~Copyable {
         malformed = true
         return false
       }
-      var declarations: [[UInt8]] = []
-      guard let packet = Self.packet(
-        record, threadTrack: threadTrack, allocator: &allocator, declarations: &declarations)
+      guard let event = Self.packet(
+        record, threadTrack: threadTrack, allocator: &allocator)
       else {
         malformed = true
         return false
@@ -134,10 +142,16 @@ public struct PerfettoUserTraceRing: ~Copyable {
         guard sink(declarationPacket) else { return false }
         emittedDeclaration = true
       }
-      for counterDeclaration in declarations {
-        guard sink(counterDeclaration) else { return false }
+      if let counterDeclaration = event.counterDeclaration, let counterKey = event.counterKey {
+        guard sink(counterDeclaration.packet) else { return false }
+        guard allocator.acceptCounterDeclaration(
+          category: counterKey.category, name: counterKey.name)
+        else {
+          malformed = true
+          return false
+        }
       }
-      guard sink(packet) else { return false }
+      guard sink(event.packet) else { return false }
       acceptedTime = record.header.monotonicNanos
       return true
     }

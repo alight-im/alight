@@ -19,6 +19,30 @@ finite, positive `presentedTime`, in either callback order. The driver copy
 and the window blit alone are not presentation. Host transport (including
 XPC authorization and IOSurface transfer) is provided by Tessera.app.
 
+## Trusted in-process GPU transport
+
+`MacDisplayGPUTransport` is the reusable binding between these outputs and a
+`HostedMetalGPU` instance. It is trusted host code: its nonzero compositor
+identity is injected once, never taken from a guest. `makeOutput(id:)` creates
+an output whose generation counter starts at the GPU's authoritative retained
+generation for that output identity. Reusing generation zero for a replacement
+object is a replay: `HostedMetalGPU` intentionally remembers a removed output's
+generation, so reattached objects must continue from it rather than restart.
+Custom output construction can pass the same value as `initialGeneration`;
+a transport implementing `MacDisplayOutputGenerationSource` lets the screen
+service seed it automatically.
+
+The transport configures and removes GPU outputs from host lifecycle callbacks,
+forwards timing through `timingHandler`, and reports whether each presentation
+acknowledgement was accepted through `presentationHandler`. After composition,
+`offerCompletedFrame(output:)` collects one finished copy and offers its frame
+to the registered live output object. If that object has vanished or refuses
+the frame, the transport immediately discards it at the GPU so backing storage,
+producer references and hit-map state drain rather than remaining retained.
+Producer and import receipts are still returned to the caller for completion
+on their authenticated lanes. This in-process transport does not replace H7's
+authenticated XPC/IOSurface transport across process boundaries.
+
 ## Physical screen lifecycle
 
 `MacDisplayScreenService` reconciles the host window server's `NSScreen`

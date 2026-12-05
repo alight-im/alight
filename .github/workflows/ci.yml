@@ -45,8 +45,9 @@ name: CI
 #   key forever. A package whose external dependency resolution is not pinned
 #   by its own `Package.resolved` disables same-input reuse rather than
 #   letting a floating upstream release hide inside the cache. Cache restore
-#   and save are explicitly non-normative: a cache-service outage or partial
-#   failed-compile tree can never red-mark or poison a sound push.
+#   and save are explicitly non-normative: a failed restore discards any
+#   partial `.build` tree before compiling, and a cache-service outage or
+#   partial failed-compile tree can never red-mark or poison a sound push.
 # - Environmental failures are isolated from verdicts: the push's base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
@@ -774,6 +775,18 @@ jobs:
           restore-keys: |
             v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-
             v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
+      # A failed restore can already have extracted part of the archive.
+      # That partial tree is not merely a cold cache: object and module files
+      # may be truncated in ways SwiftPM cannot attribute to the cache, so
+      # discard it before compiling and force a replacement generation after
+      # the clean build instead of trusting the corrupted matched generation.
+      - name: Discard a failed cache restore
+        if: steps.cache-restore.outcome == 'failure'
+        working-directory: ${{ matrix.pkg.path }}
+        run: |
+          echo "cache restore failed; discarding any partial .build tree" >&2
+          rm -rf .build
+          touch "$RUNNER_TEMP/cache-rebuild"
       - name: Build
         working-directory: ${{ matrix.pkg.path }}
         run: |
@@ -893,6 +906,16 @@ jobs:
           restore-keys: |
             v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-
             v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
+      # Same partial-restore isolation as the debug legs. Forcing the rebuild
+      # marker matters here too: the grouped products must all come from the
+      # clean tree, never a mixture of partial-cache and rebuilt binaries.
+      - name: Discard a failed release cache restore
+        if: steps.cache-restore.outcome == 'failure'
+        working-directory: ${{ matrix.bin.path }}
+        run: |
+          echo "release cache restore failed; discarding any partial .build tree" >&2
+          rm -rf .build
+          touch "$RUNNER_TEMP/cache-rebuild"
       - name: Build release products
         working-directory: ${{ matrix.bin.path }}
         env:

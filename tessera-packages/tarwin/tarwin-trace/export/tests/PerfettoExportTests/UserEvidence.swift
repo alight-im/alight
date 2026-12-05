@@ -120,6 +120,42 @@ private final class UserExportBox {
   #expect(box.export.consumed == 2)
 }
 
+@Test func userTraceCounterDeclarationFollowsOutputAcceptanceExactly() throws {
+  let box = try #require(UserExportBox())
+  #expect(box.produce(monotonic: 1, kind: .counter, value: 44, nameBytes: 4) == .stored)
+  let counterTrack = box.export.declaration.uuid + 1
+  let counterDeclaration = perfettoTrack(counterTrack, "abc/nopq", true)
+  let counterEvent = perfettoEvent(counterTrack, 1, .counter, "abc", "nopq", 44)
+
+  // The thread declaration is accepted but the counter declaration is
+  // refused. Interning alone must not retire that descriptor: the retry has
+  // to offer it again or the event could reach the consumer without its track.
+  var firstCalls = 0
+  #expect(
+    box.step { _ in
+      firstCalls += 1
+      return firstCalls == 1
+    } == .backpressure)
+  #expect(box.export.declared && box.export.consumed == 0)
+
+  // The retried descriptor is accepted but the event is not. That accepted
+  // descriptor must not be emitted a second time on the next retry.
+  var secondPackets: [[UInt8]] = []
+  #expect(
+    box.step { packet in
+      guard secondPackets.isEmpty else { return false }
+      secondPackets.append(packet)
+      return true
+    } == .backpressure)
+  #expect(secondPackets == [counterDeclaration])
+  #expect(box.export.consumed == 0)
+
+  var thirdPackets: [[UInt8]] = []
+  #expect(box.step { packet in thirdPackets.append(packet); return true } == .progress)
+  #expect(thirdPackets == [counterEvent])
+  #expect(box.export.consumed == 1)
+}
+
 @Test func userTraceCounterAtInterningCapacityIsInvalidEvidence() throws {
   let box = try #require(UserExportBox(counterCapacity: 0))
   #expect(box.produce(monotonic: 1, kind: .counter, value: 44) == .stored)

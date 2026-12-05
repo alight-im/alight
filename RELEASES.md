@@ -30,7 +30,7 @@ it is cut, not rotated weekly; until a train is certified the file says so in
 its heading. Keep every claim there tied to source changes and validation
 actually performed, the same standard as the weekly notes.
 
-### Train release layout and metadata records
+### Train release layout, metadata and mirror validation
 
 Release automation ships a train as the self-contained layout produced by
 `tarwin-package-pack release`: the reproducible `TPK1` package archive
@@ -65,6 +65,21 @@ binds digests only; authenticating the train's signers against enrolled roots
 remains `tarwin-package-check`'s contract. `TARWIN-CHANGES.md` stays the
 human-readable release record, `TRM1` the machine-read update record and
 `TRL1` the machine-read layout inventory; each serves a distinct contract.
+
+Neither the package archive nor its self-contained release layout is what a
+device downloads: update objects are served behind an HTTP/1.1 mirror.
+`tarwin-package-pack mirrorcheck` closes that distribution loop. It
+authenticates the train package end to end under installation trust, then
+fetches both slots' boot-set pair and every manifest, signature and image of
+the whole-image edition and every `FROM-<base root>` delta edition through
+the same `HttpTrainSource` range transport the update service composes on a
+device. Every delivered byte is compared with the authenticated extraction,
+including a probe at each object's end. A truncated, overlong or substituted
+object fails the check, as do coded responses and unreachable or stalled
+servers; object integrity comes from the signed manifests, never from the
+channel. The mirror prefix uses the device's exact spelling, starting and
+ending with `/`, and the port defaults to 80. Release automation treats an
+upload as published only after this check passes.
 
 - **`RELEASE.md`** describes actual changes for the release week, not a
   cumulative changelog. Keep claims tied to source changes and validation

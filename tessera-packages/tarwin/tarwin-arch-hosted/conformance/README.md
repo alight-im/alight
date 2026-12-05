@@ -89,6 +89,7 @@ Implemented suites so far:
 | `trace.per-cpu-events` | Per-processor ring identity, disabled classes evaluating nothing, exact publication and decode of all nine kernel event classes, wrong-class/unencodable/unknown-processor refusals, reentered-emission loss accounting, complete ordered concurrent exchange with exact loss counts, and full-ring/impossible-tail loss without overwrite |
 | `trace.user-ring` | Per-thread user rings without system calls: disabled and foreign-thread writes evaluate nothing, all five LibTessera operation shapes round-trip through the service drain, invalid shapes take no slot, full/impossible-tail drops preserve evidence, reused slots are canonical, and per-processor threads fill independent rings in order |
 | `trace.monotonic` | Concurrent per-CPU ring publication through production `KernelTraceRings` on hosted virtual CPUs, machine-clock bounded ordering, stale-reading clamping, cross-CPU emission order and producer refusal of older records |
+| `trace.panic-warm-reset` | Production panic orchestration on hosted virtual CPUs (maskable and forced non-maskable stops, exact per-CPU stop sources), the section 28.4 record written to the reserved region and mirrored into the firmware error store across a real warm reset, and next-boot collection byte-identical from both sources exactly once, validated through the production evidence reader |
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog
 keys: the syscall coverage cases require the full valid and invalid call

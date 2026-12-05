@@ -34,6 +34,14 @@ public struct HostedTrfsMedia: TrfsMedia {
   public func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
     device.write(block, from: from)
   }
+  /// TRFS anchors are exactly one block. Where the hosted image carries a
+  /// one-block crash-atomic unit, publication uses it rather than a write
+  /// whose torn prefix could reach the image; older images without the unit
+  /// keep the format's write-and-flush durable publication rule.
+  public func writeDurable(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
+    if device.atomicUnit == 1 { return device.writeAtomic(block, from: from) }
+    return device.write(block, from: from) && device.flush()
+  }
   public func flush() -> Bool { device.flush() }
   @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {
     device.discard(first, count: count)
@@ -85,6 +93,10 @@ public final class HostedTrfsDisk: @unchecked Sendable {
     if slash == path.startIndex { return "/." + name + ".create" }
     return String(path[..<slash]) + "/." + name + ".create"
   }
+
+  /// The hosted block layer's sidecar name. The image publish operation
+  /// carries this file with the image; it is never guest-visible data.
+  static func atomicJournalPath(forImage path: String) -> String { path + ".journal" }
 
   private static func parentDirectory(of path: String) -> String {
     guard let slash = path.lastIndex(of: "/") else { return "." }
@@ -148,6 +160,15 @@ public final class HostedTrfsDisk: @unchecked Sendable {
       close(fd)
       return lockError == EWOULDBLOCK ? .locked : .failed(lockError)
     }
+    // Remove the paired journal first. Until the image name itself goes,
+    // another creator cannot start at this staging name and give the journal
+    // name a new meaning; removing in the opposite order would race one.
+    let journalRemoved = atomicJournalPath(forImage: temporary).withCString { unlink($0) }
+    let journalError = errno
+    guard journalRemoved == 0 || journalError == ENOENT else {
+      close(fd)
+      return .failed(journalError)
+    }
     let removed = temporary.withCString { unlink($0) }
     let removeError = errno
     close(fd)
@@ -155,6 +176,15 @@ public final class HostedTrfsDisk: @unchecked Sendable {
       return removeError == ENOENT ? .cleared : .failed(removeError)
     }
     return .cleared
+  }
+
+  /// Best-effort removal of a staging pair whose creator is already known
+  /// not to publish it. The journal goes first for the same ordering reason
+  /// as stale reclamation; errors are the caller's to report where they
+  /// matter, never a reason to delete data at the final image name.
+  private static func removeTemporaryPair(_ temporary: String) {
+    _ = atomicJournalPath(forImage: temporary).withCString { unlink($0) }
+    _ = temporary.withCString { unlink($0) }
   }
 
   private static func syncParentDirectory(of path: String) -> Int32? {
@@ -177,7 +207,7 @@ public final class HostedTrfsDisk: @unchecked Sendable {
     for _ in 0..<240 {
       var device: HostedBlockDevice?
       do {
-        device = try HostedBlockDevice.create(path: temporary, blocks: blocks)
+        device = try HostedBlockDevice.create(path: temporary, blocks: blocks, atomicUnit: 1)
       } catch HostedDiskError.exists {
         switch clearStaleTemporaryImage(temporary) {
         case .cleared:
@@ -210,9 +240,55 @@ public final class HostedTrfsDisk: @unchecked Sendable {
       var candidate: HostedTrfsDisk? = HostedTrfsDisk(device: device!)
       device = nil
       guard candidate!.withVolume({ $0.formatBlank() }) else {
-        _ = temporary.withCString { unlink($0) }
+        removeTemporaryPair(temporary)
         candidate = nil
         throw HostedTrfsError.format
+      }
+
+      // Carry the clean one-transaction journal with the image. Publishing
+      // it first is safe because every completed atomic write has already
+      // been cleared and because no final image exists for an opener to
+      // attach it to yet. If creation died here before, the orphaned final
+      // journal is clean and unused exactly because there is still no image;
+      // replace it before publishing this image.
+      let temporaryJournal = atomicJournalPath(forImage: temporary)
+      let finalJournal = atomicJournalPath(forImage: path)
+      var journalPublished = false
+      for _ in 0..<2 {
+        switch publishImageNoReplace(from: temporaryJournal, to: finalJournal) {
+        case .published:
+          journalPublished = true
+        case .exists:
+          do {
+            let winner = try openMountedData(path: path)
+            removeTemporaryPair(temporary)
+            candidate = nil
+            return winner
+          } catch let error as HostedTrfsError {
+            guard error == .disk(.notFound) else {
+              removeTemporaryPair(temporary)
+              candidate = nil
+              throw error
+            }
+          }
+          let removed = finalJournal.withCString { unlink($0) }
+          let removeError = errno
+          guard removed == 0 || removeError == ENOENT else {
+            removeTemporaryPair(temporary)
+            candidate = nil
+            throw HostedTrfsError.disk(.io(removeError))
+          }
+        case .failed(let error):
+          removeTemporaryPair(temporary)
+          candidate = nil
+          throw HostedTrfsError.disk(.io(error))
+        }
+        if journalPublished { break }
+      }
+      guard journalPublished else {
+        removeTemporaryPair(temporary)
+        candidate = nil
+        throw HostedTrfsError.disk(.io(EEXIST))
       }
 
       switch publishImageNoReplace(from: temporary, to: path) {
@@ -223,11 +299,16 @@ public final class HostedTrfsDisk: @unchecked Sendable {
         }
         return try openMountedData(path: path)
       case .exists:
-        _ = temporary.withCString { unlink($0) }
+        // The clean journal already at the final sidecar name is valid for
+        // the winner too: no committed transaction can belong to this losing
+        // image after formatting completed and cleared it.
+        removeTemporaryPair(temporary)
         candidate = nil
         return try openMountedData(path: path)
       case .failed(let error):
-        _ = temporary.withCString { unlink($0) }
+        // The image was not published, so the sidecar cannot have users.
+        _ = finalJournal.withCString { unlink($0) }
+        removeTemporaryPair(temporary)
         candidate = nil
         throw HostedTrfsError.disk(.io(error))
       }
