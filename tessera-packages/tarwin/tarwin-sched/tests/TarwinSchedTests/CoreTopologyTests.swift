@@ -201,8 +201,19 @@ final class CoreTopologyTests: XCTestCase {
         .init(core: 1, vulnerableToSiblingLeak: true),
       ], cores: 2)
     reversed.pointers[0] = reversed.pointers[2]
-    XCTAssertEqual(reversed.refusal(), .duplicateQueue(cpu: 0))
+    XCTAssertEqual(reversed.refusal(), .duplicateQueue(cpu: 2))
     XCTAssertEqual(reversed.attached, [false, false, false])
+
+    // Isolation is not what makes the repetition invalid: even two
+    // single-thread cores can never share one machine context.
+    let unisolated = TopologyFixture(
+      [
+        .init(core: 0, vulnerableToSiblingLeak: true),
+        .init(core: 1, vulnerableToSiblingLeak: true),
+      ], cores: 2)
+    unisolated.pointers[1] = unisolated.pointers[0]
+    XCTAssertEqual(unisolated.refusal(), .duplicateQueue(cpu: 1))
+    XCTAssertEqual(unisolated.attached, [false, false])
 
     // A queue some other composition already attached is not taken over.
     let foreign = TopologyFixture(cores: 1, threads: 2)

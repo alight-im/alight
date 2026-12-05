@@ -63,10 +63,9 @@ public enum SchedulerCoreTopologyBuild<Machine: SchedulerMachine & ~Copyable>: ~
 /// executes (wake placement) and settles the core after each scheduler
 /// operation on one of its hardware threads.
 ///
-/// A refused topology leaves every queue as it was: the firmware account and
-/// each queue are checked before the first attach, and a queue named by two
-/// cores, which only its second attach reveals, undoes the attaches made
-/// before it. All storage
+/// A refused topology leaves every queue as it was: duplicate queues, the
+/// firmware account and each queue's attachability are all checked before
+/// the first attach. All storage
 /// is the caller's, pinned for the lifetime of the run queues, and
 /// serialized with them by the scheduler composition lock. Every query and
 /// `settle` touch one core only: their cost is bounded by the hardware
@@ -102,6 +101,31 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Cop
       lanes.count == n, siblings.count == n, !cores.isEmpty, cores.count <= n
     else { return .refused(.malformedStorage) }
 
+    // A heart supplied for two CPUs is invalid even when neither core is
+    // isolated: both CPUs would dispatch one machine context. Validate the
+    // whole input before counting cores. `lanes` is the output storage and is
+    // rewritten below; until then it is an open-addressed index of the input
+    // order, so the check costs one pass rather than comparing every pair.
+    for i in 0..<n { unsafe lanes[i] = SchedulerCPULane() }
+    for i in 0..<n {
+      let address = UInt(bitPattern: unsafe hearts[i])
+      var probe = Int(mixedKernelThreadID(UInt64(address)) % UInt64(n))
+      var probes = 0
+      while probes < n {
+        let stored = unsafe lanes[probe].core
+        if stored == 0 {
+          unsafe lanes[probe].core = UInt32(i) + 1
+          break
+        }
+        let other = Int(stored) - 1
+        guard unsafe hearts[other] != hearts[i] else {
+          return .refused(.duplicateQueue(cpu: i))
+        }
+        probe = probe + 1 == n ? 0 : probe + 1
+        probes += 1
+      }
+    }
+
     for c in cores.indices { unsafe cores[c] = SchedulerCoreSlot() }
     for i in 0..<n {
       let id = unsafe descriptions[i].core
@@ -125,12 +149,7 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Cop
     for i in 0..<n {
       let c = unsafe Int(descriptions[i].core)
       let lane = unsafe cores[c].count
-      // A queue supplied twice inside one core would attach twice; across
-      // cores it would be dispatched under two cores' rules.
       let start = unsafe Int(cores[c].first)
-      for other in start..<(start + Int(lane)) where unsafe siblings[other] == hearts[i] {
-        return .refused(.duplicateQueue(cpu: i))
-      }
       unsafe siblings[start + Int(lane)] = unsafe hearts[i]
       unsafe lanes[i] = SchedulerCPULane()
       unsafe lanes[i].core = unsafe descriptions[i].core
@@ -146,38 +165,13 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Cop
         return .refused(.queueNotAttachable(cpu: i))
       }
     }
-    // Distinct queues cannot fail here after the preflight. A queue named
-    // for two CPUs of different cores does: on its second attach when both
-    // cores are isolated, or by being attached although its other core is
-    // not. Every attach made so far is then undone, so a refused topology
-    // changes nothing. (A queue repeated among cores that are not isolated
-    // is attached nowhere and answers the same for both CPUs.)
+    // The preflight has already established that every distinct queue is
+    // attachable. Attach them only after all fallible input validation, so a
+    // refused topology changes no queue.
     guard let base = cores.baseAddress else { return .refused(.malformedStorage) }
-    var attached = 0
-    var duplicate: Int? = nil
-    while attached < n, duplicate == nil {
-      let i = attached
-      if unsafe cores[Int(lanes[i].core)].isolated {
-        let core = unsafe Self.sharedCore(base.advanced(by: Int(lanes[i].core)))
-        if unsafe !hearts[i].pointee.attachIsolatedCore(core, lane: Int(lanes[i].lane)) {
-          duplicate = i
-          break
-        }
-      }
-      attached += 1
-    }
-    if duplicate == nil {
-      for i in 0..<n
-      where unsafe !cores[Int(lanes[i].core)].isolated && hearts[i].pointee.enforcesCoreIsolation {
-        duplicate = i
-        break
-      }
-    }
-    if let duplicate {
-      for done in 0..<attached where unsafe cores[Int(lanes[done].core)].isolated {
-        unsafe hearts[done].pointee.detachIsolatedCore()
-      }
-      return .refused(.duplicateQueue(cpu: duplicate))
+    for i in 0..<n where unsafe cores[Int(lanes[i].core)].isolated {
+      let core = unsafe Self.sharedCore(base.advanced(by: Int(lanes[i].core)))
+      precondition(unsafe hearts[i].pointee.attachIsolatedCore(core, lane: Int(lanes[i].lane)))
     }
     return unsafe .built(
       SchedulerCoreTopology(

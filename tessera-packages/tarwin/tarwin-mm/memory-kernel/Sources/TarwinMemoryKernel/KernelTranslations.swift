@@ -30,6 +30,12 @@ public protocol KernelAddressTranslations {
   func collectAccessed(
     slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
   ) -> TranslationEditResult
+  /// Bytes of page-table storage currently charged to the address space
+  /// (Tarwin section 13.13): zero while the slot has no tables, and zero
+  /// after `addressSpaceEnded` because the process no longer has page tables
+  /// even though their storage may wait for `detach`.
+  @_semantics("tarwin.context.any")
+  func tableBytes(slot: Int) -> UInt64
   /// The address space has no mapping left and none of its threads will
   /// run again: invalidate its whole context and release its tables.
   @_semantics("tarwin.context.any")
@@ -66,6 +72,8 @@ public struct NoAddressTranslations: KernelAddressTranslations {
   ) -> TranslationEditResult {
     .unchanged
   }
+  @_semantics("tarwin.context.any")
+  public func tableBytes(slot: Int) -> UInt64 { 0 }
   @_semantics("tarwin.context.any")
   public func addressSpaceEnded(slot: Int) {}
 }

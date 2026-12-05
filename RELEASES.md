@@ -61,17 +61,33 @@ neither replaces the other.
 **Do not bump `package.kira` versions to rotate release notes.** Release-note
 rotation never changes a package manifest and never publishes anything.
 
-Day-to-day binaries do not come from tagged releases: every push to the
-mirror already builds the registered packages' executable products
-release-mode in `ci.yml`'s `binaries-linux` jobs and uploads them as Actions
-artifacts, so the latest Linux binaries always sit on the newest main run.
-Linux artifacts cover both x86_64 and aarch64. Mirror CI is deliberately
-Linux-only; macOS arm64 builds are the release workflow's job.
+Day-to-day binaries do not come from tagged releases. When a main push dirties
+a package registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs
+build its registered executable products release-mode and upload them as
+Actions artifacts for both Linux x86_64 and Linux aarch64. Those artifacts
+belong to the run that built them and expire after 30 days. An incremental run
+does not carry artifacts for packages it did not dirty, so the current binary
+for an undisturbed package is on the latest main run whose dirty closure
+included it and whose binary leg for that product succeeded, not automatically
+on the newest main run. Mirror CI is deliberately Linux-only; macOS arm64
+builds are the release workflow's job.
 
-Push CI is incremental, but the same workflow also runs weekly on a schedule
-with no event base. Detection then treats every package as dirty, giving the
-full Linux matrix a standing verdict on environmental drift — toolchain,
-runner-image and dependency-host changes — outside any individual push.
+The high-frequency workflow runs on main pushes, pull requests, manual
+dispatches and a weekly schedule. Push and pull-request runs use the event
+base for incremental detection; pull-request artifacts are review evidence,
+not the binary distribution channel. Scheduled and manually dispatched runs
+have no event base, so detection treats every package as dirty. A successful
+weekly run therefore rebuilds every registered Linux product on both
+architectures and refreshes the 30-day artifact retention window even when no
+push touched the package, while giving the full Linux matrix a standing
+verdict on environmental drift — toolchain, runner-image and dependency-host
+changes — outside any individual push.
+
+A change confined to `.github` is not package source and does not fan out the
+full matrix. The workflow removes those paths from the package input and adds
+MeshScale as a smoke input, so the push still exercises `ci.yml`'s detection,
+build, test, release-binary and artifact-upload path without charging every
+package for an infrastructure edit.
 
 The open-source mirror publishes binary releases only through the manual
 `.github/workflows/release.yml` workflow. The person running it supplies a

@@ -15,6 +15,7 @@ protocol SchedulerMachineShape {
   mutating func enterIdle(state: Int?)
   mutating func endCPUAccounting(executing: UInt64, charging: UInt64)
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64)
+  mutating func releaseExtendedVectors(thread: UInt64)
 }
 extension HostedSchedulerMachine: SchedulerMachineShape {}
 
@@ -245,6 +246,71 @@ final class ThreadFrameTests: XCTestCase {
       scheduler.save(thread: 1)
     }
     XCTAssertEqual(machine.frameFaultCount, 0)
+  }
+
+  func testRemovalReleasesTheThreadsLazyUnitStateExactlyOnce() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    var scheduler = HostedSchedulerMachine(machine: machine)
+    machine.run(cpu: 0) {
+      scheduler.restore(thread: 1)
+      machine.useExtendedUnit(.sve) { $0[3] = 0xABCD }
+      machine.useExtendedUnit(.amx) { $0[1] = 88 }
+      scheduler.save(thread: 1)
+      XCTAssertEqual(machine.extendedUnitMask(ofThread: 1), HostedExtendedUnit.sve.bit | HostedExtendedUnit.amx.bit)
+      XCTAssertEqual(machine.extendedUnitReleaseCount, 0, "switches are not removal")
+
+      scheduler.releaseExtendedVectors(thread: 1)
+      XCTAssertEqual(machine.extendedUnitReleaseCount, 1)
+      XCTAssertEqual(machine.extendedUnitMask(ofThread: 1), 0, "the mask is released with the state")
+      XCTAssertNil(machine.savedExtendedState(.sve, ofThread: 1), "the saved state is recycled")
+      XCTAssertNil(machine.savedExtendedState(.amx, ofThread: 1))
+      XCTAssertEqual(machine.frameFaultCount, 0, "release must not refuse")
+    }
+  }
+
+  func testMigrationNeverReleasesAndRemovalOfAnUnusedThreadIsCounted() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2))
+    var scheduler = HostedSchedulerMachine(machine: machine)
+    machine.run(cpu: 0) {
+      scheduler.restore(thread: 1)
+      machine.useExtendedUnit(.sme) { $0[0] = 77 }
+      scheduler.save(thread: 1)
+    }
+    machine.run(cpu: 1) {
+      scheduler.restore(thread: 1)
+      scheduler.save(thread: 1)
+    }
+    XCTAssertEqual(machine.extendedUnitReleaseCount, 0, "migration carries the resources with the thread")
+    XCTAssertEqual(machine.extendedUnitMask(ofThread: 1), HostedExtendedUnit.sme.bit)
+
+    machine.run(cpu: 0) {
+      // A thread that never used a unit still releases exactly once: the
+      // count, not the mask, is the evidence the hook ran.
+      scheduler.restore(thread: 2)
+      scheduler.save(thread: 2)
+      scheduler.releaseExtendedVectors(thread: 2)
+      XCTAssertEqual(machine.extendedUnitReleaseCount, 1)
+      // A thread with no frame holds nothing; the call is still the
+      // scheduler's one release and is counted.
+      scheduler.releaseExtendedVectors(thread: 99)
+      XCTAssertEqual(machine.extendedUnitReleaseCount, 2)
+      XCTAssertEqual(machine.frameFaultCount, 0)
+    }
+  }
+
+  func testReleasingALoadedThreadIsAContractViolation() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    var scheduler = HostedSchedulerMachine(machine: machine)
+    machine.run(cpu: 0) {
+      scheduler.restore(thread: 1)
+      machine.useExtendedUnit(.sve) { $0[3] = 0xABCD }
+      scheduler.releaseExtendedVectors(thread: 1)
+      XCTAssertEqual(machine.lastFrameFault, .loadedElsewhere)
+      XCTAssertEqual(machine.extendedUnitReleaseCount, 0, "a violated release recycles nothing")
+      XCTAssertEqual(machine.useExtendedUnit(.sve) { $0[3] }, 0xABCD, "the live state is untouched")
+      scheduler.save(thread: 1)
+      XCTAssertEqual(machine.savedExtendedState(.sve, ofThread: 1)?[3], 0xABCD)
+    }
   }
 
   // MARK: Kernel floating point (section 12.10 item 2)

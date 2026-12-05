@@ -142,6 +142,12 @@ the code it would run on hardware in its host tests:
   frames; accounting runs are charged in counter ticks. A thread may
   continue on a `HostedMachineContext` of its own: `restore` selects it and
   `completeSwitch()` changes the stack once the scheduler is done.
+  `releaseExtendedVectors(thread:)` is the permanent-removal hook of
+  section 12.10 rule 3: taken exactly once per removal and never on
+  migration (`extendedUnitReleaseCount`), it drops the thread's used-unit
+  mask and saved unit state, the storage a pinned implementation recycles;
+  releasing a thread still loaded on a CPU is a contract violation counted
+  as a frame fault that recycles nothing.
 - Panic support (section 30): `requestStop(excluding:)` and `forceStop(_:)`
   halt the other CPUs without waiting, first maskably, then non-maskably;
   `HostedWatchdog` is the platform watchdog, counting against the machine
@@ -932,7 +938,10 @@ runs against the hosted model (decision AH-074):
   `saveExtendedUnits` clears the user's units from the live registers and
   `restoreExtendedUnits` makes them exact again, and the first-use trap's
   `enableExtendedVector` confirms the enablement the machine modelled when
-  the trap was taken. `HostedSchedulerFrequencyHardware` is the heart's
+  the trap was taken, and permanent removal reaches the machine's
+  `releaseExtendedVectors`, so a hosted test proves the heart releases a
+  removed thread's lazy-unit resources exactly once and never on migration.
+  `HostedSchedulerFrequencyHardware` is the heart's
   `SchedulerFrequencyHardware` over the machine's cluster frequency model —
   an accepted point's effective time is the machine's exact answer and a
   refusal to a cluster the machine does not have is the hardware's no — and
