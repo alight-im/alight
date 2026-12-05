@@ -1,9 +1,10 @@
 // The machine description the platform stand-in publishes as a flattened
-// device tree (decision BO-098): the QEMU virt machine's memory, processors,
-// GICv3 interrupt controller with its maintenance interrupt, SMMUv3, PCIe
-// host bridge, timer, performance monitor, real-time clock, GPIO power key,
-// platform bus with its virtio-mmio transports, flash banks, PSCI, console
-// UART and firmware configuration device, so a kernel composition that reads
+// device tree (decision BO-098): the QEMU virt machine's memory, processors
+// with their topology and caches, GICv3 interrupt controller with its
+// maintenance interrupt, SMMUv3, PCIe host bridge, timer, performance monitor,
+// real-time clock, GPIO power key, platform bus with its virtio-mmio
+// transports, flash banks, PSCI, console UART and firmware configuration
+// device, so a kernel composition that reads
 // its interrupt controller, processors and PCI translation evidence from the
 // device tree finds the machine it is really running on. What varies with
 // the machine's configuration — the memory size, the processors, the GIC and
@@ -33,6 +34,27 @@ func putBytes(_ at: UnsafeMutableRawPointer, _ text: StaticString) -> Int {
   let count = text.utf8CodeUnitCount
   for index in 0..<count {
     at.storeBytes(of: text.utf8Start[index], toByteOffset: index, as: UInt8.self)
+  }
+  return count
+}
+
+/// Decimal digits of `value` written into `at` (room for 20 digits); the
+/// digit count is returned.
+func putDecimal(_ at: UnsafeMutableRawPointer, _ value: UInt64) -> Int {
+  var digits = InlineArray<20, UInt8>(repeating: 0)
+  var number = value
+  var count = 0
+  if number == 0 {
+    at.storeBytes(of: 0x30, as: UInt8.self)
+    return 1
+  }
+  while number != 0 {
+    digits[count] = 0x30 + UInt8(number % 10)
+    number /= 10
+    count += 1
+  }
+  for index in 0..<count {
+    at.storeBytes(of: digits[count - 1 - index], toByteOffset: index, as: UInt8.self)
   }
   return count
 }
@@ -115,6 +137,19 @@ struct TreeWriter {
     }
     let written = putBytes(structure.advanced(by: structureLength), name)
     structureLength += written + 1  // the terminator byte
+    alignStructure()
+  }
+
+  /// A node name of a static part and a decimal index, with no separator.
+  mutating func beginNodeNumbered(_ name: StaticString, index: UInt64) {
+    token(1)
+    guard !failed, structureLength + name.utf8CodeUnitCount + 28 <= structureCapacity else {
+      failed = true
+      return
+    }
+    let written = putBytes(structure.advanced(by: structureLength), name)
+    let digits = putDecimal(structure.advanced(by: structureLength + written), index)
+    structureLength += written + digits + 1
     alignStructure()
   }
 
@@ -385,13 +420,15 @@ func readIORTSmmuv3(_ table: UnsafeRawPointer, bytes: Int) -> MachineSmmuv3Facts
 // MARK: - The tree
 
 /// Writes the machine's flattened device tree into `output` (zero-filled by
-/// the caller, `capacity` bytes, at least 8 KiB) using `strings` as scratch
-/// for the strings block (1 KiB serves every machine). Returns the tree's
-/// length, or zero when the buffers do not hold it or the facts are not a
-/// machine: memory, at least one processor, a GIC with its translation
-/// service and the machine's SMMU are required. The interrupt controller,
-/// translation service and SMMU have phandles 1, 2 and 3; the root
-/// references the first and the PCI host the other two.
+/// the caller, `capacity` bytes; 32 KiB holds the most processors the caller
+/// admits) using `strings` as scratch for the strings block (1 KiB serves
+/// every machine). Returns the tree's length, or zero when the buffers do not
+/// hold it or the facts are not a machine: memory, at least one processor, a
+/// GIC with its translation service and the machine's SMMU are required.
+/// QEMU's phandle allocation is reproduced: the fixed clock is 0x8000, the
+/// processors count downward from there, and the interrupt controller,
+/// translation service, SMMU and GPIO controller follow. The root references
+/// the controller and the PCI host the translation service and SMMU.
 func buildMachineTree(
   output: UnsafeMutableRawPointer, capacity: Int,
   strings: UnsafeMutableRawPointer, stringsCapacity: Int,
@@ -403,6 +440,17 @@ func buildMachineTree(
     facts.distributor != 0, facts.redistributorBase != 0, facts.redistributorBytes != 0,
     facts.translationService != 0, smmu.base != 0
   else { return 0 }
+  // QEMU numbers the fixed clock first, then the processor nodes in
+  // reverse order, then the interrupt controller, translation service,
+  // SMMU and GPIO controller. These are arbitrary identifiers, but using
+  // the same allocation keeps the machine statement exact and keeps them
+  // clear of small integers other properties carry as ordinary numbers.
+  let clockPhandle: UInt32 = 0x8000
+  let intcPhandle = clockPhandle + UInt32(processorCount) + 1
+  let itsPhandle = intcPhandle + 1
+  let smmuPhandle = intcPhandle + 2
+  let gpioPhandle = intcPhandle + 3
+
   // The 40-byte header and the 16 bytes of an empty memory reserve map
   // precede the structure block, which is written in place.
   let structureAt = 56
@@ -413,7 +461,7 @@ func buildMachineTree(
   writer.beginNode("")
   writer.propertyCell("#address-cells", 2)
   writer.propertyCell("#size-cells", 2)
-  writer.propertyCell("interrupt-parent", 1)
+  writer.propertyCell("interrupt-parent", intcPhandle)
   writer.property("compatible", "linux,dummy-virt")
   writer.property("model", "linux,dummy-virt")
   writer.propertyEmpty("dma-coherent")
@@ -428,29 +476,52 @@ func buildMachineTree(
   writer.endProperty(length: 16)
   writer.endNode()
 
-  // cpus: one node per MADT-enabled processor, as QEMU states them.
+  // cpus: one node per MADT-enabled processor, as QEMU states them. The
+  // machine `run.sh` starts uses QEMU's `max` processor, whose device-tree
+  // statement is the cortex-a57 description below; its cpu-map is the flat
+  // socket/cluster topology `virt` gives the machine's symmetric processors.
   writer.beginNode("cpus")
   writer.propertyCell("#address-cells", 1)
   writer.propertyCell("#size-cells", 0)
+  writer.beginNode("cpu-map")
+  writer.beginNode("socket0")
+  writer.beginNode("cluster0")
+  for index in 0..<processorCount {
+    writer.beginNodeNumbered("core", index: UInt64(index))
+    writer.propertyCell("cpu", clockPhandle + UInt32(processorCount - index))
+    writer.endNode()
+  }
+  writer.endNode()
+  writer.endNode()
+  writer.endNode()
   for index in 0..<processorCount {
     let mpidr = processors[index]
     writer.beginNodeAt("cpu", unit: mpidr & 0xffff_ffff)
     writer.property("device_type", "cpu")
-    writer.property("compatible", "arm,cortex-a15")
+    writer.property("compatible", "arm,cortex-a57")
     writer.property("enable-method", "psci")
     writer.propertyCell("reg", UInt32(truncatingIfNeeded: mpidr))
+    writer.propertyCell("phandle", clockPhandle + UInt32(processorCount - index))
+    writer.propertyCell("next-level-cache", 0)
+    writer.propertyCell("i-cache-sets", 0x100)
+    writer.propertyCell("i-cache-size", 0x1_0000)
+    writer.propertyCell("i-cache-block-size", 0x40)
+    writer.propertyCell("d-cache-sets", 0x100)
+    writer.propertyCell("d-cache-size", 0x1_0000)
+    writer.propertyCell("d-cache-block-size", 0x40)
     writer.endNode()
   }
   writer.endNode()
 
-  // PSCI as QEMU declares it: HVC conduit, v1.0 function identifiers.
+  // PSCI as QEMU declares it for the machine: the secure monitor conduit
+  // and the 64-bit v1.0 function identifiers of an AArch64 processor.
   writer.beginNode("psci")
   writer.propertyList3("compatible", "arm,psci-1.0", "arm,psci-0.2", "arm,psci")
-  writer.property("method", "hvc")
-  writer.propertyCell("cpu_suspend", 0x8400_0001)
+  writer.property("method", "smc")
+  writer.propertyCell("cpu_suspend", 0xc400_0001)
   writer.propertyCell("cpu_off", 0x8400_0002)
-  writer.propertyCell("cpu_on", 0x8400_0003)
-  writer.propertyCell("migrate", 0x8400_0005)
+  writer.propertyCell("cpu_on", 0xc400_0003)
+  writer.propertyCell("migrate", 0xc400_0005)
   writer.endNode()
 
   // The GICv3 the MADT states, with its redistributor region and, when the
@@ -462,7 +533,7 @@ func buildMachineTree(
   writer.propertyCell("#address-cells", 2)
   writer.propertyCell("#size-cells", 2)
   writer.propertyCell("#redistributor-regions", 1)
-  writer.propertyCell("phandle", 1)
+  writer.propertyCell("phandle", intcPhandle)
   writer.propertyEmpty("ranges")
   // The virtual-interface maintenance interrupt every processor shares:
   // PPI 9, level-triggered high, as QEMU states it for this machine.
@@ -478,7 +549,7 @@ func buildMachineTree(
     writer.beginNodeAt("its", unit: facts.translationService)
     writer.property("compatible", "arm,gic-v3-its")
     writer.propertyEmpty("msi-controller")
-    writer.propertyCell("phandle", 2)
+    writer.propertyCell("phandle", itsPhandle)
     writer.propertyCell("#msi-cells", 1)
     let itsReg = writer.beginProperty("reg", length: 16)
     guard !writer.failed else { return 0 }
@@ -490,21 +561,27 @@ func buildMachineTree(
   writer.endNode()
 
   // The architectural timer: PPI specifiers in the binding's order
-  // (secure EL1, non-secure EL1, virtual, EL2 physical), level-triggered
-  // high, matching what QEMU's own statement carries.
+  // (secure EL1, non-secure EL1, virtual, EL2 physical and EL2 virtual),
+  // level-triggered high, matching what QEMU's own statement of the `max`
+  // processor carries.
   writer.beginNode("timer")
-  writer.property("compatible", "arm,armv8-timer")
+  writer.propertyList2("compatible", "arm,armv8-timer", "arm,armv7-timer")
   writer.propertyEmpty("always-on")
-  let timerInts = writer.beginProperty("interrupts", length: 48)
+  let timerInts = writer.beginProperty("interrupts", length: 60)
   guard !writer.failed else { return 0 }
-  for index in 0..<4 {
-    let number: UInt32 = index == 0 ? 13 : index == 1 ? 14 : index == 2 ? 11 : 10
+  for index in 0..<5 {
+    let number: UInt32
+    if index == 0 { number = 13 }
+    else if index == 1 { number = 14 }
+    else if index == 2 { number = 11 }
+    else if index == 3 { number = 10 }
+    else { number = 12 }
     let cell = writer.structure.advanced(by: timerInts + index * 12)
     be32(cell, 1)
     be32(cell.advanced(by: 4), number)
     be32(cell.advanced(by: 8), 4)
   }
-  writer.endProperty(length: 48)
+  writer.endProperty(length: 60)
   writer.endNode()
 
   // The performance monitor the machine's processors share: PPI 7,
@@ -541,7 +618,7 @@ func buildMachineTree(
   writer.propertyList4("interrupt-names", "eventq", "priq", "cmdq-sync", "gerror")
   writer.propertyEmpty("dma-coherent")
   writer.propertyCell("#iommu-cells", 1)
-  writer.propertyCell("phandle", 3)
+  writer.propertyCell("phandle", smmuPhandle)
   writer.endNode()
 
   // The GPEX PCIe host bridge. Its node name is the low MMIO base, while
@@ -567,7 +644,7 @@ func buildMachineTree(
   let msi = writer.beginProperty("msi-map", length: 16)
   guard !writer.failed else { return 0 }
   for index in 0..<4 {
-    let value: UInt32 = index == 1 ? 2 : index == 3 ? 0x1_0000 : 0
+    let value: UInt32 = index == 1 ? itsPhandle : index == 3 ? 0x1_0000 : 0
     be32(writer.structure.advanced(by: msi + index * 4), value)
   }
   writer.endProperty(length: 16)
@@ -604,7 +681,7 @@ func buildMachineTree(
     for pin in 0..<4 {
       let irq = UInt32(3 + ((pin + slot) & 3))
       let values: InlineArray<10, UInt32> = [
-        UInt32(slot * 0x800), 0, 0, UInt32(pin + 1), 1,
+        UInt32(slot * 0x800), 0, 0, UInt32(pin + 1), intcPhandle,
         0, 0, 0, irq, 4,
       ]
       for index in 0..<10 {
@@ -617,7 +694,7 @@ func buildMachineTree(
   let iommu = writer.beginProperty("iommu-map", length: 16)
   guard !writer.failed else { return 0 }
   for index in 0..<4 {
-    let value: UInt32 = index == 1 ? 3 : index == 3 ? 0x1_0000 : 0
+    let value: UInt32 = index == 1 ? smmuPhandle : index == 3 ? 0x1_0000 : 0
     be32(writer.structure.advanced(by: iommu + index * 4), value)
   }
   writer.endProperty(length: 16)
@@ -633,8 +710,8 @@ func buildMachineTree(
   do {
     let at = writer.beginProperty("clocks", length: 8)
     guard !writer.failed else { return 0 }
-    be32(writer.structure.advanced(by: at), 5)
-    be32(writer.structure.advanced(by: at + 4), 5)
+    be32(writer.structure.advanced(by: at), clockPhandle)
+    be32(writer.structure.advanced(by: at + 4), clockPhandle)
     writer.endProperty(length: 8)
   }
   writer.endNode()
@@ -647,7 +724,7 @@ func buildMachineTree(
   writer.reg64("reg", base: 0x901_0000, bytes: 0x1000)
   writer.interrupt("interrupts", kind: 0, number: 2, trigger: 4)
   writer.property("clock-names", "apb_pclk")
-  writer.propertyCell("clocks", 5)
+  writer.propertyCell("clocks", clockPhandle)
   writer.endNode()
 
   writer.beginNodeAt("pl061", unit: 0x903_0000)
@@ -657,8 +734,8 @@ func buildMachineTree(
   writer.propertyEmpty("gpio-controller")
   writer.propertyCell("#gpio-cells", 2)
   writer.property("clock-names", "apb_pclk")
-  writer.propertyCell("clocks", 5)
-  writer.propertyCell("phandle", 4)
+  writer.propertyCell("clocks", clockPhandle)
+  writer.propertyCell("phandle", gpioPhandle)
   writer.endNode()
 
   // The machine's power key: GPIO line 3 of the pl061, as QEMU wires it.
@@ -669,7 +746,7 @@ func buildMachineTree(
   do {
     let at = writer.beginProperty("gpios", length: 12)
     guard !writer.failed else { return 0 }
-    be32(writer.structure.advanced(by: at), 4)
+    be32(writer.structure.advanced(by: at), gpioPhandle)
     be32(writer.structure.advanced(by: at + 4), 3)
     be32(writer.structure.advanced(by: at + 8), 0)
     writer.endProperty(length: 12)
@@ -691,7 +768,7 @@ func buildMachineTree(
   writer.propertyList2("compatible", "qemu,platform", "simple-bus")
   writer.propertyCell("#address-cells", 1)
   writer.propertyCell("#size-cells", 1)
-  writer.propertyCell("interrupt-parent", 1)
+  writer.propertyCell("interrupt-parent", intcPhandle)
   do {
     let at = writer.beginProperty("ranges", length: 16)
     guard !writer.failed else { return 0 }
@@ -733,7 +810,18 @@ func buildMachineTree(
   writer.propertyCell("#clock-cells", 0)
   writer.propertyCell("clock-frequency", 0x016e_3600)
   writer.property("clock-output-names", "clk24mhz")
-  writer.propertyCell("phandle", 5)
+  writer.propertyCell("phandle", clockPhandle)
+  writer.endNode()
+
+  // The console aliases firmware would have chosen for the machine's one
+  // UART. QEMU also puts entropy and address-randomness seeds in `chosen`;
+  // those are generated afresh by the machine on every boot and are not
+  // fixed facts this stand-in may fabricate.
+  writer.beginNode("aliases")
+  writer.property("serial0", "/pl011@9000000")
+  writer.endNode()
+  writer.beginNode("chosen")
+  writer.property("stdout-path", "/pl011@9000000")
   writer.endNode()
 
   writer.endNode()  // the root

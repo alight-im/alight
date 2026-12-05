@@ -531,7 +531,20 @@ subflow's reports for its session over words fixed at creation at the
 layout's `mpEventCapacity`, sized to several undrained input passes.
 Composition drains after every pass, so a full ring means the session
 has stopped reading a subflow it must treat as failed, and the refused
-fact is dropped, NET-110).
+fact is dropped, NET-110). The slab itself is owner-supplied end to end
+(NET-111): every slab structure attaches caller memory rather than
+allocating, the connection's primitive initializers take the slab words
+and bytes with an ownership flag and size them against
+`TcpConnectionLayout` — which grows `planeWords` for the capacity-zero
+multipath receive plane — and hosted allocation moves to
+`TcpConnectionHosted.swift`, deliberately outside the kernel-profile
+list, so the profile speaks only attaching memory. The connection
+remains in the script's shaped list rather than its compiled list for
+one residual: the `-no-allocations` compile fails on array instantiations
+(`String.Index`, `UInt8` element storage and the contiguous NSArray
+form) that no converted file names, that never survive into the
+post-optimization IR at all, and that the multipath decode/HMAC probe
+does not reproduce — pre-DCE instantiation liveness still being bisected.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

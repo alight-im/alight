@@ -219,6 +219,14 @@ public struct MemoryObjectPage {
   fileprivate var compressedPrevious = -1
   fileprivate var compressedNext = -1
   fileprivate var compressedBucketHead = -1
+  /// Intrusive exact-physical-frame hash chain for one file-cache lease.
+  /// Independent leases of one cache frame join one chain; as with compressed
+  /// ownership, every entry slot carries bucket-head index storage whether or
+  /// not its payload currently holds a lease.
+  fileprivate var fileLeaseLinked = false
+  fileprivate var fileLeasePrevious = -1
+  fileprivate var fileLeaseNext = -1
+  fileprivate var fileLeaseBucketHead = -1
   /// Intrusive membership in the access-age list of resident compression
   /// candidates. Only backing entries join; write-through aliases neither own
   /// a frame nor consume index membership. The age is duplicated in the node
@@ -428,6 +436,12 @@ public struct MemoryObjectSpaceIndex {
   /// the block's owners, never to unrelated compressed blocks or objects.
   public fileprivate(set) var lastSwapOutCompressedOwners = 0
   public fileprivate(set) var lastSwapOutCompressedOwnerVisits = 0
+  /// Cardinality of entries that own file-cache leases. Exact lease bucket
+  /// heads are distributed through the fixed entry records themselves, so
+  /// reverse physical-frame lookup needs no side allocation.
+  public fileprivate(set) var fileLeaseEntryCount = 0
+  /// Hash-chain entries inspected by the most recent lease-owner lookup.
+  public fileprivate(set) var lastFileLeaseOwnerVisits = 0
   /// Heads of the 256 fixed access-age lists for resident compression
   /// candidates. Age is architecturally a UInt8 in this memory manager, so
   /// candidate selection is bounded by the age domain rather than memory or
@@ -538,6 +552,8 @@ public struct MemoryObjectSpace: ~Copyable {
     unsafe index.pointee.lastContiguousCowShareVisits = 0
     unsafe index.pointee.compressedEntryCount = 0
     unsafe index.pointee.lastCompressedCandidateVisits = 0
+    unsafe index.pointee.fileLeaseEntryCount = 0
+    unsafe index.pointee.lastFileLeaseOwnerVisits = 0
     unsafe index.pointee.residentAgeHeads = InlineArray<256, Int>(repeating: -1)
     unsafe index.pointee.residentAgeCount = 0
     unsafe index.pointee.lastResidentAgeVisits = 0
@@ -856,6 +872,107 @@ public struct MemoryObjectSpace: ~Copyable {
       entry = next
     }
     return nil
+  }
+
+  private func fileLeaseBucket(_ physical: UInt64) -> Int {
+    let frame = physical / UInt64(pageSize)
+    return Int(Self.avalanche(frame) % UInt64(entries.count))
+  }
+
+  /// Remove one entry from the exact physical-frame hash chain of its
+  /// file-cache lease. Entry indexes are global, so unlinking is constant
+  /// time and never scans unrelated leases.
+  private func unlinkFileLeaseEntry(_ index: Int) {
+    guard entries[index].fileLeaseLinked else { return }
+    precondition(entries[index].fileLease != 0, "linked file lease entry has no lease")
+    let bucket = fileLeaseBucket(entries[index].leasePhysical)
+    let previous = entries[index].fileLeasePrevious
+    let next = entries[index].fileLeaseNext
+    if previous >= 0 {
+      entries[previous].fileLeaseNext = next
+    } else {
+      entries[bucket].fileLeaseBucketHead = next
+    }
+    if next >= 0 { entries[next].fileLeasePrevious = previous }
+    entries[index].fileLeaseLinked = false
+    entries[index].fileLeasePrevious = -1
+    entries[index].fileLeaseNext = -1
+    self.index.pointee.fileLeaseEntryCount -= 1
+  }
+
+  /// Publish one backing entry as an owner of its file-cache lease's exact
+  /// physical frame. The pager may give the same cache frame independent
+  /// leases through unrelated file objects; those entries share one chain,
+  /// while write-through aliases never join because they resolve to the
+  /// backing entry instead.
+  private func linkFileLeaseEntry(_ index: Int) {
+    guard entries[index].fileLease != 0, entries[index].aliasObject < 0,
+      !entries[index].fileLeaseLinked,
+      alignedTo(entries[index].leasePhysical, alignment: UInt64(pageSize))
+    else { return }
+    let bucket = fileLeaseBucket(entries[index].leasePhysical)
+    let old = entries[bucket].fileLeaseBucketHead
+    entries[index].fileLeasePrevious = -1
+    entries[index].fileLeaseNext = old
+    if old >= 0 { entries[old].fileLeasePrevious = index }
+    entries[bucket].fileLeaseBucketHead = index
+    self.index.pointee.fileLeaseEntryCount += 1
+    entries[index].fileLeaseLinked = true
+  }
+
+  /// Number of file-cache leases currently owned by backing entries. This is
+  /// maintained with lease installation and release rather than by scanning
+  /// file-backed memory.
+  public borrowing func fileLeaseOwnerCount() -> Int {
+    index.pointee.fileLeaseEntryCount
+  }
+
+  /// Hash-chain entries inspected by the most recent physical lease-owner
+  /// lookup. This is scale evidence for the reverse index: unrelated objects
+  /// and holes never enter the count.
+  public borrowing func lastFileLeaseOwnerVisitCount() -> Int {
+    index.pointee.lastFileLeaseOwnerVisits
+  }
+
+  /// Visit every backing object kind that owns a live file-cache lease of the
+  /// physical frame `physical`, in reverse-chain order. Independent leases of
+  /// one cache frame can have several owners; callers needing one security
+  /// role must combine every visited owner rather than trusting the chain
+  /// head. False means no live lease of the frame is owned here or the reverse
+  /// metadata is inconsistent; callers must treat that as fail-closed
+  /// evidence, never as ordinary memory. The walk is bounded by the number of
+  /// linked lease entries, never by object or memory size.
+  public borrowing func forEachFileLeaseOwner(
+    _ physical: UInt64, _ visit: (MemoryObjectKind, PhysicalMemoryUse?) -> Void
+  ) -> Bool {
+    var entry = entries[fileLeaseBucket(physical)].fileLeaseBucketHead
+    var visited = 0
+    var matched = false
+    while entry >= 0 {
+      guard visited < index.pointee.fileLeaseEntryCount,
+        entries.indices.contains(entry), entries[entry].fileLeaseLinked,
+        entries[entry].fileLease != 0, entries[entry].aliasObject < 0
+      else {
+        index.pointee.lastFileLeaseOwnerVisits = visited
+        return false
+      }
+      let owner = entry / pageCapacity
+      let page = entry % pageCapacity
+      guard objects.indices.contains(owner), objects[owner].kind != .empty,
+        page >= 0, page < objects[owner].pages, entryIndex(owner, page: page) == entry
+      else {
+        index.pointee.lastFileLeaseOwnerVisits = visited
+        return false
+      }
+      visited += 1
+      if entries[entry].leasePhysical == physical {
+        visit(objects[owner].kind, objects[owner].physicalUse)
+        matched = true
+      }
+      entry = entries[entry].fileLeaseNext
+    }
+    index.pointee.lastFileLeaseOwnerVisits = visited
+    return matched
   }
 
   /// Whether one backing entry currently holds a clean file-cache lease the
@@ -1220,12 +1337,15 @@ public struct MemoryObjectSpace: ~Copyable {
   private func replaceBackingEntry(_ index: Int, with replacement: MemoryObjectPage) {
     unlinkFrameShare(index)
     unlinkCompressedEntry(index)
+    unlinkFileLeaseEntry(index)
     unlinkCompressionCandidate(index)
     unlinkFileEvict(index)
-    // The slot's compressed bucket head is index storage rather than payload.
-    // Preserve it after unlinking: if this slot was itself the bucket head,
-    // unlinking may just have advanced that head to the next live chain entry.
+    // The slots' compressed and file-lease bucket heads are index storage
+    // rather than payload. Preserve them after unlinking: if this slot was
+    // itself a bucket head, unlinking may just have advanced that head to the
+    // next live chain entry.
     let compressedBucketHead = entries[index].compressedBucketHead
+    let fileLeaseBucketHead = entries[index].fileLeaseBucketHead
     var entry = replacement
     entry.aliasReferences = entries[index].aliasReferences
     entry.frameShareLinked = false
@@ -1235,6 +1355,10 @@ public struct MemoryObjectSpace: ~Copyable {
     entry.compressedPrevious = -1
     entry.compressedNext = -1
     entry.compressedBucketHead = -1
+    entry.fileLeaseLinked = false
+    entry.fileLeasePrevious = -1
+    entry.fileLeaseNext = -1
+    entry.fileLeaseBucketHead = -1
     entry.compressionCandidateLinked = false
     entry.compressionCandidateAge = 0
     entry.compressionCandidatePrevious = -1
@@ -1250,8 +1374,10 @@ public struct MemoryObjectSpace: ~Copyable {
     entry.footprintPendingNext = entries[index].footprintPendingNext
     entries[index] = entry
     entries[index].compressedBucketHead = compressedBucketHead
+    entries[index].fileLeaseBucketHead = fileLeaseBucketHead
     if entry.page >= 0 { linkFrameShare(index) }
     if entry.compressed != nil { linkCompressedEntry(index) }
+    if entry.fileLease != 0 { linkFileLeaseEntry(index) }
     refreshFileEvictCandidate(index)
     noteFootprint(index)
   }
@@ -2723,6 +2849,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let index = location.index
       if entries[index].fileLease != 0 {
         unpinFilePage(entries[index].fileLease, entries[index].leaseDirty)
+        unlinkFileLeaseEntry(index)
         entries[index].fileLease = 0
         entries[index].leasePhysical = 0
         entries[index].leaseDirty = false
@@ -2791,6 +2918,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].leasePhysical = lease.physical
     entries[index].leaseDirty = false
     entries[index].leaseWritable = write
+    linkFileLeaseEntry(index)
     refreshFileEvictCandidate(index)
     noteFootprint(index)
     linkVolatileObject(object)
@@ -2825,6 +2953,7 @@ public struct MemoryObjectSpace: ~Copyable {
     unsafe pagePointer(copy).copyMemory(
       from: UnsafeRawPointer(leasePointer(entries[index].leasePhysical)), byteCount: pageSize)
     unpinFilePage(entries[index].fileLease, entries[index].leaseDirty)
+    unlinkFileLeaseEntry(index)
     entries[index].fileLease = 0
     entries[index].leasePhysical = 0
     entries[index].leaseDirty = false
@@ -3431,6 +3560,7 @@ public struct MemoryObjectSpace: ~Copyable {
       }
       let token = entries[entryPosition].fileLease
       unpinFilePage(token, false)
+      unlinkFileLeaseEntry(entryPosition)
       entries[entryPosition].fileLease = 0
       entries[entryPosition].leasePhysical = 0
       entries[entryPosition].leaseDirty = false

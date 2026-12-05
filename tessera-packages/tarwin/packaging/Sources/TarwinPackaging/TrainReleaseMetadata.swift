@@ -1,20 +1,22 @@
 import Foundation
 import TarwinBoot
+import TarwinImage
 import TarwinUpdate
+import TarwinUpdateAuthority
 
 // The train release metadata record (TRM1): the small canonical object
 // release automation publishes beside a train package archive. A device or
 // mirror learns everything an update decision needs - the train, its
-// security version, the target system root, the kernel and system call
-// table digests, the package's own digest and size, and the inventory of
-// image editions with each edition's base root, size and digest - without
-// downloading the archive. The same archive always produces the same
-// metadata bytes on every host and every run.
+// security version, the target system root, the kernel architecture, the
+// kernel and system call table digests, the package's own digest and size,
+// and the inventory of image editions with each edition's base root, size
+// and digest - without downloading the archive. The same archive always
+// produces the same metadata bytes on every host and every run.
 //
 // | Offset | Field |
 // | --- | --- |
-// | 0 | magic `54 52 4D 31` ("TRM1"), `u32` format version 1 |
-// | 8 | `u8` year, month, week of the train; 5 zero bytes |
+// | 0 | magic `54 52 4D 31` ("TRM1"), `u32` format version 2 |
+// | 8 | `u8` year, month, week of the train; kernel architecture + 1; 4 zero bytes |
 // | 16 | `u64` security version |
 // | 24 | `u64` package bytes |
 // | 32 | package digest (the archive's own trailer digest) |
@@ -24,18 +26,25 @@ import TarwinUpdate
 // | 160 | `u64` edition count (1...1024) |
 // | 168 | edition records, sorted by base root bytes ascending |
 //
+// The architecture byte is 1 for aarch64, 2 for x64 and 3 for rv64. Zero is
+// never valid, so a record cannot silently omit the architecture an update
+// decision needs.
+//
 // Each edition record is 72 bytes: base root (zero for the whole-image
 // edition), `u64` image size, image SHA-256. The record ends with a 32-byte
 // trailer: the SHA-256 of every byte before it.
 //
-// Emission is a cryptographic cross-check, not a copy: every field is
-// decoded from the signed manifests inside the verified archive, and each
-// manifest's claimed image size and digest must equal the archive index's
-// digest of the image object itself. Metadata therefore binds the signed
-// train claims to the exact archived bytes. Emission never replaces
-// validation: `tarwin-package-check` authenticates the signatures against
-// enrolled roots, which metadata does not see.
+// Emission is a cryptographic cross-check, not a copy: every manifest field
+// is decoded from the signed manifests inside the verified archive, each
+// manifest's claimed boot-set, signature, kernel and image digests must be
+// the digests of the archived objects themselves, and the kernel architecture
+// is read from the kernel images whose member digests the manifests name.
+// Metadata therefore binds the signed train claims to the exact archived
+// bytes. Emission never replaces validation: `tarwin-package-check`
+// authenticates the signatures against enrolled roots, which metadata does
+// not see.
 
+public let trainReleaseMetadataFormatVersion: UInt64 = 2
 public let trainReleaseMetadataHeaderBytes = 168
 public let trainReleaseMetadataRecordBytes = 72
 public let trainReleaseMetadataTrailerBytes = 32
@@ -48,6 +57,7 @@ public enum TrainReleaseMetadataError: Error, Equatable, CustomStringConvertible
   case metadataDigestMismatch
   case manifestInconsistent(String)
   case imageInconsistent(String)
+  case bootSetInconsistent(String)
   case archiveUnverified(String)
 
   public var description: String {
@@ -56,6 +66,7 @@ public enum TrainReleaseMetadataError: Error, Equatable, CustomStringConvertible
     case .metadataDigestMismatch: return "train release metadata digest mismatch"
     case .manifestInconsistent(let detail): return "train manifests disagree with the archive: \(detail)"
     case .imageInconsistent(let detail): return "image object disagrees with its manifest: \(detail)"
+    case .bootSetInconsistent(let detail): return "boot-set object disagrees with the release: \(detail)"
     case .archiveUnverified(let detail): return "archive does not verify: \(detail)"
     }
   }
@@ -80,6 +91,7 @@ public struct TrainReleaseEdition: Equatable {
 public struct TrainReleaseMetadata: Equatable {
   public var train: TarwinTrainVersion
   public var securityVersion: UInt64
+  public var kernelArchitecture: KernelImageArchitecture
   public var systemRoot: Digest256
   public var kernelDigest: Digest256
   public var systemCallTable: Digest256
@@ -90,12 +102,14 @@ public struct TrainReleaseMetadata: Equatable {
   public var editions: [TrainReleaseEdition]
 
   public init(
-    train: TarwinTrainVersion, securityVersion: UInt64, systemRoot: Digest256,
+    train: TarwinTrainVersion, securityVersion: UInt64,
+    kernelArchitecture: KernelImageArchitecture, systemRoot: Digest256,
     kernelDigest: Digest256, systemCallTable: Digest256, packageDigest: Digest256,
     packageBytes: UInt64, editions: [TrainReleaseEdition]
   ) {
     self.train = train
     self.securityVersion = securityVersion
+    self.kernelArchitecture = kernelArchitecture
     self.systemRoot = systemRoot
     self.kernelDigest = kernelDigest
     self.systemCallTable = systemCallTable
@@ -130,10 +144,15 @@ public func encodeTrainReleaseMetadata(_ metadata: TrainReleaseMetadata) -> [UIn
   bytes[1] = 0x52
   bytes[2] = 0x4D
   bytes[3] = 0x31
-  writeMetadataWord(&bytes, at: 4, value: 1, count: 4)
+  writeMetadataWord(&bytes, at: 4, value: trainReleaseMetadataFormatVersion, count: 4)
   bytes[8] = metadata.train.year
   bytes[9] = metadata.train.month
   bytes[10] = metadata.train.week
+  switch metadata.kernelArchitecture {
+  case .aarch64: bytes[11] = 1
+  case .x64: bytes[11] = 2
+  case .rv64: bytes[11] = 3
+  }
   writeMetadataWord(&bytes, at: 16, value: metadata.securityVersion, count: 8)
   writeMetadataWord(&bytes, at: 24, value: metadata.packageBytes, count: 8)
   copyDigest(metadata.packageDigest, into: &bytes, at: 32)
@@ -160,18 +179,18 @@ public func encodeTrainReleaseMetadata(_ metadata: TrainReleaseMetadata) -> [UIn
 public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseMetadata {
   guard bytes.count >= trainReleaseMetadataHeaderBytes + trainReleaseMetadataTrailerBytes
   else { throw TrainReleaseMetadataError.malformedMetadata("short record") }
-  let parsed = bytes.withUnsafeBytes { raw -> (UInt64, UInt8, UInt8, UInt8, UInt64) in
+  let parsed = bytes.withUnsafeBytes { raw -> (UInt64, UInt8, UInt8, UInt8, UInt64, UInt8) in
     guard raw[0] == 0x54, raw[1] == 0x52, raw[2] == 0x4D, raw[3] == 0x31,
-      readMetadataWord(raw, at: 4, count: 4) == 1
-    else { return (0, 0, 0, 0, 0) }
+      readMetadataWord(raw, at: 4, count: 4) == trainReleaseMetadataFormatVersion
+    else { return (0, 0, 0, 0, 0, 0) }
     return (
       readMetadataWord(raw, at: 160, count: 8), raw[8], raw[9], raw[10],
-      readMetadataWord(raw, at: 16, count: 8))
+      readMetadataWord(raw, at: 16, count: 8), raw[11])
   }
   guard parsed.0 >= 1, parsed.0 <= UInt64(trainReleaseMetadataMaximumEditions) else {
     throw TrainReleaseMetadataError.malformedMetadata("header")
   }
-  for index in 11..<16 where bytes[index] != 0 {
+  for index in 12..<16 where bytes[index] != 0 {
     throw TrainReleaseMetadataError.malformedMetadata("non-canonical header padding")
   }
   let count = Int(parsed.0)
@@ -187,6 +206,13 @@ public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseM
   guard trailer == stored else { throw TrainReleaseMetadataError.metadataDigestMismatch }
   guard let train = TarwinTrainVersion(year: parsed.1, month: parsed.2, week: parsed.3) else {
     throw TrainReleaseMetadataError.malformedMetadata("train version")
+  }
+  let kernelArchitecture: KernelImageArchitecture
+  switch parsed.5 {
+  case 1: kernelArchitecture = .aarch64
+  case 2: kernelArchitecture = .x64
+  case 3: kernelArchitecture = .rv64
+  default: throw TrainReleaseMetadataError.malformedMetadata("kernel architecture")
   }
 
   var editions: [TrainReleaseEdition] = []
@@ -209,7 +235,7 @@ public func decodeTrainReleaseMetadata(_ bytes: [UInt8]) throws -> TrainReleaseM
     }
   }
   return TrainReleaseMetadata(
-    train: train, securityVersion: parsed.4,
+    train: train, securityVersion: parsed.4, kernelArchitecture: kernelArchitecture,
     systemRoot: bytes.withUnsafeBytes { Digest256($0, at: 64) },
     kernelDigest: bytes.withUnsafeBytes { Digest256($0, at: 96) },
     systemCallTable: bytes.withUnsafeBytes { Digest256($0, at: 128) },
@@ -253,11 +279,38 @@ private struct ArchiveEdition {
   var imageEntry: TrainPackageEntry
 }
 
+/// The root slot objects every edition's slot-A manifest names. Slot B is
+/// read far enough to prove the train has one kernel architecture; release
+/// metadata itself names that architecture because an update decision is
+/// architecture-specific before any object is downloaded.
+private struct ArchiveBootObjects {
+  var archiveA: TrainPackageEntry
+  var signatureA: TrainPackageEntry
+  var archiveB: TrainPackageEntry
+}
+
+private func entriesByPath(
+  _ contents: TrainPackageContents
+) -> [String: TrainPackageEntry] {
+  var byPath: [String: TrainPackageEntry] = [:]
+  for entry in contents.entries { byPath[entry.path] = entry }
+  return byPath
+}
+
+private func findBootObjects(
+  _ contents: TrainPackageContents
+) throws -> ArchiveBootObjects {
+  let byPath = entriesByPath(contents)
+  guard let archiveA = byPath["BOOT-A.TIR"], let signatureA = byPath["BOOT-A.SIG"],
+    let archiveB = byPath["BOOT-B.TIR"]
+  else { throw TrainReleaseMetadataError.bootSetInconsistent("root slot objects are missing") }
+  return ArchiveBootObjects(archiveA: archiveA, signatureA: signatureA, archiveB: archiveB)
+}
+
 private func findEditions(
   _ contents: TrainPackageContents
 ) throws -> [ArchiveEdition] {
-  var byPath: [String: TrainPackageEntry] = [:]
-  for entry in contents.entries { byPath[entry.path] = entry }
+  let byPath = entriesByPath(contents)
 
   guard let rootManifest = byPath["TRAIN-A.MAN"], let rootImage = byPath["IMAGE-A.TDL"] else {
     throw TrainReleaseMetadataError.manifestInconsistent("root edition objects are missing")
@@ -286,16 +339,28 @@ private func findEditions(
   return editions
 }
 
-/// Derive the release metadata of a verified train package archive. Every
-/// field comes from the signed manifests inside the archive, cross-checked
-/// against the archive's own index: the manifest's image size and digest
-/// must equal the image object's indexed digest, and every edition must
-/// carry one train. Anything less is not release metadata and emission
-/// refuses it.
+/// Derive the release metadata of a verified train package archive. Manifest
+/// fields come from the signed manifests inside the archive, cross-checked
+/// against the archived boot-set, signature and image objects they name; the
+/// kernel architecture comes from the kernel images whose member digests the
+/// manifests name, and every edition must carry one train. Anything less is
+/// not release metadata and emission refuses it.
 public func deriveTrainReleaseMetadata(
   contents: TrainPackageContents, objectBytes: (TrainPackageEntry) throws -> [UInt8]
 ) throws -> TrainReleaseMetadata {
   let editions = try findEditions(contents)
+  let bootObjects = try findBootObjects(contents)
+  let bootA = try objectBytes(bootObjects.archiveA)
+  let bootB = try objectBytes(bootObjects.archiveB)
+  guard let architectureA = bootSetArtifactArchitecture(bootA),
+    let architectureB = bootSetArtifactArchitecture(bootB)
+  else { throw TrainReleaseMetadataError.bootSetInconsistent("kernel architecture is unknown") }
+  guard architectureA == architectureB else {
+    throw TrainReleaseMetadataError.bootSetInconsistent("A and B kernel architectures differ")
+  }
+  guard let kernelDigest = bootA.withUnsafeBytes({ kernelImageDigest(ofBootSet: $0) }) else {
+    throw TrainReleaseMetadataError.bootSetInconsistent("kernel member is unreadable")
+  }
   var releaseEditions: [TrainReleaseEdition] = []
   var header: TrainManifest?
   for edition in editions {
@@ -312,6 +377,16 @@ public func deriveTrainReleaseMetadata(
     }
     guard manifest.baseRoot == edition.baseRoot else {
       throw TrainReleaseMetadataError.manifestInconsistent(edition.prefix + "base root")
+    }
+    guard manifest.bootSetSize == bootObjects.archiveA.size,
+      bootObjects.archiveA.digest == manifest.bootSetDigest,
+      manifest.bootSetSignatureSize == bootObjects.signatureA.size,
+      bootObjects.signatureA.digest == manifest.bootSetSignatureDigest
+    else {
+      throw TrainReleaseMetadataError.bootSetInconsistent(edition.prefix + "BOOT-A objects")
+    }
+    guard manifest.kernelDigest == kernelDigest else {
+      throw TrainReleaseMetadataError.bootSetInconsistent(edition.prefix + "kernel digest")
     }
     guard manifest.deltaSize == edition.imageEntry.size,
       manifest.deltaDigest == edition.imageEntry.digest
@@ -339,6 +414,7 @@ public func deriveTrainReleaseMetadata(
   }
   return TrainReleaseMetadata(
     train: contents.train, securityVersion: contents.securityVersion,
+    kernelArchitecture: architectureA,
     systemRoot: contents.systemRoot, kernelDigest: root.kernelDigest,
     systemCallTable: root.systemCallTable, packageDigest: contents.packageDigest,
     packageBytes: contents.packageBytes, editions: releaseEditions)

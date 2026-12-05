@@ -68,7 +68,8 @@ private struct MemoryExecutor {
         for (offset, value) in bytes.enumerated() {
           memory[command.destination.address + UInt64(offset)] = value
         }
-      case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
+      case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw,
+        .textureCopy:
         return false
       }
     }
