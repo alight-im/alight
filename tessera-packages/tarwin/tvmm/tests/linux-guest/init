@@ -249,6 +249,28 @@ if /bin/busybox grep -q tvmm.folders /proc/cmdline; then
   $b umount /rw && $b umount /ro && echo "tvmm-guest-unmounted:"
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.fsn /proc/cmdline; then
+  # The folder snapshot test (tests/TVMMTests/LinuxFolders.swift): the
+  # machine is snapshotted before the guest mounts its folder, while the
+  # device has no session; the machine restored from the snapshot is the
+  # same waiting shell, which mounts the folder then and finds what the
+  # host put in it. Once the session is live the device's state is the
+  # host service's as much as the guest's, so the host's second capture
+  # is refused and the guest carries on regardless.
+  b=/bin/busybox
+  [ -f /modules/virtiofs.ko ] && $b insmod /modules/virtiofs.ko
+  echo "tvmm-guest-unmounted"
+  read -t 60 line
+  $b mkdir -p /rw
+  $b mount -t virtiofs shared /rw && echo "tvmm-guest-mounted:$line:"
+  echo "tvmm-guest-read:$($b cat /rw/from-host 2>/dev/null):"
+  echo "$line" > /rw/written-$line 2>/dev/null
+  $b sync
+  echo "tvmm-guest-wrote:$line:"
+  read -t 60 last
+  $b umount /rw 2>/dev/null
+  $b poweroff -f
+fi
 queues=$(/bin/busybox sed -n 's/.*tvmm.netqueues=\([0-9]*\).*/\1/p' /proc/cmdline)
 if [ -n "$queues" ]; then
   # The multi-queue test (tests/TVMMTests/LinuxNetwork.swift): the guest

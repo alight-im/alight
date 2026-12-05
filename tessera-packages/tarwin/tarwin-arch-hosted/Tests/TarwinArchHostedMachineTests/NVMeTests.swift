@@ -66,6 +66,7 @@ private final class NVMeRig {
   let controller: HostedNVMeController
   let domain: HostedDMADomain
   let memory: NVMeMemory
+  var mapping: HostedDeviceMapping!
   let device: UInt64 = 42
 
   /// The first I/O virtual address of the contiguously mapped memory,
@@ -103,14 +104,18 @@ private final class NVMeRig {
     guard unit.attach(device: device, to: domain) else { return nil }
     guard unit.map(domain, address: iovaBase, host: memory.base,
       pageCount: memory.byteCount / unit.pageBytes,
-      access: [.deviceRead, .deviceWrite])
+      access: [.deviceRead, .deviceWrite]),
+      let mapping = machine.mapDeviceMemory(controller, byteCount: HostedNVMeController.registerBytes)
     else { return nil }
+    self.mapping = mapping
   }
 
-  func load(_ offset: UInt64) -> UInt64 { controller.load(offset: offset, width: 4) }
+  func load(_ offset: UInt64) -> UInt64 {
+    machine.mmioLoad(mapping.base + offset, width: 4)!
+  }
 
   func store(_ offset: UInt64, _ value: UInt64, width: Int = 4) {
-    controller.store(offset: offset, width: width, value: value)
+    XCTAssertTrue(machine.mmioStore(value, to: mapping.base + offset, width: width))
   }
 
   /// Enables the controller with a 64-entry admin queue pair and waits
@@ -121,7 +126,6 @@ private final class NVMeRig {
     store(0x30, iova(1), width: 8) // ACQ
     store(0x14, 1 | 6 << 16 | 4 << 20) // CC.EN, 64-byte entries, 16-byte completions
     _ = machine.advanceCounter(by: 600)
-    _ = load(0x1C)
   }
 
   var ready: Bool { load(0x1C) & 1 != 0 }
@@ -171,10 +175,10 @@ private final class NVMeRig {
       Int(status16 & 1))
   }
 
-  /// Lets every executing command finish and takes the completion edge.
+  /// Lets every executing command finish. No register access belongs here:
+  /// machine time itself must make the completion and its interrupt edge.
   func settle() {
     _ = machine.advanceCounter(by: 2_000)
-    _ = load(0x1C)
   }
 }
 
@@ -209,6 +213,20 @@ final class NVMeTests: XCTestCase {
     let status = rig.load(0x1C)
     XCTAssertEqual(status & 1, 0, "never ready")
     XCTAssertNotEqual(status & 2, 0, "the fault status is set")
+  }
+
+  func testMachineTimeCompletesACommandWithoutARegisterPoll() throws {
+    let rig = try XCTUnwrap(NVMeRig())
+    rig.enable()
+    rig.submit(qid: 0, slot: 0, opcode: 0x06, cid: 19, prp1: rig.iova(4), dwords: [10: 1])
+    rig.ringSubmission(0, tail: 1)
+    // Nothing below reads a controller register. If device time only ran
+    // when a register was touched, the completion memory would stay zero.
+    _ = rig.machine.advanceCounter(by: 2_000)
+    let completion = rig.completion(qid: 0, slot: 0)
+    XCTAssertEqual(completion.cid, 19)
+    XCTAssertEqual(completion.status, HostedNVMeStatus.success)
+    XCTAssertEqual(completion.phase, 1)
   }
 
   func testIdentifyControllerReachesMemoryThroughDMA() throws {

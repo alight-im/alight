@@ -88,7 +88,7 @@ public enum HostedNVMeStatus {
 /// NVM subsystem reset write, or a reset of its PCI function reaching it
 /// through the `onReset` of the description `functionDescription` makes.
 /// The medium survives, as a real namespace's does.
-public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Sendable {
+public final class HostedNVMeController: HostedClockedDeviceRegisters, @unchecked Sendable {
   /// Bytes of device memory the register block takes: 4 KiB of registers
   /// and the doorbells of 65 queues, rounded up to the base address
   /// register's power of two.
@@ -305,6 +305,7 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
   /// function description's `onReset` with no lock of the hierarchy held.
   private func hardwareReset() {
     lock.withLock { resetLocked() }
+    machine?.noteClockedDevice(self)
   }
 
   /// A controller-level reset. `controllerReset` is the CC.EN falling
@@ -351,7 +352,7 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
   }
 
   public func load(offset: UInt64, width: Int) -> UInt64 {
-    lock.withLock {
+    let value: UInt64 = lock.withLock {
       refreshLocked()
       if offset >= 0x1000 {
         // Doorbells are write-only.
@@ -378,6 +379,11 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
       default: return 0
       }
     }
+    // The access may itself have consumed or rearmed time-dependent work;
+    // publish it even when the driver reached the controller through a PCI
+    // memory window rather than a direct device-memory mapping.
+    machine?.noteClockedDevice(self)
+    return value
   }
 
   /// Merges a dword or qword register write into `old`. `high` is the
@@ -421,6 +427,7 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
       default: break
       }
     }
+    machine?.noteClockedDevice(self)
   }
 
   /// A write of CC. The enable edge captures the admin queue registers
@@ -528,10 +535,31 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
 
   // MARK: Time
 
+  /// The next work the controller has on the machine counter. Execution
+  /// deadlines are appended in counter order, so the first outstanding
+  /// command is the earliest; a ready transition can be earlier still.
+  public var hostedClockDeadline: UInt64? {
+    lock.withLock {
+      var next = transitionAt
+      if let completion = executing.first?.completeAt,
+        next == nil || completion < next! {
+        next = completion
+      }
+      return next
+    }
+  }
+
+  /// Hardware time advances without a register access: write the
+  /// completions and finish the transitions whose deadline has passed.
+  public func advanceHostedClock(now: UInt64) {
+    lock.withLock { refreshLocked() }
+  }
+
   /// Completes what is due, ends transitions whose time has passed and
-  /// re-evaluates the interrupt outputs. Runs at the head of every
-  /// access, so a test never polls the controller itself; costs nothing
-  /// when nothing is due.
+  /// re-evaluates the interrupt outputs. The machine invokes it when time
+  /// reaches a published deadline; a register access also runs it first,
+  /// because hardware may already have done the work by then. It costs
+  /// nothing when nothing is due.
   private func refreshLocked() {
     let now = now()
     if let transition = transitionAt, now >= transition {

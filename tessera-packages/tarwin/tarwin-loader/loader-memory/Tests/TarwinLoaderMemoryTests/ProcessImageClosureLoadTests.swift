@@ -783,6 +783,71 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     return records
   }
 
+  // Strict closure order is input validation, not something resolution may
+  // discover after placements: a descending closure neither consumes an
+  // address-space reservation nor closes the caller's still-open images.
+  func testANameDescendingClosureIsInvalidBeforeAnyPlacement() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    closure.swapAt(0, 1)
+    var slots = opened.slots
+    slots.swapAt(0, 1)
+    // Keep every slot, import slice and dependency edge correct for the
+    // reindexed closure so its descending module names are the only malformation.
+    let order = [
+      LoaderImageLoadStep(image: 1, reuseExisting: false),
+      LoaderImageLoadStep(image: 0, reuseExisting: false),
+    ]
+    let starts: [UInt64] = [0, 1, 1]
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, installed, _, _) = runBatch(
+      installer: &installer, closure: &closure, slots: slots, order: order,
+      starts: starts, modules: &modules)
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertEqual(closure[0].base, 0)
+    XCTAssertEqual(closure[1].base, 0)
+    XCTAssertEqual(installer.openCount, 2)
+    for slot in opened.slots { installer.close(slot) }
+  }
+
+  // Duplicate closure identity is not strictly ascending input either. The
+  // batch refuses it as malformed before any reservation exists rather than
+  // rolling one back.
+  func testADuplicateModuleNameIsRefusedBeforeAnyPlacement() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    closure[1] = LinkClosureImage(
+      validated: closure[1].validated, name: closure[0].name,
+      exports: closure[1].exports, base: closure[1].base)
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, installed, _, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertEqual(installer.openCount, 2)
+    for slot in opened.slots { installer.close(slot) }
+  }
+
   func testInstallRefusalWithdrawsPlacementsBindingsAndClosesExactlyOnce() throws {
     guard let harness = Harness() else { throw XCTSkip("harness does not build") }
     var installer = harness.installer()

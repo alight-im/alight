@@ -1177,6 +1177,13 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/VectorContextProbe/run
 # reports the probe's own bounded absence marker rather than failing. The
 # probe is assembly-only.
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/APXContextProbe/run.sh"
+# The lazy AMX state probe is the tile-state half of the exact x64 context
+# matrix beside the vector and APX probes above: ring-3 first use traps
+# through the architectural XFD mechanism and the real mask-exact XSAVE and
+# XRSTOR objects preserve a populated tile exactly. A processor model without
+# AMX tile state, both XSAVE components and XFD reports the probe's own
+# bounded absence marker rather than failing. The probe is assembly-only.
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/AMXLazyStateProbe/run.sh"
 # The x64 hard-lockup performance-counter source boots beside its rv64
 # analogue below: the production counter choice and MSR programming re-arm
 # each whole period through the local-APIC performance entry, and a

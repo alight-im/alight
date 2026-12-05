@@ -74,16 +74,21 @@ func runTakesFoldersByTagAndRefusesWhatIsNotOne() throws {
       RunSpec.Share(tag: "work", directory: URL(fileURLWithPath: "/shared/w"), writable: true),
       RunSpec.Share(tag: "media", directory: URL(fileURLWithPath: "/srv/a=b"), writable: false),
     ])
-  // No tag, no folder, a tag longer than the device holds, one tag for
-  // two folders, and a folder on a machine that takes snapshots.
+  // No tag, no folder, a tag longer than the device holds, and one tag
+  // for two folders. A machine with a folder may take snapshots: the
+  // capture itself is refused while the guest holds a session on it.
   for extra in [
     ["--share"], ["--share", "/shared/w"], ["--share", "=/shared/w"], ["--share", "work="],
     ["--share", String(repeating: "t", count: 37) + "=/w"],
     ["--share", "work=/a", "--share-ro", "work=/b"],
-    ["--share", "work=/a", "--snapshots", "/s"],
   ] {
     #expect(throws: UsageError.self) { try parseCommandLine(base + extra) }
   }
+  guard
+    case .run(let snapshotted) = try parseCommandLine(
+      base + ["--share", "work=/a", "--snapshots", "/s"])
+  else { Issue.record("expected run"); return }
+  #expect(snapshotted.shares.count == 1 && snapshotted.snapshots?.path == "/s")
 }
 
 @Test

@@ -13,6 +13,16 @@ private struct BenchmarkEntropyWords: HostedEntropyWords {
   }
 }
 
+/// A clocked device with a deadline far in the future, used to measure
+/// what merely having device deadlines costs a delivery point.
+private final class BenchmarkClockedDevice: HostedClockedDeviceRegisters, @unchecked Sendable {
+  var deadline: UInt64? = UInt64.max - 1
+  var hostedClockDeadline: UInt64? { deadline }
+  func advanceHostedClock(now: UInt64) { deadline = nil }
+  func load(offset: UInt64, width: Int) -> UInt64 { 0 }
+  func store(offset: UInt64, width: Int, value: UInt64) {}
+}
+
 /// Benchmarks: each operation is timed at a small and a large size. The
 /// printed figures are the record; the assertion only catches an operation
 /// whose cost has started to grow with the size it must not depend on.
@@ -93,6 +103,24 @@ final class HostedMachineBenchmarks: XCTestCase {
     let large = try measure(cpus: HostedMachine.maximumCPUCount, lines: HostedMachine.maximumLineCount)
     assertFlat("poll with nothing pending", small: small.0, large: large.0)
     assertFlat("mask+restore", small: small.1, large: large.1)
+  }
+
+  /// Device deadlines share one machine heap: polling with none due must
+  /// look at its head, never at every clocked device the machine has met.
+  func testClockedDevicePollDoesNotGrowWithDeviceCount() throws {
+    func measure(devices: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+      for _ in 0..<devices {
+        let device = BenchmarkClockedDevice()
+        XCTAssertNotNil(machine.mapDeviceMemory(device, byteCount: 4096))
+      }
+      return machine.run(cpu: 0) {
+        nanosPerOperation(200_000) { machine.pollInterrupts() }
+      }!
+    }
+    assertFlat(
+      "poll with clocked devices, none due",
+      small: try measure(devices: 1), large: try measure(devices: HostedMachine.maximumDeviceMappings))
   }
 
   func testRescheduleDoesNotGrowWithCPUCount() throws {

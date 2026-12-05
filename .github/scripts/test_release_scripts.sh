@@ -298,6 +298,7 @@ case "${OTOOL_FIXTURE:-clean}" in
 esac
 EOF
 chmod +x "$runtime_tools/otool"
+path_before_runtime_fixtures=$PATH
 export PATH="$runtime_tools:$PATH"
 
 runtime_fixture="$work/runtime-fixture"
@@ -1100,6 +1101,35 @@ expect_in "submodule refusal names the non-regular object" "non-regular object"
 echo "== detect_dirty.swift --release-info =="
 
 if command -v swift >/dev/null 2>&1; then
+    # The release-info matrix is behavior-tested against many manifests, so
+    # interpreting the planner afresh for every fixture multiplies the suite's
+    # compile cost without adding evidence. Compile the exact script once,
+    # then exercise that binary in every fixture; a compile failure is itself
+    # a regression and the interpreter remains the fallback so the behavioral
+    # refusals still run.
+    detect_dirty_binary="$work/detect-dirty"
+    detect_dirty_runner=(swift "$scripts/detect_dirty.swift")
+    if command -v swiftc >/dev/null 2>&1; then
+        set +e
+        # Compilation is not itself a runtime-dependency fixture: keep the
+        # fake readelf/otool pair from reaching any tool the compiler driver
+        # may consult, especially in the macOS coverage this harness now has.
+        env PATH="$path_before_runtime_fixtures" \
+            swiftc "$scripts/detect_dirty.swift" -o "$detect_dirty_binary" \
+            >"$work/detect-dirty-compile-out" 2>&1
+        compile_status=$?
+        set -e
+        if [ "$compile_status" -eq 0 ]; then
+            detect_dirty_runner=("$detect_dirty_binary")
+            passes=$((passes + 1))
+            echo "ok   detect_dirty.swift compiles once for release-info fixtures"
+        else
+            failures=$((failures + 1))
+            echo "FAIL detect_dirty.swift compiles once for release-info fixtures"
+            sed 's/^/     | /' "$work/detect-dirty-compile-out" | head -5
+        fi
+    fi
+
     # A minimal mirror-shaped checkout: meshscale with its release products
     # and one local dependency, so the dependency-closure export path logic
     # runs as well.
@@ -1142,7 +1172,7 @@ EOF
     output_file="$work/github-output"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$output_file" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1193,7 +1223,7 @@ EOF
     mv "$work/meshscale-with-unclassified.swift" "$meshscale_manifest"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-unclassified" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1232,7 +1262,7 @@ EOF
     output_file="$work/github-output-cairn"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$output_file" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/cairn-swift \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/cairn-swift \
         --tag cairn-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1249,7 +1279,7 @@ EOF
 
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out2" \
-        swift "$scripts/detect_dirty.swift" --release-info apps/kcode \
+        "${detect_dirty_runner[@]}" --release-info apps/kcode \
         --tag kcode-1.0.0) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1266,7 +1296,7 @@ EOF
 
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out3" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag not-a-version) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1281,7 +1311,7 @@ EOF
 
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-wrong-tag" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag cairn-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1297,7 +1327,7 @@ EOF
 
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-prerelease-tag" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4-rc.1) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1313,7 +1343,7 @@ EOF
     printf 'languages/kmir\n' > "$mirror/GITHUB_MIRROR_ALLOW_LIST.txt"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out4" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1349,7 +1379,7 @@ let package = Package(
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out5" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1381,7 +1411,7 @@ let package = Package(
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-remote-dependency" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1418,7 +1448,7 @@ let package = Package(
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-comment-hidden-dependency" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1455,7 +1485,7 @@ path: "../../languages/kmir"
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-string-hidden-dependency" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1483,7 +1513,7 @@ let package = Package(
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-dynamic-dependency" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1510,7 +1540,7 @@ let package = Package(
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-escaped-dependency" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1547,7 +1577,7 @@ let package = Package(
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-concatenated-dependency" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1570,7 +1600,7 @@ EOF
         needle=$2
         set +e
         (cd "$mirror" && GITHUB_OUTPUT="$work/out-provenance-input" \
-            swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+            "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
             --tag meshscale-26.11.4) >"$work/last-out" 2>&1
         status=$?
         set -e
@@ -1730,7 +1760,7 @@ let package = Package(
 EOF
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-escaping-dependency" \
-        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
         --tag meshscale-26.11.4) >"$work/last-out" 2>&1
     status=$?
     set -e
@@ -1825,7 +1855,7 @@ EOF
     output_file="$work/github-output-packaging"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$output_file" \
-        swift "$scripts/detect_dirty.swift" \
+        "${detect_dirty_runner[@]}" \
         --release-info tessera-packages/tarwin/packaging \
         --tag packaging-26.11.4) >"$work/last-out" 2>&1
     status=$?
@@ -1851,7 +1881,7 @@ EOF
 
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-image" \
-        swift "$scripts/detect_dirty.swift" \
+        "${detect_dirty_runner[@]}" \
         --release-info tessera-packages/tarwin/tarwin-image \
         --tag tarwin-image-26.11.4) >"$work/last-out" 2>&1
     status=$?
@@ -1880,7 +1910,7 @@ EOF
     mv "$work/Package.swift" "$manifest"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out-missing-validation" \
-        swift "$scripts/detect_dirty.swift" \
+        "${detect_dirty_runner[@]}" \
         --release-info tessera-packages/tarwin/packaging \
         --tag packaging-26.11.4) >"$work/last-out" 2>&1
     status=$?
@@ -2665,9 +2695,9 @@ while IFS=$'\001' read -r job_name has_timeout condition contents continue_error
                 *) structural_error "release job $job_name is not limited to manual dispatch" ;;
             esac
             ;;
-        automation-test)
+        automation-test|automation-test-macos)
             if [ "$condition" != "github.event_name != 'workflow_dispatch'" ]; then
-                structural_error "automation-test does not run only for push/pull validation"
+                structural_error "$job_name does not run only for push/pull validation"
             fi
             ;;
     esac
@@ -2680,8 +2710,8 @@ while IFS=$'\001' read -r job_name has_timeout condition contents continue_error
     fi
 done < "$job_table"
 
-for required in automation-test plan validate-linux validate-macos \
-        build-macos build-linux release; do
+for required in automation-test automation-test-macos plan \
+        validate-linux validate-macos build-macos build-linux release; do
     if ! awk -F '\001' -v want="$required" \
             '$1 == want { found = 1 } END { exit !found }' "$job_table"; then
         structural_error "release.yml declares no $required job"
@@ -2729,8 +2759,8 @@ if [ -s "$machine_path_hits" ]; then
     structural_error "release automation carries a hard-coded machine or toolchain path"
 fi
 if [ "$(grep -Fc 'bash .github/scripts/check_macos_toolchain.sh' \
-        "$release_workflow")" -ne 2 ]; then
-    structural_error "macOS validation and build legs do not both validate the active Xcode 27 toolchain"
+        "$release_workflow")" -ne 3 ]; then
+    structural_error "macOS automation, validation and build legs do not all validate the active Xcode 27 toolchain"
 fi
 if grep -Eq 'xcode-select[[:space:]]+(-s|--switch)([[:space:]]|$)' "$release_workflow"; then
     structural_error "release.yml discovers a toolchain through a machine-specific installation path"
@@ -2746,10 +2776,13 @@ regression_counts=$(awk '
     injobs && $0 == "        run: bash .github/scripts/test_release_scripts.sh" {
         count[job]++
     }
-    END { printf "%d %d", count["automation-test"], count["plan"] }
+    END {
+        printf "%d %d %d", count["automation-test"], \
+            count["automation-test-macos"], count["plan"]
+    }
 ' "$release_workflow")
-if [ "$regression_counts" != "1 1" ]; then
-    structural_error "automation-test and plan do not each regression-test the automation"
+if [ "$regression_counts" != "1 1 1" ]; then
+    structural_error "automation-test, automation-test-macos and plan do not each regression-test the automation"
 fi
 
 # The verdict gate and the exact artifact-set validation decide what may be
