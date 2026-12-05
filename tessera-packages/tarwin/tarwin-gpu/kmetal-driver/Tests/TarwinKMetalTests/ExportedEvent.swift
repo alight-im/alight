@@ -178,6 +178,16 @@ final class KMetalExportedEventTests: XCTestCase {
     }
   }
 
+  func testExportingForwardsTheExactSourceAndProtectionFacts() {
+    var backend = ScriptedBackend()
+    backend.sourceRequirement = KMetalTextureRequirement(format: 7, layout: 9, compression: 0)
+    backend.outputProtection = .protected(level: 3)
+    exported(backend) { queue, _, _, _ in
+      XCTAssertEqual(queue.withBackend { $0.sourceRequirement }, backend.sourceRequirement)
+      XCTAssertEqual(queue.withBackend { $0.outputProtection }, .protected(level: 3))
+    }
+  }
+
   func testAnExportedFrameCostsTheSameHoweverLongTheTimeline() {
     let log = FenceLog()
     log.keep = false

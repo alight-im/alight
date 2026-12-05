@@ -177,19 +177,64 @@ public enum RvAPLICDomainConfig {
   }
 }
 
-/// Encode one sourcecfg word. The delegation bit and child index participate
-/// only when the source is delegated to a child domain; Tarwin-owned device
-/// sources are configured in exactly one supervisor domain.
+/// Encode one non-delegated sourcecfg word. Bits 2:0 are the source mode and
+/// every other low bit is zero; the delegation bit is clear by construction.
 @_semantics("tarwin.context.any")
-public func rvAPLICSourceConfig(
-  mode: RvAPLICSourceMode,
-  delegatedChildIndex: UInt16? = nil
-) -> UInt32? {
-  if let child = delegatedChildIndex {
-    guard child < 1023 else { return nil }
-    return (1 << 10) | UInt32(child) | mode.rawValue
+public func rvAPLICSourceConfig(mode: RvAPLICSourceMode) -> UInt32 {
+  mode.rawValue
+}
+
+/// Encode one delegated sourcecfg word. When bit 10 is set, bits 9:0 are
+/// exactly the child-domain index: no source-mode bits participate in that
+/// form. The index is the zero-based position in the parent domain's fixed
+/// child mapping; the ten-bit field admits indices 0 through 1,023.
+@_semantics("tarwin.context.any")
+public func rvAPLICDelegatedSourceConfig(childIndex: UInt16) -> UInt32? {
+  guard childIndex < 1024 else { return nil }
+  return (1 << 10) | UInt32(childIndex)
+}
+
+/// The extempore-MSI register used to synchronise a hart with earlier MSIs
+/// an APLIC has sent. Bit 12 is the read-only Busy bit; Hart Index is in bits
+/// 31:18 and EIID in bits 10:0 exactly as in an MSI-mode target register.
+///
+/// The architecture's synchronization identity is dedicated to this use. Its
+/// interrupt-file pending bit is cleared first, the domain's genmsi lock is
+/// held across the write and the Busy poll, and the identity's pending bit is
+/// then polled until set. When that final bit is visible, every earlier MSI
+/// from the same APLIC to the same hart is visible at the hart's IMSIC. The
+/// lock and the choice of the reserved identity belong to the composition;
+/// this type supplies the exact register encoding and decode.
+public enum RvAPLICGenerateMSI {
+  public static let busy: UInt32 = 1 << 12
+
+  /// Construct one genmsi command. Identity zero cannot name an interrupt in
+  /// an IMSIC file, so it is not admitted even though the EIID field can
+  /// physically hold it.
+  @_semantics("tarwin.context.any")
+  public static func value(hartIndex: UInt32, identity: UInt32) -> UInt32? {
+    guard hartIndex < 1 << 14, RvIMSIC.identityValid(identity) else { return nil }
+    return (hartIndex << 18) | identity
   }
-  return mode.rawValue
+
+  @_semantics("tarwin.context.any")
+  public static func isBusy(_ registerValue: UInt32) -> Bool {
+    registerValue & busy != 0
+  }
+
+  /// The destination hart carried by a genmsi read or write value.
+  @_semantics("tarwin.context.any")
+  public static func hartIndex(of registerValue: UInt32) -> UInt32 {
+    registerValue >> 18
+  }
+
+  /// The EIID carried by a genmsi read or write value, or nil for identity
+  /// zero, which cannot name a pending bit in an IMSIC file.
+  @_semantics("tarwin.context.any")
+  public static func identity(of registerValue: UInt32) -> UInt32? {
+    let identity = registerValue & 0x7ff
+    return RvIMSIC.identityValid(identity) ? identity : nil
+  }
 }
 
 /// MSI-mode target: hart index in bits 31:18, guest index in bits 17:12 and

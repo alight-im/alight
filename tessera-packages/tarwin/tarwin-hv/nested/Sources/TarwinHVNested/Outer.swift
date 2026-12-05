@@ -46,7 +46,7 @@ func nestedFaultIsPermission(_ fault: NestedFault) -> Bool {
 /// the outer vCPU's own `readCounter` defines them. The base port is copied
 /// in and written back around the inner run, so cancellation, interrupt and
 /// buffer state the inner run mutates are never lost.
-private struct NestedCounterComposingHardware<H: TVISAHardware>: TVISAHardware {
+struct NestedCounterComposingHardware<H: TVISAHardware>: TVISAHardware {
   var base: H
   let outerScale: UInt64
   let outerOffset: UInt64
@@ -75,7 +75,7 @@ private struct NestedCounterComposingHardware<H: TVISAHardware>: TVISAHardware {
 /// window in which the coordinator services a register-page access, reflects
 /// an inner exit or reaches a budget boundary it synthesized itself. A cancel
 /// already consumed inside the interpreter is not polled again.
-private func publishedNestedExit<H: TVISAHardware>(
+func publishedNestedExit<H: TVISAHardware>(
   _ exit: TVISAExit, hardware: inout H
 ) -> TVISAExit {
   guard exit != .canceled else { return exit }

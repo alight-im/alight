@@ -32,6 +32,35 @@ public enum KMetalBackendEvent: Equatable {
   case fault
 }
 
+/// Link protection of the connector a presentation backend puts frames on
+/// (Tarwin.md section 22.10 rule 5). Levels are family-neutral and ordered:
+/// a greater level is a stronger completed negotiation. Level zero is not a
+/// protected state.
+public enum KMetalOutputProtection: Equatable {
+  case disconnected
+  case unprotected
+  case authenticating
+  case protected(level: UInt32)
+
+  /// Strength usable by content now. Authentication in progress protects
+  /// nothing, and a zero level is malformed rather than weakest protection.
+  public var strength: UInt32 {
+    if case .protected(let level) = self { return level }
+    return 0
+  }
+
+  public var wellFormed: Bool {
+    if case .protected(let level) = self { return level != 0 }
+    return true
+  }
+
+  /// Whether the link currently completes the protected path content that
+  /// requires `requiredLevel` may use.
+  public func admits(requiredLevel: UInt32) -> Bool {
+    requiredLevel != 0 && wellFormed && strength >= requiredLevel
+  }
+}
+
 /// The exact texture profile one family's presentation command can copy.
 /// Every nil fact is unconstrained by the family; a non-nil fact must equal
 /// the texture's admitted metadata. Compression is optional for the same
@@ -90,6 +119,13 @@ public protocol KMetalPresentationBackend: ~Copyable {
   /// family with a fixed profile must state it so a wrong format, layout,
   /// compression or sample count never reaches encoding.
   var sourceRequirement: KMetalTextureRequirement? { get }
+  /// The connector's current negotiated protection, serialized with
+  /// `submit` and `poll`. A backend whose output cannot protect content is
+  /// `.unprotected` (the default), never a silently assumed protected path.
+  /// The backend rechecks this state in the serialized operation that makes
+  /// the image reach the link; if protection has weakened for a frame already
+  /// submitted, that frame is reported `.failed(serial:)`, never presented.
+  var outputProtection: KMetalOutputProtection { get }
   mutating func submit(
     process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
   ) -> KMetalBackendSubmission
@@ -105,6 +141,7 @@ public protocol KMetalPresentationBackend: ~Copyable {
 
 extension KMetalPresentationBackend where Self: ~Copyable {
   public var sourceRequirement: KMetalTextureRequirement? { nil }
+  public var outputProtection: KMetalOutputProtection { .unprotected }
   public mutating func eventAdvanced(to value: UInt64) {}
 }
 
@@ -129,6 +166,9 @@ public enum KMetalPresentRefusal: Equatable {
   /// The deadline is not in the future.
   case deadlinePassed
   case invalidSource
+  /// The source is protected content, but the context or connector does not
+  /// complete the protected path its content requires.
+  case outputProtection
   /// The command ring is full; nothing was submitted.
   case queueFull
   /// The queue failed and must be recreated.
@@ -151,6 +191,12 @@ public enum KMetalPresentationEvent: Equatable {
   /// The frame failed explicitly. Its timeline point is failed and the queue
   /// is lost; its memory stays owned until `retire`.
   case failed(KMetalFrame)
+  /// A frame held behind timeline operations never reached the device
+  /// because output protection weakened before publication. Its timeline
+  /// point is failed, its source is client memory again, and the queue
+  /// remains usable: the downgrade concerns this protected frame, not the
+  /// queue's transport.
+  case protectionFailed(KMetalFrame)
   /// The queue failed with no frame whose GPU completion was outstanding.
   case queueLost
   /// A frame held behind timeline waits was published to the device; its
@@ -225,6 +271,9 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   /// The validated publication of a frame held behind timeline waits.
   private var pendingSource: KMetalBackendSource?
   private var pendingNow: UInt64 = 0
+  /// The protection level a waiting protected source needs when publication
+  /// is reached; nil for an unprotected source.
+  private var pendingProtectionLevel: UInt32?
   /// The timeline of this queue's GPU completions.
   public private(set) var event: KMetalSharedEvent
 
@@ -257,9 +306,13 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
 
   /// Submit one frame with the deadline of the caller's presentation work
   /// interval. `now` is the monotonic clock of the same domain.
+  /// `minimumProtectionLevel` is the content's required connector level for
+  /// a protected texture; zero asks for the weakest completed protected
+  /// negotiation. It must be zero for an unprotected source.
   public mutating func present(
     _ presentSource: KMetalPresentSource, deadline: UInt64, now: UInt64,
-    context: borrowing KMetalContext, textures: inout KMetalTextureTable
+    context: borrowing KMetalContext, textures: inout KMetalTextureTable,
+    minimumProtectionLevel: UInt32 = 0
   ) -> KMetalPresentResult {
     guard context.process == process, context.id == self.context, context.epoch == epoch
     else { return .refused(.wrongContext) }
@@ -273,14 +326,29 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
 
     let backendSource: KMetalBackendSource
     var texture: KMetalTexture?
+    var protectionLevel: UInt32?
     switch presentSource {
-    case .clear(let color): backendSource = .clear(color)
+    case .clear(let color):
+      guard minimumProtectionLevel == 0 else { return .refused(.invalidSource) }
+      backendSource = .clear(color)
     case .texture(let reference):
       guard let description = textures.resolve(reference, context: context),
         description.permitsUsage(KMetalTextureUsage.presentSource),
         description.width == backend.width, description.height == backend.height,
         backend.sourceRequirement?.admits(description) ?? true
       else { return .refused(.invalidSource) }
+      if description.usage & KMetalTextureUsage.protected != 0 {
+        guard context.permits(KMetalOperation.protected) else {
+          return .refused(.missingOperationClass)
+        }
+        let required = minimumProtectionLevel == 0 ? 1 : minimumProtectionLevel
+        guard backend.outputProtection.admits(requiredLevel: required) else {
+          return .refused(.outputProtection)
+        }
+        protectionLevel = required
+      } else {
+        guard minimumProtectionLevel == 0 else { return .refused(.invalidSource) }
+      }
       backendSource = .binding(description.binding)
       texture = reference
     }
@@ -300,6 +368,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       preFrameOperations = operationCount
       pendingSource = backendSource
       pendingNow = now
+      pendingProtectionLevel = protectionLevel
       let waiting = KMetalFrame(serial: 0, signalValue: point, deadline: deadline)
       frame = waiting
       source = texture
@@ -389,6 +458,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   /// that frame's GPU completion or failure is known, because completion is
   /// what work ordered before it proving itself is (section 22.9 rule 1).
   public mutating func service(
+    textures: inout KMetalTextureTable,
     reached: (KMetalTimelinePoint) -> Bool,
     signal deliver: (KMetalTimelinePoint) -> Void
   ) -> KMetalPresentationEvent {
@@ -409,6 +479,21 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     guard flight == .waiting, preFrameOperations == 0, let current = frame,
       let backendSource = pendingSource
     else { return .none }
+    if let required = pendingProtectionLevel,
+      !backend.outputProtection.admits(requiredLevel: required)
+    {
+      // The frame never reached the device: its protected source is client
+      // memory again immediately, while its point still fails so timeline
+      // waiters are not indeterminate. This is not transport corruption.
+      fail(current.signalValue)
+      if let texture = source { textures.release(texture) }
+      source = nil
+      frame = nil
+      pendingSource = nil
+      pendingProtectionLevel = nil
+      flight = .idle
+      return .protectionFailed(current)
+    }
     switch backend.submit(
       process: process, epoch: epoch, now: pendingNow, deadline: current.deadline,
       source: backendSource)
@@ -418,6 +503,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
         serial: serial, signalValue: current.signalValue, deadline: current.deadline)
       frame = published
       pendingSource = nil
+      pendingProtectionLevel = nil
       flight = .onGpu
       return .deferredPublication(published)
     case .full:
@@ -426,6 +512,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       return .none
     case .fault:
       fail(current.signalValue)
+      pendingProtectionLevel = nil
       flight = .failed
       lost = true
       return .failed(current)
@@ -455,6 +542,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     operationCount = 0
     preFrameOperations = 0
     pendingSource = nil
+    pendingProtectionLevel = nil
     guard let current = frame, flight == .onGpu || flight == .waiting else {
       if flight == .withCompositor { flight = .failed }
       return .queueLost

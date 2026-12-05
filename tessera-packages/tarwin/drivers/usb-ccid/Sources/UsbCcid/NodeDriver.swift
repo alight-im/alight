@@ -220,6 +220,9 @@ public final class UsbCcidReaderEndpoint: SmartCardReaderEndpoint {
   public func takeResponse(slot: UInt8) -> Result<[UInt8]?, DriverError> {
     ask { driver, _ in driver.takeResponse(slot: slot) }
   }
+  public func enterPIN(slot: UInt8, operation: SmartCardPINOperation) -> Result<Void, DriverError> {
+    ask { $0.enterPIN(slot: slot, operation: operation, &$1) }
+  }
   public func cancel(slot: UInt8) -> Result<Void, DriverError> {
     ask { $0.cancel(slot: slot, &$1) }
   }
@@ -372,7 +375,8 @@ public final class UsbCcidNodeDriver: Driver {
       description: SmartCardReaderDescription(
         vendor: UInt32(device.descriptor.vendor), product: UInt32(device.descriptor.product),
         slots: UInt8(clamping: function.slots),
-        extendedLengths: function.level != .shortAPDU))
+        extendedLengths: function.level != .shortAPDU,
+        pinVerification: function.pinVerification, pinModification: function.pinModification))
     if case .failure(let error) = context.register(
       node: own, implementation: endpoint, as: SmartCardFamily.self)
     {

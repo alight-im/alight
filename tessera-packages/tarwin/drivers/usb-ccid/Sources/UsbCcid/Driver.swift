@@ -39,6 +39,11 @@ public struct UsbCcidConfiguration: Equatable, Sendable {
   /// How many commands in a row the reader may fail to carry before the
   /// driver gives the function up.
   public var failureLimit = 3
+  /// How long a PIN entry is waited for before it is given up: entering
+  /// a PIN is as slow as its user. The reader's own timeout is usually
+  /// shorter and ends the entry with `pinTimeout`, which is not a
+  /// failure of the reader.
+  public var pinMilliseconds: UInt32 = 90_000
   public init() {}
 }
 
@@ -155,6 +160,8 @@ public final class UsbCcidDriver {
     var housekeeping = false
     /// The command is PC_to_RDR_Abort.
     var abort = false
+    /// The command is a PIN entry, waited for as long as its user is slow.
+    var pin = false
     var extensions = 0
     var strays = 0
   }
@@ -224,6 +231,8 @@ public final class UsbCcidDriver {
     var ppsSpeed: UInt8 = 0x11
     // Exchange.
     var apdu: [UInt8] = []
+    /// The exchange is a PIN entry: its pieces go in Secure messages.
+    var secure = false
     var command: SmartCardCommand?
     /// Bytes of the APDU the card has.
     var sent = 0
@@ -512,6 +521,126 @@ public final class UsbCcidDriver {
     return .success(())
   }
 
+
+  // MARK: PIN entry
+
+  /// The bmFormatString, bmPINBlockString and bmPINLengthFormat bytes of
+  /// a PIN data structure; nil when the formatting cannot be carried.
+  private static func formattingBytes(_ formatting: SmartCardPINFormatting) -> [UInt8]? {
+    guard formatting.position <= 15, formatting.blockBytes <= 15, formatting.lengthBits <= 15,
+      formatting.lengthPosition <= 15
+    else { return nil }
+    let format: UInt8
+    switch formatting.format {
+    case .binary: format = 0
+    case .bcd: format = 1
+    case .ascii: format = 2
+    }
+    let formatByte =
+      (formatting.positionInBytes ? 0x80 : 0) | UInt8(formatting.position << 3)
+      | (formatting.rightJustified ? 4 : 0) | format
+    let blockString = UInt8(formatting.lengthBits << 4) | UInt8(formatting.blockBytes)
+    let lengthFormat =
+      (formatting.lengthPositionInBytes ? 0x10 : 0) | UInt8(formatting.lengthPosition)
+    return [formatByte, blockString, lengthFormat]
+  }
+
+  /// The messages of a PIN data structure: bNumberMessage, wLangId and
+  /// the message indices; nil when the indices do not fit the operation.
+  private static func messageBytes(_ messages: SmartCardPINMessages, language: UInt16, limit: Int)
+    -> [UInt8]?
+  {
+    let languageBytes = [UInt8(language & 0xff), UInt8(language >> 8 & 0xff)]
+    switch messages {
+    case .none: return [0] + languageBytes + [0]
+    case .default: return [0xff] + languageBytes + [0]
+    case .indices(let indices):
+      guard !indices.isEmpty, indices.count <= limit else { return nil }
+      // bMsgIndex1 is always there; the second and third are present
+      // when bNumberMessage reaches them (CCID 1.1 section 6.1.11.7).
+      return [UInt8(indices.count)] + languageBytes + indices
+    }
+  }
+
+  /// The abData of PC_to_RDR_Secure for `operation` (CCID 1.1 section
+  /// 6.1.11.1); nil when the operation is not one the structure carries.
+  static func secureData(_ operation: SmartCardPINOperation) -> [UInt8]? {
+    switch operation {
+    case .verify(let verification):
+      guard SmartCardCommand(verification.apdu) != nil,
+        verification.minimumDigits <= verification.maximumDigits,
+        let formatting = formattingBytes(verification.formatting),
+        let messages = messageBytes(verification.messages, language: verification.language, limit: 1)
+      else { return nil }
+      // bPINOperation 0, then the PIN verification data structure. The
+      // digit limits are a little-endian word of (minimum << 8) |
+      // maximum: the most digits go on the wire first.
+      return [0, verification.timeoutSeconds] + formatting
+        + [verification.maximumDigits, verification.minimumDigits, verification.validation.rawValue]
+        + messages + [0, 0, 0] + verification.apdu
+    case .modify(let modification):
+      guard SmartCardCommand(modification.apdu) != nil,
+        modification.minimumDigits <= modification.maximumDigits,
+        let formatting = formattingBytes(modification.formatting),
+        let messages = messageBytes(modification.messages, language: modification.language, limit: 3)
+      else { return nil }
+      let confirm: UInt8 =
+        (modification.confirmation ? 1 : 0) | (modification.currentPIN ? 2 : 0)
+      return [1, modification.timeoutSeconds] + formatting
+        + [modification.insertionOffsetOld, modification.insertionOffsetNew]
+        + [modification.maximumDigits, modification.minimumDigits, confirm,
+          modification.validation.rawValue]
+        + messages + [0, 0, 0] + modification.apdu
+    }
+  }
+
+  /// Begins a PIN entry on the reader's keypad. The exchange is the
+  /// slot's operation like a `transmit`: the response APDU is taken
+  /// with `takeResponse` and `cancel` gives the entry up.
+  public func enterPIN(slot: UInt8, operation: SmartCardPINOperation, _ result: inout UsbCcidService)
+    -> Result<Void, DriverError>
+  {
+    let index: Int
+    switch free(slot) {
+    case .failure(let error): return .failure(error)
+    case .success(let free): index = free
+    }
+    guard case .powered = slots[index].presence else {
+      return .failure(.invalidRequest("the slot has no powered card"))
+    }
+    switch operation {
+    case .verify:
+      guard function.pinVerification else {
+        return .failure(.unsupported("the reader has no PIN verification"))
+      }
+    case .modify:
+      guard function.pinModification else {
+        return .failure(.unsupported("the reader has no PIN modification"))
+      }
+    }
+    guard let data = Self.secureData(operation) else {
+      return .failure(.invalidRequest("the operation is not one the reader carries"))
+    }
+    var work = Work(activity: .exchanging, stage: .apdu)
+    work.secure = true
+    work.apdu = data
+    switch function.level {
+    case .extendedAPDU:
+      sendPiece(&work)
+    case .shortAPDU, .tpdu:
+      // Readers below the extended level take the whole structure in
+      // one message: their level parameter is always zero.
+      guard data.count <= dataBytes else {
+        return .failure(.unsupported("the reader takes no PIN structure that long"))
+      }
+      sendPiece(&work)
+    case .character:
+      return .failure(.unsupported("the reader carries no protocol"))
+    }
+    begin(index, work, &result)
+    return .success(())
+  }
+
   public func takeResponse(slot: UInt8) -> Result<[UInt8]?, DriverError> {
     switch state {
     case .removed: return .failure(.deviceRemoved)
@@ -605,7 +734,8 @@ public final class UsbCcidDriver {
       if deadlineWanted {
         deadlineWanted = false
         pollArmed = false
-        result.wait = configuration.responseMilliseconds
+        result.wait =
+          flight?.pin == true ? configuration.pinMilliseconds : configuration.responseMilliseconds
       }
     } else if polls, state == .ready, !pollArmed {
       pollArmed = true
@@ -650,8 +780,10 @@ public final class UsbCcidDriver {
   }
 
   /// Sends a command to the reader. The bus is free.
-  private func send(_ command: Command, slot: Int, housekeeping: Bool = false, abort: UInt8? = nil)
-    -> Bool
+  private func send(
+    _ command: Command, slot: Int, housekeeping: Bool = false, abort: UInt8? = nil,
+    pin: Bool = false
+  ) -> Bool
   {
     let number = abort ?? sequence
     if abort == nil { sequence &+= 1 }
@@ -668,7 +800,7 @@ public final class UsbCcidDriver {
       receive()
     }
     flight = Flight(
-      slot: slot, sequence: number, housekeeping: housekeeping, abort: abort != nil)
+      slot: slot, sequence: number, housekeeping: housekeeping, abort: abort != nil, pin: pin)
     deadlineWanted = true
     return true
   }
@@ -699,9 +831,10 @@ public final class UsbCcidDriver {
     for offset in 0..<slots.count {
       let index = (cursor + offset) % slots.count
       if let command = slots[index].work?.pending {
+        let pin = slots[index].work?.secure == true
         slots[index].work?.pending = nil
         cursor = (index + 1) % slots.count
-        if !send(command, slot: index) {
+        if !send(command, slot: index, pin: pin) {
           fail(.hardware(0, "the transfer region is too small"), &result)
         }
         return
@@ -897,6 +1030,8 @@ public final class UsbCcidDriver {
     switch message.error {
     case 0xfe: return .cardMute
     case 0xfd, 0xfc, 0xf8, 0xf7, 0xf4: return .cardProtocol
+    case 0xf0: return .pinTimeout
+    case 0xef: return .pinCancelled
     case 0xf6, 0xf5, 0x00: return .unsupported
     case 0xff: return .cancelled
     default: return .reader(code: message.error)
@@ -1194,7 +1329,8 @@ public final class UsbCcidDriver {
       switch message.specific.2 {
       case 1 where function.level == .extendedAPDU, 3 where function.level == .extendedAPDU:
         // The response goes on: an empty block asks for the next piece.
-        work.pending = Command(kind: .transferBlock, specific: (0, 0x10, 0))
+        work.pending = Command(
+          kind: work.secure ? .secure : .transferBlock, specific: (0, 0x10, 0))
         slots[index].work = work
       case 0, 2:
         complete(index, work.received, &result)
@@ -1381,7 +1517,7 @@ public final class UsbCcidDriver {
     }
     work.piece = count
     work.pending = Command(
-      kind: .transferBlock, specific: (0, level, 0),
+      kind: work.secure ? .secure : .transferBlock, specific: (0, level, 0),
       data: Array(work.apdu[work.sent..<work.sent + count]))
   }
 

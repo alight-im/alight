@@ -37,6 +37,11 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
     public var descriptorAfterEndpoints = false
     /// A keyboard interface comes first, as on keyboards with a reader.
     public var keyboard = false
+    /// The reader has a keypad on which a PIN is verified (bPINSupport
+    /// bit 0). PIN entry is carried only at the APDU levels.
+    public var pinVerification = false
+    /// The keypad carries PIN modification (bPINSupport bit 1).
+    public var pinModification = false
     public init() {}
   }
 
@@ -51,6 +56,16 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
   public var burstBytes = Int.max
   /// The next command fails with this error code.
   public var failNext: UInt8?
+  /// The digits the user enters at the keypad, one string per prompt in
+  /// order: a verification takes one, a modification one per PIN it
+  /// asks for. An operation that finds no entry left times the entry
+  /// out, as a user who never finishes.
+  public var pinEntries: [String] = []
+  /// The user cancels the PIN entry under way on the keypad.
+  public var pinEntryCancelled = false
+  /// The command APDUs the reader sent to cards with the PIN formatted
+  /// in, most recent last.
+  public private(set) var pinCommands: [[UInt8]] = []
   /// How often each kind of message arrived, by its type byte.
   public private(set) var messages: [UInt8: Int] = [:]
   /// bPowerSelect of every power-on, in order of arrival, at most the
@@ -114,7 +129,10 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
     descriptor += word(0) + word(0)
     descriptor += word(features)
     descriptor += word(options.maxMessageBytes)
-    descriptor += [0xff, 0xff, 0, 0, 0, 1]
+    var pinSupport: UInt8 = 0
+    if options.pinVerification { pinSupport |= 1 }
+    if options.pinModification { pinSupport |= 2 }
+    descriptor += [0xff, 0xff, 0, 0, pinSupport, 1]
     var endpoints = [
       SimulatedEndpoint(address: Self.bulkOut, attributes: 2, maxPacket: 512, interval: 0),
       SimulatedEndpoint(address: Self.bulkIn, attributes: 2, maxPacket: 512, interval: 0),
@@ -302,7 +320,7 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
       fail(command.kind, slot, command.sequence, code)
       return .ack
     }
-    if slots[slot].holds, command.kind == 0x6f {
+    if slots[slot].holds, command.kind == 0x6f || command.kind == 0x69 {
       slots[slot].held = command
       return .ack
     }
@@ -365,6 +383,8 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
       succeed(0x82, slot, sequence, last: slots[slot].protocolNumber, slots[slot].parameters)
     case 0x61:
       setParameters(command, slot)
+    case 0x69:
+      secure(command, slot)
     case 0x6f:
       transfer(command, slot)
     case 0x72:
@@ -530,19 +550,260 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
       if !extended, apdu.count > 5, apdu[4] == 0 {
         return fail(command.kind, slot, sequence, 7)
       }
-      guard !card.silent else { return fail(command.kind, slot, sequence, 0xfe) }
-      // The card asks its reader for more time; the reader tells the
-      // host each time (bmCommandStatus 2).
-      while card.waitingExtensions > 0 {
-        card.waitingExtensions -= 1
-        answer(0x80, UInt8(slot), sequence, 0x80 | cardStatus(slot), 1)
-      }
-      guard let response = card.command(apdu) else {
-        return fail(command.kind, slot, sequence, 0xf4)
-      }
-      slots[slot].outgoing = response
-      deliver(slot, sequence, first: true)
+      runCommand(apdu, slot: slot, sequence: sequence, kind: command.kind)
     }
+  }
+
+  /// A whole command APDU to the card, as every level that carries
+  /// APDUs ends in: time extensions, the answer in pieces as it is long.
+  private func runCommand(_ apdu: [UInt8], slot: Int, sequence: UInt8, kind: UInt8) {
+    guard let card = slots[slot].card else { return fail(kind, slot, sequence, 0xfe) }
+    guard !card.silent else { return fail(kind, slot, sequence, 0xfe) }
+    // The card asks its reader for more time; the reader tells the
+    // host each time (bmCommandStatus 2).
+    while card.waitingExtensions > 0 {
+      card.waitingExtensions -= 1
+      answer(0x80, UInt8(slot), sequence, 0x80 | cardStatus(slot), 1)
+    }
+    guard let response = card.command(apdu) else {
+      return fail(kind, slot, sequence, 0xf4)
+    }
+    slots[slot].outgoing = response
+    deliver(slot, sequence, first: true)
+  }
+
+
+  // MARK: PIN entry (CCID 1.1 section 6.1.11)
+
+  /// A PIN verification or modification (PC_to_RDR_Secure). The reader
+  /// prompts on its own display, takes the digits on its keypad,
+  /// formats them into the command APDU as the structure says and sends
+  /// the command to the card; the PIN never leaves the reader.
+  private func secure(_ command: Held, _ slot: Int) {
+    let sequence = command.sequence
+    guard slots[slot].powered, slots[slot].card != nil else {
+      return fail(command.kind, slot, sequence, 0xfe)
+    }
+    guard options.level == .shortAPDU || options.level == .extendedAPDU else {
+      // This reader's keypad is carried at the APDU levels only.
+      return fail(command.kind, slot, sequence, 0)
+    }
+    let level = UInt16(command.specific[1]) | UInt16(command.specific[2]) << 8
+    let extended = options.level == .extendedAPDU
+    var data: [UInt8]?
+    switch level {
+    case 0:
+      if slots[slot].assembling != nil { noteProtocolError("a whole command inside a chain") }
+      slots[slot].assembling = nil
+      data = command.data
+    case 1 where extended:
+      if slots[slot].assembling != nil { noteProtocolError("a chain begun twice") }
+      slots[slot].assembling = command.data
+    case 3 where extended, 2 where extended:
+      guard let begun = slots[slot].assembling else {
+        noteProtocolError("a chain continued that was not begun")
+        return fail(command.kind, slot, sequence, 8)
+      }
+      if level == 3 {
+        slots[slot].assembling = begun + command.data
+      } else {
+        slots[slot].assembling = nil
+        data = begun + command.data
+      }
+    case 0x10 where extended:
+      guard !slots[slot].outgoing.isEmpty, command.data.isEmpty else {
+        noteProtocolError("a response asked on that is not there")
+        return fail(command.kind, slot, sequence, 8)
+      }
+      return deliver(slot, sequence, first: false)
+    default:
+      noteProtocolError("level parameter \(level) on a PIN command")
+      return fail(command.kind, slot, sequence, 8)
+    }
+    guard let data else {
+      return succeed(0x80, slot, sequence, last: 0x10)
+    }
+    guard let operation = data.first, operation <= 1 else {
+      // Operations past PIN modification are the character level's.
+      return fail(command.kind, slot, sequence, 10)
+    }
+    let verify = operation == 0
+    if verify, !options.pinVerification { return fail(command.kind, slot, sequence, 0) }
+    if !verify, !options.pinModification { return fail(command.kind, slot, sequence, 0) }
+    // The fixed fields end where the message indices begin. Layouts of
+    // CCID 1.1 sections 6.1.11.2 and 6.1.11.7, within abData: the
+    // verification has its one message index always, the modification
+    // one per message the host named, the first always.
+    let head = verify ? 11 : 14
+    guard data.count >= head else {
+      noteProtocolError("a PIN structure of \(data.count) bytes")
+      return fail(command.kind, slot, sequence, 10)
+    }
+    let messages = Int(data[verify ? 8 : 11])
+    let indices = verify ? 1 : (messages == 0 || messages == 0xff ? 1 : min(messages, 3))
+    let apduAt = head + indices + 3
+    guard data.count > apduAt + 4 else {
+      noteProtocolError("a PIN structure without its APDU")
+      return fail(command.kind, slot, sequence, 10)
+    }
+    let template = Array(data[apduAt...])
+    // Only VERIFY and CHANGE/UNBLOCK may carry a PIN (CCID 1.1 section
+    // 6.1.11.7): the reader refuses every other INS with the index of
+    // the byte in the message.
+    let instruction = template[1]
+    let expected: UInt8 = verify ? 0x20 : 0x24
+    guard instruction == expected else {
+      noteProtocolError("a PIN command with INS \(instruction)")
+      return fail(command.kind, slot, sequence, UInt8(10 + apduAt + 1))
+    }
+    if !slots[slot].outgoing.isEmpty {
+      noteProtocolError("a PIN command while the response is not all taken")
+      slots[slot].outgoing = []
+    }
+    // The keypad. An entry missing is a user who never finishes; the
+    // cancel key is the user's refusal.
+    if pinEntryCancelled {
+      pinEntryCancelled = false
+      pinEntries = []
+      return fail(command.kind, slot, sequence, 0xef)
+    }
+    let confirm = !verify ? data[9] : 0
+    var prompts = 1
+    if !verify {
+      prompts = (confirm & 2 != 0 ? 1 : 0) + 1 + (confirm & 1 != 0 ? 1 : 0)
+    }
+    guard pinEntries.count >= prompts else {
+      pinEntries = []
+      return fail(command.kind, slot, sequence, 0xf0)
+    }
+    let entries = Array(pinEntries.prefix(prompts))
+    pinEntries.removeFirst(prompts)
+    if !verify, confirm & 1 != 0 {
+      // The confirmation has to be the new PIN again; a user who cannot
+      // repeat it gives up.
+      let newAt = confirm & 2 != 0 ? 1 : 0
+      if entries[newAt] != entries[newAt + 1] { return fail(command.kind, slot, sequence, 0xef) }
+    }
+    guard let apdu = format(template, entries: entries, structure: data, verify: verify, slot: slot)
+    else {
+      return fail(command.kind, slot, sequence, 13)
+    }
+    pinCommands.append(apdu)
+    runCommand(apdu, slot: slot, sequence: sequence, kind: command.kind)
+  }
+
+  /// The command APDU with the entered PINs formatted into it; nil when
+  /// the structure describes what cannot be laid out. `entries` are the
+  /// digits of each prompt in order: for a modification the current
+  /// PIN, the new PIN, its confirmation.
+  private func format(
+    _ template: [UInt8], entries: [String], structure data: [UInt8], verify: Bool, slot: Int
+  ) -> [UInt8]? {
+    // Where the command's data field begins: past the header and Lc.
+    let dataAt: Int
+    if template.count <= 5 { return nil }
+    if template[4] != 0 {
+      dataAt = 5
+    } else {
+      guard template.count > 7 else { return nil }
+      dataAt = 7
+    }
+    var apdu = template
+    let formatByte = data[2]
+    let blockString = data[3]
+    let lengthFormat = data[4]
+    let blockBytes = Int(blockString & 0xf)
+    let lengthBits = Int(blockString >> 4)
+    let byteUnits = formatByte & 0x80 != 0
+    let position = Int(formatByte >> 3 & 0xf)
+    let right = formatByte & 4 != 0
+    let kind = formatByte & 3
+    guard blockBytes > 0, blockBytes <= 15 else {
+      noteProtocolError("a PIN block of \(blockBytes) bytes")
+      return nil
+    }
+    if !byteUnits, position % 8 != 0 {
+      noteProtocolError("a PIN position that is no whole bytes")
+      return nil
+    }
+    let positionBytes = byteUnits ? position : position / 8
+    // One entry per PIN the structure carries: the verification's one,
+    // or the modification's current and new PIN (the confirmation is
+    // the new PIN again and is not formatted twice).
+    let placements: [(entry: Int, offset: Int)]
+    if verify {
+      placements = [(0, 0)]
+    } else {
+      let confirm = data[9]
+      let newAt = confirm & 2 != 0 ? 1 : 0
+      placements =
+        (confirm & 2 != 0 ? [(0, Int(data[5]))] : []) + [(newAt, Int(data[6]))]
+    }
+    for (entryIndex, insertion) in placements {
+      let digits = entries[entryIndex].compactMap { $0.wholeNumberValue }
+      guard digits.count == entries[entryIndex].count, !digits.isEmpty else {
+        noteProtocolError("a PIN that is no digits")
+        return nil
+      }
+      let start = dataAt + insertion + positionBytes
+      guard start + blockBytes <= apdu.count else {
+        noteProtocolError("a PIN block past the command's end")
+        return nil
+      }
+      var block = Array(apdu[start..<start + blockBytes])
+      switch kind {
+      case 0, 2:
+        // Binary: one digit's value a byte; ASCII: its character.
+        let bytes =
+          kind == 0
+          ? digits.map { UInt8($0) } : digits.map { UInt8(0x30 + $0) }
+        guard bytes.count <= blockBytes else {
+          noteProtocolError("a PIN longer than its block")
+          return nil
+        }
+        let at = right ? blockBytes - bytes.count : 0
+        block.replaceSubrange(at..<at + bytes.count, with: bytes)
+      default:
+        // BCD: the block is nibbles; the digits fill them packed two a
+        // byte, justified in the block, and what they leave is the
+        // padding the template had.
+        var nibbles: [UInt8] = []
+        for byte in block { nibbles += [byte >> 4, byte & 0xf] }
+        guard digits.count <= nibbles.count else {
+          noteProtocolError("a PIN longer than its block")
+          return nil
+        }
+        let at = right ? nibbles.count - digits.count : 0
+        for (offset, digit) in digits.enumerated() { nibbles[at + offset] = UInt8(digit) }
+        block = (0..<blockBytes).map { nibbles[2 * $0] << 4 | nibbles[2 * $0 + 1] }
+      }
+      apdu.replaceSubrange(start..<start + blockBytes, with: block)
+      // The PIN's length as the count of its digits, most significant
+      // bit first, as many bits as the structure gives it. The position
+      // counts in its units from the insertion offset (CCID 1.1
+      // section 8.2.2.4), after the PIN conversion.
+      if lengthBits > 0 {
+        let lengthPosition = Int(lengthFormat & 0xf)
+        let bits = lengthFormat & 0x10 != 0 ? lengthPosition * 8 : lengthPosition
+        let base = (dataAt + insertion) * 8 + bits
+        for bit in 0..<lengthBits {
+          let value = (digits.count >> (lengthBits - 1 - bit)) & 1
+          let at = base + bit
+          let byteAt = at / 8
+          guard byteAt < apdu.count else {
+            noteProtocolError("a PIN length past the command's end")
+            return nil
+          }
+          let mask: UInt8 = 0x80 >> UInt8(at % 8)
+          if value != 0 {
+            apdu[byteAt] |= mask
+          } else {
+            apdu[byteAt] &= ~mask
+          }
+        }
+      }
+    }
+    return apdu
   }
 
   /// The next piece of the slot's response APDU.

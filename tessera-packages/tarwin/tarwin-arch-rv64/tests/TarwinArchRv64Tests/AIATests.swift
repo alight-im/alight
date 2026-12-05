@@ -65,7 +65,9 @@ import Testing
   #expect(ie?.mask == 1)
   #expect(rvAPLICSourceConfig(mode: .levelHigh) == 6)
   #expect(rvAPLICSourceConfig(mode: .edgeFalling) == 5)
-  #expect(rvAPLICSourceConfig(mode: .detached, delegatedChildIndex: 4)! == (1 << 10) | 4 | 1)
+  #expect(rvAPLICDelegatedSourceConfig(childIndex: 4) == (1 << 10) | 4)
+  #expect(rvAPLICDelegatedSourceConfig(childIndex: 1023) == (1 << 10) | 1023)
+  #expect(rvAPLICDelegatedSourceConfig(childIndex: 1024) == nil)
   #expect(RvAPLICDomainConfig.value(enable: true, msiDelivery: true) == 0x104)
   #expect(rvAPLICMSITarget(hartIndex: 3, identity: 65)! == (3 << 18) | 65)
   #expect(rvAPLICMSITarget(hartIndex: 3, guestIndex: 2, identity: 65)! == (3 << 18) | (2 << 12) | 65)
@@ -107,4 +109,16 @@ import Testing
     #expect(route.enableBit == RvIMSIC.bit(for: identity)!)
     #expect(RvIMSIC.indirectSelectValid(UInt32(route.enableSelect)))
   }
+}
+
+@Test func aplicGenerateMSIEncodesDestinationAndBusyExactly() {
+  let value = RvAPLICGenerateMSI.value(hartIndex: 7, identity: 68)
+  #expect(value == (7 << 18) | 68)
+  #expect(value.map { RvAPLICGenerateMSI.hartIndex(of: $0) } == 7)
+  #expect(value.flatMap { RvAPLICGenerateMSI.identity(of: $0) } == 68)
+  #expect(value.map { !RvAPLICGenerateMSI.isBusy($0) } == true)
+  #expect(value.map { RvAPLICGenerateMSI.isBusy($0 | RvAPLICGenerateMSI.busy) } == true)
+  #expect(RvAPLICGenerateMSI.value(hartIndex: 1 << 14, identity: 68) == nil)
+  #expect(RvAPLICGenerateMSI.value(hartIndex: 7, identity: 0) == nil)
+  #expect(RvAPLICGenerateMSI.identity(of: 0) == nil)
 }
