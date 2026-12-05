@@ -20,13 +20,20 @@
  *     dispatcher into frame x0...x3 reach user x0...x3 at full 64-bit
  *     width, in order, while the argument registers return intact;
  *   - a nonzero svc immediate is reported in the syndrome unchanged, which is
- *     the undefined-instruction evidence Tarwin's dispatcher classifies.
+ *     the undefined-instruction evidence Tarwin's dispatcher classifies;
+ *   - user and kernel pointer-authentication key separation: PACIA over one
+ *     fixed input yields the same process signature after exception round
+ *     trips, while the dispatcher's kernel signature over that input differs,
+ *     proving entry restored the machine-wide bank and return restored the
+ *     process bank.
  *
  * Semihosting is only the harness output/exit mechanism, executed at EL2 by
  * the dispatcher's terminal paths; the code under test is Entry.S.
  */
 
 #include "../../Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Layout.h"
+
+.arch armv8.5-a
 
 /* Probe-owned calling convention over svc #0: x8 is the call selector,
  * x0...x5 the arguments and x0 the result. Selector 1 folds the arguments;
@@ -96,6 +103,21 @@ _start:
     msr cpacr_el1, x9
     isb
 
+    /* Populate the machine-wide kernel key block, then enable the exact
+     * control-flow state Entry.S owns.  The process bank below is separate
+     * immutable probe state; no key material enters the user frame. */
+    adrp x9, tarwin_aarch64_pac_key_storage
+    add x9, x9, :lo12:tarwin_aarch64_pac_key_storage
+    adr x10, kernel_pac_bank
+    mov x11, #5
+1:  ldp x12, x13, [x10], #16
+    stp x12, x13, [x9], #16
+    subs x11, x11, #1
+    b.ne 1b
+    adrp x16, tarwin_aarch64_pac_key_storage
+    add x16, x16, :lo12:tarwin_aarch64_pac_key_storage
+    bl tarwin_aarch64_install_cfi
+
     /* Publish the per-CPU TPIDR_EL1 control block consumed by the vector
      * entry: exception-stack top, zero nesting, no user GCS gate, no MTE
      * gate and no speculation mitigation beyond the mandatory SB.
@@ -113,11 +135,12 @@ _start:
     mrs x10, s3_0_c0_c7_3          /* ID_AA64MMFR3_EL1 */
     ubfx x10, x10, #16, #4
     mov x11, xzr
+    mov x12, #(1 << TARWIN_PERCPU_PAC_USER)
     cmp x10, #1
-    b.ne 3f
+    b.ne 2f
     mov x11, #1
-    mov x10, #(1 << TARWIN_PERCPU_POE_USER)
-    str x10, [x9, #TARWIN_PERCPU_USER_GCS]
+    orr x12, x12, #(1 << TARWIN_PERCPU_POE_USER)
+2:  str x12, [x9, #TARWIN_PERCPU_USER_GCS]
 3:  adr x10, user_stack_top
     str x11, [x10, #-16]
     str xzr, [x9, #TARWIN_PERCPU_MTE]
@@ -167,6 +190,8 @@ _start:
     str x10, [x9, #TARWIN_FRAME_FPSR]
     mov x10, #7                    /* initial POR_EL0: index zero unrestricted */
     str x10, [x9, #TARWIN_FRAME_USER_POR]
+    adr x10, process_pac_bank
+    str x10, [x9, #TARWIN_FRAME_USER_PAC_KEYS]
 
     mov x0, x9
     adr x1, thread_kernel_stack_top
@@ -227,6 +252,15 @@ user_main:
     mov x9, #0x175
     msr s3_3_c10_c2_4, x9          /* POR_EL0 */
 3:
+
+    /* Sign one fixed input with the process IA key before the first trap.
+     * The dispatcher signs the same input at EL2; equality there would prove
+     * kernel entry failed to restore the machine-wide kernel bank. */
+    mov x9, #0x1357
+    mov x10, #0x2468
+    pacia x9, x10
+    adr x11, user_pacia_signature
+    str x9, [x11]
 
     /* Distinct evidence in every scalar register the call itself does not
      * use.  x9...x30 are live at the svc instruction and must return intact. */
@@ -431,6 +465,24 @@ user_main:
     b.ne user_fail
 3:
 
+    /* Sign the same input again after several exception round trips.  Exact
+     * equality with the first user signature proves every lower-EL return
+     * reinstalled the process bank; equality with the kernel witness or any
+     * other value is a key-separation failure. */
+    mov x9, #0x1357
+    mov x10, #0x2468
+    pacia x9, x10
+    adr x11, user_pacia_signature
+    ldr x11, [x11]
+    cmp x9, x11
+    b.ne user_fail
+    adr x11, kernel_pacia_signature
+    ldr x11, [x11]
+    cmp x9, x11
+    b.eq user_fail
+    mov x9, #0x209                 /* restore live scalar evidence for svc */
+    mov x10, #0x20a
+
     /* Nonzero-immediate evidence: the dispatcher answers the nonzero
      * immediate with its witness constant instead of folding.
      */
@@ -542,6 +594,28 @@ validate_vectors:
     cmp x14, #0x175
     b.ne fail_dispatch
 4:
+    /* The captured frame inherited the active process-bank reference. It is
+     * exactly an address: no five-pair key material entered frame storage. */
+    ldr x14, [x0, #TARWIN_FRAME_USER_PAC_KEYS]
+    adr x15, process_pac_bank
+    cmp x14, x15
+    b.ne fail_dispatch
+
+    /* Kernel execution is under the machine-wide bank here, even though the
+     * interrupted frame belongs to a process with its own bank.  PACIA is
+     * architecturally visible evidence: if entry left user keys installed,
+     * this signature equals the user witness and the probe fails before any
+     * composition service runs. */
+    mov x9, #0x1357
+    mov x10, #0x2468
+    pacia x9, x10
+    adr x11, user_pacia_signature
+    ldr x17, [x11]
+    cmp x9, x17
+    b.eq fail_dispatch
+    adr x11, kernel_pacia_signature
+    str x9, [x11]
+
     ubfx x13, x12, #0, #16        /* svc immediate */
     cbnz x13, dispatch_nonzero_immediate
     ldr x14, [x0, #64]            /* user x8: the call selector */
@@ -682,6 +756,22 @@ dispatch_message: .asciz "AARCH64-SYSCALL-ENTRY-DISPATCH-FAILED\n"
 .balign 8
 exit_block: .quad 0x20026, 0
 
+.section .rodata.pac_banks,"a",%progbits
+.balign 16
+kernel_pac_bank:
+    .quad 0x1000000000000001, 0x1000000000000002
+    .quad 0x1000000000000011, 0x1000000000000012
+    .quad 0x1000000000000021, 0x1000000000000022
+    .quad 0x1000000000000031, 0x1000000000000032
+    .quad 0x1000000000000041, 0x1000000000000042
+.balign 16
+process_pac_bank:
+    .quad 0x2000000000000001, 0x2000000000000002
+    .quad 0x2000000000000011, 0x2000000000000012
+    .quad 0x2000000000000021, 0x2000000000000022
+    .quad 0x2000000000000031, 0x2000000000000032
+    .quad 0x2000000000000041, 0x2000000000000042
+
 .section .bss,"aw",%nobits
 .balign 16
 percpu_control: .space TARWIN_PERCPU_CONTROL_SIZE
@@ -698,6 +788,9 @@ thread_kernel_stack_top:
 user_stack_top:
 .balign 16
 kernel_fp_save_area: .space 528
+.balign 8
+user_pacia_signature: .space 8
+kernel_pacia_signature: .space 8
 .balign 16
 exception_stack_base:
 .space 8192

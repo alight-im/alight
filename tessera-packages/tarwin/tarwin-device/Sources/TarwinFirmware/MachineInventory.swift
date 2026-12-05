@@ -612,9 +612,9 @@ public struct MachineInventory: Equatable {
   public let iommuTranslations: [DeviceLocation: MachineIommuTranslation]
   /// Decoded ATS/PRI/PASID evidence of PCI functions whose extended
   /// capability chain was valid, including functions with none of the three
-  /// capabilities. Body-decode failures are instead exact entries in
-  /// `pciSvaDiscoveryRejections`; neither map has an entry for conventional
-  /// functions or malformed chains.
+  /// capabilities. Chain and body-decode failures are instead exact entries
+  /// in `pciSvaDiscoveryRejections`; neither map has an entry for
+  /// conventional functions or functions with no extended space.
   public let pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts]
   public let pciSvaDiscoveryRejections: [DeviceLocation: PciSvaDiscoveryRejection]
   /// Every valid MMIO range enumeration knows the kernel owns: the caller's

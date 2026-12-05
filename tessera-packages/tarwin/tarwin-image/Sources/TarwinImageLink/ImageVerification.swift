@@ -26,6 +26,34 @@ public enum ImageVerificationRejection: Error, Equatable, Sendable {
   case roleMismatch(profile: UInt8, kind: UInt8)
 }
 
+/// Census of the ELF program headers of a verified image. The census is
+/// reporting over bytes whose whole layout the consumer inspection already
+/// proved; it is never admission evidence of its own. Load permissions are
+/// the exact ELF flag words of the Tessera protection classes, while any
+/// other load flag combination is counted separately rather than guessed.
+public struct ImageSegmentCensus: Equatable, Sendable {
+  /// Every program header the ELF header names.
+  public var programHeaders = 0
+  /// PT_LOAD headers, independent of their permission bits.
+  public var loads = 0
+  /// PT_LOAD with exactly read+execute permissions.
+  public var readExecuteLoads = 0
+  /// PT_LOAD with exactly read-only permissions.
+  public var readOnlyLoads = 0
+  /// PT_LOAD with exactly read+write permissions.
+  public var readWriteLoads = 0
+  /// PT_LOAD whose permission bits are none of the three Tessera classes.
+  public var otherProtectionLoads = 0
+  /// PT_TLS template descriptions; these do not add a second load mapping.
+  public var tlsDescriptions = 0
+  /// PT_GNU_RELRO descriptions.
+  public var relroDescriptions = 0
+  /// PT_NOTE descriptions.
+  public var noteDescriptions = 0
+  /// Every program header of another type.
+  public var otherHeaders = 0
+}
+
 /// What verification established of one image, all of it carried in or
 /// proven over the artifact's own bytes.
 public struct ImageVerification: Equatable, Sendable {
@@ -34,6 +62,10 @@ public struct ImageVerification: Equatable, Sendable {
   public var signed: Bool
   public var entry: UInt64
   public var loadSegments: Int
+  /// Complete program-header census: load protection classes and the TLS,
+  /// RELRO, note and other header descriptions together account for every
+  /// program header the artifact carries.
+  public var segmentCensus: ImageSegmentCensus
   public var hasLoaderRecords: Bool
   /// Note 1, the 32 bytes of the BLAKE3 build identifier. For a signed image
   /// these bytes are inside what the signature covers; for both forms the
@@ -225,14 +257,35 @@ func inspectImageArtifact(
       Int(raw[at]) | Int(raw[at + 1]) << 8
     }
     let entry = u64at(24)
-    var segments = 0
+    var census = ImageSegmentCensus()
     let programsAt = Int(u64at(32))
     let programCount = u16at(56)
     for index in 0..<programCount {
       let at = programsAt + index * 56
       guard at + 56 <= raw.count else { break }
-      if u64at(at) & 0xffff_ffff == 1 { segments += 1 }
+      census.programHeaders += 1
+      var type: UInt32 = 0
+      var flags: UInt32 = 0
+      for byte in 0..<4 {
+        type |= UInt32(raw[at + byte]) << (byte * 8)
+        flags |= UInt32(raw[at + 4 + byte]) << (byte * 8)
+      }
+      switch type {
+      case 1:
+        census.loads += 1
+        switch flags {
+        case 4: census.readOnlyLoads += 1
+        case 5: census.readExecuteLoads += 1
+        case 6: census.readWriteLoads += 1
+        default: census.otherProtectionLoads += 1
+        }
+      case 4: census.noteDescriptions += 1
+      case 7: census.tlsDescriptions += 1
+      case 0x6474_e552: census.relroDescriptions += 1
+      default: census.otherHeaders += 1
+      }
     }
+    let segments = census.loads
     let entitlementArray = Array(raw[entitlements])
     func version(_ at: Int) -> KernelImageVersion {
       KernelImageVersion(
@@ -243,7 +296,8 @@ func inspectImageArtifact(
       InspectedImageArtifact(
         verification: ImageVerification(
           signed: signed, entry: entry, loadSegments: segments,
-          hasLoaderRecords: hasLoaderRecords, buildID: Array(raw[buildID]),
+          segmentCensus: census, hasLoaderRecords: hasLoaderRecords,
+          buildID: Array(raw[buildID]),
           entitlementBytes: entitlementArray,
           entitlementCount: entitlementNameCount(entitlementArray),
           buildTrain: version(0), tirVersion: version(3), expiryTrain: version(6),

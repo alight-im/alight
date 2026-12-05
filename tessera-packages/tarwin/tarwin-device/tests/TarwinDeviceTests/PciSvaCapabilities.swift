@@ -190,7 +190,12 @@ final class PciSvaCapabilityDiscoveryTests: XCTestCase {
 
     let noCapacity = svaModel()
     noCapacity.set32(0x118, 0)
-    XCTAssertEqual(discovered(noCapacity), .failure(.malformedPriCapability))
+    noCapacity.set32(0x11c, 0)
+    guard case .success(let exactZero) = discovered(noCapacity) else {
+      return XCTFail("zero-capacity PRI evidence refused")
+    }
+    XCTAssertEqual(exactZero.pri?.outstandingPageRequestCapacity, 0)
+    XCTAssertNil(PciSvaCapabilities(configurationFacts: exactZero).pri)
 
     let overallocated = svaModel()
     overallocated.set32(0x11c, 65)

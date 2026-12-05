@@ -2,11 +2,11 @@ import Testing
 
 @testable import TarwinArchRv64
 
-private func rvInitialTestTranslation() -> RvUserTranslation? {
+private func rvInitialTestTranslation(rootPhysical: UInt64 = 0x100000) -> RvUserTranslation? {
   let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
   // The translation consumes this test backing for its lifetime; tests leak it
   // deliberately rather than risking deallocation while the noncopyable walk view exists.
-  guard var tables = RvUserTranslation(backing: storage, physical: 0x100000) else { return nil }
+  guard var tables = RvUserTranslation(backing: storage, physical: rootPhysical) else { return nil }
   guard tables.insert(virtual: 0x1_0000_0000, physical: 0x200000, write: false, execute: true),
     tables.insert(virtual: 0x1_0000_8000, physical: 0x201000, write: true, execute: false),
     tables.insert(virtual: 0x1_0002_0000, physical: 0x202000, write: true, execute: false),
@@ -154,12 +154,14 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
   }
   let entry = UInt64(0x1_0000_0100)
   let stack = UInt64(0x1_0002_0000)..<UInt64(0x1_0002_2000)
-  let ssp = UInt64(0x1_0004_4000)
+  let shadow = UInt64(0x1_0004_0000)..<UInt64(0x1_0004_4000)
   guard
+    let control = RvInitialControlStack(
+      tables: tables, shadow: shadow, physical: 0x300000, stackBytes: stack.upperBound - stack.lowerBound),
     let state = RvInitialState(
       tables: tables, entry: entry, imageRX: UInt64(0x1_0000_0000)..<UInt64(0x1_0000_1000),
       bootstrapChannel: 0x1234_5678_9abc_def0, stack: stack, tcb: 0x1_0000_8040,
-      userSSP: ssp)
+      controlStack: control)
   else {
     Issue.record("initial state rejected valid input")
     return
@@ -175,13 +177,63 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
   #expect(word(Rv64TrapLayout.sp) == stack.upperBound)
   #expect(word(Rv64TrapLayout.tp) == 0x1_0000_8040)
   #expect(word(Rv64TrapLayout.a0) == 0x1234_5678_9abc_def0)
-  #expect(word(Rv64TrapLayout.userSSP) == ssp)
+  #expect(word(Rv64TrapLayout.userSSP) == control.pointer)
   #expect(word(Rv64TrapLayout.fromUser) == 1)
   #expect(word(Rv64TrapLayout.sstatus) & Rv64SStatus.spp == 0)
   #expect(word(Rv64TrapLayout.sstatus) & Rv64SStatus.spie != 0)
   #expect(word(Rv64TrapLayout.sstatus) & Rv64SStatus.fsMask == Rv64SStatus.fsInitial)
   #expect(word(Rv64TrapLayout.sstatus) & Rv64SStatus.vectorMask == Rv64SStatus.vectorInitial)
   #expect(word(Rv64TrapLayout.sstatus) & (3 << 32) == Rv64SStatus.uxl64)
+}
+
+@Test func initialStateRejectsAShadowProofForAnotherThreadSize() {
+  guard let tables = rvInitialTestTranslation() else {
+    Issue.record("translation construction failed")
+    return
+  }
+  let stack = UInt64(0x1_0002_0000)..<UInt64(0x1_0002_2000)
+  let shadow = UInt64(0x1_0004_0000)..<UInt64(0x1_0004_4000)
+  // Both 8 KiB and 64 KiB ordinary stacks have the 16 KiB minimum shadow
+  // allocation, so the extent alone cannot distinguish the two proofs.
+  guard
+    let control = RvInitialControlStack(
+      tables: tables, shadow: shadow, physical: 0x300000, stackBytes: 64 * 1024)
+  else {
+    Issue.record("control-stack proof rejected valid input")
+    return
+  }
+  #expect(RvInitialState(
+    tables: tables, entry: 0x1_0000_0100,
+    imageRX: UInt64(0x1_0000_0000)..<UInt64(0x1_0000_1000),
+    bootstrapChannel: 1, stack: stack, tcb: 0x1_0000_8040,
+    controlStack: control) == nil)
+}
+
+@Test func initialStateRejectsAShadowProofFromAnotherRoot() {
+  guard let tables = rvInitialTestTranslation(rootPhysical: 0x100000) else {
+    Issue.record("translation construction failed")
+    return
+  }
+  guard let otherTables = rvInitialTestTranslation(rootPhysical: 0x400000) else {
+    Issue.record("other translation construction failed")
+    return
+  }
+  let stack = UInt64(0x1_0002_0000)..<UInt64(0x1_0002_2000)
+  let shadow = UInt64(0x1_0004_0000)..<UInt64(0x1_0004_4000)
+  guard
+    let control = RvInitialControlStack(
+      tables: otherTables, shadow: shadow, physical: 0x300000,
+      stackBytes: stack.upperBound - stack.lowerBound)
+  else {
+    Issue.record("control-stack proof rejected valid input")
+    return
+  }
+  #expect(control.root != tables.physicalRoot)
+  #expect(RvInitialState(
+    tables: tables, entry: 0x1_0000_0100,
+    imageRX: UInt64(0x1_0000_0000)..<UInt64(0x1_0000_1000),
+    bootstrapChannel: 1, stack: stack, tcb: 0x1_0000_8040,
+    controlStack: control) == nil)
 }
 
 @Test func initialStateRejectsLargeLeafInUserStackGuard() {
@@ -207,7 +259,21 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
     virtual: stackLower + 4096, physical: 0x401000, write: true, execute: false)
   let insertedTCB = tables.insert(
     virtual: 0x1_0060_0000, physical: 0x510000, write: true, execute: false)
-  #expect(insertedLarge && insertedEntry && insertedStack0 && insertedStack1 && insertedTCB)
+  var insertedShadow = true
+  for page in 0..<4 {
+    insertedShadow = insertedShadow && tables.insertShadow(
+      virtual: 0x1_0080_0000 + UInt64(page) * 4096,
+      physical: 0x520000 + UInt64(page) * 4096)
+  }
+  #expect(insertedLarge && insertedEntry && insertedStack0 && insertedStack1 && insertedTCB && insertedShadow)
+  let shadow = UInt64(0x1_0080_0000)..<UInt64(0x1_0080_4000)
+  guard
+    let control = RvInitialControlStack(
+      tables: tables, shadow: shadow, physical: 0x520000, stackBytes: 8192)
+  else {
+    Issue.record("control-stack proof rejected valid input")
+    return
+  }
 
   // The entire 64 KiB guard lies at the end of the transparent 2 MiB leaf,
   // while the usable stack begins in the following large-page slot.
@@ -215,7 +281,7 @@ private func rvInitialTestTranslation() -> RvUserTranslation? {
     tables: tables, entry: 0x1_0040_0100,
     imageRX: UInt64(0x1_0040_0000)..<UInt64(0x1_0040_1000),
     bootstrapChannel: 1, stack: stackLower..<(stackLower + 8192),
-    tcb: 0x1_0060_0040, userSSP: 0x1_0080_0000) == nil)
+    tcb: 0x1_0060_0040, controlStack: control) == nil)
 }
 
 @Test func initialControlStackRejectsLargeLeafAtUpperGuard() {

@@ -63,6 +63,7 @@ import Testing
   #expect(
     frameBase.load(fromByteOffset: ArmTrapLayout.userPermissionOverlay, as: UInt64.self)
       == ArmPermissionOverlay.userInitialRegister)
+  #expect(frameBase.load(fromByteOffset: ArmTrapLayout.userPACKeyBank, as: UInt64.self) == 0)
   #expect(frameBase.load(fromByteOffset: ArmTrapLayout.vectors, as: UInt64.self) == 0)
   let short = UnsafeMutableRawBufferPointer(
     start: frameBase, count: ArmTrapLayout.size - 1)

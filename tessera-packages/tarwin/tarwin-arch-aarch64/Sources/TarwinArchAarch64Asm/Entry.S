@@ -63,6 +63,85 @@
     str x8, [x17], #8
 .endm
 
+/* Install the machine-wide kernel PAC bank from the entry object's key
+ * storage.  Exception entries use this before composition code runs so a
+ * user process's keys never authorize kernel execution.  Clobbers x10...x13
+ * and leaves them clear rather than carrying key material into a caller.
+ */
+.macro TARWIN_INSTALL_KERNEL_PAC_KEYS
+    adrp x11, tarwin_aarch64_pac_key_storage
+    add x11, x11, :lo12:tarwin_aarch64_pac_key_storage
+    ldp x12, x13, [x11, #0]
+    msr apiakeylo_el1, x12
+    msr apiakeyhi_el1, x13
+    ldp x12, x13, [x11, #16]
+    msr apibkeylo_el1, x12
+    msr apibkeyhi_el1, x13
+    ldp x12, x13, [x11, #32]
+    msr apdakeylo_el1, x12
+    msr apdakeyhi_el1, x13
+    ldp x12, x13, [x11, #48]
+    msr apdbkeylo_el1, x12
+    msr apdbkeyhi_el1, x13
+    ldp x12, x13, [x11, #64]
+    msr apgakeylo_el1, x12
+    msr apgakeyhi_el1, x13
+    isb
+    mov x10, xzr
+    mov x11, xzr
+    mov x12, xzr
+    mov x13, xzr
+.endm
+
+/* Install the process PAC bank referenced by a frame.  The frame carries
+ * only the pinned kernel address of the security composition's immutable
+ * ten-word bank, never a copy of the keys.  Reject a missing, misaligned or
+ * entirely zero bank: all are missing-key evidence, not user-enterable
+ * state.  A validated lower-EL transition republishes the reference as this
+ * CPU's active user bank so the next exception frame inherits it.  Clobbers
+ * x10...x14 and leaves them clear. */
+.macro TARWIN_INSTALL_USER_PAC_KEYS frame, percpu, failure
+    mov x14, \percpu
+    mov x10, xzr
+    ldr x11, [\frame, #TARWIN_FRAME_USER_PAC_KEYS]
+    cbz x11, \failure
+    tst x11, #7
+    b.ne \failure
+    ldp x12, x13, [x11, #0]
+    orr x10, x10, x12
+    orr x10, x10, x13
+    msr apiakeylo_el1, x12
+    msr apiakeyhi_el1, x13
+    ldp x12, x13, [x11, #16]
+    orr x10, x10, x12
+    orr x10, x10, x13
+    msr apibkeylo_el1, x12
+    msr apibkeyhi_el1, x13
+    ldp x12, x13, [x11, #32]
+    orr x10, x10, x12
+    orr x10, x10, x13
+    msr apdakeylo_el1, x12
+    msr apdakeyhi_el1, x13
+    ldp x12, x13, [x11, #48]
+    orr x10, x10, x12
+    orr x10, x10, x13
+    msr apdbkeylo_el1, x12
+    msr apdbkeyhi_el1, x13
+    ldp x12, x13, [x11, #64]
+    orr x10, x10, x12
+    orr x10, x10, x13
+    msr apgakeylo_el1, x12
+    msr apgakeyhi_el1, x13
+    cbz x10, \failure
+    str x11, [x14, #TARWIN_PERCPU_USER_PAC_BANK]
+    isb
+    mov x10, xzr
+    mov x11, xzr
+    mov x12, xzr
+    mov x13, xzr
+    mov x14, xzr
+.endm
+
 /* Per-CPU exception control at TPIDR_EL1.  The composition publishes a
  * 16-byte-aligned exception/interrupt stack top at offset 0 before installing
  * the vector table.  Offset 8 is the nesting count, owned exclusively by the
@@ -75,7 +154,10 @@
  * gates every GCSPR_EL2 access of the entry and exit paths, and only then is
  * offset 56, the pointer of this CPU's exception shadow stack, read. Bit 2
  * says FEAT_S1POE exists machine-wide and user POR_EL0 state is live; it
- * gates every access to that architected register.
+ * gates every access to that architected register. Bit 3 says process PAC
+ * key separation is live: entry restores the machine-wide kernel bank before
+ * composition code, and lower-EL return installs the frame's referenced
+ * process bank.
  * Offset 24 is the exact MTE gate described by ArmPerCPUExceptionLayout.
  */
 
@@ -1519,7 +1601,20 @@ tarwin_vector_common:
     tbz x10, #TARWIN_PERCPU_POE_USER, 2f
     mrs x11, s3_3_c10_c2_4         /* POR_EL0 */
     str x11, [sp, #TARWIN_FRAME_USER_POR]
-2:  stp q0, q1, [sp, #(TARWIN_FRAME_Q0 + 0)]
+2:  /* User PAC keys are process state, never kernel authority.  Once key
+     * separation is published, restore the machine-wide kernel bank before
+     * any composition call or PAC-protected kernel return path.  The frame
+     * inherits only the active process-bank reference; because EL0 cannot
+     * write the key registers, that immutable bank remains the interrupted
+     * thread's exact user state and no secret key material enters the frame.
+     */
+    str xzr, [sp, #TARWIN_FRAME_USER_PAC_KEYS]
+    tbz x10, #TARWIN_PERCPU_PAC_USER, .Ltarwin_kernel_pac_entry_done
+    ldr x11, [x9, #TARWIN_PERCPU_USER_PAC_BANK]
+    str x11, [sp, #TARWIN_FRAME_USER_PAC_KEYS]
+    TARWIN_INSTALL_KERNEL_PAC_KEYS
+.Ltarwin_kernel_pac_entry_done:
+    stp q0, q1, [sp, #(TARWIN_FRAME_Q0 + 0)]
     stp q2, q3, [sp, #(TARWIN_FRAME_Q0 + 32)]
     stp q4, q5, [sp, #(TARWIN_FRAME_Q0 + 64)]
     stp q6, q7, [sp, #(TARWIN_FRAME_Q0 + 96)]
@@ -1665,7 +1760,17 @@ tarwin_vector_common:
 1:  tbz x11, #TARWIN_PERCPU_POE_USER, 12f
     ldr x12, [x9, #TARWIN_FRAME_USER_POR]
     msr s3_3_c10_c2_4, x12         /* POR_EL0 */
-12:
+12: tbz x11, #TARWIN_PERCPU_PAC_USER, .Ltarwin_user_pac_return_done
+    ldr x13, [x9, #TARWIN_FRAME_KIND]
+    cmp x13, #8
+    b.lo .Ltarwin_user_pac_return_done  /* same-EL frames interrupted kernel keys */
+    /* A lower-EL return restores the runnable thread's immutable process
+     * bank by reference.  No key bytes enter the frame; validating the bank
+     * shape here keeps a missing binding fatal rather than silently running
+     * the process under kernel or zero keys.
+     */
+    TARWIN_INSTALL_USER_PAC_KEYS x9, x10, tarwin_vector_no_percpu
+.Ltarwin_user_pac_return_done:
     /* Do not reload q0...q31 here.  The frame copy above is evidence for the
      * dispatcher, not a write-back cache: the kernel's general-register
      * profile and the floating-point bracket keep the live lane exact while
@@ -1760,7 +1865,14 @@ tarwin_aarch64_eret_frame:
 1:  tbz x11, #TARWIN_PERCPU_POE_USER, 2f
     ldr x12, [x18, #TARWIN_FRAME_USER_POR]
     msr s3_3_c10_c2_4, x12         /* POR_EL0 */
-2:  ldp q0, q1, [x18, #(TARWIN_FRAME_Q0 + 0)]
+2:  tbz x11, #TARWIN_PERCPU_PAC_USER, .Ltarwin_user_pac_first_done
+    /* The final user-return transition installs the process bank selected
+     * by the security composition.  The frame holds its pinned kernel address
+     * only, so missing or zero key material stops before EL0 rather than
+     * silently collapsing process separation into the kernel bank. */
+    TARWIN_INSTALL_USER_PAC_KEYS x18, x10, tarwin_aarch64_bad_frame
+.Ltarwin_user_pac_first_done:
+    ldp q0, q1, [x18, #(TARWIN_FRAME_Q0 + 0)]
     ldp q2, q3, [x18, #(TARWIN_FRAME_Q0 + 32)]
     ldp q4, q5, [x18, #(TARWIN_FRAME_Q0 + 64)]
     ldp q6, q7, [x18, #(TARWIN_FRAME_Q0 + 96)]

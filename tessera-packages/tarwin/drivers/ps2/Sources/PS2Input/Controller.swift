@@ -738,33 +738,250 @@ public final class I8042Controller {
       ([0x73, 0x02, 0x14], 2, 0xf8, 0xf8, frontBack2),
       ([0x73, 0x02, 0x50], 2, 0xcf, 0xcf, fourButtons),
     ]
-    guard let model = models.first(where: { $0.0 == e7 }),
+    if let model = models.first(where: { $0.0 == e7 }),
       model.version == 1 || model.version == 2 || model.version == 6,
       model.flags & interleaved == 0
-    else { return nil }
-
-    let frontBack: PS2ALPSFrontBackButtons
-    if model.flags & frontBack1 != 0 {
-      frontBack = .firstForm
-    } else if model.flags & frontBack2 != 0 {
-      frontBack = .secondForm
-    } else {
-      frontBack = .none
+    {
+      let frontBack: PS2ALPSFrontBackButtons
+      if model.flags & frontBack1 != 0 {
+        frontBack = .firstForm
+      } else if model.flags & frontBack2 != 0 {
+        frontBack = .secondForm
+      } else {
+        frontBack = .none
+      }
+      return PS2ALPSTouchpadInfo(
+        protocolVersion: model.version,
+        deviceID: UInt32(e7[0]) << 16 | UInt32(e7[1]) << 8 | UInt32(e7[2]),
+        firmwareVersion: UInt32(ec[0]) << 16 | UInt32(ec[1]) << 8 | UInt32(ec[2]),
+        byte0: model.byte0,
+        mask0: model.mask0,
+        hasPassThrough: model.flags & pass != 0,
+        hasDualPoint: model.flags & dualpoint != 0,
+        hasWheel: model.flags & wheel != 0,
+        frontBackButtons: frontBack,
+        hasFourButtons: model.flags & fourButtons != 0,
+        usesInterleavedPackets: model.flags & interleaved != 0,
+        xMaximum: model.version == 6 ? 2047 : 1023,
+        yMaximum: model.version == 6 ? 1535 : 767)
     }
+
+    // Version 3 devices share no fixed E7 signature. The command-mode
+    // response names Pinnacle (88-07-90 through 88-07-9d) and Rushmore
+    // (88-08-xx); both use the same packet framing with different bitmap
+    // widths, bitmap bit order and register bases.
+    let rushmore: Bool
+    if ec[0] == 0x88, ec[1] == 0x08 {
+      rushmore = true
+    } else if ec[0] == 0x88, ec[1] == 0x07, ec[2] >= 0x90, ec[2] <= 0x9d {
+      rushmore = false
+    } else {
+      return nil
+    }
+    let registerBase: UInt16 = rushmore ? 0xc2c0 : 0x0000
     return PS2ALPSTouchpadInfo(
-      protocolVersion: model.version,
+      protocolVersion: 3,
       deviceID: UInt32(e7[0]) << 16 | UInt32(e7[1]) << 8 | UInt32(e7[2]),
       firmwareVersion: UInt32(ec[0]) << 16 | UInt32(ec[1]) << 8 | UInt32(ec[2]),
-      byte0: model.byte0,
-      mask0: model.mask0,
-      hasPassThrough: model.flags & pass != 0,
-      hasDualPoint: model.flags & dualpoint != 0,
-      hasWheel: model.flags & wheel != 0,
-      frontBackButtons: frontBack,
-      hasFourButtons: model.flags & fourButtons != 0,
-      usesInterleavedPackets: model.flags & interleaved != 0,
-      xMaximum: model.version == 6 ? 2047 : 1023,
-      yMaximum: model.version == 6 ? 1535 : 767)
+      byte0: 0x8f,
+      mask0: 0x8f,
+      hasDualPoint: alpsV3ProbeTrackstick(port, registerBase: registerBase),
+      xMaximum: 2000,
+      yMaximum: 1400,
+      usesRushmore: rushmore,
+      xBitmapBits: rushmore ? 16 : 15,
+      yBitmapBits: rushmore ? 12 : 11)
+  }
+
+  /// Enters the version 3 and 4 register command mode. Three wrap-reset
+  /// commands followed by GET_INFO both select the mode and return the
+  /// firmware identity; leaving mode is stream mode.
+  private func alpsV3EnterCommandMode(_ port: PS2Port) throws(DriverError) {
+    try send(port, [0xec, 0xec, 0xec])
+    let answer = try send(port, [0xe9], expecting: 3)
+    guard answer.count == 3 else { throw .deviceNotResponding }
+    let valid = answer[0] == 0x73
+      || (answer[0] == 0x88
+        && (answer[1] == 0x07 || answer[1] == 0x08
+          || answer[1] & 0xf0 == 0xb0 || answer[1] & 0xf0 == 0xc0))
+    guard valid else { throw .deviceNotResponding }
+  }
+
+  private func alpsV3ExitCommandMode(_ port: PS2Port) throws(DriverError) {
+    try send(port, [0xea])
+  }
+
+  /// One nibble of a version 3 register address or value. The generation
+  /// carries nibbles in ordinary rate and resolution commands; the value
+  /// ten is a GET_ID-shaped command whose one response byte is command
+  /// noise and is read away.
+  private func alpsV3Nibble(_ port: PS2Port, _ nibble: UInt8) throws(DriverError) {
+    switch nibble {
+    case 0: try send(port, [0xf0])
+    case 1: try send(port, [0xf6])
+    case 2: try send(port, [0xe7])
+    case 3...9:
+      let rates: [UInt8] = [0x0a, 0x14, 0x28, 0x3c, 0x50, 0x64, 0xc8]
+      try send(port, [0xf3, rates[Int(nibble - 3)]])
+    case 0x0a: _ = try send(port, [0xf2], expecting: 1)
+    case 0x0b...0x0e: try send(port, [0xe8, nibble - 0x0b])
+    default: try send(port, [0xe6])
+    }
+  }
+
+  /// Selects a register in command mode. Version 3's address command is
+  /// wrap reset, followed by the sixteen address bits a nibble at a time,
+  /// most significant first.
+  private func alpsV3SetAddress(_ port: PS2Port, _ address: UInt16) throws(DriverError) {
+    try send(port, [0xec])
+    for shift in stride(from: 12, through: 0, by: -4) {
+      try alpsV3Nibble(port, UInt8(address >> UInt16(shift) & 0x0f))
+    }
+  }
+
+  /// Reads the selected register. The answer carries its address in the
+  /// first two bytes; a different address is not the register asked for.
+  private func alpsV3ReadRegister(_ port: PS2Port, _ address: UInt16) throws(DriverError) -> UInt8 {
+    try alpsV3SetAddress(port, address)
+    let answer = try send(port, [0xe9], expecting: 3)
+    guard answer.count == 3,
+      UInt16(answer[0]) << 8 | UInt16(answer[1]) == address
+    else { throw .deviceNotResponding }
+    return answer[2]
+  }
+
+  /// Writes the register whose address the last read or address command
+  /// selected, high nibble first as the register protocol expects.
+  private func alpsV3WriteCurrentRegister(_ port: PS2Port, _ value: UInt8) throws(DriverError) {
+    try alpsV3Nibble(port, value >> 4)
+    try alpsV3Nibble(port, value & 0x0f)
+  }
+
+  private func alpsV3WriteRegister(
+    _ port: PS2Port, _ address: UInt16, _ value: UInt8
+  ) throws(DriverError) {
+    try alpsV3SetAddress(port, address)
+    try alpsV3WriteCurrentRegister(port, value)
+  }
+
+  /// Whether bit 7 of the generation's trackstick register says a stick is
+  /// present. A device that cannot answer the probe is treated as not
+  /// having one rather than failing the touchpad's detection.
+  private func alpsV3ProbeTrackstick(_ port: PS2Port, registerBase: UInt16) -> Bool {
+    do throws(DriverError) {
+      try alpsV3EnterCommandMode(port)
+      let value = try alpsV3ReadRegister(port, registerBase + 0x0008)
+      try alpsV3ExitCommandMode(port)
+      return value & 0x80 != 0
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      return false
+    }
+  }
+
+  /// Selects whether commands pass through a version 3 DualPoint device to
+  /// its stick by bit 0 of the generation's trackstick register.
+  private func alpsV3Passthrough(
+    _ port: PS2Port, registerBase: UInt16, enable: Bool
+  ) throws(DriverError) {
+    try alpsV3EnterCommandMode(port)
+    do throws(DriverError) {
+      var value = try alpsV3ReadRegister(port, registerBase + 0x0008)
+      if enable { value |= 0x01 } else { value &= ~0x01 }
+      try alpsV3WriteCurrentRegister(port, value)
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      throw error
+    }
+    try alpsV3ExitCommandMode(port)
+  }
+
+  /// Puts the stick in its extended six-byte form, then tells the pad that
+  /// stick packets have that form. False means the stick did not answer its
+  /// identity report and is treated as absent; the pad is still usable.
+  private func alpsV3SetupTrackstick(_ port: PS2Port, registerBase: UInt16) throws(DriverError) -> Bool {
+    try alpsV3Passthrough(port, registerBase: registerBase, enable: true)
+    var stickAnswered = true
+    do throws(DriverError) {
+      try send(port, [0xe7, 0xe7, 0xe7])
+      let report = try send(port, [0xe9], expecting: 3)
+      guard report.count == 3 else { throw .deviceNotResponding }
+    } catch {
+      guard error == .deviceNotResponding else {
+        _ = try? alpsV3Passthrough(port, registerBase: registerBase, enable: false)
+        throw error
+      }
+      stickAnswered = false
+    }
+    if stickAnswered {
+      do throws(DriverError) {
+        try send(port, [0xe6, 0xe6, 0xe6, 0xf3, 0xc8, 0xf3, 0x14])
+      } catch {
+        _ = try? alpsV3Passthrough(port, registerBase: registerBase, enable: false)
+        throw error
+      }
+    }
+    try alpsV3Passthrough(port, registerBase: registerBase, enable: false)
+    guard stickAnswered else { return false }
+
+    try alpsV3EnterCommandMode(port)
+    do throws(DriverError) {
+      let value = try alpsV3ReadRegister(port, registerBase + 0x0008)
+      try alpsV3WriteCurrentRegister(port, value | 0x02)
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      throw error
+    }
+    try alpsV3ExitCommandMode(port)
+    return true
+  }
+
+  /// Selects absolute mode and the generation's interrupt and gesture
+  /// registers. Pinnacle uses the zero-based register file; Rushmore has
+  /// its own base, spacing calibration registers and enable write.
+  private func alpsV3Start(_ port: PS2Port, _ info: PS2ALPSTouchpadInfo) throws(DriverError) {
+    let registerBase: UInt16 = info.usesRushmore ? 0xc2c0 : 0x0000
+    if info.hasDualPoint { _ = try alpsV3SetupTrackstick(port, registerBase: registerBase) }
+
+    try alpsV3EnterCommandMode(port)
+    do throws(DriverError) {
+      if info.usesRushmore {
+        _ = try alpsV3ReadRegister(port, 0xc2d9)
+        try alpsV3WriteRegister(port, 0xc2cb, 0x00)
+        // The two spacing registers are read even though the HID surface
+        // uses sensor units: the firmware expects the full calibration
+        // conversation before its mode bits are changed.
+        _ = try alpsV3ReadRegister(port, 0xc2da)
+        _ = try alpsV3ReadRegister(port, 0xc2db)
+        let mute = try alpsV3ReadRegister(port, 0xc2c6)
+        try alpsV3WriteCurrentRegister(port, mute & 0xfd)
+        try alpsV3WriteRegister(port, 0xc2c9, 0x64)
+        let mode = try alpsV3ReadRegister(port, 0xc2c4)
+        try alpsV3WriteCurrentRegister(port, mode | 0x02)
+      } else {
+        let mode = try alpsV3ReadRegister(port, 0x0004)
+        try alpsV3WriteCurrentRegister(port, mode | 0x06)
+        let firstInterrupt = try alpsV3ReadRegister(port, 0x0006)
+        try alpsV3WriteCurrentRegister(port, firstInterrupt | 0x01)
+        let secondInterrupt = try alpsV3ReadRegister(port, 0x0007)
+        try alpsV3WriteCurrentRegister(port, secondInterrupt | 0x01)
+        _ = try alpsV3ReadRegister(port, 0x0144)
+        try alpsV3WriteCurrentRegister(port, 0x04)
+        _ = try alpsV3ReadRegister(port, 0x0159)
+        try alpsV3WriteCurrentRegister(port, 0x03)
+        try alpsV3WriteRegister(port, 0x0163, 0x03)
+        try alpsV3WriteRegister(port, 0x0162, 0x04)
+      }
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      throw error
+    }
+    try alpsV3ExitCommandMode(port)
+    if info.usesRushmore {
+      try send(port, [0xf4])
+    } else {
+      try send(port, [0xf3, 0x64, 0xf4])
+    }
   }
 
   /// Selects whether commands pass through a DualPoint device to its
@@ -851,9 +1068,13 @@ public final class I8042Controller {
 
   /// Puts a touchpad in absolute mode. Versions 1 and 2 use the
   /// four-disable knock followed by enable; poll mode keeps motion out of
-  /// the rest of bring-up, and stream mode is restored afterwards. Version
-  /// 6 uses its monitor-mode register write instead.
+  /// the rest of bring-up, and stream mode is restored afterwards. Versions
+  /// 3 and 6 use their register command modes instead.
   private func alpsStart(_ port: PS2Port, _ info: PS2ALPSTouchpadInfo) throws(DriverError) {
+    if info.protocolVersion == 3 {
+      try alpsV3Start(port, info)
+      return
+    }
     if info.protocolVersion == 6 {
       try alpsV6Start(port)
       return
@@ -877,9 +1098,9 @@ public final class I8042Controller {
     if preservingInput { backlog.insert(contentsOf: held, at: 0) }
   }
 
-  /// Detects and starts a version 1 or 2 ALPS touchpad. Nil is both no
-  /// such touchpad and one whose native mode cannot be started; the device
-  /// is then served as the relative mouse it still emulates.
+  /// Detects and starts an ALPS touchpad. Nil is both no such touchpad
+  /// and one whose native mode cannot be started; the device is then served
+  /// as the relative mouse it still emulates.
   private func alpsTouchpad(_ port: PS2Port) throws(DriverError) -> PS2ALPSTouchpadInfo? {
     do throws(DriverError) {
       try send(port, [0xf6])

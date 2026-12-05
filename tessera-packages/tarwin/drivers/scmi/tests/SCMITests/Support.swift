@@ -53,6 +53,10 @@ final class Environment: SCMIEnvironment, @unchecked Sendable {
       hasInterrupt ? InterruptSource(interrupt: InterruptHandle(rawValue: 5)!, backend: line) : nil)
   }
   func responseMicroseconds(_ slot: DeviceSlotHandle) -> UInt32? { responseMicroseconds }
+  var pinDescription = SCMIPinControlDescription()
+  func pinControlDescription(
+    _ slot: DeviceSlotHandle
+  ) -> Result<SCMIPinControlDescription, DriverError> { .success(pinDescription) }
   func awaitInterrupt(microseconds: UInt32) -> Bool {
     var left = UInt64(microseconds) * 1000
     while !model.interruptAsserted {
@@ -163,6 +167,22 @@ func board() -> SimulatedSCMIConfiguration {
     SimulatedSCMIPowerDomain(name: "gpu"),
     SimulatedSCMIPowerDomain(name: "the-video-decoder-and-encoder", state: 0),
   ]
+  var rx = SimulatedSCMIPin(name: "uart-rx")
+  rx.function = 0xffff_ffff
+  rx.configurations = [4: 1, 10: 3]
+  let tx = SimulatedSCMIPin(name: "uart-tx")
+  configuration.pins = [
+    rx, tx,
+    SimulatedSCMIPin(name: "the-pin-the-spare-signal-uses"),
+  ]
+  configuration.pinGroups = [
+    SimulatedSCMIPinGroup(name: "uart-pins", pins: [0, 1]),
+    SimulatedSCMIPinGroup(name: "spare-pin-group", pins: [2]),
+  ]
+  configuration.pinFunctions = [
+    SimulatedSCMIPinFunction(name: "uart", groups: [0]),
+    SimulatedSCMIPinFunction(name: "spare-signal-function", groups: [1]),
+  ]
   return configuration
 }
 
@@ -211,6 +231,11 @@ struct Bench {
   var domains: any PowerDomainController {
     get throws {
       try XCTUnwrap(manager.registered[PowerDomainFamily.familyName] as? any PowerDomainController)
+    }
+  }
+  var pins: any PinController {
+    get throws {
+      try XCTUnwrap(manager.registered[PinControlFamily.familyName] as? any PinController)
     }
   }
   /// How many commands `body` costs the platform.

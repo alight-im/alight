@@ -56,20 +56,25 @@ hardware that is not HID is translated to HID).
   packet, a multi-finger tap in a button zone is not a wired click, and a
   header with the forbidden absolute-mode bit resynchronizes the decoder.
   A broken packet resynchronizes the decoder, and sleep or a device reset
-  first reports every contact and button up. ALPS protocol versions 1, 2
-  and 6 are detected by their E6, E7 and EC reports and the model signature
-  table. Versions 1 and 2 have their tapping and absolute-mode knocks
-  selected; version 6 puts its DualPoint stick in extended form, enters
-  monitor mode and writes the register selecting absolute packets. Bare
-  pass-through PS/2 packets are dropped whole, and the six-byte absolute
-  packets become a one-contact precision touchpad with pressure. The
-  pressure hysteresis is the tip switch and nonzero pressure is the
-  confident finger-present bit; a release keeps the last position. The
-  hardware tap is the pressure the firmware means by it, a tap becoming a
-  drag inserts the zero-pressure break the hardware omits, and a model's
-  hardware wheel is its signed relative wheel field. DualPoint stick
-  movement packets are not contacts, though their shared button bits still
-  reach the pad.
+  first reports every contact and button up. ALPS protocol versions 1, 2,
+  3 and 6 are detected by their E6, E7 and EC reports, the model signature
+  table and the command-mode firmware response. Versions 1 and 2 have their
+  tapping and absolute-mode knocks selected. Version 3's Pinnacle and
+  Rushmore generations are distinguished, their trackstick registers are
+  probed, a present stick is put in extended form through the register
+  pass-through, and the generation's command-mode register writes select
+  absolute packets; version 6 uses its monitor-mode register write. Bare
+  pass-through PS/2 packets are dropped whole. Versions 1, 2 and 6 become
+  a one-contact precision touchpad with pressure; version 3 becomes a
+  two-contact one, its exact position followed by the bounding-box corner
+  its semi-multi-touch bitmaps give the second contact. The pressure
+  hysteresis is the tip switch in versions 1, 2 and 6, while version 3's
+  nonzero pressure is the contact itself; a release keeps the last
+  position. The hardware tap is the pressure the firmware means by it, a
+  tap becoming a drag inserts the zero-pressure break the hardware omits,
+  and a model's hardware wheel is its signed relative wheel field.
+  DualPoint stick movement packets are not contacts, though their shared
+  button bits still reach the pad.
 - A device that announces itself again (plugged in, or reset by a brown-out)
   is brought up again; held keys are released and lights put back. When it
   is no longer the same kind, `received` says `.replaced`.
@@ -95,7 +100,7 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: ALPS protocol versions 3, 4, 5, 7 and later, ALPS models
+Not implemented: ALPS protocol versions 4, 5, 7 and later, ALPS models
 whose pass-through traffic is interleaved into absolute packets (such
 touchpads work as plain mice), and the Synaptics, Cypress, Elantech or
 ALPS pass-through pointing stick as a second device.
