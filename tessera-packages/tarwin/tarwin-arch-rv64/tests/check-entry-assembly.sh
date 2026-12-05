@@ -93,7 +93,10 @@ for symbol in \
   tarwin_rv64_mmio_store16 \
   tarwin_rv64_mmio_store32 \
   tarwin_rv64_mmio_store64 \
-  tarwin_rv64_mmio_order; do
+  tarwin_rv64_mmio_order \
+  tarwin_rv64_cbo_clean_blocks \
+  tarwin_rv64_cbo_flush_blocks \
+  tarwin_rv64_cbo_inval_blocks; do
   grep -q " $symbol\$" "$defined"
 done
 
@@ -189,6 +192,43 @@ if not extension < selector < call or remote.count('ecall') != 1 or remote[-1] !
 if any(line.startswith(('li a0,', 'li a1,', 'mv a0,', 'mv a1,')) for line in remote):
     raise SystemExit('remote instruction fence replaces the caller hart-list arguments')
 PY
+# Zicbom span loops are exact architectural encodings with rs1=a0, one 64-byte
+# ascending step per iteration and full fences around the loop. The operation
+# words are explicit because the baseline cross assembler need not know the
+# extension mnemonic; a substituted immediate, stride or missing completion
+# fence is a link-boundary failure.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+expect = {
+    'tarwin_rv64_cbo_clean_blocks': '.word 0x0015200f',
+    'tarwin_rv64_cbo_flush_blocks': '.word 0x0025200f',
+    'tarwin_rv64_cbo_inval_blocks': '.word 0x0005200f',
+}
+for symbol, word in expect.items():
+    lines = text[text.index(symbol + ':') + len(symbol) + 1:].splitlines()
+    body = []
+    for raw in lines:
+        line = re.sub(r'/\*.*?\*/', '', raw).strip()
+        line = re.sub(r'^[0-9]+:\s*', '', line)
+        if not line or line.endswith(':') or line.startswith(('/*', '*', '*/')):
+            continue
+        body.append(line)
+        if line == 'ret':
+            break
+    wanted = [
+        'fence iorw, iorw',
+        'beqz a1, 2f',
+        word,
+        'addi a0, a0, 64',
+        'addi a1, a1, -1',
+        'bnez a1, 1b',
+        'fence iorw, iorw',
+        'ret',
+    ]
+    if body != wanted:
+        raise SystemExit(symbol + ' does not have the exact Zicbom span loop: ' + repr(body))
+PY
 # Kernel per-CPU installation publishes tp and clears sscratch as one
 # transition; no standalone write-ssscratch primitive may remain.
 grep -Eq 'mv[[:space:]]+tp,[[:space:]]*a0' "$out/disassembly"
@@ -258,7 +298,9 @@ grep -Eq '(csrc[[:space:]]+sip, *a0|csrrc[[:space:]]+zero, *(sip|0x144|324), *a0
 test "$(grep -c 'csrrci t1, sstatus, 2' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
 test "$(grep -c 'andi t1, t1, 2' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
 test "$(grep -c 'csrs sstatus, t1' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
-test "$(grep -c 'auipc[[:space:]]*zero' "$out/disassembly")" -ge 4
+# Landing pads are the Zicfilp encoding of AUIPC x0,0. LLVM 23 renders the
+# mnemonic while older renderers print the underlying instruction.
+test "$(grep -Ec 'auipc[[:space:]]*zero|lpad' "$out/disassembly")" -ge 4
 # A machine-context switch returns into a saved continuation when that thread
 # is scheduled again; it is not a one-way transition.
 ! grep -q 'preconditionFailure("tarwin_rv64_context_switch returned' "$root/Sources/TarwinArchRv64/ArchitecturalPrimitives.swift"

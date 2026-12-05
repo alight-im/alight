@@ -79,7 +79,7 @@ Geometry and feature limits gate flush, FUA, discard, zero, atomic-unit and whol
 
 ## Client completion ports
 
-`PortBlockQueue` binds the driver scheduler to one-shot LibTessera I/O packets. Submission reserves a credit on the caller's retained port before exposing work to the driver. Backpressure returns no request ID. Dispatch and driver reply validation use the same queue and epoch; only a successful buffer retirement releases the credit into the port. Out-of-order driver replies stay ordered per client object on its port. Port closure discards packets, not outstanding DMA.
+`PortBlockQueue` binds the driver scheduler to one-shot LibTessera I/O packets. Submission reserves a credit on the caller's retained port before exposing work to the driver. Backpressure returns no request ID. Dispatch and driver reply validation use the same queue and epoch. An accepted reply ends the operation's hardware-queue occupancy and range ordering immediately; the slot then carries only terminal status, pinned-buffer retirement and the port reservation, so finished work cannot block the device while client buffers are being retired. Only a successful buffer retirement releases the credit into the port. Out-of-order driver replies stay ordered per client object on its port. Port closure discards packets, not outstanding DMA.
 
 When draining a failed backend, stop publication first. Do not replay finished or cancelled operations. A failed drain or failed buffer retirement retains the pending references for retry. Remaining operations replay after an epoch change; permanent removal delivers DeviceLost at the public ABI. Integration still needs the kernel's real port-object lookup, locks, pinning and wakeup providers.
 

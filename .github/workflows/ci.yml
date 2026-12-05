@@ -38,6 +38,13 @@ name: CI
 #   poisoned cache entry can never red-mark a sound push. Genuinely broken
 #   code matches no corruption signature, fails once and stays red — the
 #   retry never masks a real verdict.
+# - Transient network failure is isolated the same way: a compile or test
+#   whose errors carry the signatures of a network outage while SwiftPM
+#   resolves or fetches (an unreachable host, a dropped connection, a
+#   failed clone) is retried once after a short backoff. A genuine
+#   resolution failure — a missing or renamed dependency — fails the
+#   retry exactly as it failed the first attempt, so the retry can never
+#   turn a red verdict green; it only absorbs the outage.
 
 on:
   push:
@@ -301,6 +308,15 @@ jobs:
               "rebuilding once from a clean tree" >&2
             rm -rf .build
             swift build
+          elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
+            # A network outage while SwiftPM resolves or fetches is not a
+            # verdict on the code. Retry once after a short backoff: a
+            # genuine resolution failure fails the retry exactly as it
+            # failed here, so this can never mask one.
+            echo "failure matches a transient network outage;" \
+              "retrying once after a backoff" >&2
+            sleep 20
+            swift build
           else
             exit 1
           fi
@@ -319,6 +335,11 @@ jobs:
             echo "failure matches a corrupted incremental cache;" \
               "retesting once from a clean tree" >&2
             rm -rf .build
+            swift test
+          elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
+            echo "failure matches a transient network outage;" \
+              "retrying once after a backoff" >&2
+            sleep 20
             swift test
           else
             exit 1
@@ -361,6 +382,11 @@ jobs:
             echo "failure matches a corrupted incremental cache;" \
               "rebuilding once from a clean tree" >&2
             rm -rf .build
+            swift build -c release --product "${{ matrix.bin.product }}"
+          elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
+            echo "failure matches a transient network outage;" \
+              "retrying once after a backoff" >&2
+            sleep 20
             swift build -c release --product "${{ matrix.bin.product }}"
           else
             exit 1

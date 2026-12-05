@@ -202,6 +202,57 @@ final class QueueTests: XCTestCase {
     }
     XCTAssertEqual(m.load(page), 0x5000)
   }
+  func testCommandTimeoutIsTerminalWithoutTouchingController() throws {
+    let m = Memory()
+    var q = Queue(
+      id: 1, depth: 4, sq: 0x1000, cq: 0x2000, stride: 4, commandTimeoutNs: 10)
+    try q.submit(Command(0), 1, m)
+    m.clock = 10
+    let events = m.events
+    XCTAssertThrowsError(try q.poll(m)) { XCTAssertEqual($0 as? NVMeError, .timeout) }
+    XCTAssertEqual(m.events, events)
+    XCTAssertThrowsError(try q.submit(Command(0), 2, m)) {
+      XCTAssertEqual($0 as? NVMeError, .timeout)
+    }
+    XCTAssertThrowsError(try q.poll(m)) { XCTAssertEqual($0 as? NVMeError, .timeout) }
+    XCTAssertEqual(m.events, events)
+  }
+
+  func testVisibleCompletionWinsTimeoutRace() throws {
+    let m = Memory()
+    var q = Queue(
+      id: 1, depth: 4, sq: 0x1000, cq: 0x2000, stride: 4, commandTimeoutNs: 10)
+    try q.submit(Command(0), 7, m)
+    m.cqe(0, head: 1, id: 0, phase: 1)
+    m.clock = 10
+    XCTAssertEqual(try q.poll(m)?.token, 7)
+    XCTAssertFalse(q.timedOut)
+  }
+
+  func testControllerCommandTimeoutStopsAdmission() throws {
+    let m = IdentifyDisk(oncs: 0, nvmStatus: 0, readOnly: false)
+    let pages = NVMePages(
+      adminSubmission: 0x1000, adminCompletion: 0x2000, submission: 0x3000,
+      completion: 0x4000, identify: 0x5000)!
+    var driver = try NVMeController.start(
+      m, pages: pages, depth: 8, epoch: 1, commandTimeoutNs: 10) { $0.first }
+    let first = BlockRequest(
+      id: 1, epoch: 1, lba: 0, blocks: 0, queue: 0, op: .flush, qos: .standard,
+      payload: .init())!.record()
+    try driver.submit(first, allows: { _, _, _ in false }, readVector: { _ in nil })
+    m.clock = 10
+    let events = m.events
+    XCTAssertThrowsError(try driver.poll()) { XCTAssertEqual($0 as? NVMeError, .timeout) }
+    let second = BlockRequest(
+      id: 2, epoch: 1, lba: 0, blocks: 0, queue: 0, op: .flush, qos: .standard,
+      payload: .init())!.record()
+    XCTAssertThrowsError(try driver.submit(
+      second, allows: { _, _, _ in false }, readVector: { _ in nil })) {
+      XCTAssertEqual($0 as? NVMeError, .timeout)
+    }
+    XCTAssertEqual(m.events, events)
+  }
+
   func testPhaseWrapOutOfOrderAndCredit() throws {
     let m = Memory()
     var q = Queue(id: 1, depth: 3, sq: 0x1000, cq: 0x2000, stride: 4)

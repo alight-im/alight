@@ -17,6 +17,7 @@ let package = Package(
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "UsbHost", package: "usb"),
+        .product(name: "UsbDeviceRing", package: "usb"),
       ]),
     .testTarget(
       name: "USBMassStorageTests",
@@ -25,6 +26,7 @@ let package = Package(
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "UsbHost", package: "usb"),
+        .product(name: "UsbDeviceRing", package: "usb"),
         .product(name: "UsbSimulation", package: "usb"),
       ]),
   ]

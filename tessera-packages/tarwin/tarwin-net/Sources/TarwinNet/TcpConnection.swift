@@ -49,6 +49,95 @@ public enum TcpFastOpenStart: Equatable {
   case disabled, requestCookie, cookie(TcpOptionBytes)
 }
 
+/// A stream's not yet transmitted payload, over slab storage (decision
+/// NET-107, a step of the kernel-profile conversion program in WORKER.md).
+/// The queue is a `TcpOutputRing` exactly: one byte ring and one ring of
+/// range records, both in memory fixed at creation and never grown. The
+/// byte ring holds the send budget the connection is created with — the
+/// endpoint-standard initial budget — so the occupancy admission the
+/// connection already applies can never ask for more room than the memory
+/// has, and `setSendBufferLimit` refuses to grow the budget past it. The
+/// record ring holds `TcpConnectionLayout.referenceRecords` ranges; a
+/// referenced write that finds every record taken is refused before
+/// anything commits, which the send path answers by copying, exactly the
+/// backpressure the owner-supplied layout means. While the flight side
+/// still allocates its own storage this memory is the connection's own;
+/// once it joins the whole slab is the owner-supplied layout of
+/// `TcpConnectionLayout` and nothing here allocates.
+private struct TcpOutputSlab: ~Copyable {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+  private let bytes: UnsafeMutableRawBufferPointer
+
+  init(byteCapacity: Int = TcpConnection.outputByteCapacity) {
+    guard
+      let needed = TcpOutputRing.storageWords(references: TcpConnectionLayout.referenceRecords),
+      byteCapacity >= 1, byteCapacity <= TcpOutputRing.byteBound
+    else { preconditionFailure("output capacity out of range") }
+    words = .allocate(capacity: needed)
+    words.initialize(repeating: 0)
+    bytes = .allocate(byteCount: byteCapacity, alignment: 8)
+    precondition(
+      TcpOutputRing(
+        formatting: words, bytes: bytes, references: TcpConnectionLayout.referenceRecords) != nil,
+      "fresh output storage does not format")
+  }
+
+  deinit {
+    // The words are trivial; deallocation needs no deinitialization.
+    bytes.deallocate()
+    words.deallocate()
+  }
+
+  private func withRing<R>(_ body: (TcpOutputRing) -> R) -> R {
+    // Invariant: the storage was formatted at creation and never leaves.
+    body(TcpOutputRing(attaching: words, bytes: bytes)!)
+  }
+
+  var byteCapacity: Int { bytes.count }
+  var count: Int { withRing { $0.count } }
+  var isEmpty: Bool { withRing { $0.isEmpty } }
+  var headReference: TcpReference? { withRing { $0.headReference } }
+  var headRun: Int { withRing { $0.headRun } }
+  var firstByte: UInt8? { withRing { $0.firstByte } }
+  /// A range record is free for one more referenced write.
+  var referenceRoom: Bool { withRing { $0.referenceCount < $0.referenceCapacity } }
+
+  /// The first `n` owned bytes where they lie in the ring; empty when the
+  /// head is a referenced range. The pieces stay valid while the ring's
+  /// head is unchanged — the memory never moves and emission completes
+  /// before any byte is consumed.
+  func headPayload(_ n: Int) -> TcpPayload {
+    withRing { ring in
+      guard let pieces = ring.headBytes(n) else { return TcpPayload() }
+      return TcpPayload(pieces.first, pieces.second)
+    }
+  }
+
+  /// Queue owned bytes. False when the byte ring has no room, which the
+  /// connection's write admission makes impossible: owned bytes never
+  /// exceed the occupancy budget the byte ring is sized to.
+  func append(_ more: PacketBytes) -> Bool { withRing { $0.append(more) } }
+  /// Queue a referenced range. False when every record is taken; the
+  /// caller probes `referenceRoom` before committing anything.
+  func append(_ range: TcpReference) -> Bool { withRing { $0.append(range) } }
+  /// Remove `n` bytes of the head run; the run is never shorter.
+  func removeFirst(_ n: Int) {
+    precondition(withRing { $0.removeFirst(n) }, "consuming past the head run")
+  }
+
+  /// Replace every queued range of `source` with owned copies of its
+  /// bytes. False when the memory could not be read or the byte ring
+  /// cannot hold the copies: a range admitted past the occupancy budget
+  /// costs nothing while pinned, but withdrawing it owes real memory the
+  /// fixed ring may not have, and the caller answers false by resetting
+  /// the connection whose sequence space has no bytes.
+  func adopt(_ source: UInt64, read: (Int, UnsafeMutableRawBufferPointer) -> Bool) -> Bool {
+    withRing { $0.adopt(source, read: read) }
+  }
+
+  func removeAll() { withRing { $0.removeAll() } }
+}
+
 /// The pinned sources one connection holds, over slab storage (decision
 /// NET-106, a step of the kernel-profile conversion program in WORKER.md).
 /// The records are a `TcpReferenceHolds` exactly, in words fixed at
@@ -233,7 +322,8 @@ public struct TcpConnection: ~Copyable {
   /// the already accepted bytes when transmit space returns.
   private(set) var outputEgressBackpressured = false
   private var crossed: TcpPeerSyn?
-  private var output = TcpOutputQueue(), corkUntil: UInt64?
+  private let output = TcpOutputSlab()
+  private var corkUntil: UInt64?
   /// Where each segment is written before it is handed on.
   private var segmentRoom = TcpSegmentScratch()
   /// Sources with bytes not yet acknowledged, oldest first, and the
@@ -303,7 +393,12 @@ public struct TcpConnection: ~Copyable {
   /// committed to sequence space. A live shrink never discards old bytes;
   /// it only stops fresh admission until acknowledgment drains the excess.
   /// The endpoint-standard default is one MiB, matching datagram endpoints.
-  public private(set) var sendBufferLimit = 1 << 20
+  /// Byte capacity of the output ring, fixed at creation: the
+  /// endpoint-standard initial send budget. The slab's byte storage is
+  /// exactly this, so the budget can never honestly grow past it
+  /// (decision NET-107).
+  static var outputByteCapacity: Int { 1 << 20 }
+  public private(set) var sendBufferLimit = TcpConnection.outputByteCapacity
   /// Receive capacity fixed for this connection's handshake window scaling.
   /// Endpoint getOption reports it; mutation after negotiation is impossible
   /// without changing already wire-bound window scaling, so no setter exists.
@@ -327,7 +422,10 @@ public struct TcpConnection: ~Copyable {
   /// payload — while bytes already accepted remain owned until acknowledged.
   @discardableResult
   public mutating func setSendBufferLimit(_ bytes: Int) -> Bool {
-    guard (0...16 * 1024 * 1024).contains(bytes) else { return false }
+    // The upper end of the range is the output ring's fixed byte storage
+    // (NET-107): occupancy admission may shrink and regrow freely inside
+    // it, but no budget can exceed memory that was sized at creation.
+    guard bytes >= 0, bytes <= output.byteCapacity else { return false }
     sendBufferLimit = bytes
     return true
   }
@@ -3140,7 +3238,10 @@ public struct TcpConnection: ~Copyable {
     precondition(bytes.count <= outputRoom)
     if bytes.isEmpty { return }
     let fresh = output.isEmpty
-    output.append(bytes)
+    // Invariant: admission bounded queued occupancy inside the budget,
+    // and the byte ring is sized to the largest budget the connection
+    // admits, so the room is always there.
+    precondition(output.append(bytes), "admitted output exceeds the ring")
     bytesSent += UInt64(bytes.count)
     if flags & 2 == 0 || flags & 1 != 0 || output.count == outputLimit {
       corkUntil = nil
@@ -3170,11 +3271,12 @@ public struct TcpConnection: ~Copyable {
     // A source is held once: a second range of a source still held is
     // refused, since its release could not be told from the first's.
     guard range.count > 0, range.offset >= 0, acceptsReferencedOutput,
-      !referenceHolds.holds(range.source), stamp(now),
+      !referenceHolds.holds(range.source), stamp(now), output.referenceRoom,
       referenceHolds.append(source: range.source, bytes: range.count)
     else { return false }
     referenceRelease = release
-    output.append(range)
+    // Invariant: `referenceRoom` proved a record is free.
+    precondition(output.append(range), "probed output record is not free")
     bytesSent += UInt64(range.count)
     corkUntil = nil
     return true
@@ -3311,11 +3413,10 @@ public struct TcpConnection: ~Copyable {
       guard n > 0 else { break }
       let range = output.headReference
       if tcpSegmentationActive, n > payload {
-        let queued = output
-        guard
-          queued.withHead(
-            range == nil ? n : 0,
-            { startTsoBatch($0, reference: range?.prefix(n), at: now, emit: emit) })
+        // The head pieces name ring memory that never moves; the emission
+        // completes synchronously before any byte is consumed.
+        let head = output.headPayload(range == nil ? n : 0)
+        guard startTsoBatch(head, reference: range?.prefix(n), at: now, emit: emit)
         else {
           outputEgressBackpressured = true
           return progressed
@@ -3325,11 +3426,9 @@ public struct TcpConnection: ~Copyable {
         continue
       }
       let ordinary = min(n, payload)
-      let queued = output
+      let head = output.headPayload(range == nil ? ordinary : 0)
       guard ordinary > 0,
-        queued.withHead(
-          range == nil ? ordinary : 0,
-          { start(0x18, $0, now, emit, reference: range?.prefix(ordinary)) })
+        start(0x18, head, now, emit, reference: range?.prefix(ordinary))
       else {
         outputEgressBackpressured = true
         return progressed

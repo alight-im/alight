@@ -195,6 +195,13 @@ for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-
 done
 swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
 
+# Release packaging validation: the independent check release automation runs
+# before a publication directory is served, the reproducible train package
+# archive format and the release metadata contract. Host artifact evidence
+# beside the composition builds above; its benchmark is the operation-level
+# performance signal of the validation pass.
+swift test --package-path "$root/packaging" --scratch-path "$out/host-packaging"
+
 # Conformance guest scripts boot one machine for every ISA this host's
 # emulators cover. Missing harness tools are machine-local absence, never a
 # failed kernel assertion.
@@ -244,6 +251,85 @@ run_guest_script "$root/conformance/check-memory-guest.sh"
 run_guest_script "$root/conformance/check-probes-guest.sh"
 run_guest_script "$root/conformance/check-power-guest.sh"
 run_guest_script "$root/conformance/check-syscalls-guest.sh"
+
+# The remaining pure-boot conformance guest plans of the same machine shape:
+# the Security cases (capability-only admission, CPU admission, speculation
+# CPU model and key isolation), the Trace cases (ring filtering, counter
+# ownership, per-CPU and user events, monotonicity and counter callchains),
+# the Network suite's packetdrill case driving the kernel's Embedded Swift
+# TCP transport segment for segment, the Loader and code-signing cases, and
+# the Storage suite's TRFS crash-consistency, encryption and I/O QoS cases.
+# Each boots the conformance guest on every ISA this host's emulators cover
+# and is scored by the same adapter and controller checkers as the gates
+# above.
+run_guest_script "$root/conformance/check-security-guest.sh"
+run_guest_script "$root/conformance/check-trace-guest.sh"
+run_guest_script "$root/conformance/check-network-guest.sh"
+run_guest_script "$root/conformance/check-loader-guest.sh"
+run_guest_script "$root/conformance/check-storage-suite-guest.sh"
+
+# The machine-clock preemption bound is its own diagnostic because it needs
+# QEMU's instruction-counting configuration, which the script itself sets
+# up; icount is machine-independent, so it gates wherever QEMU does.
+run_guest_script "$root/conformance/check-preemption-guest.sh"
+
+# The GPU guest plan: memory charging, the device-local aperture, fences,
+# address spaces, user-mode queues, presentation deadline, the KMetal driver
+# contract on the paravirtual GPU and the device interface, then the
+# doorbell-revocation case nested beneath the image on each ISA. Every
+# processor feature it needs (the hypervisor extension, SVM with nested
+# paging) is configured on the emulated machine itself, so nothing here is
+# machine-local beyond QEMU. The doorbell phases name all three ISAs
+# unconditionally, so the plan gates on the host covering every one.
+if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
+    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$root/conformance/check-gpu-guest.sh" )
+else
+    echo "gpu guest: not run on this host (not all three QEMU system emulators, timeout or nice are on PATH)" >&2
+fi
+
+# The Devices cases need an aarch64 machine whose SMMUv3 has the global
+# bypass register, which QEMU models from 8.0 on. Each script exits 2 when
+# the emulator is too old or absent, so the gate here is the host's QEMU
+# version: a host without one new enough reports the plans rather than
+# failing them, exactly as a missing emulator does.
+qemu_aarch64_major=
+if have qemu-system-aarch64; then
+    qemu_aarch64_major=$(qemu-system-aarch64 --version 2>/dev/null | sed -n 's/^QEMU emulator version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+fi
+case $qemu_aarch64_major in
+    ''|*[!0-9]*) qemu_aarch64_major=0 ;;
+esac
+if [ "$qemu_aarch64_major" -ge 8 ] && have timeout && have nice; then
+    run_script "$root/conformance/check-devices-guest.sh"
+    run_script "$root/conformance/check-device-restart-guest.sh"
+    run_script "$root/conformance/check-device-hotplug-guest.sh"
+else
+    echo "devices, device restart and device hot-plug guests: not run on this host (no qemu-system-aarch64 8.0 or later, timeout or nice)" >&2
+fi
+
+# The debug-dump guest writes a kernel memory dump through QEMU's NVMe,
+# virtio-blk and UFS controllers and the host verifies every dumped byte
+# against the disk images. QEMU models UFS from 8.2 on, so the plan runs on
+# the subset of this host's emulated ISAs whose QEMU has the device; a host
+# with none reports it rather than failing it.
+dump_archs=""
+for dump_arch in $guest_archs; do
+    case $dump_arch in
+        aarch64) dump_qemu=qemu-system-aarch64 ;;
+        x64) dump_qemu=qemu-system-x86_64 ;;
+        rv64) dump_qemu=qemu-system-riscv64 ;;
+        *) continue ;;
+    esac
+    if "$dump_qemu" -device help 2>&1 | grep -q '^name "ufs-lu"'; then
+        dump_archs="$dump_archs $dump_arch"
+    fi
+done
+dump_archs=${dump_archs# }
+if [ -n "$dump_archs" ] && have timeout && have nice; then
+    ( export TARWIN_GUEST_ARCHS="$dump_archs"; run_script "$root/conformance/check-dump-guest.sh" )
+else
+    echo "dump guest: not run on this host (no QEMU with a UFS device, timeout or nice)" >&2
+fi
 
 # Boot-chain integration: run the whole section 6 validation matrix on one
 # tree snapshot. Composition is host artifact evidence for every accepted
@@ -393,3 +479,9 @@ fi
 #   conformance/check-guest-entry.sh, whose full matrix additionally needs
 #   Bochs for the VMX/EPT diagnostic; the portable stage-two probes of each
 #   ISA are wired above instead.
+# - conformance/check-stop-guest.sh needs a working LLDB beside the Swift
+#   toolchain driving the debug image's stop-all stub; conformance's
+#   check-metal-guest.sh builds and runs the Metal presentation integration
+#   against a host Metal queue inside the monitor harness. Both are
+#   machine-local toolchains rather than portable gates, so they run where a
+#   developer sets them up rather than in every platform-tests invocation.
