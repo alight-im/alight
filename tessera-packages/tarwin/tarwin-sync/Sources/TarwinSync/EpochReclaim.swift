@@ -25,8 +25,11 @@ public struct EpochRetired {
 /// allocated.
 ///
 /// The gate is a plain spinlock held for constant work in `retire` and for at
-/// most `limit` link reads in `advance`. A composition that retires from
-/// interrupt context masks interrupts around both calls.
+/// most `limit` link reads in `advance`. A composition whose retirement or
+/// advancement can run both in interrupt context and below it uses
+/// `retireInterrupts` or `advanceInterrupts`: masking only around the outer
+/// call is easy to miss, and entering the gate unmasked lets an interrupt on
+/// the same CPU spin on a lock its interrupted victim already holds.
 @safe
 public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
   /// Readers enter this domain (`domain.withRead(slot:)`, with their CPU's
@@ -63,15 +66,12 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     @_semantics("tarwin.context.any") get { outstanding.load(ordering: .acquiring) }
   }
 
-  /// Queue storage that is already unreachable for new readers. The node must
-  /// stay valid and untouched by its owner until `advance` hands it back.
+  // Caller holds the gate. Put one privately owned node at the end of the
+  // batch accumulating for the next grace period.
   // Invariant: `node` is valid and exclusively the reclaimer's from here until
-  // `advance` hands it back (the caller's promise above), and every chain
-  // link is such a node; the chains change only under the gate.
+  // `advance` hands it back, and every chain link is such a node.
   @_semantics("tarwin.context.any")
-  public borrowing func retire(_ node: UnsafeMutablePointer<EpochRetired>) {
-    unsafe node.pointee.next = nil
-    gate.lock()
+  private borrowing func enqueueRetired(_ node: UnsafeMutablePointer<EpochRetired>) {
     if let tail = unsafe pendingTail.load(ordering: .relaxed) {
       unsafe tail.pointee.next = node
     } else {
@@ -79,7 +79,36 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     }
     unsafe pendingTail.store(node, ordering: .relaxed)
     outstanding.wrappingAdd(1, ordering: .relaxed)
+  }
+
+  /// Queue storage that is already unreachable for new readers. The node must
+  /// stay valid and untouched by its owner until `advance` hands it back.
+  /// Use `retireInterrupts` instead where an interrupt context on the same
+  /// CPU can retire from or advance this reclaimer.
+  // Invariant: `node` is valid and exclusively the reclaimer's from here until
+  // `advance` hands it back (the caller's promise above), and every chain
+  // link is such a node; the chains change only under the gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func retire(_ node: UnsafeMutablePointer<EpochRetired>) {
+    unsafe node.pointee.next = nil
+    gate.lock()
+    unsafe enqueueRetired(node)
     gate.unlock()
+  }
+
+  /// Interrupt-safe retirement. `mask` runs before the gate is taken and the
+  /// matching `restore` runs immediately after it is released; the queue
+  /// mutation itself is exactly `retire`'s constant-time intrusive append.
+  // Invariant: as `retire`.
+  @_semantics("tarwin.context.any")
+  public borrowing func retireInterrupts(
+    _ node: UnsafeMutablePointer<EpochRetired>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) {
+    unsafe node.pointee.next = nil
+    let ticket = gate.lockInterrupts(mask: mask)
+    unsafe enqueueRetired(node)
+    gate.unlockInterrupts(ticket, restore: restore)
   }
 
   // Caller holds the gate. Finish the batch in flight when its readers have
@@ -114,20 +143,14 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     graceTicket.store(next, ordering: .relaxed)
   }
 
-  /// Drive grace periods and hand back at most `limit` nodes whose readers
-  /// have all left, oldest first. `reclaim` runs outside the gate and owns the
-  /// node from then on. Returns the number handed back. Never blocks: call it
-  /// again (from a timer tick, an idle CPU or the next retirement) while
-  /// `outstandingCount` is nonzero.
+  // Caller holds the gate. Drive grace periods and cut at most `limit` ready
+  // nodes from the chain. The returned nodes remain linked and become private
+  // to the caller when the gate is released.
   // Invariant: Every chain link is a retired node the reclaimer still owns.
-  // The chain is cut under the gate; the `taken` nodes are then private to
-  // this call, and each link is read before its node is handed back.
   @_semantics("tarwin.context.any")
-  @discardableResult
-  public borrowing func advance(
-    limit: Int, reclaim: (UnsafeMutablePointer<EpochRetired>) -> Void
-  ) -> Int {
-    gate.lock()
+  private borrowing func cutReady(
+    limit: Int
+  ) -> (first: UnsafeMutablePointer<EpochRetired>?, taken: Int) {
     step()
     var taken = 0
     let first = unsafe readyHead.load(ordering: .relaxed)
@@ -139,14 +162,65 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
     unsafe readyHead.store(cursor, ordering: .relaxed)
     if unsafe cursor == nil { unsafe readyTail.store(nil, ordering: .relaxed) }
     outstanding.wrappingSubtract(UInt64(taken), ordering: .relaxed)
-    gate.unlock()
-    unsafe cursor = first
+    return unsafe (first, taken)
+  }
+
+  // Hand back a chain cut by `cutReady`; each link is read before its node is
+  // handed to `reclaim`, because that callback may free the node.
+  // Invariant: The `taken` nodes from `first` are private to this call.
+  @_semantics("tarwin.context.any")
+  private borrowing func handback(
+    _ first: UnsafeMutablePointer<EpochRetired>?, taken: Int,
+    reclaim: (UnsafeMutablePointer<EpochRetired>) -> Void
+  ) {
+    var cursor = unsafe first
     for _ in 0..<taken {
       let node = unsafe cursor!
-      // The callback may free the node; read its link first.
       unsafe cursor = node.pointee.next
       unsafe reclaim(node)
     }
+  }
+
+  /// Drive grace periods and hand back at most `limit` nodes whose readers
+  /// have all left, oldest first. `reclaim` runs outside the gate and owns the
+  /// node from then on. Returns the number handed back. Never blocks: call it
+  /// again (from a timer tick, an idle CPU or the next retirement) while
+  /// `outstandingCount` is nonzero. Use `advanceInterrupts` instead where an
+  /// interrupt context on the same CPU can retire from or advance this
+  /// reclaimer.
+  // Invariant: Every chain link is a retired node the reclaimer still owns.
+  // The chain is cut under the gate; the `taken` nodes are then private to
+  // this call, and each link is read before its node is handed back.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func advance(
+    limit: Int, reclaim: (UnsafeMutablePointer<EpochRetired>) -> Void
+  ) -> Int {
+    gate.lock()
+    let batch = unsafe cutReady(limit: limit)
+    let taken = unsafe batch.taken
+    gate.unlock()
+    unsafe handback(batch.first, taken: taken, reclaim: reclaim)
+    return taken
+  }
+
+  /// Interrupt-safe advancement. Interrupts are masked only for the bounded
+  /// critical section that drives the epoch state and cuts the ready chain;
+  /// the exact token is restored before any `reclaim` callback runs, so node
+  /// destruction and its downstream work never extend the masked section.
+  // Invariant: as `advance`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func advanceInterrupts(
+    limit: Int,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    reclaim: (UnsafeMutablePointer<EpochRetired>) -> Void
+  ) -> Int {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let batch = unsafe cutReady(limit: limit)
+    let taken = unsafe batch.taken
+    gate.unlockInterrupts(ticket, restore: restore)
+    unsafe handback(batch.first, taken: taken, reclaim: reclaim)
     return taken
   }
 }

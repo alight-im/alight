@@ -64,6 +64,10 @@ public struct ProcessImageResources<Machine: ImageDataMachine> {
   /// A provider that does not prove linkage leaves this nil; the catalog
   /// provider never does.
   public var validatedLink: LinkValidatedImage?
+  /// The image's shared page-index chaining values, immutable for as long as
+  /// these resources are pinned. They are what code page-in verification
+  /// reads; empty only for a provider that does not offer page-in.
+  public var pageNodes: UnsafeBufferPointer<BlakeCv>
   /// The provider's own name for these resources.
   public var token: UInt64
 
@@ -72,7 +76,9 @@ public struct ProcessImageResources<Machine: ImageDataMachine> {
     exports: ImageExportIndex?, importAddresses: UnsafeMutableBufferPointer<UInt64>,
     plan: UnsafeMutableBufferPointer<UInt8>, protection: ImageProtectionPlanBuffers,
     staging: UnsafeMutableRawBufferPointer, data: UnsafeMutablePointer<ImageProcessData>,
-    machine: Machine, validatedLink: LinkValidatedImage? = nil, token: UInt64
+    machine: Machine, validatedLink: LinkValidatedImage? = nil,
+    pageNodes: UnsafeBufferPointer<BlakeCv> = UnsafeBufferPointer(start: nil, count: 0),
+    token: UInt64
   ) {
     self.file = file
     self.code = code
@@ -85,6 +91,7 @@ public struct ProcessImageResources<Machine: ImageDataMachine> {
     self.data = data
     self.machine = machine
     self.validatedLink = validatedLink
+    self.pageNodes = pageNodes
     self.token = token
   }
 }
@@ -583,7 +590,9 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
 
   /// The code mapping of an installed image, for `populateImageCode` and
   /// for a code-page fault in it. `frame` is one page of scratch that is
-  /// the mapping's alone.
+  /// the mapping's alone. A caller that keeps the mapping also keeps the
+  /// machine state its page-in operations advance; `populateCode` below is
+  /// the installer's state-preserving form.
   public func mapping(of image: Int, frame: UnsafeMutableBufferPointer<UInt8>)
     -> ImageInstanceMapping<Machine>?
   {
@@ -591,6 +600,30 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     return ImageInstanceMapping(
       of: bound.instance, code: open.resources.code, objects: objects,
       storage: open.hold.storage, frame: frame, machine: open.resources.machine)
+  }
+
+  /// Populate the code of an installed image through its own catalog-held
+  /// page index. `frame` and `witnessScratch` are scratch of this call alone
+  /// (ordinarily per CPU): the frame is one page and the witness scratch is
+  /// sized as `NativeExecutableSegment.witnesses` requires for the image.
+  /// The machine state advanced by the reads, revocations or object
+  /// destruction of the population is written back to the image's resources.
+  /// Nil when `image` is not open and installed.
+  public mutating func populateCode(
+    of image: Int, frame: UnsafeMutableBufferPointer<UInt8>,
+    witnessScratch: UnsafeMutableRawBufferPointer, pageBudget: Int
+  ) -> ImageCodePopulation? {
+    guard var open = opened(image), let bound = open.bound else { return nil }
+    guard var mapping = ImageInstanceMapping(
+      of: bound.instance, code: open.resources.code, objects: objects,
+      storage: open.hold.storage, frame: frame, machine: open.resources.machine)
+    else { return nil }
+    let populated = protected.populateImageCode(
+      open.resources.code, image: bound.instance.image, nodes: open.resources.pageNodes,
+      witnessScratch: witnessScratch, pageBudget: pageBudget, memory: &mapping)
+    open.resources.machine = mapping.machine
+    slots[image].open = open
+    return populated
   }
 
   /// The executable segment of an open image, with its page index.

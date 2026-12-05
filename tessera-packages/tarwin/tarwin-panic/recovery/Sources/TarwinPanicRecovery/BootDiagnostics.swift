@@ -1,5 +1,6 @@
 import TarwinBoot
 import TarwinPanic
+import TarwinPanicRecord
 import TarwinTrace
 
 // Tarwin §30.3, "export diagnostics", for the recovery kernel itself: where
@@ -37,13 +38,16 @@ public struct NoDiagnosticBytes: DiagnosticBytes {
 
 /// The diagnostic artifacts of a device started by `tarboot`.
 ///
-/// The panic record is exported only when it is a committed record that
-/// validates (`panicSize`, §28.4), and then as exactly the record's bytes:
-/// a region that holds none, a torn one or one whose checksum fails is
-/// reported absent, and nothing outside the memory map's panic-record
-/// extent is read on the block's word. The record is validated once, when
-/// its size is first asked, which reads each of its bytes a bounded number
-/// of times; the map is searched once, when the source is made.
+/// The panic record is exported only when it is a committed record whose
+/// fixed format, CPU evidence and complete log and trace tail records all
+/// validate (`validatePanicEvidence`, the validation-only use of
+/// `readPanicEvidence`'s canonical reader, §28.4), and then as exactly the
+/// record's bytes: a region that holds none, a torn one, one whose checksum
+/// fails or one whose tails are not canonical evidence is reported absent, and
+/// nothing outside the memory map's panic-record extent is read on the
+/// block's word. The record is validated once, when its size is first asked,
+/// which reads each of its bytes a bounded number of times; the map is
+/// searched once, when the source is made.
 public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticBytes, Dump: DiagnosticBytes>:
   DiagnosticSource
 {
@@ -122,30 +126,36 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     var readable = true
     let base = recordAddress
     // A window of the region, so that validation costs one read of memory
-    // for every 64 bytes rather than one for each.
-    var window: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
-      (0, 0, 0, 0, 0, 0, 0, 0)
+    // for every 128 bytes rather than one for each. The width keeps small
+    // out-of-order header field reads inside one window while remaining a
+    // bounded fixed stack object.
+    var window: (
+      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     var windowStart = UInt64.max
     let capacity = recordCapacity
     // Invariant: memory reads and byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
     let size = withUnsafeMutableBytes(of: &window) { raw in
-      panicSize(capacity) { offset in
-        guard readable, offset < capacity else { return 0 }
-        let start = offset & ~63
-        if start != windowStart {
-          let count = Int(min(64, capacity - start))
-          guard
-            unsafe memory.read(
-              physical: base + start,
-              into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
-          else {
-            readable = false
-            return 0
+      validatePanicEvidence(
+        capacity,
+        byte: { offset in
+          guard readable, offset < capacity else { return 0 }
+          let start = offset & ~127
+          if start != windowStart {
+            let count = Int(min(128, capacity - start))
+            guard
+              unsafe memory.read(
+                physical: base + start,
+                into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
+            else {
+              readable = false
+              return 0
+            }
+            windowStart = start
           }
-          windowStart = start
-        }
-        return unsafe raw[Int(offset - start)]
-      }
+          return unsafe raw[Int(offset - start)]
+        })?.length ?? 0
     }
     let bytes = readable ? size : 0
     recordBytes = bytes

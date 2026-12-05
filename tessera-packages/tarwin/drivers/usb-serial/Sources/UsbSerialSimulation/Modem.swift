@@ -18,6 +18,9 @@ public final class SimulatedSerialAdapter: SimulatedUsbDevice {
     public var union = true
     /// Whether the data interface has a first setting without endpoints.
     public var idleSetting = false
+    /// Whether the configuration advertises remote wakeup: a suspended
+    /// adapter whose line speaks or whose modem lines change wakes the bus.
+    public var remoteWake = false
     /// The line coding the adapter powers up with.
     public var lineCoding: [UInt8] = [0x80, 0x25, 0, 0, 0, 0, 8]  // 9600 8N1
     public init() {}
@@ -79,7 +82,12 @@ public final class SimulatedSerialAdapter: SimulatedUsbDevice {
       SimulatedInterface(
         number: 1, alternate: options.idleSetting ? 1 : 0, classCode: 0x0a, subclass: 0,
         interfaceProtocol: 0, endpoints: pair, extra: []))
-    super.init(speed: .high, configurations: [SimulatedConfiguration(interfaces: interfaces)])
+    super.init(
+      speed: .high,
+      configurations: [
+        SimulatedConfiguration(
+          attributes: options.remoteWake ? 0xa0 : 0x80, interfaces: interfaces)
+      ])
     deviceClass = 2
   }
 
@@ -88,8 +96,12 @@ public final class SimulatedSerialAdapter: SimulatedUsbDevice {
 
   // MARK: What a test does to the adapter
 
-  /// Bytes arrive on the line.
-  public func receive(_ bytes: [UInt8]) { incoming += bytes }
+  /// Bytes arrive on the line; a suspended adapter armed for it wakes
+  /// the bus.
+  public func receive(_ bytes: [UInt8]) {
+    incoming += bytes
+    if !bytes.isEmpty { signalWake() }
+  }
   /// Bytes waiting for the host to take.
   public var bytesWaiting: Int { incoming.count - incomingHead }
 
@@ -105,6 +117,9 @@ public final class SimulatedSerialAdapter: SimulatedUsbDevice {
       at = end
     }
     if whole.count % packet == 0 { notifications.append([]) }
+    // A ring indicator or a carrier coming up on a suspended line is a
+    // wakeup, as a modem's is.
+    signalWake()
   }
 
   /// Any notification, as the adapter would send it in one packet.

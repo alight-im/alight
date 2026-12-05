@@ -36,8 +36,7 @@ func panicDiagnosticAtHeader(_ get: (UInt64) -> UInt8) -> TarwinDiagnostic? {
 /// Return the cause of a complete committed panic record, or nil when any
 /// committed-header, checksum, cause or TLV structure is invalid.
 public func panicRecordCause(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> TarwinDiagnostic? {
-  if panicSize(capacity, get) == 0 { return nil }
-  return panicDiagnosticAtHeader(get)
+  validatePanicRecord(capacity, get)?.cause
 }
 func panicLittleEndian32(_ get: (UInt64) -> UInt8, _ at: UInt64) -> UInt64 {
   var value: UInt64 = 0
@@ -141,17 +140,30 @@ public struct PanicWriter {
   }
 }
 
+/// The fixed-format proof of a committed panic record, produced by one
+/// validation pass. `tails` is where the record's log and trace tail payloads
+/// are; their canonical contents are validated separately by the evidence
+/// reader.
+public struct PanicRecordValidation: Sendable {
+  public let length: UInt64
+  public let cpuCount: UInt64
+  public let cause: TarwinDiagnostic
+  public let tails: PanicRecordTails
+}
+
 /// Validate a committed panic record. Bytes 2...3 of the fixed header carry
 /// the little-endian CPU-slot count bound by the writer. Section 28.4
 /// requires registers and a backtrace for every CPU, so a dense pair sequence
 /// that stops before that count (or continues past it) is invalid even when
 /// its checksum is internally consistent.
-public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
+public func validatePanicRecord(
+  _ capacity: UInt64, _ get: (UInt64) -> UInt8
+) -> PanicRecordValidation? {
   if capacity < PanicLayout.header || get(0) != PanicLayout.committed || get(1) != 1 {
-    return 0
+    return nil
   }
   let cpuCount = UInt64(get(2)) | (UInt64(get(3)) << 8)
-  if cpuCount == 0 || cpuCount > 4096 { return 0 }
+  if cpuCount == 0 || cpuCount > 4096 { return nil }
   var length: UInt64 = 0
   var expected: UInt64 = 0
   var i: UInt64 = 0
@@ -161,17 +173,18 @@ public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
     i += 1
   }
   if length < PanicLayout.header + PanicLayout.causeRecordBytes || length > capacity
-    || length > PanicLayout.maxBytes || panicDiagnosticAtHeader(get) == nil
+    || length > PanicLayout.maxBytes
   {
-    return 0
+    return nil
   }
+  guard let cause = panicDiagnosticAtHeader(get) else { return nil }
   var crc = crcByte(crcByte(0xffff_ffff, get(2)), get(3))
   i = PanicLayout.header
   while i < length {
     crc = crcByte(crc, get(i))
     i += 1
   }
-  if UInt64(crc ^ 0xffff_ffff) != expected { return 0 }
+  if UInt64(crc ^ 0xffff_ffff) != expected { return nil }
   i = PanicLayout.header + PanicLayout.causeRecordBytes
 
   // After the cause, the canonical capture order is repeating per-CPU pairs
@@ -186,45 +199,58 @@ public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
     let kind = get(i)
     if kind == 3 { break }
     if expectBacktrace {
-      if kind != 2 { return 0 }
+      if kind != 2 { return nil }
     } else if kind != 1 || nextCPU >= 4096 {
-      return 0
+      return nil
     }
-    guard let payloadLength = panicTLVLength(length, at: i, get) else { return 0 }
+    guard let payloadLength = panicTLVLength(length, at: i, get) else { return nil }
     let payload = i + 5
     if kind == 1 {
-      if payloadLength <= 4 || panicLittleEndian32(get, payload) != nextCPU { return 0 }
+      if payloadLength <= 4 || panicLittleEndian32(get, payload) != nextCPU { return nil }
       // PN-006's payload is one status byte followed by architecture
       // registers. A captured CPU has registers; the offline and
       // unresponsive markers are the whole evidence for that CPU and carry
       // no fake register bytes.
       let status = get(payload + 4)
       if status == PanicLayout.offlineStatus || status == PanicLayout.unresponsiveStatus {
-        if payloadLength != 5 { return 0 }
+        if payloadLength != 5 { return nil }
       } else if status >= PanicLayout.capturedStopSourceLowest
         && status <= PanicLayout.capturedStopSourceHighest
       {
-        if payloadLength == 5 { return 0 }
+        if payloadLength == 5 { return nil }
       } else {
-        return 0
+        return nil
       }
       expectBacktrace = true
     } else {
       if payloadLength < 4 || (payloadLength - 4) % 8 != 0
         || panicLittleEndian32(get, payload) != nextCPU
       {
-        return 0
+        return nil
       }
       expectBacktrace = false
       nextCPU += 1
     }
     i = payload + payloadLength
   }
-  if expectBacktrace || nextCPU != cpuCount || i >= length || get(i) != 3 { return 0 }
-  guard let logLength = panicTLVLength(length, at: i, get) else { return 0 }
+  if expectBacktrace || nextCPU != cpuCount || i >= length || get(i) != 3 { return nil }
+  guard let logLength = panicTLVLength(length, at: i, get) else { return nil }
+  let logOffset = i + 5
   i += 5 + logLength
-  if i >= length || get(i) != 4 { return 0 }
-  guard let traceLength = panicTLVLength(length, at: i, get) else { return 0 }
+  if i >= length || get(i) != 4 { return nil }
+  guard let traceLength = panicTLVLength(length, at: i, get) else { return nil }
+  let traceOffset = i + 5
   i += 5 + traceLength
-  return i == length ? length : 0
+  guard i == length else { return nil }
+  return PanicRecordValidation(
+    length: length, cpuCount: cpuCount, cause: cause,
+    tails: PanicRecordTails(
+      logOffset: logOffset, logBytes: logLength,
+      traceOffset: traceOffset, traceBytes: traceLength))
+}
+
+/// Validate a committed panic record and return its length, or zero when it
+/// is invalid.
+public func panicSize(_ capacity: UInt64, _ get: (UInt64) -> UInt8) -> UInt64 {
+  validatePanicRecord(capacity, get)?.length ?? 0
 }

@@ -75,8 +75,9 @@ public final class UsbSerialDriver {
   /// vendor's driver (a modem's, say) outranks, and the bridge chips it
   /// knows by vendor and product: the interface's node for a chip whose
   /// requests go to the interface, the device's for the others (the
-  /// driver declines such a chip's interface nodes). It declares no wake
-  /// event: nothing here arms the function's remote wakeup.
+  /// driver declines such a chip's interface nodes). The serial wake
+  /// event is the function resuming itself: a suspended adapter whose
+  /// line speaks, or whose modem lines change, is a wake source.
   public static let manifestEntry = DriverManifestEntry(
     name: "UsbSerial", executable: "UsbSerial.Main",
     matchDictionaries: [
@@ -95,7 +96,7 @@ public final class UsbSerialDriver {
         return MatchDictionary(forms: forms, score: 400)!
       },
     familiesOffered: [SerialFamily.familyName], familiesUsed: [UsbDeviceFamily.familyName],
-    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
+    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["serial"]))
 
   public let function: UsbSerialFunction
   public let configuration: UsbSerialConfiguration
@@ -368,6 +369,14 @@ public final class UsbSerialDriver {
   private func handle(_ completion: UsbRingCompletion, _ result: inout UsbSerialService) {
     if completion.operation == UsbRingOperation.wokeUp.rawValue, completion.tag == 0 {
       result.events.append(.wokeUp)
+      // The USB core has already brought the device back: the transfers
+      // suspend took off the bus belong there again at once. Completions
+      // arrive ahead of it, so every cancellation the suspend caused has
+      // been accounted for when this event arrives.
+      if state == .suspended {
+        state = .running
+        submitIdle()
+      }
       return
     }
     if completion.status == .deviceRemoved { return fail(.deviceRemoved, &result) }

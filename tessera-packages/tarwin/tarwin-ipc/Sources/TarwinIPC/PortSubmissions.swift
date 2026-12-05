@@ -190,6 +190,20 @@ public struct ChannelCallParameters {
     unsafe words[7] = responseHandleCapacity
     return true
   }
+
+  /// Word-aligned handle arrays and kernel-indexable response capacities.
+  /// The kernel reads and writes handle arrays as u64 words, so a nonempty
+  /// array's address must be eight-aligned; an empty array performs no
+  /// access, so its address is never examined. Response capacities index
+  /// kernel storage as Int. This is one Channel.call's operand rule whether
+  /// the operands arrived in system-call registers or in a ring parameter
+  /// block (section 10.5 rule 2 carries the same system call).
+  public var operandsAreIndexable: Bool {
+    responseByteCapacity <= UInt64(Int.max)
+      && responseHandleCapacity <= UInt64(Int.max)
+      && (requestHandleCount == 0 || requestHandlesAddress & 7 == 0)
+      && (responseHandleCapacity == 0 || responseHandlesAddress & 7 == 0)
+  }
 }
 
 public enum PortSubmissionPayload {

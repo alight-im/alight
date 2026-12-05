@@ -95,6 +95,7 @@ public struct SplitBlockingChannelCalls<C: BlockingChannelCallCaller> {
         requestHandlesAddress: words[3], requestHandleCount: words[4],
         responseAddress: words[5], responseByteCapacity: words[6],
         responseHandlesAddress: words[7], responseHandleCapacity: words[8]),
+      parameters.operandsAreIndexable,
       unsafe userBufferInRange(words[1], words[2], range.lowerBound, range.upperBound),
       unsafe userBufferInRange(words[3], words[4] &* 8, range.lowerBound, range.upperBound),
       unsafe userBufferInRange(words[5], words[6], range.lowerBound, range.upperBound),

@@ -393,7 +393,13 @@ func installerProbe(_ rawInput: UnsafeMutableRawPointer) -> Int {
   case .opened(let image, _):
     let imports = UnsafeBufferPointer(
       start: UnsafePointer<UInt64>(bitPattern: 0x26000), count: 0)
-    if installer.install(image, imports: imports) != nil { completed += 1 }
+    if installer.install(image, imports: imports) != nil {
+      completed += 1
+      let witnesses = probeRawBuffer(0x3a000, count: 16 * 54 * 32)
+      if installer.populateCode(of: image, frame: frame, witnessScratch: witnesses, pageBudget: 1)
+        != nil
+      { completed += 1 }
+    }
     installer.remove(image)
     installer.close(image)
     completed += 1

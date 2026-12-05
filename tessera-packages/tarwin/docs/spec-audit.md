@@ -1,4 +1,94 @@
 # Tarwin specification audit
+Round 124, first increment, at 16555: fold the Tarwin-affecting landed
+changes of 16523 to 16555. They are 16523 (process termination naming all
+six section 11.5 death claimants — last-thread exit, process exit,
+manage-authorized kill, unhandled crash, job kill and jetsam — through one
+once-only finish edge with no priority order, the first accepted cause
+owning the termination effects, recorded centrally as TA-006; section 11),
+16524 (aligned memory reservation placement hardened in the Memory call
+surface; section 13), 16525 (tarboot validating complete boot-set
+construction in `BootSetArchive` before a set is consumed; section 6),
+16526 (block terminal operation draining: terminal port work keeps its
+slot identity through DMA retirement and reservation release in the fixed
+slab index; section 20), 16529 (the kernel image linker carrying a
+non-loaded input `.tirinit` as signed initializer metadata only after the
+complete v1 table validates in canonical priority order with zero reserved
+fields, a nonzero type tag and an exact typed architecture entry per
+record; section 7), 16531 (nested hypervisor access-state faulted exactly
+in the aarch64 and rv64 walkers rather than approximated; sections 23 and
+24), 16532 (the NVMe driver giving each block ring pair its own I/O queue
+pair: wire queue q maps to NVMe queue identifier q+1 with pages supplied
+per pair, at most 64 pairs, the Number of Queues feature requesting
+exactly the supplied count with a lesser grant created and exposed but
+never more than requested, per-pair completion-before-submission creation
+in identifier order and per-pair PRP list pools, a single-queue
+composition byte-identical to before; section 20), 16533 (hid-sensors
+gaining the wearable sensor kinds in its family, hub, layout and usage
+tables with simulation fixture coverage; section 19), 16534 (TCP flight
+and emission-scratch storage converted to fixed slabs, recorded centrally
+as NET-108 and NET-109; section 21), 16536 (`platform-tests.sh` gaining
+the hosted user-mode and macOS integration tiers: the production hosted
+machine, pager, loader, syscall gate, scheduler, clock, security, counter,
+block, network and file-system packages tested against the real host
+kernel, and the Metal-backed display, GPU, HID, audio and power driver
+packages against this Mac's real IOKit and Metal services, expressly as
+host integration evidence rather than evidence of the production drivers
+inside a booted Tarwin; section 34), 16537 (the hosted Metal integration
+check gaining failure-recovery evidence beside the render/blit executor
+runs; sections 22 and 34), 16538 (TRFS file range allocation made atomic;
+section 20), 16539 (frames erased exactly when they become object backing
+rather than zeroing all RAM at pool construction and again on every
+release, and the access-aging pass following a scan chain of live and
+dying address spaces so an epoch never visits free or retired table
+capacity; sections 13 and 14), 16541 (the x64 user-fault probe proving
+ring-3 fault frames and resumed user state on the real exception path;
+sections 10, 11 and 34), 16543 (`tarwin-train-publish` publishing trains
+directly onto existing raw FAT volume media through
+`makeFatTrainPublishSink` over exact positional byte ranges, never
+truncating, formatting or partitioning the medium, recorded centrally as
+UP-068; section 29), 16544 (the aarch64 lazy-SME first-use probe proving
+admission and state through the real exception entry; sections 12 and
+34), 16545 (the tvmm virtio-net device model implementing exact receive
+offload: a packet larger than one segment accepted only in the exact
+Ethernet/IPv4/TCP shape of virtio 1.3 section 5.1.6.4, every other large
+packet malformed input rather than a packet to interpret; section 21),
+16547 (the kernel thermal pressure fan-out composed in
+`KernelThermalSpace`: every stored evaluation publishing its visible band
+to the caller-pinned broadcaster after machine enforcement while the
+thermal lock is held, delivery drained where channel writes are allowed,
+recorded centrally as PW-134; section 26), 16548 (TRFS preserving full
+allocation ranges in file data and snapshot volumes; section 20), 16550
+(strict memory-safety compliance in the scheduler's CPU accounting
+directory and energy performance states; section 12) and 16555 (bounded
+translation revocation in depth: at most 32 exact target records copied
+into fixed inline storage before any invalidation mutates the reverse
+index, repeated batches draining large sharing fan-out without rescanning
+completed consumers or making one revocation quantum proportional to all
+backing history; section 13). Sequences 16527, 16528, 16530, 16535, 16540,
+16542 and 16553 are KiOS or repository-map work with no Tarwin
+implementation change in their landed paths. Sequences 16546 and 16549
+are repository mirror/CI metadata. Sequences from 16556 remain unaudited.
+Run here: nothing; every fold is read-only source evidence. No status
+word changed. No specification text changed; the implementation-decision
+repair is recorded below.
+
+Decision-log integrity repaired in this increment: TA-006 and UP-068 are
+copied verbatim from their package rows; UP-068 makes the package file's
+standing claim that the same rows are in this log true again. PW-134 is
+copied with its rejected-alternative text folded into the reason column
+because the package row carries a fourth cell under a three-column
+header. NET-108 and NET-109, cited as decisions by
+`tarwin-net/Sources/TarwinNet/TcpConnection.swift` but never before
+written into this log, are composed here from the tarwin-net README and
+WORKER narratives they summarize. The tarwin-time TS numbering collision
+recorded in round 122 and distinct colliding identifiers AR-045, RC-014,
+SY-001 and SY-028 still require implementer renumbering. EX-124 through
+EX-195 and EX-201 through EX-210 remain cited as decisions across
+tarwin-syscall, tarwin-object, tarwin-gpu and libtessera sources while
+absent from this log; the package rows exist in
+`tarwin-syscall/decisions.md` and their fold is the next increment's
+work.
+
 Round 123, first increment, at 16522: fold the Tarwin-affecting landed
 changes of 16464 to 16522. They are 16464 (the USB printer driver treating
 remote wake as immediate resumption: control, endpoint-recovery and transfer

@@ -24,16 +24,27 @@
 ///   only for unacknowledged flights.
 /// - `scratchBytes` is one maximum-size emission: link MTU plus headers
 ///   plus the largest TCP option space.
+/// - `mappings` caps the multipath bound-mapping ring: one record per
+///   first-transmission flight record at most, so the flight cap bounds
+///   it, and a session scheduler that cannot assign a chunk holds it —
+///   backpressure, never failure.
+/// - the subflow event queues cap each kind at what several undrained
+///   input passes can produce; composition drains them after every pass,
+///   so a full queue means the session has stopped reading a subflow it
+///   must treat as failed.
 ///
 /// The slab is two buffers, words and bytes, because the ring forms take
 /// their storage that way; nothing here requires them to be adjacent.
 public struct TcpConnectionLayout: Equatable, Sendable {
   /// Ranges of the words buffer, in order: output ring words, flight ring
-  /// words, reference-hold words, receive run words.
+  /// words, reference-hold words, receive run words, multipath mapping
+  /// ring words, subflow event queue words.
   public let outputWords: Range<Int>
   public let flightWords: Range<Int>
   public let holdWords: Range<Int>
   public let runWords: Range<Int>
+  public let mappingWords: Range<Int>
+  public let eventWords: Range<Int>
   /// Ranges of the bytes buffer, in order: receive ring, output ring,
   /// flight ring, emission scratch.
   public let receiveBytesRange: Range<Int>
@@ -65,6 +76,23 @@ public struct TcpConnectionLayout: Equatable, Sendable {
   /// Out-of-order run words of one receive ring (TcpReassembly.gapLimit
   /// admits at most 32; 16 is the hosted form's long-standing size).
   public static var gapWords: Int { 16 }
+  /// Multipath bound-mapping records one subflow carries. First
+  /// transmissions bind at most one mapping per flight record and
+  /// acknowledgments free mappings with the flights they rode, so the
+  /// flight cap bounds live mappings; a session scheduler assigning ahead
+  /// of emission simply holds the chunks that do not fit.
+  public static var mappingRecords: Int { 128 }
+  /// Subflow event records one connection carries, per kind. One input
+  /// pass appends at most one reset, one acknowledgment fact, one Data
+  /// ACK, the handful of mappings one segment's payload chunks into and
+  /// the control options one segment's option space can carry; these
+  /// capacities hold several undrained passes, and composition drains
+  /// after every pass.
+  public static var mpEventCapacity: MpSubflowEventCapacity {
+    MpSubflowEventCapacity(
+      inbound: 16, control: 16, resets: 4, acknowledgments: 16, dataAcks: 16,
+      checksumFailures: 8)
+  }
 
   /// Compute the slab layout for one connection, or nil when a parameter
   /// is outside what the ring forms admit. `scratchBytes` is the
@@ -84,7 +112,9 @@ public struct TcpConnectionLayout: Equatable, Sendable {
       receiveGaps >= 1, receiveGaps <= TcpReassembly.gapLimit,
       let outputWordCount = TcpOutputRing.storageWords(references: references),
       let flightWordCount = TcpFlightRing.storageWords(flights: flights),
-      let holdWordCount = TcpReferenceHolds.storageWords(holds: holds)
+      let holdWordCount = TcpReferenceHolds.storageWords(holds: holds),
+      let mappingWordCount = MpMappingRing.storageWords(mappings: TcpConnectionLayout.mappingRecords),
+      let eventWordCount = MpSubflowEvents.storageWords(TcpConnectionLayout.mpEventCapacity)
     else { return nil }
     self.receiveBytes = receiveBytes
     self.sendBudget = sendBudget
@@ -102,6 +132,10 @@ public struct TcpConnectionLayout: Equatable, Sendable {
     wordAt += holdWordCount
     runWords = wordAt..<(wordAt + receiveGaps)
     wordAt += receiveGaps
+    mappingWords = wordAt..<(wordAt + mappingWordCount)
+    wordAt += mappingWordCount
+    eventWords = wordAt..<(wordAt + eventWordCount)
+    wordAt += eventWordCount
 
     var byteAt = 0
     receiveBytesRange = byteAt..<(byteAt + receiveBytes)
@@ -114,7 +148,7 @@ public struct TcpConnectionLayout: Equatable, Sendable {
   }
 
   /// Words the slab's words buffer must hold.
-  public var wordCount: Int { runWords.upperBound }
+  public var wordCount: Int { eventWords.upperBound }
   /// Bytes the slab's bytes buffer must hold.
   public var byteCount: Int { scratchRange.upperBound }
   /// The slab's memory footprint, for owner accounting.

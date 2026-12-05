@@ -484,6 +484,58 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testRemoteWakePutsTheLineBackOnTheBus() throws {
+    var options = SimulatedSerialAdapter.Options()
+    options.remoteWake = true
+    let rig = try Rig(options)
+    XCTAssertNotNil(try rig.start())
+    // The idle transfers are on the bus before the function is suspended.
+    XCTAssertTrue(try rig.run { rig.session.outstanding > 0 })
+    rig.collect(rig.driver.suspend())
+    XCTAssertTrue(try rig.run { rig.session.outstanding == 0 })
+    // Every cancellation the suspend caused is accounted for.
+    XCTAssertTrue(try rig.run(turns: 20) { rig.session.outstanding == 0 })
+    XCTAssertTrue(try rig.controller.suspend(slot: rig.info.slot, remoteWakeup: true).get())
+    XCTAssertTrue(rig.adapter.suspended && rig.adapter.remoteWakeArmed)
+
+    // Bytes and the line request behind them wait while the adapter
+    // sleeps. Bytes arriving on the line wake it: its own resume, not a
+    // later host resume, puts the endpoints back and carries them.
+    rig.client.send([4, 5, 6])
+    XCTAssertTrue(rig.client.request(.setControlLines(.dataTerminalReady, tag: 7)))
+    for _ in 0..<20 { try rig.turn() }
+    XCTAssertEqual(rig.adapter.sent, [])
+    XCTAssertNil(rig.client.replies[7])
+    rig.adapter.receive([9])
+    XCTAssertTrue(
+      try rig.run {
+        rig.events.contains(.wokeUp) && rig.driver.state == .running
+          && rig.adapter.sent == [4, 5, 6] && rig.client.replies[7] != nil
+      })
+    XCTAssertFalse(rig.adapter.remoteWakeArmed)
+    XCTAssertEqual(rig.client.replies[7], .done)
+    XCTAssertTrue(try rig.run { rig.client.received == [9] })
+    XCTAssertEqual(rig.driver.counters.bytesLost, 0)
+    rig.assertClean()
+  }
+
+  func testAnUnarmedAdapterDoesNotWakeTheBus() throws {
+    var options = SimulatedSerialAdapter.Options()
+    options.remoteWake = true
+    let rig = try Rig(options)
+    XCTAssertNotNil(try rig.start())
+    XCTAssertTrue(try rig.run { rig.session.outstanding > 0 })
+    rig.collect(rig.driver.suspend())
+    XCTAssertTrue(try rig.run { rig.session.outstanding == 0 })
+    // Suspended without arming, line noise stays the device's own.
+    XCTAssertFalse(try rig.controller.suspend(slot: rig.info.slot, remoteWakeup: false).get())
+    XCTAssertTrue(rig.adapter.suspended && !rig.adapter.remoteWakeArmed)
+    rig.adapter.receive([9])
+    for _ in 0..<20 { try rig.turn() }
+    XCTAssertFalse(rig.events.contains(.wokeUp))
+    XCTAssertEqual(rig.driver.state, .suspended)
+  }
+
   // MARK: Trouble
 
   func testAHaltedEndpointIsRecovered() throws {

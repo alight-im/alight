@@ -519,13 +519,24 @@ memory fixed at connection creation, sized from the path to the largest
 emission request the sending path can make — maximum IP/TCP header plus the
 largest of path MSS, conservative Fast Open SYN payload and segmentation
 superframe payload. It never grows, so the hosted `TcpSegmentScratch`
-array form is retired rather than merely capped, NET-109).
+array form is retired rather than merely capped, NET-109). Its multipath
+planes are the sixth and seventh (`MpMappingSlab`: the subflow's bound
+mappings over words fixed at creation at the layout's `mappingRecords`,
+128 — one per first-transmission flight record, since acknowledgments
+free mappings with the flights they rode. First transmissions probe the
+ring before committing sequence space, so a full ring is the same
+transport backpressure a full flight ring is, and a session scheduler
+that cannot assign a chunk holds it; and `MpSubflowEventSlab`: the
+subflow's reports for its session over words fixed at creation at the
+layout's `mpEventCapacity`, sized to several undrained input passes.
+Composition drains after every pass, so a full ring means the session
+has stopped reading a subflow it must treat as failed, and the refused
+fact is dropped, NET-110).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (its state
-machine; the mappings it has bound and the events it reports to its MPTCP
-session are converted structures it reaches through growing wrappers; it
+machine; it
 writes each segment, options and all, through the
 converted writers (NET-068), and its sending path takes payload and hands
 segments on as views, reading the rings in place (NET-069), and it takes

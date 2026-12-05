@@ -134,6 +134,60 @@ final class EpochReclaimTests: XCTestCase {
     for p in nodes { p.deallocate() }
   }
 
+  /// Interrupt-safe retirement composes the caller's architecture token with
+  /// the same intrusive FIFO retirement rather than inventing a second queue.
+  func testInterruptRetireMasksBeforeGateAndRestoresExactToken() {
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    let retired = node()
+    var events: [String] = []
+    reclaimer.retireInterrupts(
+      retired,
+      mask: {
+        events.append("mask")
+        return 91
+      },
+      restore: { events.append("restore:\($0)") })
+    XCTAssertEqual(events, ["mask", "restore:91"])
+    XCTAssertEqual(reclaimer.outstandingCount, 1)
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    for _ in 0..<4 {
+      if reclaimer.outstandingCount == 0 { break }
+      _ = reclaimer.advance(limit: 1) { returned.append($0) }
+    }
+    XCTAssertEqual(returned, [retired])
+    XCTAssertEqual(reclaimer.outstandingCount, 0)
+    retired.deallocate()
+  }
+
+  /// The interrupt form holds the mask only across the gate critical section.
+  /// Reclaim callbacks own memory destruction and must run after the exact
+  /// interrupt state is restored, even though the chain was cut while masked.
+  func testInterruptAdvanceRestoresBeforeReclaimCallbacks() {
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    let retired = node()
+    reclaimer.retire(retired)
+    var events: [String] = []
+    var drained = 0
+    for _ in 0..<2 {
+      drained += reclaimer.advanceInterrupts(
+        limit: 1,
+        mask: {
+          events.append("mask")
+          return 33
+        },
+        restore: { events.append("restore:\($0)") }
+      ) { node in
+        XCTAssertEqual(node, retired)
+        events.append("reclaim")
+      }
+    }
+    XCTAssertEqual(drained, 1)
+    XCTAssertEqual(events, ["mask", "restore:33", "mask", "restore:33", "reclaim"])
+    retired.deallocate()
+  }
+
   /// Handles close and their objects are retired while readers keep resolving
   /// the same names (Tarwin §9.3.4). A reader that loaded an object inside its
   /// epoch must never find it handed back before it leaves, and a successful

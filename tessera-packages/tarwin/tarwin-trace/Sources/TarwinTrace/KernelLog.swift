@@ -229,15 +229,15 @@ public func parseKernelLogRecord(_ get: (UInt64) -> UInt8) -> KernelLogEntry? {
     if get(index) != 0 { return nil }
     index += 1
   }
-  index = 16
-  while index < 32 {
-    if get(index) != 0 { return nil }
-    index += 1
-  }
   var monotonic: UInt64 = 0
   index = 0
   while index < 8 {
     monotonic |= UInt64(get(8 + index)) << (index * 8)
+    index += 1
+  }
+  index = 16
+  while index < 32 {
+    if get(index) != 0 { return nil }
     index += 1
   }
   var entry = KernelLogEntry(

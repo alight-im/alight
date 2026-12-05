@@ -44,7 +44,13 @@ record what the specifications leave open.
   has reached the device; one the device never answers is answered
   `failed` when the USB host's time limit takes it back, and the port goes
   on. `suspend` takes the transfers off the bus and
-  `resume` puts them back, bytes that were under way first.
+  `resume` puts them back, bytes that were under way first. A function
+  whose configuration advertises remote wakeup is a wake source: bytes
+  arriving on the line, or a modem line changing, resume a suspended
+  device, and the driver's own restart of its transfers follows the
+  device's wake rather than a later host resume. The driver declares the
+  serial wake event, and the node is wake-capable when the function
+  advertises it.
 - `UsbSerialNodeDriver` is the DeviceKit driver of the function's node
   (the communication interface of an ACM function, the interface of a
   CP210x port, the device of an FTDI or CH34x chip, whose requests go to
@@ -75,8 +81,6 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
-- Remote wake on ring indicate or received bytes: the function is suspended
-  with no wake armed.
 - The PL2303TA (whose descriptor is the GT's and is told from it only by
   a control probe), the multi-port PL256x family, FTDI's multi-port chips
   (FT2232, FT4232) and the FT8U232AM, bridges sold under another vendor

@@ -28,7 +28,10 @@ final class TcpConnectionLayoutTests: XCTestCase {
     guard let layout = TcpConnectionLayout(
       sendBudget: 1 << 20, receiveBytes: 65536, scratchBytes: 9000)
     else { return XCTFail("layout refused ordinary parameters") }
-    let words = [layout.outputWords, layout.flightWords, layout.holdWords, layout.runWords]
+    let words = [
+      layout.outputWords, layout.flightWords, layout.holdWords, layout.runWords,
+      layout.mappingWords, layout.eventWords,
+    ]
     for pair in zip(words, words.dropFirst()) {
       XCTAssertEqual(pair.0.upperBound, pair.1.lowerBound)
     }
@@ -84,6 +87,18 @@ final class TcpConnectionLayoutTests: XCTestCase {
     let holds = TcpReferenceHolds(
       formatting: TcpConnectionLayout.slice(words, layout.holdWords), holds: layout.holds)
     XCTAssertNotNil(holds)
+
+    let mappings = MpMappingRing(
+      formatting: TcpConnectionLayout.slice(words, layout.mappingWords),
+      mappings: TcpConnectionLayout.mappingRecords)
+    XCTAssertNotNil(mappings)
+    XCTAssertEqual(mappings?.capacity, TcpConnectionLayout.mappingRecords)
+
+    let events = MpSubflowEvents(
+      formatting: TcpConnectionLayout.slice(words, layout.eventWords),
+      TcpConnectionLayout.mpEventCapacity)
+    XCTAssertNotNil(events)
+    XCTAssertEqual(events?.capacity, TcpConnectionLayout.mpEventCapacity)
 
     // The receive form keeps its state inline and takes ring and runs per
     // call; the layout only owes the storage, which must be at least what

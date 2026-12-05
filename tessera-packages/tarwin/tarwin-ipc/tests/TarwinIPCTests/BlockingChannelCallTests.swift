@@ -708,6 +708,41 @@ final class BlockingChannelCallTests: XCTestCase {
     XCTAssertEqual(kernel.ended, 0)
   }
 
+  /// The blocking form refuses the same malformed operands the asynchronous
+  /// form and the ring parameter block refuse: a nonempty handle array the
+  /// kernel cannot index as words. Nothing is captured, sent or recorded.
+  func testMisalignedHandleArraysSendNothing() {
+    let kernel = Kernel()
+    kernel.runClient()
+    let request = wireRequestMessage(59)
+    let requestBase = UInt64(UInt(bitPattern: request.bytes.baseAddress))
+    let responseBase = UInt64(UInt(bitPattern: kernel.response.baseAddress))
+    let namesBase = UInt64(UInt(bitPattern: kernel.responseNames.baseAddress))
+    var provider = BlockingChannelCalls(context: kernel)
+
+    let misalignedRequest: [UInt64] = [
+      7, requestBase, UInt64(request.bytes.count), namesBase + 4, 1,
+      responseBase, 1024, namesBase, 4, .max, 0, 0,
+    ]
+    let first = misalignedRequest.withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.channelCall, words: $0)
+    }
+    let misalignedResponse: [UInt64] = [
+      7, requestBase, UInt64(request.bytes.count), 0, 0,
+      responseBase, 1024, namesBase + 4, 1, .max, 0, 0,
+    ]
+    let second = misalignedResponse.withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.channelCall, words: $0)
+    }
+
+    XCTAssertEqual(first.code, 1)
+    XCTAssertEqual(second.code, 1)
+    XCTAssertFalse(kernel.touchedMemory)
+    XCTAssertNil(kernel.pair.peek(at: .b))
+    XCTAssertEqual(kernel.queued.count, 0)
+    XCTAssertEqual(kernel.ended, 0)
+  }
+
   func testSecondCallWithALiveTransactionIsRefusedAndTheFirstStillCompletes() {
     let kernel = Kernel()
     kernel.runClient()

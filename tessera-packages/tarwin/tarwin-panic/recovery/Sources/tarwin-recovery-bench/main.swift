@@ -487,17 +487,63 @@ func runRecoverBoth() {
 
 // MARK: The previous kernel's panic record (BootDiagnosticSource)
 
-/// A stopped machine whose kernel log tail is `logBytes` long.
+/// A stopped machine whose kernel log tail is `logBytes` long. Both tails
+/// are canonical end-aligned records: the benchmark measures evidence
+/// validation and export, not accidental malformed-byte rejection.
 struct BenchStopped: PanicSnapshots {
   var cpuCount: UInt32 = 8
   var logBytes: UInt64
-  var traceBytes: UInt64 = 4096
+  var traceBytes: UInt64 = 4032
+  private let logRecord = BenchStopped.makeLogRecord()
+  private let traceRecord = BenchStopped.makeTraceRecord()
+
+  init(logBytes: UInt64) { self.logBytes = logBytes }
+
+  private static func makeLogRecord() -> [UInt8] {
+    var record = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+    encodeKernelLogRecord(
+      KernelLogEntry(monotonicNanos: 1, category: .boot, level: .info, length: 0, truncated: false)
+    ) { record[Int($0)] = $1 }
+    return record
+  }
+
+  private static func makeTraceRecord() -> [UInt8] {
+    var record = [UInt8](repeating: 0, count: Int(KernelTraceWireLayout.recordBytes))
+    let encoded = encodeKernelTraceRecord(
+      TraceRecord(monotonicNanos: 1, kind: .contextSwitch, subject: 1, value: 2)
+    ) { record[Int($0)] = $1 }
+    precondition(encoded)
+    return record
+  }
+
   func registerByteCount(cpu: UInt32) -> UInt32 { 264 }
-  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 { UInt8(truncatingIfNeeded: cpu &+ offset) }
+  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
+    if offset == 0 { return UInt8(truncatingIfNeeded: (cpu % 4) + 1) }
+    return UInt8(truncatingIfNeeded: cpu &+ offset)
+  }
   func frameCount(cpu: UInt32) -> UInt16 { 32 }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { 0xffff_8000_0000_0000 + UInt64(index) * 8 }
-  func logByte(_ offset: UInt64) -> UInt8 { UInt8(truncatingIfNeeded: offset &* 7) }
-  func traceByte(_ offset: UInt64) -> UInt8 { UInt8(truncatingIfNeeded: offset &* 13) }
+  func logByte(_ offset: UInt64) -> UInt8 {
+    let recordBytes = KernelLogWireLayout.recordBytes
+    let leading = logBytes % recordBytes
+    guard offset >= leading else { return 0 }
+    let index = (logBytes - offset - 1) / recordBytes
+    let start = logBytes - (index + 1) * recordBytes
+    return logRecord[Int(offset - start)]
+  }
+  func traceByte(_ offset: UInt64) -> UInt8 {
+    let itemBytes = PanicTraceTailLayout.itemBytes
+    let leading = traceBytes % itemBytes
+    guard offset >= leading else { return 0 }
+    let index = (traceBytes - offset - 1) / itemBytes
+    let start = traceBytes - (index + 1) * itemBytes
+    let within = offset - start
+    let cpu = UInt64(cpuCount) - 1 - (index % UInt64(cpuCount))
+    if within < PanicTraceTailLayout.cpuBytes {
+      return UInt8(truncatingIfNeeded: cpu >> (within * 8))
+    }
+    return traceRecord[Int(within - PanicTraceTailLayout.cpuBytes)]
+  }
 }
 
 /// Physical memory holding a memory map and a panic-record extent, counting

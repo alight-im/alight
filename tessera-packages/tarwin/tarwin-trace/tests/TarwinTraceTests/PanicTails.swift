@@ -30,7 +30,10 @@ private final class Machine: PanicSnapshots {
 
   var cpuCount: UInt32 { cpus }
   func registerByteCount(cpu: UInt32) -> UInt32 { 8 }
-  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 { UInt8(truncatingIfNeeded: cpu) }
+  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
+    if offset == 0 { return UInt8(truncatingIfNeeded: (cpu % 4) + 1) }
+    return UInt8(truncatingIfNeeded: cpu)
+  }
   func frameCount(cpu: UInt32) -> UInt16 { 1 }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { 0xffff_8000_0000_0000 }
   var logBytes: UInt64 { log.log.tailBytes }

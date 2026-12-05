@@ -33,8 +33,9 @@ name: CI
 #   image update can never hand a stale object tree to a new compiler.
 #   Exact keys also carry the run and attempt because cache entries are
 #   immutable: every run saves the incremental tree it leaves behind as a
-#   new generation, the prefix restore key selects the newest prior one,
-#   and a poisoned generation can never occupy the same key forever.
+#   new generation, restore prefers the newest generation with the same
+#   dependency resolution and only then falls back across resolutions, and
+#   a poisoned generation can never occupy the same key forever.
 # - Environmental failures are isolated from verdicts: the push's base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
@@ -368,7 +369,9 @@ jobs:
         with:
           path: ${{ matrix.pkg.path }}/.build
           key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
+          restore-keys: |
+            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}-
+            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build
         working-directory: ${{ matrix.pkg.path }}
         run: |
@@ -378,11 +381,11 @@ jobs:
             exit 0
           fi
           # A restored incremental cache can hand the compiler a corrupted
-          # or dependency-skewed module tree (the restore-keys prefix
-          # match deliberately trades exactness for speed). Compile
-          # failures carrying those signatures are retried once from a
-          # clean tree; a genuine compile error matches none of them,
-          # fails once and stays red.
+          # or dependency-skewed module tree: when no same-resolution
+          # generation exists, the restore-keys fallback deliberately trades
+          # exactness for speed. Compile failures carrying those signatures
+          # are retried once from a clean tree; a genuine compile error
+          # matches none of them, fails once and stays red.
           if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
             echo "failure matches a corrupted incremental cache;" \
               "rebuilding once from a clean tree" >&2
@@ -449,7 +452,9 @@ jobs:
         with:
           path: ${{ matrix.bin.path }}/.build
           key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
+          restore-keys: |
+            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}-
+            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build ${{ matrix.bin.product }}
         working-directory: ${{ matrix.bin.path }}
         run: |

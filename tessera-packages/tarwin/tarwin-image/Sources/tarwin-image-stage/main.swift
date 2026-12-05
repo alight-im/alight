@@ -23,13 +23,16 @@ import TarwinImageStage
 //   +3 pages    the boot set: empty without --boot-set, otherwise the exact
 //               archive padded only by the zero tail of its last page
 //   ...         with --device-tree: the device tree, as boot information
-//   ...         x64 only: six pages of identity tables for the low 4 GiB
+//   ...         x64 only: the exact identity tables of the entered extents
 //   ...         the kernel, installed by tarboot's own loader at a physical
 //               position and a virtual base both drawn from the seed
 //
 // On x64 the image starts with a Multiboot header and the entry code first
 // takes the processor from 32-bit protected mode to long mode over those
-// identity tables, which is the state §6.6 hands the kernel in.
+// identity tables, which is the state §6.6 hands the kernel in. Only the
+// handoff objects and the kernel extent translate: aligned 2 MiB blocks
+// wholly inside one extent use large pages and edge blocks use small pages,
+// so no hole or unrelated memory is rounded into the map.
 //
 // --device-tree (aarch64, rv64) hands the kernel that flattened device tree
 // the way tarboot hands over the firmware's: copied into the staged image,
@@ -339,7 +342,7 @@ span(
   load + layout.deviceTreeOffset,
   load + layout.deviceTreeOffset + layout.deviceTreeReservedBytes, 8)
 if let tables = layout.architectureTableOffset {
-  span(load + tables, load + tables + 6 * page, 1)
+  span(load + tables, load + tables + stagedX64IdentityTablePages * page, 1)
 }
 span(handoffEnd, staged.physicalBase, 0)
 span(staged.physicalBase, kernelEnd, 1)
@@ -450,18 +453,16 @@ case .x64:
   put32(base + UInt32(image.count), at: 20)
   put32(0, at: 24)
   put32(base + 0x40, at: 28)
-  // Identity tables: one PML4, one PDPT, four directories of 2 MiB pages.
+  // Identity tables: only the handoff objects and the kernel extent
+  // translate. Large pages cover aligned blocks wholly inside one extent;
+  // edge blocks use small pages, so no rounded-out hole is mapped.
   guard let tableOffset = layout.architectureTableOffset else { fail("x64 staging has no table pages") }
   let tables = Int(tableOffset)
-  put64(load + tableOffset + page | 3, at: tables)
-  for directory in 0..<4 {
-    put64(load + tableOffset + UInt64(2 + directory) * page | 3, at: tables + 4096 + directory * 8)
-    for entry in 0..<512 {
-      put64(
-        UInt64(directory * 512 + entry) << 21 | 0x83,
-        at: tables + (2 + directory) * 4096 + entry * 8)
-    }
-  }
+  guard let identityTables = StagedX64IdentityTables(
+    tableBase: load + tableOffset,
+    handoff: load..<handoffEnd, kernel: staged.physicalBase..<kernelEnd)
+  else { fail("x64 staging cannot build an exact identity map") }
+  for (index, byte) in identityTables.bytes.enumerated() { image[tables + index] = byte }
   // Flat 64-bit code and data descriptors and their pseudo-descriptor.
   put64(0x0020_9a00_0000_0000, at: 0x108)
   put64(0x0000_9200_0000_0000, at: 0x110)

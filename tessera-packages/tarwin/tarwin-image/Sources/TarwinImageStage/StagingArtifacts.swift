@@ -120,6 +120,10 @@ public struct StagedBootSet: Sendable {
   }
 }
 
+/// Pages reserved for the x64 exact identity map: root, directory-pointer,
+/// at most four directories below 4 GiB and the four edge small-page tables.
+public let stagedX64IdentityTablePages: UInt64 = 10
+
 /// Byte layout of the objects before the kernel's drawn physical placement
 /// in one staged memory image. Offsets are relative to the memory image's
 /// load base.
@@ -131,7 +135,12 @@ public struct StagedBootSet: Sendable {
 /// firmware table is being handed over, one zeroed stand-in firmware page
 /// follows it; the historical empty one-page boot set already is that zero
 /// page and needs no extra one. Device-tree pages and the x64 transition
-/// tables follow in order.
+/// tables follow in order. x64 reserves `stagedX64IdentityTablePages` pages:
+/// the root and directory-pointer table, at most four page directories
+/// below 4 GiB, and enough page tables for the edge blocks of the two
+/// independently placed extents being entered. Interior 2 MiB runs use
+/// large pages, so those edge tables are the only small-page tables the
+/// exact identity map needs.
 public struct StagedHandoffLayout: Equatable, Sendable {
   public let bootSetOffset: UInt64
   public let bootSetReservedBytes: UInt64
@@ -175,12 +184,100 @@ public struct StagedHandoffLayout: Equatable, Sendable {
     deviceTreeReservedBytes = deviceTreeReserved
     if architecture == .x64 {
       architectureTableOffset = cursor
-      guard pageBytes <= UInt64.max / 6, cursor <= UInt64.max - 6 * pageBytes else { return nil }
-      cursor += 6 * pageBytes
+      guard pageBytes <= UInt64.max / stagedX64IdentityTablePages,
+        cursor <= UInt64.max - stagedX64IdentityTablePages * pageBytes
+      else { return nil }
+      cursor += stagedX64IdentityTablePages * pageBytes
     } else {
       architectureTableOffset = nil
     }
     bytes = cursor
     pages = cursor / pageBytes
+  }
+}
+
+/// The exact four-level identity map the x64 staging entry installs.
+///
+/// The staged boot is confined below 4 GiB, so one root entry and one
+/// directory-pointer table are enough. Page 0 of `bytes` is the root, page 1
+/// the directory-pointer table, pages 2 to 5 the page directories and pages
+/// 6 to 9 the small-page tables. Only the extents handed to the kernel
+/// translate. A 2 MiB page is used only when its whole aligned block lies
+/// inside one extent; partial edge blocks are mapped in 4 KiB pages, so a
+/// hole inside a large page does not become readable by rounding.
+public struct StagedX64IdentityTables: Equatable, Sendable {
+  public let bytes: [UInt8]
+
+  public init?(tableBase: UInt64, handoff: Range<UInt64>, kernel: Range<UInt64>) {
+    let page: UInt64 = 4096
+    let large: UInt64 = 2 << 20
+    let capacityPages = stagedX64IdentityTablePages
+    guard tableBase % page == 0, tableBase < 1 << 32 else { return nil }
+    var ranges: [Range<UInt64>] = []
+    for extent in [handoff, kernel].sorted(by: { $0.lowerBound < $1.lowerBound }) {
+      guard extent.lowerBound < extent.upperBound, extent.lowerBound % page == 0,
+        extent.upperBound % page == 0, extent.upperBound <= 1 << 32
+      else { return nil }
+      if let last = ranges.last, extent.lowerBound <= last.upperBound {
+        ranges[ranges.count - 1] = last.lowerBound..<max(last.upperBound, extent.upperBound)
+      } else {
+        ranges.append(extent)
+      }
+    }
+    guard !ranges.isEmpty else { return nil }
+
+    var bytes = [UInt8](repeating: 0, count: Int(capacityPages * page))
+    func store(_ value: UInt64, tablePage: UInt64, index: UInt64) {
+      let at = Int(tablePage * page + index * 8)
+      for byte in 0..<8 { bytes[at + byte] = UInt8(truncatingIfNeeded: value >> (8 * byte)) }
+    }
+
+    var nextDirectory: UInt64 = 2
+    var nextSmallTable: UInt64 = 6
+    var directories = [UInt64?](repeating: nil, count: 4)
+    var smallTables: [UInt64: UInt64] = [:]
+
+    // Root page 0, entry 0: the directory-pointer page for the low 512 GiB.
+    store(tableBase + page | 3, tablePage: 0, index: 0)
+
+    func directory(for address: UInt64) -> UInt64? {
+      let index = address >> 30 & 511
+      guard index < 4 else { return nil }
+      if let table = directories[Int(index)] { return table }
+      guard nextDirectory < 6 else { return nil }
+      let table = nextDirectory
+      nextDirectory += 1
+      directories[Int(index)] = table
+      store(tableBase + table * page | 3, tablePage: 1, index: index)
+      return table
+    }
+
+    func smallTable(for address: UInt64, directory: UInt64) -> UInt64? {
+      let index = address >> 21 & 511
+      let key = (address >> 30 & 511) << 9 | index
+      if let table = smallTables[key] { return table }
+      guard nextSmallTable < stagedX64IdentityTablePages else { return nil }
+      let table = nextSmallTable
+      nextSmallTable += 1
+      smallTables[key] = table
+      store(tableBase + table * page | 3, tablePage: directory, index: index)
+      return table
+    }
+
+    for range in ranges {
+      var address = range.lowerBound
+      while address < range.upperBound {
+        guard let pageDirectory = directory(for: address) else { return nil }
+        if address % large == 0 && range.upperBound - address >= large {
+          store(address | 0x83, tablePage: pageDirectory, index: address >> 21 & 511)
+          address += large
+        } else {
+          guard let table = smallTable(for: address, directory: pageDirectory) else { return nil }
+          store(address | 3, tablePage: table, index: address >> 12 & 511)
+          address += page
+        }
+      }
+    }
+    self.bytes = bytes
   }
 }

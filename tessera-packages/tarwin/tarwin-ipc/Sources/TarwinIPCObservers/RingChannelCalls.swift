@@ -109,12 +109,10 @@ public struct RingChannelCallExecutor<
 
   /// Capacities the kernel can index and handle arrays it can address as
   /// words. The rule is the same whether the eight operands arrived in a
-  /// ring parameter block or in system-call registers.
+  /// ring parameter block or in system-call registers; it is the one
+  /// `ChannelCallParameters.operandsAreIndexable` states.
   private static func addressable(_ parameters: ChannelCallParameters) -> Bool {
-    parameters.responseByteCapacity <= UInt64(Int.max)
-      && parameters.responseHandleCapacity <= UInt64(Int.max)
-      && (parameters.requestHandleCount == 0 || parameters.requestHandlesAddress & 7 == 0)
-      && (parameters.responseHandleCapacity == 0 || parameters.responseHandlesAddress & 7 == 0)
+    parameters.operandsAreIndexable
   }
 
   private static func serviceRequestTransaction(

@@ -357,6 +357,9 @@ final class PanicRecordTests: XCTestCase {
         cpu: { cpus.append($0) }, logEntry: { entries.append($0) },
         traceItem: { items.append($0) }))
 
+    let validationOnly = try XCTUnwrap(
+      validatePanicEvidence(UInt64(machine.region.count)) { machine.region[Int($0)] })
+    XCTAssertEqual(validationOnly.length, summary.length)
     XCTAssertEqual(summary.length, panicSize(UInt64(machine.region.count)) { machine.region[Int($0)] })
     XCTAssertEqual(summary.cpuCount, 3)
     XCTAssertEqual(summary.cause, panicRecordDiagnostic(cause.code))
@@ -395,6 +398,7 @@ final class PanicRecordTests: XCTestCase {
       cpu: { _ in delivered += 1 }, logEntry: { _ in delivered += 1 },
       traceItem: { _ in delivered += 1 })
     XCTAssertNil(summary)
+    XCTAssertNil(validatePanicEvidence(UInt64(machine.region.count)) { machine.region[Int($0)] })
     XCTAssertEqual(delivered, 0)
   }
 

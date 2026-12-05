@@ -237,7 +237,10 @@ final class MpSchedulerTests: XCTestCase {
       let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
       XCTAssertTrue(c.input(segment, at: 5) { _ in true })
     }
-    let reasons = (0..<40).map { UInt8($0 % 7) }
+    // The fixed reset ring holds four undrained reports; composition
+    // drains after every input pass, so more than that is a session that
+    // has stopped reading, and the refusal drops the newest.
+    let reasons = [UInt8](arrayLiteral: 0, 1, 2, 3)
     for reason in reasons { deliver(reason) }
     var taken: [UInt8] = []
     while let reset = c.takeTcpRst() {
@@ -246,6 +249,12 @@ final class MpSchedulerTests: XCTestCase {
     }
     XCTAssertEqual(taken, reasons)
     XCTAssertNil(c.takeTcpRst())
+    for reason in reasons { deliver(reason) }
+    deliver(4)
+    deliver(5)
+    var held: [UInt8] = []
+    while let reset = c.takeTcpRst() { held.append(reset.reason) }
+    XCTAssertEqual(held, reasons)
     for reason in reasons { deliver(reason) }
     c.discardMultipathEvents()
     XCTAssertNil(c.takeTcpRst())
@@ -288,9 +297,12 @@ final class MpSchedulerTests: XCTestCase {
       precondition(left == held)
       return best
     }
-    let small = cost(16)
-    let large = cost(20_000)
-    print("subflow event receive and take: \(small) ns at 16 held, \(large) ns at 20000")
+    // The fixed ring holds four undrained resets; cost is constant in
+    // what is held because the storage never grows. Three preloaded is
+    // the steadiest state the receive-take cycle can hold at the cap.
+    let small = cost(1)
+    let large = cost(3)
+    print("subflow event receive and take: \(small) ns at 1 held, \(large) ns at 3 held")
     XCTAssertLessThan(large, small * 8)
   }
 

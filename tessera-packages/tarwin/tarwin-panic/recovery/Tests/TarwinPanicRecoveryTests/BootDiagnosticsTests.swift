@@ -9,19 +9,58 @@ import Testing
 // kernel: the boot information block, its memory map and the memory they
 // name.
 
+/// One valid kernel log record, then another, oldest first.
+private func validLogTail() -> [UInt8] {
+  var bytes: [UInt8] = []
+  for stamp in [100, 200] as [UInt64] {
+    let entry = KernelLogEntry(
+      monotonicNanos: stamp, category: .boot, level: .info, length: 0, truncated: false)
+    var record = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+    encodeKernelLogRecord(entry) { record[Int($0)] = $1 }
+    bytes += record
+  }
+  return bytes
+}
+
+/// One valid trace-tail row of `cpuCount` CPUs, in CPU order.
+private func validTraceTail(cpuCount: UInt32 = 4) -> [UInt8] {
+  var bytes: [UInt8] = []
+  for cpu in 0..<cpuCount {
+    for index in 0..<4 {
+      bytes.append(UInt8(truncatingIfNeeded: cpu >> (index * 8)))
+    }
+    var record = [UInt8](repeating: 0, count: Int(KernelTraceWireLayout.recordBytes))
+    let encoded = encodeKernelTraceRecord(
+      TraceRecord(monotonicNanos: 100 + UInt64(cpu), kind: .contextSwitch, subject: 1, value: 2)
+    ) { record[Int($0)] = $1 }
+    precondition(encoded)
+    bytes += record
+  }
+  return bytes
+}
+
 /// A stopped machine of `cpuCount` CPUs for `capturePanic`.
 private struct Stopped: PanicSnapshots {
   var cpuCount: UInt32 = 4
-  var logBytes: UInt64 = 600
-  var traceBytes: UInt64 = 360
+  var logTail: [UInt8]
+  var traceTail: [UInt8]
+
+  init(logTail: [UInt8] = validLogTail(), traceTail: [UInt8] = validTraceTail()) {
+    self.logTail = logTail
+    self.traceTail = traceTail
+  }
+
+  var logBytes: UInt64 { UInt64(logTail.count) }
+  var traceBytes: UInt64 { UInt64(traceTail.count) }
   func registerByteCount(cpu: UInt32) -> UInt32 { 264 }
   func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
-    UInt8(truncatingIfNeeded: cpu &* 31 &+ offset)
+    if offset == 0 { return UInt8(truncatingIfNeeded: cpu + 1) }
+    return UInt8(truncatingIfNeeded: cpu &* 31 &+ offset)
   }
   func frameCount(cpu: UInt32) -> UInt16 { 12 }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { 0xffff_8000_0000_0000 + UInt64(index) * 8 }
-  func logByte(_ offset: UInt64) -> UInt8 { UInt8(truncatingIfNeeded: offset &* 7) }
-  func traceByte(_ offset: UInt64) -> UInt8 { UInt8(truncatingIfNeeded: offset &* 13) }
+  func logByte(_ offset: UInt64) -> UInt8 { logTail[Int(offset)] }
+  func traceByte(_ offset: UInt64) -> UInt8 { traceTail[Int(offset)] }
 }
 
 /// Physical memory: a few extents, each read counted, everything else not
@@ -85,10 +124,10 @@ private func mapEntry(_ base: UInt64, _ length: UInt64, type: UInt32) -> [UInt8]
 }
 
 /// A committed record of a four-CPU panic, as `capturePanic` writes it.
-private func committedRecord(capacity: Int = regionBytes) -> [UInt8] {
+private func committedRecord(capacity: Int = regionBytes, stopped: Stopped = Stopped()) -> [UInt8] {
   var region = [UInt8](repeating: 0, count: capacity)
   let result = capturePanic(
-    .lockupDetected, Stopped(), capacity: UInt64(capacity), put: { region[Int($0)] = $1 },
+    .lockupDetected, stopped, capacity: UInt64(capacity), put: { region[Int($0)] = $1 },
     persist: {}, mirrorCommitted: { _ in false })
   precondition(result == .ramOnly)
   return region
@@ -172,6 +211,23 @@ private func export(_ from: inout Source, scratch: Int = 512) -> (DiagnosticExpo
     #expect(!machine.touchedAnything(in: usableBase...(usableBase + 0xf_ffff)))
     let past = regionBase + UInt64(region.count)
     #expect(!machine.touchedAnything(in: past...(past + 4095)))
+  }
+
+  @Test func aChecksumValidRecordWithMalformedTailEvidenceIsNotExported() {
+    // The bytes are committed with their checksum already covering these
+    // malformed tails, so `panicSize` alone accepts the record. Exporting it
+    // as boot-failure evidence would preserve a partial interpretation as
+    // fact; the exact evidence reader refuses it before the first byte.
+    let stopped = Stopped(logTail: content(7, 600), traceTail: content(9, 360))
+    let region = committedRecord(stopped: stopped)
+    #expect(panicSize(UInt64(region.count)) { region[Int($0)] } != 0)
+    let (machine, info) = device(region: region)
+    var from = source(machine, info)
+    #expect(from.size(of: .panicRecord) == nil)
+    let (report, sink) = export(&from)
+    #expect(report.contains(report.absent, .panicRecord))
+    #expect(sink.kept[DiagnosticArtifact.panicRecord.rawValue] == nil)
+    #expect(report.contains(report.exported, .measurementLog))
   }
 
   @Test func theSameRecordIsExportedThroughAnyScratchSize() {
