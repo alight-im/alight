@@ -9,7 +9,16 @@ private class Model: UFSAccess {
   var mem = [UInt64: [UInt8]](), events = [String]()
   func register(_ at: UInt32) -> UInt32 { regs[at] ?? 0 }
   func setRegister(_ at: UInt32, _ value: UInt32) {
-    regs[at] = value
+    // The doorbell is write-one-to-ring; completion and status bits are
+    // write-one-to-clear. The test performs the device side by editing
+    // `regs` directly.
+    if at == Reg.bell {
+      regs[at] = register(at) | value
+    } else if at == Reg.completed || at == Reg.status {
+      regs[at] = register(at) & ~value
+    } else {
+      regs[at] = value
+    }
     events.append("register")
   }
   func copyToDMA(_ a: UInt64, _ b: [UInt8]) -> Bool {
@@ -93,6 +102,14 @@ final class TransferTests: XCTestCase {
   func testColdControllerAndDMAExtentBoundaries() throws {
     XCTAssertNil(UFSPages(transferList: 0x1000, command: 0x1000))
     XCTAssertNil(UFSPages(transferList: 1, command: 0x1000))
+    XCTAssertNotNil(
+      UFSPages(
+        transferList: 0x1000, command: 0x5000,
+        additionalCommandPages: (0..<31).map { 0x10000 + UInt64($0) * 4096 }))
+    XCTAssertNil(
+      UFSPages(
+        transferList: 0x1000, command: 0x5000,
+        additionalCommandPages: (0..<32).map { 0x10000 + UInt64($0) * 4096 }))
     XCTAssertFalse(pages.permits(0x1ffc, 8))
     XCTAssertTrue(pages.permits(0x3000, 8192))
     XCTAssertFalse(pages.permits(.max - 1, 4))
@@ -191,7 +208,7 @@ final class TransferTests: XCTestCase {
       m.regs[Reg.completed] = fault == 7 ? 0 : fault == 8 ? 3 : 1
       m.clock = 11
       if fault == 0 {
-        XCTAssertEqual(try t.poll(), reply)
+        XCTAssertEqual(try t.poll()?.response, reply)
         XCTAssertEqual(m.events.suffix(3), ["acquire", "register", "register"])
       } else {
         XCTAssertThrowsError(try t.poll())
@@ -214,6 +231,48 @@ final class TransferTests: XCTestCase {
       XCTAssertTrue(m.events.isEmpty)
       XCTAssertTrue(m.mem.isEmpty)
     }
+  }
+
+  func testLegacySlotsCompleteIndependentlyBeforeAnyTimeout() throws {
+    let multiPages = UFSPages(
+      transferList: 0x2000, command: 0x5000, additionalCommandPages: [0x6000])!
+    let model = Model()
+    let transfer = Transfer(model, multiPages, 10)
+    let request = scsiRequest(
+      lun: 5, cdb: .init(repeating: 0, count: 16), bytes: 8, read: true)
+    let span = [BlockDmaVector(address: 0x7000, bytes: 8)]
+    XCTAssertEqual(try transfer.submit(request, expect: 0x21, spans: span), 0)
+    XCTAssertEqual(model.register(Reg.bell), 1)
+    XCTAssertEqual(
+      model.mem[multiPages.list].map { Array($0[16..<24]) }, [0, 0x50, 0, 0, 0, 0, 0, 0])
+    XCTAssertEqual(model.mem[0x5000]?[3], 0)
+    XCTAssertEqual(try transfer.submit(request, expect: 0x21, spans: span), 1)
+    XCTAssertEqual(model.register(Reg.bell), 3)
+    XCTAssertEqual(
+      model.mem[multiPages.list + 32].map { Array($0[16..<24]) },
+      [0, 0x60, 0, 0, 0, 0, 0, 0])
+    XCTAssertEqual(model.mem[0x6000]?[3], 1)
+    XCTAssertThrowsError(try transfer.submit(request, expect: 0x21, spans: span)) {
+      XCTAssertEqual($0 as? UFSError, .busy)
+    }
+
+    var reply = [UInt8](repeating: 0, count: 512)
+    reply[0] = 0x21
+    reply[2] = 5
+    reply[3] = 1
+    model.mem[multiPages.list + 32 + 8] = [0, 0, 0, 0]
+    model.mem[0x6000 + 512] = reply
+    // Slot zero has passed its deadline, but slot one's completion is already
+    // visible. Visible completion evidence is consumed before the timeout is
+    // judged, exactly as in the single-slot transport.
+    model.regs[Reg.bell] = 1
+    model.regs[Reg.completed] = 2
+    model.clock = 30
+    let answer = try transfer.poll()
+    XCTAssertEqual(answer?.slot, 1)
+    XCTAssertEqual(answer?.response, reply)
+    XCTAssertEqual(model.register(Reg.completed), 0)
+    XCTAssertThrowsError(try transfer.poll()) { XCTAssertEqual($0 as? UFSError, .timeout) }
   }
 
   func testSCSIFramingBeforeCompletionAcknowledgement() throws {
@@ -244,7 +303,7 @@ final class TransferTests: XCTestCase {
       model.regs[Reg.completed] = 1
       let before = model.events.count
       if accepted {
-        XCTAssertEqual(try t.poll(), r)
+        XCTAssertEqual(try t.poll()?.response, r)
         XCTAssertEqual(exactSCSISuccess(r), flags == 0 && status == 0)
       } else {
         XCTAssertThrowsError(try t.poll()) { XCTAssertEqual($0 as? UFSError, .malformed) }

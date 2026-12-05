@@ -425,16 +425,107 @@ final class NestedRunTests: XCTestCase {
     state.counterScale = 1 << 31
     state.counterOffset = 7
     var hardware = TestHardware()
-    // The first cancel check is the outer interpreter's, before enterGuest;
-    // the second is the inner run's. Latching the cancel there proves the
-    // composing port mutates the real hardware rather than a lost copy.
+    // The first two cancel checks are the outer interpreter's: before
+    // enterGuest and while publishing that exit. The third is the inner
+    // run's first check. Latching the cancel there proves the composing
+    // port mutates the real hardware rather than a lost copy.
     hardware.cancel = true
-    hardware.cancelAfterChecks = 1
+    hardware.cancelAfterChecks = 2
     let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
     let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
 
     XCTAssertEqual(result, .exit(.canceled))
     XCTAssertFalse(hardware.cancel, "the inner run consumed the cancel on the real hardware port")
-    XCTAssertEqual(hardware.cancelChecks, 2, "the cancel was consumed inside the inner run")
+    XCTAssertEqual(hardware.cancelChecks, 3, "the cancel was consumed inside the inner run")
+  }
+
+  func testCancellationWinsWhenPublishingAnOuterExit() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .hypercall(7))
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    // Checks one and two are the interpreter's run-entry and hypercall
+    // publication checks. The cancellation becomes visible only after them,
+    // but still before the coordinator publishes the run result.
+    hardware.cancel = true
+    hardware.cancelAfterChecks = 2
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.canceled))
+    XCTAssertFalse(hardware.cancel)
+    XCTAssertEqual(state.pc, 16)
+  }
+
+  func testCancellationWinsAtSystemRegisterBudgetBoundary() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(
+      0,
+      .writeSystemRegister(
+        id: nestedTVISASystemRegisterBase + UInt32(NestedRegisterLayout.programCounter),
+        register: 0))
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    hardware.cancel = true
+    hardware.cancelAfterChecks = 2
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: stage2, memory: memory, hardware: &hardware,
+      instructionBudget: 1)
+
+    XCTAssertEqual(result, .exit(.canceled))
+    XCTAssertFalse(hardware.cancel)
+    XCTAssertEqual(state.pc, 16)
+    XCTAssertEqual(state.executed, 1)
+  }
+
+  func testCancellationWinsOverAnOuterConsumedInnerExit() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(memory, interceptMask: 0, pc: 0x4000)
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    // The inner hypercall's own publication check is the fourth. Cancellation
+    // arrives after the inner architectural state and exit record exist, but
+    // before the outer run publishes the unintercepted inner exit.
+    hardware.cancel = true
+    hardware.cancelAfterChecks = 4
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(state: &state, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.canceled))
+    XCTAssertFalse(hardware.cancel)
+    XCTAssertEqual(state.pc, 0, "an outer-consumed nested exit does not complete enterGuest")
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.programCounter * 8), 0x4010)
+  }
+
+  func testCancellationWinsAtNestedBudgetBoundary() {
+    var (memory, stage2) = makeIdentityMachine()
+    memory.writeInstruction(0, .enterGuest)
+    memory.writeInstruction(16, .hypercall(9))
+    memory.writeInstruction(0x4000, .hypercall(3))
+    writeControl(
+      memory,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x4000)
+    var state = TVISAGuestState()
+    var hardware = TestHardware()
+    // As above, cancellation is latched after the inner exit's own final
+    // check. The reflected exit has already completed enterGuest; only the
+    // coordinator's exact budget-boundary result remains to publish.
+    hardware.cancel = true
+    hardware.cancelAfterChecks = 4
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: stage2, memory: memory, hardware: &hardware,
+      instructionBudget: 2)
+
+    XCTAssertEqual(result, .exit(.canceled))
+    XCTAssertFalse(hardware.cancel)
+    XCTAssertEqual(state.pc, 16)
+    XCTAssertEqual(state.executed, 1)
+    XCTAssertEqual(memory.readWord(0x1000 + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
   }
 }

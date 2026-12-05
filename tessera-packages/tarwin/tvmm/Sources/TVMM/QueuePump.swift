@@ -9,6 +9,12 @@ public struct QueuePump {
   public internal(set) var nextAvail: UInt64 = 0
   public internal(set) var nextUsed: UInt64 = 0
   public internal(set) var broken: Bool = false
+  /// The validated chain head retained behind definite host backpressure.
+  /// Neither index has advanced, so the driver still owns the memory; keeping
+  /// the decoded chain makes the retry the same chain rather than whatever a
+  /// racing or malicious driver wrote over its descriptors meanwhile.
+  private var waitingHead: UInt64?
+  private var waitingSegments: [Segment]?
 
   public init(slots: Int) {
     self.slots = slots
@@ -33,36 +39,50 @@ public struct QueuePump {
     _ writeUsed: (UInt64, UInt64, UInt64) -> Void, _ releaseUsed: (UInt64) -> Void
   ) -> PumpResult {
     if broken { return .broken }
-    let available = acquireAvailable()
-    if slots < 1 || slots > 32768 || (Int(slots) & (Int(slots) - 1)) != 0 || available > 65535 {
-      broken = true
-      return .broken
-    }
-    let pending = (65536 + available - nextAvail) & 65535
-    if pending == 0 { return .drained }
-    if pending > UInt64(slots) {
-      broken = true
-      return .broken
-    }
-    let head = readHead(nextAvail % UInt64(slots))
-    if head >= UInt64(slots) {
-      broken = true
-      return .broken
-    }
+    let head: UInt64
     let segments: [Segment]
-    switch decode(Int(head)) {
-    case .success(let s): segments = s
-    case .failure:
-      broken = true
-      return .broken
+    if let retainedHead = waitingHead, let retainedSegments = waitingSegments {
+      head = retainedHead
+      segments = retainedSegments
+    } else {
+      let available = acquireAvailable()
+      if slots < 1 || slots > 32768 || (Int(slots) & (Int(slots) - 1)) != 0 || available > 65535 {
+        broken = true
+        return .broken
+      }
+      let pending = (65536 + available - nextAvail) & 65535
+      if pending == 0 { return .drained }
+      if pending > UInt64(slots) {
+        broken = true
+        return .broken
+      }
+      head = readHead(nextAvail % UInt64(slots))
+      if head >= UInt64(slots) {
+        broken = true
+        return .broken
+      }
+      switch decode(Int(head)) {
+      case .success(let decoded): segments = decoded
+      case .failure:
+        broken = true
+        return .broken
+      }
     }
     var maxUsed: UInt64 = 0
     for s in segments { if s.writable { maxUsed += s.length } }
     let used: UInt64
     switch execute(segments) {
-    case .complete(let length): used = length
-    case .waitForHost: return .waiting
+    case .complete(let length):
+      used = length
+      waitingHead = nil
+      waitingSegments = nil
+    case .waitForHost:
+      waitingHead = head
+      waitingSegments = segments
+      return .waiting
     case .invalid:
+      waitingHead = nil
+      waitingSegments = nil
       broken = true
       return .broken
     }

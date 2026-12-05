@@ -7,6 +7,7 @@ import UFSDriver
 private final class UFSModel: UFSAccess {
   let q: QTest, base: UInt64, barBytes: UInt64, bias: UInt64
   static let list: UInt64 = 0x101000, command: UInt64 = 0x103000
+  static let commandSlots: [UInt64] = [command, 0x104000]
   init(_ q: QTest, _ base: UInt64, _ size: UInt64, bias: UInt64) {
     self.q = q
     self.base = base
@@ -19,7 +20,9 @@ private final class UFSModel: UFSAccess {
     guard iova >= bias, count > 0 else { return nil }
     let a = iova - bias
     let page = a & ~UInt64(4095)
-    guard page == Self.list || page == Self.command, count <= 4096 - Int(a - page) else {
+    guard page == Self.list || Self.commandSlots.contains(page),
+      count <= 4096 - Int(a - page)
+    else {
       return nil
     }
     return a
@@ -63,12 +66,15 @@ func testUFS(binary: String, disk: URL, translated: Bool) throws {
       ? try TranslatedDisk(
         q, requester: bdf,
         queues: [
-          (UFSModel.list, .both), (UFSModel.command, .both),
+          (UFSModel.list, .both), (UFSModel.commandSlots[0], .both),
+          (UFSModel.commandSlots[1], .both),
         ]) : nil
     let bias = dma?.bias ?? 0
     let (_, bars, sizes) = try assignTestBars(q, bdf: bdf, identity: UInt32(node.device.identity))
     let io = UFSModel(q, bars[0], sizes[0], bias: bias)
-    let pages = UFSPages(transferList: bias + UFSModel.list, command: bias + UFSModel.command)!
+    let pages = UFSPages(
+      transferList: bias + UFSModel.list, command: bias + UFSModel.commandSlots[0],
+      additionalCommandPages: [bias + UFSModel.commandSlots[1]])!
     var discovered = [UInt8]()
     do {
       _ = try UFSController.start(io, pages: pages, epoch: 1, timeoutNs: 2_000_000_000) { units in
@@ -179,11 +185,61 @@ func testUFS(binary: String, disk: URL, translated: Bool) throws {
         q.read("b", a - 1) == 0xbc && q.read("b", a + UInt64(n)) == 0xcb, "UFS DMA guard changed")
     }
     try q.require(out == data && channel.notifications == 4, "UFS data/port mismatch")
+
+    // Two independent legacy slots: publish both writes before the first
+    // poll. Each has a private source page and vector table, so completion
+    // order cannot affect DMA ownership.
+    let concurrent = [
+      (id: UInt64(90), lba: UInt64(20), op: BlockOp.write, table: UInt64(0x112000),
+        buffer: UInt64(0x130000)),
+      (id: UInt64(91), lba: UInt64(21), op: BlockOp.fua, table: UInt64(0x113000),
+        buffer: UInt64(0x131000)),
+    ]
+    for item in concurrent {
+      q.write("q", item.table, bias + item.buffer)
+      q.write("l", item.table + 8, 4096)
+      q.write("l", item.table + 12, 0)
+      _ = q.send("b64write \(item.buffer) 4096 " + Data(data).base64EncodedString())
+      try dma?.mapData(page: item.buffer, frame: item.buffer, access: .deviceRead)
+      let request = BlockRequest(
+        id: item.id, epoch: 1, lba: item.lba, blocks: 1, queue: 0, op: item.op,
+        qos: .standard, payload: BlockPayload(list: item.table, vectors: 1))!
+      try disk.submit(
+        request.record(),
+        allows: { a, n, w in
+          concurrent.contains(where: { $0.table == a && !w && n == 16 })
+            || concurrent.contains(where: { bias + $0.buffer == a && !w && n == 4096 })
+        },
+        readVector: { a in
+          guard q.read("l", a + 12) == 0 else { return nil }
+          return BlockDmaVector(address: q.read("q", a), bytes: UInt32(q.read("l", a + 8)))
+        })
+    }
+    var completed = Set<UInt64>()
+    while completed.count < concurrent.count {
+      if let done = try disk.poll() {
+        try q.require(done.status == .ok, "Concurrent UFS write failed")
+        try q.require(
+          concurrent.contains(where: { $0.id == done.id }) && !completed.contains(done.id),
+          "Unexpected concurrent UFS completion")
+        completed.insert(done.id)
+      } else {
+        io.pause()
+      }
+    }
+    try q.require(completed == Set(concurrent.map { $0.id }), "UFS completed the wrong slots")
+    if let dma {
+      for item in concurrent {
+        try q.require(
+          dma.retireData(page: item.buffer, frame: item.buffer),
+          "Concurrent UFS DMA did not drain")
+      }
+    }
     try disk.stop()
     try q.require(io.register(0x34) & 1 == 0, "UFS still enabled")
     if let dma {
       try q.require(
-        dma.retired == 9 && q.read("l", 0xfed9_0034) == 0,
+        dma.retired == 11 && q.read("l", 0xfed9_0034) == 0,
         "Missing data drains or UFS remapping fault")
       try dma.close(q)
     }
@@ -191,6 +247,7 @@ func testUFS(binary: String, disk: URL, translated: Bool) throws {
   var expected = Data(repeating: 0x6c, count: 1 << 20)
   expected.replaceSubrange(7 * 4096..<8 * 4096, with: data)
   expected.replaceSubrange(19 * 4096..<20 * 4096, with: data)
+  expected.replaceSubrange(20 * 4096..<22 * 4096, with: data + data)
   guard try Data(contentsOf: disk) == expected else { throw Failure("UFS changed wrong blocks") }
   guard try Data(contentsOf: other) == sentinel else {
     throw Failure("UFS changed the unselected LU")

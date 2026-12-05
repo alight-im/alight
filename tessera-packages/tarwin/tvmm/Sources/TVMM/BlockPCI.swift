@@ -151,7 +151,8 @@ public struct VirtioBlock {
   /// image read cannot leak host bytes or publish a partial sector.
   static func transfer(
     segments: [Segment], host: any BlockHost, backing: BlockFeatures,
-    acceptedFeatures: UInt64
+    acceptedFeatures: UInt64, commandOverride: [UInt8]? = nil,
+    snapshot: (([UInt8]) -> Void)? = nil
   ) -> QueueTransfer {
     // The header and the status byte are segments of their own beside the
     // data's; the limits the driver was told are of the data.
@@ -175,7 +176,15 @@ public struct VirtioBlock {
     else { return .invalid }
 
     return host.withPinnedPayload(segments) {
-      guard let command = gather(segments, host) else { return .invalid }
+      let command: [UInt8]
+      if let override = commandOverride {
+        guard UInt64(override.count) == readableTotal else { return .invalid }
+        command = override
+      } else {
+        guard let gathered = gather(segments, host) else { return .invalid }
+        command = gathered
+        snapshot?(gathered)
+      }
       func fail(_ status: UInt8) -> QueueTransfer {
         completeError(segments, writableTotal, status, host)
       }
@@ -247,6 +256,10 @@ private final class BlockBackend: VirtioPCIBackend {
   let queueCount: Int
   weak var function: VirtioPCIFunction?
   var pumps: [Int: QueuePump] = [:]
+  /// The exact guest input bytes of each queue's retained head. Backend
+  /// `.wait` is pre-operation backpressure, so retrying must not reinterpret
+  /// memory the still-uncompleted driver could have overwritten.
+  var retainedCommands: [Int: [UInt8]] = [:]
   var master = false
   var acceptedFeatures: UInt64 = 0
   var configuration: [UInt8]
@@ -297,6 +310,10 @@ private final class BlockBackend: VirtioPCIBackend {
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps.removeAll()
+    // Reset is the cancellation point of pre-operation backpressure. No
+    // backing-image work was started for these requests, so their snapshots
+    // are dropped with the queue pumps rather than replayed into a new device.
+    retainedCommands.removeAll()
     acceptedFeatures = 0
     return true
   }
@@ -319,9 +336,18 @@ private final class BlockBackend: VirtioPCIBackend {
     var delivered = true
     let result = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: {
-        VirtioBlock.transfer(
-          segments: $0, host: host, backing: backing, acceptedFeatures: acceptedFeatures)
+      attempt: { segments in
+        var gathered: [UInt8]?
+        let transfer = VirtioBlock.transfer(
+          segments: segments, host: host, backing: backing,
+          acceptedFeatures: acceptedFeatures, commandOverride: retainedCommands[queue],
+          snapshot: { gathered = $0 })
+        if transfer == .waitForHost {
+          if retainedCommands[queue] == nil { retainedCommands[queue] = gathered }
+        } else {
+          retainedCommands[queue] = nil
+        }
+        return transfer
       },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump

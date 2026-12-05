@@ -258,6 +258,59 @@ final class BridgeTests: XCTestCase {
     rig.assertClean()
   }
 
+  /// The original FTDI bridge: the alternate product identity, a serial
+  /// number, or the latency probe can all lead to it, and its divisor
+  /// rounding is the legacy one.
+  func testFT8U232AM() throws {
+    let chip = SimulatedFTDI(release: 0x0200, legacyDivisors: true)
+    chip.serial = "FT8U232AM"
+    let rig = try BridgeRig(chip)
+    XCTAssertEqual(rig.function.dialect, .ftdi8u232am)
+    XCTAssertTrue(rig.function.reportsSignals)
+    try exercise(
+      rig, rates: [300, 9600, 14_400, 115_200, 921_600, 2_000_000, 3_000_000],
+      framings: [coding(9600, 7, .even), coding(9600, 8, .odd, .two), coding(9600, 7, .space)])
+    XCTAssertEqual(try rig.set(coding(9600, 5), tag: 2000), .unsupported)
+    XCTAssertEqual(try rig.set(coding(50), tag: 2001), .unsupported)
+    XCTAssertEqual(try rig.set(coding(6_000_000), tag: 2002), .unsupported)
+    rig.assertClean()
+
+    let alternate = SimulatedFTDI(product: 0x6006, release: 0x0200, legacyDivisors: true)
+    let alt = try BridgeRig(alternate)
+    XCTAssertEqual(alt.function.dialect, .ftdi8u232am)
+    XCTAssertNotNil(try alt.start())
+    alt.assertClean()
+  }
+
+  /// Release 2.00 without a serial number is the corrupted descriptor of
+  /// some FT232B chips as well as the FT8U232AM's honest one. The latency
+  /// timer answers only on the later chip, so the probe chooses the right
+  /// baud-rate encoding before either is used.
+  func testFTDIReleaseTwoChipsAreToldApartByLatencyProbe() throws {
+    let legacy = try BridgeRig(SimulatedFTDI(release: 0x0200, legacyDivisors: true))
+    XCTAssertEqual(legacy.function.dialect, .ftdi8u232amOrB)
+    XCTAssertNotNil(try legacy.start())
+    XCTAssertEqual(legacy.driver.function.dialect, .ftdi8u232am)
+    // 127000 needs five eighths. The legacy encoding has no five-eighths
+    // step and uses a half in the value; the later encoding carries the
+    // divisor encoding's third bit in the index.
+    XCTAssertEqual(try legacy.set(coding(127_000), tag: 1), .done)
+    assertLine(legacy.chip, is: coding(127_000))
+    XCTAssertEqual(legacy.chip.baudRequests.last?.value, 0x4000 | 23)
+    XCTAssertEqual(legacy.chip.baudRequests.last?.index, 0)
+    legacy.assertClean()
+
+    let bm = try BridgeRig(SimulatedFTDI(release: 0x0200))
+    XCTAssertEqual(bm.function.dialect, .ftdi8u232amOrB)
+    XCTAssertNotNil(try bm.start())
+    XCTAssertEqual(bm.driver.function.dialect, .ftdi(highSpeed: false, channelled: false))
+    XCTAssertEqual(try bm.set(coding(127_000), tag: 1), .done)
+    assertLine(bm.chip, is: coding(127_000))
+    XCTAssertEqual(bm.chip.baudRequests.last?.value, 0x4000 | 23)
+    XCTAssertEqual(bm.chip.baudRequests.last?.index, 1)
+    bm.assertClean()
+  }
+
   func testFT232H() throws {
     let rig = try BridgeRig(SimulatedFTDI(highSpeed: true))
     // Its faster clock reaches further, and the slow rates come from the
@@ -446,10 +499,10 @@ final class BridgeTests: XCTestCase {
   }
 
   func testOnlyChipsTheDriverSpeaksToAreFunctions() throws {
-    // An FT8U232AM and a release of the family that does not exist (and is
-    // still validly BCD, unlike 0x0b00 which no device may announce) carry
-    // the FT232's identity family but not its requests.
-    for release: UInt16 in [0x0200, 0x1100] {
+    // A release of the family that does not exist (and is still validly
+    // BCD, unlike 0x0b00 which no device may announce) carries the FT232's
+    // identity family but not its requests.
+    for release: UInt16 in [0x1100] {
       let chip = SimulatedFTDI()
       chip.release = release
       XCTAssertThrowsError(try BridgeRig(chip), "release \(release)") {

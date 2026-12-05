@@ -18,11 +18,16 @@ private final class DiscoveryModel: UFSAccess {
   var regs: [UInt32: UInt32] = [Reg.cap: 1 << 24, Reg.host: 11, Reg.version: 0x410]
   var mem = [UInt64: [UInt8]]()
   let pages: UFSPages
-  let provisioning: Provisioning, readOnly: Bool
+  let provisioning: Provisioning, readOnly: Bool, queueDepth: UInt8
   var inquiries = 0, bells = 0
-  init(_ provisioning: Provisioning, readOnly: Bool = false, pages: UFSPages) {
+  var deferCompletion = false
+  init(
+    _ provisioning: Provisioning, readOnly: Bool = false, queueDepth: UInt8 = 0,
+    pages: UFSPages
+  ) {
     self.provisioning = provisioning
     self.readOnly = readOnly
+    self.queueDepth = queueDepth
     self.pages = pages
   }
   func register(_ at: UInt32) -> UInt32 { regs[at] ?? 0 }
@@ -50,11 +55,12 @@ private final class DiscoveryModel: UFSAccess {
     d[2] = lun
     d[3] = 1
     d[5] = readOnly ? 2 : 0
+    d[6] = queueDepth
     d[10] = 12
     d.field(11, 0x1_0000, 8, big: true)
     return d
   }
-  private func answerSCSI(_ reply: inout [UInt8], _ cdb: [UInt8], bytes: Int) {
+  private func answerSCSI(_ reply: inout [UInt8], _ cdb: [UInt8], bytes: Int, command: UInt64) {
     reply[0] = 0x21
     switch cdb[0] {
     case 0x00: break  // TEST UNIT READY
@@ -63,16 +69,16 @@ private final class DiscoveryModel: UFSAccess {
       data.field(0, 0x1_0000 - 1, 8, big: true)
       data.field(8, 4096, 4, big: true)
       if case .absent = provisioning {} else if case .writeSameOpcode = provisioning {} else { data[14] = 0x80 }
-      mem[pages.command + 2048] = data
+      mem[command + 2048] = data
     case 0x5a:  // MODE SENSE(10)
       var data = [UInt8](repeating: 0, count: bytes)
       data[1] = 6
-      mem[pages.command + 2048] = data
+      mem[command + 2048] = data
     case 0xa0:  // REPORT LUNS, one unit at LUN 0; underflow is normal
       var data = [UInt8](repeating: 0, count: bytes)
       data.field(0, 8, 4, big: true)
       data[9] = 0
-      mem[pages.command + 2048] = data
+      mem[command + 2048] = data
       reply[1] = 0x20
       reply.field(12, UInt64(bytes - 16), 4, big: true)
     case 0x12:  // INQUIRY EVPD Block Limits or Logical Block Provisioning
@@ -86,7 +92,7 @@ private final class DiscoveryModel: UFSAccess {
         data[1] = 0xb2
         data.field(2, 4, 2, big: true)
         data[5] = 0x40  // WRITE SAME(16) with UNMAP, hence WRITE SAME(16)
-        mem[pages.command + 2048] = data
+        mem[command + 2048] = data
         return
       }
       switch provisioning {
@@ -97,12 +103,12 @@ private final class DiscoveryModel: UFSAccess {
         var data = [UInt8](repeating: 0, count: bytes)
         data[1] = 0x80
         data.field(2, 60, 2, big: true)
-        mem[pages.command + 2048] = data
+        mem[command + 2048] = data
       case .zeroLimits:
         var data = [UInt8](repeating: 0, count: bytes)
         data[1] = 0xb0
         data.field(2, 16, 2, big: true)
-        mem[pages.command + 2048] = data
+        mem[command + 2048] = data
         // An old short Block Limits page is a valid underflow, not failure.
         reply[1] = 0x20
         reply.field(12, UInt64(bytes - 20), 4, big: true)
@@ -115,7 +121,7 @@ private final class DiscoveryModel: UFSAccess {
           data.field(24, 16, 4, big: true)
           data.field(36, UInt64(writeSame), 8, big: true)
         }
-        mem[pages.command + 2048] = data
+        mem[command + 2048] = data
       }
     case 0xa3:  // REPORT SUPPORTED OPERATION CODES
       guard case .writeSameOpcode = provisioning else {
@@ -126,7 +132,7 @@ private final class DiscoveryModel: UFSAccess {
       data[1] = 3
       data.field(2, 16, 2, big: true)
       data[4] = 0x93
-      mem[pages.command + 2048] = data
+      mem[command + 2048] = data
     default: break
     }
   }
@@ -137,17 +143,12 @@ private final class DiscoveryModel: UFSAccess {
     reply[34] = 0x70
     reply[36] = key
   }
-  func setRegister(_ at: UInt32, _ value: UInt32) {
-    if at == Reg.status || at == Reg.completed {
-      regs[at] = register(at) & ~value
-      return
-    }
-    regs[at] = value
-    if at == Reg.uic { regs[Reg.status] = 1 << 10 }
-    guard at == Reg.bell else { return }
-    bells += 1
-    let req = mem[pages.command] ?? [UInt8](repeating: 0, count: 32)
+  func complete(_ slot: Int) {
+    let bit = UInt32(1) << UInt32(slot)
+    let command = pages.commandSlots[slot]
+    let req = mem[command] ?? [UInt8](repeating: 0, count: 32)
     var reply = [UInt8](repeating: 0, count: 512)
+    reply[3] = req[3]
     if req[0] == 0 {
       reply[0] = 0x20
     } else if req[0] == 0x16 {
@@ -162,12 +163,31 @@ private final class DiscoveryModel: UFSAccess {
       }
     } else if req[0] == 1 {
       reply[2] = req[2]
-      answerSCSI(&reply, Array(req[16..<32]), bytes: Int(req.be(12, 4)))
+      answerSCSI(&reply, Array(req[16..<32]), bytes: Int(req.be(12, 4)), command: command)
     }
-    mem[pages.list + 8] = [0, 0, 0, 0]
-    mem[pages.command + 512] = reply
-    regs[Reg.bell] = 0
-    regs[Reg.completed] = 1
+    mem[pages.list + UInt64(slot * 32) + 8] = [0, 0, 0, 0]
+    mem[command + 512] = reply
+    regs[Reg.bell] = register(Reg.bell) & ~bit
+    regs[Reg.completed] = register(Reg.completed) | bit
+  }
+  func setRegister(_ at: UInt32, _ value: UInt32) {
+    if at == Reg.status || at == Reg.completed {
+      regs[at] = register(at) & ~value
+      return
+    }
+    if at == Reg.bell {
+      bells += 1
+      regs[at] = register(at) | value
+      var pending = value
+      while pending != 0 {
+        let slot = pending.trailingZeroBitCount
+        if !deferCompletion { complete(slot) }
+        pending &= pending - 1
+      }
+      return
+    }
+    regs[at] = value
+    if at == Reg.uic { regs[Reg.status] = 1 << 10 }
   }
 }
 
@@ -365,6 +385,80 @@ final class DiscardTests: XCTestCase {
     BlockRequest(
       id: id, epoch: 7, lba: lba, blocks: blocks, queue: 0, op: .zero, qos: .standard,
       payload: BlockPayload())!.record()
+  }
+  private func flush(id: UInt64) -> RingRecord {
+    BlockRequest(
+      id: id, epoch: 7, lba: 0, blocks: 0, queue: 0, op: .flush, qos: .standard,
+      payload: BlockPayload())!.record()
+  }
+
+  func testIndependentSlotsAndFlushBarrier() throws {
+    let multi = UFSPages(
+      transferList: 0x2000, command: 0x5000, additionalCommandPages: [0x6000])!
+    let model = DiscoveryModel(.supported(unmap: 0, writeSame: 4096), pages: multi)
+    model.regs[Reg.cap] = (1 << 24) | 1  // 64-bit DMA and two legacy slots
+    let controller = try UFSController.start(
+      model, pages: multi, lun: 0, epoch: 7, timeoutNs: 50)
+    model.deferCompletion = true
+    try controller.submit(zero(id: 1, lba: 0, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    try controller.submit(zero(id: 2, lba: 1, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    XCTAssertEqual(model.register(Reg.bell), 3)
+    XCTAssertThrowsError(
+      try controller.submit(flush(id: 3), allows: { _, _, _ in true }) { _ in nil }
+    ) { XCTAssertEqual($0 as? UFSError, .busy) }
+
+    model.complete(1)
+    XCTAssertEqual(try controller.poll()?.id, 2)
+    XCTAssertThrowsError(
+      try controller.submit(flush(id: 3), allows: { _, _, _ in true }) { _ in nil }
+    ) { XCTAssertEqual($0 as? UFSError, .busy) }
+    model.complete(0)
+    XCTAssertEqual(try controller.poll()?.id, 1)
+
+    try controller.submit(flush(id: 3), allows: { _, _, _ in true }) { _ in nil }
+    XCTAssertThrowsError(
+      try controller.submit(zero(id: 4, lba: 2, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    ) { XCTAssertEqual($0 as? UFSError, .busy) }
+    model.complete(0)
+    XCTAssertEqual(try controller.poll()?.id, 3)
+    try controller.submit(zero(id: 4, lba: 2, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    model.complete(0)
+    XCTAssertEqual(try controller.poll()?.id, 4)
+    try controller.stop()
+  }
+
+  func testHardwareSlotCountClampsComposition() throws {
+    let multi = UFSPages(
+      transferList: 0x2000, command: 0x5000, additionalCommandPages: [0x6000])!
+    let model = DiscoveryModel(.supported(unmap: 0, writeSame: 4096), pages: multi)
+    let controller = try UFSController.start(
+      model, pages: multi, lun: 0, epoch: 7, timeoutNs: 50)
+    model.deferCompletion = true
+    try controller.submit(zero(id: 1, lba: 0, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    XCTAssertThrowsError(
+      try controller.submit(zero(id: 2, lba: 1, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    ) { XCTAssertEqual($0 as? UFSError, .busy) }
+    model.complete(0)
+    XCTAssertEqual(try controller.poll()?.id, 1)
+    try controller.stop()
+  }
+
+  func testLogicalUnitQueueDepthClampsConcurrentSlots() throws {
+    let multi = UFSPages(
+      transferList: 0x2000, command: 0x5000, additionalCommandPages: [0x6000])!
+    let model = DiscoveryModel(
+      .supported(unmap: 0, writeSame: 4096), queueDepth: 1, pages: multi)
+    model.regs[Reg.cap] = (1 << 24) | 1
+    let controller = try UFSController.start(
+      model, pages: multi, lun: 0, epoch: 7, timeoutNs: 50)
+    model.deferCompletion = true
+    try controller.submit(zero(id: 1, lba: 0, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    XCTAssertThrowsError(
+      try controller.submit(zero(id: 2, lba: 1, blocks: 1), allows: { _, _, _ in true }) { _ in nil }
+    ) { XCTAssertEqual($0 as? UFSError, .busy) }
+    model.complete(0)
+    XCTAssertEqual(try controller.poll()?.id, 1)
+    try controller.stop()
   }
 
   func testZeroSubmissionUsesWriteSameNDOBWithoutData() throws {

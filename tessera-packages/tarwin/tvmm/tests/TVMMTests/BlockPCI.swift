@@ -363,6 +363,15 @@ private func writeBytes(_ host: BlockPort, _ at: Int, _ bytes: [UInt8]) {
   #expect(put(4096, 2, 0))
   #expect(host.waiting.count == 1 && host.waiting[0].0 == 0 && host.waiting[0].1)
   #expect(host.load16Acquire(130) == 0 && host.writeOffsets.isEmpty)
+
+  // The descriptor head is still uncompleted, so a malicious or racing driver
+  // may overwrite both the request bytes and descriptor table. Retrying after
+  // definite pre-operation backpressure must still be the write snapshot the
+  // image already refused, not a reinterpretation of the mutated memory.
+  var mutated = requestHeader(4, 0)
+  mutated.append(contentsOf: Array(repeating: 55, count: 512))
+  writeBytes(host, 1024, mutated)
+  host.put(16, 100_000, 8)
   host.writeAnswer = .completed
   #expect(device.resume(queue: 0))
   #expect(host.writeOffsets == [512] && host.bytes[4096] == 99 && host.bytes[4607] == 99)

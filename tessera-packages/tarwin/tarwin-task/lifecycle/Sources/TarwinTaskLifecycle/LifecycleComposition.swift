@@ -7,6 +7,10 @@ import TarwinObject
 public struct LifecycleProcessPolicy: Equatable, Sendable {
   public let ioRank: UInt8
   public let cpuShare: UInt32
+  /// Tightest inherited job cap on the aggregate deadline reservation, in
+  /// parts per billion of one core. Scheduler admission combines this level
+  /// state with the job-side reserved total it owns.
+  public let realtimeLimitPpb: UInt64
   public let maxQos: UInt8
   public let frozen: Bool
   /// The job tree has condemned this process. Scheduler and I/O consumers
@@ -15,11 +19,12 @@ public struct LifecycleProcessPolicy: Equatable, Sendable {
   public let terminating: Bool
 
   public init(
-    ioRank: UInt8, cpuShare: UInt32, maxQos: UInt8, frozen: Bool,
-    terminating: Bool = false
+    ioRank: UInt8, cpuShare: UInt32, realtimeLimitPpb: UInt64 = .max, maxQos: UInt8,
+    frozen: Bool, terminating: Bool = false
   ) {
     self.ioRank = ioRank
     self.cpuShare = cpuShare
+    self.realtimeLimitPpb = realtimeLimitPpb
     self.maxQos = maxQos
     self.frozen = frozen
     self.terminating = terminating
@@ -27,7 +32,8 @@ public struct LifecycleProcessPolicy: Equatable, Sendable {
 
   public init(standing: ProcessStanding) {
     self.init(
-      ioRank: standing.ioRank, cpuShare: standing.cpuShare, maxQos: standing.maxQos,
+      ioRank: standing.ioRank, cpuShare: standing.cpuShare,
+      realtimeLimitPpb: standing.realtimeLimitPpb, maxQos: standing.maxQos,
       frozen: standing.gate == .frozen, terminating: standing.gate == .terminate)
   }
 }

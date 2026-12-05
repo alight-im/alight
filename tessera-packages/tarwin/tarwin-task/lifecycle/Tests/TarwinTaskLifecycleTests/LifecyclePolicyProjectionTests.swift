@@ -51,6 +51,24 @@ final class LifecyclePolicyProjectionTests: XCTestCase {
     XCTAssertFalse(policy.frozen)
   }
 
+  func testRealtimeLimitProjectsFromStanding() {
+    let standing = ProcessStanding(
+      gate: .run, jetsamBand: 2, ioRank: 3, cpuShare: 4,
+      realtimeLimitPpb: 250_000_000, maxQos: 5, footprint: 6)
+    let tightened = ProcessStanding(
+      gate: standing.gate, jetsamBand: standing.jetsamBand, ioRank: standing.ioRank,
+      cpuShare: standing.cpuShare, realtimeLimitPpb: 125_000_000,
+      maxQos: standing.maxQos, footprint: standing.footprint)
+    let application = LifecycleStandingApplication(
+      process: 99, previous: standing, current: tightened,
+      memoryMarkApplied: true, pressureBandApplied: true)
+    XCTAssertTrue(application.schedulingOrIOChanged)
+    withProjection(capacity: 1) { projection in
+      projection.apply(LifecycleProcessPolicy(standing: tightened), process: 99)
+      XCTAssertEqual(projection.policy(forProcess: 99)?.realtimeLimitPpb, 125_000_000)
+    }
+  }
+
   func testCapacityOverflowDoesNotDisplaceExistingProcesses() {
     withProjection(capacity: 2) { projection in
       projection.apply(policy(1), process: 10)

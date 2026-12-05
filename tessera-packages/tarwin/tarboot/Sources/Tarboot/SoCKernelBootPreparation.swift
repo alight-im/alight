@@ -376,6 +376,7 @@ private func validSoCBootLayout(
           memoryBanks: layout.memoryBanks,
           reservations: layout.reservations,
           pinned: layout.pinned,
+          pageSize: layout.pageSize,
           bytes: geometry.bytes,
           alignment: geometry.alignment,
           randomWord: physicalWord,

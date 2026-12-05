@@ -146,9 +146,13 @@ private func placementCount(
 ///
 /// `bytes` need not be aligned. A candidate start must be aligned to
 /// `alignment` and the complete half-open extent must fit before the next
-/// exclusion or bank end. All suitable starts in all banks have equal weight;
-/// there is no per-bank or per-descriptor bias. `cuts` is caller-owned scratch
-/// whose contents are not meaningful on return. Its capacity must be at least
+/// exclusion or usable-bank end. Bank edges are rounded inward to
+/// `pageSize` first, exactly as `writeSoCMemoryMap` publishes them: bytes
+/// in a partial outer page are not placement candidates, and two adjacent
+/// memory nodes join only when their shared edge is itself page-aligned.
+/// All suitable starts in all banks have equal weight; there is no per-bank
+/// or per-descriptor bias. `cuts` is caller-owned scratch whose contents are
+/// not meaningful on return. Its capacity must be at least
 /// `2 * (reservations.count + pinned.count + 1)`.
 ///
 /// The function inspects memory evidence only. It neither writes memory nor
@@ -158,13 +162,15 @@ public func chooseSoCPhysicalPlacement(
   memoryBanks: UnsafeBufferPointer<SoCMemorySpan>,
   reservations: UnsafeBufferPointer<SoCMemorySpan>,
   pinned: UnsafeBufferPointer<SoCMemorySpan>,
+  pageSize: UInt64,
   bytes: UInt64,
   alignment: UInt64,
   randomWord: UInt64,
   cuts: UnsafeMutableBufferPointer<UInt64>
 ) -> SoCPhysicalPlacement? {
   let maxExclusions = Int.max / 2 - 1
-  guard !memoryBanks.isEmpty, bytes > 0, isPowerOfTwo(alignment), alignment >= 4096,
+  guard !memoryBanks.isEmpty, bytes > 0, isPowerOfTwo(pageSize), pageSize >= 4096,
+    isPowerOfTwo(alignment), alignment >= 4096,
     normalizedSoCSpans(memoryBanks), normalizedSoCSpans(reservations),
     normalizedSoCSpans(pinned),
     pinned.count <= maxExclusions,
@@ -176,14 +182,23 @@ public func chooseSoCPhysicalPlacement(
     var total: UInt64 = 0
     var bankIndex = 0
     while bankIndex < memoryBanks.count {
-      let bankStart = memoryBanks[bankIndex].base
-      var bankEnd = endOfSoCSpan(memoryBanks[bankIndex])
+      guard let firstStart = alignSoCUp(memoryBanks[bankIndex].base, alignment: pageSize)
+      else { return nil }
+      let firstEnd = endOfSoCSpan(memoryBanks[bankIndex]) & ~(pageSize - 1)
       bankIndex += 1
-      // Adjacent device-tree memory nodes are one contiguous physical extent
-      // for placement. Treating their shared edge as a barrier would omit every
-      // otherwise suitable extent crossing it and skew the uniform draw.
-      while bankIndex < memoryBanks.count && memoryBanks[bankIndex].base == bankEnd {
-        bankEnd = endOfSoCSpan(memoryBanks[bankIndex])
+      if firstStart >= firstEnd { continue }
+      let bankStart = firstStart
+      var bankEnd = firstEnd
+      // Adjacent memory nodes are one physical extent only when inward
+      // rounding leaves no partial-page hole at their shared edge. An
+      // unaligned edge is a hole in the publishable map, never memory the
+      // kernel may receive simply because the hardware rows touch there.
+      while bankIndex < memoryBanks.count {
+        guard let nextStart = alignSoCUp(memoryBanks[bankIndex].base, alignment: pageSize)
+        else { return nil }
+        let nextEnd = endOfSoCSpan(memoryBanks[bankIndex]) & ~(pageSize - 1)
+        guard nextStart < nextEnd, nextStart == bankEnd else { break }
+        bankEnd = nextEnd
         bankIndex += 1
       }
       var cutCount = 0
