@@ -58,17 +58,22 @@ struct KiosModuleSupportTests {
     let complete = root.appending(path: "KComplete", directoryHint: .isDirectory)
     let empty = root.appending(path: "KEmpty", directoryHint: .isDirectory)
     let zeroed = root.appending(path: "KZeroed", directoryHint: .isDirectory)
-    for directory in [complete, empty, zeroed] {
+    let zeroFilled = root.appending(path: "KZeroFilled", directoryHint: .isDirectory)
+    for directory in [complete, empty, zeroed, zeroFilled] {
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
     try Data("// swift-tools-version: 6.4\n".utf8)
       .write(to: complete.appending(path: "Package.swift"))
     FileManager.default.createFile(
       atPath: zeroed.appending(path: "Package.swift").path, contents: Data())
+    FileManager.default.createFile(
+      atPath: zeroFilled.appending(path: "Package.swift").path,
+      contents: Data(repeating: 0, count: 64))
     FileManager.default.createFile(atPath: root.appending(path: "KREADME").path, contents: Data())
 
     let tree = try #require(KiosTree(at: root))
-    #expect(try tree.incompletePackageDirectories().map(\.lastPathComponent) == ["KEmpty", "KZeroed"])
+    #expect(
+      try tree.incompletePackageDirectories().map(\.lastPathComponent) == ["KEmpty", "KZeroFilled", "KZeroed"])
     #expect(throws: KCodeError.self) {
       try tree.requireCompletePackagesForBuild(excluding: [], including: nil)
     }
@@ -76,7 +81,7 @@ struct KiosModuleSupportTests {
       try tree.requireCompletePackagesForBuild(excluding: [], including: ["KZeroed"])
     }
     try tree.requireCompletePackagesForBuild(excluding: [], including: ["KComplete"])
-    try tree.requireCompletePackagesForBuild(excluding: ["KEmpty", "KZeroed"], including: nil)
+    try tree.requireCompletePackagesForBuild(excluding: ["KEmpty", "KZeroFilled", "KZeroed"], including: nil)
   }
 
   @Test func umbrellaPackageGeneratesFoundationBootstrapAndOnlyMissingIntegrationShims() async throws {

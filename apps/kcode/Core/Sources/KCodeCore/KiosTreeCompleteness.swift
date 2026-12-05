@@ -1,7 +1,7 @@
 import Foundation
 
 extension KiosTree {
-  /// Framework directories present in the tree without a readable, non-empty
+  /// Framework directories present in the tree without a readable, non-placeholder
   /// package manifest. A plain-folder Cairn workspace can materialize the
   /// tree's directory entries before its package contents are fetched; those
   /// directories are not buildable packages, and treating the tree as only
@@ -22,8 +22,8 @@ extension KiosTree {
         incomplete.append(package)
         continue
       }
-      let attributes = try FileManager.default.attributesOfItem(atPath: manifest.path)
-      if (attributes[.size] as? Int ?? 0) == 0 {
+      let manifestContents = try Data(contentsOf: manifest)
+      if manifestContents.isEmpty || manifestContents.allSatisfy({ $0 == 0 }) {
         incomplete.append(package)
       }
     }
@@ -51,7 +51,7 @@ extension KiosTree {
     let verb = names.count == 1 ? "has" : "have"
     throw KCodeError.invalidArgument(
       "the KiOS tree is only partly present: \(shown)\(remainder) "
-        + "(\(names.count) \(noun)) \(verb) no readable non-empty Package.swift; "
+        + "(\(names.count) \(noun)) \(verb) no readable non-placeholder Package.swift; "
         + "fetch those package folders before the framework-set build, exclude them from "
         + "a full build, or use --only for packages that are present"
     )
