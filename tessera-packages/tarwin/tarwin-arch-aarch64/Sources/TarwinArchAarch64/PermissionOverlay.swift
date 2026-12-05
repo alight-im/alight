@@ -16,6 +16,20 @@ public enum ArmPermissionOverlay: Sendable {
   /// deliberately publishes permission for that index.
   public static let userInitialRegister: UInt64 = unrestrictedPermission
 
+  /// The boot value of POR_EL2 on a machine whose translation configuration
+  /// enables the kernel overlay. Like the user register, index zero names
+  /// every ordinary kernel leaf and must be unrestricted, and the nonzero
+  /// indices start closed: a protected page becomes writable on this CPU only
+  /// when the gated writer deliberately opens its index, and an index the
+  /// composition never uses stays closed for the life of the boot.
+  ///
+  /// Ordering is architectural and mandatory: a CPU writes this register
+  /// before it first sets TCR2_EL2.POE, because the register's reset state is
+  /// not ownership evidence and a closed index zero would fault ordinary
+  /// memory the moment the overlay enabled. The same order applies on every
+  /// resume path that reprograms the pair.
+  public static let kernelInitialRegister: UInt64 = unrestrictedPermission
+
   /// Bits 62...60 of a stage-one leaf name one of eight overlay indices.
   /// Index zero is ordinary memory's default and is therefore never suitable
   /// as a protected-data key.

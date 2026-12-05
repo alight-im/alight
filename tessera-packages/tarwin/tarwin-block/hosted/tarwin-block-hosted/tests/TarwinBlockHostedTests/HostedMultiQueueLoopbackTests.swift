@@ -65,15 +65,18 @@ final class HostedMultiQueueLoopbackTests: XCTestCase {
     let device = try HostedBlockDevice.create(path: dir + "/mq.img", blocks: 32)
     // One worker per hardware queue, both serving the same image the way
     // independent hardware queues of one device would.
-    let service0 = HostedBlockService(driver: HostedBlockDriver(device: device))
-    let service1 = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver0 = HostedBlockDriver(device: device)
+    let driver1 = HostedBlockDriver(device: device)
+    let service0 = HostedBlockService(driver: driver0)
+    let service1 = HostedBlockService(driver: driver1)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 2, pendingLimit: 8, depth: 1, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver0, queueCount: 2, pendingLimit: 8, depth: 1,
+      slots: slots)!
 
     // Depth one on both queues: the first write of queue 0 fills it, so the
     // second write of queue 0 has to wait. The write of queue 1 must not.
@@ -169,14 +172,16 @@ final class HostedMultiQueueLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/xq.img", blocks: 16)
-    let service0 = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver0 = HostedBlockDriver(device: device)
+    let service0 = HostedBlockService(driver: driver0)
     let slots = makeSlots(4)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 2, pendingLimit: 4, depth: 2, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver0, queueCount: 2, pendingLimit: 4, depth: 2,
+      slots: slots)!
 
     let writeGrant = grant(memory, blocks: 1, fill: 0x5A)
     let write = queue.enqueue(
@@ -216,15 +221,18 @@ final class HostedMultiQueueLoopbackTests: XCTestCase {
     else { return XCTFail("ring mapping rejected") }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/mr.img", blocks: 32)
-    let service0 = HostedBlockService(driver: HostedBlockDriver(device: device))
-    let service1 = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver0 = HostedBlockDriver(device: device)
+    let driver1 = HostedBlockDriver(device: device)
+    let service0 = HostedBlockService(driver: driver0)
+    let service1 = HostedBlockService(driver: driver1)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 2, pendingLimit: 8, depth: 2, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver0, queueCount: 2, pendingLimit: 8, depth: 2,
+      slots: slots)!
 
     // One write in flight on each queue, then the driver restarts. Replays
     // must republish each operation on the queue its command names, under

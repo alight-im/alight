@@ -275,8 +275,14 @@ permissions:
 jobs:
   detect:
     name: What's dirty
+    # Detection stays on the hosted Ubuntu image rather than paying a container
+    # pull and initialisation for every uncancelled mirror push. The image
+    # carries Swift already, and detection only runs scripts and git queries;
+    # the build matrices below still pin their compiling toolchain inside the
+    # Swift container. Keeping this frontier job cheap is part of the complete-
+    # verdict design: overlapping runs may duplicate work, but their fixed
+    # detection cost must stay well below the mirror's push cadence.
     runs-on: ubuntu-24.04
-    container: swift:6.4.2-noble
     timeout-minutes: 15
     outputs:
       linux: ${{ steps.matrix.outputs.linux }}
@@ -302,25 +308,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      # actions/checkout writes its safe-directory entry through a temporary
-      # host-side HOME. Inside the job container git reads the container HOME
-      # instead, so direct repository queries would fail as dubious ownership
-      # unless the workspace is marked safe there as well. The trust goes
-      # through GITHUB_ENV rather than only the container user's global
-      # config: GIT_CONFIG_* is part of every later step's environment no
-      # matter which HOME that step's shell or the container image resolves,
-      # so a HOME mismatch cannot leave one git invocation reading a config
-      # the trust step never wrote. The global write stays as the second
-      # mechanism because it also covers anything in the step environment
-      # that scrubs exported variables.
-      - name: Trust the checkout inside the container
-        run: |
-          {
-            echo 'GIT_CONFIG_COUNT=1'
-            echo 'GIT_CONFIG_KEY_0=safe.directory'
-            echo "GIT_CONFIG_VALUE_0=$GITHUB_WORKSPACE"
-          } >> "$GITHUB_ENV"
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Enforce the uncancelled workflow contract
         run: |
           workflow=.github/workflows/ci.yml
@@ -1523,8 +1510,9 @@ jobs:
           MATRIX_LINUX: ${{ steps.dirty.outputs.linux }}
           MATRIX_BINARIES_LINUX: ${{ steps.dirty.outputs.binaries-linux }}
           SMOKE_PACKAGE: ${{ steps.dirty.outputs.smoke }}
-        # This filter is Swift rather than Python because the Swift container
-        # guarantees a Swift toolchain but not a Python runtime.
+        # This filter is Swift rather than Python because the hosted Ubuntu
+        # image carries Swift, while detection deliberately avoids a container
+        # pull whose fixed cost would multiply across every uncancelled push.
         run: |
           cat > .ci-filter-matrix.swift <<'SWIFT'
           import Foundation

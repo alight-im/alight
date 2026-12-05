@@ -53,6 +53,15 @@ public final class HostedBlockDriver: @unchecked Sendable {
       zoneBlocks: device.zoneBlocks)!
   }
 
+  /// The canonical control-plane registration of this hosted device when the
+  /// composition wires `queueCount` ring pairs at `queueDepth` each. The media
+  /// features and geometry come only from the driver's validated limits, so a
+  /// scheduler built from the returned registration cannot drift from the
+  /// shape this driver enforces on the wire.
+  public func registration(queueCount: UInt32, queueDepth: UInt32) -> BlockDeviceRegistration? {
+    BlockDeviceRegistration(limits: limits, queueCount: queueCount, queueDepth: queueDepth)
+  }
+
   public func serve(
     _ r: BlockRequest, vectors: UnsafeBufferPointer<BlockDmaVector>, map: Map
   ) -> BlockCompletion {

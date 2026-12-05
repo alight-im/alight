@@ -160,15 +160,28 @@ host offers it, and rv64 needs Secure-Boot-enforcing firmware rather than the
 stock firmware QEMU ships.
 
 The section 28.3 counter probes have different wiring states. The aarch64 and
-rv64 probes are wired into the root gate and the host-suite registry. The x64
-probe at `tarwin-trace/counters/tests/X64CounterProbe/run.sh` exists and can
-be run directly on a host whose QEMU exposes a CPU model with architectural
-performance monitoring; its `NOT RUN` output means that equipment is absent,
-never that the contract passed. It is not currently wired into
-`platform-tests.sh` or the host-suite registry, so a root-gate run is silent
-about it and must not be cited as x64 counter evidence. When the probe is
-wired, the gate or registry change and this guide must move in the same
-request.
+rv64 probes are wired into the root gate, and all three probes are wired into
+the host-suite registry. The x64 probe at
+`tarwin-trace/counters/tests/X64CounterProbe/run.sh` can be run directly or
+through `tarwin-host-suites` as `probe.trace.x64-counters` on a host whose
+QEMU exposes a CPU model with architectural performance monitoring; its
+`NOT RUN` output means that equipment is absent, never that the contract
+passed. It is not currently wired into `platform-tests.sh`, so a root-gate
+run produces no x64 counter verdict and the integration coverage audit
+reports the script as an unwired entry point. Neither condition is x64
+counter evidence. When the probe is wired into the root gate, the gate
+change and this guide must move in the same request.
+
+The x64 ACPI system-reset probe at
+`tarwin-arch-x64/tests/SystemResetProbe/run.sh` is package-level evidence when
+run directly: its marker immediately before the terminal reset write plus
+QEMU's clean `-no-reboot` exit is the positive machine evidence, while its
+`NOT RUN` output is missing equipment evidence. Unlike the aarch64 and rv64
+system-reset probes, it is not currently wired into `platform-tests.sh` or
+the host-suite registry. A root-gate run therefore produces no x64
+system-reset verdict and its integration coverage audit reports the script as
+an unwired entry point, while a host-suite run does not name it at all;
+neither condition is x64 system-reset evidence.
 
 `tarwin-arch-rv64/tests/check-conformance.sh` is intentionally not invoked by
 the root gate: it is the package-local parallel aggregate of the rv64 compile,
@@ -430,6 +443,13 @@ when complete, never replacing an existing output. Likewise, `.DS_Store` and
 `._*` names are tolerated only as macOS metadata in carried-media layouts;
 recovery never interprets them.
 
+Newly packed TPK1 artifacts use canonical format version 2, which stores each
+distinct object size/digest extent once while extraction still writes every
+record independently. Format-version-1 archives remain canonical input for
+historical releases: staging preserves the input archive's supported format
+and exact validation reproduces that same version rather than rejecting it
+for predating shared extents.
+
 The package validation suite is part of the root integration gate. For a
 targeted packaging change, run only the changed suite through the queue, for
 example:
@@ -437,6 +457,12 @@ example:
 ```sh
 swiftq run swift test --package-path packaging --filter <changed-suite>
 ```
+
+Repository release automation is stricter than that development-filtered run:
+it invokes release-validation filters with `swift test -c release` so
+debug-only conditional compilation, assertions or optimizer-visible behavior
+cannot stand in for the optimized artifacts being published. A debug filtered
+run remains useful development evidence, not release-validation evidence.
 
 ## 7. Minimum coherent validation for a change
 

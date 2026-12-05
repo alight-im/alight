@@ -2017,8 +2017,14 @@ tarwin_w1_switch_configured_common:
     cmp x7, x3
     b.ne 90f
 91: cbz x8, 92f
-    cmp x3, #2                    /* TCR2_EL2.PIE alone. */
-    b.ne 90f
+    /* The guarded layout is exactly the indirection layout: TCR2_EL2.PIE
+     * must be set or the PIR/PIRE0 witnesses below are meaningless. Other
+     * bits of the witness, the machine-wide permission-overlay enable among
+     * them, are configuration state already pinned against the live register
+     * above, not layout evidence.
+     */
+    tst x3, #2                    /* TCR2_EL2.PIE */
+    b.eq 90f
     mrs x7, s3_4_c10_c2_3         /* PIR_EL2 */
     cmp x7, x4
     b.ne 90f

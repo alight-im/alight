@@ -653,6 +653,32 @@ rest of the pipe converts, that memory becomes the composition owner's
 supply exactly as the mailbox conversions did. The checker compiles
 `MpSubflowStates` allocation-free for all three targets.
 
+NET-124 converts the pipe's send-plane ownership. `MpPipe` no longer
+reaches the growing `MpScheduler` array wrapper: its scheduler is
+`MpSendSchedule` over memory fixed at pipe creation in
+`MpPipeSchedulerHosted.swift` — one byte ring of the plain-stream output
+capacity, chunk words for 1024 issued mappings, coupled-path and flight
+storage for the same 32 subflows the integrity table holds, plus a fixed
+index for backup markings made before registration. The hosted owner is
+still intermediate exactly as in NET-122/123; when the pipe layout exists,
+that memory becomes owner supply rather than per-pipe allocation. Send
+memory geometry is now honest at the endpoint boundary: a session
+SendBuffer cannot grow beyond the fixed plain-stream output memory, which
+is already the worker's stream-option ceiling. A full chunk list refuses
+fresh assignment until subflow and data acknowledgments free entries,
+the same deadlock-free backpressure shape as the TCP flight ring. Pending
+first-transmission assignments now hold `PacketBytes` views of the send
+ring instead of copying each slice into an array: the stream cannot reuse
+those bytes until every covering chunk is subflow-acknowledged and the
+data acknowledgment passes them, and an unpublished assignment cannot
+already carry that subflow acknowledgment, so the view is valid for
+exactly its service lifetime. Scheduler wire semantics
+are unchanged; segmentation still sizes to the subflow's writable
+allowance and shortening returns the tail to the same fixed stream. TFO
+adoption no longer copies the scheduler value as a transaction — copies
+share the fixed memory — so its failure path returns the unpublished
+assignment and rewinds the never-observed tail before reporting refusal.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

@@ -54,14 +54,16 @@ final class HostedZoneLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/wire-zoned.img", blocks: 8, zoneBlocks: 4)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 4, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slots)!
 
     // A first sequential write moves the zone's durable write pointer through
     // exactly the same wire path an ordinary hosted write uses.
@@ -136,14 +138,16 @@ final class HostedZoneLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/zoned-order.img", blocks: 8, zoneBlocks: 4)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 2, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 2,
+      slots: slots)!
 
     func grant(_ seed: UInt8) -> (list: UInt64, data: UnsafeMutableRawBufferPointer) {
       let data = memory.allocate(bytes: HostedBlockDevice.blockBytes)
@@ -208,15 +212,18 @@ final class HostedZoneLoopbackTests: XCTestCase {
     else { return XCTFail("ring mapping rejected") }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/zoned-mq-order.img", blocks: 8, zoneBlocks: 4)
-    let service0 = HostedBlockService(driver: HostedBlockDriver(device: device))
-    let service1 = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver0 = HostedBlockDriver(device: device)
+    let driver1 = HostedBlockDriver(device: device)
+    let service0 = HostedBlockService(driver: driver0)
+    let service1 = HostedBlockService(driver: driver1)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 2, pendingLimit: 8, depth: 1, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver0, queueCount: 2, pendingLimit: 8, depth: 1,
+      slots: slots)!
 
     func grant(_ seed: UInt8) -> (list: UInt64, data: UnsafeMutableRawBufferPointer) {
       let data = memory.allocate(bytes: HostedBlockDevice.blockBytes)
@@ -281,14 +288,16 @@ final class HostedZoneLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/zoned-replay.img", blocks: 8, zoneBlocks: 4)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 4, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slots)!
 
     let data = memory.allocate(bytes: HostedBlockDevice.blockBytes)
     for index in data.indices { data[index] = UInt8(truncatingIfNeeded: 19 + index / 97) }
@@ -377,14 +386,16 @@ final class HostedZoneLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/zone-action-replay.img", blocks: 8, zoneBlocks: 4)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 4, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slots)!
 
     let finishId = queue.enqueue(
       BlockCommand(op: .zone, lba: 0, blocks: 4, qos: .standard, queue: 0, zone: .finish))

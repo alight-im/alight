@@ -64,6 +64,11 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   and only then touches data. A malformed record has no trusted identity and
   returns no completion. A refused range fails the request. Flushing
   read-only media is a successful no-op because no write can be outstanding.
+  Its `registration(queueCount:queueDepth:)` is the canonical control-plane
+  shape for the fanout a composition wires: media geometry and features come
+  from the same validated limits the driver enforces, so a scheduler built
+  through `BlockDeviceRegistration.makeQueue` or `makePortQueue` cannot drift
+  into a feature or geometry the service would refuse.
 - `HostedBlockService`: one synchronous worker behind a request/completion
   ring pair. It pops at most one request, serves it and publishes exactly one
   completion. If the completion ring is full after the media operation, the
@@ -72,9 +77,10 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   for the request producer and completion consumer are returned separately.
 
 `HostedLoopbackTests` wires the real pieces together the way a booted
-composition does: the in-kernel `BlockQueue` scheduler publishes into one
-end of a real ring pair, the hosted service serves the other end against a
-real sparse image and completions return to the scheduler through `finish`.
+composition does: the in-kernel `BlockQueue` scheduler is constructed from
+the serving driver's canonical registration, publishes into one end of a
+real ring pair, the hosted service serves the other end against a real
+sparse image and completions return to the scheduler through `finish`.
 It checks byte-exact write/flush/read round-trips, QoS bypass visible in
 wire order, and restart replay under a new epoch with stale-epoch
 completions refused. `HostedQosLoopbackTests` puts the production process

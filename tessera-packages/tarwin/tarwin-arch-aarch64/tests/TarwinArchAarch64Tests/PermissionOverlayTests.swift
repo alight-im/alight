@@ -48,3 +48,14 @@ import Testing
   #expect(ArmPermissionOverlay.permission(in: ArmPermissionOverlay.userInitialRegister, index: 0) == 7)
   #expect(ArmPermissionOverlay.permission(in: ArmPermissionOverlay.userInitialRegister, index: 1) == 0)
 }
+
+@Test func kernelInitialOverlayRegisterStartsOrdinaryOpenAndIndicesClosed() {
+  #expect(
+    ArmPermissionOverlay.permission(in: ArmPermissionOverlay.kernelInitialRegister, index: 0)
+      == ArmPermissionOverlay.unrestrictedPermission)
+  for index in UInt8(1)..<ArmPermissionOverlay.indexCount {
+    #expect(
+      ArmPermissionOverlay.permission(in: ArmPermissionOverlay.kernelInitialRegister, index: index)
+        == ArmPermissionOverlay.noPermission)
+  }
+}

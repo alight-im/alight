@@ -174,14 +174,15 @@ final class HostedQosLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/qos-loop.img", blocks: 24)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let queueSlots = makeSlots(8)
     defer {
       queueSlots.deinitialize()
       queueSlots.deallocate()
     }
-    var queue = PortBlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, depth: 4, slots: queueSlots)!
+    var queue = makeRegisteredPortQueue(
+      driver: driver, queueCount: 1, depth: 4, slots: queueSlots)!
     let portSlab = LoopbackPortSlab(count: 8)
     var ports = LoopbackPorts(port: CompletionPort(storage: portSlab.slots)!)
     let ceilingStorage = LoopbackCeilingStorage(count: 4)
@@ -336,14 +337,15 @@ final class HostedQosLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/qos-replay.img", blocks: 24)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let queueSlots = makeSlots(8)
     defer {
       queueSlots.deinitialize()
       queueSlots.deallocate()
     }
-    var queue = PortBlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, depth: 4, slots: queueSlots)!
+    var queue = makeRegisteredPortQueue(
+      driver: driver, queueCount: 1, depth: 4, slots: queueSlots)!
     let portSlab = LoopbackPortSlab(count: 8)
     var ports = LoopbackPorts(port: CompletionPort(storage: portSlab.slots)!)
     let ceilingStorage = LoopbackCeilingStorage(count: 4)

@@ -166,9 +166,12 @@ name: Release
 #   contract, and a wrong active toolchain fails before validation or build
 #   evidence can be produced;
 # - checkout and artifact transfer use the current Node action generation,
-#   matching ci.yml, so GitHub's retirement of an older action runtime cannot
-#   fail publication before the first build or strand verified binaries at
-#   the upload boundary. Each checkout, upload and artifact download retries
+#   with every action reference pinned to the immutable commit for its v7
+#   release rather than a mutable major-version tag: a retargeted tag cannot
+#   replace the action code underneath a release, and GitHub's retirement of
+#   an older action runtime cannot fail publication before the first build or
+#   strand verified binaries at the upload boundary. Each checkout, upload
+#   and artifact download retries
 #   once after a short backoff so a transient network outage is not mistaken
 #   for a release verdict; download retries discard partial extraction first.
 #   Uploads treat an empty staging directory as an error and may replace
@@ -233,12 +236,12 @@ jobs:
       # pull request must test the automation, not mistake one dropped network
       # response for a regression in it.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the Swift 6.4.2 Linux toolchain
         run: bash .github/scripts/check_linux_toolchain.sh
       - name: Regression-test the release automation
@@ -255,12 +258,12 @@ jobs:
       # harness's byte parsing, filesystem assumptions or host-tool fixture
       # isolation survive the platform whose artifacts it gates.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the runner's active Xcode 27 toolchain
         run: bash .github/scripts/check_macos_toolchain.sh
       - name: Regression-test the release automation
@@ -285,12 +288,12 @@ jobs:
       # transient outage must not red-mark a release whose code never even
       # reached the runner, while a genuine outage fails the retry too.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the Swift 6.4.2 Linux toolchain
         run: bash .github/scripts/check_linux_toolchain.sh
       - name: Regression-test the release automation
@@ -339,12 +342,12 @@ jobs:
       # transient outage must not red-mark a release whose code never even
       # reached the runner, while a genuine outage fails the retry too.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the Swift 6.4.2 Linux toolchain
         run: bash .github/scripts/check_linux_toolchain.sh
       - name: Run the registered validation suites
@@ -375,12 +378,12 @@ jobs:
       # transient outage must not red-mark a release whose code never even
       # reached the runner, while a genuine outage fails the retry too.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the runner's active Xcode 27 toolchain
         run: bash .github/scripts/check_macos_toolchain.sh
       - name: Run the registered validation suites
@@ -415,12 +418,12 @@ jobs:
       # transient outage must not red-mark a release whose code never even
       # reached the runner, while a genuine outage fails the retry too.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the runner's active Xcode 27 toolchain
         run: bash .github/scripts/check_macos_toolchain.sh
       - name: Build ${{ matrix.bin.product }} reproducibly
@@ -448,7 +451,7 @@ jobs:
       # backoff; overwrite is already true, so a truncated artifact left by
       # a dropped first attempt cannot turn the retry into a collision.
       - id: upload-first
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: rel-${{ matrix.bin.product }}-macos-arm64
@@ -459,7 +462,7 @@ jobs:
       - if: steps.upload-first.outcome == 'failure'
         run: sleep 15
       - if: steps.upload-first.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rel-${{ matrix.bin.product }}-macos-arm64
           path: out/
@@ -484,12 +487,12 @@ jobs:
       # transient outage must not red-mark a release whose code never even
       # reached the runner, while a genuine outage fails the retry too.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require the Swift 6.4.2 Linux toolchain
         run: bash .github/scripts/check_linux_toolchain.sh
       - name: Build ${{ matrix.bin.product }} reproducibly
@@ -516,7 +519,7 @@ jobs:
             "linux-$MATRIX_ARCH"
       # Same transient-outage isolation as the macOS artifact upload.
       - id: upload-first
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: rel-${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
@@ -527,7 +530,7 @@ jobs:
       - if: steps.upload-first.outcome == 'failure'
         run: sleep 15
       - if: steps.upload-first.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rel-${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
           path: out/
@@ -553,12 +556,12 @@ jobs:
       # workflow puts them under the automation regression suite instead of
       # leaving publication logic that only a parse check ever exercised.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Gate the dependency verdicts
         env:
           PLAN: ${{ needs.plan.result }}
@@ -574,7 +577,7 @@ jobs:
       # the binaries. Clear any partial extraction before the retry so the
       # exact artifact-set check below never mixes two incomplete attempts.
       - id: download-first
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         continue-on-error: true
         with:
           pattern: rel-*
@@ -585,7 +588,7 @@ jobs:
           sleep 15
           rm -rf dist
       - if: steps.download-first.outcome == 'failure'
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: rel-*
           path: dist

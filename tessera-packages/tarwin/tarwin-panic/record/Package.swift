@@ -9,7 +9,10 @@ import PackageDescription
 let package = Package(
   name: "TarwinPanicRecord",
   platforms: [.macOS("26.0")],
-  products: [.library(name: "TarwinPanicRecord", targets: ["TarwinPanicRecord"])],
+  products: [
+    .library(name: "TarwinPanicRecord", targets: ["TarwinPanicRecord"]),
+    .executable(name: "tarwin-panic-inspect", targets: ["tarwin-panic-inspect"]),
+  ],
   dependencies: [
     .package(name: "TarwinPanic", path: ".."),
     .package(path: "../../kcore"),
@@ -23,10 +26,23 @@ let package = Package(
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),
       ], swiftSettings: [.strictMemorySafety()]),
+    .target(
+      name: "TarwinPanicInspect",
+      dependencies: [
+        "TarwinPanicRecord",
+        .product(name: "TarwinPanic", package: "TarwinPanic"),
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
+      ]),
+    .executableTarget(
+      name: "tarwin-panic-inspect",
+      dependencies: [
+        "TarwinPanicInspect",
+        .product(name: "TarwinTrace", package: "tarwin-trace"),
+      ]),
     .testTarget(
       name: "TarwinPanicRecordTests",
       dependencies: [
-        "TarwinPanicRecord",
+        "TarwinPanicRecord", "TarwinPanicInspect",
         .product(name: "TarwinPanic", package: "TarwinPanic"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),

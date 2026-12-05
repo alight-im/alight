@@ -3010,6 +3010,27 @@ else
         fi
     done < "$container_refs"
 fi
+
+# The actions themselves are part of the release build's supply chain. A
+# major-version tag is mutable, so it cannot be the reference that gates or
+# transfers reproducible artifacts: require every action use to resolve one
+# immutable full-length commit instead. The exact commits may move forward as
+# actions are deliberately updated; what may not regress is the immutability
+# of the reference. YAML comments after the reference carry the human-readable
+# action version and are not part of the machine-checked field.
+action_refs="$work/release-action-refs"
+awk '$1 == "uses:" { print $2 }' "$release_workflow" > "$action_refs"
+if [ ! -s "$action_refs" ]; then
+    structural_error "release.yml declares no action uses"
+else
+    while IFS= read -r action_ref; do
+        [ -n "$action_ref" ] || continue
+        if ! printf '%s\n' "$action_ref" | grep -Eq \
+                '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+@[0-9a-f]{40}$'; then
+            structural_error "action reference '$action_ref' is not pinned to an immutable full-length commit"
+        fi
+    done < "$action_refs"
+fi
 if grep -Eq 'xcode-select[[:space:]]+(-s|--switch)([[:space:]]|$)' "$release_workflow"; then
     structural_error "release.yml discovers a toolchain through a machine-specific installation path"
 fi

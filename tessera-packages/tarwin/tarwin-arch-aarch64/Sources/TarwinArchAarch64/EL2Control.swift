@@ -95,17 +95,30 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
 
     let tcr2Implemented = machineWideFeatures.contains(.translationControl2)
     let pieImplemented = machineWideFeatures.contains(.stage1PermissionIndirection)
+    // Section 25.2's protected-data mechanism is the permission overlay where
+    // the machine has FEAT_S1POE: enabling POE costs nothing for ordinary
+    // memory because every leaf carries overlay index zero, whose permission
+    // the boot programs unrestricted before translation starts, and the
+    // nonzero indices start closed for the gated writer to open deliberately.
+    // The overlay register does not exist without FEAT_TCR2, so inconsistent
+    // hardware that reports one feature without the other simply keeps the
+    // overlay off. E0POE remains composition policy: the user overlay gates
+    // user-leaf indices, not kernel protected data, and the architecture
+    // preserves POR_EL0 as user state whether or not it is enabled.
+    let overlayImplemented =
+      machineWideFeatures.contains(.stage1PermissionOverlay) && tcr2Implemented
+    let overlayBits: UInt64 = overlayImplemented ? ArmPermissionOverlay.translationControlEnable : 0
     let tcr2: UInt64?
     let pir: UInt64?
     let pire0: UInt64?
     switch layout {
     case .direct:
-      tcr2 = tcr2Implemented ? 0 : nil
+      tcr2 = tcr2Implemented ? overlayBits : nil
       pir = nil
       pire0 = nil
     case .guarded:
       guard tcr2Implemented, pieImplemented else { return nil }
-      tcr2 = 1 << 1  // TCR2_EL2.PIE; POE/E0POE and hardware update extension stay off.
+      tcr2 = 1 << 1 | overlayBits  // TCR2_EL2.PIE; E0POE and the update extension stay off.
       pir = ArmPermissionLayout.pir
       pire0 = ArmPermissionLayout.pire0
     }
