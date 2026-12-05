@@ -337,6 +337,52 @@ accidentally ship a stale or unrelated file beside the train. Staging one
 input twice produces the same bytes for every artifact and the inventory on
 every host.
 
+## macOS transport archives
+
+The release directory is the install contract, but macOS user-mode tools
+move directories poorly: Finder copies can add metadata files and ordinary
+file transfer does not preserve one artifact boundary. `macosarchive` turns
+an authenticated release layout into one canonical ZIP64 archive that Finder,
+Archive Utility and `ditto` unpack natively. The transport is uncompressed
+ZIP64: compression is not part of the install contract, and storing members
+keeps every transported byte exactly the authenticated artifact byte without
+depending on a host compression implementation.
+
+```
+tarwin-package-pack macosarchive --release <release-directory> --output <zip> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack macosarchivecheck --release-archive <zip> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+Emission validates the complete release layout before writing. Each artifact
+is then streamed once into the archive while its SHA-256 is recomputed and
+checked against the authenticated inventory, so a file replaced after
+validation cannot ride through the copy. `release.trl` is encoded from that
+inventory rather than reread. Entries are exactly the six release artifacts
+followed by the inventory, in that order, at the archive root. There are no
+directory entries, comments, padding, permissions, extra fields beyond ZIP64
+sizing, data descriptors, multiple disks or host timestamps: the fixed
+1980-01-01 ZIP date is used and every member is a stored ZIP64 record. One
+input therefore produces one byte sequence on every host. Output is staged
+under a temporary sibling and moved into place only after the complete
+central directory and end records are synchronized.
+
+`macosarchivecheck` first requires that exact canonical ZIP64 spelling,
+including entry order, record placement and end records, then extracts into
+a private temporary directory while checking every member's CRC-32 and
+validates the extraction exactly as `releasecheck` validates a release
+layout. ZIP CRCs are transport integrity only; installation trust still
+comes from the signed train and recovery boot-set validation. Foreign or
+reordered entries, trailing bytes, a tampered member and noncanonical ZIP
+spelling all fail closed.
+
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
@@ -421,6 +467,8 @@ for the GPT-partitioned physical recovery artifact,
 `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the complete
 self-contained release layout carrying both recovery image forms and its
 canonical inventory codec,
+`stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for
+the macOS-native ZIP64 transport of that layout,
 plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact, and
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,

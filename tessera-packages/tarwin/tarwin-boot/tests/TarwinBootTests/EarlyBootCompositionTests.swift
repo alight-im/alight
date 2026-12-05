@@ -15,6 +15,8 @@ private struct CompositionFixture {
   var info: BootInfo
   var block: [UInt8]
   var map: [UInt8]
+  var log: [UInt8]
+  var bootSet: [UInt8]
   var blockAddress: UInt64
   var mapAddress: UInt64
   var usableBytes: UInt64
@@ -36,6 +38,7 @@ private func compositionFixture(
   regions.append(contentsOf: usableRegions)
   regions.append(contentsOf: extraRegions)
   regions.sort { $0.base < $1.base }
+  let log = verificationLog()
   var info = emptyBootInfo()
   info.year = 26
   info.month = 11
@@ -45,9 +48,9 @@ private func compositionFixture(
   info.rsdp = 0x50800
   info.mapCount = UInt64(regions.count)
   info.bootSet = 0x20000
-  info.bootSetSize = 0x1800
+  info.bootSetSize = UInt64(verificationBootSet.count)
   info.logAddress = 0x30000
-  info.logSize = 0x1000
+  info.logSize = UInt64(log.count)
   info.kernelVirtual = 0xffff_8000_0000_4000
   info.kernelPhysical = 0x40000
   info.slot = 1
@@ -61,8 +64,24 @@ private func compositionFixture(
   let usable = usableRegions.reduce(UInt64(0)) { $0 + $1.length }
   return CompositionFixture(
     info: info, block: (0..<4096).map { bootInfoByte(info, offset: UInt64($0)) },
-    map: map, blockAddress: 0x10000, mapAddress: 0x12000, usableBytes: usable,
+    map: map, log: log, bootSet: verificationBootSet,
+    blockAddress: 0x10000, mapAddress: 0x12000, usableBytes: usable,
     inventoryScratch: CompositionMemoryInventoryScratch(count: regions.count))
+}
+
+private func admitCompositionMeasuredBoot(
+  _ fixture: CompositionFixture, into composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  fixture.log.withUnsafeBytes { log in
+    fixture.bootSet.withUnsafeBytes { bootSet in
+      if case .failure(let failure) = composition.admitMeasuredBoot(
+        log: log, at: fixture.info.logAddress,
+        bootSet: bootSet, at: fixture.info.bootSet,
+        readPCR: livePCRReader(for: fixture.log))
+      { return failure }
+      return nil
+    }
+  }
 }
 
 private func establishCompositionInventory(
@@ -340,6 +359,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()
   #expect(admitComposition(fixture, into: &composition) == nil)
+  #expect(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
   let usable = establishCompositionInventory(fixture, into: &composition)
   #expect(usable == nil && composition.usableMemoryBytes == fixture.usableBytes)
 
@@ -545,6 +565,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
   let admitted = establishCompositionInventory(fixture, into: &composition)
   try #require(admitted == nil)
   let acpiScratch = CompositionACPIInventoryScratch()
@@ -616,6 +637,56 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   { failure = exact }
   #expect(
     failure == .bootSeedNotTaken && composition.heapLayout == nil
+      && !composition.heapEstablished)
+}
+
+@Test func theHeapCannotPrecedeMeasuredBootAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  try #require(published)
+  var capabilityStates = [UInt8](repeating: 0, count: 2)
+  let activated = capabilityStates.withUnsafeMutableBufferPointer { state in
+    guard case .success(var reduction) = ProcessorCapabilityReduction<BitsetCapabilityEvidence>
+      .admit(population: 2, states: state)
+    else { return false }
+    var features = MachineFeatureWords()
+    features.insert(bit: 3)
+    for index in 0..<2 {
+      guard case .success = reduction.publish(
+        inventoryIndex: index,
+        evidence: BitsetCapabilityEvidence(
+          features: features, physicalAddressBits: 46, virtualAddressBits: 48))
+      else { return false }
+    }
+    if case .success = composition.activateMachineSecurity(reduction: reduction) { return true }
+    return false
+  }
+  try #require(activated)
+  var entropyAdmitted = false
+  if case .success = composition.admitBootEntropy() { entropyAdmitted = true }
+  try #require(entropyAdmitted)
+  var seedTaken = false
+  if case .success = composition.takeBootEntropySeed() { seedTaken = true }
+  try #require(seedTaken)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  { failure = exact }
+  #expect(
+    failure == .measuredBootNotAdmitted && composition.heapLayout == nil
       && !composition.heapEstablished)
 }
 

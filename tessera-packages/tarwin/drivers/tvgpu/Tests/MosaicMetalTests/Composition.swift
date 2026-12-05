@@ -26,7 +26,7 @@ final class CompositionTests: XCTestCase {
         lane.present(
           by: g.client, epoch: 3, now: 1, deadline: 100, operation: .clear(color),
           canRead: { _ in false }
-        ) { d.submit(bytes: $0, by: g.client) { _ in nil } })
+        ) { d.submit(bytes: $0, by: g.client, executionClock: { 1 }) { _ in nil } })
       let limit = ContinuousClock.now + .seconds(5)
       var r: MosaicReceipt?
       repeat {

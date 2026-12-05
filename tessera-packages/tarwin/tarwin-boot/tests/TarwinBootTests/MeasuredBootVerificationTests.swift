@@ -26,7 +26,7 @@ private func digestBytes(_ value: borrowing InlineArray<32, UInt8>) -> [UInt8] {
   return result
 }
 
-private let verificationBootSet: [UInt8] = (0..<256).map { UInt8($0 ^ 0x5a) }
+let verificationBootSet: [UInt8] = (0..<256).map { UInt8($0 ^ 0x5a) }
 
 private func bootSetDigest() -> [UInt8] {
   verificationBootSet.withUnsafeBytes { bytes in
@@ -35,7 +35,7 @@ private func bootSetDigest() -> [UInt8] {
   }
 }
 
-private func verificationLog(
+func verificationLog(
   configurationDigest: UInt8 = 2, developerMode: Bool = false
 ) -> [UInt8] {
   var records = measurementEvent(5, "firmware", digest: [UInt8](repeating: 9, count: 32))
@@ -53,7 +53,7 @@ private func verificationLog(
   return specHeader() + records
 }
 
-private func livePCRReader(
+func livePCRReader(
   for log: [UInt8], wrongIndex: UInt8? = nil, unreadable: UInt8? = nil
 ) -> (UInt8) -> InlineArray<32, UInt8>? {
   let zero = InlineArray<32, UInt8>(repeating: 0)
