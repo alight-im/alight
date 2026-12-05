@@ -1,3 +1,5 @@
+import TarwinHVNested
+
 // §23. Policy inputs come from kernel-owned objects and the intersection of host CPU capabilities.
 public enum HvError: Error {
   case ok, accessDenied, featureUnavailable, invalid, limit, busy, wrongThread, outOfMemory
@@ -57,11 +59,16 @@ public struct GuestCapabilities {
   public let nestedConfidential: Bool
   public let addressBits: UInt64
   public let cpuFeatures: UInt64
+  /// The one nested-virtualization control architecture every processor
+  /// implements. It is nil when nesting is absent, unclassified, or not
+  /// uniform machine-wide; a machine admitted as nested through the composed
+  /// capability set always has one.
+  public let nestedArchitecture: NestedArchitecture?
 
   public init(
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool, nested: Bool,
     confidential: Bool, attestation: Bool, nestedConfidential: Bool, addressBits: UInt64,
-    cpuFeatures: UInt64
+    cpuFeatures: UInt64, nestedArchitecture: NestedArchitecture? = nil
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -72,6 +79,7 @@ public struct GuestCapabilities {
     self.nestedConfidential = nestedConfidential
     self.addressBits = addressBits
     self.cpuFeatures = cpuFeatures
+    self.nestedArchitecture = nestedArchitecture
   }
 }
 
@@ -97,9 +105,17 @@ public func admitGuest(
   _ host: GuestCapabilities, _ configuration: VirtualMachineConfiguration,
   _ hasEntitlement: Bool, _ hasResource: Bool, _ liveMachines: UInt64
 ) -> HvError {
-  admitGuest(
+  let admission = admitGuest(
     host, configuration.addressBits, configuration.cpuFeatures, configuration.nested,
     configuration.confidential, hasEntitlement, hasResource, liveMachines)
+  guard admission == .ok, configuration.nested else { return admission }
+  guard let nestedArchitecture = host.nestedArchitecture else { return .featureUnavailable }
+  switch (configuration.architecture, nestedArchitecture) {
+  case (.aarch64, .aarch64), (.x64, .x64VMX), (.x64, .x64SVM), (.rv64, .rv64):
+    return .ok
+  default:
+    return .featureUnavailable
+  }
 }
 
 public func admitAssignment(

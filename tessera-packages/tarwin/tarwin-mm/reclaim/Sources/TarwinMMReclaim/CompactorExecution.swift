@@ -157,7 +157,27 @@ public struct CompactionPassReport: Equatable {
   public var failed: UInt32 = 0
   public var bytesMoved: UInt64 = 0
   public var exhaustedVictim = false
+  /// At least one victim occupant fit no other shard's packed free tail or
+  /// fixed occupant list in this pass. Smaller occupants may still have
+  /// moved; the bit is evidence that victim emptying is capacity-blocked
+  /// rather than merely unfinished at the execution budget.
+  public var targetExhausted = false
   public init() {}
+}
+
+/// The first victim-shard occupant this pass has not already attempted. The
+/// occupant list is capped by one shard's fixed slot cardinality, so skipping
+/// the pass's bounded attempted set never becomes a scan of pool history.
+private func uncompactedVictimCandidate(
+  segment: borrowing CompressedSegment, victim: Int,
+  wasAttempted: (CompressedPage) -> Bool
+) -> CompressedPage? {
+  var scan = segment.firstOccupant(ofShard: victim)
+  while let occupant = scan {
+    if !wasAttempted(occupant) { return occupant }
+    scan = segment.nextOccupant(after: occupant)
+  }
+  return nil
 }
 
 /// Execute one bounded compaction pass from `victim` into `target`. The pass
@@ -182,23 +202,15 @@ public func executeCompactionPass(
   let limit = blocks < compactionExecutionLimit() ? blocks : compactionExecutionLimit()
 
   while report.attempted < limit {
-    var scan = segment.firstOccupant(ofShard: victim)
-    var candidate: CompressedPage? = nil
-    while let occupant = scan {
-      var alreadyAttempted = false
-      for index in 0..<Int(report.attempted) {
-        if attemptedRefs[index] == occupant {
-          alreadyAttempted = true
-          break
+    guard let candidate = uncompactedVictimCandidate(
+      segment: segment, victim: victim,
+      wasAttempted: { occupant in
+        for index in 0..<Int(report.attempted) where attemptedRefs[index] == occupant {
+          return true
         }
+        return false
       }
-      if !alreadyAttempted {
-        candidate = occupant
-        break
-      }
-      scan = segment.nextOccupant(after: occupant)
-    }
-    guard let candidate else {
+    ) else {
       report.exhaustedVictim = true
       break
     }
@@ -215,11 +227,90 @@ public func executeCompactionPass(
   return report
 }
 
+/// Choose the byte shard into which one victim occupant compacts. The target
+/// is the fullest shard whose packed free tail still fits the block — best
+/// fit — so evacuation packs compressed bytes instead of spreading them back
+/// across the pool. Occupancy-list capacity is part of fitness: tarwin-mm's
+/// multi-shard contract fixes exactly 64 slots per shard, and a block moved
+/// into a full list could not be enumerated for later eviction even though
+/// its bytes fit. The scan is over the segment's fixed shard geometry, never
+/// compressed blocks or pool history.
+public func pickCompactionTarget(
+  segment: borrowing CompressedSegment, victim: Int, blockBytes: UInt64
+) -> Int? {
+  guard blockBytes <= UInt64(Int.max), segment.shardUsedBytes(victim) != nil
+  else { return nil }
+  let needed = Int(blockBytes)
+  var target = -1
+  var targetFree = Int.max
+  var shard = 0
+  while let free = segment.shardFreeBytes(shard) {
+    let occupancy = segment.shardOccupancyCount(shard) ?? Int.max
+    if shard != victim, free >= needed, free < targetFree, occupancy < 64 {
+      target = shard
+      targetFree = free
+    }
+    shard += 1
+  }
+  return target < 0 ? nil : target
+}
+
+/// Execute one bounded victim-emptying pass without a caller-nominated
+/// target. Every attempted block receives its own best-fit target from the
+/// segment's current packed occupancy, so one full destination does not make
+/// the pass waste its budget on blocks another shard can accept. A candidate
+/// for which no target exists is attempted exactly once and recorded in the
+/// same fixed inline cursor discipline as a refused move; smaller candidates
+/// later in the victim list are still considered because compressed block
+/// sizes differ.
+public func executeBestFitCompactionPass(
+  segment: inout CompressedSegment,
+  victim: Int,
+  blocks: UInt32
+) -> CompactionPassReport {
+  var report = CompactionPassReport()
+  var attemptedRefs = InlineArray<32, CompressedPage?>(repeating: nil)
+  let limit = blocks < compactionExecutionLimit() ? blocks : compactionExecutionLimit()
+
+  while report.attempted < limit {
+    guard let candidate = uncompactedVictimCandidate(
+      segment: segment, victim: victim,
+      wasAttempted: { occupant in
+        for index in 0..<Int(report.attempted) where attemptedRefs[index] == occupant {
+          return true
+        }
+        return false
+      }
+    ) else {
+      report.exhaustedVictim = true
+      break
+    }
+
+    attemptedRefs[Int(report.attempted)] = candidate
+    report.attempted += 1
+    guard let target = pickCompactionTarget(
+      segment: segment, victim: victim, blockBytes: candidate.storedBytes)
+    else {
+      report.failed += 1
+      report.targetExhausted = true
+      continue
+    }
+    if segment.moveCompressedBlock(candidate, toShard: target) {
+      report.moved += 1
+      report.bytesMoved += candidate.storedBytes
+    } else {
+      report.failed += 1
+    }
+  }
+  return report
+}
+
 /// True when victim-emptying work remains after a pass. A pass that spent its
-/// budget may simply have more occupants; a pass whose every additional
-/// candidate failed against this target also has work remains, but the
-/// composition must choose another target rather than repeating the same one
-/// in a loop.
+/// budget may simply have more occupants. Failure evidence means the victim
+/// is not empty, but not that immediate repetition is useful: a fixed-target
+/// pass needs another target, while a pass with `targetExhausted` needs more
+/// pool capacity or smaller compressed blocks before the same victim can
+/// finish.
 public func compactionWorkRemains(_ report: CompactionPassReport) -> Bool {
   return !report.exhaustedVictim || report.failed != 0
 }

@@ -415,6 +415,247 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertTrue(world.host.snapshotBox.snapshots.isEmpty)
   }
 
+  /// §16.1 and §16.4: a large reply's sleeping capture is prepared before
+  /// the service reply operation and consumed exactly once by its channel
+  /// commit.
+  func testLargeServiceReplyConsumesOnePreparedCapture() {
+    let world = ServiceWorld(
+      userWords: 32 * 512, queueBytes: 32 * 1024, channelTransfers: true)
+    let rig = world.rig
+    let channel = world.channel()
+    let count = 16 * 1024
+    let request = serviceWire(31, response: false, byteCount: count, fill: 45)
+    let answer = serviceWire(31, response: true, byteCount: count, fill: 91)
+    let requestOffset = 0x8000
+    let answerOffset = 0xC000
+    let receiveOffset = 0x10000
+    let responseOffset = 0x14000
+    let scratchOffset = 0x18000
+    func userAddress(_ offset: Int) -> UInt64 { Host.userBase + UInt64(offset) }
+    for (offset, bytes) in [(requestOffset, request), (answerOffset, answer)] {
+      let base = UnsafeMutableRawPointer(world.host.words) + offset
+      for (index, byte) in bytes.enumerated() {
+        base.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+      }
+    }
+
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.calls.call(
+        TarwinCall.channelCall,
+        [
+          channel.a, userAddress(requestOffset), UInt64(count), userAddress(scratchOffset), 0,
+          userAddress(responseOffset), UInt64(count), userAddress(scratchOffset + 8), 0,
+          UInt64.max, 0, 0,
+        ])
+    }
+    waitUntil { world.host.isBlocked(self.client) }
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let received = thread.receives.call(
+        TarwinCall.serviceReceive,
+        [
+          channel.b, userAddress(receiveOffset), UInt64(count),
+          userAddress(scratchOffset + 16), 0, UInt64.max,
+        ])
+      world.host.snapshotBox.events.removeAll()
+      let replied = thread.replies.call(
+        TarwinCall.serviceReply,
+        [
+          channel.b, received.first, userAddress(answerOffset), UInt64(count),
+          userAddress(scratchOffset + 24), 0,
+        ])
+      return (received.status, received.first, replied.status)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, 0)
+    XCTAssertEqual(served.1, 31)
+    XCTAssertEqual(served.2, 0)
+    XCTAssertEqual(called.status, 0)
+    XCTAssertEqual(called.first, UInt64(count))
+    XCTAssertEqual(world.host.snapshotBox.events, ["prepare", "capture", "finish"])
+    XCTAssertTrue(world.host.snapshotBox.snapshots.isEmpty)
+    let response = UnsafeMutableRawPointer(world.host.words) + responseOffset
+    XCTAssertEqual(response.load(fromByteOffset: 24, as: UInt8.self), 91)
+  }
+
+  /// The waiting form is the same reply operation: its large response is
+  /// consumed once, and the call then takes the already queued next request
+  /// in the buffers the response came from.
+  func testLargeWaitingReplyConsumesOnePreparedCaptureAndTakesNextRequest() {
+    let world = ServiceWorld(
+      userWords: 40 * 512, queueBytes: 32 * 1024, channelTransfers: true)
+    let rig = world.rig
+    let channel = world.channel()
+    let count = 16 * 1024
+    let firstRequest = serviceWire(41, response: false, byteCount: count, fill: 51)
+    let secondRequest = serviceWire(42, response: false, byteCount: 64, fill: 52)
+    let answer = serviceWire(41, response: true, byteCount: count, fill: 93)
+    let secondAnswer = serviceWire(42, response: true, byteCount: 64, fill: 94)
+    let firstRequestOffset = 0x8000
+    let secondRequestOffset = 0xC000
+    let answerOffset = 0x10000
+    let receiveOffset = 0x14000
+    let firstResponseOffset = 0x18000
+    let secondResponseOffset = 0x1C000
+    let scratchOffset = 0x20000
+    let secondAnswerOffset = 0x21000
+    func userAddress(_ offset: Int) -> UInt64 { Host.userBase + UInt64(offset) }
+    for (offset, bytes) in [
+      (firstRequestOffset, firstRequest), (secondRequestOffset, secondRequest),
+      (answerOffset, answer), (secondAnswerOffset, secondAnswer),
+    ] {
+      let base = UnsafeMutableRawPointer(world.host.words) + offset
+      for (index, byte) in bytes.enumerated() {
+        base.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+      }
+    }
+
+    let firstCalling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.calls.call(
+        TarwinCall.channelCall,
+        [
+          channel.a, userAddress(firstRequestOffset), UInt64(count),
+          userAddress(scratchOffset), 0,
+          userAddress(firstResponseOffset), UInt64(count), userAddress(scratchOffset + 8), 0,
+          UInt64.max, 0, 0,
+        ])
+    }
+    waitUntil { world.host.isBlocked(self.client) }
+    let secondCalling = rig.thread(other, on: 0, qos: SchedClass.background) {
+      var thread = ServiceThread(rig, world.client, slot: self.other)
+      return thread.calls.call(
+        TarwinCall.channelCall,
+        [
+          channel.a, userAddress(secondRequestOffset), 64, userAddress(scratchOffset + 32), 0,
+          userAddress(secondResponseOffset), 1024, userAddress(scratchOffset + 40), 0,
+          UInt64.max, 0, 0,
+        ])
+    }
+    waitUntil { world.host.isBlocked(self.other) }
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let received = thread.receives.call(
+        TarwinCall.serviceReceive,
+        [
+          channel.b, userAddress(receiveOffset), UInt64(count),
+          userAddress(scratchOffset + 64), 0, UInt64.max,
+        ])
+      world.host.snapshotBox.events.removeAll()
+      let fused = thread.replies.call(
+        TarwinCall.serviceReply,
+        [
+          channel.b, received.first, userAddress(answerOffset),
+          ServiceReplyWait.byteWord(count: UInt64(count), capacity: 1024),
+          userAddress(scratchOffset + 128),
+          ServiceReplyWait.handleWord(count: 0, capacity: 0),
+        ])
+      let secondReplied = thread.replies.call(
+        TarwinCall.serviceReply,
+        [
+          channel.b, fused.first, userAddress(secondAnswerOffset), 64,
+          userAddress(scratchOffset + 192), 0,
+        ])
+      return (received.status, received.first, fused.status, fused.first, fused.second,
+        secondReplied.status)
+    }
+    guard let served = serving.result(), let firstCalled = firstCalling.result(),
+      let secondCalled = secondCalling.result()
+    else { return }
+    XCTAssertEqual(served.0, 0)
+    XCTAssertEqual(served.1, 41)
+    XCTAssertEqual(served.2, 0)
+    XCTAssertEqual(served.3, 42)
+    XCTAssertEqual(served.4 >> 32, 64)
+    XCTAssertEqual(served.5, 0)
+    XCTAssertEqual(firstCalled.status, 0)
+    XCTAssertEqual(firstCalled.first, UInt64(count))
+    XCTAssertEqual(secondCalled.status, 0)
+    XCTAssertEqual(secondCalled.first, 64)
+    XCTAssertEqual(world.host.snapshotBox.events, ["prepare", "capture", "finish"])
+    XCTAssertTrue(world.host.snapshotBox.snapshots.isEmpty)
+    let firstResponse = UnsafeMutableRawPointer(world.host.words) + firstResponseOffset
+    XCTAssertEqual(firstResponse.load(fromByteOffset: 24, as: UInt8.self), 93)
+  }
+
+  /// A malformed large response never reaches the channel commit: finishing
+  /// the waiting reply releases its unused prepared capture exactly once,
+  /// and the live call can still be answered afterwards.
+  func testLargeWaitingReplyRefusalReleasesItsPreparedCapture() {
+    let world = ServiceWorld(
+      userWords: 32 * 512, queueBytes: 32 * 1024, channelTransfers: true)
+    let rig = world.rig
+    let channel = world.channel()
+    let count = 16 * 1024
+    let request = serviceWire(43, response: false, byteCount: count, fill: 53)
+    let malformed = serviceWire(0, response: true, byteCount: count, fill: 95)
+    let answer = serviceWire(43, response: true, byteCount: 64, fill: 96)
+    let requestOffset = 0x8000
+    let malformedOffset = 0xC000
+    let receiveOffset = 0x10000
+    let responseOffset = 0x14000
+    let scratchOffset = 0x18000
+    let answerOffset = 0x19000
+    func userAddress(_ offset: Int) -> UInt64 { Host.userBase + UInt64(offset) }
+    for (offset, bytes) in [
+      (requestOffset, request), (malformedOffset, malformed), (answerOffset, answer),
+    ] {
+      let base = UnsafeMutableRawPointer(world.host.words) + offset
+      for (index, byte) in bytes.enumerated() {
+        base.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+      }
+    }
+
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.calls.call(
+        TarwinCall.channelCall,
+        [
+          channel.a, userAddress(requestOffset), UInt64(count), userAddress(scratchOffset), 0,
+          userAddress(responseOffset), UInt64(count), userAddress(scratchOffset + 8), 0,
+          UInt64.max, 0, 0,
+        ])
+    }
+    waitUntil { world.host.isBlocked(self.client) }
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let received = thread.receives.call(
+        TarwinCall.serviceReceive,
+        [
+          channel.b, userAddress(receiveOffset), UInt64(count),
+          userAddress(scratchOffset + 16), 0, UInt64.max,
+        ])
+      world.host.snapshotBox.events.removeAll()
+      let refused = thread.replies.call(
+        TarwinCall.serviceReply,
+        [
+          channel.b, received.first, userAddress(malformedOffset),
+          ServiceReplyWait.byteWord(count: UInt64(count), capacity: 1024),
+          userAddress(scratchOffset + 32),
+          ServiceReplyWait.handleWord(count: 0, capacity: 0),
+        ])
+      let replied = thread.replies.call(
+        TarwinCall.serviceReply,
+        [
+          channel.b, received.first, userAddress(answerOffset), 64,
+          userAddress(scratchOffset + 64), 0,
+        ])
+      return (received.status, refused.status, replied.status)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, 0)
+    XCTAssertNotEqual(served.1, 0)
+    XCTAssertEqual(served.2, 0)
+    XCTAssertEqual(called.status, 0)
+    XCTAssertEqual(called.first, 64)
+    XCTAssertEqual(world.host.snapshotBox.events, ["prepare", "finish"])
+    XCTAssertTrue(world.host.snapshotBox.snapshots.isEmpty)
+  }
+
   func testACallWithNoReceiverWaitsAndItsServerInheritsTheCallersClass() {
     let world = ServiceWorld()
     let rig = world.rig

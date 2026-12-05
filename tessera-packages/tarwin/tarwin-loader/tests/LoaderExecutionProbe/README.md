@@ -22,9 +22,10 @@ root as its only trust anchor.
   out of the archive on the host.
 - x64 and rv64: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
   image of the machine (one executable page holding a landing pad and a
-  return, a writable data fragment with RELR, authenticated, function-import
-  and runtime-entry slots, the loader-record directory for those slots, and
-  the machine's baseline target note) and signs it with the kernel's own
+  return, a writable data fragment with RELR, authenticated, function-import,
+  runtime-entry and dispatch slots, the loader-record directory for those
+  slots and dispatch candidates, and the machine's baseline target note) and
+  signs it with the kernel's own
   Ed25519 and ML-DSA-65 code under a probe-only root (decision LD-128). It
   writes nothing unless the loader admits the image on the host.
 
@@ -34,7 +35,7 @@ root as its only trust anchor.
 | `loader-expiry` | expired delivery unit, expired certificate, revoked build identifier |
 | `loader-target` | later train, missing CPU feature, other architectures, altered and expired together |
 | `loader-page` | page verified at page-in; outside the segment; altered after load (code and padding); image stays invalid afterwards |
-| `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import and runtime records stage and bind to their validated slots, and a missing import or runtime resolution rolls every earlier write back; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
+| `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime and dispatch records stage and bind to their validated slots, dispatch selects its featureless default without the optional feature and its preferred candidate with it, and a missing import or runtime resolution rolls every earlier write back; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -50,8 +51,10 @@ count of admission, a refusal, one page-in and each relocation pass
   so on those two machines signer and verifier share an implementation; only
   the aarch64 image has an independent signer. Their import resolution input
   is the probe's trusted constant, not a framework loaded through a dependency
-  closure; dispatch, TLS, feature and GPU tables remain absent. The
-  independent aarch64 image has no relocation write before its import, so its
+  closure; TLS, feature and GPU tables remain absent. Dispatch resolution is
+  exercised against a trusted feature snapshot both with and without the
+  candidate's optional feature. The independent aarch64 image has no
+  relocation write before its import, so its
   rollback case proves a refusal leaves that slot in its signed state;
   rollback of earlier relocation writes is the x64/rv64 case above.
 - On aarch64 authenticated relocations are signed with `pacia` under a key

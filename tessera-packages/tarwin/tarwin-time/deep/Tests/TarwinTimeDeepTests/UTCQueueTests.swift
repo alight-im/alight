@@ -20,13 +20,13 @@ private struct UTCFakeHardware: DeepDeadlineTimerHardware {
 
 final class DeepUTCQueueTests: XCTestCase {
   private func withQueue<Result>(
-    wakesSystem: Bool = true,
+    identity: UInt64 = 77, capacity: Int = 8, wakesSystem: Bool = true,
     _ body: (inout DeepUTCTimerQueue) throws -> Result
   ) throws -> Result {
-    var slots = Array(repeating: TimerSlot(), count: 8)
+    var slots = Array(repeating: TimerSlot(), count: capacity)
     return try slots.withUnsafeMutableBufferPointer { storage in
       guard var queue = DeepUTCTimerQueue(
-        storage: storage, identity: 77, wakesSystem: wakesSystem)
+        storage: storage, identity: identity, wakesSystem: wakesSystem)
       else {
         XCTFail("UTC queue refused valid fixed storage")
         throw XCTSkip("queue construction failed")
@@ -36,6 +36,7 @@ final class DeepUTCQueueTests: XCTestCase {
   }
 
   private func withLane<Result>(
+    identityBase: UInt64 = 11,
     _ body: (inout DeepTimerLane) throws -> Result
   ) throws -> Result {
     var monotonicSlots = Array(repeating: TimerSlot(), count: 4)
@@ -45,7 +46,8 @@ final class DeepUTCQueueTests: XCTestCase {
       try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
         try centerSlots.withUnsafeMutableBufferPointer { centerStorage in
           guard let identities = DeepTimerLaneIdentities(
-            monotonicQueue: 11, bootQueue: 22, center: 33),
+            monotonicQueue: identityBase, bootQueue: identityBase + 11,
+            center: identityBase + 22),
             var lane = DeepTimerLane(
               monotonicStorage: monotonicStorage, bootStorage: bootStorage,
               centerStorage: centerStorage, identities: identities, wakesSystem: true)
@@ -210,6 +212,245 @@ final class DeepUTCQueueTests: XCTestCase {
           lane.finishComparatorInterrupt(clock: clock, hardware: &hardware),
           .idle(cancelled: false, uncertain: false))
         XCTAssertNil(lane.programmedComparator)
+      }
+    }
+  }
+
+  /// UTC migration is ownership transfer, not cancellation and re-arming.
+  /// The destination receives the original key evidence, exact wake mark,
+  /// explicit coalescing width and wall-clock periodic phase.
+  func testUTCMigrationPreservesExactArmingAndKeyEvidence() throws {
+    try withQueue(identity: 71) { source in
+      try withQueue(identity: 72) { destination in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let oneShot = try XCTUnwrap(
+          source.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+            tolerance: .standard, slack: 40, cookie: 9))
+        let periodic = try XCTUnwrap(
+          source.armPeriodic(firstUTC: 10_200, period: 30, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 10, wakeSource: true))
+        XCTAssertTrue(source.isWakeSource(periodic))
+
+        let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 4)
+        defer { entries.deallocate() }
+        let batch = unsafe destination.migrateTimers(from: &source, into: entries)
+        XCTAssertEqual(batch, DeepUTCTimerMigrationBatch(moved: 2, remaining: 0, refused: false))
+        XCTAssertTrue(batch.complete)
+        XCTAssertEqual(entries[0].cookie, 9)
+        XCTAssertEqual(entries[0].source, oneShot)
+        XCTAssertEqual(entries[1].cookie, 10)
+        XCTAssertEqual(entries[1].source, periodic)
+        XCTAssertNotEqual(entries[0].destination, oneShot)
+        XCTAssertEqual(source.count, 0)
+        XCTAssertEqual(destination.count, 2)
+        XCTAssertFalse(source.cancel(oneShot))
+        XCTAssertTrue(destination.isWakeSource(entries[1].destination))
+
+        // Explicit width 40 survives exactly. Recomputing standard slack
+        // would publish a later window end than UTC 10,140 (Boot 140).
+        XCTAssertEqual(destination.publication(clock: clock, counter: 0), .windowEnd(140))
+
+        var expirations = Array(repeating:
+          TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false), count: 2)
+        let drainedOneShot = expirations.withUnsafeMutableBufferPointer { output in
+          destination.takeExpirationBatch(clock: clock, counter: 100, into: output)
+        }
+        XCTAssertEqual(drainedOneShot, 1)
+        XCTAssertEqual(expirations[0].cookie, 9)
+        XCTAssertEqual(expirations[0].firedAt, 10_100)
+        XCTAssertFalse(expirations[0].more)
+
+        // The periodic phase remains firstUTC + n * period. At UTC 10,235
+        // the expired shots are 10,200 and 10,230, and the timer remains
+        // armed for 10,260 rather than reanchoring at the migration or drain.
+        let drainedPeriodic = expirations.withUnsafeMutableBufferPointer { output in
+          destination.takeExpirationBatch(clock: clock, counter: 235, into: output)
+        }
+        XCTAssertEqual(drainedPeriodic, 1)
+        XCTAssertEqual(expirations[0].cookie, 10)
+        XCTAssertEqual(expirations[0].expirations, 2)
+        XCTAssertEqual(expirations[0].firedAt, 10_235)
+        XCTAssertTrue(expirations[0].more)
+      }
+    }
+  }
+
+  /// A small caller-provided UTC migration batch is continuation evidence,
+  /// not refusal. Repeating the bounded operation drains the finite source in
+  /// exact UTC deadline order.
+  func testUTCMigrationBatchCanContinueWithoutRefusal() throws {
+    try withQueue(identity: 71) { source in
+      try withQueue(identity: 72) { destination in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        var keys: [TimerKey] = []
+        for (deadline, cookie) in [(10_300, 3), (10_100, 1), (10_200, 2)] as [(UInt64, UInt64)] {
+          keys.append(try XCTUnwrap(
+            source.arm(deadlineUTC: deadline, clock: clock, counter: 0,
+              tolerance: .strict, cookie: cookie)))
+        }
+        let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 2)
+        defer { entries.deallocate() }
+
+        let first = unsafe destination.migrateTimers(from: &source, into: entries)
+        XCTAssertEqual(first, DeepUTCTimerMigrationBatch(moved: 2, remaining: 1, refused: false))
+        XCTAssertFalse(first.complete)
+        XCTAssertEqual(entries[0].source, keys[1])
+        XCTAssertEqual(entries[0].cookie, 1)
+        XCTAssertEqual(entries[1].source, keys[2])
+        XCTAssertEqual(entries[1].cookie, 2)
+
+        let second = unsafe destination.migrateTimers(from: &source, into: entries)
+        XCTAssertEqual(second, DeepUTCTimerMigrationBatch(moved: 1, remaining: 0, refused: false))
+        XCTAssertTrue(second.complete)
+        XCTAssertEqual(entries[0].source, keys[0])
+        XCTAssertEqual(entries[0].cookie, 3)
+      }
+    }
+  }
+
+  /// Wake capability is part of UTC migration compatibility. Refusal happens
+  /// before destructive export, so the source timer remains live under its
+  /// original key rather than being dropped or stripped of its mark.
+  func testUTCWakeIncapableDestinationRefusesMigrationNondestructively() throws {
+    try withQueue(identity: 71) { source in
+      try withQueue(identity: 72, wakesSystem: false) { destination in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let key = try XCTUnwrap(
+          source.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 9, wakeSource: true))
+        let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+        defer { entries.deallocate() }
+
+        let batch = unsafe destination.migrateTimers(from: &source, into: entries)
+        XCTAssertEqual(batch, DeepUTCTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+        XCTAssertEqual(source.count, 1)
+        XCTAssertEqual(destination.count, 0)
+        XCTAssertTrue(source.isWakeSource(key))
+        XCTAssertTrue(source.cancel(key))
+      }
+    }
+  }
+
+  /// The composed CPU-migration form republishes both lane centers in the
+  /// same operation and programs only the destination comparator. The source
+  /// center loses the UTC projection while the destination center gains the
+  /// exact Boot window for the unmoved wall-clock deadline.
+  func testUTCMigrationRepublishesLanesAndReplansDestination() throws {
+    try withQueue(identity: 71) { sourceQueue in
+      try withQueue(identity: 72) { destinationQueue in
+        try withLane(identityBase: 11) { sourceLane in
+          try withLane(identityBase: 44) { destinationLane in
+            let clock = try XCTUnwrap(SystemClocks(
+              frequency: 1_000_000_000, counter: 0, utc: 10_000))
+            let oldKey = try XCTUnwrap(
+              sourceQueue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+                tolerance: .strict, cookie: 19))
+            let sourceRegistration = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 71, domain: .boot))
+            let destinationRegistration = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .boot))
+            XCTAssertTrue(
+              sourceQueue.publish(
+                into: &sourceLane, key: sourceRegistration, clock: clock, counter: 0))
+
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 2)
+            defer { entries.deallocate() }
+            var hardware = UTCFakeHardware()
+            let migrated = unsafe destinationQueue.migrateTimersAndReplan(
+              from: &sourceQueue,
+              sourceLane: &sourceLane, sourceKey: sourceRegistration,
+              into: &destinationLane, key: destinationRegistration,
+              clock: clock, counter: 0, hardware: &hardware, output: entries)
+
+            XCTAssertEqual(
+              migrated.mutation,
+              DeepUTCTimerMigrationBatch(moved: 1, remaining: 0, refused: false))
+            XCTAssertEqual(
+              migrated.comparator, .armed(counter: 100, changed: true, uncertain: false))
+            XCTAssertEqual(hardware.programmed, 100)
+            XCTAssertEqual(entries[0].source, oldKey)
+            XCTAssertFalse(sourceQueue.cancel(oldKey))
+
+            let now = try XCTUnwrap(clock.read(counter: 0))
+            XCTAssertNil(sourceLane.nextDeadline(at: now))
+            XCTAssertEqual(
+              destinationLane.nextDeadline(at: now),
+              DeepNextDeadline(
+                source: destinationRegistration, domain: .boot,
+                windowEnd: 100, boot: 100, due: false))
+          }
+        }
+      }
+    }
+  }
+
+  /// A wrong-domain destination registration is detected before destructive
+  /// export. The UTC source queue remains the owner of its live timer.
+  func testUTCMigrationRejectsWrongLaneDomainNondestructively() throws {
+    try withQueue(identity: 71) { sourceQueue in
+      try withQueue(identity: 72) { destinationQueue in
+        try withLane(identityBase: 11) { sourceLane in
+          try withLane(identityBase: 44) { destinationLane in
+            let clock = try XCTUnwrap(SystemClocks(
+              frequency: 1_000_000_000, counter: 0, utc: 10_000))
+            let key = try XCTUnwrap(
+              sourceQueue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+                tolerance: .strict, cookie: 23))
+            let sourceRegistration = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 71, domain: .boot))
+            let wrongDestination = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .monotonic))
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+            defer { entries.deallocate() }
+
+            let batch = unsafe destinationQueue.migrateTimersAndPublish(
+              from: &sourceQueue,
+              sourceLane: &sourceLane, sourceKey: sourceRegistration,
+              into: &destinationLane, key: wrongDestination,
+              clock: clock, counter: 0, output: entries)
+            XCTAssertEqual(batch, DeepUTCTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+            XCTAssertEqual(sourceQueue.count, 1)
+            XCTAssertEqual(destinationQueue.count, 0)
+            XCTAssertTrue(sourceQueue.cancel(key))
+          }
+        }
+      }
+    }
+  }
+
+  /// UTC CPU-offline migration is a bulk operation whose cost remains the
+  /// heap removal and insertion of the timers actually moved, never a scan of
+  /// unrelated queue state. Each measured round moves a full queue across and
+  /// back, keeping both directions at scale.
+  func testUTCQueueRoundTripMigrationBenchmark() throws {
+    try withQueue(identity: 71, capacity: 1_024) { source in
+      try withQueue(identity: 72, capacity: 1_024) { destination in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        for i in 0..<1_024 {
+          XCTAssertNotNil(
+            source.arm(deadlineUTC: 20_000 + UInt64(i) * 17, clock: clock, counter: 0,
+              tolerance: .strict, cookie: UInt64(i + 1)))
+        }
+        let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1_024)
+        defer { entries.deallocate() }
+        withUnsafeMutablePointer(to: &source) { sourcePointer in
+          withUnsafeMutablePointer(to: &destination) { destinationPointer in
+            measure {
+              let forward = unsafe destinationPointer.pointee.migrateTimers(
+                from: &sourcePointer.pointee, into: entries)
+              let backward = unsafe sourcePointer.pointee.migrateTimers(
+                from: &destinationPointer.pointee, into: entries)
+              XCTAssertEqual(forward.moved, 1_024)
+              XCTAssertEqual(backward.moved, 1_024)
+            }
+          }
+        }
+        XCTAssertEqual(source.count, 1_024)
+        XCTAssertEqual(destination.count, 0)
       }
     }
   }

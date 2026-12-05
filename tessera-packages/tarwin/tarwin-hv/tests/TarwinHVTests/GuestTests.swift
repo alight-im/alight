@@ -1,3 +1,4 @@
+import TarwinHVNested
 import Testing
 
 @testable import TarwinHV
@@ -121,4 +122,29 @@ func configurationAdmissionUsesValidatedShapeAndHostFacts() {
     return
   }
   #expect(admitGuest(host, tooWide, true, false, 0) == HvError.featureUnavailable)
+}
+
+@Test
+func nestedConfigurationAdmissionRequiresTheMatchingControlArchitecture() {
+  func host(_ architecture: NestedArchitecture?) -> GuestCapabilities {
+    GuestCapabilities(
+      stageTwo: true, interruptController: true, architecturalTimer: true,
+      nested: true, confidential: false, attestation: false, nestedConfidential: false,
+      addressBits: 48, cpuFeatures: 0, nestedArchitecture: architecture)
+  }
+  guard let x64 = VirtualMachineConfiguration(
+    architecture: .x64, interruptController: .localApic, addressBits: 48,
+    cpuFeatures: 0, nested: true, confidential: false),
+    let aarch64 = VirtualMachineConfiguration(
+      architecture: .aarch64, interruptController: .vGicv3Its, addressBits: 48,
+      cpuFeatures: 0, nested: true, confidential: false)
+  else {
+    Issue.record("valid nested configurations refused")
+    return
+  }
+
+  #expect(admitGuest(host(.x64VMX), x64, true, true, 0) == .ok)
+  #expect(admitGuest(host(.x64SVM), x64, true, true, 0) == .ok)
+  #expect(admitGuest(host(nil), x64, true, true, 0) == .featureUnavailable)
+  #expect(admitGuest(host(.x64VMX), aarch64, true, true, 0) == .featureUnavailable)
 }

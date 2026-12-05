@@ -290,7 +290,10 @@ a channel's kernel buffers; a larger one goes through the channel. In the
 copy-on-write size range the sleeping capture of a blocking call's request
 is prepared before the CPU, handle-table, service and channel commit work;
 the commit consumes that one preparation, and a refusal before the commit
-releases it unused.
+releases it unused. A large `Service.reply` response follows the same rule
+in both its plain and reply-and-receive forms: the capture is prepared
+before the service operation, consumed once by the reply's channel commit,
+and released unused when validation refuses the response first.
 
 When the table of the thread that runs has no room for the handles, a
 `Channel.call` fails with `TooManyHandles` and the reply's handles are
