@@ -483,7 +483,10 @@ fi
 # point this harness exists to wire — the executable scripts (every run.sh,
 # check*.sh and *-tests.sh, the names the probes and gates below carry) and
 # the Swift packages carrying a test target, whose suites no dependency
-# build ever runs — and report each one the harness never names. As with
+# build ever runs — and report each one the harness never names. The suite
+# scan also covers the adjacent integration roots this gate deliberately
+# enters outside the Tarwin tree: NativeDriverKit, LibTessera's Tarwin
+# backend and the Tessera boot compositions. As with
 # the preflight the diagnostic is a warning rather than a failure: the
 # scripts and suites already wired still execute and fail on their own
 # verdicts, and a host missing their emulators or toolchains never reaches
@@ -553,11 +556,22 @@ coverage_unwired_suites=$out/coverage-unwired-suites
 # may be a slash, because a direct invocation names the path through $root;
 # the tree has no two entry points whose relative paths suffix one another,
 # so that admission cannot pass one entry point's wiring off as another's.
-# Dots are the one expression metacharacter the tree's paths carry, so
-# escape them for the boundary match.
+# Dots and plus signs are the expression metacharacters the tree's paths
+# carry, so escape them for the boundary match.
 coverage_wired() {
-    coverage_pattern=$(printf '%s' "$1" | sed 's/\./\\./g')
+    coverage_pattern=$(printf '%s' "$1" | sed 's/[.+]/\\&/g')
     grep -Eq "(^|[^a-z0-9_.+-])$coverage_pattern([^a-z0-9_./+-]|$)" "$coverage_harness"
+}
+
+# A suite is wired only by a package test invocation, never by a mere
+# mention or a build whose dependency products never execute the tests. In
+# particular NativeDriverKit's deployment-floor probe names its Package.swift
+# whether or not the suite is ever run; use the strict match for the
+# adjacent suites, whose invocations are direct rather than through the
+# package-list loops below.
+coverage_wired_suite() {
+    coverage_pattern=$(printf '%s' "$1" | sed 's/[.+]/\\&/g')
+    grep -Eq -- "swift[[:space:]]+test[[:space:]].*--package-path(=|[[:space:]])[\"']?[^[:space:]\"']*$coverage_pattern([^a-z0-9_./+-]|$)" "$coverage_harness"
 }
 find "$root" -type f \( -name run.sh -o -name 'check*.sh' -o -name '*-tests.sh' \) -print |
     awk -v root="$root/" '
@@ -586,8 +600,40 @@ find "$root" -type f -name Package.swift -print |
         if coverage_wired "$coverage_key"; then continue; fi
         printf '%s\n' "$coverage_package" >> "$coverage_unwired_suites"
     done
+# The adjacent suites are rooted outside the Tarwin tree, so scan each root
+# separately and key it by the same relative spelling the invocations below
+# use through `$root`. devicekit is itself the package root; libtessera and
+# tessera/build carry one package in each subdirectory beneath them.
+for coverage_integration_root in ../devicekit ../libtessera ../tessera/build; do
+    coverage_scan=$root/$coverage_integration_root
+    [ -d "$coverage_scan" ] || continue
+    find "$coverage_scan" -type f -name Package.swift -print |
+        awk -v root="$coverage_scan/" '
+            index($0, root) == 1 {
+                path = substr($0, length(root) + 1)
+                if (!seen[tolower(path)]++) print $0
+            }
+        ' | sort | while IFS= read -r coverage_manifest; do
+            coverage_path=${coverage_manifest#$coverage_scan/}
+            case $coverage_path in
+                Package.swift) coverage_package= ;;
+                */Package.swift) coverage_package=${coverage_path%/Package.swift} ;;
+                *) continue ;;
+            esac
+            if ! grep -q 'testTarget' "$coverage_manifest" 2>/dev/null; then continue; fi
+            if [ -n "$coverage_package" ]; then
+                coverage_package=$coverage_integration_root/$coverage_package
+            else
+                coverage_package=$coverage_integration_root
+            fi
+            coverage_key=$(printf '%s' "$coverage_package" | tr 'A-Z' 'a-z')
+            if grep -Fxq "$coverage_key" "$coverage_indirect_suites_file"; then continue; fi
+            if coverage_wired_suite "$coverage_key"; then continue; fi
+            printf '%s\n' "$coverage_package" >> "$coverage_unwired_suites"
+        done
+done
 if [ -s "$coverage_unwired_scripts" ] || [ -s "$coverage_unwired_suites" ]; then
-    echo "platform-tests.sh: tree entry point(s) this harness never wires (added in their package without the root gate following):" >&2
+    echo "platform-tests.sh: integration entry point(s) this harness never wires (added in their package without the root gate following):" >&2
     while IFS= read -r coverage_script; do
         echo "  script: $coverage_script" >&2
     done < "$coverage_unwired_scripts"
@@ -1245,7 +1291,7 @@ fi
 
 native_driverkit_suite_blocked() {
     case $1 in
-        drivers/rtc|drivers/usb|tarwin-gpu/kmetal-driver/tarwin-address|tarwin-gpu/kmetal-driver/tarwin-fence)
+        ../devicekit|drivers/rtc|drivers/usb|tarwin-gpu/kmetal-driver/tarwin-address|tarwin-gpu/kmetal-driver/tarwin-fence)
             [ -z "$native_driverkit_host_ready" ]
             ;;
         *) return 1 ;;
@@ -1316,6 +1362,20 @@ if have_swiftq; then
         --scratch-path "$out/host-boot-update" --filter TarwinUpdateTests
     run_swiftq swift test --package-path "$root/tarwin-panic/recovery" \
         --scratch-path "$out/host-panic-recovery" --filter TarwinPanicRecoveryTests
+
+    # NativeDriverKit is the user-mode driver boundary underneath the native
+    # driver integrations below: its suite exercises device access and DMA
+    # domain behaviour through the real LibTesseraTarwin call surface rather
+    # than only as a dependency of the rtc, usb and KMetal suites. It stands
+    # behind the same deployment-floor probe: while either foreign manifest
+    # still declares a pre-macOS-26 floor the suite cannot compile on macOS,
+    # and it enters automatically once that root cause is fixed.
+    if native_driverkit_suite_blocked ../devicekit; then
+        echo "NativeDriverKit host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+    else
+        run_swiftq swift test --package-path "$root/../devicekit" \
+            --scratch-path "$out/host-native-driverkit" --filter NativeDriverKitTests
+    fi
 
     # Driver unit integration: every driver package's host suite exercises its
     # production logic — queue geometry, wire formats, validation and state

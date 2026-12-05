@@ -37,6 +37,17 @@ func nestedFaultIsPermission(_ fault: NestedFault) -> Bool {
   }
 }
 
+/// The outer-guest memory fault caused by reading a nested control page.
+/// Forming an inner CPU is not a virtualization-control error when the page
+/// itself cannot be read: the access is an ordinary outer data read with no
+/// guest destination register or transfer width.
+func nestedOuterControlReadFault(_ fault: NestedFault, registerPageBase: UInt64) -> TVISAMemoryFault {
+  TVISAMemoryFault(
+    address: nestedFaultAddress(fault, fallback: registerPageBase), operation: .read,
+    isPermission: nestedFaultIsPermission(fault), width: 0,
+    register: 0, value: 0, cause: fault)
+}
+
 /// The hardware port an inner vCPU observes. Every fact is the machine's own
 /// except the counter: a guest hypervisor programs the inner counter scale
 /// and offset against the time it itself observes, which is the outer vCPU's
@@ -241,9 +252,7 @@ public struct NestedOuterCoordinator: Sendable {
             return .exit(
               publishedNestedExit(
                 .memoryFault(
-                  memoryFault(
-                    fault, address: registerPageBase, operation: .read, width: 0,
-                    register: 0, value: 0)),
+                  nestedOuterControlReadFault(fault, registerPageBase: registerPageBase)),
                 hardware: &hardware))
           case .control:
             return .controlFailure(failure)
