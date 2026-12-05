@@ -27,6 +27,7 @@ public final class MacHIDDriver {
     case HIDKind.pointer: size = 17
     case HIDKind.tablet: size = 13
     case HIDKind.gesture: size = 17
+    case HIDKind.consumer: size = 2
     default: return
     }
     guard frame.payload.count == size else { return }

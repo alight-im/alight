@@ -1033,6 +1033,11 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserFaultProbe/ru
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh"
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/InstructionCacheProbe/run.sh" aarch64-none-none-elf
+# The cache-maintenance probe is the data-cache half beside instruction-cache
+# publication above: production range validation and the exact clean, flush
+# and whole-line invalidate operations execute over cacheable translated
+# memory on QEMU's virt machine.
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/CacheMaintenanceProbe/run.sh" aarch64-none-none-elf
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh" riscv64-none-none-eabi
@@ -1119,6 +1124,12 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.s
 # frame-return objects. A processor model without PKS reports the probe's
 # own bounded absence marker rather than failing.
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SupervisorProtectionKeysProbe/run.sh"
+# User protection keys are the user-memory half beside the supervisor-key
+# probe above: exact PKRU context preservation, keyed leaf read/write and
+# access-disable faults, WRPKRU reopening and execution refusal all boot
+# through the real x64 user-entry, exception-return and machine-context
+# objects.
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserProtectionKeysProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh" x86_64-unknown-none-elf

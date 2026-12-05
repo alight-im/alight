@@ -414,14 +414,45 @@ enum Refusal {
 }
 
 /// The operations a port's rings carry here. Signal waits are the kernel's
-/// observer backend over the probe's observer pool. This probe has no
-/// timers and its channels do not cross rings, so those operations are
-/// refused the way a kernel that does not carry them refuses. Completions
+/// observer backend over the probe's observer pool. Channel writes and
+/// reads are parked before they reach this backend; this probe has no
+/// timers or ring service calls, so those operations are refused the way a
+/// kernel that does not carry them refuses. Completions
 /// the process posts are the port queue's own work and reach the
 /// completion ring without the backend.
+func probePortEvent(
+  _ event: PortQueueEvent, header: UnsafePointer<ObjectHeader>, machine: ProbeMachine
+) {
+  guard case .readiness = event else { machine.portEvent(event); return }
+  _ = unsafe wakeObjectWaiters(
+    unsafe Layout.state.pointee.space.pointee.objectWaits, object: header,
+    change: { machine.schedule($0, deadline: .max) })
+  unsafe machine.signalsChanged(header)
+}
+
+func probeWakePort(_ port: UInt64, count: Int) {
+  let machine = ProbeMachine()
+  _ = unsafe Layout.state.pointee.space.pointee.objectWaits.pointee.wake(
+    WaitAddress(frame: port, offset: 0), count: count,
+    change: { machine.schedule($0, deadline: .max) })
+}
+
 struct ProbeRingOperations: PortRingBackend, PortNotifications {
   let observers: UnsafePointer<KernelObserverSpace>
-  var notifications: KernelPortNotifications<ProbeMachine>
+  var notifications: KernelPortNotifications<ProbeMachine>?
+  var header: UnsafePointer<ObjectHeader>?
+
+  init(observers: UnsafePointer<KernelObserverSpace>, notifications: KernelPortNotifications<ProbeMachine>) {
+    self.observers = observers
+    self.notifications = notifications
+    header = nil
+  }
+
+  init(observers: UnsafePointer<KernelObserverSpace>, header: UnsafePointer<ObjectHeader>) {
+    self.observers = observers
+    notifications = nil
+    self.header = header
+  }
 
   mutating func waitSignal(
     process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode, key: UInt64,
@@ -452,10 +483,29 @@ struct ProbeRingOperations: PortRingBackend, PortNotifications {
     process: UInt64, call: PortCallSubmission, table: inout HandleTable, at now: UInt64,
     port: UInt64, queue: inout CompletionPort
   ) -> RingCallOutcome { .unsupported(call.call) }
-  mutating func portEvent(_ event: PortQueueEvent) { notifications.portEvent(event) }
-  mutating func wakeOne(port: UInt64) { notifications.wakeOne(port: port) }
+  mutating func portEvent(_ event: PortQueueEvent) {
+    if var forwarded = notifications {
+      forwarded.portEvent(event)
+      notifications = forwarded
+      return
+    }
+    if let header { probePortEvent(event, header: header, machine: ProbeMachine()) }
+  }
+  mutating func wakeOne(port: UInt64) {
+    if var forwarded = notifications {
+      forwarded.wakeOne(port: port)
+      notifications = forwarded
+      return
+    }
+    probeWakePort(port, count: 1)
+  }
   mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
-    notifications.scheduleCancel(port: port, source: source, operation: operation)
+    if var forwarded = notifications {
+      forwarded.scheduleCancel(port: port, source: source, operation: operation)
+      notifications = forwarded
+      return
+    }
+    ProbeMachine().cancelOperation(port: port, source: source, operation: operation)
   }
 }
 
@@ -966,16 +1016,197 @@ struct ObserverSettlingProvider<P: CallProvider>: CallProvider {
   }
 }
 
+/// The probe's ring-port entry context. It uses the IPC kernel's production
+/// submission interpreter, which parks channel operations in the ring turn,
+/// but drains those parked operations with the probe's synchronous channel
+/// providers once the turn's table and port locks have been dropped. The
+/// production drain also carries asynchronous Channel.call machinery that
+/// this one-process probe does not wire; keeping the drain local leaves that
+/// untaken machinery out of the embedded specialization. In this single-threaded
+/// probe no cancellation can intervene between taking parked work and carrying
+/// it out, so performing before finishing the reservation is exact here.
+struct ProbeRingPortContext {
+  var ports: PortContext
+  var space: ChannelContext
+  var memory: ChannelMemory
+  var lifecycle: KernelRetirement<ProbeMachine>
+  var transfers: ChannelWriteNoPageTransfers
+
+  private func failure(_ code: UInt32) -> CallResult {
+    CallResult(status: syscallStatus(code, 1))
+  }
+
+  private func packet(_ result: CallResult) -> PortPacket {
+    var packet = PortPacket()
+    packet.error = result.code
+    packet.subsystem = result.subsystem
+    packet.detail = result.detail
+    if result.status == 0 {
+      packet.result0 = result.first
+      packet.result1 = result.second
+    } else if result.code == 7 {
+      packet.result1 = result.second
+    }
+    return packet
+  }
+
+  private mutating func finish(
+    _ operation: PortOperation, port koid: UInt64, packet: PortPacket
+  ) {
+    let space = unsafe ports.ports
+    let machine = ports.calls.machine
+    let now = machine.monotonic()
+    _ = unsafe space.pointee.withPort(koid: koid, cpu: machine.cpuSlot) { port, header in
+      let woken = port.withQueue(notify: { probePortEvent($0, header: header, machine: machine) }) {
+        queue -> Int in
+        if queue.isLive(operation) {
+          return queue.finish(operation, at: now) { packet }
+        }
+        return queue.finishCancellation(operation, at: now, destroying: false) ?? 0
+      }
+      for _ in 0..<woken { probeWakePort(koid, count: 1) }
+    }
+  }
+
+  private mutating func finishCancelled(_ operation: PortOperation, port koid: UInt64) {
+    let space = unsafe ports.ports
+    let machine = ports.calls.machine
+    let now = machine.monotonic()
+    _ = unsafe space.pointee.withPort(koid: koid, cpu: machine.cpuSlot) { port, header in
+      let woken = port.withQueue(notify: { probePortEvent($0, header: header, machine: machine) }) {
+        queue -> Int in
+        queue.finishCancellation(operation, at: now, destroying: false) ?? 0
+      }
+      for _ in 0..<woken { probeWakePort(koid, count: 1) }
+    }
+  }
+
+  private mutating func perform(_ work: PortDeferredWork, port koid: UInt64) {
+    let byteCount = work.operands.2 & 0xffff_ffff
+    let handleCount = work.operands.2 >> 32 & 0xff
+    let read = work.operands.2 & (1 << 63) != 0
+    var arguments = InlineArray<5, UInt64>(repeating: 0)
+    arguments[0] = work.operation.source
+    arguments[1] = work.operands.0
+    arguments[2] = byteCount
+    arguments[3] = work.operands.1
+    arguments[4] = handleCount
+    var result = CallResult(status: syscallStatus(1, 1))
+    let operationSpace = space
+    let operationMemory = memory
+    let operationLifecycle = lifecycle
+    let operationTransfers = transfers
+    withUnsafeMutableBytes(of: &arguments) { raw in
+      let words = UnsafeBufferPointer(raw.bindMemory(to: UInt64.self))
+      if read {
+        var provider = ChannelReceiveCalls(space: operationSpace, memory: operationMemory)
+        result = provider.invoke(number: TarwinCall.channelRead, words: words)
+        if result.code == 7 {
+          let peeked = provider.invoke(
+            number: TarwinCall.channelPeek, words: UnsafeBufferPointer(rebasing: words[..<1]))
+          if peeked.status == 0 {
+            result = CallResult(
+              status: result.status, detail: result.detail, first: 0, second: peeked.second)
+          }
+        }
+      } else {
+        var provider = ChannelWriteCalls(
+          space: operationSpace, memory: operationMemory,
+          lifecycle: operationLifecycle, transfers: operationTransfers)
+        result = provider.invoke(number: TarwinCall.channelWrite, words: words)
+      }
+    }
+    finish(work.operation, port: koid, packet: packet(result))
+  }
+
+  @discardableResult
+  mutating func drain(port koid: UInt64) -> Bool {
+    let space = unsafe ports.ports
+    let process = unsafe ports.calls.process.pointee.koid
+    var holding = false
+    while true {
+      let machine = ports.calls.machine
+      let next = unsafe space.pointee.withPort(koid: koid, cpu: machine.cpuSlot) { port, _ in
+        port.takeDeferred(holding: holding, process: process)
+      }
+      let work: PortDeferredWork
+      guard let next else { return holding }
+      switch next {
+      case .work(let found): work = found
+      case .foreign(first: true):
+        probeWakePort(koid, count: .max)
+        return holding
+      case .foreign(first: false), PortDeferredTake.none: return holding
+      }
+      holding = true
+      if work.cancelled {
+        finishCancelled(work.operation, port: koid)
+      } else {
+        perform(work, port: koid)
+      }
+    }
+  }
+}
+
+extension ProbeRingPortContext: PortEnterCaller {
+  typealias Work = KernelRingChannelWork<ProbeRingOperations>
+  typealias Scheduler = KernelPortWaiter<ProbeMachine>
+
+  mutating func withPort(
+    named name: UInt64,
+    _ body: (
+      inout PortObject, inout HandleTable, UInt64, inout Work, inout Scheduler, UInt64
+    ) -> PortEnterOutcome<KernelPortWaitTicket>
+  ) -> PortEnterOutcome<KernelPortWaitTicket> {
+    let space = unsafe ports.ports
+    let objects = unsafe ports.calls.space
+    let machine = ports.calls.machine
+    let process = unsafe ports.calls.process.pointee.koid
+    var scheduler = ports.waiter()
+    while true {
+      let entered: (PortEnterOutcome<KernelPortWaitTicket>, UInt64?) =
+        ports.calls.withWriter { table, lifecycle in
+          let header: UnsafePointer<ObjectHeader>
+          switch table.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: 0) {
+          case .invalidHandle: return (.completed(failure(2)), nil)
+          case .wrongType: return (.completed(failure(3)), nil)
+          case .accessDenied: return (.completed(failure(4)), nil)
+          case .found(let grant):
+            unsafe header = grant.header
+            unsafe grant.drop { unsafe lifecycle.retire($0) }
+          }
+          var work = unsafe KernelRingChannelWork(
+            core: CorePortRingWork(
+              backend: ProbeRingOperations(
+                observers: UnsafePointer(Layout.state.pointee.observers), header: header)),
+            joinsCalls: false)
+          let turned: (PortEnterOutcome<KernelPortWaitTicket>, Bool)? =
+            unsafe space.pointee.withPort(header) { port in
+              let outcome = body(&port, &table, process, &work, &scheduler, machine.monotonic())
+              return (outcome, port.owesDeferredWork)
+            }
+          guard let turned else { return (.completed(failure(3)), nil) }
+          let koid = unsafe header.pointee.koid
+          let owed: UInt64? = turned.1 ? koid : nil
+          return (turned.0, owed)
+        }
+      ports.settle()
+      guard let owed = entered.1 else { return entered.0 }
+      guard drain(port: owed) else { return entered.0 }
+      guard case .completed(let early) = entered.0, early.status != 0 else { return entered.0 }
+    }
+  }
+
+  mutating func park(_ ticket: KernelPortWaitTicket) -> PortWaitEnd { ports.park(ticket) }
+}
+
 /// The composition: each provider owns its own call numbers, and the one
 /// adapter around them copies an argument block that did not fit in
 /// registers through the unprivileged accessors.
 typealias Router = CallProviderRouter
 typealias TaskContext = KernelTaskContext<ProbeMachine>
 typealias SystemAndRandom = Router<SystemInfoCalls<ServiceContext>, RandomCalls<ProbeRandomContext>>
-typealias RingPortContext = KernelRingPortContext<
-  ProbeMachine, ChannelContext, ChannelMemory, KernelRetirement<ProbeMachine>,
-  ChannelWriteNoPageTransfers
->
+typealias RingPortContext = ProbeRingPortContext
 typealias ProbeDomain = UserCopyProvider<
   Router<
     HandleCalls<ChannelContext>,

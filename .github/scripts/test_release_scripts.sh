@@ -1307,6 +1307,78 @@ EOF
     expect_in "remote dependency refusal names the dependency" \
         "https://example.invalid/private.git"
 
+    # Comments are lexical trivia to SwiftPM but were once visible to the
+    # scanner's parenthesis count. An opening parenthesis in one must not be
+    # able to consume the dependency call's real end and hide the remote input
+    # from the export boundary.
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [
+        .package /* ( */ (
+            // path: "../../languages/kmir"
+            url: "https://example.invalid/private.git",
+            exact: "1.0.0"
+        ),
+    ],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-comment-hidden-dependency" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   comment-hidden remote dependency refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL comment-hidden remote dependency refused (status $status)"
+    fi
+    expect_in "comment-hidden dependency refusal names the dependency" \
+        "https://example.invalid/private.git"
+
+    # Multiline string contents are string data, not manifest structure. A
+    # parenthesis there must not corrupt the scanner's depth either; otherwise
+    # a valid-looking string can hide exactly the same remote input.
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [
+        .package(
+            url: """
+https://example.invalid/private(
+path: "../../languages/kmir"
+.git
+"""
+            , exact: "1.0.0"
+        ),
+    ],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-string-hidden-dependency" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   string-hidden remote dependency refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL string-hidden remote dependency refused (status $status)"
+    fi
+    expect_in "string-hidden dependency refusal names the export boundary" \
+        "outside the exported tagged commit"
+
     # A computed local path is also unexportable evidence: SwiftPM would
     # resolve it when running the manifest, but the static plan cannot export
     # it or prove it stays inside the mirror boundary.

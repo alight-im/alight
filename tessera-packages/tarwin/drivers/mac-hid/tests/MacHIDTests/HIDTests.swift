@@ -116,7 +116,7 @@ final class HIDTests: XCTestCase {
     translator.setFocused(false, timestampNs: 124)
     XCTAssertEqual(ring.pop()?.bytes[2], 0)
     XCTAssertEqual(ring.pop()?.deviceId, 2); XCTAssertEqual(ring.pop()?.deviceId, 3)
-    XCTAssertEqual(ring.pop()?.deviceId, 3)
+    XCTAssertEqual(ring.pop()?.deviceId, 3); XCTAssertEqual(ring.pop()?.deviceId, 6)
     var leds: UInt8 = 0
     host.onReceive = { bytes in leds = FrameView(bytes)!.payload[0] }
     driver.setLEDs(2); XCTAssertEqual(leds, 2)
@@ -233,7 +233,7 @@ final class HIDTests: XCTestCase {
     XCTAssertEqual(ring.pop()?.bytes[5], 0); XCTAssertNotNil(ring.pop())
     send(2, pointer)
     XCTAssertEqual(ring.pop()?.bytes[5], 1); XCTAssertNotNil(ring.pop())
-    for (kind, size) in [(UInt16(3),13),(UInt16(4),17)] {
+    for (kind, size) in [(UInt16(3),13),(UInt16(4),17),(UInt16(6),2)] {
       var payload = [UInt8](repeating: 0, count: size); payload[0] = 3
       send(kind, payload)
       let report = ring.pop()!
@@ -253,9 +253,47 @@ final class HIDTests: XCTestCase {
     for i in 1..<10 { XCTAssertEqual(pressureReport.bytes[i], pressure[i]) }
     withExtendedLifetime(driver) {}
   }
+  @MainActor func testConsumerControlTranslationAndFocusRelease() throws {
+    let (host, endpoint) = LoopbackChannel.pair()
+    let ring = InputRing(capacity: 8)!
+    let driver = MacHIDDriver(channel: endpoint, ring: ring)
+    let translator = HIDEventTranslator(channel: host)
+    translator.setFocused(true)
+    func mediaEvent(_ key: Int, down: Bool) throws -> NSEvent {
+      try XCTUnwrap(NSEvent.otherEvent(
+        with: .systemDefined, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: 0, context: nil, subtype: 8,
+        data1: (key << 16) | (down ? 0x0a00 : 0x0b00), data2: 0))
+    }
+    translator.translate(try mediaEvent(16, down: true), windowSize: .zero, timestampNs: 50)
+    var report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.deviceId, 6)
+    XCTAssertEqual(report.reportLength, 2)
+    XCTAssertEqual(UInt16(report.bytes[0]) | UInt16(report.bytes[1]) << 8, (1 << 9))
+    XCTAssertEqual(report.timestampNs, 50)
+    translator.translate(try mediaEvent(0, down: true), windowSize: .zero)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(UInt16(report.bytes[0]) | UInt16(report.bytes[1]) << 8, (1 << 9) | (1 << 7))
+    translator.setFocused(false, timestampNs: 51)
+    XCTAssertEqual(ring.pop()?.deviceId, 1)
+    XCTAssertEqual(ring.pop()?.deviceId, 2)
+    XCTAssertEqual(ring.pop()?.deviceId, 3)
+    XCTAssertEqual(ring.pop()?.deviceId, 3)
+    let released = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(released.deviceId, 6)
+    XCTAssertEqual(released.timestampNs, 51)
+    XCTAssertEqual(UInt16(released.bytes[0]) | UInt16(released.bytes[1]) << 8, 0)
+    translator.setFocused(true)
+    translator.translate(try mediaEvent(5, down: true), windowSize: .zero)
+    XCTAssertNil(ring.pop())
+    translator.translate(try mediaEvent(16, down: false), windowSize: .zero)
+    XCTAssertNil(ring.pop())
+    withExtendedLifetime(driver) {}
+  }
+
   func testDescriptorSizes() {
     for (descriptor, expected, output) in [(HIDDescriptors.keyboard,64,8),(HIDDescriptors.pointer,72,0),
-      (HIDDescriptors.tablet,104,0),(HIDDescriptors.gestures,136,0)] {
+      (HIDDescriptors.tablet,104,0),(HIDDescriptors.gestures,136,0),(HIDDescriptors.consumer,16,0)] {
       var index = 0, size = 0, count = 0, inputBits = 0, outputBits = 0, depth = 0
       while index < descriptor.count {
         let prefix = descriptor[index]; index += 1

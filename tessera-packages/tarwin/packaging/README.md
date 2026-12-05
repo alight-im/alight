@@ -335,7 +335,13 @@ directory is browsed or copied.
 The exact namespace is otherwise fixed, so release automation cannot
 accidentally ship a stale or unrelated file beside the train. Staging one
 input twice produces the same bytes for every artifact and the inventory on
-every host.
+every host. Artifact production and checking are parallel where the contract
+is independent: package/metadata emission runs beside recovery-image
+generation, reproduction checking uses the same two lanes, and the six
+whole-object inventory hashes use the host's processors. Results are still
+collected in the serial contract's order, the first failure identity is
+unchanged, and parallelism never makes a partial output publishable; only the
+wall time of staging and `releasecheck` changes.
 
 ## macOS transport archives
 

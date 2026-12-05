@@ -15,13 +15,14 @@ final class FamilyTests: XCTestCase {
     let bench = Bench(configuration)
     bench.environment.pinDescription = SCMIPinControlDescription(states: [
       SCMIPinControlStateDescription(
-        name: "uart-default", firmwareHandle: 0x81, groups: [0], function: 0,
+        name: "uart-default", firmwareHandle: 0x81, groups: ["uart-pins"], function: "uart",
         configuration: PinConfiguration(bias: .pullUp, driveStrength: 5)),
       SCMIPinControlStateDescription(
-        name: "spare-default", firmwareHandle: 0x82, pins: [2], function: 1,
+        name: "spare-default", firmwareHandle: 0x82,
+        pins: ["the-pin-the-spare-signal-uses"], function: "spare-signal-function",
         configuration: PinConfiguration(lowPowerMode: 2)),
       SCMIPinControlStateDescription(
-        name: "uart-sleep", firmwareHandle: 0x83, groups: [0], function: 0,
+        name: "uart-sleep", firmwareHandle: 0x83, groups: ["uart-pins"], function: "uart",
         configuration: PinConfiguration(bias: .pullDown, lowPowerMode: 1)),
     ])
     try await bench.start().get()
@@ -107,9 +108,10 @@ final class FamilyTests: XCTestCase {
     configuration.pinGroups.append(SimulatedSCMIPinGroup(name: "uart-tx-alone", pins: [1]))
     let bench = Bench(configuration)
     bench.environment.pinDescription = SCMIPinControlDescription(states: [
-      SCMIPinControlStateDescription(name: "uart-pair", firmwareHandle: 0x91, groups: [0]),
-      SCMIPinControlStateDescription(name: "uart-tx-pin", firmwareHandle: 0x92, pins: [1]),
-      SCMIPinControlStateDescription(name: "uart-tx-group", firmwareHandle: 0x93, groups: [2]),
+      SCMIPinControlStateDescription(name: "uart-pair", firmwareHandle: 0x91, groups: ["uart-pins"]),
+      SCMIPinControlStateDescription(name: "uart-tx-pin", firmwareHandle: 0x92, pins: ["uart-tx"]),
+      SCMIPinControlStateDescription(
+        name: "uart-tx-group", firmwareHandle: 0x93, groups: ["uart-tx-alone"]),
     ])
     try await bench.start().get()
     let pins = try bench.pins
@@ -130,6 +132,24 @@ final class FamilyTests: XCTestCase {
     try pins.release(state: 2).get()
     XCTAssertFalse(bench.model.pins[1].requested)
     XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testUnknownPinControlFirmwareNameRefusesStart() async throws {
+    let bench = Bench()
+    bench.environment.pinDescription = SCMIPinControlDescription(states: [
+      SCMIPinControlStateDescription(name: "bad", firmwareHandle: 0xa1, pins: ["missing-pin"])
+    ])
+    XCTAssertTrue(isInvalid(await bench.start()))
+  }
+
+  func testDuplicatePlatformPinNamesAreHardwareEvidence() async throws {
+    var configuration = board()
+    configuration.pins[1].name = "uart-rx"
+    let bench = Bench(configuration)
+    bench.environment.pinDescription = SCMIPinControlDescription(states: [
+      SCMIPinControlStateDescription(name: "uart", firmwareHandle: 0xa2, pins: ["uart-rx"])
+    ])
+    XCTAssertTrue(isHardware(await bench.start()))
   }
 
   func testClocksAreDescribedWithTheirNamesAndRates() async throws {

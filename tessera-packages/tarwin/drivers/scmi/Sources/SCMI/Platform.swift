@@ -1,9 +1,11 @@
 // The platform behind a channel: what it says it is, the protocols it
 // implements, and the commands of the protocols the power plane's families
 // are made of (clock, voltage, reset, power domain and pin control). Every
-// operation on a resource is a fixed number of commands whatever the
-// number of resources; what a resource is (its name, its rates, levels or
+// operation after startup is a fixed number of commands whatever the number
+// of resources; what a resource is (its name, its rates, levels or
 // associations) is asked for once, when somebody first wants it, and kept.
+// Startup indexes the resource names device-tree pin states use because the
+// pin-control protocol has no reverse name lookup.
 
 import PlatformServices
 import TarwinDeviceKit
@@ -147,10 +149,10 @@ struct SCMIPlatform: Sendable {
   let resets: Family?
   let domains: Family?
   let pinControl: PinResources?
-  /// The states firmware gives the pin controller. The driver environment
-  /// supplies them already resolved to the platform's pin, group and function
-  /// numbers; the protocol itself does not know device-tree state nodes.
-  var pinStates: [SCMIPinControlStateDescription] = []
+  /// The states firmware gives the pin controller, after the device-tree
+  /// resource names have been resolved to the platform's numbers. The
+  /// protocol itself does not know device-tree state nodes.
+  var pinStates: [SCMIResolvedPinControlStateDescription] = []
   /// Protocols the platform lists and then would not describe.
   let unusable: [UInt8]
   private var clockDescriptions: [Int: ClockDescription] = [:]
@@ -160,6 +162,13 @@ struct SCMIPlatform: Sendable {
   private var pinDescriptions: [Int: PinDescription] = [:]
   private var pinGroupDescriptions: [Int: PinGroupDescription] = [:]
   private var pinFunctionDescriptions: [Int: PinFunctionDescription] = [:]
+  /// Reverse resource-name indexes. Device-tree states name resources by
+  /// string while the protocol has no name lookup command, so the first state
+  /// that uses a kind enumerates that kind once and later states use the
+  /// index. Names are immutable for the lifetime of the discovery.
+  private var pinNumbersByName: [String: Int]?
+  private var pinGroupNumbersByName: [String: Int]?
+  private var pinFunctionNumbersByName: [String: Int]?
   /// Group membership inverted once, the first time a per-pin answer needs
   /// it. Associations are immutable, so later pin operations do not scan.
   private var groupsByPin: [Int: [Int]]?
@@ -847,13 +856,85 @@ struct SCMIPlatform: Sendable {
       configurations: pinConfigurationPairs(change), "configuring a pin")
   }
 
-  /// Validates and installs the firmware states the driver environment
-  /// resolved. No command is needed: platform resource numbers are checked
-  /// against the counts discovery already answered for.
+  private mutating func pinNumber(named name: String) throws(DriverError) -> Int {
+    guard let pinControl else { throw .unsupported("the platform has no pin control") }
+    if pinNumbersByName == nil {
+      var indexed: [String: Int] = [:]
+      indexed.reserveCapacity(pinControl.pinCount)
+      for number in 0..<pinControl.pinCount {
+        let description = try describe(pin: number)
+        guard !description.name.isEmpty else {
+          throw .hardware(UInt32(number), "the platform gives a pin no name")
+        }
+        guard indexed[description.name] == nil else {
+          throw .hardware(UInt32(number), "the platform gives two pins one name")
+        }
+        indexed[description.name] = number
+      }
+      pinNumbersByName = indexed
+    }
+    guard let number = pinNumbersByName?[name] else {
+      throw .invalidRequest("firmware names a pin the platform does not have")
+    }
+    return number
+  }
+
+  private mutating func pinGroupNumber(named name: String) throws(DriverError) -> Int {
+    guard let pinControl else { throw .unsupported("the platform has no pin control") }
+    if pinGroupNumbersByName == nil {
+      var indexed: [String: Int] = [:]
+      indexed.reserveCapacity(pinControl.groupCount)
+      for number in 0..<pinControl.groupCount {
+        let description = try describePinGroup(number)
+        guard !description.name.isEmpty else {
+          throw .hardware(UInt32(number), "the platform gives a pin group no name")
+        }
+        guard indexed[description.name] == nil else {
+          throw .hardware(UInt32(number), "the platform gives two pin groups one name")
+        }
+        indexed[description.name] = number
+      }
+      pinGroupNumbersByName = indexed
+    }
+    guard let number = pinGroupNumbersByName?[name] else {
+      throw .invalidRequest("firmware names a pin group the platform does not have")
+    }
+    return number
+  }
+
+  private mutating func pinFunctionNumber(named name: String) throws(DriverError) -> Int {
+    guard let pinControl else { throw .unsupported("the platform has no pin control") }
+    if pinFunctionNumbersByName == nil {
+      var indexed: [String: Int] = [:]
+      indexed.reserveCapacity(pinControl.functionCount)
+      for number in 0..<pinControl.functionCount {
+        let description = try describePinFunction(number)
+        guard !description.name.isEmpty else {
+          throw .hardware(UInt32(number), "the platform gives a pin function no name")
+        }
+        guard indexed[description.name] == nil else {
+          throw .hardware(UInt32(number), "the platform gives two pin functions one name")
+        }
+        indexed[description.name] = number
+      }
+      pinFunctionNumbersByName = indexed
+    }
+    guard let number = pinFunctionNumbersByName?[name] else {
+      throw .invalidRequest("firmware names a pin function the platform does not have")
+    }
+    return number
+  }
+
+  /// Validates, resolves and installs the firmware states the driver
+  /// environment read. Each resource kind is enumerated at most once because
+  /// the protocol has no reverse name lookup; the resulting indexes make the
+  /// states themselves and every later lookup independent of machine size.
   mutating func installPinStates(_ states: [SCMIPinControlStateDescription]) throws(DriverError) {
     guard pinControl != nil else { throw .unsupported("the platform has no pin control") }
     var handles: Set<UInt32> = []
     var indexed: [UInt32: Int] = [:]
+    var resolvedStates: [SCMIResolvedPinControlStateDescription] = []
+    resolvedStates.reserveCapacity(states.count)
     for (index, state) in states.enumerated() {
       guard !state.pins.isEmpty || !state.groups.isEmpty else {
         throw .invalidRequest("a pin-control state names no pins or groups")
@@ -861,10 +942,15 @@ struct SCMIPlatform: Sendable {
       guard Set(state.pins).count == state.pins.count,
         Set(state.groups).count == state.groups.count
       else { throw .invalidRequest("a pin-control state repeats a pin or group") }
-      for pin in state.pins { _ = try pinResource(pin, PinWire.pin, "pin") }
-      for group in state.groups { _ = try pinResource(group, PinWire.group, "pin group") }
-      if let function = state.function {
-        _ = try pinResource(function, PinWire.function, "pin function")
+      var pins: [Int] = []
+      pins.reserveCapacity(state.pins.count)
+      for name in state.pins { pins.append(try pinNumber(named: name)) }
+      var groups: [Int] = []
+      groups.reserveCapacity(state.groups.count)
+      for name in state.groups { groups.append(try pinGroupNumber(named: name)) }
+      var function: Int?
+      if let functionName = state.function {
+        function = try pinFunctionNumber(named: functionName)
       }
       if let handle = state.firmwareHandle {
         guard handles.insert(handle).inserted else {
@@ -872,8 +958,12 @@ struct SCMIPlatform: Sendable {
         }
         indexed[handle] = index
       }
+      resolvedStates.append(
+        SCMIResolvedPinControlStateDescription(
+          name: state.name, firmwareHandle: state.firmwareHandle, pins: pins, groups: groups,
+          function: function, configuration: state.configuration))
     }
-    pinStates = states
+    pinStates = resolvedStates
     pinStatesByFirmwareHandle = indexed
   }
 
