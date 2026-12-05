@@ -187,6 +187,11 @@ private func bytes32(_ values: [UInt32]) -> [UInt8] {
   #expect(host.waiting.count == 1)
   #expect(host.waiting[0].0 == 0 && host.waiting[0].1 && host.applications.isEmpty)
   #expect(host.load16Acquire(130) == 0)
+  // The chain is still driver-owned until it completes. Even if the driver
+  // rewrites both descriptors and command bytes, the memory-service retry is
+  // the same ownership transfer the device first validated.
+  host.put(0, 2048, 8)
+  host.put(1024, 2, 4)
   host.applyReady = true
   #expect(device.resume(queue: 0))
   #expect(host.applications.count == 1)

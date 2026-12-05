@@ -33,6 +33,7 @@ let package = Package(
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerLog", package: "TarwinPowerLog"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),
-      ]),
+      ],
+      path: "tests/TarwinPowerKernelLogTests"),
   ]
 )

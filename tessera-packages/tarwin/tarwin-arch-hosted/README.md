@@ -137,15 +137,20 @@ private Dispatch queue; cancellation does not interrupt a callback in flight.
 Exceptions use `EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES`, retrieving
 `ARM_THREAD_STATE64` from the supplied faulting thread right. This avoids
 depending on protected-identity exception APIs for this stage. Sinks run on
-the receive worker; they must not wait for the faulting thread. Resume edits
-PC, SP and x0–x28 and preserves the remaining register state. Termination
-resolves the faulting task's process identity and sends SIGKILL; Mach task
-termination rejects ordinary user tasks. Installing captures the previous
-exception ports, including heterogeneous per-exception port, behavior and
-flavor triples, and holds the target right until restoration. `uninstall`
-restores them exactly once; releasing the service with an installation still
-active restores it as well. Installing on a task is intended for the
-cooperating task host's own task port.
+the receive worker; they must not wait for the faulting thread or for a
+thread that is releasing the service. Resume edits PC, SP and x0–x28 and
+preserves the remaining register state. Termination resolves the faulting
+task's process identity and sends SIGKILL; Mach task termination rejects
+ordinary user tasks. Installing captures the previous exception ports,
+including heterogeneous per-exception port, behavior and flavor triples, and
+holds the target right until restoration. `uninstall` restores them exactly
+once; releasing the service with an installation still active first restores
+the captured handlers so new faults rejoin the prior handler chain, then
+wakes its receive worker through an independent control port and waits while
+the worker drains requests already accepted by the service. If a sink itself
+drops the last reference, that same drain continues as the callback unwinds
+because a thread cannot synchronously join itself. Installing on a task is
+intended for the cooperating task host's own task port.
 
 The C bridge supplies the MIG-checked exception server and pthread/Mach
 interfaces that are awkward to express through Swift's imported unions.

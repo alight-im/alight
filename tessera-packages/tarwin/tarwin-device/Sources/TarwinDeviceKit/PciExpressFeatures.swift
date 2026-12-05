@@ -1,3 +1,5 @@
+import TarwinDevice
+
 // PCIe SR-IOV and resizable-BAR policy (DeviceKit.md section 10.1). Pure
 // decision logic: configuration writes, resource assignment, bus scanning and
 // the publication of child registry nodes remain serialized composition
@@ -373,6 +375,20 @@ public struct PciSvaCapabilities: Equatable, Sendable {
     self.ats = ats
     self.pri = pri
     self.pasid = pasid
+  }
+
+  /// Reduce kernel enumeration's exact register facts to the capability
+  /// admission input. Dynamic enable/status state remains in the kernel
+  /// facts for fencing policy; it is not capability evidence. A zero-width
+  /// PASID capability admits only untagged PASID zero, so it is the same
+  /// refusal as absence for shared virtual addressing.
+  public init(configurationFacts facts: PciSvaConfigurationFacts) {
+    self.init(
+      ats: facts.ats == nil ? nil : PciAtsCapability(),
+      pri: facts.pri.flatMap {
+        PciPriCapability(outstandingPageRequestCapacity: $0.outstandingPageRequestCapacity)
+      },
+      pasid: facts.pasid.flatMap { PciPasidCapability(maximumWidthBits: $0.maximumWidthBits) })
   }
 }
 

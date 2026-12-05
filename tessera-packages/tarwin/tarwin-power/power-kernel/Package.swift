@@ -60,5 +60,6 @@ let package = Package(
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinTime", package: "tarwin-time"),
-      ]),
+      ],
+      path: "tests/TarwinPowerKernelTests"),
   ])

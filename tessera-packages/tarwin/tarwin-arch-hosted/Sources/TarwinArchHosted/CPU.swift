@@ -94,6 +94,14 @@ public final class HostThread: @unchecked Sendable {
     try policy.apply(to: thread, state: &state.scheduling)
   }
 
+  /// Whether the calling thread is this live worker.
+  var isCurrent: Bool {
+    state.condition.lock()
+    let finished = state.finished
+    state.condition.unlock()
+    return !finished && pthread_equal(pthread_self(), thread) != 0
+  }
+
   /// Waits for body completion without retaining a joinable pthread resource.
   public func waitUntilFinished() {
     state.condition.lock()

@@ -91,6 +91,14 @@ public struct PciFunctionEvidence: Equatable {
   /// 19.2). Nil when the extended capability list is malformed, so that no
   /// filter can be built and the function gets no configuration access.
   public let securityCapabilities: PciConfigSecurityCapabilityList?
+  /// The decoded ATS/PRI/PASID evidence, including the control/status state
+  /// enumeration found. Non-nil even when all three capabilities are absent
+  /// whenever the extended chain was valid; nil means there was no extended
+  /// decode (a conventional function, no extended space or a malformed
+  /// chain). `svaDiscoveryRejection` is the exact body decode failure when
+  /// the chain was valid but the SVA registers themselves were malformed.
+  public let svaFacts: PciSvaConfigurationFacts?
+  public let svaDiscoveryRejection: PciSvaDiscoveryRejection?
 
   public init(
     function: PciFunction, segment: UInt16, subsystem: UInt32 = 0, isBridge: Bool = false,
@@ -98,7 +106,9 @@ public struct PciFunctionEvidence: Equatable {
     interruptPin: UInt8 = 0, powerStates: UInt8 = DevicePowerState.d0.bit,
     powerFacts: PciPowerFacts? = nil, wakeCapable: Bool = false, acsCapability: UInt16? = nil,
     acsControl: UInt16 = 0,
-    securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList()
+    securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList(),
+    svaFacts: PciSvaConfigurationFacts? = nil,
+    svaDiscoveryRejection: PciSvaDiscoveryRejection? = nil
   ) {
     self.function = function
     self.segment = segment
@@ -114,6 +124,8 @@ public struct PciFunctionEvidence: Equatable {
     self.acsCapability = acsCapability
     self.acsControl = acsControl
     self.securityCapabilities = securityCapabilities
+    self.svaFacts = svaFacts
+    self.svaDiscoveryRejection = svaDiscoveryRejection
   }
 
   public var requester: UInt16 {
@@ -242,6 +254,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
   var acsCapability: UInt16?
   var acsControl: UInt16 = 0
   var security: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList()
+  var svaFacts: PciSvaConfigurationFacts?
+  var svaRejection: PciSvaDiscoveryRejection?
   if portType != .conventional {
     let head = read(&access, 0x100)
     // All ones: the function implements no extended space.
@@ -253,6 +267,12 @@ public func probePciFunction<A: PciEnumerationAccess>(
       }) {
       case .success(let found):
         security = found
+        switch PciSvaConfigurationFacts.decode(capabilities: found, read: { offset in
+          read(&access, offset)
+        }) {
+        case .success(let facts): svaFacts = facts
+        case .failure(let rejection): svaRejection = rejection
+        }
         for index in 0..<found.count where found[index].kind == .acs {
           let offset = found[index].offset
           let capability = UInt16(read(&access, offset + 4) & 0xffff)
@@ -274,7 +294,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
     function: function, segment: segment, subsystem: subsystem, isBridge: header == 1,
     secondaryBus: secondary, portType: portType, bars: bars, interruptPin: pin,
     powerStates: powerStates, powerFacts: powerFacts, wakeCapable: wake,
-    acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security)
+    acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security,
+    svaFacts: svaFacts, svaDiscoveryRejection: svaRejection)
 }
 
 /// The IOMMU groups of one host bridge's functions (section 19.2: a slot is

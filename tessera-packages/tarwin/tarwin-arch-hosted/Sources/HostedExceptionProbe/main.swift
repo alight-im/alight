@@ -1,5 +1,7 @@
 import CHostDarwin
 import Darwin
+import Dispatch
+import Foundation
 import TarwinArchHosted
 
 if CommandLine.arguments.contains("--fault-only") {
@@ -12,6 +14,10 @@ if CommandLine.arguments.contains("--remote-terminate") {
 }
 if CommandLine.arguments.contains("--restore") {
   try runExceptionRestorationProbe()
+  exit(0)
+}
+if CommandLine.arguments.contains("--drain-release") {
+  try runDrainReleaseProbe()
   exit(0)
 }
 
@@ -41,6 +47,105 @@ mach_port_deallocate(mach_task_self_, thread)
 withExtendedLifetime(exceptions) { th_deliberate_fault() }
 print("resumed after fault")
 exit(0)
+
+
+private final class DrainReleaseState: @unchecked Sendable {
+  private let firstEntered = DispatchSemaphore(value: 0)
+  private let openFirst = DispatchSemaphore(value: 0)
+  private let lock = NSLock()
+  private var entries = 0
+  private var completions = 0
+
+  func enter() {
+    lock.lock()
+    entries += 1
+    let first = entries == 1
+    lock.unlock()
+    if first {
+      firstEntered.signal()
+      openFirst.wait()
+    }
+  }
+
+  func exit() {
+    lock.lock()
+    completions += 1
+    lock.unlock()
+  }
+
+  func waitForFirstEntry() {
+    firstEntered.wait()
+  }
+
+  func releaseFirst() {
+    openFirst.signal()
+  }
+
+  func completionCount() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return completions
+  }
+}
+
+private final class DrainReleaseServiceBox {
+  var service: HostExceptionPort?
+}
+
+private struct DrainReleaseSink: HostExceptionSink {
+  let state: DrainReleaseState
+
+  func handle(_ exception: HostException) -> HostExceptionDisposition {
+    guard exception.kind == .badAccess, exception.faultAddress == 0x1000,
+      exception.handlingError == KERN_SUCCESS
+    else { _exit(20) }
+    state.enter()
+    defer { state.exit() }
+    var resumed = exception.state
+    resumed.pc += 4
+    return .resume(resumed)
+  }
+
+  func taskTerminationFinished(_ exception: HostException, status: Int32) {
+    _exit(21)
+  }
+}
+
+private func runDrainReleaseProbe() throws {
+  let cpu = HostCPU()
+  let state = DrainReleaseState()
+  let expectedPrior = copiedBadAccessHandler(target: mach_task_self_, taskScope: true)
+  defer {
+    if expectedPrior != MACH_PORT_NULL { mach_port_deallocate(mach_task_self_, expectedPrior) }
+  }
+  let box = DrainReleaseServiceBox()
+  box.service = try HostExceptionPort(sink: DrainReleaseSink(state: state))
+  do {
+    guard let installedService = box.service else { throw HostError("missing drain service", code: EINVAL) }
+    try installedService.install(task: mach_task_self_)
+  }
+
+  let first = try cpu.startWorker(name: "tarwin.probe.first-fault") { th_deliberate_fault() }
+  state.waitForFirstEntry()
+  let second = try cpu.startWorker(name: "tarwin.probe.second-fault") { th_deliberate_fault() }
+
+  // The first sink invocation owns the receive worker. Give the second fault
+  // time to reach the exception queue, then release the service while another
+  // worker opens the first sink after the release has had time to begin.
+  usleep(100_000)
+  let opener = try cpu.startWorker(name: "tarwin.probe.open-gate") {
+    usleep(20_000)
+    state.releaseFirst()
+  }
+  box.service = nil
+  expectBadAccessHandler(target: mach_task_self_, taskScope: true, expected: expectedPrior, code: 23)
+  guard state.completionCount() == 2 else { _exit(24) }
+  opener.waitUntilFinished()
+  first.waitUntilFinished()
+  second.waitUntilFinished()
+  guard state.completionCount() == 2 else { _exit(22) }
+  print("exception release drain confirmed")
+}
 
 private func copiedBadAccessHandler(target: mach_port_t, taskScope: Bool) -> mach_port_t {
   var handler: mach_port_t = 0

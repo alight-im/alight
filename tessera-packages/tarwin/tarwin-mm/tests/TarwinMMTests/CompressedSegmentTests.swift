@@ -295,15 +295,17 @@ import Testing
   var slotRecords = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * slotsPerShard)
   var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
   var positionRecords = [Int](repeating: 0, count: shardCount)
+  var victimPositionRecords = [Int](repeating: 0, count: shardCount)
 
   backing.withUnsafeMutableBufferPointer { storage in
     slotRecords.withUnsafeMutableBufferPointer { slots in
       shardRecords.withUnsafeMutableBufferPointer { shards in
         positionRecords.withUnsafeMutableBufferPointer { positions in
-          guard var pool = CompressedSegment(
-            identity: 301, storage: storage, slots: slots, shards: shards,
-            shardPositions: positions)
-          else {
+          victimPositionRecords.withUnsafeMutableBufferPointer { victimPositions in
+            guard var pool = CompressedSegment(
+              identity: 301, storage: storage, slots: slots, shards: shards,
+              shardPositions: positions, victimPositions: victimPositions)
+            else {
             Issue.record("multi-shard pool")
             return
           }
@@ -323,8 +325,10 @@ import Testing
             }
             references.append(stored)
           }
-          #expect(references.count == 129)
-          #expect(pool.lastShardHeapKeyComparisons < 64)
+            #expect(references.count == 129)
+            #expect(pool.lastShardHeapKeyComparisons < 64)
+            #expect(pool.hasEvacuationVictimIndex())
+            #expect(pool.evacuationVictim() != nil)
 
           // Recompression publishes the zstd replacement before retiring the
           // old lz4 reference in a pool whose blocks now span shard boundaries.
@@ -364,10 +368,12 @@ import Testing
           #expect(pool.restore(references[128], into: &restored, tagged: false) == true)
           #expect(restored.data[0] == 128)
 
-          for reference in references.dropFirst() {
-            #expect(pool.discard(reference) == true)
+            for reference in references.dropFirst() {
+              #expect(pool.discard(reference) == true)
+            }
+            #expect(pool.usedBytes == 0)
+            #expect(pool.evacuationVictim() == nil)
           }
-          #expect(pool.usedBytes == 0)
         }
       }
     }
