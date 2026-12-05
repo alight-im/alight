@@ -14,9 +14,9 @@ import TarwinSecurity
 // byte of the disk, which lies outside the partition:
 //
 //   1  provision and format an encrypted volume, fill it, reserve the swap
-//      extent, swap a frame out and in, mount it again
+//      extent, discard it for the boot, swap a frame out and in, mount it again
 //   2  mount what the first boot left, check it, find the swap extent
-//      again, write more
+//      again, discard it for this boot and write more
 //   3  mount what the second boot left and check it
 //   4  the control: the same writes on a volume stored in the clear, which
 //      the driver and the disk do see
@@ -145,6 +145,11 @@ private func swap<M: TrfsMedia>(
     // The last boot's extent, and finding it published nothing.
     guard extent.first == expectFirst, volume.snapshot == before else { return nil }
   }
+  // One boot's first use of the extent tells the device that nothing the
+  // last boot left there is needed. In this guest the command must reach a
+  // device that negotiated discard; absence is a configuration failure, not
+  // something the volume works around.
+  guard store.discardAll(on: volume) else { return nil }
   var ledger = SwapLedger(slots: slots)
   guard
     let slot = trfsSwapOut(
@@ -278,7 +283,7 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
   guard device.capacity > firstLBA + 64,
     let limits = BlockLimits(
       capacity: device.capacity, blockBytes: 512, maxVectors: 1, flush: device.flush, fua: false,
-      discard: false, zero: false, readOnly: false),
+      discard: device.discard, zero: false, readOnly: false),
     let mapping = RingMapping(initializing: memory.page(10, count: 3), count: 64, stride: 64),
     let driverRequests = mapping.endpoint(completion: false, producer: false),
     let driverCompletions = mapping.endpoint(completion: true, producer: true),
@@ -350,7 +355,12 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
   // The driver served the volume, refused nothing, and was never asked for a
   // block outside the partition.
   let link = channel.pointee.link.served
+  // Stage 1 formats (one whole-volume discard) and starts swap (one extent
+  // discard), stage 2 starts swap on the existing extent, stage 4 formats
+  // the clear control, and stage 3 issues no discard.
+  let expectedDiscards: UInt64 = stage == 1 ? 2 : stage == 2 || stage == 4 ? 1 : 0
   guard link > before, channel.pointee.link.refused == 0,
+    channel.pointee.link.discards == expectedDiscards,
     channel.pointee.link.lowest >= firstLBA,
     channel.pointee.link.highest < device.capacity, !channel.pointee.removed
   else { return (stage, 52) }

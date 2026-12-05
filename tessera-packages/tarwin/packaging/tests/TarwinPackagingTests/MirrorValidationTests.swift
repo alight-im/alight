@@ -1,0 +1,620 @@
+import Foundation
+import TarbootSet
+import TarwinBoot
+import TarwinUpdate
+import TarwinUpdateAuthority
+import XCTest
+
+@testable import TarwinPackaging
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
+
+// Served-mirror validation tests. A loopback HTTP/1.1 server plays the
+// mirror: it answers range requests from scripted object bytes, exactly or
+// with one deliberate violation, and validation is run against it through
+// the real socket transport and the device's own `HttpTrainSource` fetch
+// logic.
+
+private enum MirrorFixtureFailure: Error {
+  case invalid
+}
+
+private final class MirrorFixtureAuthority: TrainPackageAuthority {
+  var targetRoot: Digest256
+  var kernelDigest: Digest256
+  var securityVersion: UInt64
+
+  init(targetRoot: Digest256, kernelDigest: Digest256, securityVersion: UInt64) {
+    self.targetRoot = targetRoot
+    self.kernelDigest = kernelDigest
+    self.securityVersion = securityVersion
+  }
+
+  func authenticateBootSet(
+    archive: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> BootSetClaims? {
+    let text = String(decoding: archive, as: UTF8.self)
+    return BootSetClaims(
+      securityVersion: securityVersion, systemRoot: targetRoot,
+      slot: text.contains("\"slot\":\"B\"") ? .b : .a,
+      kernel: kernelDigest, kernelOptions: 0, debugImage: false)
+  }
+
+  func manifestAuthentic(
+    manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> Bool {
+    signature.count != 0 && signature[0] != 0
+  }
+
+  func kernelImageSigned(
+    kernel: UnsafeRawBufferPointer, archive: UnsafeRawBufferPointer,
+    signature: UnsafeRawBufferPointer
+  ) -> Bool {
+    kernel.count != 0 && kernel[0] != 0
+  }
+}
+
+private func mirrorSha256(_ bytes: [UInt8]) -> Digest256 {
+  bytes.withUnsafeBytes { SHA256.hash($0) }
+}
+
+private func mirrorDigestBytes(_ digest: Digest256) -> [UInt8] {
+  (0..<32).map { digest.byte($0) }
+}
+
+private func mirrorDigestHex(_ digest: Digest256) -> String {
+  var text = ""
+  for index in 0..<32 {
+    let byte = digest.byte(index)
+    for nibble in [byte >> 4, byte & 15] {
+      text.unicodeScalars.append(Unicode.Scalar(nibble < 10 ? 0x30 + nibble : 0x57 + nibble))
+    }
+  }
+  return text
+}
+
+private func mirrorWrite(_ root: URL, _ path: String, _ bytes: [UInt8]) throws {
+  let url = root.appendingPathComponent(path)
+  try FileManager.default.createDirectory(
+    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data(bytes).write(to: url, options: .atomic)
+}
+
+private func mirrorMakeDelta(
+  baseRoot: Digest256, baseTail: UInt64, targetRoot: Digest256, targetHead: UInt64,
+  targetTail: UInt64, sectors: [UInt64: [UInt8]]
+) throws -> [UInt8] {
+  let extent = SystemDeltaExtent(
+    baseRoot: baseRoot, baseTail: baseTail, targetRoot: targetRoot,
+    targetHead: targetHead, targetTail: targetTail)
+  var header = [UInt8](repeating: 0, count: systemDeltaHeaderBytes)
+  let wrote = header.withUnsafeMutableBytes { extent.writeHeader(into: $0) }
+  guard wrote else { throw MirrorFixtureFailure.invalid }
+  var output = header
+  var sector = baseTail
+  while sector < targetTail {
+    guard let bytes = sectors[sector], bytes.count == systemSectorBytes else {
+      throw MirrorFixtureFailure.invalid
+    }
+    output += bytes
+    sector += 1
+  }
+  return output
+}
+
+private func mirrorMakeBootSet(slot: String, targetRoot: Digest256) throws -> [UInt8] {
+  let configuration = Array(
+    "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":7,\"slot\":\"\(slot)\"}".utf8)
+  return try packBootSetArchive([
+    BootSetMember(path: "kernel", bytes: [1, 2, 3, 4]),
+    BootSetMember(path: "boot.json", bytes: configuration),
+    BootSetMember(path: "tessera.init", bytes: [2]),
+    BootSetMember(path: "devicekit.manager", bytes: [3]),
+    BootSetMember(path: "LibTessera", bytes: [4]),
+    BootSetMember(path: "system.trfs.root", bytes: mirrorDigestBytes(targetRoot)),
+    BootSetMember(path: "drivers/nvme", bytes: [5]),
+  ])
+}
+
+private func mirrorMakeManifest(
+  train: TarwinTrainVersion, slot: BootSlot, bootSet: [UInt8], bootSignature: [UInt8],
+  kernelDigest: Digest256, systemCallTable: Digest256, baseRoot: Digest256,
+  targetRoot: Digest256, deltaSize: UInt64, deltaDigest: Digest256
+) throws -> [UInt8] {
+  let window = TrainWindow(first: train)
+  let manifest = TrainManifest(
+    window: window, slot: slot, kernelChanged: true, firmwareChanged: false,
+    tarbootChanged: false, securityVersion: 7, bootSetSize: UInt64(bootSet.count),
+    bootSetDigest: mirrorSha256(bootSet), bootSetSignatureSize: UInt64(bootSignature.count),
+    bootSetSignatureDigest: mirrorSha256(bootSignature), kernelDigest: kernelDigest,
+    systemCallTable: systemCallTable, baseRoot: baseRoot, targetRoot: targetRoot,
+    deltaSize: deltaSize, deltaDigest: deltaDigest)
+  guard let manifest else { throw MirrorFixtureFailure.invalid }
+  var record = [UInt8](repeating: 0, count: trainManifestBytes)
+  let wrote = record.withUnsafeMutableBytes { manifest.encode(into: $0) }
+  guard wrote else { throw MirrorFixtureFailure.invalid }
+  return record
+}
+
+private struct MirrorPackageFixture {
+  var publication: URL
+  var archive: String
+  var authority: MirrorFixtureAuthority
+  /// Every object of the publication keyed by its mirror name, as a mirror
+  /// serves it under the prefix.
+  var objects: [String: [UInt8]]
+  var objectBytes: UInt64
+}
+
+private func prepareMirrorPackage() throws -> MirrorPackageFixture {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+  let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+  let second = [UInt8](repeating: 0, count: systemSectorBytes)
+  var head = [UInt8](repeating: 0, count: systemSectorBytes)
+  for index in 0..<systemSectorBytes { head[index] = UInt8(truncatingIfNeeded: index * 31 + 7) }
+  let targetRoot = mirrorSha256(head)
+  let wholeDelta = try mirrorMakeDelta(
+    baseRoot: .zero, baseTail: 2, targetRoot: targetRoot, targetHead: 3, targetTail: 4,
+    sectors: [2: second, 3: head])
+  let baseRoot = mirrorSha256([UInt8]("earlier base".utf8))
+  let delta = try mirrorMakeDelta(
+    baseRoot: baseRoot, baseTail: 3, targetRoot: targetRoot, targetHead: 3, targetTail: 4,
+    sectors: [3: head])
+
+  let bootA = try mirrorMakeBootSet(slot: "A", targetRoot: targetRoot)
+  let bootB = try mirrorMakeBootSet(slot: "B", targetRoot: targetRoot)
+  let bootSignature = [UInt8]([11, 12, 13, 14])
+  let manifestSignature = [UInt8]([21, 22, 23, 24])
+  let kernelDigest = try XCTUnwrap(bootA.withUnsafeBytes { kernelImageDigest(ofBootSet: $0) })
+  let systemCallTable = mirrorSha256([9])
+
+  var objects: [String: [UInt8]] = [:]
+  func publish(_ path: String, _ bytes: [UInt8]) throws {
+    try mirrorWrite(root, path, bytes)
+    objects[path] = bytes
+  }
+
+  try publish("BOOT-A.TIR", bootA)
+  try publish("BOOT-B.TIR", bootB)
+  try publish("BOOT-A.SIG", bootSignature)
+  try publish("BOOT-B.SIG", bootSignature)
+  try publish("IMAGE-A.TDL", wholeDelta)
+  try publish("IMAGE-B.TDL", wholeDelta)
+  for slot in [BootSlot.a, BootSlot.b] {
+    let letter = slot == .a ? "A" : "B"
+    let bootSet = slot == .a ? bootA : bootB
+    let manifest = try mirrorMakeManifest(
+      train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
+      kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: .zero,
+      targetRoot: targetRoot, deltaSize: UInt64(wholeDelta.count),
+      deltaDigest: mirrorSha256(wholeDelta))
+    try publish("TRAIN-\(letter).MAN", manifest)
+    try publish("TRAIN-\(letter).SIG", manifestSignature)
+  }
+
+  let edition = "FROM-" + mirrorDigestHex(baseRoot)
+  try publish(edition + "/IMAGE-A.TDL", delta)
+  try publish(edition + "/IMAGE-B.TDL", delta)
+  for slot in [BootSlot.a, BootSlot.b] {
+    let letter = slot == .a ? "A" : "B"
+    let bootSet = slot == .a ? bootA : bootB
+    let manifest = try mirrorMakeManifest(
+      train: train, slot: slot, bootSet: bootSet, bootSignature: bootSignature,
+      kernelDigest: kernelDigest, systemCallTable: systemCallTable, baseRoot: baseRoot,
+      targetRoot: targetRoot, deltaSize: UInt64(delta.count), deltaDigest: mirrorSha256(delta))
+    try publish(edition + "/TRAIN-\(letter).MAN", manifest)
+    try publish(edition + "/TRAIN-\(letter).SIG", manifestSignature)
+  }
+
+  let archive = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString).path
+  try packTrainPublication(directory: root.path, output: archive)
+  var bytes: UInt64 = 0
+  for (_, object) in objects { bytes += UInt64(object.count) }
+  return MirrorPackageFixture(
+    publication: root, archive: archive,
+    authority: MirrorFixtureAuthority(
+      targetRoot: targetRoot, kernelDigest: kernelDigest, securityVersion: 7),
+    objects: objects, objectBytes: bytes)
+}
+
+private func removeMirrorFixture(_ fixture: MirrorPackageFixture) {
+  try? FileManager.default.removeItem(at: fixture.publication)
+  try? FileManager.default.removeItem(atPath: fixture.archive)
+}
+
+// MARK: - Loopback mirror server
+
+private enum MirrorBehavior {
+  /// The object's exact bytes.
+  case exact
+  /// One byte in the middle differs.
+  case tamper
+  /// Additional bytes past the object's end.
+  case extend
+  /// The object ends early.
+  case truncate
+  /// A chunked transfer coding, which the transport contract rejects.
+  case chunked
+  /// No such object.
+  case missing
+}
+
+/// A small HTTP/1.1 mirror on a loopback port, answering range requests
+/// from scripted objects. It implements correct range semantics for the
+/// exact behavior so a pass proves validation against a conforming mirror,
+/// not against a lenient one.
+private final class MirrorServer: @unchecked Sendable {
+  let prefix: String
+  private var objects: [String: (bytes: [UInt8], behavior: MirrorBehavior)] = [:]
+  private var listener: Int32 = -1
+  private var running = false
+  private var lock = NSLock()
+  private var connections: [Int32] = []
+  private(set) var port: UInt16 = 0
+
+  init(prefix: String) {
+    self.prefix = prefix
+  }
+
+  func publish(_ name: String, bytes: [UInt8], behavior: MirrorBehavior = .exact) {
+    objects[prefix + name] = (bytes, behavior)
+  }
+
+  func start() throws {
+    #if canImport(Glibc) || canImport(Musl)
+      listener = socket(AF_INET, SOCK_STREAM.rawValue, 0)
+    #else
+      listener = socket(AF_INET, SOCK_STREAM, 0)
+    #endif
+    guard listener >= 0 else { throw MirrorFixtureFailure.invalid }
+    var yes: Int32 = 1
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var address = sockaddr_in()
+    #if canImport(Darwin)
+      address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    #endif
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = 0
+    address.sin_addr = in_addr(s_addr: INADDR_ANY)
+    let bound = withUnsafePointer(to: &address) { one in
+      one.withMemoryRebound(to: sockaddr.self, capacity: 1) { cast in
+        bind(listener, cast, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard bound == 0, listen(listener, 8) == 0 else { throw MirrorFixtureFailure.invalid }
+    var actual = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let named = withUnsafeMutablePointer(to: &actual) { one in
+      one.withMemoryRebound(to: sockaddr.self, capacity: 1) { cast in
+        getsockname(listener, cast, &length)
+      }
+    }
+    guard named == 0 else { throw MirrorFixtureFailure.invalid }
+    port = UInt16(bigEndian: actual.sin_port)
+    running = true
+    Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+  }
+
+  func stop() {
+    lock.lock()
+    running = false
+    let open = connections
+    connections = []
+    lock.unlock()
+    if listener >= 0 {
+      shutdown(listener, SHUT_RDWR)
+      close(listener)
+      listener = -1
+    }
+    for connection in open {
+      shutdown(connection, SHUT_RDWR)
+      close(connection)
+    }
+  }
+
+  private func acceptLoop() {
+    while true {
+      lock.lock()
+      let active = running
+      lock.unlock()
+      guard active else { return }
+      let connection = accept(listener, nil, nil)
+      guard connection >= 0 else {
+        lock.lock()
+        let stillRunning = running
+        lock.unlock()
+        if !stillRunning { return }
+        continue
+      }
+      lock.lock()
+      connections.append(connection)
+      lock.unlock()
+      Thread.detachNewThread { [weak self] in self?.serve(connection) }
+    }
+  }
+
+  private func forget(_ connection: Int32) {
+    lock.lock()
+    connections.removeAll { $0 == connection }
+    lock.unlock()
+  }
+
+  private func serve(_ connection: Int32) {
+    defer {
+      forget(connection)
+      close(connection)
+    }
+    var pending: [UInt8] = []
+    while true {
+      // Read one request head.
+      var headEnd: Int? = nil
+      while headEnd == nil {
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let count = chunk.withUnsafeMutableBytes { buffer in
+          recv(connection, buffer.baseAddress, buffer.count, 0)
+        }
+        guard count > 0 else { return }
+        pending += chunk[0..<count]
+        for index in 0..<max(pending.count - 3, 0) {
+          if pending[index] == 0x0d, pending[index + 1] == 0x0a,
+            pending[index + 2] == 0x0d, pending[index + 3] == 0x0a
+          {
+            headEnd = index + 4
+            break
+          }
+        }
+      }
+      guard let end = headEnd else { return }
+      let head = String(decoding: pending[0..<end], as: UTF8.self)
+      pending = []
+      guard let response = answer(head) else { return }
+      var remaining = response
+      while !remaining.isEmpty {
+        let sent = remaining.withUnsafeBytes { buffer in
+          send(connection, buffer.baseAddress, buffer.count, 0)
+        }
+        guard sent > 0 else { return }
+        remaining = Array(remaining[sent...])
+      }
+    }
+  }
+
+  private func answer(_ head: String) -> [UInt8]? {
+    var target = ""
+    var rangeStart: UInt64 = 0
+    var rangeEnd: UInt64 = 0
+    var haveRange = false
+    for line in head.split(separator: "\r\n") {
+      if line.hasPrefix("GET ") {
+        let parts = line.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        target = String(parts[1])
+      } else if line.hasPrefix("Range: bytes=") {
+        let spec = line.dropFirst("Range: bytes=".count).split(separator: "-")
+        guard spec.count == 2, let first = UInt64(spec[0]), let last = UInt64(spec[1])
+        else { return nil }
+        rangeStart = first
+        rangeEnd = last
+        haveRange = true
+      }
+    }
+    guard !target.isEmpty, haveRange else { return nil }
+    guard let entry = objects[target], entry.behavior != .missing else {
+      return Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8)
+    }
+    var bytes = entry.bytes
+    switch entry.behavior {
+    case .exact, .missing: break
+    case .tamper:
+      if bytes.count > 1 { bytes[bytes.count / 2] ^= 0x5a }
+    case .extend:
+      bytes += [UInt8](repeating: 0xe1, count: 16)
+    case .truncate:
+      bytes = Array(bytes[0..<max(bytes.count / 2, 1)])
+    case .chunked:
+      // One chunk holding the requested range under a transfer coding;
+      // the transport contract rejects coded responses whatever they carry.
+      let chunk = bytes
+      var text = "HTTP/1.1 206 Partial Content\r\n"
+      text += "Content-Range: bytes \(rangeStart)-\(rangeEnd)/\(bytes.count)\r\n"
+      text += "Transfer-Encoding: chunked\r\n\r\n"
+      var response = Array(text.utf8)
+      let size = min(Int(rangeEnd - rangeStart + 1), chunk.count)
+      response += Array(String(size, radix: 16).utf8)
+      response += [0x0d, 0x0a]
+      response += chunk[0..<size]
+      response += [0x0d, 0x0a, 0x30, 0x0d, 0x0a, 0x0d, 0x0a]
+      return response
+    }
+    if rangeStart >= UInt64(bytes.count) {
+      return Array("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".utf8)
+    }
+    let last = min(rangeEnd, UInt64(bytes.count) - 1)
+    let body = bytes[Int(rangeStart)...Int(last)]
+    var text = "HTTP/1.1 206 Partial Content\r\n"
+    text += "Content-Range: bytes \(rangeStart)-\(last)/\(bytes.count)\r\n"
+    text += "Content-Length: \(body.count)\r\n\r\n"
+    return Array(text.utf8) + body
+  }
+}
+
+// MARK: - Tests
+
+final class MirrorValidationTests: XCTestCase {
+  private let prefix = "/t/"
+
+  private func serve(
+    _ fixture: MirrorPackageFixture, mutate: (MirrorServer) -> Void = { _ in }
+  ) throws -> MirrorServer {
+    let server = MirrorServer(prefix: prefix)
+    for (name, bytes) in fixture.objects {
+      server.publish(name, bytes: bytes)
+    }
+    mutate(server)
+    try server.start()
+    return server
+  }
+
+  private func validate(
+    _ fixture: MirrorPackageFixture, server: MirrorServer
+  ) throws -> TrainMirrorReport {
+    try validateTrainMirror(
+      package: fixture.archive, host: "127.0.0.1", port: server.port, prefix: prefix,
+      authority: fixture.authority)
+  }
+
+  func testExactMirrorValidatesEveryObjectAndByte() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture)
+    defer { server.stop() }
+
+    let report = try validate(fixture, server: server)
+    // Per slot: two boot-set objects plus manifest, signature and image for
+    // the whole-image edition and the one delta edition.
+    XCTAssertEqual(report.objects, 16)
+    XCTAssertEqual(report.bytes, fixture.objectBytes)
+  }
+
+  func testTamperedObjectFailsAtTheDifferingByte() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture) { server in
+      if let bytes = fixture.objects["IMAGE-A.TDL"] {
+        server.publish("IMAGE-A.TDL", bytes: bytes, behavior: .tamper)
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(try validate(fixture, server: server)) { error in
+      guard case TrainMirrorValidationError.objectMismatch(let object, _) = error else {
+        XCTFail("expected objectMismatch, got \(error)")
+        return
+      }
+      XCTAssertEqual(object, "IMAGE-A.TDL")
+    }
+  }
+
+  func testTruncatedObjectFails() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture) { server in
+      if let bytes = fixture.objects["BOOT-A.TIR"] {
+        server.publish("BOOT-A.TIR", bytes: bytes, behavior: .truncate)
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(try validate(fixture, server: server)) { error in
+      guard case TrainMirrorValidationError.objectTruncated(let object) = error else {
+        XCTFail("expected objectTruncated, got \(error)")
+        return
+      }
+      XCTAssertEqual(object, "BOOT-A.TIR")
+    }
+  }
+
+  func testExtendedObjectFails() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture) { server in
+      if let bytes = fixture.objects["TRAIN-B.MAN"] {
+        server.publish("TRAIN-B.MAN", bytes: bytes, behavior: .extend)
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(try validate(fixture, server: server)) { error in
+      guard case TrainMirrorValidationError.objectOverlong(let object) = error else {
+        XCTFail("expected objectOverlong, got \(error)")
+        return
+      }
+      XCTAssertEqual(object, "TRAIN-B.MAN")
+    }
+  }
+
+  func testMissingObjectFails() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture) { server in
+      if let bytes = fixture.objects["TRAIN-A.MAN"] {
+        server.publish("TRAIN-A.MAN", bytes: bytes, behavior: .missing)
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(try validate(fixture, server: server)) { error in
+      guard case TrainMirrorValidationError.objectTruncated = error else {
+        XCTFail("expected objectTruncated, got \(error)")
+        return
+      }
+    }
+  }
+
+  func testCodedResponseFails() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    let server = try serve(fixture) { server in
+      if let bytes = fixture.objects["BOOT-A.TIR"] {
+        server.publish("BOOT-A.TIR", bytes: bytes, behavior: .chunked)
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(try validate(fixture, server: server)) { error in
+      guard case TrainMirrorValidationError.transport = error else {
+        XCTFail("expected transport failure, got \(error)")
+        return
+      }
+    }
+  }
+
+  func testDeltaEditionObjectsAreFetchedUnderTheirEditionDirectory() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    // Drop every delta edition object from the mirror: validation must ask
+    // for them at all, under the edition directory.
+    let server = try serve(fixture) { server in
+      for (name, bytes) in fixture.objects where name.hasPrefix("FROM-") {
+        server.publish(name, bytes: bytes, behavior: .missing)
+      }
+    }
+    defer { server.stop() }
+
+    XCTAssertThrowsError(try validate(fixture, server: server)) { error in
+      guard case TrainMirrorValidationError.objectTruncated(let object) = error else {
+        XCTFail("expected objectTruncated, got \(error)")
+        return
+      }
+      XCTAssertTrue(object.hasPrefix("FROM-"))
+    }
+  }
+
+  func testUnreachableMirrorFails() throws {
+    let fixture = try prepareMirrorPackage()
+    defer { removeMirrorFixture(fixture) }
+    // Bind a port and let it go: nothing accepts there now.
+    let server = MirrorServer(prefix: prefix)
+    try server.start()
+    let port = server.port
+    server.stop()
+
+    XCTAssertThrowsError(
+      try validateTrainMirror(
+        package: fixture.archive, host: "127.0.0.1", port: port, prefix: prefix,
+        authority: fixture.authority)
+    ) { error in
+      guard case TrainMirrorValidationError.transport = error else {
+        XCTFail("expected transport failure, got \(error)")
+        return
+      }
+    }
+  }
+}

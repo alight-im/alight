@@ -15,9 +15,12 @@ final class NetHostedTests: XCTestCase {
     p.setEntitlements(NetEntitlements(client: client, server: server), for: "app")
     return HostedNetwork(policy: p)
   }
-  func wait(_ fd: Int32, write: Bool = false) {
+  func ready(_ fd: Int32, write: Bool = false, timeout: Int32 = 2000) -> Bool {
     var p = pollfd(fd: fd, events: Int16(write ? POLLOUT : POLLIN), revents: 0)
-    XCTAssertEqual(poll(&p, 1, 2000), 1)
+    return poll(&p, 1, timeout) == 1
+  }
+  func wait(_ fd: Int32, write: Bool = false) {
+    XCTAssertTrue(ready(fd, write: write))
   }
 
   func testAddressesAndPrefixes() {
@@ -148,6 +151,19 @@ final class NetHostedTests: XCTestCase {
     XCTAssertEqual(f(.listen, "239.255.255.250"), .allow)
     XCTAssertEqual(f(.inbound, "169.254.1.2"), .allow)
     XCTAssertEqual(f(.inbound, "192.0.2.10"), .deny("no server entitlement"))
+    XCTAssertEqual(
+      p.check(NetFlow(
+        app: "discovery", proto: .udp, direction: .inbound,
+        address: NetAddress("192.0.2.10", port: 5353)!,
+        local: NetAddress("239.255.255.250", port: 5353)!)),
+      .allow,
+      "destination evidence distinguishes multicast reception from its unicast source")
+    XCTAssertEqual(
+      p.check(NetFlow(
+        app: "discovery", proto: .udp, direction: .inbound,
+        address: NetAddress("192.0.2.10", port: 5353)!,
+        local: NetAddress("192.0.2.5", port: 5353)!)),
+      .deny("no server entitlement"))
 
     let broadcastRule = NetPolicy(rules: [
       NetRule(.allow, direction: .outbound, prefix: NetPrefix("255.255.255.255/32"))
@@ -292,6 +308,10 @@ final class NetHostedTests: XCTestCase {
     let loopbackInterface = if_nametoindex("lo0")
     XCTAssertNotEqual(loopbackInterface, 0)
     try endpoint.joinMulticast(group, interfaceIndex: loopbackInterface)
+    try endpoint.joinMulticast(group, interfaceIndex: loopbackInterface)
+    try endpoint.leaveMulticast(group, interfaceIndex: loopbackInterface)
+    try endpoint.leaveMulticast(group, interfaceIndex: loopbackInterface)
+    try endpoint.joinMulticast(NetAddress("224.0.0.1", port: 5353)!, interfaceIndex: loopbackInterface)
     try endpoint.leaveMulticast(group, interfaceIndex: loopbackInterface)
     XCTAssertThrowsError(try endpoint.joinMulticast(.loopback(.v4))) {
       XCTAssertEqual($0 as? NetError, .host(EINVAL))
@@ -299,6 +319,89 @@ final class NetHostedTests: XCTestCase {
     XCTAssertThrowsError(try endpoint.joinMulticast(NetAddress("ff02::1", port: 0)!)) {
       XCTAssertEqual($0 as? NetError, .host(EAFNOSUPPORT))
     }
+  }
+
+  func testMulticastDestinationAuthorizesDiscoveryResponse() throws {
+    let interface = if_nametoindex("lo0")
+    XCTAssertNotEqual(interface, 0)
+    let p = NetPolicy()
+    p.setEntitlements(NetEntitlements(local: true), for: "app")
+    let n = HostedNetwork(policy: p)
+    let receiver = try n.datagram(app: "app", on: .any(.v4))
+    let port = try XCTUnwrap(receiver.local?.port)
+    let group = NetAddress("224.0.0.250", port: 0)!
+    try receiver.joinMulticast(group, interfaceIndex: interface)
+
+    let sender = socket(AF_INET, SOCK_DGRAM, 0)
+    XCTAssertGreaterThanOrEqual(sender, 0)
+    defer { close(sender) }
+    var loopback = in_addr()
+    XCTAssertEqual(inet_pton(AF_INET, "127.0.0.1", &loopback), 1)
+    XCTAssertEqual(
+      setsockopt(sender, Int32(IPPROTO_IP), IP_MULTICAST_IF, &loopback, socklen_t(MemoryLayout<in_addr>.size)),
+      0)
+    let payload = Array("discovery".utf8)
+    let sent = NetAddress("224.0.0.250", port: port)!.withSockaddr { address, length in
+      payload.withUnsafeBytes { sendto(sender, $0.baseAddress, $0.count, 0, address, length) }
+    }
+    XCTAssertEqual(sent, payload.count)
+
+    wait(receiver.fd)
+    var buf = [UInt8](repeating: 0, count: 32)
+    let received = try buf.withUnsafeMutableBytes { try receiver.receiveDatagram(into: $0) }
+    XCTAssertEqual(received?.0, payload.count)
+    XCTAssertEqual(Array(buf[..<payload.count]), payload)
+    XCTAssertEqual(received?.1.isLoopback, true,
+      "the unicast loopback source passes only because the destination was the authorized group")
+  }
+
+  func testMulticastTransmissionOptionsAndLoopControl() throws {
+    let interface = if_nametoindex("lo0")
+    XCTAssertNotEqual(interface, 0)
+    let p = NetPolicy()
+    p.setEntitlements(NetEntitlements(local: true), for: "app")
+    let n = HostedNetwork(policy: p)
+    let sender = try n.datagram(app: "app", on: .any(.v4))
+    let receiver = try n.datagram(app: "app", on: .any(.v4))
+    let port = try XCTUnwrap(receiver.local?.port)
+
+    XCTAssertEqual(try sender.multicastTTL(), 1, "socket-standard and Tarwin multicast default")
+    XCTAssertTrue(try sender.multicastLoop())
+    XCTAssertEqual(try sender.multicastInterface(), 0)
+    try sender.setMulticastTTL(8)
+    XCTAssertEqual(try sender.multicastTTL(), 8)
+    try sender.setMulticastTTL(0)
+    XCTAssertEqual(try sender.multicastTTL(), 0, "zero is a valid multicast hop limit")
+    try sender.setMulticastTTL(1)
+    try sender.setMulticastInterface(interfaceIndex: interface)
+    XCTAssertEqual(try sender.multicastInterface(), interface)
+
+    let group = NetAddress("224.0.0.249", port: 0)!
+    try receiver.joinMulticast(group, interfaceIndex: interface)
+    let on = Array("loop on".utf8)
+    let destination = NetAddress("224.0.0.249", port: port)!
+    XCTAssertEqual(
+      try on.withUnsafeBytes { try sender.sendDatagram($0, to: destination) }, .bytes(on.count))
+    wait(receiver.fd)
+    var buf = [UInt8](repeating: 0, count: 16)
+    let looped = try buf.withUnsafeMutableBytes { try receiver.receiveDatagram(into: $0) }
+    XCTAssertEqual(looped?.0, on.count)
+
+    try sender.setMulticastLoop(false)
+    XCTAssertFalse(try sender.multicastLoop())
+    let off = Array("loop off".utf8)
+    XCTAssertEqual(
+      try off.withUnsafeBytes { try sender.sendDatagram($0, to: destination) }, .bytes(off.count))
+    XCTAssertFalse(ready(receiver.fd, timeout: 100), "sender loop control suppresses the local copy")
+    XCTAssertNil(try buf.withUnsafeMutableBytes { try receiver.receiveDatagram(into: $0) })
+
+    let v6 = try n.datagram(app: "app", on: .loopback(.v6))
+    try v6.setMulticastTTL(32)
+    XCTAssertEqual(try v6.multicastTTL(), 32)
+    try v6.setMulticastLoop(false)
+    XCTAssertFalse(try v6.multicastLoop())
+    try v6.setMulticastInterface(interfaceIndex: interface)
+    XCTAssertEqual(try v6.multicastInterface(), interface)
   }
 
   func testScopedIPv6MulticastInterfaceValidation() throws {
@@ -314,6 +417,8 @@ final class NetHostedTests: XCTestCase {
     XCTAssertNotEqual(loopbackInterface, 0)
     let loopbackGroup = try XCTUnwrap(NetAddress("ff02::1%\(loopbackInterface)", port: 0))
     try endpoint.joinMulticast(loopbackGroup)
+    try endpoint.joinMulticast(loopbackGroup)
+    try endpoint.leaveMulticast(loopbackGroup)
     try endpoint.leaveMulticast(loopbackGroup)
   }
 

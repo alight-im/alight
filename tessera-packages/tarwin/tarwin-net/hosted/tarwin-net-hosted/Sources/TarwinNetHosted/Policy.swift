@@ -13,12 +13,22 @@ public enum NetDirection: Sendable, Hashable {
 }
 
 public struct NetFlow: Sendable, Hashable {
+  /// For outbound and inbound flows `address` is the remote peer; for a
+  /// listen decision it is the local endpoint or multicast group. `local` is
+  /// the destination address evidence of an inbound packet when the host
+  /// reports it; it is what lets multicast reception be told from unicast
+  /// reception on a wildcard datagram endpoint.
   public let app: String, proto: NetProtocol, direction: NetDirection, address: NetAddress
-  public init(app: String, proto: NetProtocol, direction: NetDirection, address: NetAddress) {
+  public let local: NetAddress?
+  public init(
+    app: String, proto: NetProtocol, direction: NetDirection, address: NetAddress,
+    local: NetAddress? = nil
+  ) {
     self.app = app
     self.proto = proto
     self.direction = direction
     self.address = address
+    self.local = local
   }
 }
 
@@ -87,7 +97,8 @@ public final class NetPolicy: Sendable {
     }
     guard let ent else { return .deny("unknown app") }
     if f.address.isLimitedBroadcast { return .deny("broadcast") }
-    let discovery = f.address.isLinkLocal || f.address.isMulticast
+    let multicastDestination = f.direction == .inbound && f.local?.isMulticast == true
+    let discovery = f.address.isLinkLocal || f.address.isMulticast || multicastDestination
     switch f.direction {
     case .outbound:
       if ent.client && !f.address.isUnspecified { return .allow }

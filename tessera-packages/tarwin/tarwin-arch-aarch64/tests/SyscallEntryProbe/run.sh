@@ -1,7 +1,8 @@
 #!/bin/sh
 # Execute the aarch64 user-mode entry and system-call boundary on QEMU's virt
 # machine: eret into EL0, svc #0 and a nonzero immediate on the real vector
-# entry, exact frame capture and exact user-context restoration.
+# entry, exact scalar/vector frame capture and exact user-context restoration
+# across a kernel-side floating-point bracket that uses the whole vector lane.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

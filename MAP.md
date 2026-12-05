@@ -6,7 +6,7 @@ this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
 | Folder | Holds |
 | --- | --- |
 | [`apps/`](apps/MAP.md) | KCode (the KiOS Xcode) and Kira Live |
-| [`infrastructure/`](infrastructure/MAP.md) | Cairn (`cairn-swift`), the version control and review server this repository lives in, and MeshScale, the WireGuard mesh |
+| [`infrastructure/`](infrastructure/MAP.md) | Cairn (`cairn-swift`; source-published, currently outside the mirror's buildable dependency closure), the version control and review server this repository lives in, and MeshScale, the WireGuard mesh |
 | [`kios/`](kios/MAP.md) | `KCompression`, Apple's Compression framework for Linux and Windows |
 | [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: UI, layout, rendering, the database, IPC, the AI SDK, the system packages, argument parsing, KiraCode and the skill bench |
 | [`languages/`](languages/MAP.md) | The Kira Language Framework (KLF) and the languages hosted on it: Kira, KArc |
@@ -18,22 +18,26 @@ Files at the top:
 - `.github/workflows/`: the mirror's CI — `ci.yml` builds and tests the
   published Swift packages a push or pull request dirties
   (`.github/scripts/detect_dirty.swift` walks the mirror's package graph) in
-  the Linux matrix. A manual or weekly scheduled run has no event base and
-  therefore covers every package, giving environmental drift in otherwise
-  undisturbed packages a full-matrix verdict that belongs to no push. Runs
-  upload the dirty registered release products' Linux binaries as Actions
-  artifacts retained for 30 days. Products of one package and architecture
-  share a grouped build job and its incremental object tree, while upload
-  still publishes one `<product>-linux-<arch>` artifact per product; an
-  incremental run does not carry artifacts for packages it did not build.
-  A push touching `.github` uses the first available smoke package among
-  MeshScale, `tarwin-image`, Tarwin packaging and Cairn, falling back to
-  every package when none exists, so validation cannot pass as a silent
-  no-op. `release.yml` makes a tagged binary release of one
-  published package on demand, after registered validation, reproducible
-  scratch builds and exact asset verification pass. Its checkouts, artifact
-  transfers and idempotent publication step retry once across transient
-  network loss without weakening the exact-tag and asset-set contract.
+  the Linux matrix. Only a package whose transitive local dependency closure
+  is present in the mirror enters that matrix; one outside the closure is
+  omitted and reported in the run summary rather than failing later in
+  SwiftPM resolution. A manual or weekly scheduled run has no event base and
+  therefore detects every package, giving environmental drift in otherwise
+  undisturbed packages a full-matrix verdict that belongs to no push wherever
+  their dependency closure is mirrored. Runs upload the dirty registered
+  release products' Linux binaries as Actions artifacts retained for 30 days.
+  Products of one package and architecture share a grouped build job and its
+  incremental object tree, while upload still publishes one
+  `<product>-linux-<arch>` artifact per product; an incremental run does not
+  carry artifacts for packages it did not build. A push touching `.github`
+  uses the first available smoke package among MeshScale, `tarwin-image`,
+  Tarwin packaging and Cairn, falling back to every package when none exists,
+  so validation cannot pass as a silent no-op. `release.yml` makes a tagged
+  binary release of one published package on demand, after registered
+  validation, reproducible scratch builds and exact asset verification pass.
+  Its checkouts, artifact transfers and idempotent publication step retry
+  once across transient network loss without weakening the exact-tag and
+  asset-set contract.
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
 - `RELEASES.md`: the release policy: CI publication gates, Tarwin train

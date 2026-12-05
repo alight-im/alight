@@ -21,6 +21,7 @@ private final class MultiQueueModel: NVMeAccess {
   var diskBlocks: UInt64 = 4096
   var completionsPosted = 0
   private var cqHead = 0, phase = 1
+  private var submissionEntryBytes = 64, completionEntryBytes = 16
 
   init() {
     registers = [0: 7, 4: 32, 8: 0x10400]
@@ -37,6 +38,8 @@ private final class MultiQueueModel: NVMeAccess {
   func setRegister(_ at: UInt64, _ v: UInt32) {
     registers[at] = v
     if at == 20 {
+      submissionEntryBytes = 1 << Int((v >> 16) & 15)
+      completionEntryBytes = 1 << Int((v >> 20) & 15)
       var state: UInt32 = v & 1 != 0 ? 1 : 0
       if v & 0x4000 != 0 { state |= 8 }  // shutdown notification completes
       registers[28] = state
@@ -48,7 +51,7 @@ private final class MultiQueueModel: NVMeAccess {
   private func serveAdmin(tail: Int) {
     // The driver issues one admin command at a time and waits for it.
     let i = (tail + 7) % 8
-    let sq = UInt64(0x1000 + i * 64)
+    let sq = UInt64(0x1000 + i * submissionEntryBytes)
     let cdw0 = load(sq)
     let op = UInt8(truncatingIfNeeded: cdw0)
     let cid = cdw0 >> 16
@@ -96,7 +99,7 @@ private final class MultiQueueModel: NVMeAccess {
       status = 1
     }
     if op != 5, op != 1 { commands.append((op, 0, d10, d11, prp1)) }
-    let at = UInt64(0x2000 + cqHead * 16)
+    let at = UInt64(0x2000 + cqHead * completionEntryBytes)
     store(at, result)
     store(at + 8, UInt32(tail))
     store(at + 12, status << 17 | UInt32(phase << 16) | UInt32(cid))

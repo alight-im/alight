@@ -8,11 +8,13 @@
  *   - user execution reaches the lower-EL synchronous vector (architectural
  *     proof the CPU ran at EL0: the slot exists only for a lower exception
  *     level), with the exact SVC class and immediate in the syndrome;
- *   - the frame captures the interrupted user SP, ELR, SPSR, TPIDR_EL0 and
- *     every argument register exactly, on the per-CPU exception stack at
- *     nesting depth one;
+ *   - the frame captures the interrupted user SP, ELR, SPSR, TPIDR_EL0,
+ *     FPCR, FPSR, every scalar register and all thirty-two ordinary vector
+ *     registers exactly, on the per-CPU exception stack at nesting depth one;
  *   - a composition result written into the frame reaches user x0 and every
- *     other user register, callee-owned included, is restored exactly;
+ *     other user register, floating-point control state and the ordinary
+ *     vector lane included, is restored exactly, even when the kernel-side
+ *     dispatcher deliberately uses the floating-point bracket and vector lane;
  *   - a nonzero svc immediate is reported in the syndrome unchanged, which is
  *     the undefined-instruction evidence Tarwin's dispatcher classifies.
  *
@@ -32,6 +34,13 @@
 .equ PROBE_PASS_WORD, 0xA11C0DE
 .equ PROBE_FAIL_WORD, 0xFA17
 .equ PROBE_FOLD_BIAS, 0x5151
+/* Exact ordinary floating-point and vector evidence.  qN is PROBE_Q_BASE + N
+ * in its low half and the complement in its high half; the control word is
+ * a legal nonzero rounding mode and the status word every writable
+ * architectural cumulative-exception bit. */
+.equ PROBE_Q_BASE, 0x5100
+.equ PROBE_FPCR_VALUE, 0x00400000
+.equ PROBE_FPSR_VALUE, 0x0000009f
 /* The process thread-ID word is 0x544C53555F415243, assembled in 16-bit
  * chunks at every use because no single mov encodes it.
  */
@@ -94,7 +103,7 @@ _start:
     /* Construct the first user frame: ELR is the user program, SP the user
      * stack top, SPSR EL0t (M[3:0] zero) with architected exceptions unmasked
      * as a running process has them, and TPIDR_EL0 the process's word. The
-     * block is zero-filled bss, so every vector register starts zero.
+     * block is zero-filled bss except for the exact vector state below.
      */
     adr x9, user_frame
     adr x10, user_stack_top
@@ -107,6 +116,26 @@ _start:
     movk x10, #0x5355, lsl #32
     movk x10, #0x544C, lsl #48
     str x10, [x9, #TARWIN_FRAME_TPIDR]
+
+    /* Publish exact nonzero ordinary floating-point and vector state in the
+     * first frame.  First user entry must load it, the trap frame must
+     * capture it and the exception return must preserve it. */
+    mov x10, #PROBE_Q_BASE
+    mov x11, xzr
+    mov x12, #TARWIN_FRAME_Q0
+1:  add x13, x10, x11
+    mvn x14, x13
+    add x15, x9, x12
+    stp x13, x14, [x15]
+    add x12, x12, #16
+    add x11, x11, #1
+    cmp x11, #32
+    b.lo 1b
+    mov x10, #(PROBE_FPCR_VALUE & 0xffff)
+    movk x10, #(PROBE_FPCR_VALUE >> 16), lsl #16
+    str x10, [x9, #TARWIN_FRAME_FPCR]
+    mov x10, #PROBE_FPSR_VALUE
+    str x10, [x9, #TARWIN_FRAME_FPSR]
 
     mov x0, x9
     adr x1, thread_kernel_stack_top
@@ -133,13 +162,51 @@ user_main:
     cmp x9, x10
     b.ne user_fail
 
-    /* Callee-owned markers the boundary must preserve. */
-    mov x19, #0x119
-    mov x20, #0x220
-    mov x21, #0x321
-    mov x22, #0x422
-    mov x23, #0x523
-    mov x24, #0x624
+    /* First entry must have loaded the frame's exact floating-point control
+     * state and ordinary vector lane. */
+    mrs x9, fpcr
+    mov x10, #(PROBE_FPCR_VALUE & 0xffff)
+    movk x10, #(PROBE_FPCR_VALUE >> 16), lsl #16
+    cmp x9, x10
+    b.ne user_fail
+    mrs x9, fpsr
+    cmp x9, #PROBE_FPSR_VALUE
+    b.ne user_fail
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov x9, #(PROBE_Q_BASE + \n)
+    fmov x10, d\n
+    cmp x10, x9
+    b.ne user_fail
+    mvn x9, x9
+    mov x10, v\n\().d[1]
+    cmp x10, x9
+    b.ne user_fail
+.endr
+
+    /* Distinct evidence in every scalar register the call itself does not
+     * use.  x9...x30 are live at the svc instruction and must return intact. */
+    mov x9, #0x209
+    mov x10, #0x20a
+    mov x11, #0x20b
+    mov x12, #0x20c
+    mov x13, #0x20d
+    mov x14, #0x20e
+    mov x15, #0x20f
+    mov x16, #0x210
+    mov x17, #0x211
+    mov x18, #0x212
+    mov x19, #0x213
+    mov x20, #0x214
+    mov x21, #0x215
+    mov x22, #0x216
+    mov x23, #0x217
+    mov x24, #0x218
+    mov x25, #0x219
+    mov x26, #0x21a
+    mov x27, #0x21b
+    mov x28, #0x21c
+    mov x29, #0x21d
+    mov x30, #0x21e
 
     /* Fold call: six argument words the dispatcher re-adds at the machine
      * boundary, biased by its constant. 0x101+0x202+0x303+0x404+0x505+0x606
@@ -154,8 +221,12 @@ user_main:
     mov x8, #PROBE_CALL_FOLD
     svc #0
 
-    mov x9, #(PROBE_FOLD_BIAS + 0x1515)
-    cmp x0, x9
+    cmp x6, #0
+    b.ne user_fail
+    cmp x7, #0
+    b.ne user_fail
+    mov x6, #(PROBE_FOLD_BIAS + 0x1515)
+    cmp x0, x6
     b.ne user_fail
     cmp x1, #0x202
     b.ne user_fail
@@ -167,25 +238,81 @@ user_main:
     b.ne user_fail
     cmp x5, #0x606
     b.ne user_fail
-    cmp x19, #0x119
+    cmp x8, #PROBE_CALL_FOLD
     b.ne user_fail
-    cmp x20, #0x220
+    cmp x9, #0x209
     b.ne user_fail
-    cmp x21, #0x321
+    cmp x10, #0x20a
     b.ne user_fail
-    cmp x22, #0x422
+    cmp x11, #0x20b
     b.ne user_fail
-    cmp x23, #0x523
+    cmp x12, #0x20c
     b.ne user_fail
-    cmp x24, #0x624
+    cmp x13, #0x20d
+    b.ne user_fail
+    cmp x14, #0x20e
+    b.ne user_fail
+    cmp x15, #0x20f
+    b.ne user_fail
+    cmp x16, #0x210
+    b.ne user_fail
+    cmp x17, #0x211
+    b.ne user_fail
+    cmp x18, #0x212
+    b.ne user_fail
+    cmp x19, #0x213
+    b.ne user_fail
+    cmp x20, #0x214
+    b.ne user_fail
+    cmp x21, #0x215
+    b.ne user_fail
+    cmp x22, #0x216
+    b.ne user_fail
+    cmp x23, #0x217
+    b.ne user_fail
+    cmp x24, #0x218
+    b.ne user_fail
+    cmp x25, #0x219
+    b.ne user_fail
+    cmp x26, #0x21a
+    b.ne user_fail
+    cmp x27, #0x21b
+    b.ne user_fail
+    cmp x28, #0x21c
+    b.ne user_fail
+    cmp x29, #0x21d
+    b.ne user_fail
+    cmp x30, #0x21e
     b.ne user_fail
 
     /* The interrupted user stack pointer must not have moved: this svc is
      * entered and left with sp still exactly at the frame's published top.
+     * x0 and x1 are scratch now: their own evidence has already been checked.
      */
-    adr x9, user_stack_top
-    cmp sp, x9
+    adr x0, user_stack_top
+    cmp sp, x0
     b.ne user_fail
+
+    /* Exception return must preserve the exact floating-point control state
+     * and every byte of the ordinary vector lane. */
+    mrs x0, fpcr
+    mov x1, #(PROBE_FPCR_VALUE & 0xffff)
+    movk x1, #(PROBE_FPCR_VALUE >> 16), lsl #16
+    cmp x0, x1
+    b.ne user_fail
+    mrs x0, fpsr
+    cmp x0, #PROBE_FPSR_VALUE
+    b.ne user_fail
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov x0, #(PROBE_Q_BASE + \n)
+    fmov x1, d\n
+    cmp x1, x0
+    b.ne user_fail
+    mvn x0, x0
+    mov x1, v\n\().d[1]
+    cmp x1, x0
+    b.ne user_fail
+.endr
 
     /* Nonzero-immediate evidence: the dispatcher answers the nonzero
      * immediate with its witness constant instead of folding.
@@ -214,6 +341,8 @@ user_fail:
 .balign 16
 .globl tarwin_aarch64_exception_dispatch
 tarwin_aarch64_exception_dispatch:
+    sub sp, sp, #16               /* inner bracket calls overwrite x30 */
+    str x30, [sp]
     cmp x1, #8                    /* lower AArch64 EL, synchronous */
     b.ne fail_dispatch
     mrs x9, tpidr_el1
@@ -246,6 +375,49 @@ tarwin_aarch64_exception_dispatch:
     cmp x14, x15
     b.ne fail_dispatch
 
+    /* x9...x30 carry distinct user evidence.  Validate every captured scalar
+     * before using the frame for dispatch. */
+    mov x14, #9
+    mov x15, #72
+    mov x16, #0x200
+validate_scalars:
+    add x17, x16, x14
+    add x18, x0, x15
+    ldr x19, [x18]
+    cmp x19, x17
+    b.ne fail_dispatch
+    add x14, x14, #1
+    add x15, x15, #8
+    cmp x14, #31
+    b.lo validate_scalars
+
+    /* The ordinary vector lane and floating-point control state are exact
+     * frame evidence too. */
+    mov x14, xzr
+    mov x15, #TARWIN_FRAME_Q0
+    mov x16, #PROBE_Q_BASE
+validate_vectors:
+    add x17, x16, x14
+    add x18, x0, x15
+    ldp x19, x20, [x18]
+    cmp x19, x17
+    b.ne fail_dispatch
+    mvn x17, x17
+    cmp x20, x17
+    b.ne fail_dispatch
+    add x14, x14, #1
+    add x15, x15, #16
+    cmp x14, #32
+    b.lo validate_vectors
+    ldr x14, [x0, #TARWIN_FRAME_FPCR]
+    mov x15, #(PROBE_FPCR_VALUE & 0xffff)
+    movk x15, #(PROBE_FPCR_VALUE >> 16), lsl #16
+    cmp x14, x15
+    b.ne fail_dispatch
+    ldr x14, [x0, #TARWIN_FRAME_FPSR]
+    cmp x14, #PROBE_FPSR_VALUE
+    b.ne fail_dispatch
+
     ubfx x13, x12, #0, #16        /* svc immediate */
     cbnz x13, dispatch_nonzero_immediate
     ldr x14, [x0, #64]            /* user x8: the call selector */
@@ -253,6 +425,25 @@ tarwin_aarch64_exception_dispatch:
     b.eq dispatch_report
     cmp x14, #PROBE_CALL_FOLD
     b.ne fail_dispatch
+
+    /* Exercise the composition discipline the entry relies on: kernel vector
+     * work is bracketed by an exact save and restore.  Clobber every ordinary
+     * vector register and both control registers inside the bracket; if the
+     * bracket or exception boundary is wrong, the user-side exact-state checks
+     * after this svc fail. */
+    mov x19, x0
+    adr x0, kernel_fp_save_area
+    bl tarwin_aarch64_fp_save
+    bl tarwin_aarch64_fp_kernel_defaults
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov x9, #(0x6400 + \n)
+    mvn x10, x9
+    fmov d\n, x9
+    mov v\n\().d[1], x10
+.endr
+    adr x0, kernel_fp_save_area
+    bl tarwin_aarch64_fp_restore
+    mov x0, x19
 
     /* Fold the six argument words exactly as the user program predicts. */
     ldp x9, x10, [x0, #0]
@@ -279,6 +470,8 @@ dispatch_advance_and_return:
      * next user instruction: unlike an abort, there is nothing to
      * re-execute and nothing to skip, so the frame returns untouched.
      */
+    ldr x30, [sp]
+    add sp, sp, #16
     ret
 
 dispatch_report:
@@ -349,6 +542,8 @@ thread_kernel_stack_top:
 .balign 16
 .space 4096
 user_stack_top:
+.balign 16
+kernel_fp_save_area: .space 528
 .balign 16
 exception_stack_base:
 .space 8192

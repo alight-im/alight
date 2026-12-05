@@ -5,7 +5,8 @@
 # handed ring records and DMA grants and nothing else. It is compiled for
 # every kernel target without a heap, then booted on x64, aarch64 and rv64 in
 # QEMU over a disk file. Three boots share one disk (format and fill, mount
-# and write more, mount and check), and the disk is searched for plaintext
+# and write more, mount and check), with the device discarding the unused
+# volume and each boot's swap extent. The disk is searched for plaintext
 # after each. A fourth boot, on a volume stored in
 # the clear, is the control: there the search has to find it. A missing QEMU
 # fails the check. QEMU_SYSTEM_X86_64, QEMU_SYSTEM_AARCH64 and
@@ -98,8 +99,10 @@ boot() {
   # shellcheck disable=SC2059
   printf "\\00$stage" | dd of="$disk" bs=1 count=1 conv=notrunc 2>/dev/null
   timeout "${BLOCK_GUEST_TIMEOUT:-300}" "$@" -display none -monitor none -serial stdio \
-    -global virtio-mmio.force-legacy=false -drive "file=$disk,if=none,format=raw,id=disk" \
-    -device virtio-blk-device,drive=disk -kernel "$out/$target/guest.elf" \
+    -global virtio-mmio.force-legacy=false \
+    -drive "file=$disk,if=none,format=raw,id=disk,discard=unmap" \
+    -device virtio-blk-device,drive=disk,discard_granularity=4096 \
+    -kernel "$out/$target/guest.elf" \
     >"$out/$target/console" 2>&1 || true
   if ! grep -q "BLOCKGUEST PASS $stage 00" "$out/$target/console"; then
     echo "$target: stage $stage failed" >&2
@@ -133,7 +136,7 @@ run() {
     echo "$target: the control volume left no plaintext, so the search proves nothing" >&2
     exit 1
   fi
-  echo "$target: three boots mounted, wrote and swapped on an encrypted volume through the block driver; the disk holds no plaintext"
+  echo "$target: three boots mounted, discarded, wrote and swapped on an encrypted volume through the block driver; the disk holds no plaintext"
 }
 build x86_64-unknown-none-elf x86_64-unknown-none-elf
 build aarch64-none-none-elf aarch64-none-elf

@@ -92,16 +92,26 @@ run whose dirty closure included it and whose binary leg for that product
 succeeded, not automatically on the newest main run. Mirror CI is deliberately
 Linux-only; macOS arm64 builds are the release workflow's job.
 
+Registration alone does not make a package buildable in the mirror. Before
+matrix creation the workflow omits a package whose transitive local
+dependency closure is absent from the public checkout and reports that
+omission in the run summary. This currently keeps Cairn out of the Linux
+build and binary-artifact matrices even though its source is published, and
+the release planner refuses a tagged Cairn release for the same reason. No
+current Cairn binary is published by the mirror until its public dependency
+split is complete.
+
 The high-frequency workflow runs on main pushes, pull requests, manual
 dispatches and a weekly schedule. Push and pull-request runs use the event
 base for incremental detection; pull-request artifacts are review evidence,
 not the binary distribution channel. Scheduled and manually dispatched runs
 have no event base, so detection treats every package as dirty. A successful
-weekly run therefore rebuilds every registered Linux product on both
-architectures and refreshes the 30-day artifact retention window even when no
-push touched the package, while giving the full Linux matrix a standing
-verdict on environmental drift — toolchain, runner-image and dependency-host
-changes — outside any individual push.
+weekly run therefore rebuilds every registered Linux product whose package
+closure is present on both architectures and refreshes the 30-day artifact
+retention window even when no push touched the package, while giving the
+closure-complete Linux matrix a standing verdict on environmental drift —
+toolchain, runner-image and dependency-host changes — outside any individual
+push.
 
 `.github` is not package source. The workflow removes those paths from the
 package input and, whenever a pushed diff includes them, adds the first
@@ -127,9 +137,11 @@ filter that matches no test, a skipped test or a known issue each fail the
 validation, so release tooling is never published merely because it
 compiled.
 
-Before the first build the workflow removes any pre-existing build directory.
-Every release product is then built twice from scratch in the same checkout
-and the two hashes must match before the binary is staged. The release job
+A release build never uses the workflow checkout's working tree or a
+pre-existing build directory. Every release product is built release-mode
+from scratch in two independent partial `git archive` exports of the tagged
+commit, limited to the package and its local dependency closure, and the two
+hashes must match before the second export's binary is staged. The release job
 aggregates the explicit result of every dependency: planning and validation
 must succeed, a platform matrix may skip only when it planned no binaries, and
 publication never runs after a failed, cancelled or unexpectedly skipped leg.

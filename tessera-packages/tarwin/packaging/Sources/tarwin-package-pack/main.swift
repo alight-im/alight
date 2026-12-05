@@ -66,6 +66,12 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mirrorcheck --package <archive>
+           --host <host> [--port <port>] --prefix <path>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -111,7 +117,7 @@ guard let mode = arguments.first,
   [
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck", "release",
-    "releasecheck",
+    "releasecheck", "mirrorcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -124,6 +130,9 @@ var metadataPath: String?
 var mediaPath: String?
 var imagePath: String?
 var releasePath: String?
+var mirrorHost: String?
+var mirrorPort: UInt16 = 80
+var mirrorPrefix: String?
 var recoveryBootSetPath: String?
 var recoverySignaturePath: String?
 var drivers: [String] = []
@@ -145,6 +154,11 @@ while !arguments.isEmpty {
   case "--media": mediaPath = value
   case "--image": imagePath = value
   case "--release": releasePath = value
+  case "--host": mirrorHost = value
+  case "--prefix": mirrorPrefix = value
+  case "--port":
+    guard let port = UInt16(value) else { stop(2, "--port is not a port number") }
+    mirrorPort = port
   case "--recovery-boot-set": recoveryBootSetPath = value
   case "--recovery-signature": recoverySignaturePath = value
   case "--boot-driver": drivers.append(value)
@@ -200,6 +214,12 @@ func printBootableReport(_ report: BootableRecoveryMediaReport) {
   print("recovery kernel digest \(hex(report.bootSet.kernelDigest))")
   print("recovery kernel options \(report.bootSet.kernelOptions)")
   print("recovery debug image \(report.bootSet.debugImage)")
+}
+
+func printMirrorReport(_ report: TrainMirrorReport) {
+  printReport(report.train)
+  print("mirror objects \(report.objects)")
+  print("mirror bytes \(report.bytes)")
 }
 
 func printReleaseReport(_ report: TrainReleaseLayoutReport) {
@@ -292,6 +312,12 @@ do {
     guard let releasePath else { usage() }
     printReleaseReport(
       try validateTrainReleaseLayout(release: releasePath, options: validationOptions()))
+  case "mirrorcheck":
+    guard let package, let mirrorHost, let mirrorPrefix else { usage() }
+    printMirrorReport(
+      try validateTrainMirror(
+        package: package, host: mirrorHost, port: mirrorPort, prefix: mirrorPrefix,
+        options: validationOptions()))
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {
@@ -305,6 +331,8 @@ do {
 } catch let error as TrainRecoveryMediaError {
   stop(1, error.description)
 } catch let error as TrainReleaseLayoutError {
+  stop(1, error.description)
+} catch let error as TrainMirrorValidationError {
   stop(1, error.description)
 } catch {
   stop(1, "\(error)")

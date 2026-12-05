@@ -297,11 +297,46 @@ checks reproduction with `metacheck`, which byte-compares a served pair.
 Metadata binds digests only; authenticating the signatures against enrolled
 roots remains `tarwin-package-check`'s contract.
 
+## Served-mirror validation
+
+Neither the archive nor the release layout is what a device downloads: the
+mirror is. `tarwin-package-pack mirrorcheck` closes the distribution loop -
+it authenticates the package end to end under installation trust, then
+fetches every object of every edition from the mirror exactly as a device
+fetches it, over the same HTTP/1.1 range transport the update service
+composes (`HttpTrainSource`), and compares every delivered byte against the
+authenticated extraction.
+
+```
+tarwin-package-pack mirrorcheck --package <archive> \
+  --host <host> [--port <port>] --prefix <path> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+`prefix` is the path the train's objects are published under, starting and
+ending with `/`, exactly as a device is configured with it; the port
+defaults to 80. The fetch covers the boot-set pair and the manifest,
+signature and image of the whole-image edition and of every delta edition
+under its `FROM-<base root>/` directory, for both slots. A conforming range
+response, the whole-object fallback, object-end answers and connection reuse
+behave exactly as they do on the device because the transport is the
+device's own implementation. A mirror object that ends early, carries one
+byte past the authenticated end or serves one differing byte fails the
+check, as do coded responses and unreachable or stalled servers; release
+automation treats the upload as published only after this passes. Integrity
+never comes from the channel: even over a flawless connection the bytes are
+the authenticated publication's or they are rejected.
+
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
 `TrainPublicationValidationError` cases a caller can present,
 `validateTrainPackage` for the end-to-end artifact gate,
+`validateTrainMirror` and the host-side `TrainMirrorConnection` for the
+served-mirror distribution gate,
 `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the
 carried-media layout, `stageBootableRecoveryMedia` and
 `validateBootableRecoveryMedia` for authenticated bootable recovery media,
