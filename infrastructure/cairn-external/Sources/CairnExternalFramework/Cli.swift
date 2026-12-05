@@ -643,7 +643,7 @@ public enum Cli {
         Flag(long: "allow-list", value: "FILE", help: "add/set: publish only what this repository file lists"),
         Flag(long: "whole", help: "set: drop the allow list and publish the whole folder"),
         Flag(long: "from", value: "start|now", help: "add: replay the whole history (start, default) or begin at main"),
-        Flag(long: "history", value: "batched|backported", help: "add/set: one commit per pass, or one per landed change"),
+        Flag(long: "history", value: "windowed|backported", help: "add/set: one commit per occupied five-minute window, or per published landing"),
         Flag(long: "push-as", value: "ACCOUNT", help: "add: push with this account's GitHub token (me: yours)"),
         Flag(long: "enable", help: "set: turn the mirror on"),
         Flag(long: "disable", help: "set: turn the mirror off"),
