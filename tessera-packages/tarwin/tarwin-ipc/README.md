@@ -368,6 +368,18 @@ stays there. `TimerCalls` composes over the context for `Timer.create`,
 `Timer.set`, `Timer.setPeriodic` and `Timer.cancel`; the context finds a
 timer's shard from the handle name.
 
+Section 32's 65,536 timers per process are counted as the live objects the
+process created, not as handle names: duplicating or sending a handle makes
+no timer, while the object stays charged to its creator until destruction.
+The space keeps one fixed account for each process member slot in
+caller-pinned storage. The account is keyed by the member's generation-bearing
+`ProcessKey`, so a reused member slot starts empty and a timer that outlived
+its creator can never consume the next process's count. A creation at the
+limit is refused with QuotaExceeded before it consumes an object slot;
+pool exhaustion remains the object-storage failure. Charging and release are
+one indexed update under the space's gate, independent of the number of
+timers or processes.
+
 Each CPU programs its architectural timer for `nextDeadline(shard:)` of its
 own shard, which is one atomic load, and calls `fire(shard:)` when it is
 reached. When a call leaves a shard owing a fire sooner than before, the

@@ -238,6 +238,28 @@ final class TimerSpaceTests: XCTestCase {
     }
   }
 
+  /// Tarwin §32: one process creates at most 65,536 live timer objects. The
+  /// count is the creator's live objects, not another process's and not the
+  /// pool's; destroying one admits exactly one replacement.
+  func testTimersCreatedByOneProcessAreLimited() {
+    let limit = KernelTimerSpace.maximumPerProcess
+    let host = Host(channels: 1, timers: limit + 2, timerShards: 1)
+    var first = TimerKernel(host, host.process(handles: limit + 4))
+    var second = TimerKernel(host, host.process(handles: 4))
+    var names: [UInt64] = []
+    names.reserveCapacity(limit)
+    for _ in 0..<limit {
+      let made = first.calls.call(TarwinCall.timerCreate, [0])
+      XCTAssertEqual(made.status, 0)
+      names.append(made.first)
+    }
+    XCTAssertEqual(first.calls.call(TarwinCall.timerCreate, [0]).status, status(32))
+    XCTAssertEqual(second.calls.call(TarwinCall.timerCreate, [0]).status, 0)
+    first.kernel.close(names[0])
+    first.context.settle()
+    XCTAssertEqual(first.calls.call(TarwinCall.timerCreate, [0]).status, 0)
+  }
+
   /// `Timer.cancel` and a second `Timer.set` each end the pending arming
   /// with one Cancelled completion.
   func testCancelAndRearmDeliverCancelled() {
