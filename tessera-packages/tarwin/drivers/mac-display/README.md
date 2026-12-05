@@ -19,6 +19,25 @@ finite, positive `presentedTime`, in either callback order. The driver copy
 and the window blit alone are not presentation. Host transport (including
 XPC authorization and IOSurface transfer) is provided by Tessera.app.
 
+## Scanout input capture
+
+The view returned by `makeView()` accepts first responder and first mouse. When
+it enters a window it enables mouse-moved events there and claims first
+responder unless an embedded host control already owns it. The view forwards
+keyboard (including key equivalents), button, motion, wheel, gesture and tablet
+events through `MacDisplayOutput.inputHandler`, with each location converted
+into the output view's own coordinate system and paired with that view's
+extent. Focus is true only while the output view is first responder of a key
+window; stopping the output always resigns input focus. These are trusted host
+hooks, not client authority.
+
+`MacDisplayInputBridge(output:translator:)` is the owned binding to
+`MacHIDCapture.HIDEventTranslator`. It is exclusive for the output, must be
+retained while input is bound, and its `disconnect()` emits the translator's
+all-released reports before detaching. Tessera.app/H7 still owns event policy
+outside the scanout view, authentication and the XPC channel; the bridge only
+connects events the focused scanout view actually receives.
+
 ## Trusted in-process GPU transport
 
 `MacDisplayGPUTransport` is the reusable binding between these outputs and a

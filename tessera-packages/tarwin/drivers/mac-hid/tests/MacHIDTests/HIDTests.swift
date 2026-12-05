@@ -159,6 +159,13 @@ final class HIDTests: XCTestCase {
     XCTAssertEqual(absolute.deviceId, 3)
     XCTAssertEqual(UInt16(absolute.bytes[1]) | UInt16(absolute.bytes[2]) << 8, 32768)
     XCTAssertEqual(UInt16(absolute.bytes[3]) | UInt16(absolute.bytes[4]) << 8, 16384)
+    translator.translate(
+      mouse, windowSize: CGSize(width: 100, height: 100),
+      location: CGPoint(x: 25, y: 50), timestampNs: 100)
+    XCTAssertNotNil(ring.pop())
+    let overridden = ring.pop()!
+    XCTAssertEqual(UInt16(overridden.bytes[1]) | UInt16(overridden.bytes[2]) << 8, 16_384)
+    XCTAssertEqual(UInt16(overridden.bytes[3]) | UInt16(overridden.bytes[4]) << 8, 32_768)
     for flags: NSEvent.ModifierFlags in [.shift, []] {
       let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
         timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",

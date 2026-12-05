@@ -9,6 +9,7 @@
 //   configure: 2 pixel format, 3 width | height << 16,
 //              4 time between frames in units of 100 ns
 //   control:   2 the control, 3 its value, a signed 32-bit number
+//   configure, start, stop, close and captureStill carry nothing more.
 //
 // Event record (driver to client):
 //   0     kind | status << 8
@@ -18,12 +19,14 @@
 //         stopped: the reason
 //         control: the control            button: one when pressed
 //   3     control: its value
-
+//   2-3   still: the still frame's number in the buffer when the capture
+//         succeeded, zero when it did not
+//
 import TarwinIPC
 
 private enum Kind: UInt32 {
-  case configure = 1, start, stop, close, control
-  case reply = 16, stopped, controlChanged, button
+  case configure = 1, start, stop, close, control, captureStill
+  case reply = 16, stopped, controlChanged, button, still
 }
 
 private func restIsZero(_ record: borrowing RingRecord, from: Int) -> Bool {
@@ -43,11 +46,14 @@ public enum CameraRequest: Equatable, Sendable {
   case close(tag: UInt32)
   /// A value outside the control's range is taken to its nearest end.
   case setControl(CameraControl, Int32, tag: UInt32)
+  /// One still image, taken while the stream runs and delivered in the
+  /// buffer as a frame of it. Answered by a `still` event, not a `reply`.
+  case captureStill(tag: UInt32)
 
   public var tag: UInt32 {
     switch self {
     case .configure(_, let tag), .start(let tag), .stop(let tag), .close(let tag),
-      .setControl(_, _, let tag):
+      .setControl(_, _, let tag), .captureStill(let tag):
       return tag
     }
   }
@@ -68,6 +74,7 @@ public enum CameraRequest: Equatable, Sendable {
       record.words[0] = Kind.control.rawValue
       record.words[2] = UInt32(control.rawValue)
       record.words[3] = UInt32(bitPattern: value)
+    case .captureStill: record.words[0] = Kind.captureStill.rawValue
     }
     return record
   }
@@ -100,7 +107,10 @@ public enum CameraRequest: Equatable, Sendable {
         let control = CameraControl(rawValue: UInt8(record.words[2])), restIsZero(record, from: 4)
       else { return nil }
       self = .setControl(control, Int32(bitPattern: record.words[3]), tag: tag)
-    case .reply, .stopped, .controlChanged, .button: return nil
+    case .captureStill:
+      guard restIsZero(record, from: 2) else { return nil }
+      self = .captureStill(tag: tag)
+    case .reply, .stopped, .controlChanged, .button, .still: return nil
     }
   }
 }
@@ -135,6 +145,9 @@ public enum CameraEvent: Equatable, Sendable {
   case control(CameraControl, Int32)
   /// The camera's button went down or came up.
   case button(Bool)
+  /// The answer to a capture: `frame` is the still's number in the
+  /// buffer, zero when the capture did not succeed.
+  case still(tag: UInt32, CameraStatus, frame: UInt64)
 
   public func record() -> RingRecord {
     var record = RingRecord()
@@ -153,6 +166,11 @@ public enum CameraEvent: Equatable, Sendable {
     case .button(let pressed):
       record.words[0] = Kind.button.rawValue
       record.words[2] = pressed ? 1 : 0
+    case .still(let tag, let status, let frame):
+      record.words[0] = Kind.still.rawValue | UInt32(status.rawValue) << 8
+      record.words[1] = tag
+      record.words[2] = UInt32(truncatingIfNeeded: frame)
+      record.words[3] = UInt32(truncatingIfNeeded: frame >> 32)
     }
     return record
   }
@@ -182,7 +200,14 @@ public enum CameraEvent: Equatable, Sendable {
       guard status == 0, record.words[1] == 0, record.words[2] <= 1, restIsZero(record, from: 3)
       else { return nil }
       self = .button(record.words[2] == 1)
-    case .configure, .start, .stop, .close, .control: return nil
+    case .still:
+      guard let status = CameraStatus(rawValue: status), restIsZero(record, from: 4) else {
+        return nil
+      }
+      self = .still(
+        tag: record.words[1], status,
+        frame: UInt64(record.words[2]) | UInt64(record.words[3]) << 32)
+    case .configure, .start, .stop, .close, .control, .captureStill: return nil
     }
   }
 }

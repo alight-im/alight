@@ -148,8 +148,7 @@ extension Store {
     }
 
     let marker = directory.appending(path: restoreMarkerName, directoryHint: .notDirectory)
-    try writeSynchronized(Data(checkpoint.path.utf8), to: marker)
-    try synchronizeDirectory(directory)
+    try DurableFile.store(Data(checkpoint.path.utf8), at: marker)
 
     try createDirectory(displaced)
     let children: [URL]
@@ -167,8 +166,7 @@ extension Store {
       try copySynchronized(logURL(checkpoint, number: number), to: logURL(directory, number: number))
     }
     try ManifestFile.store(copied, in: directory)
-    try removeItemIfPresent(marker)
-    try synchronizeDirectory(directory)
+    try DurableFile.remove(marker)
   }
 
   /// Whether `name` is one of the store's own files: the manifest, its
@@ -200,25 +198,13 @@ extension Store {
     }
   }
 
-  private static func writeSynchronized(_ data: Data, to url: URL) throws {
-    do {
-      try data.write(to: url, options: .atomic)
-      let handle = try FileHandle(forUpdating: url)
-      try handle.synchronize()
-      try handle.close()
-    } catch {
-      throw KwiftDBError.io("could not write \(url.path): \(error)")
-    }
-  }
-
   private static func moveItem(_ source: URL, to destination: URL) throws {
     do { try FileManager.default.moveItem(at: source, to: destination) }
     catch { throw KwiftDBError.io("could not move \(source.path) to \(destination.path): \(error)") }
   }
 
   private static func createDirectory(_ url: URL) throws {
-    do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
-    catch { throw KwiftDBError.io("could not create \(url.path): \(error)") }
+    try DurableFile.createDirectory(url)
   }
 
   private static func removeItemIfPresent(_ url: URL) throws {

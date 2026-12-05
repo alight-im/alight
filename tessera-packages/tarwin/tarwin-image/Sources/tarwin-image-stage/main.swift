@@ -18,14 +18,14 @@ import TarwinImageStage
 //   +0          entry code: establishes the entry-state register that carries
 //               the boot information block and jumps to the kernel entry
 //   +1 page     the boot information block (TBIB)
-//   +2 pages    the memory map: staging code and the kernel's placement
-//               reserved, the block and the map boot information, the boot
-//               set as itself, everything else in --ram usable
+//   +2 pages    the memory map: staging code, the kernel's placement and
+//               firmware-table backing reserved, the block and map boot
+//               information, the boot set as itself, other --ram usable
 //   +3 pages    the boot set: empty without --boot-set, otherwise the exact
 //               archive padded only by the zero tail of its last page
 //   ...         with --boot-set: the measured boot's crypto-agile event log,
 //               reserved whole-page backed
-//   ...         with --device-tree: the device tree, as boot information
+//   ...         with --device-tree: the device tree, as reserved backing
 //   ...         x64 only: the exact identity tables of the entered extents
 //   ...         the kernel, installed by tarboot's own loader at a physical
 //               position and a virtual base both drawn from the seed
@@ -39,10 +39,12 @@ import TarwinImageStage
 //
 // --device-tree (aarch64, rv64) hands the kernel that flattened device tree
 // the way tarboot hands over the firmware's: copied into the staged image,
-// named by the block and listed in the memory map as boot information.
-// Without it, and without --firmware-table, the block names a zeroed
-// stand-in page which holds no table: the empty boot set's page for the
-// historical empty set, or a dedicated page after a real archive.
+// named by the block and listed in the memory map as reserved backing.
+// --firmware-table instead names an aligned machine-resident root outside the
+// flat image (the RSDP on x64); its structural prefix receives page-rounded
+// reserved backing carved out of usable memory. Without either form of
+// evidence the block names a zeroed stand-in page which holds no table and
+// is reserved as a bring-up compatibility artifact.
 //
 // --boot-set copies one TIRA archive into the handoff and publishes its exact
 // byte count. The archive must verify as a complete section 6.3 boot set for
@@ -296,8 +298,22 @@ if let path = options["device-tree"] {
   }
   deviceTree = [UInt8](contents.prefix(stated))
 }
-let needsFirmwareStandin = options["boot-set"] != nil && deviceTree.isEmpty
-  && options["firmware-table"] == nil
+// A machine-resident root is ownership evidence the map must cover even
+// though its bytes are outside the flat image. x64 names its RSDP; the
+// device-tree architectures use the same option for a resident tree. When
+// neither kind is supplied the historical zeroed stand-in remains a
+// bring-up compatibility artifact and therefore needs its own reserved page.
+var externalFirmwareTable: StagedFirmwareTableRoot?
+if let text = options["firmware-table"] {
+  let structuralBytes: UInt64 = architecture == .x64 ? 36 : 40
+  let alignment: UInt64 = architecture == .x64 ? 16 : 8
+  guard let address = number(text),
+    let root = StagedFirmwareTableRoot(
+      base: address, structuralBytes: structuralBytes, alignment: alignment)
+  else { fail("--firmware-table needs a valid aligned physical address") }
+  externalFirmwareTable = root
+}
+let needsFirmwareStandin = deviceTree.isEmpty && externalFirmwareTable == nil
 guard
   let layout = StagedHandoffLayout(
     architecture: architecture, pageBytes: page, bootSetBytes: bootSetExactBytes,
@@ -367,39 +383,22 @@ info.month = train.month
 info.week = train.week
 info.mapAddress = load + 2 * page
 // The memory map tarboot publishes (Appendix A.1): ascending, disjoint, with
-// the kernel's placement and the staging code reserved, never usable, the
-// block, map and firmware stand-in as boot information and the whole pages
-// holding the boot-set archive as boot-set memory. The archive's exact wire
-// byte count is in the block; zero padding to its page end remains boot-set
-// allocation, exactly as tarboot's page-backed allocation does.
-var map: [(base: UInt64, bytes: UInt64, kind: UInt32)] = []
-@MainActor func span(_ base: UInt64, _ end: UInt64, _ kind: UInt32) {
-  if base < end { map.append((base, end - base, kind)) }
-}
+// the kernel's placement, staging code and firmware-table backing reserved,
+// the block and map as boot information and the whole pages holding the
+// boot-set archive as boot-set memory. The archive's exact wire byte count is
+// in the block; zero padding to its page end remains boot-set allocation,
+// exactly as tarboot's page-backed allocation does.
 let handoffEnd = load + handoffPages * page
 let kernelEnd = staged.physicalBase + UInt64(staged.memory.count)
 let bootSetBase = load + layout.bootSetOffset
-span(ramStart, load, 0)
-span(load, load + page, 1)
-span(load + page, load + 3 * page, 8)
-span(bootSetBase, bootSetBase + layout.bootSetReservedBytes, 7)
-if let standin = layout.firmwareStandinOffset {
-  span(load + standin, load + standin + page, 8)
-}
-span(
-  load + layout.eventLogOffset,
-  load + layout.eventLogOffset + layout.eventLogReservedBytes, 1)
-span(
-  load + layout.deviceTreeOffset,
-  load + layout.deviceTreeOffset + layout.deviceTreeReservedBytes, 8)
-if let tables = layout.architectureTableOffset {
-  span(load + tables, load + tables + stagedX64IdentityTablePages * page, 1)
-}
-span(handoffEnd, staged.physicalBase, 0)
-span(staged.physicalBase, kernelEnd, 1)
-span(kernelEnd, ramEnd, 0)
-span(ramEnd, ramEnd + framebufferBytes, 1)
-span(ramEnd + framebufferBytes, ramEnd + framebufferBytes + panicBytes, 9)
+guard
+  let memoryMap = StagedHandoffMemoryMap(
+    ramStart: ramStart, ramEnd: ramEnd, load: load, layout: layout,
+    kernelBase: staged.physicalBase, kernelBytes: UInt64(staged.memory.count),
+    pageBytes: page, framebufferBytes: framebufferBytes, panicBytes: panicBytes,
+    externalFirmwareTable: externalFirmwareTable)
+else { fail("the staged memory map is not representable as disjoint ownership") }
+let map = memoryMap.entries
 guard UInt64(map.count) * 32 <= page else { fail("the memory map does not fit its page") }
 info.mapCount = UInt64(map.count)
 info.bootSet = bootSetBase
@@ -408,8 +407,7 @@ if !bootEventLog.isEmpty {
   info.logAddress = load + layout.eventLogOffset
   info.logSize = UInt64(bootEventLog.count)
 }
-let zeroFirmwarePage = layout.firmwareStandinOffset.map { load + $0 }
-  ?? (options["boot-set"] == nil ? bootSetBase : 0)
+let zeroFirmwarePage = layout.firmwareStandinOffset.map { load + $0 } ?? 0
 if architecture == .x64 {
   info.rsdp = options["firmware-table"].flatMap(number) ?? zeroFirmwarePage
 } else {
@@ -554,6 +552,27 @@ case .x64:
   put64(staged.entry, at: 0x20c)
   image[0x214] = 0xff
   image[0x215] = 0xe0
+}
+
+// The writer is not the verifier. Re-admit the exact serialized block and
+// memory map through tarboot's ownership proof before the artifact exists;
+// a handoff whose ownership is malformed never leaves the staging tool.
+let serializedBlock = Array(image[Int(page)..<Int(2 * page)])
+let mapBytes = map.count * 32
+let serializedMap = Array(image[Int(2 * page)..<Int(2 * page) + mapBytes])
+let admission: Result<BootInfo, HandoffAdmissionFailure> = serializedBlock.withUnsafeBytes {
+  blockRaw in
+  serializedMap.withUnsafeBytes { mapRaw in
+    admitHandoffOwnership(
+      block: blockRaw, at: block,
+      map: mapRaw, at: load + 2 * page)
+  }
+}
+switch admission {
+case .success:
+  break
+case .failure(let failure):
+  fail("the staged handoff does not admit: \(failure)")
 }
 
 guard FileManager.default.createFile(atPath: positional[2], contents: Data(image)) else {

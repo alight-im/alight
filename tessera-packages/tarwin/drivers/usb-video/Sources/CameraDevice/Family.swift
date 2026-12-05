@@ -131,11 +131,17 @@ public struct CameraDescription: Equatable, Sendable {
   public var controls: [CameraControlDescription]
   /// Whether the camera has a button whose presses it reports.
   public var hasButton: Bool
-  public init(modes: [CameraModeDescription], controls: [CameraControlDescription], hasButton: Bool)
-  {
+  /// Whether the camera takes still images on request: one frame of the
+  /// running stream, captured because the client asked (`captureStill`).
+  public var hasStillCapture: Bool
+  public init(
+    modes: [CameraModeDescription], controls: [CameraControlDescription], hasButton: Bool,
+    hasStillCapture: Bool = false
+  ) {
     self.modes = modes
     self.controls = controls
     self.hasButton = hasButton
+    self.hasStillCapture = hasStillCapture
   }
 }
 

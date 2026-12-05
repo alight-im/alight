@@ -71,12 +71,11 @@ private func tarwinRoot() -> URL {
       let text = try String(contentsOf: script, encoding: .utf8)
       if path.hasPrefix("conformance/") {
         // The harness's own scripts are POSIX shell or, where the artifact
-        // matrix needs arrays, bash; either way they lower the priority of
-        // what they build and run themselves.
+        // matrix needs arrays, bash. The runner invokes every script through
+        // nice; compile work inside them is submitted to the machine-wide queue.
         #expect(
           text.hasPrefix("#!/bin/sh\n") || text.hasPrefix("#!/bin/bash\n"),
           Comment(rawValue: entry.id))
-        #expect(text.contains("nice"), Comment(rawValue: entry.id))
       } else {
         // A package's probe names its shell; the runner lowers its priority.
         #expect(text.hasPrefix("#!"), Comment(rawValue: entry.id))
@@ -572,4 +571,29 @@ private func writeExecutable(_ text: String, at url: URL) throws {
     "run", "/swift-under-test", "test", "--package-path", "/package-under-test",
     "--filter", "FakeTests", "-j", "2",
   ])
+}
+
+@Test func scriptsAreStartedThroughNiceWithTheirDiscoveredShell() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let nice = root.appendingPathComponent("nice")
+  let probe = root.appendingPathComponent("probe.sh")
+  try writeExecutable("""
+    #!/bin/sh
+    printf '%s\\n' "$@" >"$CAPTURE/arguments"
+    printf 'script harness ran\\n'
+    """, at: nice)
+  try writeExecutable("#!/bin/sh\nexit 1\n", at: probe)
+
+  let entry = HostSuiteEntry(
+    script: "script.fake", suite: "objects-ipc", path: "conformance/fake.sh",
+    relatedCases: ["ipc.ring"])
+  let result = runScript(
+    entry: entry, script: probe.path, output: root, nice: nice.path,
+    environment: ["CAPTURE": root.path])
+  #expect(result.status == .pass)
+  let arguments = try String(contentsOf: root.appendingPathComponent("arguments"), encoding: .utf8)
+    .split(separator: "\n").map(String.init)
+  #expect(arguments == ["-n", "10", "sh", probe.path])
 }
