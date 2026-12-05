@@ -63,11 +63,14 @@ private func serialRSPPacket(_ text: String) -> [UInt8] {
   return [36] + payload + [35, digits[Int(sum >> 4)], digits[Int(sum & 15)]]
 }
 
-private func unpackSerialReply(_ output: [UInt8]) -> String? {
-  guard output.first == 43 else { return nil }
-  let packet = Array(output.dropFirst())
+private func unpackSerialFrame(_ packet: [UInt8]) -> String? {
   guard packet.count >= 4, packet[0] == 36, packet[packet.count - 3] == 35 else { return nil }
   return String(decoding: packet[1..<(packet.count - 3)], as: UTF8.self)
+}
+
+private func unpackSerialReply(_ output: [UInt8]) -> String? {
+  guard output.first == 43 else { return nil }
+  return unpackSerialFrame(Array(output.dropFirst()))
 }
 
 private final class SerialTransportRig {
@@ -78,15 +81,18 @@ private final class SerialTransportRig {
   var scratch = DebugPacketScratch()
   var machine = SerialTransportMachine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 32))
 
-  init?() {
+  init?(registerBytes: Int = 2) {
     guard let line = PolledSerial16550(registers: model, divisor: 1) else { return nil }
     self.line = line
+    machine = SerialTransportMachine(
+      registers: .init(repeating: 0, count: registerBytes), memory: .init(repeating: 0, count: 32))
   }
 
   @discardableResult
   func poll(
     verifiedDebug: Bool = true, exclusiveTransport: Bool = true,
-    textOffset: UInt64? = nil, dataOffset: UInt64? = nil
+    textOffset: UInt64? = nil, dataOffset: UInt64? = nil,
+    targetArchitecture: DebugTargetArchitecture? = nil
   ) -> Bool {
     pollDebugSerialTransport(
       line: line, transport: &transport, output: &output, scratch: &scratch,
@@ -112,6 +118,7 @@ private final class SerialTransportRig {
       },
       continueAll: { true },
       stepAll: { true },
+      targetArchitecture: targetArchitecture,
       textOffset: textOffset,
       dataOffset: dataOffset)
   }
@@ -119,14 +126,16 @@ private final class SerialTransportRig {
   @discardableResult
   func feed(
     _ bytes: [UInt8], verifiedDebug: Bool = true, exclusiveTransport: Bool = true,
-    textOffset: UInt64? = nil, dataOffset: UInt64? = nil
+    textOffset: UInt64? = nil, dataOffset: UInt64? = nil,
+    targetArchitecture: DebugTargetArchitecture? = nil
   ) -> Bool {
     model.incoming.append(contentsOf: bytes)
     var interrupted = false
     for _ in 0..<bytes.count {
       if poll(
         verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport,
-        textOffset: textOffset, dataOffset: dataOffset)
+        textOffset: textOffset, dataOffset: dataOffset,
+        targetArchitecture: targetArchitecture)
       {
         interrupted = true
       }
@@ -141,6 +150,16 @@ private final class SerialTransportRig {
   func machineStopped(thread: UInt64) -> Bool {
     machineStoppedDebugSerialTransport(
       thread: thread, line: line, transport: &transport, output: &output,
+      resumeAll: { self.machine.resumes += 1 })
+  }
+
+  func machineStopped(thread: UInt64, targetArchitecture: DebugTargetArchitecture) -> Bool {
+    machineStoppedDebugSerialTransport(
+      thread: thread, targetArchitecture: targetArchitecture,
+      registerBytes: targetArchitecture.registerBytes,
+      getRegisterByte: { self.machine.registers[Int($0)] },
+      registerSpan: { targetArchitecture.registerSpan($0) },
+      line: line, transport: &transport, output: &output,
       resumeAll: { self.machine.resumes += 1 })
   }
 
@@ -242,6 +261,36 @@ private final class SerialTransportRig {
   #expect(rig.model.sent.count > beforeInterrupt)
   let repeated = rig.machineStopped(thread: 2)
   #expect(!repeated)
+}
+
+@Test func serialTransportPublishesExpeditedRegistersInTheMachineStopReply() throws {
+  let architecture = DebugTargetArchitecture.x64
+  let rig = try #require(SerialTransportRig(registerBytes: Int(architecture.registerBytes)))
+  for (number, value) in [
+    (UInt64(6), UInt64(0x1122_3344_5566_7788)),
+    (UInt64(7), UInt64(0x2122_3344_5566_7788)),
+    (UInt64(16), UInt64(0x3122_3344_5566_7788)),
+  ] {
+    if let span = architecture.registerSpan(number) {
+      for byte in 0..<8 {
+        rig.machine.registers[Int(span.offset) + byte] = UInt8(
+          truncatingIfNeeded: value >> UInt64(byte * 8))
+      }
+    }
+  }
+
+  _ = rig.feed(serialRSPPacket("c"), targetArchitecture: architecture)
+  #expect(rig.stopRunning())
+  rig.pollIdle(8)
+  let beforeStop = rig.model.sent.count
+  #expect(rig.machineStopped(thread: 2, targetArchitecture: architecture))
+  rig.pollIdle(64)
+  let payload = unpackSerialFrame(Array(rig.model.sent[beforeStop...])) ?? ""
+  #expect(payload.hasPrefix("T05"))
+  #expect(payload.contains("6:8877665544332211;"))
+  #expect(payload.contains("7:8877665544332221;"))
+  #expect(payload.contains("10:8877665544332231;"))
+  #expect(payload.hasSuffix("thread:2;"))
 }
 
 @Test func serialTransportOutputOverflowAbandonsTheSessionWithoutATruncatedReply() throws {

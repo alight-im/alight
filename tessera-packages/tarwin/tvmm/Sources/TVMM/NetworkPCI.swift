@@ -363,64 +363,75 @@ public struct VirtioNet {
 
   private static func transmit(
     segments: [Segment], host: any NetHost, profile: VirtioNetProfile,
-    acceptedFeatures: UInt64, sent: ([UInt8]) -> Void
+    acceptedFeatures: UInt64, packetOverride: NetTxPacket? = nil,
+    snapshot: ((NetTxPacket) -> Void)? = nil, sent: ([UInt8]) -> Void
   ) -> QueueTransfer {
     guard let total = checked(segments, writable: false), total >= 12 + 14 else {
       return .invalid
     }
     return host.withPinnedPayload(segments) {
-      guard let command = gather(segments, host), command.count == Int(total) else {
-        return .invalid
-      }
-      let flags = command[0]
-      let gso = command[1]
-      guard flags & ~UInt8(1) == 0 else { return .invalid }
-      let wantsChecksum = flags & 1 != 0
-      guard !wantsChecksum || feature(acceptedFeatures, 0) else { return .invalid }
-      let headerLength = vword(command, 2, 2)
-      let segmentSize = vword(command, 4, 2)
-      let checksumStart = vword(command, 6, 2)
-      let checksumOffset = vword(command, 8, 2)
-      var frame = Array(command[12...])
-      guard gso != 0 || validFrameSize(frame.count, profile) else { return .invalid }
+      let packet: NetTxPacket
+      let frame: [UInt8]
+      if let retained = packetOverride {
+        packet = retained
+        frame = retained.frame
+      } else {
+        guard let command = gather(segments, host), command.count == Int(total) else {
+          return .invalid
+        }
+        let flags = command[0]
+        let gso = command[1]
+        guard flags & ~UInt8(1) == 0 else { return .invalid }
+        let wantsChecksum = flags & 1 != 0
+        guard !wantsChecksum || feature(acceptedFeatures, 0) else { return .invalid }
+        let headerLength = vword(command, 2, 2)
+        let segmentSize = vword(command, 4, 2)
+        let checksumStart = vword(command, 6, 2)
+        let checksumOffset = vword(command, 8, 2)
+        var decodedFrame = Array(command[12...])
+        guard gso != 0 || validFrameSize(decodedFrame.count, profile) else { return .invalid }
 
-      let needsChecksumFields = wantsChecksum || gso != 0
-      if needsChecksumFields
-        && !checksumFields(frame, checksumStart, checksumOffset)
-      { return .invalid }
+        let needsChecksumFields = wantsChecksum || gso != 0
+        if needsChecksumFields
+          && !checksumFields(decodedFrame, checksumStart, checksumOffset)
+        { return .invalid }
 
-      switch gso {
-      case 0:
-        break
-      case 1:
-        guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 11) else { return .invalid }
-      case 4:
-        guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 12) else { return .invalid }
-      default:
-        return .invalid
-      }
-      if gso != 0 {
-        guard headerLength != 0, segmentSize != 0,
-          headerLength <= UInt64(frame.count), UInt64(frame.count) > headerLength,
-          headerLength > checksumStart,
-          checksumStart + checksumOffset + 2 <= headerLength
-        else { return .invalid }
-      }
+        switch gso {
+        case 0:
+          break
+        case 1:
+          guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 11) else { return .invalid }
+        case 4:
+          guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 12) else { return .invalid }
+        default:
+          return .invalid
+        }
+        if gso != 0 {
+          guard headerLength != 0, segmentSize != 0,
+            headerLength <= UInt64(decodedFrame.count), UInt64(decodedFrame.count) > headerLength,
+            headerLength > checksumStart,
+            checksumStart + checksumOffset + 2 <= headerLength
+          else { return .invalid }
+        }
 
-      var packetChecksumStart: UInt16 = .max
-      var packetChecksumOffset: UInt16 = 0
-      if gso == 0 && wantsChecksum {
-        completeChecksum(
-          &frame, start: Int(checksumStart), offset: Int(checksumOffset))
-      } else if needsChecksumFields {
-        packetChecksumStart = UInt16(checksumStart)
-        packetChecksumOffset = UInt16(checksumOffset)
-      }
+        var packetChecksumStart: UInt16 = .max
+        var packetChecksumOffset: UInt16 = 0
+        if gso == 0 && wantsChecksum {
+          completeChecksum(
+            &decodedFrame, start: Int(checksumStart), offset: Int(checksumOffset))
+        } else if needsChecksumFields {
+          packetChecksumStart = UInt16(checksumStart)
+          packetChecksumOffset = UInt16(checksumOffset)
+        }
 
-      let packet = NetTxPacket(
-        frame: frame, checksumStart: packetChecksumStart,
-        checksumOffset: packetChecksumOffset, gsoType: UInt8(gso),
-        headerLength: UInt16(headerLength), segmentSize: UInt16(segmentSize))
+        let decoded = NetTxPacket(
+          frame: decodedFrame, checksumStart: packetChecksumStart,
+          checksumOffset: packetChecksumOffset, gsoType: UInt8(gso),
+          headerLength: UInt16(headerLength), segmentSize: UInt16(segmentSize))
+        snapshot?(decoded)
+        packet = decoded
+        frame = decodedFrame
+      }
       switch host.transmit(packet) {
       case .wait: return .waitForHost
       case .completed:
@@ -484,11 +495,12 @@ public struct VirtioNet {
   /// driver-readable, never fragmented across atomic host ownership.
   static func transfer(
     segments: [Segment], host: any NetHost, profile: VirtioNetProfile,
-    acceptedFeatures: UInt64, sent: ([UInt8]) -> Void = { _ in }
+    acceptedFeatures: UInt64, packetOverride: NetTxPacket? = nil,
+    snapshot: ((NetTxPacket) -> Void)? = nil, sent: ([UInt8]) -> Void = { _ in }
   ) -> QueueTransfer {
     transmit(
       segments: segments, host: host, profile: profile, acceptedFeatures: acceptedFeatures,
-      sent: sent)
+      packetOverride: packetOverride, snapshot: snapshot, sent: sent)
   }
 }
 
@@ -497,6 +509,10 @@ private final class NetBackend: VirtioPCIBackend {
   let profile: VirtioNetProfile
   weak var function: VirtioPCIFunction?
   var pumps: [Int: QueuePump] = [:]
+  /// The validated packet of each transmit queue's retained head. Link
+  /// `.wait` is pre-transfer backpressure, so the retry must offer the same
+  /// packet rather than reinterpret memory the uncompleted driver owns.
+  var retainedPackets: [Int: NetTxPacket] = [:]
   var master = false
   var acceptedFeatures: UInt64 = 0
   var ram: GuestAperture { host.ram }
@@ -560,6 +576,9 @@ private final class NetBackend: VirtioPCIBackend {
 
   private func forget() {
     pumps.removeAll()
+    // Reset is the cancellation point of pre-transfer backpressure. No link
+    // accepted these packets, so they are dropped with the queue pumps.
+    retainedPackets.removeAll()
     acceptedFeatures = 0
     activePairs = 1
     mac = profile.mac
@@ -673,9 +692,17 @@ private final class NetBackend: VirtioPCIBackend {
         if queue == controlQueue {
           return VirtioNet.control(segments: segments, host: host, apply: command)
         }
-        return VirtioNet.transfer(
+        var produced: NetTxPacket?
+        let transfer = VirtioNet.transfer(
           segments: segments, host: host, profile: profile, acceptedFeatures: acceptedFeatures,
+          packetOverride: retainedPackets[queue], snapshot: { produced = $0 },
           sent: { self.steering.sent($0, pair: queue / 2) })
+        if transfer == .waitForHost {
+          if retainedPackets[queue] == nil, let produced { retainedPackets[queue] = produced }
+        } else {
+          retainedPackets[queue] = nil
+        }
+        return transfer
       },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump

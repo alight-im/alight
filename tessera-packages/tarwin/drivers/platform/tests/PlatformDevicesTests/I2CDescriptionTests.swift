@@ -176,6 +176,7 @@ final class I2CDescriptionTests: XCTestCase {
       decoded?.resources,
       [
         .i2c(controller: "\\_SB_.I2C0", address: 0x48, tenBit: false, hertz: 1_000_000),
+        .gpioLine(controller: "\\_SB_.GPO1", pin: 1, input: true, output: true),
         .gpioInterrupt(controller: "\\GPO1", pin: 7, trigger: .edge, activeLow: false, shared: true),
         .gpioInterrupt(controller: "\\GPO1", pin: 300, trigger: .edge, activeLow: false, shared: true),
       ])
@@ -189,6 +190,7 @@ final class I2CDescriptionTests: XCTestCase {
       Self.serialBus("\\_SB.I2C0", address: 0x80, hertz: 1),
       Self.serialBus("\\_SB.I2C0", address: 0x400, hertz: 1, tenBit: true),
       Self.gpio("^GPO1", pins: [1], flags: 0),
+      Self.gpio("^GPO1", pins: [1], flags: 0, connection: 1),
     ] {
       XCTAssertEqual(acpiResources(skipped + Self.end)?.resources, [])
     }
@@ -225,10 +227,30 @@ final class I2CDescriptionTests: XCTestCase {
           XCTAssertTrue(controller.hasPrefix("\\"))
           XCTAssertLessThanOrEqual(address, tenBit ? 0x3ff : 0x7f)
         case .gpioInterrupt(let controller, _, _, _, _): XCTAssertTrue(controller.hasPrefix("\\"))
+        case .gpioLine(let controller, _, _, _): XCTAssertTrue(controller.hasPrefix("\\"))
         default: break
         }
       }
     }
+  }
+
+  func testGpioIoDirectionRestrictionsAndPinOrderAreExact() {
+    let decoded = acpiResources(
+      Self.gpio("\\_SB.GPO0", pins: [3, 4], flags: 0, connection: 1)
+        + Self.gpio("\\_SB.GPO0", pins: [5], flags: 1, connection: 1)
+        + Self.gpio("\\_SB.GPO0", pins: [6], flags: 2, connection: 1)
+        + Self.gpio("\\_SB.GPO0", pins: [7], flags: 3, connection: 1)
+        + Self.gpio("\\_SB.GPO0", pins: [], flags: 0, connection: 1) + Self.end)
+    XCTAssertEqual(
+      decoded?.resources,
+      [
+        .gpioLine(controller: "\\_SB_.GPO0", pin: 3, input: true, output: true),
+        .gpioLine(controller: "\\_SB_.GPO0", pin: 4, input: true, output: true),
+        .gpioLine(controller: "\\_SB_.GPO0", pin: 5, input: true, output: false),
+        .gpioLine(controller: "\\_SB_.GPO0", pin: 6, input: false, output: true),
+        .gpioLine(controller: "\\_SB_.GPO0", pin: 7, input: true, output: true),
+      ])
+    XCTAssertEqual(decoded?.wake, false)
   }
 
   private func tree(devices: [TreeNode]) -> TreeNode {

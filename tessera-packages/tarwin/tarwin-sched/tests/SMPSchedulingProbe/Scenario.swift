@@ -35,6 +35,9 @@
 //   different jobs at once, a foreign-job hold still receives whole-slice
 //   turns, and it receives the core once the conflicting thread is gone
 //   (section 25.8);
+// - a Background member of a work interval receives no processor behind a
+//   full machine of Default work until the interval's boost raises it, and
+//   completing the interval clears that boost again (section 12.4);
 // - a deadline thread is released ahead of every other class on whichever
 //   processor it wakes on, two deadline threads that together need more
 //   than one processor both get their budget, and admission is against the
@@ -137,6 +140,11 @@ nonisolated(unsafe) var frequencyRequests: UInt64 = 0
 nonisolated(unsafe) var frequencyRefusals: UInt64 = 0
 nonisolated(unsafe) var frequencyLastHz: UInt64 = 0
 nonisolated(unsafe) var frequencyRefuseNext: UInt64 = 0
+
+// One pinned periodic work group for the boost scenario. Its member storage
+// holds the boosted thread; the object itself is initialized in place in the
+// arena because it cannot be copied once its storage is pinned.
+nonisolated(unsafe) var workIntervalAddress: UInt = 0
 
 // The probe's synthetic idle-state table and what each processor's idle
 // loop was last asked to enter (section 12.7 rule 2). The shallow state
@@ -380,6 +388,14 @@ func readyAt(_ cpu: Int) -> UnsafeMutablePointer<UInt64> {
 // and nothing frees or moves them. `cpu` is checked against that count.
 func targetMeterAt(_ cpu: Int) -> UnsafeMutablePointer<SchedulerTargetMeter> {
   unsafe UnsafeMutablePointer<SchedulerTargetMeter>(bitPattern: targetMetersAddress)! + cpu
+}
+
+// Invariant: `runProbe` reserves and initializes exactly one work interval
+// and one member word before the scheduler exists, and nothing frees or moves
+// them.
+func probeWorkInterval() -> UnsafeMutablePointer<WorkInterval> {
+  guard workIntervalAddress != 0 else { fail(0x8e) }
+  return unsafe UnsafeMutablePointer<WorkInterval>(bitPattern: workIntervalAddress)!
 }
 
 /// What `KernelScheduler` stands on in this probe: the architecture's
@@ -1059,6 +1075,82 @@ func controller() -> Never {
     note("isolated.foreign.alone.percent", alonePercent)
   }
 
+  // A work interval's boost across processors (section 12.4): five Default
+  // threads that never yield keep every processor ahead of the Background
+  // member, so the member receives no processor time. Once its active
+  // interval cannot finish its estimated remaining work in its remaining
+  // window, applying the group boost raises it ahead of those threads and it
+  // receives nearly a whole processor; completing the interval and applying
+  // the group again clears the boost and the strict class boundary returns.
+  do {
+    for thread in firstSpinner...lastSpinner { resume(thread) }
+    rest(20 * millisecond)
+    guard case .reclassified = scheduler.reclassify(7, qos: SchedClass.background)
+    else { fail(0x89) }
+    word(7, Field.mode).pointee = Mode.spin
+    resume(7)
+
+    let interval = probeWorkInterval()
+    let historyMask = scheduler.enter()
+    guard unsafe interval.pointee.join(7, by: 1) else { fail(0x8a) }
+    let historyStart = monotonic()
+    guard let historyEpoch = unsafe interval.pointee.begin(
+      by: 1, start: historyStart, deadline: historyStart &+ 10 * millisecond),
+      unsafe interval.pointee.charge(
+        7, epoch: historyEpoch, from: historyStart, to: historyStart &+ 4 * millisecond,
+        capacity: 1_000),
+      unsafe interval.pointee.complete(
+        by: 1, epoch: historyEpoch, now: historyStart &+ 4 * millisecond)
+    else { fail(0x8b) }
+    scheduler.leave(historyMask)
+
+    rest(20 * millisecond)
+    let unboostedBefore = service(7)
+    var began = monotonic()
+    rest(40 * millisecond)
+    var elapsed = monotonic() &- began
+    guard service(7) &- unboostedBefore == 0 else { fail(0x8c) }
+    note("workinterval.unboosted.service.ns", 0)
+
+    let activeMask = scheduler.enter()
+    let activeStart = monotonic()
+    guard let activeEpoch = unsafe interval.pointee.begin(
+      by: 1, start: activeStart, deadline: activeStart &+ 4 * millisecond)
+    else { fail(0x8d) }
+    scheduler.leave(activeMask)
+    guard unsafe scheduler.applyWorkIntervalBoosts(interval.pointee, now: monotonic())
+    else { fail(0x8f) }
+
+    let boostedBefore = service(7)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let boosted = service(7) &- boostedBefore
+    guard boosted * 100 >= elapsed * 80 else { fail(0x90) }
+    note("workinterval.boosted.share.percent", boosted * 100 / elapsed)
+
+    let completeMask = scheduler.enter()
+    guard unsafe interval.pointee.complete(by: 1, epoch: activeEpoch, now: monotonic())
+    else { fail(0x91) }
+    scheduler.leave(completeMask)
+    guard unsafe scheduler.applyWorkIntervalBoosts(interval.pointee, now: monotonic())
+    else { fail(0x92) }
+
+    // The boost bit is cleared under the scheduler lock here; a remote
+    // processor takes its reschedule interrupt after that. Give it that
+    // interrupt before requiring the strict class boundary again.
+    rest(5 * millisecond)
+    let clearedBefore = service(7)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    guard service(7) &- clearedBefore == 0 else { fail(0x93) }
+    note("workinterval.completed.service.ns", 0)
+
+    stop(7)
+    for thread in firstSpinner...lastSpinner { stop(thread) }
+  }
+
   // Deadline class across processors (section 12.3 rule 2): with a
   // UserInteractive thread that never yields on every processor, every
   // release of a deadline thread runs ahead of them.
@@ -1335,6 +1427,19 @@ func runProbe() -> UInt64 {
   unsafe (frequencyPoints + 1).initialize(to: FrequencyPoint(hz: frequencyMidHz, capacity: 500_000_000, energy: 500))
   unsafe (frequencyPoints + 2).initialize(to: FrequencyPoint(hz: frequencyHighHz, capacity: 1_000_000_000, energy: 800))
   frequencyPointsAddress = UInt(bitPattern: frequencyPoints)
+
+  // The work interval the controller uses below. One member word is enough:
+  // the scenario measures the boost of one Background member under a full
+  // machine of Normal work.
+  let workIntervalMembers = reserve(UInt64.self, 1)
+  let workIntervalStorage = reserve(WorkInterval.self, 1)
+  guard
+    var workInterval = unsafe WorkInterval(
+      owner: 1, referenceCapacity: 1_000,
+      members: UnsafeMutableBufferPointer(start: workIntervalMembers, count: 1))
+  else { return 0x94 }
+  unsafe workIntervalStorage.initialize(to: consume workInterval)
+  workIntervalAddress = UInt(bitPattern: workIntervalStorage)
 
   // One cluster of equally capable processors, paired as two vulnerable
   // physical cores of two hardware threads each.

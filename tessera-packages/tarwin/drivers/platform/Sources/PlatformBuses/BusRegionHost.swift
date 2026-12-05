@@ -84,9 +84,9 @@ public final class BusRegionHost: AMLHost {
     -> (controller: any GPIOController, lines: ArraySlice<UInt16>)?
   {
     guard
-      case .gpio(let path, let pins, _, let output)? = acpiConnection(connection),
+      case .gpio(let path, let pins, let input, let output)? = acpiConnection(connection),
       let controller = gpio[Self.key(path)], first >= 0, count > 0, count <= 64,
-      first + count <= pins.count, !writing || output
+      first + count <= pins.count, writing ? output : input
     else { return nil }
     let lines = pins[first..<first + count]
     guard lines.allSatisfy({ Int($0) < controller.lineCount }) else { return nil }

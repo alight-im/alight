@@ -150,7 +150,10 @@ speaks the A.5 extended-attribute, allocation and clone operations as well
 as the namespace and data operations; a backing file system that cannot
 perform one truthfully answers unsupported rather than emulating it. FAT
 and exFAT therefore answer unsupported for links, extended attributes,
-allocation modes their formats cannot represent, cloning and exchange.
+backing beyond EOF, hole punching, cloning and exchange. Preallocation wholly
+inside EOF is already satisfied because both formats back the whole logical
+length; their zero-range allocation is exact as ordinary zero writes inside
+the file, never moving EOF.
 Atomic append keeps the sentinel through the kernel mount: scatter buffers
 and memory-object bytes are first gathered into the mount's contiguous
 bounce, then sent as one write whose offset remains `UInt64.max`. An append
@@ -216,7 +219,7 @@ With mtools and dosfstools on PATH, the package tests format FAT12, FAT16 and FA
 
 ### Writable removable FAT12, FAT16 and FAT32 server
 
-`FatFileSystem` (TarwinFAT, regular Swift in user space) is the FAT volume a removable medium is mounted with (decision ST-069); `FatFileServer` puts it behind the A.5 ring with the request shapes of the host-folder server: create (file or directory), remove, rename (replacing a file or an empty directory), write (offset `UInt64.max` appends), `setAttributes` (size), flush and sync, beside lookup, attributes, directory listing, read and `statFileSystem`. It reads and writes VFAT long names and compares names without regard to case, long name and short alias alike. Links, extended attributes and watches are unsupported: the format has none.
+`FatFileSystem` (TarwinFAT, regular Swift in user space) is the FAT volume a removable medium is mounted with (decision ST-069); `FatFileServer` puts it behind the A.5 ring with the request shapes of the host-folder server: create (file or directory), remove, rename (replacing a file or an empty directory), write (offset `UInt64.max` appends), `setAttributes` (size), zero-range allocation inside the file, flush and sync, beside lookup, attributes, directory listing, read and `statFileSystem`. It reads and writes VFAT long names and compares names without regard to case, long name and short alias alike. Links, extended attributes and watches are unsupported: the format has none.
 
 A mount reads the boot sector, the information sector and one block of the allocation table, whatever the volume's size. A directory is read when it is first named and kept, indexed by name, while the cache has room (262,144 slots over all directories); a file's cluster chain is read when the file is first used; the allocation table is read through at most 256 cached 4 KiB blocks. A directory holds at most 65,536 slots, a file at most 4 GiB − 1, a request at most 1 MiB.
 

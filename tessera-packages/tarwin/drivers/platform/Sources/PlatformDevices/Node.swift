@@ -100,6 +100,11 @@ public enum PlatformResource: Equatable, Sendable {
   case gpioInterrupt(
     controller: String, pin: UInt16, trigger: PlatformInterruptTrigger, activeLow: Bool,
     shared: Bool)
+  /// A general-purpose pin of a GPIO controller assigned to the device
+  /// (ACPI `GpioIo`). `input` and `output` are the descriptor's exact
+  /// direction restriction; a pin firmware restricts one way may not be
+  /// used the other.
+  case gpioLine(controller: String, pin: UInt16, input: Bool, output: Bool)
 }
 
 /// Which firmware description a node came from.

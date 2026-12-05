@@ -108,6 +108,8 @@ final class BusRegionTests: XCTestCase {
                 .unit("SWCH", 2),
                 .connection(Descriptors.gpio("\\_SB.GPO0", pins: [6, 7], flags: 0, connection: 1)),
                 .unit("LEDS", 2),
+                .connection(Descriptors.gpio("\\_SB.GPO0", pins: [4], flags: 2, connection: 1)),
+                .unit("OUTP", 1),
                 .connection(Descriptors.gpio("\\_SB.GPO0", pins: [9], flags: 0, connection: 1)),
                 .unit("NONE", 1),
               ]),
@@ -135,6 +137,7 @@ final class BusRegionTests: XCTestCase {
       ]),
     AML.method("SETL", arguments: 1, [AML.store(AML.argument(0), AML.call("\\_SB_.GPO0.LEDS"))]),
     AML.method("SETS", arguments: 1, [AML.store(AML.argument(0), AML.call("\\_SB_.GPO0.SWCH"))]),
+    AML.method("SETO", arguments: 1, [AML.store(AML.argument(0), AML.call("\\_SB_.GPO0.OUTP"))]),
     // Stores the buffer in Arg1 to the field Arg0 selects; the bus's answer.
     AML.method(
       "SEND", arguments: 2,
@@ -202,10 +205,14 @@ final class BusRegionTests: XCTestCase {
     XCTAssertEqual(gpio.model.history(line: 6).suffix(2), [true, false])
     XCTAssertEqual(gpio.model.history(line: 7).suffix(2), [false, true])
 
-    // Pins firmware may only read stay inputs, and a pin the controller
-    // does not have is refused.
+    // Pins firmware may only read stay inputs; an output-only pin can be
+    // driven but never sampled back through firmware; and a pin the
+    // controller does not have is refused.
     XCTAssertTrue(refused(platform, "\\SETS", [.integer(0)]))
     XCTAssertFalse(gpio.model.isOutput(line: 2) || gpio.model.isOutput(line: 3))
+    XCTAssertTrue(refused(platform, "\\_SB_.GPO0.OUTP"))
+    XCTAssertNotNil(value(platform, "\\SETO", [.integer(1)]))
+    XCTAssertTrue(gpio.model.isOutput(line: 4) && gpio.model.level(line: 4))
     XCTAssertTrue(refused(platform, "\\_SB_.GPO0.NONE"))
     XCTAssertTrue(gpio.model.findings.isEmpty, "\(gpio.model.findings)")
 

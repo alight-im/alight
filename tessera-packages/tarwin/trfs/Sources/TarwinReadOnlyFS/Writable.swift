@@ -144,6 +144,44 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
         parent: r.node, name: Array(names[..<cut]), to: r.other,
         newName: Array(names[(cut + 1)...]), mode: mode)
       return 0
+    case .allocate:
+      // Input is exactly twelve bytes: length u64 at 0, options u32 at 8.
+      // Neither FAT nor exFAT can reserve backing beyond EOF or free an
+      // interior run truthfully. Zero-range is exact as ordinary zero writes
+      // inside the file; bytes beyond EOF are a no-op and EOF never moves.
+      try require(r.output == 0 && r.inputBytes == 12)
+      let payload = try input(r, &shares)
+      guard payload.count == 12 else { throw FsFailure(.denied) }
+      var length: UInt64 = 0
+      for index in 0..<8 { length |= UInt64(payload[index]) << (UInt64(index) * 8) }
+      var options: UInt32 = 0
+      for index in 0..<4 { options |= UInt32(payload[8 + index]) << (UInt32(index) * 8) }
+      guard length != 0, length <= UInt64.max - r.offset,
+        options & ~3 == 0, options & 3 != 3
+      else { throw FsFailure(.invalid) }
+      let entry = try volume.attributes(r.node)
+      guard entry.type == .file else { throw FsFailure(.invalid) }
+      if options == 0 {
+        // Both formats allocate backing for a file's whole logical length.
+        // Preallocation wholly inside EOF is therefore already done; backing
+        // beyond EOF cannot be reserved without a name in either format.
+        guard r.offset < entry.size, length <= entry.size - r.offset
+        else { throw FsFailure(.unsupported) }
+        return 0
+      }
+      if r.offset >= entry.size { return 0 }
+      guard options == 2 else { throw FsFailure(.unsupported) }
+      let inside = min(length, entry.size - r.offset)
+      let zeros = [UInt8](repeating: 0, count: Int(min(UInt64(1 << 20), inside)))
+      var at: UInt64 = 0
+      while at < inside {
+        let count = min(UInt64(zeros.count), inside - at)
+        let piece = count == UInt64(zeros.count) ? zeros : Array(zeros[..<Int(count)])
+        let written = try volume.write(r.node, offset: r.offset + at, bytes: piece)
+        guard written == piece.count else { throw FsFailure(.noSpace) }
+        at += UInt64(written)
+      }
+      return 0
     case .flush, .sync:
       try require(r.input == 0 && r.output == 0 && r.offset == 0)
       try volume.sync()

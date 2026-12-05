@@ -312,3 +312,64 @@ final class WritableFatTests: XCTestCase {
     }
   }
 }
+
+/// Zero-range allocation over the A.5 server, on a small but well-formed
+/// FAT12 image written directly here so this behavior does not depend on
+/// dosfstools being installed.
+final class WritableFatAllocationTests: XCTestCase {
+  private func image() throws -> String {
+    let path = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-fat-allocate-\(UUID().uuidString).img").path
+    func put(_ bytes: inout [UInt8], _ at: Int, _ value: Int, _ count: Int) {
+      for index in 0..<count {
+        bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8))
+      }
+    }
+    var bytes = [UInt8](repeating: 0, count: 100 * 512)
+    bytes[0] = 0xeb
+    bytes[1] = 0x3c
+    bytes[2] = 0x90
+    put(&bytes, 11, 512, 2)
+    bytes[13] = 1
+    put(&bytes, 14, 1, 2)
+    bytes[16] = 1
+    put(&bytes, 17, 16, 2)
+    put(&bytes, 19, 100, 2)
+    bytes[21] = 0xf8
+    put(&bytes, 22, 1, 2)
+    bytes[510] = 0x55
+    bytes[511] = 0xaa
+    bytes[512] = 0xf8
+    bytes[513] = 0xff
+    bytes[514] = 0xff
+    try Data(bytes).write(to: URL(fileURLWithPath: path))
+    return path
+  }
+
+  func testZeroRangeZeroesOnlyInsideTheFileAndOtherModesStayTruthful() throws {
+    let path = try image()
+    defer { try? FileManager.default.removeItem(atPath: path) }
+    let mount = try FatMount(path)
+    let root = mount.volume.root
+    let file = try mount.make(root, "zero.bin").get()
+    let original = pattern(10_000, 12)
+    XCTAssertEqual(try mount.put(file, 0, original).get(), original.count)
+
+    XCTAssertNil(mount.volume.allocate(file, at: 1000, length: 5000, options: 2))
+    var expected = original
+    expected.replaceSubrange(1000..<6000, with: [UInt8](repeating: 0, count: 5000))
+    XCTAssertEqual(mount.get(file), expected)
+
+    XCTAssertNil(mount.volume.allocate(file, at: 9000, length: 5000, options: 2))
+    expected.replaceSubrange(9000..<10_000, with: [UInt8](repeating: 0, count: 1000))
+    XCTAssertEqual(mount.get(file), expected, "zeroing past EOF neither grows nor changes EOF")
+
+    XCTAssertNil(mount.volume.allocate(file, at: 100, length: 100, options: 0))
+    XCTAssertEqual(
+      mount.volume.allocate(file, at: 10_000, length: 100, options: 0), .status(.unsupported))
+    XCTAssertEqual(
+      mount.volume.allocate(file, at: 100, length: 100, options: 1), .status(.unsupported))
+    XCTAssertNil(mount.volume.allocate(file, at: 10_000, length: 100, options: 1))
+    XCTAssertEqual(mount.get(file), expected)
+  }
+}

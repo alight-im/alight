@@ -111,7 +111,7 @@ extension PlatformNode {
     for resource in resources {
       switch resource {
       case .interrupt, .interruptCells, .gpioInterrupt: described += 1
-      case .memory, .ports, .i2c, .spi, .uart: break
+      case .memory, .ports, .i2c, .spi, .uart, .gpioLine: break
       }
     }
     guard record.wiredInterrupts <= described else {
