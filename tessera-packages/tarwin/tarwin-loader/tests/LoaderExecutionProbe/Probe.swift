@@ -814,7 +814,13 @@ public func probeMain(
         let bindingScratch = arena.bytes(bindingScratchBytes)
       {
         var signer = ProcessKeySigner()
-        func bind(_ addresses: UnsafeBufferPointer<UInt64>) -> Bool {
+        // `signer` and `provider` pass inout rather than being captured: a
+        // nested function's capture of an outer `var` boxes it on the heap,
+        // and the freestanding probe allocates nothing.
+        func bind(
+          _ addresses: UnsafeBufferPointer<UInt64>,
+          signer: inout ProcessKeySigner, provider: inout ProbeFeatureProvider
+        ) -> Bool {
           unsafe applyArmImageBindings(
             inspected, directory: signedDirectory, file: pristine, section: signedSection,
             memory: signedMemory, imageBase: signedImageBase,
@@ -828,11 +834,11 @@ public func probeMain(
         let slotIndex = Int(slot)
         // A missing resolution refuses before the import write; the writable
         // file-backed bytes return to their signed image state.
-        let rolledBack = staged && writeSet && !bind(emptyImport)
+        let rolledBack = staged && writeSet && !bind(emptyImport, signer: &signer, provider: &provider)
           && word(boundMemory, slotIndex, 8) == 0
         let restaged = rolledBack
           && installImageSegments(inspected, file: pristine, memory: signedMemory)
-        let applied = restaged && bind(UnsafeBufferPointer(importResolution))
+        let applied = restaged && bind(UnsafeBufferPointer(importResolution), signer: &signer, provider: &provider)
         let slotAddress = signedImageBase + slot
         let modifier = (slotAddress & 0x0000_ffff_ffff_ffff) | ((tag & 0xffff) << 48)
         let stored = word(boundMemory, slotIndex, 8)
@@ -842,21 +848,27 @@ public func probeMain(
       #else
       let emptyRuntime = UnsafeBufferPointer<ResolvedRuntimeBinding>(start: nil, count: 0)
       let resolvedRuntime = UnsafeBufferPointer(runtimeResolution)
+      // `provider` passes inout and the TLS inputs are copied immutable rather
+      // than being captured: a nested function's capture of an outer `var`
+      // boxes it on the heap, and the freestanding probe allocates nothing.
+      let tlsReadyForBind = tlsReady
+      let tlsBlockOffsetForBind = tlsBlockOffset
       func bind(
         _ addresses: UnsafeBufferPointer<UInt64>,
         _ runtimes: UnsafeBufferPointer<ResolvedRuntimeBinding>,
         _ cpuFeatures: UnsafeRawBufferPointer,
-        _ refuseFeature: Bool
+        _ refuseFeature: Bool,
+        provider: inout ProbeFeatureProvider
       ) -> Bool {
         provider.observe(cpuFeatures)
         provider.refuse = refuseFeature
         provider.values = 0
-        guard tlsReady else { return false }
+        guard tlsReadyForBind else { return false }
         return applyPlainImageBindings(
           inspected, directory: signedDirectory, file: pristine, section: signedSection,
           memory: signedMemory, imageBase: signedImageBase, machine: ownMachine,
           importAddresses: addresses,
-          runtimeBindings: runtimes, trustedFeatures: cpuFeatures, tlsBlockOffset: tlsBlockOffset,
+          runtimeBindings: runtimes, trustedFeatures: cpuFeatures, tlsBlockOffset: tlsBlockOffsetForBind,
           dispatchScratch: dispatchScratch, featureScratch: featureScratch,
           rollback: rollback, provider: &provider)
       }
@@ -875,13 +887,13 @@ public func probeMain(
       // A missing import resolution refuses after RELR and authenticated
       // writes; every writable file-backed byte returns to its signed state.
       let importRolledBack = staged && writeSet
-        && !bind(emptyImport, resolvedRuntime, trustedFeatureSet, false) && signedBytesRemain()
+        && !bind(emptyImport, resolvedRuntime, trustedFeatureSet, false, provider: &provider) && signedBytesRemain()
       let restagedForRuntime = importRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       // With the import resolved but no runtime resolution, refusal happens
       // one table later and still rolls the import write back too.
       let runtimeRolledBack = restagedForRuntime
-        && !bind(UnsafeBufferPointer(importResolution), emptyRuntime, trustedFeatureSet, false)
+        && !bind(UnsafeBufferPointer(importResolution), emptyRuntime, trustedFeatureSet, false, provider: &provider)
         && signedBytesRemain()
       let restagedForFeature = runtimeRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
@@ -890,7 +902,8 @@ public func probeMain(
       // dispatch and TLS writes, and rollback still restores every one of them.
       let featureRolledBack = restagedForFeature
         && !bind(
-          UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet, true)
+          UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet, true,
+          provider: &provider)
         && signedBytesRemain()
       let restagedForFallback = featureRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
@@ -898,7 +911,7 @@ public func probeMain(
       // selects its featureless default. That is a successful bind, not a
       // refusal: every dispatch record must carry that default.
       let fallbackSelected = restagedForFallback
-        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, fallbackFeatureSet, false)
+        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, fallbackFeatureSet, false, provider: &provider)
         && provider.values == 1
         && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x10
         && word(boundMemory, 0x8038, 8) == signedImageBase + inspected.entry + 0x10
@@ -907,7 +920,7 @@ public func probeMain(
       let restaged = fallbackSelected
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       let applied = restaged
-        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet, false)
+        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet, false, provider: &provider)
       signedImageBindings = applied
         && word(boundMemory, 0x8100, 8) == signedImageBase + inspected.entry
         && word(boundMemory, 0x8108, 8) == signedImageBase + inspected.entry + 4

@@ -316,20 +316,31 @@ It validates executable object format and machine architecture, requires
 exactly the planned artifact set, publishes `checksums.txt`, reconciles the
 uploaded asset set and downloads it back for a byte-for-byte comparison.
 Checkouts, artifact uploads and downloads, read-only tag and asset-state
-checks, and the publication mutation each retry once across a transient
-network failure;
-partial downloads are discarded before retrying. Publication is idempotent,
-so a response lost after GitHub applied a create or upload resumes through
-the existing release and clobbering upload rather than being hidden as a
-false release verdict. Resumption accepts only automation-shaped state: the
-release is not a draft, it targets the same commit and it carries the
-prerelease flag implied by the tag. Anything else is foreign release state
-and is refused rather than receiving the assets. A semver-suffixed tag is
-created as a GitHub prerelease. A tag already pointing at the same commit
-resumes publication; the same tag at any other commit is a conflict. The
-workflow has no concurrency group, because replacing a pending dispatch
-would discard an independent release invocation before it started; same-tag
-races are refused by the tag-state checks before and after the build matrix.
+checks, and the publication mutations each retry once across a transient
+network failure; partial downloads are discarded before retrying.
+Publication is idempotent, so a response lost after GitHub applied a tag
+creation, release creation or upload resumes through the applied state
+rather than being hidden as a false release verdict. Before creating the
+release the automation atomically creates or verifies the tag ref at the
+planned commit through the Git refs API. A correct lightweight or annotated
+tag is accepted, while a tag at any other commit is refused. The release is
+created without assets; its target, prerelease state and hidden automation
+marker are verified before the first upload, and the mutable tag ref is
+re-read immediately before binaries upload so a moved tag cannot attach
+them to foreign state. Resumption accepts only automation-shaped state:
+the release is not a draft, it targets the same commit, it carries the
+prerelease flag implied by the tag and its notes carry a valid automation
+marker. When the tag was absent during planning that marker must belong to
+this workflow run; a tag already pointing at the commit keeps the documented
+same-commit resume path through an earlier automation run's marker.
+Anything else is foreign release state and is refused rather than receiving
+the assets. A semver-suffixed tag is created as a GitHub prerelease. A tag
+already pointing at the same commit resumes publication; the same tag at
+any other commit is a conflict. The workflow has no concurrency group,
+because replacing a pending dispatch would discard an independent release
+invocation before it started; same-tag races are refused by atomic tag-ref
+creation plus the release-state and marker checks before and after the
+build matrix.
 
 The release workflow is also its own regression harness. Pushes and pull
 requests touching `release.yml` or `.github/scripts/` run the release

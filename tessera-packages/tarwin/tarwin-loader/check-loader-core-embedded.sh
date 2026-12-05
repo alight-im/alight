@@ -24,7 +24,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-compiler=${SWIFTC:-swiftc}
+compiler=${EMBEDDED_SWIFTC:-${SWIFTC:-swiftc}}
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
     # The loader imports the kernel security module: train versions, signer
     # roles, revocation, signature verification and sealed code objects.

@@ -400,17 +400,24 @@ private func executableLoadContains(
   return false
 }
 
-/// Validate that a CFI instruction stream decodes as DWARF call-frame
-/// operations inside `[at, end)`. Expression blocks are length-delimited and
-/// treated as opaque. `encoding` sizes `DW_CFA_set_loc` addresses.
-private func validCFIStream(
-  _ file: UnsafeRawBufferPointer, at: Int, end: Int, encoding: UInt8,
-  factor: UInt64 = 1, limit: UInt64? = nil, sectionStart: Int = 0,
-  imageAddress: UInt64 = 0, functionStart: UInt64? = nil
-) -> Bool {
-  var pos = at
+/// The mutable decode position of one CFI instruction stream, with every
+/// immutable input the stream was invoked with. A struct with mutating
+/// members rather than nested functions: a nested function captures an
+/// outer `var` by reference, and that capture box is a heap allocation the
+/// freestanding loader must never make.
+private struct CFAStreamCursor {
+  let file: UnsafeRawBufferPointer
+  let end: Int
+  let encoding: UInt8
+  let factor: UInt64
+  let limit: UInt64?
+  let sectionStart: Int
+  let imageAddress: UInt64
+  let functionStart: UInt64?
+  var pos: Int
   var location = UInt64(0)
-  func advance(_ delta: UInt64) -> Bool {
+
+  mutating func advance(_ delta: UInt64) -> Bool {
     if delta == 0 { return true }
     let (product, overflowProduct) = delta.multipliedReportingOverflow(by: factor)
     let (sum, overflowSum) = location.addingReportingOverflow(product)
@@ -418,7 +425,8 @@ private func validCFIStream(
     location = sum
     return limit.map { sum <= $0 } ?? true
   }
-  func uleb() -> Bool {
+
+  mutating func uleb() -> Bool {
     var shift = 0
     while pos < end {
       let byte = file[pos]
@@ -429,12 +437,14 @@ private func validCFIStream(
     }
     return false
   }
-  func bytes(_ count: Int) -> Bool {
+
+  mutating func bytes(_ count: Int) -> Bool {
     guard pos + count <= end else { return false }
     pos += count
     return true
   }
-  func block() -> Bool {
+
+  mutating func block() -> Bool {
     var length = 0
     var shift = 0
     while pos < end {
@@ -447,7 +457,8 @@ private func validCFIStream(
     }
     return false
   }
-  func address() -> Bool {
+
+  mutating func address() -> Bool {
     guard let decoded = decodeEHValue(
       encoding, at: pos, end: end, sectionStart: sectionStart,
       imageAddress: imageAddress, file: file)
@@ -476,7 +487,9 @@ private func validCFIStream(
     pos = decoded.next
     return true
   }
-  while pos < end {
+
+  mutating func validate() -> Bool {
+    while pos < end {
     let opcode = file[pos]
     pos += 1
     if opcode & 0xc0 == 0x40 {
@@ -519,8 +532,24 @@ private func validCFIStream(
     default:
       return false
     }
+    }
+    return true
   }
-  return true
+}
+
+/// Validate that a CFI instruction stream decodes as DWARF call-frame
+/// operations inside `[at, end)`. Expression blocks are length-delimited and
+/// treated as opaque. `encoding` sizes `DW_CFA_set_loc` addresses.
+private func validCFIStream(
+  _ file: UnsafeRawBufferPointer, at: Int, end: Int, encoding: UInt8,
+  factor: UInt64 = 1, limit: UInt64? = nil, sectionStart: Int = 0,
+  imageAddress: UInt64 = 0, functionStart: UInt64? = nil
+) -> Bool {
+  var cursor = CFAStreamCursor(
+    file: file, end: end, encoding: encoding, factor: factor, limit: limit,
+    sectionStart: sectionStart, imageAddress: imageAddress, functionStart: functionStart,
+    pos: at)
+  return cursor.validate()
 }
 
 /// Exact scratch bytes needed to inspect this image's exception tables.

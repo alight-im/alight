@@ -8,7 +8,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-compiler=${SWIFTC:-swiftc}
+compiler=${EMBEDDED_SWIFTC:-${SWIFTC:-swiftc}}
 
 compile_module() {
     module=$1

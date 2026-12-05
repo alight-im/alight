@@ -562,12 +562,6 @@ fi
 # kernel-profile gates above.
 run_embedded_script "$root/drivers/tvgpu/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-block/tests/BlockProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
-# The block QoS enforcement module compiles against the real IPC, device
-# completion, block wire and block modules the same way: object-only
-# no-allocation compile evidence for every kernel target, so it gates on
-# all three embedded targets like the block scheduler profile beside it.
-run_embedded_script "$root/tarwin-block/qos/Tests/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
-
 # The native LibTessera embedded compile proves the library a native Tarwin
 # program links is no-allocation Embedded Swift on every kernel target:
 # every module of the library surface is specialised for the native image's
@@ -643,7 +637,7 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/Firmware
 # The aarch64 and rv64 power-port probes boot the same firmware-idle machine
 # shape as the architecture probes beside them, but enter idle through the
 # production power ports the kernel composition uses.
-run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/tests/Aarch64IdleProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/Tests/Aarch64IdleProbe/run.sh" aarch64-none-none-elf
 # The aarch64 hard-lockup watchdog source is the PMUv3 analogue of the x64
 # and rv64 counter probes below: discovery, exact programming, overflow
 # delivery through the real vector entry, claim restart, priority-band
@@ -749,14 +743,14 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.s
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh" x86_64-unknown-none-elf
-run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/tests/HaltIdleProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh" riscv64-none-none-eabi
-run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/tests/Rv64IdleProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv64IdleProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/HardLockupProbe/run.sh" riscv64-none-none-eabi

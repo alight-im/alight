@@ -8,7 +8,10 @@ inside a bare-metal QEMU guest on aarch64, x64 and rv64. It covers the
     ./run.sh aarch64         # one ISA
     CAPTURE_DIR=out ./run.sh # also keep loader-<isa>.capture
 
-It needs `swiftc`, `clang`, `ld.lld` and `qemu-system-<isa>` on `PATH`.
+It needs `swiftc`, `clang`, `ld.lld` and `qemu-system-<isa>` on `PATH`. The
+freestanding compile uses `$EMBEDDED_SWIFTC`, then `$SWIFTC`, then `swiftc`;
+the compiler must be a swift.org toolchain carrying the Embedded Swift
+standard library for the bare-metal targets, which Xcode's `swiftc` does not.
 
 ## What runs
 
