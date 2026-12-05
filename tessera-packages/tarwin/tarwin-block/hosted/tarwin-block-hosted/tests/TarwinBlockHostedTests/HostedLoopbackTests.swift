@@ -44,6 +44,32 @@ final class HostedLoopbackTests: XCTestCase {
     return nil
   }
 
+  /// The registration is not merely a description beside the driver: building
+  /// the scheduler through it carries the served medium's feature truth into
+  /// admission. A read-only image therefore refuses write-shaped work before a
+  /// request can occupy the wire, while reads of the same shape remain valid.
+  func testRegisteredShapeCarriesReadOnlyRefusalIntoSchedulerAdmission() throws {
+    let path = dir + "/registered-read-only.img"
+    do {
+      _ = try HostedBlockDevice.create(path: path, blocks: 16)
+    }
+    let device = try HostedBlockDevice.open(path: path, readOnly: true)
+    let driver = HostedBlockDriver(device: device)
+    let slots = makeSlots(4)
+    defer {
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 4, depth: 2,
+      slots: slots)!
+
+    let write = queue.enqueue(BlockCommand(op: .write, lba: 0, blocks: 1, qos: .standard, queue: 0))
+    let read = queue.enqueue(BlockCommand(op: .read, lba: 0, blocks: 1, qos: .standard, queue: 0))
+    XCTAssertEqual(write, 0)
+    XCTAssertNotEqual(read, 0)
+  }
+
   func testSchedulerToHostedServiceWriteReadFlushRoundTrip() throws {
     let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
     defer { ringMemory.deallocate() }
@@ -52,14 +78,16 @@ final class HostedLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/loop.img", blocks: 16)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 4, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slots)!
 
     // One two-block write whose payload resolution and DMA pinning are the
     // real loopback memory, not a fake driver.
@@ -117,14 +145,16 @@ final class HostedLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/order.img", blocks: 16)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 4, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slots)!
 
     func grant(blocks: UInt64) -> (list: UInt64, vectors: UInt32) {
       let bytes = Int(blocks) * HostedBlockDevice.blockBytes
@@ -195,14 +225,16 @@ final class HostedLoopbackTests: XCTestCase {
     }
     let memory = LoopbackMemory()
     let device = try HostedBlockDevice.create(path: dir + "/epoch.img", blocks: 16)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device))
+    let driver = HostedBlockDriver(device: device)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 4, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slots)!
 
     let data = memory.allocate(bytes: 4096)
     let dataAddress = UInt64(UInt(bitPattern: data.baseAddress!))

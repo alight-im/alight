@@ -260,6 +260,37 @@ public struct MpSendStream {
     return true
   }
 
+  /// Discard never-assigned bytes at the stream's tail, rewinding the
+  /// positions they held so a replacement write uses them again. This is
+  /// rollback for a transfer into the plane, not endpoint send semantics:
+  /// composition may use it only before the bytes have become observable.
+  /// False when a fin follows them or the suffix is not entirely
+  /// unassigned.
+  @discardableResult
+  public mutating func discardUnassignedTail(_ length: Int, words: UnsafeMutableBufferPointer<UInt64>)
+    -> Bool
+  {
+    check(capacity, words.count)
+    guard length > 0, length <= buffered, !finWritten, rangeCount > 0 else { return false }
+    let end = base &+ UInt64(buffered)
+    var last = range(rangeCount - 1, words)
+    guard last.start &+ UInt64(last.length) == end, length <= last.length else { return false }
+    if length == last.length {
+      rangeCount -= 1
+    } else {
+      last.length -= length
+      setRange(rangeCount - 1, last, words)
+    }
+    buffered -= length
+    assignedEnd = dataAcked
+    if chunkCount > 0, case let lastChunk = chunk(chunkCount - 1, words),
+      dsnDelta(lastChunk.end, assignedEnd) > 0
+    {
+      assignedEnd = lastChunk.end
+    }
+    return true
+  }
+
   /// Assign the lowest schedulable connection space to a subflow,
   /// bounded to `limit` payload bytes and to the ring's end. The fin
   /// attaches to the chunk that reaches its position unless

@@ -142,3 +142,43 @@ import Testing
     enabled: false)
   #expect(rewritten == 0x57510b510)
 }
+
+@Test func permissionOverlayEnablementFollowsMachineWideEvidence() throws {
+  let directOverlay = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .direct,
+      machineWideFeatures: [.translationControl2, .stage1PermissionOverlay]
+    )
+  )
+  #expect(directOverlay.translationControl2 == ArmPermissionOverlay.translationControlEnable)
+
+  let guardedOverlay = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .guarded,
+      machineWideFeatures: [
+        .translationControl2, .stage1PermissionIndirection, .stage1PermissionOverlay,
+      ]
+    )
+  )
+  #expect(guardedOverlay.translationControl2 == 2 | ArmPermissionOverlay.translationControlEnable)
+
+  // The user overlay is composition policy and never boot state, whatever the
+  // machine reports, and overlay evidence without FEAT_TCR2 enables nothing.
+  let directTCR2 = try #require(directOverlay.translationControl2)
+  let guardedTCR2 = try #require(guardedOverlay.translationControl2)
+  #expect(directTCR2 & ArmPermissionOverlay.userTranslationControlEnable == 0)
+  #expect(guardedTCR2 & ArmPermissionOverlay.userTranslationControlEnable == 0)
+  let inconsistent = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .direct,
+      machineWideFeatures: [.stage1PermissionOverlay]
+    )
+  )
+  #expect(inconsistent.translationControl2 == nil)
+}

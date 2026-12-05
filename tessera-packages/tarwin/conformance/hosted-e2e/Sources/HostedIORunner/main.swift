@@ -56,6 +56,7 @@ private final class PreflightHost: TarwindSystemVolumeVerifier, @unchecked Senda
 
 private enum RunnerError: Error {
   case didNotBoot, terminateRejected, abnormalExit, timeout, dataWriteFailed, dataDidNotPersist
+  case damagedDataBooted, damagedDataOverwritten
 }
 
 private func boot(data: String, system: String, task: String, panic: String) throws -> (Tarwind, PreflightHost) {
@@ -128,7 +129,8 @@ private func preflight(task: String, system: String) throws {
   // or replace it. Shutdown releasing its exclusive media lock is part of the
   // evidence: without that release this boot cannot succeed.
   let (second, _) = try boot(data: data, system: system, task: task, panic: panic)
-  defer { second.shutdown() }
+  var secondRunning = true
+  defer { if secondRunning { second.shutdown() } }
   let persisted = try second.withDataVolume { volume -> Bool in
     guard let root = volume.snapshot,
       case .file(let file) = volume.lookup(1, name: markerName, in: root),
@@ -140,6 +142,33 @@ private func preflight(task: String, system: String) throws {
     return bytes.prefix(marker.count).elementsEqual(marker)
   }
   guard persisted else { throw RunnerError.dataDidNotPersist }
+  second.shutdown()
+  secondRunning = false
+
+  // A data volume whose anchors are both damaged must be refused, never
+  // reformatted: silently formatting would destroy every committed byte the
+  // warm-remount proof just confirmed. Both anchor slots are zeroed because
+  // either one alone still mounts the volume. The exclusive media lock is
+  // released by the shutdowns above, so this boot observes exactly what a
+  // power-cut victim's reboot would.
+  let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: data))
+  try handle.write(contentsOf: Data(repeating: 0, count: 8192))
+  try handle.synchronize()
+  try handle.close()
+  var refused = false
+  do {
+    let damaged = try boot(data: data, system: system, task: task, panic: panic)
+    damaged.0.shutdown()
+  } catch {
+    refused = true
+  }
+  guard refused else { throw RunnerError.damagedDataBooted }
+  // The refused boot must have left the damaged image untouched: a write to
+  // the anchor slots is a reformat in disguise, not a refusal.
+  let probe = try FileHandle(forReadingFrom: URL(fileURLWithPath: data))
+  defer { try? probe.close() }
+  guard let anchors = try probe.read(upToCount: 8192), anchors.count == 8192,
+    anchors.allSatisfy({ $0 == 0 }) else { throw RunnerError.damagedDataOverwritten }
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -153,7 +182,7 @@ guard args.count == 3 && args[0] == "preflight" else {
 }
 do {
   try preflight(task: args[1], system: args[2])
-  print("Preflight: ordered kernel boot witnessed; data persisted across warm remount; task checked in and exited. No guest application was launched.")
+  print("Preflight: ordered kernel boot witnessed; data persisted across warm remount; damaged data volume refused without reformatting; task checked in and exited. No guest application was launched.")
 } catch {
   FileHandle.standardError.write(Data("preflight failed: \(error)\n".utf8))
   exit(1)

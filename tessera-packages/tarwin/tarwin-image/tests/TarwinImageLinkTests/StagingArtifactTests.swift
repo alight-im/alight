@@ -55,6 +55,51 @@ private func stagedDigestBytes(_ digest: InlineArray<32, UInt8>) -> [UInt8] {
   return bytes
 }
 
+private func stagedFileBytes(_ handle: FileHandle, at offset: UInt64, count: Int) throws -> [UInt8] {
+  try handle.seek(toOffset: offset)
+  guard let data = try handle.read(upToCount: count), data.count == count else {
+    throw CLIProcessFailure(detail: "the staged memory image ended inside an extent")
+  }
+  return [UInt8](data)
+}
+
+private func decodedStagedBootInfo(_ bytes: [UInt8], at address: UInt64) -> BootInfo? {
+  guard bytes.count == 4096 else { return nil }
+  var decoder = beginBootInfo(address, capacity: UInt64(bytes.count))
+  for byte in bytes {
+    guard acceptBootByte(&decoder, byte: byte) else { return nil }
+  }
+  return decoder.decoded
+}
+
+private func stagedKernelImageExtent(
+  _ image: [UInt8], architecture: KernelImageArchitecture
+) throws -> UInt64 {
+  return try image.withUnsafeBytes { raw in
+    var scratch = BootBlake3Scratch()
+    guard
+      let inspected = Tarboot.inspectUnsignedELF(
+        raw, target: architecture.machine, addressLimit: kernelImageByteLimit,
+        finalized: false, requiresEntry: true, requiresLoaderRecords: true,
+        scratch: &scratch)
+    else { throw CLIProcessFailure(detail: "the fixture kernel is not a bootable image") }
+    var imageBytes: UInt64 = 0
+    let page = architecture.pageBytes
+    for at in stride(
+      from: inspected.programHeaders.lowerBound, to: inspected.programHeaders.upperBound, by: 56)
+    where raw.loadUnaligned(fromByteOffset: at, as: UInt32.self) == 1 {
+      let end =
+        raw.loadUnaligned(fromByteOffset: at + 16, as: UInt64.self)
+        + raw.loadUnaligned(fromByteOffset: at + 40, as: UInt64.self)
+      imageBytes = max(imageBytes, (end + page - 1) & ~(page - 1))
+    }
+    guard imageBytes != 0 else {
+      throw CLIProcessFailure(detail: "the fixture kernel has no memory extent")
+    }
+    return imageBytes
+  }
+}
+
 private enum StagedFixtureError: Error {
   case unrepresentable
 }
@@ -317,6 +362,78 @@ private func stagedHandoffFixture(
         expectedBLAKE3: admitted.verification.archiveBLAKE3Digest,
         to: output, at: 0)
     }
+  }
+
+  /// The release-facing staging command is itself the integration boundary:
+  /// given a verified boot-set file, it must install one complete sparse
+  /// memory image whose boot block, copied archive, unwritten padding, event
+  /// evidence and exact kernel extent all agree.
+  @Test func stagingCommandInstallsAMeasuredSparseMemoryImage() throws {
+    let fixture = try verificationBootSet()
+    let admitted = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-image-stage-command-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archiveURL = directory.appendingPathComponent("boot-set.tira")
+    let kernelURL = directory.appendingPathComponent("kernel.timg")
+    let outputURL = directory.appendingPathComponent("memory.image")
+    try Data(fixture.archive).write(to: archiveURL)
+    try Data(fixture.kernel).write(to: kernelURL)
+
+    let load: UInt64 = 0x100000
+    let ramBytes: UInt64 = 0x4000000
+    _ = try runImageToolSuccessfully("tarwin-image-stage", arguments: [
+      "aarch64", kernelURL.path, outputURL.path,
+      "--load", "0x100000", "--ram", "0x100000:0x4000000",
+      "--seed", String(repeating: "ff", count: 64),
+      "--boot-set", archiveURL.path, "--driver", bootDriverPath,
+    ])
+
+    let attributes = try FileManager.default.attributesOfItem(atPath: outputURL.path)
+    let fileSize = try #require((attributes[.size] as? NSNumber)?.uint64Value)
+    let input = try FileHandle(forReadingFrom: outputURL)
+    defer { try? input.close() }
+    let page = KernelImageArchitecture.aarch64.pageBytes
+    let blockBytes = try stagedFileBytes(input, at: page, count: 4096)
+    let info = try #require(decodedStagedBootInfo(blockBytes, at: load + page))
+    let bootSetOffset = info.bootSet - load
+    let copiedArchive = try stagedFileBytes(
+      input, at: bootSetOffset, count: fixture.archive.count)
+    let archiveEnd = bootSetOffset + UInt64(fixture.archive.count)
+    let archivePageEnd = (archiveEnd + page - 1) & ~(page - 1)
+    let paddingCount = Int(archivePageEnd - archiveEnd)
+    var paddingIsZero = true
+    if paddingCount != 0 {
+      paddingIsZero = try stagedFileBytes(input, at: archiveEnd, count: paddingCount)
+        .allSatisfy { $0 == 0 }
+    }
+    let logBytes = try stagedFileBytes(
+      input, at: info.logAddress - load, count: Int(info.logSize))
+    let configurationRange = Int(admitted.staged.configuration.lowerBound)..<Int(
+      admitted.staged.configuration.upperBound)
+    let configurationBytes = Array(fixture.archive[configurationRange])
+    let archiveReference = try #require(
+      fixture.archive.withUnsafeBytes { bootMeasurementSHA256($0) })
+    let configurationReference = try #require(
+      configurationBytes.withUnsafeBytes { bootMeasurementSHA256($0) })
+    let replay = logBytes.withUnsafeBytes {
+      replayColdFirmwarePCRs(
+        $0, archive: archiveReference, configuration: configurationReference,
+        dedicatedBanks: false)
+    }
+    let kernelExtent = try stagedKernelImageExtent(fixture.kernel, architecture: .aarch64)
+    let expectedFileSize = info.kernelPhysical - load + kernelExtent
+
+    #expect(
+      info.bootSetSize == UInt64(fixture.archive.count)
+        && copiedArchive == fixture.archive
+        && paddingIsZero
+        && replay != nil
+        && fileSize == expectedFileSize
+        && fileSize <= ramBytes)
   }
 
   /// The staged log is not a label-only artifact: the kernel consumer's own

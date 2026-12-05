@@ -1803,4 +1803,62 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.read(upTo: 10), payload)
   }
 
+  func testPipeSendBufferCannotOutrunFixedMemory() {
+    var pipe = makePipe()
+    XCTAssertFalse(pipe.setSendBufferLimit(MpPipeScheduler.byteCapacity + 1))
+    XCTAssertTrue(pipe.setSendBufferLimit(MpPipeScheduler.byteCapacity))
+    XCTAssertTrue(pipe.setSendBufferLimit(0))
+  }
+
+  func testPipeKeepsEarlyBackupMarkingAcrossRegistration() {
+    var pipe = makePipe()
+    pipe.setBackup(7, true)
+    XCTAssertTrue(pipe.isBackup(7))
+    XCTAssertTrue(pipe.addSubflow(7, mss: 1000))
+    XCTAssertTrue(pipe.isBackup(7))
+    pipe.setBackup(7, false)
+    XCTAssertFalse(pipe.isBackup(7))
+  }
+
+  func testPipeSchedulerReusesFixedRingAcrossAcknowledgments() {
+    var scheduler = MpPipeScheduler(idsn: 1)
+    XCTAssertTrue(scheduler.addSubflow(1, mss: 1000))
+    let rounds = MpPipeScheduler.byteCapacity / 1024 + 2
+    for round in 0..<rounds {
+      let byte = UInt8(truncatingIfNeeded: round)
+      let piece = [UInt8](repeating: byte, count: 1024)
+      XCTAssertTrue(scheduler.write(piece[...]))
+      guard let assignment = scheduler.assignment(subflow: 1, limit: piece.count)
+      else { return XCTFail("fixed ring stopped scheduling settled data") }
+      XCTAssertEqual(assignment.payload.count, piece.count)
+      XCTAssertEqual(assignment.payload[0], byte)
+      XCTAssertEqual(assignment.payload[assignment.payload.count - 1], byte)
+      scheduler.chunkAcknowledged(dsn: assignment.mapping.dsn, subflow: 1)
+      XCTAssertTrue(scheduler.dataAck(assignment.mapping.end))
+    }
+    XCTAssertEqual(scheduler.bufferedBytes, 0)
+  }
+
+  func testPipeSchedulerRollbackReusesUnsentTail() {
+    var scheduler = MpPipeScheduler(idsn: 1)
+    XCTAssertTrue(scheduler.addSubflow(1, mss: 1000))
+    let original = [UInt8](repeating: 7, count: 100)
+    XCTAssertTrue(scheduler.write(original[...]))
+    guard let first = scheduler.assignment(subflow: 1, limit: original.count)
+    else { return XCTFail("initial tail was not schedulable") }
+    scheduler.subflowFailed(1)
+    XCTAssertTrue(scheduler.discardUnassignedTail(original.count))
+    XCTAssertEqual(scheduler.bufferedBytes, 0)
+    XCTAssertEqual(scheduler.nextDataSequence, first.mapping.dsn)
+
+    let replacement = [UInt8](repeating: 9, count: original.count)
+    XCTAssertTrue(scheduler.write(replacement[...]))
+    guard let second = scheduler.assignment(subflow: 1, limit: replacement.count)
+    else { return XCTFail("rolled-back tail did not schedule again") }
+    XCTAssertEqual(second.mapping.dsn, first.mapping.dsn)
+    XCTAssertEqual(second.payload.count, replacement.count)
+    XCTAssertEqual(second.payload[0], replacement[0])
+    XCTAssertEqual(second.payload[second.payload.count - 1], replacement[replacement.count - 1])
+  }
+
 }

@@ -1,5 +1,118 @@
 # Tarwin specification audit
 
+Documentation fold at 18572: fold the Tarwin-affecting landed changes of
+18540 to 18572. They are 18544 (Adreno closed-buffer DMA retirement is
+tracked as its own work list rather than scanned out of the live buffer
+table on every timeline completion: closing appends the exact handle,
+retirement removes completed or device-loss-indeterminate candidates, and
+the host scale evidence holds completion-poll cost flat as unrelated live
+allocations rise from 8 to 128. This is fake-device scale evidence, not
+Adreno hardware acceptance; sections 21, 32 and 34), 18546 (the
+staged-measurement SHA-256 round constant `0x650a7354` is corrected, so
+staged event-log digests are the actual SHA-256 contract rather than a
+near-miss, while the surrounding InlineArray and actor compile corrections
+restore the staging tool's build.
+This is correctness of existing measurement evidence, not a new boot
+boundary; sections 6, 25 and 34), 18551 (`BootResources.create` makes its
+unsafe fixed-population edge explicit and turns an impossible resource index
+outside the ten-object population into a programming-error trap, hardening
+BR-001's exact population boundary without adding objects or changing its
+publication order; sections 9 and 34), 18552 (TPK1 gains canonical format
+version 2: each distinct object size/SHA-256 identity is stored once in the
+order first named, byte-identical records such as the A/B slot images alias
+that stored extent, extraction still writes every record independently and
+verification proves each distinct extent once because the index binds every
+alias to the same size and digest. Canonical format-version-1 archives remain
+readable and reproducible for historical releases, release staging preserves
+the supported input version and noncanonical aliases are refused; sections
+34 and 36), 18553 (repository release validation invokes its filters with
+`swift test -c release`, so debug-only conditional compilation, assertions
+or optimizer-visible behavior cannot stand in for the optimized artifacts
+being published; validation infrastructure rather than machine behavior,
+sections 34 and 36), 18554 (the x64 ACPI system-reset probe is bare-metal
+QEMU evidence when run directly: PVH entry establishes long mode over an
+identity map, the harness discovers and checksums firmware RSDP/root/FADT
+state, the production system-I/O primitive first refuses a system-memory
+register without touching the machine, the positive marker is printed
+immediately before the terminal write and QEMU's clean `-no-reboot` exit
+after that marker is the acceptance evidence. It is not wired into the root
+gate or host-suite registry, so those runs cannot claim it; sections 26 and
+34), 18555 (the LibTessera target probe now crosses the trap boundary for
+section 13 address-space memory calls: fixed and kernel-drawn placement in
+the ordinary region, exact query records and holes, protection transitions
+and writable-executable refusal, occupied fixed placement, partial-unmap
+splitting, private-clone ownership and teardown accounting, reservation
+query/release and exact commit/decommit counts. The probe machine publishes
+no translations for those mappings, so this is exact bookkeeping and
+system-call-boundary evidence rather than dereferenced-translation
+acceptance; sections 13, 31 and 34), 18557 (UP-075, copied centrally:
+train-publication withdrawal is durable before replacement. Removed stale
+manifests and exact edition directories are followed by synchronization of
+the publication directory and its ancestors before withdrawal answers
+success, hosted synchronization attempts `F_FULLFSYNC` on macOS with the
+documented `fsync` fallback shape, a directory at a manifest name is foreign
+damage rather than recursive withdrawal input, and a failed durability
+barrier prevents replacement boot sets from relying on an uncertain removal;
+sections 29 and 34), 18558 (DV-162, copied centrally: DeviceKit
+hardware-removal execution serializes one subtree's asynchronous prepare/stop
+driver calls. The execution owns nonzero monotonically increasing
+generations, start is
+idempotent while a call is alive, only the exact current generation
+completes a step, a transport retry makes late earlier answers stale,
+foreign answers are inert, and bounded driver-visible failures are recorded
+while the mandatory removal order proceeds because section 8.7 has no cancel
+or unprepare edge; sections 19 and 34), 18559 (the channel `write`/`read`
+system-call path gains host scale evidence over real syscall providers: a
+64-byte round trip remains within the fixed growth bound as the handle table
+holds 16 against 4,096 unrelated handles and as 1 against 1,000 messages are
+already queued. These are fixed-storage/no-scan guards, not the release
+performance gate; sections 10, 32 and 34), 18560 (block-device registration
+is a strict control-plane record outside the data-ring operation range. It
+carries validated limits, nonzero hardware queue count and nonzero per-queue
+depth, rejects unknown feature bits, reserved words, impossible geometry and
+zero queue shape, and its scheduler constructors reuse exactly the registered
+shape while refusing a caller-pinned slab too narrow for that fanout;
+sections 20 and 34), 18564 (the x64 architectural-performance-counter probe
+is wired into the host-suite registry as `probe.trace.x64-counters` with
+QEMU and timeout requirements. It remains outside `platform-tests.sh`, so
+registry selection can produce x64 development evidence while a root-gate
+run still cannot; validation wiring for sections 28 and 34), 18567 (BO-143,
+copied centrally: the developer-mode measurement's position is adjacency
+evidence, not merely later ordering. `verifyMeasuredBootLog`,
+`eventLogDeveloperMode` and `replayColdFirmwarePCRs` refuse a correctly
+formed PCR 9 statement when any event intervenes between the boot
+configuration and that statement, preventing a reordered log from replaying
+into apparently machine-authenticated equality while violating section
+25.5's fixed position; sections 6, 25 and 34), 18568 (removable GPT scanning
+recovers through the redundant copy: a valid primary remains authoritative,
+but when any part of it cannot be authenticated the exactly placed backup
+header and entry array are checksummed, geometry-validated and used instead.
+A tampered backup, misplaced backup entry array or overlapping/out-of-medium
+range has no map and never falls through to whole-media bytes, with the scan
+bounded independently of medium size; sections 20 and 34), 18569 (fault
+restoration now owns compressed and swapped source backing for the whole
+data path. Decompression and swap-in open restoration transfers when the
+fault begins, conflicting swap-out, recompression, slot-reuse or storage
+handoffs are excluded, concurrent restoration readers retry rather than
+sharing a transfer whose first completion could retire their input, failure
+reopens the source for a fresh fault and cancellation closes empty transfer
+records rather than exhausting fixed coordination storage; sections 13, 14
+and 34), 18570 (the Adreno scale benchmark is narrowed to repeated polls of
+one already completed timeline value, so its flatness bound measures the
+completion/retirement path rather than fixed packet-encoding cost; harness
+measurement fidelity for the 18544 production behavior, sections 21, 32 and
+34), and 18572 (the channel benchmark's queue population uses the owner's
+real handle table rather than an accidental copy, correcting harness
+ownership without changing the measured production path; sections 10, 32
+and 34).
+
+None of these changes moves the release state. The range strengthens exact
+measurement, memory-restoration, device-removal, block-registration,
+removable-media, user-mode memory-call, update-durability, packaging,
+architecture-probe and scale evidence, but it is not native hardware
+acceptance, not completion of the section 34 suites or performance gates
+and not a W0-W12 milestone exit.
+
 Documentation fold at 18539: fold the Tarwin-affecting landed changes of
 18510 to 18539. They are 18513 (release reproducibility validation carries
 vetted build-plugin input paths in the staged input closure, so inputs that

@@ -73,15 +73,28 @@ struct LoopbackRings: ~Copyable {
   }
 }
 
-func schedulerLimits(_ device: HostedBlockDevice) -> BlockLimits {
-  BlockLimits(
-    capacity: device.blocks, blockBytes: UInt32(HostedBlockDevice.blockBytes),
-    maxVectors: 256, flush: true, fua: true, discard: device.zoneBlocks == 0, zero: true,
-    readOnly: false, atomicUnit: device.atomicUnit, zoneBlocks: device.zoneBlocks)!
-}
-
 func makeSlots(_ count: Int) -> UnsafeMutableBufferPointer<BlockSlot> {
   let slots = UnsafeMutableBufferPointer<BlockSlot>.allocate(capacity: count)
   for index in slots.indices { slots.baseAddress!.advanced(by: index).initialize(to: BlockSlot()) }
   return slots
+}
+
+/// Construct the test scheduler through the same canonical registration a
+/// hosted composition hands to its control plane. The queue count and depth
+/// are the ring fanout the test wires; every media feature and limit comes
+/// from the driver under test rather than a second hand-written copy.
+func makeRegisteredQueue(
+  driver: HostedBlockDriver, queueCount: UInt32, pendingLimit: Int, depth: UInt32,
+  slots: UnsafeMutableBufferPointer<BlockSlot>
+) -> BlockQueue? {
+  driver.registration(queueCount: queueCount, queueDepth: depth)?
+    .makeQueue(pendingLimit: pendingLimit, slots: slots)
+}
+
+func makeRegisteredPortQueue(
+  driver: HostedBlockDriver, queueCount: UInt32, depth: UInt32,
+  slots: UnsafeMutableBufferPointer<BlockSlot>
+) -> PortBlockQueue? {
+  driver.registration(queueCount: queueCount, queueDepth: depth)?
+    .makePortQueue(slots: slots)
 }

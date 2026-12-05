@@ -633,6 +633,15 @@ creation. A full table refuses a further registration before any pipe or
 scheduler state changes, and the pump refuses such a join before anything
 binds — memory geometry backpressure exactly like a full connection
 table. `MpIntegrityStore` is the intermediate hosted owner at 32 subflows.
+NET-124 removes the pipe's use of the growing scheduler wrapper. Its
+`MpSendSchedule` now runs over fixed hosted memory: one plain-stream-sized
+send byte ring, 1024 issued-mapping chunks, coupled storage for the same
+32 subflows, and a bounded early-backup index. Session SendBuffer growth
+beyond the fixed memory is refused when set; a full chunk list is
+scheduling backpressure rather than loss, and pending first-transmission
+assignments hold stable ring views instead of copying payload slices. TFO
+adoption failure rewinds its never-observed tail because value copies of
+the scheduler share the fixed memory and are no longer transactional.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
