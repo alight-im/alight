@@ -25,11 +25,15 @@ public enum Lzfse {
   public static func decompress(_ data: Data, upTo limit: Int) throws(PackCompressionError) -> Data {
     let found = PackEncoding.of(data)
     guard found == .lzfse else { throw .notLzfse(found: found) }
-    let output = try run(COMPRESSION_STREAM_DECODE, data, limit: limit)
-    // Apple's decoder consumes and ignores whatever follows the stream, so
-    // the end-of-stream block must be the input's last four bytes.
-    guard data.suffix(4).elementsEqual(endOfStream) else { throw .trailingData }
-    return output
+    #if canImport(Compression)
+      let output = try run(COMPRESSION_STREAM_DECODE, data, limit: limit)
+      // Apple's decoder consumes and ignores whatever follows the stream, so
+      // the end-of-stream block must be the input's last four bytes.
+      guard data.suffix(4).elementsEqual(endOfStream) else { throw .trailingData }
+      return output
+    #else
+      return try PortableLzfse.decompress(data, upTo: limit)
+    #endif
   }
 
   /// The block that ends every LZFSE stream: `bvx$`.

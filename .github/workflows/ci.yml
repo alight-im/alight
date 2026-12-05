@@ -134,6 +134,11 @@ name: CI
 #   resolution failure — a missing or renamed dependency — fails the
 #   retry exactly as it failed the first attempt, so the retry can never
 #   turn a red verdict green; it only absorbs the outage.
+# - Containerised build matrices explicitly select Bash for their run steps:
+#   GitHub's default shell inside a container is `sh`, while these compile,
+#   cache and staging scripts deliberately use Bash arrays, conditionals and
+#   pipefail. Detection enforces the job-level default so removing it cannot
+#   turn every matrix leg red before the first compile.
 # - Checkout, cache and artifact upload use the current Node 24 action
 #   generation, with every reference pinned to the immutable commit for its
 #   release rather than a mutable major-version tag. A retargeted tag cannot
@@ -440,6 +445,66 @@ jobs:
                 print "matrix strategy " strategy_count " does not disable fail-fast" > "/dev/stderr"
                 missing = 1
               }
+              exit missing
+            }
+          ' "$workflow"
+          # Container jobs have one more platform default that can defeat a
+          # verdict before validation starts: inside `container:` GitHub runs
+          # `run` steps with `sh`, not Bash. The matrix scripts deliberately
+          # use Bash arrays, `[[ ... ]]` and pipefail, so each container job
+          # must pin Bash through its job-level run defaults. Validate that
+          # structure rather than relying on the image happening to symlink
+          # one shell to another: job keys sit at two spaces, job properties
+          # at four, `defaults.run` at six and its shell at eight.
+          awk '
+            function finish_job() {
+              if (job != "" && container_seen && !bash_default_seen) {
+                print "container job " job " does not pin Bash for its run steps; GitHub would run them as sh" > "/dev/stderr"
+                missing = 1
+              }
+            }
+            /^jobs:[[:space:]]*$/ { in_jobs = 1; next }
+            !in_jobs { next }
+            in_jobs && /^[^[:space:]#]/ { in_jobs = 0; next }
+            /^  [A-Za-z0-9_-]+:/ {
+              finish_job()
+              job = $1
+              sub(/:$/, "", job)
+              container_seen = 0
+              bash_default_seen = 0
+              in_defaults = 0
+              in_run_defaults = 0
+              next
+            }
+            job == "" { next }
+            /^    container:/ {
+              container_seen = 1
+              in_defaults = 0
+              in_run_defaults = 0
+              next
+            }
+            /^    defaults:[[:space:]]*$/ {
+              in_defaults = 1
+              in_run_defaults = 0
+              next
+            }
+            in_defaults && /^      run:[[:space:]]*$/ {
+              in_run_defaults = 1
+              next
+            }
+            in_run_defaults && /^        shell:[[:space:]]*bash[[:space:]]*$/ {
+              bash_default_seen = 1
+              next
+            }
+            in_run_defaults && /^      [A-Za-z0-9_-]+:/ {
+              in_run_defaults = 0
+            }
+            in_defaults && /^    [A-Za-z0-9_-]+:/ {
+              in_defaults = 0
+              in_run_defaults = 0
+            }
+            END {
+              finish_job()
               exit missing
             }
           ' "$workflow"
@@ -2381,6 +2446,7 @@ jobs:
     container: swift:6.4.2-noble
     defaults:
       run:
+        # GitHub otherwise runs container steps with sh; these scripts use Bash.
         shell: bash
     timeout-minutes: 90
     strategy:
@@ -2651,6 +2717,7 @@ jobs:
     container: swift:6.4.2-noble
     defaults:
       run:
+        # GitHub otherwise runs container steps with sh; these scripts use Bash.
         shell: bash
     timeout-minutes: 60
     strategy:

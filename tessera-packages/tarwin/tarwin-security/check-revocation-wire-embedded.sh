@@ -16,6 +16,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinSecurity/TrainVersion.swift" \
         "$root/Sources/TarwinSecurity/CodeImage.swift" \
         "$root/Sources/TarwinSecurity/Trust.swift" \
+        "$root/Sources/TarwinSecurity/MemoryDisjoint.swift" \
         "$root/Sources/TarwinSecurity/RevocationWire.swift" \
         -o "$out/revocation-wire-$target.o"
     echo "Compiled revocation wire: $target"

@@ -408,6 +408,70 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testLoaderRelocationsHold() {
+    let result = run("loader.relocations")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "loader relocations wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "loader-relocation\trelative\tnonempty-relr-decoded-image-base-added"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "loader-relocation\tauthenticated-relative\tnonempty-type-tag-validated-image-base-added-storage-signed"
+      })
+  }
+
+  func testLoaderImageIntegrityHolds() {
+    let result = run("loader.image-integrity")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "loader image integrity wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "loader-behavior\timage-integrity\tcompleted-passed"
+      })
+  }
+
+  func testLoaderPageIntegrityHolds() {
+    let result = run("loader.page-integrity")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "loader page integrity wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "loader-behavior\tpage-integrity\tcompleted-passed"
+      })
+  }
+
+  func testLoaderExpiryRevocationHolds() {
+    let result = run("loader.expiry-revocation")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "loader expiry/revocation wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "loader-behavior\texpiry-revocation\tcompleted-passed"
+      })
+  }
+
+  func testLoaderTrainTargetHolds() {
+    let result = run("loader.train-target")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "loader train/target wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "loader-behavior\ttrain-target\tcompleted-passed"
+      })
+  }
+
+  func testLoaderTrustStateHolds() {
+    let result = run("loader.trust-state")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "loader trust state wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "loader-behavior\ttrust-state\tcompleted-passed"
+      })
+  }
+
   func testMemoryCopyOnWriteHolds() {
     let result = run("memory.cow")
     XCTAssertEqual(

@@ -151,13 +151,13 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
   // The firmware lists the little table out of frequency order, and puts one
   // table before `/cpus` and one after it under `/soc`.
   private func phone() -> TreeNode {
-    let littleCPUs = (0..<4).map {
+    let littleCPUs: [TreeNode] = (0..<4).map {
       cpu(UInt64($0), table: [10], coefficient: littleCoefficient, capacity: 400)
     }
-    let bigCPUs = (0..<4).map {
+    let bigCPUs: [TreeNode] = (0..<4).map {
       cpu(0x100 + UInt64($0), table: [11], coefficient: 450, capacity: 1_024)
     }
-    let littlePoints = [2, 0, 1].map {
+    let littlePoints: [TreeNode] = [2, 0, 1].map {
       point(
         littleHz[$0], microvolts: [littleVolts[$0]], latency: 50_000,
         level: UInt32($0 + 1))

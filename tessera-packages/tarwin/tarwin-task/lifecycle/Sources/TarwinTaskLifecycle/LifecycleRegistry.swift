@@ -409,9 +409,16 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].memoryReleaseRetryGeneration = memoryReleaseRetryGeneration
     unsafe records[slot].nextMemoryReleaseRetry = nextMemoryReleaseRetry
     let generation = unsafe records[slot].generation
-    unsafe records[slot].generation = generation == .max ? 1 : generation + 1
-    unsafe records[slot].nextFree = freeHead
-    freeHead = slot
+    if generation == .max {
+      // A lifecycle token is exact object identity for a process generation.
+      // Wrapping it would eventually validate a stale token against a later
+      // occupant of this fixed slot, so the slot is retired instead of reused.
+      unsafe records[slot].nextFree = -1
+    } else {
+      unsafe records[slot].generation = generation + 1
+      unsafe records[slot].nextFree = freeHead
+      freeHead = slot
+    }
   }
 
   /// Admit a process created by the task space (Tarwin §11.2). Pressure

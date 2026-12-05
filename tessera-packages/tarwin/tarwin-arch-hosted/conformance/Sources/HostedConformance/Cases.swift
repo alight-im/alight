@@ -110,6 +110,7 @@ public enum HostedSuiteName {
   public static let scheduling = "scheduling"
   public static let memory = "memory"
   public static let allocator = "allocator"
+  public static let loader = "loader"
   public static let synchronization = "synchronization"
   public static let time = "time"
   public static let security = "security"

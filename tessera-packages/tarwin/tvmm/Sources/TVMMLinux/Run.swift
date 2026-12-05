@@ -25,8 +25,12 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     }
     network = attachment
   case .tap:
-    note("the KVM backend has no bridged attachment: --net is nat or none")
-    return 2
+    guard let interface = spec.tapInterface else {
+      note("--net tap needs --tap <ifname>")
+      return 2
+    }
+    network = HostMachineNetwork(
+      mac: HostMachineNetwork.mac(instance: spec.instance), tap: interface)
   }
   var features: TvmmX64Features?
   if let names = spec.cpuFeatures {

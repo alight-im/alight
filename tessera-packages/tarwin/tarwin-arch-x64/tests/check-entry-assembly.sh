@@ -3,7 +3,9 @@
 # Host SwiftPM builds compile this file empty because host OS macros are set,
 # so this is the smallest conformance check that exercises the real assembly.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/compile-queue.sh"
+root=$(CDPATH= cd -- "$here/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
@@ -22,7 +24,7 @@ llvm_tool() {
 llvm_nm=$(llvm_tool llvm-nm)
 llvm_objdump=$(llvm_tool llvm-objdump)
 
-clang --target=x86_64-none-elf -c \
+x64_swiftq_compile clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
 
 defined="$out/defined"

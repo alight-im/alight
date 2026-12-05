@@ -1,5 +1,7 @@
 import KCore
+import TarwinCallKernel
 import TarwinMemoryKernel
+import TarwinObject
 import XCTest
 
 @testable import TarwinTaskLifecycle
@@ -85,6 +87,32 @@ final class LifecycleIndexTests: XCTestCase {
       XCTAssertTrue(registry.addressIndex.remove(300))
       XCTAssertNil(
         registry.addressIndex.find((UInt64(301) << 32) | UInt64(300 % 61)))
+    }
+  }
+
+  func testExhaustedLifecycleGenerationRetiresSlotInsteadOfReusingIt() {
+    withRegistry(capacity: 1) { registry in
+      registry.records[0].state = LifecycleProcessRecord.live
+      registry.records[0].koid = 99
+      registry.records[0].generation = .max
+      registry.records[0].process = 1
+      XCTAssertTrue(registry.index.insert(0))
+
+      registry.recycleLocked(0)
+
+      XCTAssertEqual(registry.records[0].generation, UInt32.max)
+      XCTAssertEqual(registry.records[0].state, LifecycleProcessRecord.free)
+      XCTAssertFalse(registry.isRegistered(LifecycleProcessToken(slot: 0, generation: .max)))
+
+      let process = UnsafeMutablePointer<ProcessCallState>(bitPattern: 1)!
+      let standing = ProcessStanding(
+        gate: .run, jetsamBand: 0, ioRank: 0, cpuShare: 1, maxQos: 0, footprint: .max)
+      if case .failure(.tableFull) = registry.admit(
+        koid: 100, process: process, map: nil, standing: standing,
+        memoryFootprint: 0, backingFootprint: 0)
+      {} else {
+        XCTFail("an exhausted lifecycle generation must not become a later process's identity")
+      }
     }
   }
 

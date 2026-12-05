@@ -40,6 +40,21 @@ func runDefaultsAndExtras() throws {
 }
 
 @Test
+func runTakesTapOnlyWithItsInterface() throws {
+  let base = ["run", "--instance", "i", "--vcpus", "1", "--memory-mib", "512", "--dir", "/d",
+    "--kernel", "/k"]
+  guard case .run(let tap) = try parseCommandLine(
+    base + ["--net", "tap", "--tap", "tap-i"])
+  else { Issue.record("expected run"); return }
+  #expect(tap.network == .tap && tap.tapInterface == "tap-i")
+  #expect(throws: UsageError.self) { try parseCommandLine(base + ["--net", "tap"]) }
+  #expect(throws: UsageError.self) { try parseCommandLine(base + ["--tap", "tap-i"]) }
+  #expect(throws: UsageError.self) {
+    try parseCommandLine(base + ["--net", "tap", "--tap", String(repeating: "t", count: 16)])
+  }
+}
+
+@Test
 func runTakesATesseraGuestByItsBootSet() throws {
   let command = try parseCommandLine([
     "run", "--instance", "t1", "--vcpus", "1", "--memory-mib", "128", "--dir", "/tmp/t1",

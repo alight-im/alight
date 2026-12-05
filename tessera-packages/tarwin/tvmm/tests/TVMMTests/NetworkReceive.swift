@@ -78,6 +78,41 @@ private func payload(_ count: Int) -> [UInt8] {
   (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 8) }
 }
 
+@Test func transmitLargeTcpBecomesWholePlainFrames() throws {
+  let data = payload(5000)
+  let large = stream(payload: data, segment: 1460)
+  let packet = NetTxPacket(
+    frame: large.frame, checksumStart: large.checksumStart,
+    checksumOffset: large.checksumOffset, gsoType: 1, headerLength: large.headerLength,
+    segmentSize: large.segmentSize)
+  let frames = try #require(packet.plainFrames())
+  #expect(frames.allSatisfy { sound($0) && $0.count <= 1514 })
+  #expect(reassembled(frames, from: 0xffff_fff0) == data)
+
+  // A VLAN tag is part of the Ethernet header, not a reason to blackhole a
+  // large send: every segment keeps it, and underneath the tag the frames
+  // are the same sound TCP stream.
+  var taggedFrame = Array(large.frame[..<12])
+  taggedFrame.append(contentsOf: [0x81, 0, 0, 7, 8, 0])
+  taggedFrame.append(contentsOf: large.frame[14...])
+  let tagged = NetTxPacket(
+    frame: taggedFrame, checksumStart: large.checksumStart + 4,
+    checksumOffset: large.checksumOffset, gsoType: 1, headerLength: large.headerLength + 4,
+    segmentSize: large.segmentSize)
+  let taggedFrames = try #require(tagged.plainFrames())
+  #expect(taggedFrames.allSatisfy { Array($0[..<16]) == Array(taggedFrame[..<16]) })
+  let untagged = taggedFrames.map { Array($0[..<12]) + Array($0[16...]) }
+  #expect(untagged.allSatisfy { sound($0) && $0.count <= 1514 })
+  #expect(reassembled(untagged, from: 0xffff_fff0) == data)
+
+  var plainPacket = packet
+  plainPacket.gsoType = 0
+  #expect(plainPacket.plainFrames() == [large.frame])
+  var unsupported = packet
+  unsupported.gsoType = 2
+  #expect(unsupported.plainFrames() == nil)
+}
+
 extension NetDriver {
   /// The `index`th chain the device gave back on a queue: the descriptor
   /// it began with.
