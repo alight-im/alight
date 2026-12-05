@@ -774,6 +774,74 @@ EOF
     pin_output "release package itself in the export paths" \
         'infrastructure/meshscale'
 
+    # A newly declared executable product must be consciously registered as a
+    # release artifact or excluded as internal tooling. Otherwise the release
+    # registry can drift exactly as the package gains user-facing tools.
+    meshscale_manifest="$mirror/infrastructure/meshscale/Package.swift"
+    cp "$meshscale_manifest" "$work/meshscale-Package.swift"
+    awk '
+        { print }
+        /meshscale-relay/ {
+            print "        .executable(name: \"meshscale-audit\", targets: [\"audit\"]),"
+        }
+    ' "$meshscale_manifest" > "$work/meshscale-with-unclassified.swift"
+    mv "$work/meshscale-with-unclassified.swift" "$meshscale_manifest"
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-unclassified" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    mv "$work/meshscale-Package.swift" "$meshscale_manifest"
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   unclassified executable product refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL unclassified executable product refused (status $status)"
+    fi
+    expect_in "unclassified product refusal names the tool" \
+        "meshscale-audit"
+    expect_in "unclassified product refusal explains the missing decision" \
+        "no release classification"
+
+    # The exclusion side of that total classification is explicit too:
+    # cairn-server-bench is internal benchmark tooling, while every user-facing
+    # cairn executable remains in its release matrix.
+    mkdir -p "$mirror/infrastructure/cairn-swift"
+    cat > "$mirror/infrastructure/cairn-swift/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "cairn",
+    products: [
+        .executable(name: "cairnd", targets: ["cairnd"]),
+        .executable(name: "cairn", targets: ["cairn"]),
+        .executable(name: "cairn-bench", targets: ["bench"]),
+        .executable(name: "cairn-server-bench", targets: ["serverbench"]),
+        .executable(name: "CairnFileSystem", targets: ["fs"]),
+    ],
+    targets: []
+)
+EOF
+    output_file="$work/github-output-cairn"
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$output_file" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/cairn-swift \
+        --tag cairn-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        passes=$((passes + 1))
+        echo "ok   explicit internal-product exclusion accepted"
+    else
+        failures=$((failures + 1))
+        echo "FAIL explicit internal-product exclusion accepted (status $status)"
+        sed 's/^/     | /' "$work/last-out" | head -5
+    fi
+    check "excluded internal product stays out of the release matrices" 1 \
+        grep -Fq 'cairn-server-bench' "$output_file"
+
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out2" \
         swift "$scripts/detect_dirty.swift" --release-info apps/kcode \
@@ -1034,12 +1102,18 @@ let package = Package(
     products: [
         .executable(name: "tarwin-image-link", targets: ["link"]),
         .executable(name: "tarwin-image-sign", targets: ["sign"]),
+        .executable(name: "tarwin-image-bootsign", targets: ["bootsign"]),
+        .executable(name: "tarwin-image-compose", targets: ["compose"]),
         .executable(name: "tarwin-image-stage", targets: ["stage"]),
+        .executable(name: "tarwin-image-verify", targets: ["verify"]),
     ],
     targets: [
         .executableTarget(name: "link"),
         .executableTarget(name: "sign"),
+        .executableTarget(name: "bootsign"),
+        .executableTarget(name: "compose"),
         .executableTarget(name: "stage"),
+        .executableTarget(name: "verify"),
         .testTarget(
             name: "TarwinImageTests",
             dependencies: [],
@@ -1100,6 +1174,12 @@ EOF
         echo "FAIL image validation may name whole test targets (status $status)"
         sed 's/^/     | /' "$work/last-out" | head -5
     fi
+    check "image matrix carries boot-set signing" 0 \
+        grep -Fq '"product":"tarwin-image-bootsign"' "$work/out-image"
+    check "image matrix carries boot-set composition" 0 \
+        grep -Fq '"product":"tarwin-image-compose"' "$work/out-image"
+    check "image matrix carries artifact verification" 0 \
+        grep -Fq '"product":"tarwin-image-verify"' "$work/out-image"
 
     # Rename the registered packaging test target away. The plan must refuse
     # before validation jobs start rather than rediscover the phantom filter

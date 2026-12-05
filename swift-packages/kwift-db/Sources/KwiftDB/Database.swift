@@ -6,6 +6,11 @@ import Foundation
 public protocol DatabaseSession: Sendable {
   /// Reads the current value for an already encoded storage key.
   func readKey(_ key: [UInt8]) async throws -> [UInt8]?
+  /// Reads many keys in one operation, answering one value per key in `keys` order.
+  ///
+  /// Storage-backed sessions implement this as one consistent batched read so
+  /// a page of point lookups does not pay one store round trip per key.
+  func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?]
   /// Reads visible pairs from the half-open byte range `[start, end)`.
   func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue]
   /// Reads at most `count` visible pairs from the beginning of `[start, end)`.
@@ -18,6 +23,16 @@ public protocol DatabaseSession: Sendable {
 }
 
 extension DatabaseSession {
+  /// Compatibility implementation for sessions written before batched point
+  /// reads were part of the session surface. Storage-backed sessions implement
+  /// the requirement directly so the batch shares one consistent store read.
+  public func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
+    var values: [[UInt8]?] = []
+    values.reserveCapacity(keys.count)
+    for key in keys { values.append(try await readKey(key)) }
+    return values
+  }
+
   /// Compatibility implementation for sessions written before prefix scans
   /// were part of the session surface. New storage-backed sessions implement
   /// the requirement directly so the scan itself is bounded.
@@ -300,14 +315,39 @@ public actor RecordedRun: DatabaseSession {
   public func readKey(_ key: [UInt8]) async throws -> [UInt8]? {
     try ensureActive()
     let storageKey = isolateCatalog ? CatalogKeySpace.remoteKey(key) : key
-    let range = KeyRange(start: key, end: key + [0])
-    ranges.append(isolateCatalog ? CatalogKeySpace.remoteRange(range) : range)
+    recordPointRead(of: key)
     if let operation = held.operation(for: storageKey) {
       if case .put(_, let value) = operation { return value }
       return nil
     }
     let snapshot = try await store.readSnapshot()
     return try snapshot.get(storageKey)
+  }
+
+  /// Reads many keys against one committed snapshot, overlaying held writes.
+  ///
+  /// Every key still records its own invalidation range, but the committed
+  /// reads share one store snapshot instead of queueing one store turn each.
+  public func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
+    try ensureActive()
+    guard !keys.isEmpty else { return [] }
+    let snapshot = try await store.readSnapshot()
+    var values: [[UInt8]?] = []
+    values.reserveCapacity(keys.count)
+    for key in keys {
+      let storageKey = isolateCatalog ? CatalogKeySpace.remoteKey(key) : key
+      recordPointRead(of: key)
+      if let operation = held.operation(for: storageKey) {
+        if case .put(_, let value) = operation {
+          values.append(value)
+        } else {
+          values.append(nil)
+        }
+      } else {
+        values.append(try snapshot.get(storageKey))
+      }
+    }
+    return values
   }
 
   /// Scans a range and overlays all held puts and deletes on the store result.
@@ -455,6 +495,13 @@ public actor RecordedRun: DatabaseSession {
   fileprivate func finish() -> (ranges: [KeyRange], batch: WriteBatch) {
     finished = true
     return (ranges, held)
+  }
+
+  /// Records the invalidation range of one public key, translating it when
+  /// this run is reading the remote catalog keyspace.
+  private func recordPointRead(of key: [UInt8]) {
+    let range = KeyRange(start: key, end: key + [0])
+    ranges.append(isolateCatalog ? CatalogKeySpace.remoteRange(range) : range)
   }
 
   private func ensureActive() throws {
