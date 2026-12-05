@@ -3799,43 +3799,109 @@ public struct NetworkTunnel {
 
 /// The hosted owner of a converted connection object table. The primitive
 /// table places every live `TcpConnection` directly in one fixed slot of
-/// owner memory; this class only allocates that memory and the flow index's
-/// words for the hosted composition. No per-connection heap box remains.
+/// owner memory and lends that slot one uniform slab for the connection's
+/// rings; this class only allocates the object bytes, slab storage and flow
+/// index words once, for the hosted composition. No per-connection heap box
+/// or slab allocation remains on the pump's connection-creation paths.
 public final class ConnectionTable {
   private let objectStorage: UnsafeMutableRawBufferPointer
+  private let slabWordStorage: UnsafeMutableBufferPointer<UInt64>
+  private let slabByteStorage: UnsafeMutableRawBufferPointer
   private let flowWords: UnsafeMutableBufferPointer<UInt64>
   private let objects: TcpConnectionObjectTable
   public let capacity: Int
+  public let slotLayout: TcpConnectionLayout
   public var count: Int { objects.count }
 
   /// `key` keys the demultiplexing hash; the owner draws it from its
   /// entropy source so peers cannot aim tuples at one probe run.
-  public init(capacity: Int, key: (UInt64, UInt64) = (0, 0)) {
+  /// `receiveBytes` and `scratchBytes` size the uniform slot layout. A
+  /// connection whose creation parameters exceed them is refused before it
+  /// touches a slot — fixed-table backpressure, never silent truncation.
+  public init(
+    capacity: Int, key: (UInt64, UInt64) = (0, 0), receiveBytes: Int = 1_048_576,
+    scratchBytes: Int = TcpConnection.maximumSegmentScratchBytes
+  ) {
     precondition(capacity > 0)
-    guard let needed = TcpConnectionObjectTable.storageWords(capacity: capacity),
-      let objectBytes = TcpConnectionObjectTable.objectBytes(capacity: capacity)
-    else { preconditionFailure("connection table capacity out of range") }
+    guard
+      let layout = TcpConnectionLayout(
+        sendBudget: TcpConnection.outputByteCapacity, receiveBytes: receiveBytes,
+        scratchBytes: scratchBytes),
+      let needed = TcpConnectionObjectTable.storageWords(capacity: capacity),
+      let objectBytes = TcpConnectionObjectTable.objectBytes(capacity: capacity),
+      let slabWords = TcpConnectionObjectTable.slabWords(capacity: capacity, layout: layout),
+      let slabBytes = TcpConnectionObjectTable.slabBytes(capacity: capacity, layout: layout)
+    else { preconditionFailure("connection table capacity or layout out of range") }
     let objectStorage = UnsafeMutableRawBufferPointer.allocate(
       byteCount: objectBytes, alignment: MemoryLayout<TcpConnection>.alignment)
+    let slabWordStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: slabWords)
+    let slabByteStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: slabBytes, alignment: 8)
     let flowWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
     guard
       let objects = TcpConnectionObjectTable(
-        formatting: objectStorage, flowWords: flowWords, capacity: capacity, key: key)
+        formatting: objectStorage, slabWords: slabWordStorage, slabBytes: slabByteStorage,
+        flowWords: flowWords, capacity: capacity, layout: layout, key: key)
     else {
       flowWords.deallocate()
+      slabByteStorage.deallocate()
+      slabWordStorage.deallocate()
       objectStorage.deallocate()
       preconditionFailure("connection table storage does not meet its own layout")
     }
     self.capacity = capacity
+    slotLayout = layout
     self.objectStorage = objectStorage
+    self.slabWordStorage = slabWordStorage
+    self.slabByteStorage = slabByteStorage
     self.flowWords = flowWords
     self.objects = objects
   }
 
   deinit {
+    // Live connection destruction can report pinned sources and inspect its
+    // slab rings, so all objects end before any table storage is released.
     objects.removeAll()
     flowWords.deallocate()
+    slabByteStorage.deallocate()
+    slabWordStorage.deallocate()
     objectStorage.deallocate()
+  }
+
+  /// Create an active-open connection over the slab of the slot the next
+  /// insertion will use. No memory is allocated here.
+  public func makeConnection(
+    path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
+    timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
+    multipathKey: UInt64? = nil, multipathRequireChecksum: Bool = false,
+    multipathJoin: MpJoinHandshake? = nil
+  ) -> TcpConnection? {
+    objects.makeConnection(
+      path: path, initialSequence: initialSequence, receiveBytes: receiveBytes,
+      retries: retries, timestampOffset: timestampOffset, control: control,
+      multipathKey: multipathKey, multipathRequireChecksum: multipathRequireChecksum,
+      multipathJoin: multipathJoin)
+  }
+
+  /// Create a promoted passive connection over the slab of the slot the
+  /// next insertion will use. No memory is allocated here.
+  func makeConnection(
+    accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn,
+    payload: PacketBytes = PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)), capacity: Int,
+    timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr,
+    multipathResponder: MpResponder? = nil,
+    multipathJoinResponder: MpJoinResponder? = nil,
+    earlySynReceived: Bool = false
+  ) -> TcpConnection? {
+    objects.makeConnection(
+      accepted: path, localNext: localNext, peer: peer, payload: payload,
+      capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
+      multipathResponder: multipathResponder, multipathJoinResponder: multipathJoinResponder,
+      earlySynReceived: earlySynReceived)
+  }
+
+  /// Whether a connection works over one of this table's slab slots.
+  public func usesTableSlab(_ connection: borrowing TcpConnection) -> Bool {
+    objects.usesTableSlab(connection)
   }
 
   /// Move a connection in. Nil means the table is full or the tuple is

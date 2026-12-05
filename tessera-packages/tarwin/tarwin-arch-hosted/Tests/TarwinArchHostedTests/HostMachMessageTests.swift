@@ -227,6 +227,164 @@ final class HostMachMessageTests: XCTestCase {
     XCTAssertEqual(after, before)
   }
 
+  func testNoSendersNotificationArrivesWhenTheLastSendRightDies() throws {
+    let service = try HostPort.receive()
+    let notifications = try HostPort.receive()
+    do {
+      let send = try service.makeSend()
+      try HostMachTransport.requestNotification(
+        .noSenders(makeSendCount: 0), for: service, notifyOn: notifications)
+      XCTAssertEqual(send.kind, .send)
+    }
+
+    let message = try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
+    guard case .noSenders = message.notification else {
+      XCTFail("expected a no-senders notification, got \(String(describing: message.notification))")
+      return
+    }
+  }
+
+  func testDeadNameNotificationArrivesWhenThePortDies() throws {
+    var receiveName: mach_port_t = 0
+    XCTAssertEqual(mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &receiveName), KERN_SUCCESS)
+    XCTAssertEqual(mach_port_insert_right(
+      mach_task_self_, receiveName, receiveName, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)), KERN_SUCCESS)
+    var receiveOwned = true
+    defer {
+      if receiveOwned {
+        _ = mach_port_mod_refs(mach_task_self_, receiveName, MACH_PORT_RIGHT_RECEIVE, -1)
+      }
+    }
+
+    let notifications = try HostPort.receive()
+    let send = HostPort(adopting: receiveName, kind: .send)
+    try HostMachTransport.requestNotification(.deadName, for: send, notifyOn: notifications)
+    XCTAssertEqual(mach_port_mod_refs(
+      mach_task_self_, receiveName, MACH_PORT_RIGHT_RECEIVE, -1), KERN_SUCCESS)
+    receiveOwned = false
+
+    let message = try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(message.notification, .deadName(port: send.rawName))
+  }
+
+  func testSendPossibleNotificationCanFireImmediately() throws {
+    let service = try HostPort.receive()
+    let notifications = try HostPort.receive()
+    let send = try service.makeSend()
+    try HostMachTransport.requestNotification(
+      .sendPossible(armWhenPossible: true), for: send, notifyOn: notifications)
+
+    let message = try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(message.notification, .sendPossible(port: send.rawName))
+  }
+
+  func testPortDestroyedNotificationReturnsItsReceiveRight() throws {
+    let notifications = try HostPort.receive()
+    var observedName: UInt32 = 0
+    do {
+      let observed = try HostPort.receive()
+      observedName = observed.rawName
+      XCTAssertEqual(mach_port_insert_right(
+        mach_task_self_, observed.rawName, observed.rawName,
+        mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)), KERN_SUCCESS)
+      try HostMachTransport.requestNotification(.portDestroyed, for: observed, notifyOn: notifications)
+    }
+    defer {
+      if observedName != 0 {
+        _ = mach_port_mod_refs(mach_task_self_, observedName, MACH_PORT_RIGHT_SEND, -1)
+      }
+    }
+
+    let message = try HostMachTransport.receiveComplex(
+      on: notifications, maximumPayloadBytes: 0, maximumPortDescriptors: 1,
+      timeoutMilliseconds: 1_000)
+    XCTAssertEqual(message.notification, .portDestroyed)
+    XCTAssertEqual(message.ports.count, 1)
+    XCTAssertEqual(message.ports[0].kind, .receive)
+    let returned = try message.ports[0].adoptPort()
+    XCTAssertEqual(returned.kind, .receive)
+    XCTAssertEqual(returned.rawName, observedName)
+  }
+
+  func testCancelledSendRightNotificationDoesNotFire() throws {
+    var receiveName: mach_port_t = 0
+    XCTAssertEqual(mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &receiveName), KERN_SUCCESS)
+    XCTAssertEqual(mach_port_insert_right(
+      mach_task_self_, receiveName, receiveName, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)), KERN_SUCCESS)
+    var receiveOwned = true
+    defer {
+      if receiveOwned {
+        _ = mach_port_mod_refs(mach_task_self_, receiveName, MACH_PORT_RIGHT_RECEIVE, -1)
+      }
+    }
+
+    let notifications = try HostPort.receive()
+    let send = HostPort(adopting: receiveName, kind: .send)
+    try HostMachTransport.requestNotification(.deadName, for: send, notifyOn: notifications)
+    try HostMachTransport.cancelSendRightNotification(for: send)
+    XCTAssertEqual(mach_port_mod_refs(
+      mach_task_self_, receiveName, MACH_PORT_RIGHT_RECEIVE, -1), KERN_SUCCESS)
+    receiveOwned = false
+
+    let cancellation = try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(cancellation.notification, .sendOnce)
+    XCTAssertThrowsError(try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 150))
+  }
+
+  func testCancelledNoSendersNotificationDoesNotFire() throws {
+    let service = try HostPort.receive()
+    let notifications = try HostPort.receive()
+    do {
+      let send = try service.makeSend()
+      try HostMachTransport.requestNotification(
+        .noSenders(makeSendCount: 0), for: service, notifyOn: notifications)
+      try HostMachTransport.cancelNoSendersNotification(for: service)
+      XCTAssertEqual(send.kind, .send)
+    }
+
+    let cancellation = try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(cancellation.notification, .sendOnce)
+    XCTAssertThrowsError(try HostMachTransport.receiveSimple(
+      on: notifications, maximumPayloadBytes: 16, timeoutMilliseconds: 150))
+  }
+
+  func testUnusedSendOnceReplyRaisesMachSendOnceNotification() throws {
+    let server = try HostPort.receive()
+    let serverSend = try server.makeSend()
+    let clientReply = try HostPort.receive()
+    let request: [UInt8] = [1, 2, 3, 4]
+    try request.withUnsafeBytes {
+      try HostMachTransport.sendSimple(payload: $0, id: 81, to: serverSend, replyOn: clientReply)
+    }
+    let incoming = try HostMachTransport.receiveSimple(
+      on: server, maximumPayloadBytes: 8, timeoutMilliseconds: 1_000)
+    let reply = try XCTUnwrap(incoming.reply)
+
+    reply.cancel()
+
+    let message = try HostMachTransport.receiveSimple(
+      on: clientReply, maximumPayloadBytes: 8, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(message.notification, .sendOnce)
+    XCTAssertTrue(message.payload.isEmpty)
+  }
+
+  func testNotificationRequestsValidateRightKinds() throws {
+    let receive = try HostPort.receive()
+    let send = try receive.makeSend()
+    XCTAssertThrowsError(try HostMachTransport.requestNotification(
+      .noSenders(makeSendCount: 0), for: send, notifyOn: receive))
+    XCTAssertThrowsError(try HostMachTransport.requestNotification(
+      .deadName, for: receive, notifyOn: receive))
+    XCTAssertThrowsError(try HostMachTransport.requestNotification(
+      .deadName, for: send, notifyOn: send))
+  }
+
   func testPortSetReceivesThroughMember() throws {
     let receive = try HostPort.receive()
     let send = try receive.makeSend()

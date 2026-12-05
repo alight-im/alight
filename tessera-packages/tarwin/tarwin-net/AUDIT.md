@@ -569,8 +569,16 @@ memory: `TcpConnectionObjectTable` formats one aligned object slot per
 place, moves it back out on removal and destroys live occupants at table
 teardown. The hosted `ConnectionTable` now only allocates that object
 storage and the flow-index words; the per-connection class box and slot
-array are gone. Connection slab bytes remain per-connection hosted
-allocations until the uniform table-slot layout lands.
+array are gone. NET-116 puts the connection slabs in the same owner
+memory: each slot has a uniform word-and-byte slab laid out by
+`TcpConnectionLayout`, active and passive table creation use the slab of
+the exact slot the next insertion will take, and creation needing more
+than the slot layout is refused before table state changes. The hosted
+table allocates object, slab and flow-index storage once at capacity, and
+NetPump's joined subflows and listener promotions and NetWorker's active
+opens create on those slots, so those paths no longer allocate a slab per
+connection. Direct hosted insertion over equivalent external owner memory
+remains as a test and transitional composition bridge.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

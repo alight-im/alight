@@ -22,6 +22,55 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, and served-mirror validation through the device's HTTP range transport; packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive and kernel authentication through the tool processes, with repeated archive composition and envelope attachment byte-identical and refusals on standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 17489–17542
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation evidence landed after the previous audit fold without
+changing the release-blocked status.
+
+- Platform and boot: heap establishment now requires both the exact-once
+  boot-seed handout and admitted measured-boot evidence. The aarch64
+  syscall-entry probe executes EL0 code through the production vector entry
+  and proves exact frame restoration plus the four full-width x0–x3 result
+  contract; x64 VT-d queued invalidation is encoded and exercised by a live
+  COM1 retargeting probe; aarch64 processor evidence decodes FEAT_S1POE;
+  and the rv64 processor-admission probe reduces real OpenSBI/QEMU device
+  tree, SBI and `vlenb` evidence through the production decoder.
+- Execution, memory and security: LibTessera canonically produces the
+  defined System events and rejects event byte strings that cannot be one
+  whole aligned wire-format message. Work-interval boosts are applied to
+  resident processor state without switching a remote processor. Memory
+  reclamation separates compression-cold from coldest recompression/swap
+  eligibility, and volatile purge is joined to backing-transfer epochs.
+  The complete loader core compiles allocation-free on all three kernel
+  targets; late TLS proves thread-list, ordering and copy scratch disjoint
+  before writing. Lifecycle standing and footprint work drains fairly in
+  FIFO order. `KernelSecurityBoot` composes boot-state,
+  randomization, hardening, speculation and keyring admission as one
+  all-or-nothing transition.
+- Devices, storage and GPU: PS/2 resume resets Elantech before
+  redetection. TRFS adapts fixed-sector media to byte-range volumes and
+  mounts removable FAT/exFAT servers over hosted block images. USB4
+  power-down sleep tears down tunnels and rebuilds the fabric at resume.
+  Machine inventory publishes exact IOMMU translation programming
+  identities and kernel-owned translation-unit windows. KMetal queue
+  timeline waits and signals are ordered around deferred serial-frame
+  publication with fixed bounded operation storage.
+- Hypervisor and reference VMM: `SVMGuestCpu` implements the AMD VMRUN
+  loop over the real VMCB page, including event injection and redelivery,
+  interrupt windows, CPUID/APIC/MSR answers, control-register policy,
+  MMIO and port-I/O exits, hypercalls, halt semantics, entry-failure
+  quarantine and extended-register snapshots. Virtio entropy retains a
+  waiting descriptor chain inside the device without publishing partial
+  ownership, retries it before younger work and cancels it only at reset.
+- Diagnostics and suites: the remote debug stub implements the bounded
+  all-stop `vCont` subset (`c` and single-processor `s`) instead of an
+  approximated independent-CPU model. The platform gate uses the canonical
+  case-sensitive power-probe `Tests` paths and no longer carries a dangling
+  block-QoS embedded-check path; the rv64 processor-admission probe is
+  wired into the same gate. These are development gates, not acceptance
+  evidence.
+
 ### I/O evidence and open gates
 
 The [device package](../tarwin-device/README.md)

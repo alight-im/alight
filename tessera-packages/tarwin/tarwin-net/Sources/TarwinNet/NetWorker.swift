@@ -1616,11 +1616,13 @@ public final class NetWorker {
     stampedPath.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
     let negotiatedReceiveBytes = configuredStreamReceiveBytes(koid, fallback: receiveBytes)
     guard
-      var connection = TcpConnection(
+      var connection = pump.table.makeConnection(
         path: stampedPath, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
         receiveBytes: negotiatedReceiveBytes,
         retries: retries, multipathKey: key)
-    else { return .failure(.invalidTuple) }
+    else {
+      return .failure(pump.connectionCount >= pump.table.capacity ? .tableFull : .invalidTuple)
+    }
     connection.delayedAcknowledgementDelay = pump.delayedAcknowledgementDelay
     if let bytes = configuredStreamSendBytes(koid) {
       guard connection.setSendBufferLimit(bytes) else { return .failure(.invalidTuple) }

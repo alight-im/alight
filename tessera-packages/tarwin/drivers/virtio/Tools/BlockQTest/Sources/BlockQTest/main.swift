@@ -17,6 +17,57 @@ struct Failure: Error, CustomStringConvertible {
   init(_ text: String) { description = text }
 }
 
+private func waitSpawnedChild(_ pid: pid_t) -> Int32 {
+  var status = Int32()
+  while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+  return status
+}
+
+/// Spawn a child with exactly the descriptors QEMU was handed by the test.
+/// Foundation.Process closes all non-standard descriptors on Darwin, which
+/// makes it unable to launch the tap-fd Ethernet backend. The private
+/// frame-passing descriptors are explicitly retained under CLOEXEC_DEFAULT;
+/// the test's pipe ends and every unrelated host descriptor are not.
+private func spawnQemuChild(
+  executable: String, arguments: [String], inheritedFds: [Int32],
+  inputFd: Int32?, outputFd: Int32?
+) throws -> pid_t {
+  var actions: posix_spawn_file_actions_t?
+  var attributes: posix_spawnattr_t?
+  guard posix_spawn_file_actions_init(&actions) == 0, posix_spawnattr_init(&attributes) == 0
+  else { throw Failure("Could not prepare QEMU spawn state") }
+  defer {
+    posix_spawn_file_actions_destroy(&actions)
+    posix_spawnattr_destroy(&attributes)
+  }
+  guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0
+  else { throw Failure("Could not isolate QEMU descriptors") }
+  func action(_ result: Int32, _ text: String) throws {
+    guard result == 0 else { throw Failure("Could not prepare QEMU \(text): \(result)") }
+  }
+  for fd in inheritedFds {
+    try action(posix_spawn_file_actions_addinherit_np(&actions, fd), "inherited descriptor")
+  }
+  try action(
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0), "null input")
+  try action(
+    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0), "null output")
+  if let inputFd { try action(posix_spawn_file_actions_adddup2(&actions, inputFd, 0), "input pipe") }
+  if let outputFd { try action(posix_spawn_file_actions_adddup2(&actions, outputFd, 1), "output pipe") }
+  let words = [executable] + arguments
+  let environment = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+  var argv = words.map { strdup($0) } + [nil]
+  var env = environment.map { strdup($0) } + [nil]
+  defer {
+    for word in argv where word != nil { free(word) }
+    for word in env where word != nil { free(word) }
+  }
+  var pid = pid_t()
+  let result = posix_spawn(&pid, executable, &actions, &attributes, &argv, &env)
+  guard result == 0 else { throw Failure("Could not spawn QEMU: \(result)") }
+  return pid
+}
+
 private struct DeviceTreeBlob: ByteSource {
   let bytes: [UInt8]
   func byteCount() -> UInt64 { UInt64(bytes.count) }
@@ -26,11 +77,16 @@ private struct DeviceTreeBlob: ByteSource {
 enum TestDisk { case virtio, nvme, ufs, usb }
 final class QTest {
   private let process = Process(), input = Pipe(), output = Pipe()
+  private var spawnedPid: pid_t?
   private var buffered = Data()
   private(set) var pciInterrupts: Set<UInt32> = []
   private(set) var pciNodes: [RegistryNode] = []
   private(set) var mmio: [DeviceRange] = []
   private(set) var error: Error?
+  /// A host-side device backend pump. QTest itself is synchronous, while a
+  /// software network backend still has to move frames whenever the test is
+  /// waiting on the model; every QTest round trip gives it another slice.
+  var ioPump: (() -> Void)?
 
   init(coldVirt binary: String, disk: URL, fwDma: Bool, platformRng: Bool,
        highMMIO: Bool = false, trace: URL? = nil) throws {
@@ -58,8 +114,12 @@ final class QTest {
     binary: String, machine: Machine, disk: URL, translated: Bool, neighbors: Bool,
     extraDevices: [String] = [], tcpFixture: Bool = false, listenerSocket: String? = nil,
     storage: TestDisk = .virtio, unmap: Bool = false, qcow2: Bool = false,
-    blockQueueCount: UInt16 = 1
+    blockQueueCount: UInt16 = 1, networkTapFdSets: [[Int32]]? = nil
   ) throws {
+    if let networkTapFdSets {
+      guard networkTapFdSets.count == 2, networkTapFdSets.allSatisfy({ !$0.isEmpty })
+      else { throw Failure("Software network backend needs two fd sets") }
+    }
     process.executableURL = URL(fileURLWithPath: binary)
     process.arguments = [
       "-machine", machine == .x64 ? "q35" : "virt", "-accel", "qtest", "-m", "64M",
@@ -94,14 +154,25 @@ final class QTest {
     for i in 0..<(neighbors ? 1 : 2) {
       let device =
         machine == .x64 ? "virtio-net-pci,disable-legacy=on,addr=0\(5+i).0" : "virtio-net-device"
-      process.arguments! += [
-        "-netdev",
-        neighbors
+      let backend: String
+      var options = ""
+      if let networkTapFdSets {
+        backend = "tap,id=nic\(i),fds="
+          + networkTapFdSets[i].map(String.init).joined(separator: ":")
+        if i == 0 && networkTapFdSets[i].count > 1 {
+          options = machine == .x64 ? ",mq=on,vectors=\(networkTapFdSets[i].count * 2 + 2)" : ",mq=on"
+        }
+      } else {
+        backend =
+          neighbors
           ? "user,id=nic0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,ipv6-net=fd00:23::/64,ipv6-host=fd00:23::2"
             + (tcpFixture ? ",guestfwd=tcp:10.0.2.100:4242-chardev:tcpfixture" : "")
             + (listenerSocket.map { ",hostfwd=unix:\($0)-10.0.2.15:4242" } ?? "")
-          : "hubport,id=nic\(i),hubid=1",
-        "-device", device + ",netdev=nic\(i),iommu_platform=on,host_mtu=1500,mac=52:54:00:00:00:0\(i+1)",
+          : "hubport,id=nic\(i),hubid=1"
+      }
+      process.arguments! += [
+        "-netdev", backend,
+        "-device", device + ",netdev=nic\(i),iommu_platform=on,host_mtu=1500,mac=52:54:00:00:00:0\(i+1)" + options,
       ]
     }
     if machine != .x64 { process.arguments! += ["-global", "virtio-mmio.force-legacy=off"] }
@@ -116,18 +187,35 @@ final class QTest {
       var args = process.arguments!
       args[1] += ",dumpdtb=" + tree.path
       dump.arguments = args
-      dump.standardInput = FileHandle.nullDevice
-      dump.standardOutput = FileHandle.nullDevice
-      try dump.run()
-      dump.waitUntilExit()
-      guard dump.terminationStatus == 0,
+      let status: Int32
+      if let networkTapFdSets {
+        let pid = try spawnQemuChild(
+          executable: process.executableURL!.path, arguments: args,
+          inheritedFds: networkTapFdSets.flatMap { $0 }, inputFd: nil, outputFd: nil)
+        status = waitSpawnedChild(pid)
+      } else {
+        dump.standardInput = FileHandle.nullDevice
+        dump.standardOutput = FileHandle.nullDevice
+        try dump.run()
+        dump.waitUntilExit()
+        status = Int32(dump.terminationStatus)
+      }
+      guard status == 0,
         let devices = firmwareVirtioMmio(DeviceTreeBlob(bytes: Array(try Data(contentsOf: tree))))
       else { throw Failure("Invalid firmware device tree") }
       mmio = devices.map(\.registers).sorted { $0.base < $1.base }
     }
     process.standardInput = input
     process.standardOutput = output
-    try process.run()
+    if let networkTapFdSets {
+      spawnedPid = try spawnQemuChild(
+        executable: binary, arguments: process.arguments!,
+        inheritedFds: networkTapFdSets.flatMap { $0 },
+        inputFd: input.fileHandleForReading.fileDescriptor,
+        outputFd: output.fileHandleForWriting.fileDescriptor)
+    } else {
+      try process.run()
+    }
     if machine == .x64 {
       do { pciNodes = try enumerateQ35(self) } catch {
         close()
@@ -143,6 +231,12 @@ final class QTest {
     return bdf
   }
   func close() {
+    if let pid = spawnedPid {
+      kill(pid, SIGTERM)
+      _ = waitSpawnedChild(pid)
+      spawnedPid = nil
+      return
+    }
     if process.isRunning { process.terminate() }
     process.waitUntilExit()
   }
@@ -167,6 +261,7 @@ final class QTest {
         }
         throw Failure("QTest rejected \(command): \(line)")
       }
+      ioPump?()
       var descriptor = pollfd(
         fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
       guard poll(&descriptor, 1, 5000) > 0 else { throw Failure("QTest timed out: \(command)") }
@@ -714,6 +809,7 @@ func run() throws {
   let listen = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--tcp-listen"
   let intx = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--intx"
   let blockMQ = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--block-mq"
+  let netTap = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--net-tap"
   let nvmeMQ = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--nvme-mq"
   let nvme = CommandLine.arguments.count == 3 && ["--nvme", "--nvme-vtd", "--nvme-discard"].contains(CommandLine.arguments[2])
   let coldPCI = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--cold-virt-pci"
@@ -727,7 +823,7 @@ func run() throws {
     CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd"].contains(CommandLine.arguments[2])
   guard
     CommandLine.arguments.count == 2 || translated || neighbors || streams || tcp || listen || intx
-      || blockMQ || nvmeMQ || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
+      || blockMQ || netTap || nvmeMQ || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
     let machine = Machine(
       rawValue: URL(fileURLWithPath: CommandLine.arguments[1]).lastPathComponent)
   else {
@@ -843,6 +939,19 @@ func run() throws {
     try testByteStreams(binary: CommandLine.arguments[1], disk: disk, machine: machine)
     return
   }
+  if netTap {
+    let bridge = try NetSocketBridge(pairs: 1)
+    let q = try QTest(
+      binary: CommandLine.arguments[1], machine: machine, disk: disk, translated: false,
+      neighbors: false, networkTapFdSets: bridge.qemuFdSets)
+    bridge.closeQemuEnds()
+    q.ioPump = { bridge.pump() }
+    do {
+      defer { q.close() }
+      try testNetwork(q, machine)
+    }
+    return
+  }
   if blockMQ {
     let q = try QTest(
       binary: CommandLine.arguments[1], machine: machine, disk: disk, translated: false,
@@ -922,6 +1031,8 @@ do {
       ? "PASS: q35 UFS translated command pages and directional scatter DMA; nine page drains, read remap, both backing files verified"
       : CommandLine.arguments.last == "--ufs"
         ? "PASS: q35 UFS discovered LUs 1 and 2, stopped on invalid selection, verified LU 2 scatter write/FUA/flush/read and unchanged LU 1"
+        : CommandLine.arguments.last == "--net-tap"
+        ? "PASS: virtio-net frame exchange through private fd-backed Ethernet queues and both used rings"
         : CommandLine.arguments.last == "--nvme-mq"
           ? "PASS: two NVMe I/O queue pairs carried concurrent ring-pair write/read traffic, queue-zero flush and exact backing bytes"
         : CommandLine.arguments.last == "--nvme-discard"

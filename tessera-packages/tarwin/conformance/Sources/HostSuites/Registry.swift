@@ -1655,6 +1655,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "TarwinPowerNetWakeTests", relatedCases: ["power.wake", "net.filters"],
     additionalSuites: ["network"]),
   HostSuiteEntry(
+    "power.kernel-net-wake", suite: "power", package: "tarwin-power/kernel-net-wake",
+    filter: "TarwinPowerKernelNetWakeTests", relatedCases: ["power.wake", "net.filters"],
+    additionalSuites: ["network"]),
+  HostSuiteEntry(
     "probes.build", suite: "probes", package: "tarwin-probe/compiler",
     filter: "ProbeBuildTests", relatedCases: probeCases),
   HostSuiteEntry(

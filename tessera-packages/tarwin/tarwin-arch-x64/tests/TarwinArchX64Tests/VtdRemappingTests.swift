@@ -57,6 +57,13 @@ import Testing
     == persistent | X64VtdGlobalControl.interruptRemappingEnable)
 }
 
+@Test func vtdTablePointerInvalidationPolicyUsesCapabilityEvidence() {
+  let enhanced = X64VtdCapability.enhancedSetInterruptRemappingTablePointer
+  #expect(x64VtdInterruptEntryInvalidationRequiredAfterTablePointer(capability: 0))
+  #expect(!x64VtdInterruptEntryInvalidationRequiredAfterTablePointer(capability: enhanced))
+  #expect(x64VtdInterruptEntryInvalidationRequiredAfterTablePointer(capability: enhanced - 1))
+}
+
 @Test func vtdQueuedInvalidationPointerAndIndicesUseArchitecturalByteOffsets() {
   #expect(x64VtdQueuedInvalidationSupported(
     extendedCapabilities: X64VtdExtendedCapability.queuedInvalidation))
