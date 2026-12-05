@@ -382,6 +382,40 @@ process-private bytes; platform publication ordering and redacted emission
 remain the driver service's composition obligations. Tests:
 `KMetalLogTests`; scale evidence: `KMetalLogScaleBenchmarkTests`.
 
+## User-mode queue rings
+
+`KMetalUserRing` is the section 22.8 rules 3 to 7 transport every family
+backend's user-mode queue is a pair of: one single-producer/single-consumer
+fixed-slot ring endpoint in charged memory shared with exactly one peer.
+The layout is the section's own — the monotonic producer position at byte 0,
+the consumer position cache-line separated at byte 64, fixed-size slots from
+byte 128 — over the negotiated geometry the driver carries as trusted state
+(capacity a power of two from 64 through 65,536, slots of exactly 64 or 128
+bytes), never parsed from writable ring memory. Publication copies the
+complete slot and then release-publishes the next position; consumption
+acquires the peer position, copies the slot into private memory — the only
+bytes validation may trust — and release-publishes consumption. Positions
+never wrap; a producer position that cannot advance is corruption, never a
+silent wrap. Each endpoint holds private high-water state beside the
+canonical `consumer <= producer`, `producer - consumer <= capacity` window:
+the peer position may batch forward but never regresses, and the endpoint's
+own word must remain exactly its last publication, so a faulty or hostile
+peer rewriting shared control memory is transport corruption rather than a
+ring state. Corruption latches in the endpoint (`isViolated`) because no
+later rewrite can restore the lost ordering evidence; the lane owner
+quarantines the queue and drains its exact outstanding resources, and a
+full valid ring answers `full` — definite non-submission — distinct from
+corruption so legitimate backpressure is never quarantined. The type
+allocates nothing, performs no kernel call and no notification: the
+doorbell write after a submission publication and the interrupt after a
+completion publication are the lane owner's granted doorbell range and
+bound interrupt, outside the ring bytes (rule 6). `initialize` zeroes the
+ring before either endpoint is published so no prior-generation byte
+becomes queue evidence; `opening` refuses memory whose positions are not
+canonically ordered. Caller memory overlapping any control word or slot is
+refused as malformed, so a peer-controlled alias cannot mutate queue
+evidence while it is copied. Tests: `KMetalUserRingTests`.
+
 ## Queue timeline waits and signals
 
 A presentation queue is serial, and Tarwin.md section 22.9 rule 1 lets a
