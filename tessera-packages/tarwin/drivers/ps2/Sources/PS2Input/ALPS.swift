@@ -1,6 +1,6 @@
-// ALPS PS/2 touchpads in protocol versions 1, 2, 3, 4, 5 and 6, in their
-// native absolute modes: the model facts needed to bring one up, and the
-// absolute packets turned into precision-touchpad HID reports.
+// ALPS PS/2 touchpads in protocol versions 1, 2, 3, 4, 5, 6 and 7, in
+// their native absolute modes: the model facts needed to bring one up, and
+// the absolute packets turned into precision-touchpad HID reports.
 
 /// Which form a model's extra front and back buttons use.
 public enum PS2ALPSFrontBackButtons: Equatable, Sendable {
@@ -34,6 +34,10 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
   /// Whether protocol version 3 is the Rushmore generation, whose register
   /// base, bitmap widths and bitmap bit order differ from Pinnacle's.
   public let usesRushmore: Bool
+  /// Whether protocol version 7 is a clickpad. On one, the packet's right
+  /// and middle button bits instead count fingers resting in the button
+  /// areas.
+  public let usesButtonPad: Bool
   /// The number of bits in the semi-multi-touch X and Y bitmaps. They are
   /// meaningful only in protocol versions 3, 4 and 5.
   public let xBitmapBits: Int
@@ -46,7 +50,8 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
     frontBackButtons: PS2ALPSFrontBackButtons = .none,
     hasFourButtons: Bool = false, usesInterleavedPackets: Bool = false,
     xMaximum: Int = 1023, yMaximum: Int = 767,
-    usesRushmore: Bool = false, xBitmapBits: Int = 15, yBitmapBits: Int = 11
+    usesRushmore: Bool = false, xBitmapBits: Int = 15, yBitmapBits: Int = 11,
+    usesButtonPad: Bool = false
   ) {
     self.protocolVersion = protocolVersion
     self.deviceID = deviceID
@@ -62,6 +67,7 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
     self.xMaximum = xMaximum
     self.yMaximum = yMaximum
     self.usesRushmore = usesRushmore
+    self.usesButtonPad = usesButtonPad
     self.xBitmapBits = xBitmapBits
     self.yBitmapBits = yBitmapBits
   }
@@ -74,22 +80,26 @@ public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
 
   /// The number of positions the packet form can carry. Versions 3, 4
   /// and 5 are semi-multi-touch: one exact position plus one corner of the
-  /// contact bitmap. Earlier and version-6 forms carry one exact position.
+  /// contact bitmap. Version 7 carries two positions whose contact slots
+  /// the driver tracks. Earlier and version-6 forms carry one position.
   var contactCount: Int {
-    protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 2 : 1
+    protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5
+      || protocolVersion == 7 ? 2 : 1
   }
 
   /// The number of contacts the firmware counts. Semi-multi-touch bitmaps
   /// can name four contacts even though only two positions are derivable
   /// from them.
   var firmwareContactCount: Int {
-    protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 4 : 1
+    if protocolVersion == 7 { return 8 }
+    return protocolVersion == 3 || protocolVersion == 4 || protocolVersion == 5 ? 4 : 1
   }
 
   /// The HID report's generic buttons are left, right and middle, then
   /// forward and back. A four-direction model has left and right followed
   /// by its four direction buttons and no middle.
   var buttonCount: Int {
+    if protocolVersion == 7 { return usesButtonPad ? 1 : 3 }
     if protocolVersion == 4 || protocolVersion == 6 { return 2 }
     if hasFourButtons { return 6 }
     if frontBackButtons != .none { return 5 }
@@ -216,6 +226,8 @@ struct PS2ALPSDecoder {
   private var version3PadButtons: UInt8 = 0
   private var version3StickButtons: UInt8 = 0
   private var version3StickButtonsInStickPackets = false
+  private var version7PadButtons: UInt8 = 0
+  private var version7StickButtons: UInt8 = 0
   private var reportedContactCount = 0
   private var wheelDelta = 0
   private var previousFinger = false
@@ -251,6 +263,8 @@ struct PS2ALPSDecoder {
     buttonState = 0
     version3PadButtons = 0
     version3StickButtons = 0
+    version7PadButtons = 0
+    version7StickButtons = 0
     previousFinger = false
     multiPacket = nil
     secondTouch = -1
@@ -693,6 +707,151 @@ struct PS2ALPSDecoder {
     return .report(report())
   }
 
+  /// Assigns version 7's positions to the two contact slots by the same
+  /// nearest-position matching the input consumer uses: a continuing
+  /// contact keeps its identity even when the firmware exchanges the
+  /// positions' order, while a position with no continuity takes the first
+  /// unused slot. Only two positions ever arrive in one packet, so the
+  /// balanced two-assignment comparison is exact rather than a heuristic.
+  private mutating func assignV7Contacts(_ positions: [(x: Int, y: Int)]) {
+    func distance(_ position: (x: Int, y: Int), slot: Int) -> Int {
+      let dx = contacts[slot].x - position.x
+      let dy = contacts[slot].y - position.y
+      return dx * dx + dy * dy
+    }
+
+    var slots = [Int?](repeating: nil, count: positions.count)
+    let active = contacts.indices.filter { contacts[$0].active }
+    if positions.count == 1 {
+      let position = positions[0]
+      slots[0] = active.min(by: { distance(position, slot: $0) < distance(position, slot: $1) })
+        ?? contacts.indices.first { !contacts[$0].active }
+    } else if positions.count == 2 {
+      if active.isEmpty {
+        slots[0] = 0
+        slots[1] = 1
+      } else if active.count == 1, let slot = active.first {
+        let zero = distance(positions[0], slot: slot)
+        let one = distance(positions[1], slot: slot)
+        let matched = zero <= one ? 0 : 1
+        slots[matched] = slot
+        slots[1 - matched] = contacts.indices.first { $0 != slot }
+      } else if active.count >= 2 {
+        let first = active[0]
+        let second = active[1]
+        let direct = distance(positions[0], slot: first) + distance(positions[1], slot: second)
+        let swapped = distance(positions[1], slot: first) + distance(positions[0], slot: second)
+        if direct <= swapped {
+          slots[0] = first
+          slots[1] = second
+        } else {
+          slots[0] = second
+          slots[1] = first
+        }
+      }
+    }
+
+    let previous = contacts
+    for index in contacts.indices {
+      contacts[index].active = false
+      contacts[index].confident = false
+      contacts[index].pressure = 0
+    }
+    for (positionIndex, slot) in slots.enumerated() {
+      guard let slot, contacts.indices.contains(slot) else { continue }
+      let position = positions[positionIndex]
+      contacts[slot] = PS2ALPSContact(
+        active: true, confident: true,
+        x: clampedX(position.x), y: clampedY(position.y), pressure: 0)
+    }
+    for index in contacts.indices where !contacts[index].active {
+      contacts[index].x = previous[index].x
+      contacts[index].y = previous[index].y
+    }
+  }
+
+  /// Turns one whole version 7 packet into the next contact state. The
+  /// form carries no pressure and no contact identities: positions are
+  /// tracked by proximity across packets. NEW packets only mark a
+  /// discontinuity and carry inaccurate count and second-contact data, so
+  /// they are ignored; unknown packets are noise. Trackstick movement is
+  /// not served as a touch, while its buttons are merged until the stick
+  /// is published as a device of its own.
+  private mutating func processV7(_ bytes: [UInt8]) -> PS2DecoderEvent? {
+    if bytes[0] == 0x48, bytes[4] & 0x47 == 0x06 {
+      guard info.hasDualPoint else { return nil }
+      let stick = bytes[1] & 0x07
+      guard stick != version7StickButtons else { return nil }
+      version7StickButtons = stick
+      buttonState = version7PadButtons | version7StickButtons
+      wheelDelta = 0
+      return .report(report())
+    }
+
+    let two = bytes[4] & 0x40 != 0
+    let multi = bytes[4] & 0x01 != 0
+    if !two, !multi {
+      if bytes[0] & 0x10 != 0, bytes[4] & 0x43 == 0 { return nil }
+      guard bytes[1] == 0, bytes[4] == 0 else { return nil }
+    }
+
+    var positions: [(x: Int, y: Int)] = []
+    var fingers = 0
+    if two || multi {
+      var x0 = Int(bytes[2] & 0x80) << 4
+        | Int(bytes[2] & 0x3f) << 5
+        | Int(bytes[3] & 0x30) >> 1
+        | Int(bytes[3] & 0x07)
+      var y0 = Int(bytes[1]) << 3 | Int(bytes[0] & 0x07)
+      var x1 = Int(bytes[3] & 0x80) << 4
+        | Int(bytes[4] & 0x80) << 3
+        | Int(bytes[4] & 0x3f) << 4
+      var y1 = Int(bytes[5] & 0x80) << 3
+        | Int(bytes[5] & 0x3f) << 4
+
+      if two {
+        x1 &= ~0x000f
+        y1 |= 0x000f
+        // A maximum-value second position is the firmware's false-positive
+        // marker, not a contact at the pad's corner.
+        if x1 == 0xff0, y1 == 0x7ff { x1 = 0 }
+      } else {
+        x1 &= ~0x003f
+        y1 &= ~0x0020
+        y1 |= Int(bytes[4] & 0x02) << 4
+        y1 |= 0x001f
+      }
+      x0 = clampedX(x0)
+      y0 = clampedY(0x7ff - y0)
+      x1 = clampedX(x1)
+      y1 = clampedY(0x7ff - y1)
+      if x0 != 0 || y0 != 0 { positions.append((x0, y0)) }
+      if x1 != 0 || y1 != 0 { positions.append((x1, y1)) }
+
+      if two {
+        fingers = positions.count
+      } else {
+        fingers = 3 + Int(bytes[5] & 0x03)
+      }
+    }
+
+    var pad: UInt8 = bytes[0] & 0x80 != 0 ? 1 : 0
+    if info.usesButtonPad {
+      if bytes[0] & 0x20 != 0 { fingers += 1 }
+      if bytes[0] & 0x10 != 0 { fingers += 1 }
+    } else {
+      if bytes[0] & 0x20 != 0 { pad |= 2 }
+      if bytes[0] & 0x10 != 0 { pad |= 4 }
+    }
+    version7PadButtons = pad
+    buttonState = version7PadButtons | version7StickButtons
+
+    assignV7Contacts(positions)
+    reportedContactCount = fingers
+    wheelDelta = 0
+    return .report(report())
+  }
+
   /// Turns one whole version 6 absolute packet into the next contact
   /// state. Its X and Y fields are not in the version 2 bytes, it has no
   /// middle button, and a pressure byte of 127 names a trackstick packet.
@@ -737,6 +896,7 @@ struct PS2ALPSDecoder {
     if info.protocolVersion == 3 || info.protocolVersion == 5 { return processV3(bytes) }
     if info.protocolVersion == 4 { return processV4(bytes) }
     if info.protocolVersion == 6 { return processV6(bytes) }
+    if info.protocolVersion == 7 { return processV7(bytes) }
     let versionOne = info.protocolVersion == 1
     var x: Int
     var y: Int
@@ -848,7 +1008,8 @@ struct PS2ALPSDecoder {
 
     // Bytes after the first of a version 5-or-earlier absolute packet
     // have their top bit clear. A set bit is the start of another packet,
-    // not a valid continuation. Version 6 does not have that framing rule.
+    // not a valid continuation. Versions 6 and 7 do not have that framing
+    // rule.
     if info.protocolVersion < 5, byte & 0x80 != 0 {
       packet.removeAll(keepingCapacity: true)
       if byte & 0xc8 == 0x08 {
@@ -857,6 +1018,19 @@ struct PS2ALPSDecoder {
         packet.append(byte)
       }
       return nil
+    }
+
+    // Version 7 frames have fixed one and zero bits in their middle and
+    // last bytes. A byte violating them is not a continuation; dropping
+    // the partial packet keeps a damaged stream from becoming positions.
+    if info.protocolVersion == 7 {
+      let invalid = (packet.count == 3 && packet[2] & 0x40 == 0)
+        || (packet.count == 4 && packet[3] & 0x48 != 0x48)
+        || (packet.count == 6 && packet[5] & 0x40 != 0)
+      if invalid {
+        packet.removeAll(keepingCapacity: true)
+        return nil
+      }
     }
 
     guard packet.count == info.packetBytes else { return nil }

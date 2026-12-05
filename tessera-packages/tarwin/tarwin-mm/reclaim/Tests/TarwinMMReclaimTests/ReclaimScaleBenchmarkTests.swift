@@ -787,6 +787,87 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 6)
   }
 
+  /// Measure one full indexed best-fit evacuation quantum as the pool's shard
+  /// geometry grows. Setup fills enough compressed memory to place 32 movable
+  /// occupants in shard zero; the timed pass moves exactly those 32. Byte
+  /// movement is constant across the two geometries, so any scaling signal is
+  /// target selection rather than compressed population or copy size.
+  private func measureIndexedBestFitEvacuation(shards: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var storage = [UInt8](repeating: 0, count: shards * 4096)
+      var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecords = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positions = [Int](repeating: 0, count: shards)
+      var targetHeads = [Int](repeating: -1, count: 4097)
+      var elapsed: UInt64?
+      var moved: UInt32 = 0
+      storage.withUnsafeMutableBufferPointer { storageBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+            positions.withUnsafeMutableBufferPointer { positionBuffer in
+              targetHeads.withUnsafeMutableBufferPointer { targetHeadBuffer in
+                guard
+                  var segment = CompressedSegment(
+                    identity: 9950 + UInt64(shards), storage: storageBuffer,
+                    slots: slotBuffer, shards: shardBuffer,
+                    shardPositions: positionBuffer, targetHeads: targetHeadBuffer)
+                else {
+                  XCTFail("indexed evacuation pool refused fixed storage")
+                  return
+                }
+                var table = ReclaimTestTable()
+                let frame = compressibleFrame(UInt8(0x30 + UInt8(shards & 0xf)))
+                let population = max(96, shards * 3)
+                var references: [CompressedPage] = []
+                for _ in 0..<population {
+                  guard let stored = segment.store(frame, tagged: false, table: &table)
+                  else {
+                    XCTFail("indexed evacuation pool capacity is too small")
+                    return
+                  }
+                  references.append(stored)
+                }
+
+                var victimOccupants = references.filter { segment.storageShard(of: $0) == 0 }.count
+                for reference in references where victimOccupants < 32 {
+                  guard segment.storageShard(of: reference) != 0 else { continue }
+                  if segment.moveCompressedBlock(reference, toShard: 0) {
+                    victimOccupants += 1
+                  }
+                }
+                guard victimOccupants == 32, segment.hasEvacuationTargetIndex() else {
+                  XCTFail("indexed evacuation setup did not produce a full victim quantum")
+                  return
+                }
+
+                let start = Self.nanoseconds()
+                let report = executeBestFitCompactionPass(
+                  segment: &segment, victim: 0, blocks: compactorPassBudget())
+                elapsed = Self.nanoseconds() - start
+                moved = report.moved
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, moved == compactorPassBudget() else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testIndexedBestFitEvacuationCostDoesNotGrowWithShardCount() {
+    _ = measureIndexedBestFitEvacuation(shards: 8)
+    let small = measureIndexedBestFitEvacuation(shards: 8)
+    let large = measureIndexedBestFitEvacuation(shards: 64)
+    print(
+      "indexed best-fit evacuation of one quantum: \(small) ns in 8 shards, "
+        + "\(large) ns in 64")
+    XCTAssertLessThan(large, small * 4)
+  }
+
   /// Measure victim selection through the occupied-shard heap as compressed
   /// population grows. Setup creates one fragmented victim outside the timed
   /// region; selection itself must cost the heap root, never live-block

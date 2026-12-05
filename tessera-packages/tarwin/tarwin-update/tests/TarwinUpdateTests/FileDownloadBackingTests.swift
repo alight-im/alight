@@ -21,12 +21,12 @@ private final class FileKernelGate: NativeGate {
 
   private(set) var reads: [(offset: Int, count: Int)] = []
   private(set) var writes: [(offset: Int, count: Int)] = []
-  private(set) var syncs: [UInt64] = []
+  var syncs: [UInt64] = []
   private(set) var closedHandles: [UInt64] = []
   private(set) var opens: [(node: UInt64, mode: UInt64)] = []
-  private(set) var resizes: [UInt64] = []
-  private(set) var locks: [(offset: UInt64, length: UInt64, mode: UInt64)] = []
-  private(set) var unlocks: [(offset: UInt64, length: UInt64)] = []
+  var resizes: [UInt64] = []
+  var locks: [(offset: UInt64, length: UInt64, mode: UInt64)] = []
+  var unlocks: [(offset: UInt64, length: UInt64)] = []
   var resizeError = false
 
   init(bytes: Int) { self.bytes = [UInt8](repeating: 0, count: bytes) }

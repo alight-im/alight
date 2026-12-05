@@ -263,45 +263,27 @@ public func pickCompactionTarget(
 /// same fixed inline cursor discipline as a refused move; smaller candidates
 /// later in the victim list are still considered because compressed block
 /// sizes differ.
+///
+/// The movement mechanism is the compressed segment's own shard evacuation
+/// primitive. When the caller provisioned exact free-byte target buckets that
+/// primitive chooses every target in fixed architecture-domain time; the
+/// reclaim executor deliberately does not duplicate the bucket index with a
+/// shard scan of its own. Pools built without that optional metadata use the
+/// segment's fixed-geometry compatibility scan with the same visible report.
 public func executeBestFitCompactionPass(
   segment: inout CompressedSegment,
   victim: Int,
   blocks: UInt32
 ) -> CompactionPassReport {
   var report = CompactionPassReport()
-  var attemptedRefs = InlineArray<32, CompressedPage?>(repeating: nil)
-  let limit = blocks < compactionExecutionLimit() ? blocks : compactionExecutionLimit()
-
-  while report.attempted < limit {
-    guard let candidate = uncompactedVictimCandidate(
-      segment: segment, victim: victim,
-      wasAttempted: { occupant in
-        for index in 0..<Int(report.attempted) where attemptedRefs[index] == occupant {
-          return true
-        }
-        return false
-      }
-    ) else {
-      report.exhaustedVictim = true
-      break
-    }
-
-    attemptedRefs[Int(report.attempted)] = candidate
-    report.attempted += 1
-    guard let target = pickCompactionTarget(
-      segment: segment, victim: victim, blockBytes: candidate.storedBytes)
-    else {
-      report.failed += 1
-      report.targetExhausted = true
-      continue
-    }
-    if segment.moveCompressedBlock(candidate, toShard: target) {
-      report.moved += 1
-      report.bytesMoved += candidate.storedBytes
-    } else {
-      report.failed += 1
-    }
-  }
+  guard blocks != 0 else { return report }
+  let evacuation = segment.evacuateShard(victim: victim, blocks: blocks)
+  report.attempted = evacuation.attempted
+  report.moved = evacuation.moved
+  report.failed = evacuation.failed
+  report.bytesMoved = evacuation.bytesMoved
+  report.exhaustedVictim = evacuation.exhaustedVictim
+  report.targetExhausted = evacuation.targetExhausted
   return report
 }
 

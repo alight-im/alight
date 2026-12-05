@@ -189,6 +189,7 @@ private func makeNoiseFrame(noiseBytes: Int, seed: UInt32) -> ReclaimTestBytes {
 
 private func withMultiShardCompressedSegment(
   shardCount: Int, identity: UInt64, victimIndexed: Bool = false,
+  targetIndexed: Bool = false,
   _ body: (inout CompressedSegment) -> Void
 ) {
   var backing = [UInt8](repeating: 0, count: shardCount * 4096)
@@ -196,19 +197,24 @@ private func withMultiShardCompressedSegment(
   var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
   var positions = [Int](repeating: 0, count: shardCount)
   var victimPositions = [Int](repeating: 0, count: shardCount)
+  var targetHeads = [Int](repeating: -1, count: 4097)
   backing.withUnsafeMutableBufferPointer { storage in
     slots.withUnsafeMutableBufferPointer { slotBuffer in
       shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
         positions.withUnsafeMutableBufferPointer { positionBuffer in
           victimPositions.withUnsafeMutableBufferPointer { victimPositionBuffer in
-            let victimMetadata: UnsafeMutableBufferPointer<Int>? =
-              victimIndexed ? victimPositionBuffer : nil
-            guard var segment = CompressedSegment(
-              identity: identity, storage: storage, slots: slotBuffer,
-              shards: shardBuffer, shardPositions: positionBuffer,
-              victimPositions: victimMetadata)
-            else { Issue.record("segment"); return }
-            body(&segment)
+            targetHeads.withUnsafeMutableBufferPointer { targetHeadBuffer in
+              let victimMetadata: UnsafeMutableBufferPointer<Int>? =
+                victimIndexed ? victimPositionBuffer : nil
+              let targetMetadata: UnsafeMutableBufferPointer<Int>? =
+                targetIndexed ? targetHeadBuffer : nil
+              guard var segment = CompressedSegment(
+                identity: identity, storage: storage, slots: slotBuffer,
+                shards: shardBuffer, shardPositions: positionBuffer,
+                victimPositions: victimMetadata, targetHeads: targetMetadata)
+              else { Issue.record("segment"); return }
+              body(&segment)
+            }
           }
         }
       }
@@ -324,6 +330,47 @@ private func storeNoiseBlocks(
     #expect(packed == packedMoves)
     #expect(spilled == victimRefs.count - packedMoves)
     #expect(victimRefs.allSatisfy { segment.references($0) != nil })
+  }
+}
+
+/// Exact free-byte target buckets are the production target-selection path:
+/// one bounded move consults the bucket head rather than walking every shard
+/// of a large compressed pool. The visible movement contract is unchanged.
+@Test func bestFitCompactionPassUsesExactTargetIndexWhenProvisioned() {
+  withMultiShardCompressedSegment(shardCount: 8, identity: 917, targetIndexed: true) { segment in
+    let frame = makeNoiseFrame(noiseBytes: 256, seed: 77)
+    _ = storeNoiseBlocks(segment: &segment, frame: frame, count: 24)
+    guard let victimOccupancyBefore = segment.shardOccupancyCount(0),
+      victimOccupancyBefore != 0
+    else {
+      Issue.record("fixed geometry did not populate shard zero")
+      return
+    }
+    let targetIndexed = segment.hasEvacuationTargetIndex()
+    #expect(targetIndexed)
+
+    let report = executeBestFitCompactionPass(segment: &segment, victim: 0, blocks: 1)
+
+    guard let victimOccupancyAfter = segment.shardOccupancyCount(0) else {
+      Issue.record("victim shard disappeared")
+      return
+    }
+    let targetShardVisits = segment.lastEvacuationTargetShardVisits
+    #expect(report.attempted == 1)
+    #expect(report.moved == 1)
+    #expect(report.failed == 0)
+    #expect(victimOccupancyAfter == victimOccupancyBefore - 1)
+    #expect(targetShardVisits == 1)
+  }
+}
+
+/// A zero quantum is inert even when the victim index itself is malformed:
+/// bounded maintenance must never pay victim validation or selection cost for
+/// work it was not asked to do.
+@Test func bestFitCompactionPassWithZeroBudgetDoesNotInspectVictim() {
+  withMultiShardCompressedSegment(shardCount: 2, identity: 918, targetIndexed: true) { segment in
+    let report = executeBestFitCompactionPass(segment: &segment, victim: 99, blocks: 0)
+    #expect(report == CompactionPassReport())
   }
 }
 

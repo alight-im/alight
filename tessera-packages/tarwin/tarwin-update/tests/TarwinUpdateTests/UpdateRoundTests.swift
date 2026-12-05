@@ -312,7 +312,10 @@ final class RoundWorld {
     device.restartService()
     var sound = ModelTransport(fixture)
     #expect(device.round(&sound) == .finished(.installed(slot: .b, path: .softReboot)))
-    #expect(sound.delivered(.bootSet) == 0 && sound.delivered(.manifest) == 0)
+    // The damage cost the round its revalidation (UP-070), which the
+    // checkpoint carries over the restart: the manifest and its signature
+    // are asked again, but no byte of the verified boot set is.
+    #expect(sound.delivered(.bootSet) == 0 && sound.delivered(.manifest) == trainManifestBytes)
     #expect(sound.delivered(.delta) == fixture.delta.count)
   }
 
