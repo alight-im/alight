@@ -31,8 +31,9 @@ final class NetworkTests: XCTestCase {
   private func device(
     pairs: Int = 2, mergeable: Bool = false,
     guestChecksum: Bool = true, guestTso4: Bool = false,
+    guestTso6: Bool = false, guestEcn: Bool = false,
     hostTso4: Bool = false, hostTso6: Bool = false, hostEcn: Bool = false,
-    guestHeaderLength: Bool = false
+    guestHeaderLength: Bool = false, controlVLAN: Bool = true
   ) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
       mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
@@ -43,11 +44,14 @@ final class NetworkTests: XCTestCase {
       | VirtioNetworkFeature.mtu
       | VirtioNetworkFeature.mac | VirtioNetworkFeature.status
       | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
-      | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
+      | VirtioNetworkFeature.controlReceiveExtra
       | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.multiQueue
       | VirtioNetworkFeature.controlMACAddress
+    if controlVLAN { accepted |= VirtioNetworkFeature.controlVLAN }
     if guestChecksum { accepted |= VirtioNetworkFeature.guestChecksum }
     if guestTso4 { accepted |= VirtioNetworkFeature.guestTso4 }
+    if guestTso6 { accepted |= VirtioNetworkFeature.guestTso6 }
+    if guestEcn { accepted |= VirtioNetworkFeature.guestEcn }
     if hostTso4 { accepted |= VirtioNetworkFeature.hostTso4 }
     if hostTso6 { accepted |= VirtioNetworkFeature.hostTso6 }
     if hostEcn { accepted |= VirtioNetworkFeature.hostEcn }
@@ -122,12 +126,12 @@ final class NetworkTests: XCTestCase {
 
   /// A legal Ethernet/IPv4/TCP large receive packet. Its TCP checksum field has
   /// only the pseudo-header sum, as virtio receive offload defines.
-  private func largeTcpPacket(payloadBytes: Int = 250, segmentSize: UInt16 = 100)
-    -> VirtioNetworkRxPacket
-  {
+  private func largeTcpPacket(
+    payloadBytes: Int = 250, segmentSize: UInt16 = 100, ecn: Bool = false
+  ) -> VirtioNetworkRxPacket {
     var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0x00]
     let total = 20 + 20 + payloadBytes
-    frame += [0x45, 0]
+    frame += [0x45, ecn ? 2 : 0]
     frame += [UInt8(total >> 8), UInt8(truncatingIfNeeded: total)]
     frame += [0x12, 0x34, 0, 0, 64, 6, 0, 0]
     frame += [10, 0, 2, 2, 10, 0, 2, 15]
@@ -163,6 +167,46 @@ final class NetworkTests: XCTestCase {
     frame += [0x50, 0x18, 0x20, 0x00, 0, 0, 0, 0]
     frame += (0..<payloadBytes).map { UInt8(truncatingIfNeeded: $0 * 19 + 7) }
     return frame
+  }
+
+  /// A legal Ethernet/IPv6/TCP large receive packet with one eight-byte
+  /// destination-options header. Its TCP checksum field has only the
+  /// pseudo-header sum, as virtio receive offload defines.
+  private func largeTcp6Packet(
+    payloadBytes: Int = 250, segmentSize: UInt16 = 100, ecn: Bool = false
+  ) -> VirtioNetworkRxPacket {
+    var frame = tcp6Frame(payloadBytes: payloadBytes)
+    // The traffic class low bits sit in the high nibble of the second byte:
+    // ECT(0) is traffic class 2, which is bit pattern 0010 in that nibble.
+    if ecn { frame[15] = (frame[15] & 0x0f) | 0x20 }
+    // Network at 14, fixed header 40, extension header 8: transport at 62,
+    // header bytes through the 20-byte TCP header make 82.
+    var pseudo = UInt64(checksumSum(frame[22..<54]))
+    pseudo += UInt64(6) + UInt64(20 + payloadBytes)
+    while pseudo > 0xffff { pseudo = (pseudo & 0xffff) + (pseudo >> 16) }
+    putNetwork16(&frame, 62 + 16, UInt16(pseudo))
+    return VirtioNetworkRxPacket(
+      frame: frame, checksumStart: 62, checksumOffset: 16,
+      headerLength: 82, segmentSize: segmentSize)
+  }
+
+  private func tcp6ChecksumValid(_ frame: [UInt8]) -> Bool {
+    // Walk the fixed header and extension headers exactly as the device does.
+    var next = frame[14 + 6]
+    var cursor = 14 + 40
+    while next == 0 || next == 43 || next == 51 || next == 60 || next == 135 || next == 139 || next == 140 {
+      let length = next == 51
+        ? (Int(frame[cursor + 1]) + 2) * 4
+        : (Int(frame[cursor + 1]) + 1) * 8
+      next = frame[cursor]
+      cursor += length
+    }
+    guard next == 6 else { return false }
+    var sum = UInt64(checksumSum(frame[22..<54]))
+    sum += UInt64(6) + UInt64(frame.count - cursor)
+    sum += UInt64(checksumSum(frame[cursor...]))
+    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+    return sum == 0xffff
   }
 
   private func transmitHeader(
@@ -473,5 +517,154 @@ final class NetworkTests: XCTestCase {
     _ = try XCTUnwrap(device.processControl(layout: layout, memory: memory))
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), 0)
     XCTAssertEqual(le16(Array(device.configurationBytes()[6..<8])[...]), 1)
+  }
+
+  func testGuestTso6AndEcnRequireTheirDependencies() throws {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 1, mtu: 1500)
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.guestTso6))
+    XCTAssertThrowsError(
+      try device.selectFeatures(
+        VirtioFeature.version1 | VirtioNetworkFeature.guestChecksum
+          | VirtioNetworkFeature.guestEcn))
+    // ECN rides with either TSO family.
+    XCTAssertNoThrow(
+      try device.selectFeatures(
+        VirtioFeature.version1 | VirtioNetworkFeature.guestChecksum
+          | VirtioNetworkFeature.guestTso6 | VirtioNetworkFeature.guestEcn))
+  }
+
+  func testReceiveLargeTcp6PacketUsesNegotiatedTso6Header() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(guestTso6: true)
+    let packet = largeTcp6Packet()
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let written = try memory.readBytes(at: 0x5000, count: 12 + packet.frame.count)
+    XCTAssertEqual(Array(written[0..<2]), [1, 4])
+    XCTAssertEqual(le16(written[2..<4]), 82)
+    XCTAssertEqual(le16(written[4..<6]), 100)
+    XCTAssertEqual(le16(written[6..<8]), 62)
+    XCTAssertEqual(le16(written[8..<10]), 16)
+    XCTAssertEqual(le16(written[10..<12]), 1)
+    XCTAssertEqual(Array(written.dropFirst(12)), packet.frame)
+  }
+
+  func testTcp6DividesIntoChecksummedFramesWithoutGuestTso6() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device()
+    let packet = largeTcp6Packet()
+    device.enqueueReceive(packet, queuePair: 0)
+
+    var segments: [[UInt8]] = []
+    for index in 0..<3 {
+      try receiveBuffer(
+        memory, layout: layout, index: index,
+        address: 0x5000 + UInt64(index) * 0x800, length: 1600)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+      let count = Int(try memory.readUInt32(at: layout.usedRingAddress(index) + 4))
+      let written = try memory.readBytes(at: 0x5000 + UInt64(index) * 0x800, count: count)
+      XCTAssertEqual(written[0], 0)
+      XCTAssertEqual(written[1], 0)
+      segments.append(Array(written.dropFirst(12)))
+    }
+
+    // Headers are 82 bytes through the extension header walk; payloads are
+    // 100, 100 and 50 in sequence order.
+    XCTAssertEqual(segments.map(\.count), [182, 182, 132])
+    XCTAssertEqual(segments.map { Array($0[82...]) }.flatMap { $0 }, Array(packet.frame[82...]))
+    XCTAssertTrue(segments.allSatisfy(tcp6ChecksumValid))
+    // Each segment's payload length counts the extension header with its TCP
+    // bytes: 8 + 20 + segment payload.
+    XCTAssertEqual(segments.map { Int($0[18]) << 8 | Int($0[19]) }, [128, 128, 78])
+    let sequences = segments.map {
+      UInt32($0[66]) << 24 | UInt32($0[67]) << 16 | UInt32($0[68]) << 8 | UInt32($0[69])
+    }
+    XCTAssertEqual(sequences, [0x0102_0304, 0x0102_0368, 0x0102_03cc])
+    // FIN and PSH belong to the last segment alone.
+    XCTAssertEqual(segments.map { $0[75] & 0x09 }, [0, 0, 0x08])
+    // IPv6 has no header checksum and no identification to rewrite: the fixed
+    // header is the prototype's own apart from the payload length.
+    for segment in segments {
+      XCTAssertEqual(Array(segment[20..<62]), Array(packet.frame[20..<62]))
+    }
+  }
+
+  func testReceiveEcnLargePacketPublishesEcnBitOnlyWhenNegotiated() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(guestTso4: true, guestEcn: true)
+    let packet = largeTcpPacket(ecn: true)
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let written = try memory.readBytes(at: 0x5000, count: 12)
+    XCTAssertEqual(Array(written[0..<2]), [1, 0x81])
+  }
+
+  func testEcnLargePacketSegmentsWhenGuestDidNotNegotiateEcn() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(guestTso4: true)
+    let packet = largeTcpPacket(ecn: true)
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    // The device segmented the packet itself: the first wire frame is one
+    // segment with a clear GSO type rather than the whole superframe.
+    let count = Int(try memory.readUInt32(at: layout.usedRingAddress(0) + 4))
+    let written = try memory.readBytes(at: 0x5000, count: count)
+    XCTAssertEqual(written[1], 0)
+    XCTAssertEqual(count, 12 + 154)
+    // Every segment header keeps the prototype's ECN marks exactly.
+    XCTAssertEqual(written[12 + 15] & 3, 2)
+    XCTAssertTrue(transportChecksumValid(Array(written.dropFirst(12))))
+  }
+
+  func testVlanTaggedLargeTcpPacketSegmentsWithTagsIntact() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    // Without the VLAN control the tag is no filter input: the frame is
+    // for the device's own address and the parser walks the tag.
+    var device = try device(controlVLAN: false)
+    var packet = largeTcpPacket()
+    // Retag the prototype with one 802.1Q header: the network header moves
+    // four bytes and every derived offset moves with it.
+    var frame = Array(packet.frame[0..<12])
+    frame += [0x81, 0x00, 0x00, 100, 0x08, 0x00]
+    frame += packet.frame[14...]
+    // The moved header no longer has a valid IPv4 header checksum; recompute it.
+    frame[28] = 0
+    frame[29] = 0
+    putNetwork16(&frame, 28, ~UInt16(checksumSum(frame[18..<38]) & 0xffff))
+    packet.frame = frame
+    packet.checksumStart = 38
+    packet.headerLength = 58
+    device.enqueueReceive(packet, queuePair: 0)
+
+    var segments: [[UInt8]] = []
+    for index in 0..<3 {
+      try receiveBuffer(
+        memory, layout: layout, index: index,
+        address: 0x5000 + UInt64(index) * 0x800, length: 1600)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+      let count = Int(try memory.readUInt32(at: layout.usedRingAddress(index) + 4))
+      segments.append(
+        Array(try memory.readBytes(at: 0x5000 + UInt64(index) * 0x800, count: count).dropFirst(12)))
+    }
+
+    XCTAssertEqual(segments.map(\.count), [158, 158, 108])
+    for segment in segments {
+      XCTAssertEqual(Array(segment[12..<18]), [0x81, 0x00, 0x00, 100, 0x08, 0x00])
+    }
   }
 }

@@ -151,9 +151,10 @@ public struct NestedTranslatedMemoryBus<M: NestedPhysicalMemory & NestedByteMemo
       let within = Int(address & pageMask)
       let head = min(width, Int(pageBytes) - within)
       // Translation resolution proves permission, not backing-store presence.
-      // Probe every destination before the first write; on the serialized vCPU
-      // lane that makes the access all-or-nothing rather than half written.
-      guard memory.loadBytes(pages.0, width: head) != nil else {
+      // Probe every destination before the first write and keep the original
+      // bytes: a backing failure in the second half rolls the first half back,
+      // so even a page-spanning access never becomes a half-written store.
+      guard let originalLow = memory.loadBytes(pages.0, width: head) else {
         return fault(address, .write, .memoryMissing(pages.0))
       }
       if head < width, let second = pages.1,
@@ -168,6 +169,10 @@ public struct NestedTranslatedMemoryBus<M: NestedPhysicalMemory & NestedByteMemo
       guard head < width, let second = pages.1 else { return nil }
       let rest = value >> UInt64(head * 8)
       guard memory.storeBytes(second, width: width - head, value: rest) else {
+        // This restore cannot fail in memory that honors the serialized lane:
+        // the same bytes just accepted a write through the same backing. Its
+        // result is deliberately not a second fault the caller could act on.
+        _ = memory.storeBytes(pages.0, width: head, value: originalLow)
         return fault(
           (address & ~pageMask) &+ pageBytes, .write, .memoryMissing(second))
       }

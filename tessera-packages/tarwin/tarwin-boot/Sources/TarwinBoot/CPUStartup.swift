@@ -192,6 +192,7 @@ public enum CPUPublicationFailure: Error, Equatable {
 public struct CPUStartupController {
   private let processors: UnsafeBufferPointer<FirmwareProcessor>
   private let states: UnsafeMutableBufferPointer<UInt8>
+  public let family: ProcessorFamily
   public let transport: CPUStartupTransport
   public let requiredSecurityFeatures: CPUStartupSecurityFeatureSet
   public let bootIndex: Int
@@ -200,6 +201,17 @@ public struct CPUStartupController {
 
   public var processorCount: Int { processors.count }
   public var issueComplete: Bool { scan == processors.count }
+
+  /// True when one immutable inventory index carries exactly the hardware
+  /// and ACPI identities presented by a caller. Composition uses this to
+  /// bind publication to inventory evidence without copying the inventory.
+  public func inventoryEntryMatches(
+    _ inventoryIndex: Int, hardwareID: UInt64, acpiUID: UInt32?
+  ) -> Bool {
+    guard inventoryIndex >= 0, inventoryIndex < processors.count else { return false }
+    let processor = processors[inventoryIndex]
+    return processor.hardwareID == hardwareID && processor.acpiUID == acpiUID
+  }
 
   private static func validateInventory(
     family: ProcessorFamily, transport: CPUStartupTransport,
@@ -268,6 +280,7 @@ public struct CPUStartupController {
     for i in 0..<processors.count { states[i] = 0 }
     self.processors = processors
     self.states = states
+    self.family = family
     self.transport = transport
     requiredSecurityFeatures = .required(for: family)
     bootIndex = boot

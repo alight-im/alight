@@ -84,8 +84,9 @@ let releaseValidationFilters: [String: [String]] = [
         "TarwinImageTests", "TarwinImageLinkTests",
     ],
     "tessera-packages/tarwin/packaging": [
-        "PublicationValidationTests", "TrainPackageArchiveTests",
-        "TrainReleaseMetadataTests", "LargePublicationBenchmarkTests",
+        "PackageValidationTests", "PublicationValidationTests",
+        "TrainPackageArchiveTests", "TrainReleaseMetadataTests",
+        "RecoveryMediaTests", "LargePublicationBenchmarkTests",
     ],
 ]
 

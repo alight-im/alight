@@ -280,6 +280,46 @@ final class SuiteExecutionTests: XCTestCase {
     XCTAssertEqual(result.outcome.status, .pass, "timers wrong: \(result.outcome.summary)")
   }
 
+  func testSecurityControlFlowHolds() {
+    let result = run("security.control-flow")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\treturn-oriented-and-jump-oriented-attacks\tcompleted-passed"
+      }, "control-flow acceptance wrong: \(result.outcome.summary)")
+  }
+
+  func testSecurityShadowStackHolds() {
+    let result = run("security.shadow-stack")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tshadow-stack-violation\tcompleted-passed"
+      }, "shadow-stack acceptance wrong: \(result.outcome.summary)")
+  }
+
+  func testSecurityReturnControlFlowHolds() {
+    let result = run("security.return-control-flow")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\treturn-control-flow-enforcement\tcompleted-passed"
+      }, "return-control-flow acceptance wrong: \(result.outcome.summary)")
+  }
+
+  func testSecurityIndirectControlFlowHolds() {
+    let result = run("security.indirect-control-flow")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tindirect-control-flow-enforcement\tcompleted-passed"
+      }, "indirect-control-flow acceptance wrong: \(result.outcome.summary)")
+  }
+
+  func testSecurityCodePointerIntegrityHolds() {
+    let result = run("security.code-pointer-integrity")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tcode-pointer-substitution\tcompleted-passed"
+      }, "code-pointer integrity acceptance wrong: \(result.outcome.summary)")
+  }
+
   func testSecuritySpeculationAdmissionHolds() {
     let result = run("security.speculation-cpu-model")
     XCTAssertTrue(

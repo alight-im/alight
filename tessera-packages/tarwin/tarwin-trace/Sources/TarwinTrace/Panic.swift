@@ -142,8 +142,8 @@ public struct PanicWriter {
 
 /// The fixed-format proof of a committed panic record, produced by one
 /// validation pass. `tails` is where the record's log and trace tail payloads
-/// are; their canonical contents are validated separately by the evidence
-/// reader.
+/// are; `validatePanicRecordEvidence` proves their canonical contents before
+/// evidence is archived or delivered.
 public struct PanicRecordValidation: Sendable {
   public let length: UInt64
   public let cpuCount: UInt64

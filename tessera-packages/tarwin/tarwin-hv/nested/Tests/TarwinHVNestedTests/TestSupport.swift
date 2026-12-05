@@ -4,6 +4,7 @@ import XCTest
 final class FlatMemory: NestedPhysicalMemory, NestedByteMemory {
   var bytes: [UInt8]
   var failingStores = Set<UInt64>()
+  var failingByteStores = Set<UInt64>()
 
   init(size: Int) {
     bytes = [UInt8](repeating: 0, count: size)
@@ -46,7 +47,8 @@ final class FlatMemory: NestedPhysicalMemory, NestedByteMemory {
 
   func storeBytes(_ hostAddress: UInt64, width: Int, value: UInt64) -> Bool {
     guard width > 0, width <= 8, hostAddress < UInt64(bytes.count),
-      hostAddress + UInt64(width) <= UInt64(bytes.count)
+      hostAddress + UInt64(width) <= UInt64(bytes.count),
+      !failingByteStores.contains(hostAddress)
     else { return false }
     for index in 0..<width {
       bytes[Int(hostAddress) + index] = UInt8(truncatingIfNeeded: value >> UInt64(index * 8))

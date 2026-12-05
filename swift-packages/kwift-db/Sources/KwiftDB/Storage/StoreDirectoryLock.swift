@@ -16,10 +16,9 @@ import Bionic
 /// The lock file is intentionally left in place after closing: removing it
 /// could let another opener lock a new file while a waiter still holds the old one.
 internal final class StoreDirectoryLock {
-  /// Same-process openers. The cross-process locks every platform offers —
-  /// `fcntl` record locks, `flock`, `LockFileEx` — either do not conflict
-  /// inside their own process or do not exist at all (WASI), so the registry
-  /// supplies that half while the operating-system lock covers other
+  /// Same-process openers. Some operating-system locks do not conflict inside
+  /// their own process and WASI has no file locking, so the registry supplies
+  /// that half uniformly while the operating-system lock covers other
   /// processes. It is keyed by the lock file itself, not by a spelling of the
   /// directory's path, so aliases cannot bypass it.
   private final class OpenDirectories: @unchecked Sendable {
@@ -85,7 +84,7 @@ internal final class StoreDirectoryLock {
       // instance isolation.
     #elseif canImport(Darwin)
       let descriptor = lockURL.path.withCString {
-        Self.open($0, O_CREAT | O_RDWR | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, mode_t(0o600))
+        Self.systemOpen($0, O_CREAT | O_RDWR | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, mode_t(0o600))
       }
       guard descriptor >= 0 else {
         let code = errno
@@ -97,14 +96,14 @@ internal final class StoreDirectoryLock {
       openedDescriptor = descriptor
     #else
       let descriptor = lockURL.path.withCString {
-        Self.open($0, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
+        Self.systemOpen($0, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
       }
       guard descriptor >= 0 else {
         throw Self.failure("open", path: lockURL.path, code: errno)
       }
       guard Self.lock(descriptor, operation: LOCK_EX | LOCK_NB) == 0 else {
         let code = errno
-        _ = Self.close(descriptor)
+        _ = Self.systemClose(descriptor)
         if code == EWOULDBLOCK || code == EAGAIN {
           throw KwiftDBError.io("database directory is already open: \(directory.path)")
         }
@@ -120,7 +119,7 @@ internal final class StoreDirectoryLock {
         UnlockFileEx(handle, 0, 1, 0, &overlapped)
         CloseHandle(handle)
       #elseif !os(WASI)
-        if let openedDescriptor { _ = Self.close(openedDescriptor) }
+        if let openedDescriptor { _ = Self.systemClose(openedDescriptor) }
       #endif
       throw KwiftDBError.io("database directory is already open: \(directory.path)")
     }
@@ -154,12 +153,12 @@ internal final class StoreDirectoryLock {
       guard let descriptor else { return }
       self.descriptor = nil
       #if canImport(Darwin)
-        let closeResult = Self.close(descriptor)
+        let closeResult = Self.systemClose(descriptor)
         if closeResult != 0 { throw Self.failure("close", path: "database directory lock", code: errno) }
       #else
         let unlockResult = Self.lock(descriptor, operation: LOCK_UN)
         let unlockError = unlockResult == 0 ? nil : errno
-        let closeResult = Self.close(descriptor)
+        let closeResult = Self.systemClose(descriptor)
         let closeError = closeResult == 0 ? nil : errno
         if let code = unlockError ?? closeError {
           throw Self.failure("close", path: "database directory lock", code: code)
@@ -192,21 +191,27 @@ internal final class StoreDirectoryLock {
       KwiftDBError.io("could not \(operation) \(path): error \(code)")
     }
   #elseif !os(WASI)
-    private static func open(_ path: UnsafePointer<CChar>, _ flags: Int32, _ mode: mode_t) -> Int32 {
+    private static func systemOpen(_ path: UnsafePointer<CChar>, _ flags: Int32, _ mode: mode_t) -> Int32 {
       #if canImport(Darwin)
         Darwin.open(path, flags, mode)
-      #else
-        // Unqualified like the rest of the storage layer: the platform libc
-        // (glibc, musl or bionic) is in scope through Foundation's import.
-        open(path, flags, mode)
+      #elseif canImport(Glibc)
+        Glibc.open(path, flags, mode)
+      #elseif canImport(Musl)
+        Musl.open(path, flags, mode)
+      #elseif canImport(Bionic)
+        Bionic.open(path, flags, mode)
       #endif
     }
 
-    private static func close(_ descriptor: Int32) -> Int32 {
+    private static func systemClose(_ descriptor: Int32) -> Int32 {
       #if canImport(Darwin)
         Darwin.close(descriptor)
-      #else
-        close(descriptor)
+      #elseif canImport(Glibc)
+        Glibc.close(descriptor)
+      #elseif canImport(Musl)
+        Musl.close(descriptor)
+      #elseif canImport(Bionic)
+        Bionic.close(descriptor)
       #endif
     }
 
@@ -215,17 +220,26 @@ internal final class StoreDirectoryLock {
         // `fcntl` record locks belong to the whole process, so a second opener
         // in the same process would not conflict with the first. `flock` locks
         // one open file description instead, which is the exclusion the store
-        // documents and the behaviour `O_EXLOCK` has on Darwin. The C function
-        // shares its name with the lock structure, so it is called unqualified.
-        flock(descriptor, operation)
+        // documents and the behaviour `O_EXLOCK` has on Darwin.
+        #if canImport(Glibc)
+          return Glibc.flock(descriptor, operation)
+        #elseif canImport(Musl)
+          return Musl.flock(descriptor, operation)
+        #elseif canImport(Bionic)
+          return Bionic.flock(descriptor, operation)
+        #endif
       }
     #endif
 
     private static func failure(_ operation: String, path: String, code: Int32) -> KwiftDBError {
       #if canImport(Darwin)
         KwiftDBError.io("could not \(operation) \(path): \(String(cString: Darwin.strerror(code)))")
-      #else
-        KwiftDBError.io("could not \(operation) \(path): \(String(cString: strerror(code)))")
+      #elseif canImport(Glibc)
+        KwiftDBError.io("could not \(operation) \(path): \(String(cString: Glibc.strerror(code)))")
+      #elseif canImport(Musl)
+        KwiftDBError.io("could not \(operation) \(path): \(String(cString: Musl.strerror(code)))")
+      #elseif canImport(Bionic)
+        KwiftDBError.io("could not \(operation) \(path): \(String(cString: Bionic.strerror(code)))")
       #endif
     }
   #endif

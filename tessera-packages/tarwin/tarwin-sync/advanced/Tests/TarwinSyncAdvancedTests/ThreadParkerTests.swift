@@ -174,6 +174,77 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .cancelled), .stale)
   }
 
+  /// Interrupt-safe parking and unparking preserve the token race exactly
+  /// while masking only the edge queue's gate operation.
+  func testInterruptParkAndUnparkPreserveTokenRaceAndMaskOrdering() throws {
+    let rig = ParkerRig()
+    var events: [String] = []
+    let admission = rig.parker.pointee.parkInterrupts(
+      thread: 7, context: 8,
+      mask: {
+        events.append("mask")
+        return 81
+      },
+      restore: { events.append("restore:\($0)") })
+    let ticket = try XCTUnwrap(queuedTicket(admission))
+    XCTAssertEqual(events, ["mask", "restore:81"])
+
+    events.removeAll()
+    let outcome = rig.parker.pointee.unparkInterrupts(
+      mask: {
+        events.append("mask")
+        return 82
+      },
+      restore: { events.append("restore:\($0)") }
+    ) { wake in
+      events.append("ready:\(wake.thread)")
+    }
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertEqual(events, ["mask", "ready:7", "restore:82"])
+
+    events.removeAll()
+    let consumption = rig.parker.pointee.consumeWakeInterrupts(
+      ticket,
+      mask: {
+        events.append("mask")
+        return 83
+      },
+      restore: { events.append("restore:\($0)") })
+    XCTAssertEqual(consumption.edge, .consumed(1))
+    XCTAssertTrue(consumption.tokenConsumed)
+    XCTAssertEqual(events, ["mask", "restore:83"])
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
+  /// Timed interrupt parking keeps the deadline edge and exactly-once finish
+  /// behavior of the unmasked composition.
+  func testInterruptTimedParkAndFinishPreserveDeadlineEdge() throws {
+    let rig = ParkerRig()
+    var events: [String] = []
+    let admission = rig.parker.pointee.parkTimedInterrupts(
+      thread: 7, context: 8, deadline: 20,
+      mask: {
+        events.append("mask")
+        return 84
+      },
+      restore: { events.append("restore:\($0)") },
+      now: { 19 })
+    let ticket = try XCTUnwrap(queuedTicket(admission))
+    XCTAssertEqual(events, ["mask", "restore:84"])
+
+    events.removeAll()
+    XCTAssertEqual(
+      rig.parker.pointee.finishInterrupts(
+        ticket, as: .timeout,
+        mask: {
+          events.append("mask")
+          return 85
+        },
+        restore: { events.append("restore:\($0)") }),
+      .ended(tokenLeft: false))
+    XCTAssertEqual(events, ["mask", "restore:85"])
+  }
+
   func testInvalidOwnerIdentityIsRefused() {
     let rig = ParkerRig()
     XCTAssertEqual(rig.parker.pointee.park(thread: 0, context: 1), .invalid)

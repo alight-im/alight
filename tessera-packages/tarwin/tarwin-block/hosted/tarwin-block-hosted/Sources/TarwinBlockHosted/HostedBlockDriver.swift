@@ -22,7 +22,8 @@ public final class HostedBlockDriver: @unchecked Sendable {
     limits = BlockLimits(
       capacity: device.blocks, blockBytes: UInt32(HostedBlockDevice.blockBytes),
       maxVectors: maxVectors, flush: true, fua: true, discard: !device.readOnly,
-      zero: !device.readOnly, readOnly: device.readOnly)!
+      zero: !device.readOnly, readOnly: device.readOnly,
+      atomicUnit: device.readOnly ? 0 : device.atomicUnit)!
   }
 
   public func serve(
@@ -39,9 +40,14 @@ public final class HostedBlockDriver: @unchecked Sendable {
     case .flush: return device.flush() ? .ok : .media
     case .discard: return device.discard(r.lba, count: r.blocks) ? .ok : .media
     case .zero: return device.zero(r.lba, count: r.blocks) ? .ok : .media
-    case .read, .write, .fua:
+    case .read, .write, .fua, .atomic:
       guard vectors.count == Int(r.payload.vectors), validVectors(r, vectors, map)
       else { return .unsupported }
+      if r.op == .atomic {
+        let transferred = transferAtomic(r, vectors, map)
+        if transferred == .ok { return .ok }
+        return transferred == .media ? .media : .unsupported
+      }
       let blockBytes = UInt64(HostedBlockDevice.blockBytes)
       var wholeBlocks = true
       for vector in vectors {
@@ -72,7 +78,7 @@ public final class HostedBlockDriver: @unchecked Sendable {
     // list snapshot; the complete validation in `serve` then rechecks shape.
     guard limits.supports(request) else { return unsupported }
     switch request.op {
-    case .read, .write, .fua:
+    case .read, .write, .fua, .atomic:
       guard let vectors = snapshotVectors(of: request, map: map) else { return unsupported }
       return vectors.withUnsafeBufferPointer { serve(request, vectors: $0, map: map) }
     default:
@@ -129,6 +135,33 @@ public final class HostedBlockDriver: @unchecked Sendable {
     }
     return limits.checkDisjointVectors(
       r, snapshot: vectors, scratch: scratch, validate: validate)
+  }
+
+  /// One atomic unit. The vectors are gathered in their logical order into
+  /// one contiguous staging buffer — the unit is at most a small bounded
+  /// number of blocks and the journal wants exactly one contiguous image —
+  /// and the device performs the crash-atomic write. The gather copies in
+  /// the same byte order the split-vector path preserves, so a vector
+  /// boundary anywhere inside the unit cannot reorder the payload. The
+  /// journal sequence ends on durable storage, so no separate flush follows.
+  private func transferAtomic(
+    _ r: BlockRequest, _ vectors: UnsafeBufferPointer<BlockDmaVector>, _ map: Map
+  ) -> TransferResult {
+    let total = Int(r.blocks) * HostedBlockDevice.blockBytes
+    let stage = UnsafeMutableRawBufferPointer.allocate(byteCount: total, alignment: 4096)
+    defer { stage.deallocate() }
+    guard let stageBase = stage.baseAddress else { return .unsupported }
+    var done = 0
+    for vector in vectors {
+      guard let memory = map(vector.address, UInt64(vector.bytes), false),
+        memory.count == Int(vector.bytes), let memoryBase = memory.baseAddress
+      else { return .unsupported }
+      UnsafeMutableRawBufferPointer(start: stageBase + done, count: Int(vector.bytes))
+        .copyMemory(from: UnsafeRawBufferPointer(start: memoryBase, count: Int(vector.bytes)))
+      done += Int(vector.bytes)
+    }
+    guard done == total else { return .unsupported }
+    return device.writeAtomic(r.lba, from: .init(stage)) ? .ok : .media
   }
 
   /// Fast path for the ordinary kernel submission, whose vector boundaries

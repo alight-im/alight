@@ -277,6 +277,69 @@ final class HostedMetalGPUScaleBenchmarkTests: XCTestCase {
   }
 
   @MainActor
+  func testOutputInvalidationCostDoesNotScanBackingHistory() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = ScaleAccounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
+    var preparedOutputs = 0
+    var generation: UInt64 = 1
+
+    func measureInvalidations() -> Double {
+      let iterations = 1_000
+      var best = UInt64.max
+      for _ in 0..<9 {
+        var reconfigured = 0
+        let start = Self.nanoseconds()
+        for _ in 0..<iterations {
+          generation += 1
+          if let mode = HostedOutputMode(
+            output: 1, generation: generation, width: 1, height: 1, scale: 1, refreshHz: 60),
+            gpu.configure(mode, compositor: 7)
+          {
+            reconfigured += 1
+          }
+        }
+        let end = Self.nanoseconds()
+        XCTAssertEqual(reconfigured, iterations)
+        best = min(best, end - start)
+      }
+      return Double(best) / Double(iterations)
+    }
+
+    let counts = [16, 64, 256]
+    var measurements: [Int: Double] = [:]
+    for count in counts {
+      while preparedOutputs < count {
+        preparedOutputs += 1
+        let mode = try XCTUnwrap(
+          HostedOutputMode(
+            output: UInt64(preparedOutputs), generation: 1, width: 1, height: 1, scale: 1,
+            refreshHz: 60))
+        guard gpu.configure(mode, compositor: 7),
+          gpu.compose(
+            output: mode.output, generation: mode.generation, compositor: 7,
+            importedPlacements: [])
+        else {
+          XCTFail("could not prepare output backing \(preparedOutputs)")
+          return
+        }
+      }
+      measurements[count] = measureInvalidations()
+    }
+
+    let small = try XCTUnwrap(measurements[16])
+    let middle = try XCTUnwrap(measurements[64])
+    let large = try XCTUnwrap(measurements[256])
+    print(
+      "output invalidation: \(small) ns at 16 live backings, "
+        + "\(middle) ns at 64, \(large) ns at 256")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "output invalidation cost grew from \(small) to \(large) ns as live backings increased")
+    XCTAssertLessThan(large, 2_000)
+  }
+
+  @MainActor
   func testRetirementRejectionCostDoesNotScanOutputs() throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = ScaleAccounting()

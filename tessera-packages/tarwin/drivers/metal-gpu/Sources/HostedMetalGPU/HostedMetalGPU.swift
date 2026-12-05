@@ -90,7 +90,7 @@ public final class HostedMetalGPU {
   private var readSourceUses: [SurfaceKey: Int] = [:]
   private var compositionUses: [SurfaceKey: Int] = [:]
   private var importedSurfaceIDs: Set<IOSurfaceID> = []
-  private var outputBackings: [IOSurfaceID: WeakOutputBacking] = [:]
+  private var outputBackingIDs: Set<IOSurfaceID> = []
 
   public init?(
     device: any MTLDevice, accounting: any HostedGPUAccounting,
@@ -267,13 +267,16 @@ public final class HostedMetalGPU {
     output.latched = nil
     output.mode = nil
     output.generation = generation
+    for backing in output.backings {
+      backing.pooled = false
+      unregisterOutputBackingIfDrained(backing)
+    }
     output.backings.removeAll()
-    pruneOutputBackings()
   }
 
   private func backing(for output: Output, mode: HostedOutputMode) -> OutputBacking? {
     if let existing = output.backings.first(where: {
-      output.pending?.backing !== $0 && output.latched?.backing !== $0
+      !$0.compositionRetained && output.pending?.backing !== $0 && output.latched?.backing !== $0
     }) { return existing }
     // One backing can be latched for scanout while one is copied or offered.
     // A replacement latch is the compositor's positive drain evidence for the
@@ -289,24 +292,21 @@ public final class HostedMetalGPU {
 
   /// Host imports are trusted, but the disjoint-backing rule is not: a
   /// scanout backing handed to the display transport must never come back as
-  /// a copy source that can alias a later output target. Weak registration
-  /// tracks only live backings, so a fully drained one does not pin memory or
-  /// monotonically grow this table.
+  /// a copy source that can alias a later output target. Registration follows
+  /// the backing's exact logical lifetime: its output pool membership plus a
+  /// composition whose copy, presentation or latch has not drained. Draining
+  /// unregisters the one backing directly rather than scanning backing history.
   private func rememberOutputBacking(_ backing: OutputBacking) {
-    pruneOutputBackings()
-    outputBackings[backing.surface.surfaceID] = WeakOutputBacking(backing)
+    outputBackingIDs.insert(backing.surface.surfaceID)
   }
 
-  private func pruneOutputBackings() {
-    let stale = outputBackings.compactMap { id, box in box.backing == nil ? id : nil }
-    for id in stale { outputBackings.removeValue(forKey: id) }
+  private func unregisterOutputBackingIfDrained(_ backing: OutputBacking) {
+    guard !backing.pooled, !backing.compositionRetained else { return }
+    outputBackingIDs.remove(backing.surface.surfaceID)
   }
 
   private func isOutputBacking(_ id: IOSurfaceID) -> Bool {
-    guard let box = outputBackings[id] else { return false }
-    if box.backing != nil { return true }
-    outputBackings.removeValue(forKey: id)
-    return false
+    outputBackingIDs.contains(id)
   }
 
   public func compose(
@@ -379,11 +379,14 @@ public final class HostedMetalGPU {
     if case .guest(_, let keys) = copy {
       for key in keys { compositionUses[key, default: 0] += 1 }
     }
+    backing.compositionRetained = true
     output.pending = Composition(frame: frame, copy: copy, backing: backing)
   }
 
   private func retireComposition(_ composition: Composition) {
     composition.retire()
+    composition.backing.compositionRetained = false
+    unregisterOutputBackingIfDrained(composition.backing)
     guard case .guest(_, let keys) = composition.copy else { return }
     for key in keys {
       guard let uses = compositionUses[key] else { continue }
@@ -517,15 +520,11 @@ public final class HostedMetalGPU {
     }
   }
 
-  private final class WeakOutputBacking {
-    weak var backing: OutputBacking?
-
-    init(_ backing: OutputBacking) { self.backing = backing }
-  }
-
   private final class OutputBacking {
     let surface: IOSurface
     let texture: any MTLTexture
+    var pooled = true
+    var compositionRetained = false
 
     init(surface: IOSurface, texture: any MTLTexture) {
       self.surface = surface
