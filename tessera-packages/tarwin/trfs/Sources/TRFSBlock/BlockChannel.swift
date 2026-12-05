@@ -110,8 +110,8 @@ public enum TrfsBlockBegin: Equatable {
 }
 
 /// The channel's pinned submission storage: a slab of elements allocated
-/// and pinned by the caller, who keeps it alive and initialized for as long
-/// as the channel exists and touches it only through the channel. Tarwin
+/// and pinned by the caller, who keeps it alive for as long as the channel
+/// exists and touches it only through the channel. Tarwin
 /// section 8.1 rule 1: the unsafe pointer enters here once. The slab is
 /// indexed only with a token the channel issued, a position its own bucket
 /// chain produced or an index it has compared with `count`; the accessor
@@ -151,8 +151,9 @@ struct SubmissionTable: @unchecked Sendable {
 
   /// Initialize every slot as empty, linked into one free chain.
   // Invariant: `index` is a slot of this slab by construction of the loop,
-  // the slab is alive by the initializer's contract and not yet initialized,
-  // so overwriting it leaks nothing.
+  // the slab is alive by the initializer's contract and the channel's public
+  // initialization contract leaves it uninitialized, so this initializes
+  // rather than overwriting it.
   @_semantics("tarwin.context.any")
   func initializeEmpty() {
     for index in 0..<count {
@@ -182,10 +183,10 @@ public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
   public private(set) var outstanding = 0
   var serving: UInt32 = 0
 
-  /// `submissions` is kernel-owned pinned storage for as many commands as
-  /// may be outstanding together; `vectorList` is a kernel-owned pinned span
-  /// holding one 16-byte vector element for each of them, disjoint from
-  /// every data pin used with this channel.
+  /// `submissions` is uninitialized kernel-owned pinned storage for as many
+  /// commands as may be outstanding together; `vectorList` is a kernel-owned
+  /// pinned span holding one 16-byte vector element for each of them,
+  /// disjoint from every data pin used with this channel.
   public init?(
     scheduler: consuming BlockQueue, rings: consuming TrfsBlockRings, link: consuming Link,
     vectorList: SectorPin, submissions: UnsafeMutableBufferPointer<TrfsBlockSubmission>

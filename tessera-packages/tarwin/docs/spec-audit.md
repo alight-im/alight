@@ -1,4 +1,207 @@
 # Tarwin specification audit
+Round 137, first increment, at 17057: fold the Tarwin-affecting landed
+changes of 17024 to 17057. They are 17025 (deep clock transitions
+gained interrupt-safe forms, recorded centrally as TS-180 because the
+package row repeated TS-179 after that central identifier already
+named the CPU-accounting transition decision: direct lane refresh, UTC
+step, slew and leap-smear transitions, suspend and resume each mask
+before the first counter or comparator-hardware access, keep the mask
+across clock publication, lane publication repair and comparator
+disarm or programming, and restore the exact caller token exactly once
+even when the transition is rejected, while the unmasked forms remain
+for callers already holding outer interrupt exclusion; sections 12 and
+17), 17026 (x64 supervisor protection keys are activated in the only
+valid boot order, recorded centrally as SE-081:
+`X64ProtectionKey.install` proves the calling CPU belongs to the port,
+masks interrupts, sets and reads back CR4.PKS when clear, then closes
+the gate key's write-disable pair in IA32_PKRS while preserving every
+other key pair, restoring the exact interrupt state on every path; a
+false control-register or key-close proof is security-initialization
+failure rather than degraded CPU admission, and the security execution
+probe no longer enables PKS in assembly but activates key 1 through
+the port before running the complete keyed protected-memory lifetime;
+section 25), 17027 (the x64 context-switch primitive now has
+bare-metal QEMU execution evidence beside the x86_64 Linux host probe:
+a PVH harness supplies only the boot machine state a composition owns
+— flat segmentation, long-mode translation and baseline XCR0 — then
+executes the real `Entry.S` context initialization, thread entry,
+integer callee-state save, XSAVE/XRSTOR transition, stack continuation
+and repeated two-context ping-pong, proving first-entry argument
+delivery, initialized vector state, exact integer and XMM restoration
+and repeatable switching rather than a one-way trampoline; sections
+12 and 34), 17029 (hosted synchronization syscall conformance now
+exercises memory-object-backed `Sync.wait32` and `Sync.wait64` through
+the real gate and wait queues: comparison mismatch, alignment, range
+and value validation, deadline expiry, cancellation, wake across two
+mappings of one backing object and requeue onto the target backing are
+all observable system-call behavior rather than host-model shortcuts;
+sections 10, 15 and 34), 17030 (`platform-tests.sh` now runs the
+tarwin-image and bootopts host integration suites inside the Darwin
+gate: the production paths link, sign, compose, stage and verify
+complete kernel images and boot sets through tarboot admission, draw
+staged placements and validate whole boot-information handoffs against
+the train's completeness rules; these are host integration points of
+the boot chain, not the section 6 target boots they prepare; sections
+6 and 34), 17032 (the aarch64 tarboot stand-in machine tree now
+carries the fixed devices of the QEMU `virt` machine it represents:
+the performance monitor and the GIC virtual-interface maintenance
+interrupt, the PL031 real-time clock, the PL061 GPIO controller with
+its power key, the platform bus and all thirty-two virtio-mmio
+transports, the two flash banks and the fixed 24 MHz peripheral clock,
+with the primecell clock wiring and QEMU's own interrupt, address and
+trigger values; the kernel composition's device-tree reader therefore
+finds the maintenance interrupt and fixed machine inventory it reads
+on the real machine, while a machine that cannot state these facts
+still receives no invented tree; sections 5 and 19), 17037 (the
+kernel scheduler gained its hosted-machine bridge:
+`HostedKernelSchedulerPlatform` composes `KernelSchedulerPlatform`
+over `HostedMachine` so a hosted kernel uses the machine's real
+interrupt mask, deadline comparators, reschedule inter-processor
+interrupt, context switch, frequency clusters and idle states rather
+than another host-only model; frequency points are normalized to parts
+per billion of each cluster's fastest point and copied with the idle
+tables into pinned storage whose shape is validated at boot, a refused
+deep idle entry falls back to the always-correct architectural wait,
+and the owner boundary supplies thread records, placement, thermal
+ceilings, work-interval demand, timer objects, preemption windows,
+target meters, direct-wait expiry and machine-fault handling; sections
+12, 17 and 26), 17038 (the physical-page role oracle now combines
+every reverse-share owner of a resident frame rather than trusting the
+owner-list head: the walk visits exactly the frame's owner count and
+fails closed on cyclic, short, foreign or otherwise inconsistent
+metadata; ordinary anonymous, file-private, clone and contiguous
+owners carry data memory, any code owner keeps the frame
+signed-image-code for every owner, and a physical owner mixed with
+data or code, duplicated with inconsistent uses or carrying an empty
+or shared object kind is inconsistent and refused; a clone heading the
+list can therefore no longer demote shared code to writable anonymous
+memory for the protected translation-table writer; sections 13 and
+25), 17039 (ACPI IORT translation coverage is composed into machine
+inventory, with `FirmwareIortSet` indexing and validating the complete
+immutable table once: exact input/output arithmetic, disjoint input
+coverage per root complex, single mappings covering exactly their
+input base, ITS-terminating mappings validated but never treated as
+DMA rows, and unknown node types, undriven SMMUv1/v2 units, chained or
+unresolvable translation targets, malformed mappings or duplicate
+segment claims poisoning the whole table; overlapping input coverage
+refuses only its root complex as ambiguous firmware, malformed tables
+remain representable evidence whose translations all fail closed, and
+indexed binary search agrees with the per-requester reader without
+scanning unrelated nodes, while ECAM inventory groups requesters
+arriving under the same `(unit, stream)` pair, keeps equal stream
+numbers at distinct units separate, and uncovers a whole hardware
+group when any member has no exact isolation coverage; section 19),
+17041 (hosted conformance gained `trace.log-filter-ring`: boot
+thresholds, ordered exact log-list first-match semantics, sampled and
+replacement filter decisions evaluate nothing for disabled entries;
+admitted entries carry exact category, level, time and bytes through
+the production ring; long messages are cut and marked; backpressured,
+impossible-cursor and corrupt entries are never skipped; foreign ring
+headers are refused; a full ring loses and counts without overwriting
+complete entries; concurrent logging from every hosted processor
+arrives whole and ordered per processor with exact loss counts; and
+sentinel pages prove no write leaves the log's storage; sections 28
+and 34), 17043 (every rv64 probe now resolves its cross assembler by
+capability through `rv64-clang.sh`: `RV64_CLANG` wins unexamined,
+otherwise the first clang on PATH, the package manager's reported LLVM
+installation or a versioned clang binary that actually assembles a
+trivial rv64 bare-metal object is used, the chosen tool's sibling LLVM
+utilities are put on PATH when needed, and a host with no capable
+assembler reports the probe not run rather than falsely failing or
+proving anything about the port; section 34), 17044 (hosted scheduler
+machines are metered for section 12.11: each hosted register machine
+is composed in `SchedulerTargetMachine`, time comes from the hosted
+machine's invariant Monotonic counter, same-process switch
+classification remains the kernel owner's thread fact, wake-to-running
+interactive and deadline measurements and context-switch costs reach
+the same pinned per-CPU meter the platform exposes, and
+`SchedulerTargetMachine` admits an unmetered composition as nil
+without changing metered behavior; sections 12 and 17), 17045
+(nested direct-map memory accesses are atomic throughout: the nested
+operations contract gained atomic load and store forms beside the
+existing read-modify-write operations, implemented over
+`KernelAtomicUInt64` with seq-cst publication, and ordinary word load
+or store no longer races hardware access/dirty-bit updates or walker
+publication even though aligned words already have hardware
+single-copy atomicity; sections 13 and 23), 17046 (tvmm gained a
+transport-independent virtio 1.3 file-system device model, device ID
+26, as the daemon endpoint of a FUSE 7.34 session: queue zero is
+high-priority and the normal request queues are equivalent; INIT is
+endianness self-describing and later session messages use the
+negotiated order; operation payloads remain opaque folder-service
+bytes; exact reply, error and one-way transport shapes are validated;
+a wait answer consumes neither guest memory nor file-system effect and
+retains the chain head ahead of younger work; session reinitialization
+and DESTROY ownership are atomic with response publication; malformed
+chains break their queue rather than being reinterpreted; DAX window
+setup, extent replacement and batch removal are all-or-nothing, shared
+memory reads zero unmapped bytes and drops unmapped writes while
+preflighting scalar write authority, and reset drops session, DAX,
+retained chains and backend generation together; sections 24 and 34),
+17048 (`platform-tests.sh` now covers boot-update host integration:
+the conformance boot target composes kernel handoff and tarboot
+admission rules on the host, the end-to-end evidence target proves the
+boundary evaluator used to score QEMU boots, and filtered update and
+recovery targets drive train authority, soft-reboot placement, slot
+restoration, system-volume recovery and the recovery host cable
+through their production implementations, still as host integration
+rather than target boot evidence; sections 6, 29 and 34), 17050
+(kernel and user Perfetto evidence now compose in one live fan-in,
+recorded centrally as OB-117: OB-114's kernel composition is the first
+fair source, every attached per-thread user ring is a peer source, and
+one long-lived `PerfettoTrackAllocator` allocates every kernel, thread
+and counter track of the output stream; caller-bounded user slots use
+generation-checked tokens, reject duplicate mapping attachment, resume
+at the published tail, retire detached track UUIDs forever in the
+stream, and use a free list, mapping index and active list rather than
+scans of empty slots, while output backpressure or invalid evidence
+leaves the fair cursor at the exact source that failed; sections 28
+and 34), 17056 (`tarwin-image-stage` now proves staged handoff
+ownership before writing a memory image: entry code, transition
+tables, kernel placement and whole-page backing of copied firmware
+tables are reserved, the block and map are boot information, the boot
+set carries its own kind and holes remain usable; copied device-tree
+bytes are firmware backing rather than boot information, a
+machine-resident table root receives disjoint page-rounded reserved
+backing carved only out of usable memory or is refused when it
+overlaps another handoff object, the exact serialized TBIB and map are
+readmitted through tarboot's ownership proof, and structural table,
+CPU, measurement and platform policy remain their owning consumers'
+proofs; section 6), and 17057 (memory-reclaim rungs now repeat their
+bounded mechanism quanta for a ladder assignment: compression repeats
+batches bounded to at most 32 pages until the assignment is met or the mechanism proves
+candidate exhaustion, capacity loss, missing segment, scratch failure
+or a retry-blocking refusal, reselecting current candidates and
+republishing accounting each time so a batch cutoff cannot masquerade
+as underproduction inherited into swap; swap victim write-out likewise
+repeats bounded passes only for the deficit still owed, never
+overshooting the assignment and stopping at conversion failure,
+repeated or missing victims, victim exhaustion or a zero-production
+quantum; sections 13 and 34).
+
+Sequences 17024, 17028, 17031, 17035, 17036, 17040, 17047, 17051,
+17053 and 17055 are KiOS work with no Tarwin implementation change in
+their landed paths. Sequences 17034 and 17049 are release automation,
+and 17042 and 17054 are repository release documentation; none changes
+Tarwin implementation. Sequences 17033 and 17052 are merged revisions
+with empty file deltas because the pin-control state resolution and
+rv64 assembler selection they carried had already landed at 17019 and
+17043 respectively; they add no new implementation evidence. Sequences
+from 17058 remain unaudited. Run here: nothing; every fold is
+read-only source evidence. No status word changed. No specification
+text changed; the implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: SE-081 and OB-117
+are copied from their package rows. The deep clock-transition decision
+arrived as TS-179 in `tarwin-time/decisions.md`, but central TS-179
+already names the CPU-accounting mutation-and-replan decision recorded
+in round 136; it is therefore recorded centrally as TS-180. The
+package copy still uses the divergent spelling because that path is
+outside this request's owned paths. The tarwin-time TS numbering
+collision recorded in round 122 and distinct colliding identifiers
+AR-045, RC-014, SY-001 and SY-028 still require implementer
+renumbering.
+
 Round 136, first increment, at 17023: fold the Tarwin-affecting landed
 changes of 16987 to 17023. They are 16987 (tvmm gained a
 transport-independent virtio-gpu device model: the exact 2D control and
