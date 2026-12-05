@@ -47,7 +47,7 @@ product() {  # <package directory> <product> -> path of the built executable
 image_tool=$(product "$stage0" Stage0Image)
 signer=$(product "$loader" sign-fixture)
 
-EMBEDDED_SWIFTC=$swiftc run bash "$stage0/kernel-object.sh" "$output/kernel.o" "$object_arch" >&2
+runharness env EMBEDDED_SWIFTC="$swiftc" bash "$stage0/kernel-object.sh" "$output/kernel.o" "$object_arch" >&2
 "$image_tool" "$output/kernel.o" "$output/kernel.unsigned.elf" >&2
 
 # The train and TIR version the W0 fixture is defined for (SIGN-FIXTURE.md).

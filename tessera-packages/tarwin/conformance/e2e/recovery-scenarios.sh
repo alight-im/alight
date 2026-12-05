@@ -79,7 +79,7 @@ for arch in "${architectures[@]}"; do
     step=$output/$arch
     mkdir -p "$step"
     echo "== recovery boot-set $arch"
-    run env "PATH=$bin:$PATH" "EMBEDDED_SWIFTC=$swiftc" \
+    runharness env "PATH=$bin:$PATH" "EMBEDDED_SWIFTC=$swiftc" \
         "RECOVERY_SET_WORK=$step/work" "RECOVERY_PROBE_SCRATCH=$output/host-tools" \
         sh "$probe" "$arch"
 done

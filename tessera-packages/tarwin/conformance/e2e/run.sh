@@ -258,11 +258,11 @@ signed_w0() {
         || { echo "run.sh: no edk2-aarch64-code.fd for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
     mkdir -p "$scratch"
     echo "$arch signed-w0: building and booting tarboot's kernel-entering image"
-    TMPDIR=$scratch EMBEDDED_SWIFTC=$swiftc QEMU_FIRMWARE=$firmware TARBOOT_PROBE_KEEP_SCRATCH=1 \
-        TARBOOT_QEMU_ENROLLMENT=$set/enrollment.pub TARBOOT_TEST_SIGNATURE=$set/BOOT.SIG \
-        TARBOOT_TEST_STAGE0_ARCHIVE=$set/BOOT.TIR TARBOOT_TEST_CPU=1 TARBOOT_TEST_FLOOR=1 \
+    runharness env TMPDIR="$scratch" EMBEDDED_SWIFTC="$swiftc" QEMU_FIRMWARE="$firmware" TARBOOT_PROBE_KEEP_SCRATCH=1 \
+        TARBOOT_QEMU_ENROLLMENT="$set/enrollment.pub" TARBOOT_TEST_SIGNATURE="$set/BOOT.SIG" \
+        TARBOOT_TEST_STAGE0_ARCHIVE="$set/BOOT.TIR" TARBOOT_TEST_CPU=1 TARBOOT_TEST_FLOOR=1 \
         TARBOOT_TEST_TPM=1 TARBOOT_ENTER_W0=1 TARBOOT_TEST_DISPLAY=1 TARBOOT_TEST_RNG=1 \
-        run bash "$here/../../tarboot/tests/FirmwareProbe/run.sh" aarch64 \
+        bash "$here/../../tarboot/tests/FirmwareProbe/run.sh" aarch64 \
         >"$work/$arch-signed-w0.log" 2>&1 || code=$?
     if [[ $code == 0 ]]; then
         kernel_entry "$arch" self-test-passed
@@ -503,7 +503,7 @@ soc_chain() {
     require_qemu "$qemu" 10 1
     mkdir -p "$directory"
     echo "$arch soc-chain: building tarboot's raw payload"
-    if ! PATH=$bin:$PATH EMBEDDED_SWIFTC=$swiftc run sh "$here/../../tarboot/soc/build.sh" "$arch" \
+    if ! runharness env "PATH=$bin:$PATH" "EMBEDDED_SWIFTC=$swiftc" sh "$here/../../tarboot/soc/build.sh" "$arch" \
         "$directory/build" >"$directory/build.log" 2>&1; then
         grep -av '^$' "$directory/build.log" | tail -n 6
         tarboot_result "$arch" soc-chain boot-image-unbuildable - none
@@ -617,7 +617,7 @@ tarboot_uefi() {  # <architecture> <configuration>
         secure+=(TARBOOT_PLATFORM_STANDIN=1)
     fi
     echo "$arch $configuration: building and booting tarboot's UEFI application"
-    run env PATH="$bin:$PATH" TARBOOT_ARCH="$arch" EMBEDDED_SWIFTC="$swiftc" \
+    runharness env PATH="$bin:$PATH" TARBOOT_ARCH="$arch" EMBEDDED_SWIFTC="$swiftc" \
         QEMU="$here/observed-qemu.sh" TARWIN_E2E_QEMU="$qemu" \
         TARWIN_E2E_MONITOR="$directory/monitor" EDK2_CODE="$code" EDK2_VARS="$vars" \
         ${secure[@]+"${secure[@]}"} ${acceleration[@]+"${acceleration[@]}"} \

@@ -177,7 +177,7 @@ wrong_slot_held() {  # <console> <TPM work directory> <one try's refusal pattern
 }
 
 mkdir -p "$output/run"
-run env "${environment[@]}" "$script" "$output/run" "$seconds"
+runharness env "${environment[@]}" "$script" "$output/run" "$seconds"
 
 # Section 6.3 end to end: a boot set is valid only in the slot its signed
 # configuration names. The owner scenarios leave their correctly signed B

@@ -155,9 +155,15 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
     answer([0xfa])
     if commandMode {
       if value == 0xe9 {
-        let high = UInt8(truncatingIfNeeded: currentAddress >> 8)
-        let low = UInt8(truncatingIfNeeded: currentAddress)
-        answer([high, low, registers[currentAddress] ?? 0])
+        if e7 == [0x73, 0x03, 0x50], ec[0] == 0x73 {
+          // Dolphin's geometry query: twenty-three X electrodes and
+          // twelve Y electrodes after the fixed offsets are added.
+          answer([0x00, 0x00, 0xbf])
+        } else {
+          let high = UInt8(truncatingIfNeeded: currentAddress >> 8)
+          let low = UInt8(truncatingIfNeeded: currentAddress)
+          answer([high, low, registers[currentAddress] ?? 0])
+        }
       } else {
         commandModeCommand(value)
       }
@@ -326,6 +332,51 @@ final class ALPSTests: XCTestCase {
       UInt8(truncatingIfNeeded: z),
       bitmap[2 * fragment] | (fragment == 0 ? 0x40 : 0),
       bitmap[2 * fragment + 1],
+    ]
+  }
+
+  private func infoV5() -> PS2ALPSTouchpadInfo {
+    PS2ALPSTouchpadInfo(
+      protocolVersion: 5, deviceID: 0x730350, firmwareVersion: 0x730100,
+      byte0: 0xc8, mask0: 0xd8, xMaximum: 1408, yMaximum: 704,
+      xBitmapBits: 23, yBitmapBits: 12)
+  }
+
+  /// One version 5 position packet. The header's bit 1 starts a two-packet
+  /// semi-multi-touch sequence and its bit 2 forcefully zeroes pressure.
+  private func packetV5Position(
+    x: Int, y: Int, z: Int, buttons: UInt8 = 0, firstMultiPacket: Bool = false,
+    pressureZero: Bool = false
+  ) -> [UInt8] {
+    var first: UInt8 = 0xc8
+    if firstMultiPacket { first |= 0x02 }
+    if pressureZero { first |= 0x04 }
+    return [
+      first,
+      UInt8(x & 0x7f),
+      UInt8(y & 0x7f),
+      buttons,
+      UInt8((x >> 7) & 0x0f) | UInt8(((y >> 7) & 0x0f) << 4),
+      UInt8(truncatingIfNeeded: z),
+    ]
+  }
+
+  /// One version 5 bitmap packet, compressed into the palm image's 35
+  /// bits. The low bits are the Y profile and the following bits the X
+  /// profile, matching the geometry `infoV5` carries.
+  private func packetV5Bitmap(xMap: Int, yMap: Int, fingers: Int) -> [UInt8] {
+    let palm = yMap | xMap << 12
+    var first: UInt8 = 0xc8 | 0x20
+    first |= UInt8((fingers & 0x03) << 1)
+    first |= UInt8((fingers & 0x04) << 2)
+    first |= UInt8((palm >> 34) & 1)
+    return [
+      first,
+      UInt8(palm & 0x7f),
+      UInt8((palm >> 7) & 0x7f),
+      UInt8((palm >> 28) & 0x07) | UInt8(((palm >> 31) & 0x07) << 4),
+      UInt8((palm >> 14) & 0x7f),
+      UInt8((palm >> 21) & 0x7f),
     ]
   }
 
@@ -723,6 +774,84 @@ final class ALPSTests: XCTestCase {
     XCTAssertEqual(try controller.resume().get(), [])
     XCTAssertEqual(controller.devices[.second], .alpsTouchpad(before))
     XCTAssertGreaterThan(chip.registerWrites.count, writesBeforeSleep)
+    XCTAssertTrue(chip.scanning)
+  }
+
+  func testTheControllerFindsAVersionFiveTouchpadAndReadsItsGeometry() throws {
+    let chip = ALPSChip(e7: [0x73, 0x03, 0x50], ec: [0x73, 0x01, 0x00])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 5)
+    XCTAssertEqual(information.xMaximum, 1408)
+    XCTAssertEqual(information.yMaximum, 704)
+    XCTAssertEqual(information.xBitmapBits, 23)
+    XCTAssertEqual(information.yBitmapBits, 12)
+    XCTAssertTrue(chip.scanning)
+    let query: [UInt8] = [0xec, 0xf0, 0xf0, 0xf3, 0x0a, 0xf3, 0x0a, 0xe9]
+    XCTAssertNotNil(firstOccurrence(query, in: chip.commands), "the geometry query did not run")
+    let start: [UInt8] = [0xea, 0xf3, 0x64, 0xf3, 0x28]
+    XCTAssertNotNil(firstOccurrence(start, in: chip.commands), "absolute mode was not selected")
+  }
+
+  func testAVersionFivePositionPacketBecomesACheckedContact() throws {
+    let information = infoV5()
+    var decoder = PS2ALPSDecoder(info: information)
+    let layout = try HIDReportDescriptor(bytes: PS2ALPSFormat.descriptor(information))
+    let down = report(feed(&decoder, packetV5Position(x: 800, y: 200, z: 55, buttons: 3)))
+    XCTAssertEqual(down.count, PS2ALPSFormat.reportBytes(information))
+    XCTAssertEqual(layout.shape(.input, reportID: 1)?.byteLength, down.count - 1)
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 800)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 200)
+    XCTAssertEqual(down[6], 55)
+    XCTAssertEqual(down[7], 0x04, "the second contact is absent but keeps its identity")
+    XCTAssertEqual(down[13], 1)
+    XCTAssertEqual(down[14], 3)
+  }
+
+  func testAVersionFivePressureZeroBitOverridesThePressureByte() throws {
+    var decoder = PS2ALPSDecoder(info: infoV5())
+    _ = feed(&decoder, packetV5Position(x: 300, y: 200, z: 45))
+    let lifted = report(feed(
+      &decoder, packetV5Position(x: 0, y: 0, z: 45, pressureZero: true)))
+    XCTAssertEqual(lifted[1], 0)
+    XCTAssertEqual(lifted[13], 0)
+    XCTAssertEqual(Int(lifted[2]) | Int(lifted[3]) << 8, 300)
+    XCTAssertEqual(Int(lifted[4]) | Int(lifted[5]) << 8, 200)
+  }
+
+  func testAVersionFiveBitmapPacketSuppliesTheSecondContactWithReversedX() throws {
+    var decoder = PS2ALPSDecoder(info: infoV5())
+    XCTAssertNil(report(feed(
+      &decoder, packetV5Position(x: 800, y: 400, z: 45, buttons: 1, firstMultiPacket: true))).first)
+    let down = report(feed(
+      &decoder, packetV5Bitmap(xMap: 1 << 2 | 1 << 15 | 1 << 16, yMap: 1 << 1 | 1 << 11, fingers: 2)))
+    XCTAssertFalse(down.isEmpty)
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 800)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 400)
+    XCTAssertEqual(down[7], 0x07, "the bitmap activates the second contact")
+    XCTAssertEqual(Int(down[8]) | Int(down[9]) << 8, 1280)
+    XCTAssertEqual(Int(down[10]) | Int(down[11]) << 8, 64)
+    XCTAssertEqual(down[13], 2)
+    XCTAssertEqual(down[14], 1)
+  }
+
+  func testResumeRewritesVersionFiveAbsoluteMode() throws {
+    let chip = ALPSChip(e7: [0x73, 0x03, 0x50], ec: [0x73, 0x01, 0x00])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let before)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    try controller.suspend(wake: []).get()
+    let commandsBeforeSleep = chip.commands.count
+    XCTAssertEqual(try controller.resume().get(), [])
+    XCTAssertEqual(controller.devices[.second], .alpsTouchpad(before))
+    let resumed = Array(chip.commands.dropFirst(commandsBeforeSleep))
+    let start: [UInt8] = [0xea, 0xf3, 0x64, 0xf3, 0x28]
+    XCTAssertNotNil(firstOccurrence(start, in: resumed), "resume did not rewrite absolute mode")
     XCTAssertTrue(chip.scanning)
   }
 }

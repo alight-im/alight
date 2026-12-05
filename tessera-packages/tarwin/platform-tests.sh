@@ -475,6 +475,127 @@ if [ -n "$harness_missing" ]; then
     done
 fi
 
+# Harness coverage audit. The preflight proves every reference this harness
+# names still exists in the tree; the converse direction matters as much. A
+# probe, gate or host suite added in its own package without this root gate
+# following never produces evidence anywhere, because no other runner
+# executes tree-wide integration. Scan the tree for the two kinds of entry
+# point this harness exists to wire — the executable scripts (every run.sh,
+# check*.sh and *-tests.sh, the names the probes and gates below carry) and
+# the Swift packages carrying a test target, whose suites no dependency
+# build ever runs — and report each one the harness never names. As with
+# the preflight the diagnostic is a warning rather than a failure: the
+# scripts and suites already wired still execute and fail on their own
+# verdicts, and a host missing their emulators or toolchains never reaches
+# them either way. The scan matches case-insensitively: on a host whose
+# filesystem folds letter case the one file may surface under two spellings,
+# and neither spelling is a second entry point.
+#
+# The indirect list names the entry points this harness deliberately never
+# invokes itself, because another wired script drives each one. tarboot's
+# QEMU machine drivers are parameterized by manufactured boot sets, enrolled
+# roots and TPM state no caller of this gate could invent; the section 6
+# matrix boots them through the end-to-end scenarios. The end-to-end runner
+# and its per-area host-suite entries are the matrix's own rows, driven as
+# one matrix on one tree snapshot by boot-tests.sh below rather than row by
+# row here. The conformance entry-assembly wrapper runs the three
+# per-architecture diagnostics this gate already wires individually. The
+# whole-link general-register checks need a linked kernel image their caller
+# supplies: each architecture's wired kernel-profile gate and floating-point
+# probe runs its own. The hypervisor stage-two harness is the shared support
+# of the per-ISA stage-two probes wired below, never a probe itself. The
+# block QoS duplicate inside the test-target directory is the wired embedded
+# compile gate of the same package copied one directory deeper, surfaced by
+# case-folding workspace materialization rather than a second gate.
+coverage_indirect='
+tarboot/soc/qemu/run.sh
+tarboot/uefi/qemu/run.sh
+conformance/e2e/run.sh
+conformance/e2e/check-composition-boundaries.sh
+conformance/e2e/check-section6-boot-chain.sh
+conformance/e2e/check-section6-probes.sh
+conformance/e2e/check-section6-scenarios.sh
+conformance/e2e/check-w0-boundaries.sh
+conformance/check-entry-assembly.sh
+tarwin-arch-aarch64/tests/check-image-general-registers.sh
+tarwin-arch-rv64/tests/check-image-general-registers.sh
+tarwin-arch-x64/tests/check-image-general-registers.sh
+tarwin-hv/tests/StageTwoHarness/run.sh
+tarwin-block/qos/tests/check-embedded.sh
+'
+# The same list for Swift suites: the hosted end-to-end composition and the
+# TRFS external-reference conformance carry their own environment, fixture
+# and reference preparation, so the gate wires each one's wrapper script —
+# conformance/hosted-e2e/check.sh and trfs/external-reference/run.sh — and
+# the wrapper runs the package's suite under that preparation rather than
+# the gate invoking swift test on the bare package.
+coverage_indirect_suites='
+conformance/hosted-e2e
+trfs/external-reference
+'
+coverage_harness=$out/coverage-harness
+# Only the harness's own invocations wire an entry point, so the text the
+# scan matches against drops whole-line comments rather than letting a
+# mention in prose — including this audit's own documentation — pass for
+# wiring.
+grep -v '^[[:space:]]*#' "$0" | tr 'A-Z' 'a-z' > "$coverage_harness"
+coverage_indirect_file=$out/coverage-indirect
+printf '%s\n' "$coverage_indirect" | tr 'A-Z' 'a-z' > "$coverage_indirect_file"
+coverage_indirect_suites_file=$out/coverage-indirect-suites
+printf '%s\n' "$coverage_indirect_suites" | tr 'A-Z' 'a-z' > "$coverage_indirect_suites_file"
+coverage_unwired_scripts=$out/coverage-unwired-scripts
+coverage_unwired_suites=$out/coverage-unwired-suites
+: > "$coverage_unwired_scripts"
+: > "$coverage_unwired_suites"
+# A path is wired when the harness text carries it as a whole reference: the
+# character after it is never a path continuation, so tarwin-mm/calls wired
+# on its own cannot pass tarwin-mm off as covered. The character before it
+# may be a slash, because a direct invocation names the path through $root;
+# the tree has no two entry points whose relative paths suffix one another,
+# so that admission cannot pass one entry point's wiring off as another's.
+# Dots are the one expression metacharacter the tree's paths carry, so
+# escape them for the boundary match.
+coverage_wired() {
+    coverage_pattern=$(printf '%s' "$1" | sed 's/\./\\./g')
+    grep -Eq "(^|[^a-z0-9_.+-])$coverage_pattern([^a-z0-9_./+-]|$)" "$coverage_harness"
+}
+find "$root" -type f \( -name run.sh -o -name 'check*.sh' -o -name '*-tests.sh' \) -print |
+    awk -v root="$root/" '
+        index($0, root) == 1 {
+            path = substr($0, length(root) + 1)
+            if (!seen[tolower(path)]++) print path
+        }
+    ' | sort | while IFS= read -r coverage_script; do
+        [ "$coverage_script" = platform-tests.sh ] && continue
+        coverage_key=$(printf '%s' "$coverage_script" | tr 'A-Z' 'a-z')
+        if grep -Fxq "$coverage_key" "$coverage_indirect_file"; then continue; fi
+        if coverage_wired "$coverage_key"; then continue; fi
+        printf '%s\n' "$coverage_script" >> "$coverage_unwired_scripts"
+    done
+find "$root" -type f -name Package.swift -print |
+    awk -v root="$root/" '
+        index($0, root) == 1 {
+            path = substr($0, length(root) + 1)
+            sub(/\/Package\.swift$/, "", path)
+            if (!seen[tolower(path)]++) print path
+        }
+    ' | sort | while IFS= read -r coverage_package; do
+        if ! grep -q 'testTarget' "$root/$coverage_package/Package.swift" 2>/dev/null; then continue; fi
+        coverage_key=$(printf '%s' "$coverage_package" | tr 'A-Z' 'a-z')
+        if grep -Fxq "$coverage_key" "$coverage_indirect_suites_file"; then continue; fi
+        if coverage_wired "$coverage_key"; then continue; fi
+        printf '%s\n' "$coverage_package" >> "$coverage_unwired_suites"
+    done
+if [ -s "$coverage_unwired_scripts" ] || [ -s "$coverage_unwired_suites" ]; then
+    echo "platform-tests.sh: tree entry point(s) this harness never wires (added in their package without the root gate following):" >&2
+    while IFS= read -r coverage_script; do
+        echo "  script: $coverage_script" >&2
+    done < "$coverage_unwired_scripts"
+    while IFS= read -r coverage_package; do
+        echo "  suite: $coverage_package" >&2
+    done < "$coverage_unwired_suites"
+fi
+
 run_embedded_script "$root/kcore/tests/check-kernel-profile.sh" aarch64-none-none-elf
 run_embedded_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh" aarch64-none-none-elf
 run_embedded_script "$root/tarwin-arch-x64/tests/check-kernel-profile.sh" x86_64-unknown-none-elf
