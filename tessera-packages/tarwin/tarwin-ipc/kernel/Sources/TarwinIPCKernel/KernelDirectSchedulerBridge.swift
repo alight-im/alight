@@ -26,6 +26,7 @@ extension KernelDirectCPU: @retroactive DirectSwitchCPU {
 /// from the conformance so tests can exercise it without standing up a
 /// processor; the operation producing `outcome` is tested with the
 /// production scheduler.
+@_semantics("tarwin.context.any")
 func kernelDirectReplyWait(
   _ outcome: BootstrapCPU.ReplyWait
 ) -> DirectSwitchReplyWait<BootstrapCPU.Receiver> {
@@ -64,6 +65,7 @@ extension KernelScheduler {
 
 /// Why a thread returned from the scheduler's direct operation, as IPC's
 /// service machine reports it.
+@_semantics("tarwin.context.any")
 func kernelServiceResume(_ end: KernelDirectEnd) -> ServiceResume {
   switch end {
   case .resumed:

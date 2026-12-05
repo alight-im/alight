@@ -222,8 +222,80 @@ runtime_tools="$work/runtime-tools"
 mkdir -p "$runtime_tools"
 cat > "$runtime_tools/readelf" <<'EOF'
 #!/bin/bash
-case "${READELF_FIXTURE:-clean}" in
-    clean)
+mode=${READELF_FIXTURE:-clean}
+platform=${READELF_PLATFORM:-linux-x86_64}
+case "$platform" in
+    linux-aarch64) interpreter=/lib/ld-linux-aarch64.so.1 ;;
+    *) interpreter=/lib64/ld-linux-x86-64.so.2 ;;
+esac
+want_headers=0
+for arg in "$@"; do
+    [ "$arg" = -l ] && want_headers=1
+done
+
+if [ "$want_headers" -eq 1 ]; then
+    case "$mode" in
+        broken)
+            printf '%s\n' 'readelf: not an ELF binary' >&2
+            exit 1
+            ;;
+        static)
+            printf '%s\n' \
+                'Program Headers:' \
+                '  Type           Offset             VirtAddr           PhysAddr'
+            ;;
+        toolchain-interpreter)
+            printf '%s\n' \
+                'Program Headers:' \
+                '  INTERP         0x000318 0x0000000000000318 0x0000000000000318' \
+                '      [Requesting program interpreter: /opt/swift/usr/libexec/ld-linux]'
+            ;;
+        foreign-interpreter)
+            case "$platform" in
+                linux-aarch64) foreign=/lib64/ld-linux-x86-64.so.2 ;;
+                *) foreign=/lib/ld-linux-aarch64.so.1 ;;
+            esac
+            printf '%s\n' \
+                'Program Headers:' \
+                '  INTERP         0x000318 0x0000000000000318 0x0000000000000318' \
+                "      [Requesting program interpreter: $foreign]"
+            ;;
+        duplicate-interpreter)
+            printf '%s\n' \
+                'Program Headers:' \
+                '  INTERP         0x000318 0x0000000000000318 0x0000000000000318' \
+                '  INTERP         0x000318 0x0000000000000318 0x0000000000000318' \
+                "      [Requesting program interpreter: $interpreter]" \
+                "      [Requesting program interpreter: $interpreter]"
+            ;;
+        unreported-interpreter)
+            printf '%s\n' \
+                'Program Headers:' \
+                '  INTERP         0x000318 0x0000000000000318 0x0000000000000318'
+            ;;
+        dynamic-no-interpreter)
+            printf '%s\n' \
+                'Program Headers:' \
+                '  Type           Offset             VirtAddr           PhysAddr'
+            ;;
+        malformed-interpreter)
+            printf '%s\n' \
+                'Program Headers:' \
+                '  INTERP         0x000318 0x0000000000000318 0x0000000000000318' \
+                '      [Requesting program interpreter: /broken-loader'
+            ;;
+        *)
+            printf '%s\n' \
+                'Program Headers:' \
+                '  INTERP         0x000318 0x0000000000000318 0x0000000000000318' \
+                "      [Requesting program interpreter: $interpreter]"
+            ;;
+    esac
+    exit 0
+fi
+
+case "$mode" in
+    clean|toolchain-interpreter|foreign-interpreter|duplicate-interpreter|unreported-interpreter|malformed-interpreter|dynamic-no-interpreter)
         printf '%s\n' \
             'Dynamic section at offset 0x100 contains 5 entries:' \
             '  Tag        Type                         Name/Value' \
@@ -306,7 +378,7 @@ runtime_fixture="$work/runtime-fixture"
 runtime_validate() {
     mode=$1
     platform=$2
-    env READELF_FIXTURE="$mode" OTOOL_FIXTURE="$mode" \
+    env READELF_FIXTURE="$mode" READELF_PLATFORM="$platform" OTOOL_FIXTURE="$mode" \
         bash "$scripts/validate_runtime_dependencies.sh" \
         "$runtime_fixture" "$platform"
 }
@@ -315,6 +387,32 @@ check "Linux system runtime closure accepted" 0 \
     runtime_validate clean linux-x86_64
 check "fully static Linux binary accepted" 0 \
     runtime_validate static linux-aarch64
+check "Linux toolchain program interpreter refused" 1 \
+    runtime_validate toolchain-interpreter linux-x86_64
+expect_in "toolchain interpreter refusal names the non-portable loader" \
+    "/opt/swift/usr/libexec/ld-linux"
+expect_in "toolchain interpreter refusal names the portable loader" \
+    "/lib64/ld-linux-x86-64.so.2"
+check "Linux foreign-architecture program interpreter refused" 1 \
+    runtime_validate foreign-interpreter linux-aarch64
+expect_in "foreign interpreter refusal names the architecture contract" \
+    "portable linux-aarch64 system loader"
+check "multiple Linux program interpreters refused" 1 \
+    runtime_validate duplicate-interpreter linux-x86_64
+expect_in "duplicate interpreter refusal says so" \
+    "more than one program interpreter"
+check "unreported Linux program interpreter refused" 1 \
+    runtime_validate unreported-interpreter linux-x86_64
+expect_in "unreported interpreter refusal names the count mismatch" \
+    "counts disagree"
+check "malformed Linux program interpreter report refused" 1 \
+    runtime_validate malformed-interpreter linux-x86_64
+expect_in "malformed interpreter refusal says parse failed" \
+    "could not parse the ELF program interpreter"
+check "dynamic Linux binary without an interpreter refused" 1 \
+    runtime_validate dynamic-no-interpreter linux-x86_64
+expect_in "missing dynamic loader refusal says so" \
+    "dynamic dependencies but no program interpreter"
 check "Linux Swift runtime dependency refused" 1 \
     runtime_validate swift linux-x86_64
 expect_in "Swift runtime refusal names the contract" \

@@ -58,12 +58,47 @@ public final class HostProcess: @unchecked Sendable {
     }
     return try spawn(
       executable: executable, arguments: arguments,
-      bootstrapName: bootstrapPort.rawName, startSuspended: startSuspended)
+      bootstrapName: bootstrapPort.rawName, exception: nil, startSuspended: startSuspended)
+  }
+
+  /// The task-host exception set in the exact `HostExceptionPort` wire form:
+  /// hardware faults with `EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES` and
+  /// `ARM_THREAD_STATE64` state.
+  public static var taskExceptionMask: exception_mask_t {
+    exception_mask_t(EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC
+      | EXC_MASK_BREAKPOINT | EXC_MASK_SOFTWARE | EXC_MASK_GUARD)
+  }
+
+  /// Spawns with the child's exception ports already installed. Installation
+  /// is part of the spawn rather than a later command, so user code cannot
+  /// fault in the window before the hosted kernel's handler exists. The
+  /// exception right is borrowed only for the spawn; the kernel installs the
+  /// child's own reference. It must be a send right naming the receive right
+  /// whose service handles the child; a receive or send-once right is not a
+  /// task exception handler.
+  public static func spawn(
+    executable: String, arguments: [String] = [],
+    bootstrapPort: borrowing HostPort, exceptionPort: borrowing HostPort,
+    exceptionMask: exception_mask_t? = nil, startSuspended: Bool = true
+  ) throws -> HostProcess {
+    guard bootstrapPort.kind == .send else {
+      throw HostError("process bootstrap port", code: KERN_INVALID_RIGHT)
+    }
+    guard exceptionPort.kind == .send else {
+      throw HostError("process exception port", code: KERN_INVALID_RIGHT)
+    }
+    let mask = exceptionMask ?? taskExceptionMask
+    guard mask != 0 else { throw HostError("process exception mask", code: EINVAL) }
+    return try spawn(
+      executable: executable, arguments: arguments,
+      bootstrapName: bootstrapPort.rawName,
+      exception: (name: exceptionPort.rawName, mask: mask), startSuspended: startSuspended)
   }
 
   private static func spawn(
     executable: String, arguments: [String],
-    bootstrapName: mach_port_t, startSuspended: Bool
+    bootstrapName: mach_port_t, exception: (name: mach_port_t, mask: exception_mask_t)?,
+    startSuspended: Bool
   ) throws -> HostProcess {
     guard !executable.isEmpty, validCString(executable) else {
       throw HostError("process executable", code: EINVAL)
@@ -79,6 +114,12 @@ public final class HostProcess: @unchecked Sendable {
     guard status == 0 else { throw HostError("posix_spawn task launch attributes", code: status) }
     status = posix_spawnattr_setspecialport_np(&attributes, bootstrapName, TASK_BOOTSTRAP_PORT)
     guard status == 0 else { throw HostError("posix_spawn bootstrap port", code: status) }
+    if let exception {
+      status = posix_spawnattr_setexceptionports_np(
+        &attributes, exception.mask, exception.name,
+        EXCEPTION_DEFAULT | Int32(bitPattern: MACH_EXCEPTION_CODES), ARM_THREAD_STATE64)
+      guard status == 0 else { throw HostError("posix_spawn exception ports", code: status) }
+    }
 
     var allocated: [UnsafeMutablePointer<CChar>] = []
     defer { for string in allocated { free(string) } }

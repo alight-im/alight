@@ -11,7 +11,7 @@ public protocol TimerCallMachine: PortCallMachine {
   /// True when the calling process holds `tessera.power.wake` within its
   /// job's ceiling (Tarwin §17.2 rule 2, §4.5). Read at each call that arms
   /// a wake source, so a revoked entitlement stops granting at once.
-  var wakeEntitled: Bool { @_semantics("tarwin.context.any") get }
+  @_semantics("tarwin.context.any") var wakeEntitled: Bool { get }
   /// Shard `shard` of the timer space now needs firing at the Monotonic
   /// instant `deadline`, sooner than it did. The kernel has the CPU that
   /// owns the shard program its architectural timer again (§17.2 rule 3);

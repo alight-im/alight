@@ -114,6 +114,8 @@ public struct KernelPortNotifications<M: PortCallMachine>: PortNotifications {
   @_semantics("tarwin.context.any")
   public mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
     machine.cancelOperation(port: port, source: source, operation: operation)
+    // Invariant: `objects` is the kernel's pinned object space, alive while
+    // calls run.
     unsafe wakeForCancelledCall(objects, machine, port: port, operation)
   }
 }

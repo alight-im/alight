@@ -64,7 +64,9 @@ private let workDestroyed: UInt8 = 8  // `destroy` was called; sticky
 public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
   /// The rights of a new channel end (Tarwin §9.4): every right a channel
   /// supports, as Channel.create installs them.
-  public static var initialRights: UInt64 { 0x7cf }
+  public static var initialRights: UInt64 {
+    @_semantics("tarwin.context.any") get { 0x7cf }
+  }
 
   /// The kernel's object space: handle lookups run in its read epoch.
   public let objects: UnsafePointer<KernelObjectSpace>

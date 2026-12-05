@@ -19,7 +19,10 @@ public struct KernelObserverPorts<M: PortCallMachine>: SignalPorts {
   @_semantics("tarwin.context.any")
   init(objects: UnsafePointer<KernelObjectSpace>, ports: UnsafePointer<KernelPortSpace>, machine: M)
   {
+    // Invariant: both are the kernel's pinned spaces, alive while calls
+    // run; storing the pointers touches nothing.
     unsafe self.objects = objects
+    // Invariant: as above.
     unsafe self.ports = ports
     self.machine = machine
   }

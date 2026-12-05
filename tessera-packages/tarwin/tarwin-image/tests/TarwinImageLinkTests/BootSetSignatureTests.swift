@@ -14,6 +14,33 @@ private struct GeneratedArchiveSource: ByteSource {
   }
 }
 
+/// A generated archive that answers bounded bulk extents and counts both
+/// kinds of access, so a test can prove which pass the digest took.
+private final class BulkGeneratedArchiveSource: BulkByteSource {
+  let count: UInt64
+  private(set) var bulkReads = 0
+  private(set) var byteReads = 0
+  /// When true every bulk read fails, pinning the exact per-byte fallback.
+  var bulkFails = false
+
+  init(count: UInt64) { self.count = count }
+
+  func byteCount() -> UInt64 { count }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    byteReads += 1
+    return UInt8((offset * 31 + 7) & 0xff)
+  }
+
+  func bytesAt(_ offset: UInt64, count requested: Int) -> [UInt8]? {
+    bulkReads += 1
+    guard !bulkFails, offset <= count, requested >= 0,
+      UInt64(requested) <= count - offset
+    else { return nil }
+    return (0..<requested).map { UInt8(((offset + UInt64($0)) * 31 + 7) & 0xff) }
+  }
+}
+
 @Suite struct BootSetSignatureTests {
   /// The producer's transcript is exactly the domain-separated digest
   /// transcript the consumer reconstructs: the domain string, its NUL
@@ -99,5 +126,44 @@ private struct GeneratedArchiveSource: ByteSource {
     #expect(envelope.count == 8 + chain.count + ed25519SignatureBytes + mldsa65SignatureBytes)
     #expect(Array(envelope[8..<(8 + chain.count)]) == chain)
     #expect(Array(envelope.suffix(mldsa65SignatureBytes)) == proof.mldsa65)
+  }
+
+  /// The whole-archive artifact identity of a bulk byte source is byte-for-byte
+  /// the byte-at-a-time transcript digest across BLAKE3 chunk boundaries,
+  /// while the source is never asked for one byte at a time: a multi-megabyte
+  /// archive is digested in bounded bulk extents, so preparation cost stays
+  /// proportional to the digest work rather than the archive's byte count in
+  /// host calls.
+  @Test func bulkSourceDigestMatchesThePerByteTranscriptInBoundedReads() throws {
+    for count: UInt64 in [0, 1, 1024, 1025, 2048, 2 * 1024 * 1024 + 997] {
+      let bulk = BulkGeneratedArchiveSource(count: count)
+      let perByte = GeneratedArchiveSource(count: count)
+      let chain = try testChain().chain
+      let bulkPrepared = try prepareBootSetDetachedSignature(archive: bulk, chain: chain)
+      let perBytePrepared = try prepareBootSetDetachedSignature(archive: perByte, chain: chain)
+      #expect(bulkPrepared.message == perBytePrepared.message)
+      #expect(bulk.byteReads == 0)
+      if count == 0 {
+        #expect(bulk.bulkReads == 0)
+      } else {
+        #expect(bulk.bulkReads == Int((count - 1) / (1 << 20)) + 1)
+      }
+    }
+  }
+
+  /// A bulk read that cannot supply the archive never becomes digested
+  /// substitute evidence: preparation falls back to the consumer's exact
+  /// byte-at-a-time pass, whose per-byte answers are the reference bytes the
+  /// artifact identity is defined over.
+  @Test func failingBulkReadsFallBackToTheExactPerByteDigest() throws {
+    let count: UInt64 = 4099
+    let bulk = BulkGeneratedArchiveSource(count: count)
+    bulk.bulkFails = true
+    let perByte = GeneratedArchiveSource(count: count)
+    let chain = try testChain().chain
+    let bulkPrepared = try prepareBootSetDetachedSignature(archive: bulk, chain: chain)
+    let perBytePrepared = try prepareBootSetDetachedSignature(archive: perByte, chain: chain)
+    #expect(bulkPrepared.message == perBytePrepared.message)
+    #expect(bulk.byteReads > 0)
   }
 }

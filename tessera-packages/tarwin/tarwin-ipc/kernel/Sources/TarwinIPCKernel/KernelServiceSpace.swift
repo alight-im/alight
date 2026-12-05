@@ -10,6 +10,8 @@ import TarwinSync
 /// copy-on-write transfer, exactly as before the production composition wired
 /// the memory manager through.
 private struct KernelNoServicePageTransfers: ChannelPageTransfers {
+  @_semantics("tarwin.context.any")
+  init() {}
   var pageSize: UInt64 { 0 }
   mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
     .internalFailure
@@ -32,16 +34,32 @@ public struct KernelServiceWork {
   var next = -1, prev = -1
   var flags: UInt8 = 0
 
-  static var wake: UInt8 { 1 }
-  static var teardown: UInt8 { 2 }
-  static var unbind: UInt8 { 4 }
+  static var wake: UInt8 {
+    @_semantics("tarwin.context.any") get { 1 }
+  }
+  static var teardown: UInt8 {
+    @_semantics("tarwin.context.any") get { 2 }
+  }
+  static var unbind: UInt8 {
+    @_semantics("tarwin.context.any") get { 4 }
+  }
 
+  // Invariant: nil refers to no object; a work slot's header is
+  // dereferenced only after `binding` has stored a live one.
   @_semantics("tarwin.context.any")
   public init() { unsafe header = nil }
 }
 
 /// The machine-wide tables of synchronous calls, under the space's lock.
 public struct KernelServiceTables: ~Copyable {
+  @_semantics("tarwin.context.any")
+  init(bindings: ServiceBindingTable, parking: ServiceParking, serving: ServiceParking, queued: QueuedServiceWaits) {
+    self.bindings = bindings
+    self.parking = parking
+    self.serving = serving
+    self.queued = queued
+  }
+
   var bindings: ServiceBindingTable
   /// Receivers parked in Service.receive, by (service, CPU).
   var parking: ServiceParking
@@ -56,6 +74,12 @@ public struct KernelServiceTables: ~Copyable {
 public struct KernelServiceLocal<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   var waiters: ServiceWaiters<CPU>
   var active: ActiveServiceCalls<CPU>
+
+  @_semantics("tarwin.context.any")
+  init(waiters: ServiceWaiters<CPU>, active: ActiveServiceCalls<CPU>) {
+    self.waiters = waiters
+    self.active = active
+  }
 }
 
 public enum KernelServiceReceive: Equatable {
@@ -98,11 +122,19 @@ public enum KernelServiceStart: Equatable {
     areaNames: UnsafeMutableBufferPointer<UInt64>? = nil,
     areaTransit: UnsafeMutableBufferPointer<ObjectGrant>? = nil
   ) {
+    // Invariant: the caller keeps every buffer pinned while the thread may
+    // be parked, as `KernelServiceSpace.receive` requires; storing the
+    // pointers themselves touches nothing.
     unsafe self.bytes = bytes
+    // Invariant: as above.
     unsafe self.names = names
+    // Invariant: as above.
     unsafe self.size = size
+    // Invariant: as above.
     unsafe self.areaBytes = areaBytes
+    // Invariant: as above.
     unsafe self.areaNames = areaNames
+    // Invariant: as above.
     unsafe self.areaTransit = areaTransit
   }
 }
@@ -261,10 +293,16 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
   {
     lock.lock()
     defer { lock.unlock() }
+    // Invariant: the pair keeps both of its headers mapped while its lock
+    // is held.
     guard let end = unsafe pair.end(of: endpoint),
+      // Invariant: `tables` is the pinned storage the initializer was
+      // promised; `endpoint` is a header of `pair`, kept mapped while the
+      // pair's lock is held.
       let service = unsafe tables.pointee.bindings.binding(
         endpoint: endpoint.pointee.koid, pair: pair, end: end)
     else { return 0 }
+    // Invariant: `tables` is the pinned storage the initializer was promised.
     return unsafe tables.pointee.parking.parked(service: service.service, cpu: cpu)
   }
 
@@ -394,36 +432,52 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     graph: inout WaitPropagation, baseClass: (UInt64) -> UInt8?,
     apply: (UInt64, UInt8) -> Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceReceive {
+    // Invariant: `endpoint` is referenced by the caller and `pair` keeps
+    // both of its headers mapped while its lock is held.
     guard let end = unsafe pair.end(of: endpoint) else { return .failed(.invalidArgument) }
     lock.lock()
     defer { lock.unlock() }
     var full = false
+    // Invariant: `tables` is the pinned storage the initializer was promised.
     guard let service = unsafe binding(endpoint, pair, end, full: &full) else {
       return full ? .exhausted : .failed(.peerClosed)
     }
     if pair.peek(at: end) != nil {
+      // Invariant: `bytes`, `names` and `size` are pinned for the call as
+      // the caller promised, and a queued request is read into no more
+      // than their counts.
       let result = unsafe ServiceQueuedReceiver.receive(
         service: service, pair: &pair, into: bytes, names: names, table: &table,
         size: &size.pointee, transfers: &transfers, notify: notify)
       switch result {
       case .received(let transaction):
         // Not waiting: the request came from an asynchronous call.
+        // Invariant: `tables` is the pinned storage the initializer was
+        // promised.
         _ = unsafe tables.pointee.queued.serve(
           service: service.service, transaction: transaction, server: server, graph: &graph,
           baseClass: baseClass, apply: apply)
+        // Invariant: `size` is the pinned output the caller promised.
         return unsafe .received(
           transaction: transaction, bytes: size.pointee.bytes, handles: size.pointee.handles)
       case .ordinaryMessage: return .ordinaryMessage
       case .unavailable(let status): return .failed(status)
       }
     }
+    // Invariant: `bytes`, `names` and the area buffers stay pinned while
+    // the thread may be parked, as the caller promised; each rebased
+    // prefix is inside its buffer by the count taken.
     let area = unsafe ServiceArea(
       bytes: .init(rebasing: (areaBytes ?? bytes).prefix(min(128, bytes.count))),
       names: .init(rebasing: (areaNames ?? names).prefix(min(4, names.count))),
       size: size, table: table,
       transit: areaTransit.map {
+        // Invariant: as above.
         unsafe .init(start: $0.baseAddress, count: min(min($0.count, 4), names.count))
       })
+    // Invariant: `locals` is the per-CPU slab the initializer was promised
+    // and `index` is a CPU of it; the area is pinned as promised above
+    // while the thread is parked.
     if unsafe locals[Int(index)].waiters.receive(
       service: service, pair: pair, into: area, cpu: &cpu, now: now,
       parking: &tables.pointee.parking, on: index)
@@ -509,17 +563,26 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceStart {
     let serverEnd: ChannelEnd = end == .a ? .b : .a
+    // Invariant: the pair keeps both of its headers mapped while its lock
+    // is held.
     let endpoint = unsafe pair.header(of: serverEnd)
     lock.lock()
     defer { lock.unlock() }
     var full = false
+    // Invariant: `tables` is the pinned storage the initializer was
+    // promised; `endpoint` is a header of `pair`, kept mapped while the
+    // pair's lock is held.
     guard let service = unsafe binding(endpoint, pair, serverEnd, full: &full),
       let slot = unsafe tables.pointee.bindings.slot(endpoint: service.endpoint)
     else { return .failed(code: full ? 30 : 27) }
     // A donation is recorded by (service, CPU) so a close finds it; without
     // room for the record the request is queued instead.
+    // Invariant: `tables` is the pinned storage the initializer was promised.
     let switchable = unsafe direct
       && tables.pointee.serving.canPark(service: service.service, cpu: index)
+    // Invariant: `tables` and the per-CPU slabs are the pinned storage the
+    // initializer was promised; `peer`, when given, is a locked table
+    // distinct from `sender`, and `output` stays pinned until the call ends.
     let start = unsafe BlockingChannelCall<CPU>.start(
       service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
       cpu: &cpu, on: index, waiters: &locals[Int(index)].waiters,
@@ -529,13 +592,18 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       retire: retire, notify: notify, direct: switchable)
     switch start {
     case .switched:
+      // Invariant: `tables` is the pinned storage the initializer was
+      // promised.
       guard unsafe tables.pointee.serving.park(service: service.service, cpu: index) else {
         preconditionFailure("serving directory changed under the service lock")
       }
+      // Invariant: the payload of `start` is what `start` itself keeps
+      // pinned for the call's life.
       return unsafe .started(start, service: service.service, notify: nil)
     case .blocked(_, let wake):
       var other: UInt32? = nil
       if case .remote(let remote) = wake { other = requestWake(slot, on: remote) }
+      // Invariant: as for the `.switched` case above.
       return unsafe .started(start, service: service.service, notify: other)
     case .failed(let code): return .failed(code: code)
     }
@@ -645,10 +713,14 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceReply {
+    // Invariant: `endpoint` is referenced by the caller and `pair` keeps
+    // both of its headers mapped while its lock is held.
     guard let end = unsafe pair.end(of: endpoint) else { return .failed(.invalidArgument) }
     lock.lock()
     defer { lock.unlock() }
     guard
+      // Invariant: `tables` is the pinned storage the initializer was
+      // promised; `endpoint` is kept mapped while the pair's lock is held.
       let service = unsafe tables.pointee.bindings.binding(
         endpoint: endpoint.pointee.koid, pair: pair, end: end)
     else { return .notFound }
@@ -656,19 +728,28 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       // The area a parked server takes its next request in, decided before
       // the reply: nothing may fail once the caller has its answer.
       var area: ServiceArea? = nil
+      // Invariant: `locals` is the per-CPU slab the initializer was
+      // promised and `index` is a CPU of it.
       if let wait = wait,
         unsafe locals[Int(index)].waiters.canAdopt(
           service: service, pair: pair, parking: tables.pointee.parking, on: index)
       {
+        // Invariant: the buffers of `wait` are pinned as `receive` requires
+        // of its own while the thread may be parked; each rebased prefix
+        // is inside its buffer by the count taken.
         unsafe area = ServiceArea(
           bytes: .init(rebasing: (wait.areaBytes ?? wait.bytes).prefix(min(128, wait.bytes.count))),
           names: .init(rebasing: (wait.areaNames ?? wait.names).prefix(min(4, wait.names.count))),
           size: wait.size, table: sender,
           transit: wait.areaTransit.map {
+            // Invariant: as above.
             unsafe .init(start: $0.baseAddress, count: min(min($0.count, 4), wait.names.count))
           })
       }
       var parked: CPU.Receiver? = nil
+      // Invariant: `locals` is the per-CPU slab the initializer was
+      // promised and `index` is a CPU of it; `receiver`, when given, is a
+      // locked table distinct from `sender`.
       let result = unsafe locals[Int(index)].active.reply(
         service: service, transaction: transaction, channel: &pair, now: now, cpu: &cpu,
         message: message, sender: &sender, peer: receiver, transfers: &transfers,
@@ -676,8 +757,13 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
         invalidate: invalidate, retire: retire, notify: notify)
       switch result {
       case .replied:
+        // Invariant: `tables` is the pinned storage the initializer was
+        // promised.
         unsafe tables.pointee.serving.unpark(service: service.service, cpu: index)
         if let parked, let area = area {
+          // Invariant: `locals` is the per-CPU slab the initializer was
+          // promised and `index` is a CPU of it; the area is pinned while
+          // the adopted receiver is parked, as `receive` requires.
           unsafe locals[Int(index)].waiters.adopt(
             parked, service: service, into: area, parking: &tables.pointee.parking, on: index)
           return .switchedAndParked
@@ -689,6 +775,9 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       case .inconsistent: return .inconsistent
       }
     }
+    // Invariant: `tables` is the pinned storage the initializer was
+    // promised; `receiver`, when given, is a locked table distinct from
+    // `sender`.
     let result = unsafe BlockingChannelCall<CPU>.replyQueued(
       service: service, transaction: transaction, pair: &pair, queued: tables.pointee.queued,
       message: message, sender: &sender, transfers: &transfers,

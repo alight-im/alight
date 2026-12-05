@@ -9,9 +9,16 @@ import TarwinLoader
 /// The code of the image: the indirect-branch landing pad the machine's
 /// profile requires at the entry, then three typed local function entries.
 /// Two authenticate relocation slots; the first and third are a dispatch
-/// set's fallback and preferred candidates.
-func entryCode(_ machine: UInt16) -> [UInt8]? {
-  var code = [UInt8](repeating: 0, count: 0x40)
+/// set's fallback and preferred candidates. A process executable places its
+/// startup entry at 0x10 so the fixed startup type evidence before it lies
+/// inside the executable segment; a library has no startup entry and keeps
+/// the compact layout.
+func entryCode(_ machine: UInt16, processEntry: Bool = false) -> [UInt8]? {
+  let startupAt = processEntry ? 0x10 : 0
+  let firstTarget = processEntry ? 0x20 : 0x10
+  let secondTarget = processEntry ? 0x30 : 0x20
+  let thirdTarget = processEntry ? 0x40 : 0x30
+  var code = [UInt8](repeating: 0, count: processEntry ? 0x50 : 0x40)
   func write(_ bytes: [UInt8], _ at: Int) {
     for index in 0..<bytes.count { code[at + index] = bytes[index] }
   }
@@ -19,21 +26,21 @@ func entryCode(_ machine: UInt16) -> [UInt8]? {
   let secondTag: UInt32 = 0xd8d1_d4c7
   switch machine {
   case ElfMachine.aarch64:
-    write([0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6], 0)
-    for (target, tag) in [(0x10, firstTag), (0x20, secondTag), (0x30, firstTag)] {
+    write([0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6], startupAt)
+    for (target, tag) in [(firstTarget, firstTag), (secondTarget, secondTag), (thirdTarget, firstTag)] {
       write(little(UInt64(tag), 4), target - 4)
       write([0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6], target)
     }
   case ElfMachine.x64:
-    write([0xf3, 0x0f, 0x1e, 0xfa, 0xc3], 0)
-    for (target, tag) in [(0x10, firstTag), (0x20, secondTag), (0x30, firstTag)] {
+    write([0xf3, 0x0f, 0x1e, 0xfa, 0xc3], startupAt)
+    for (target, tag) in [(firstTarget, firstTag), (secondTarget, secondTag), (thirdTarget, firstTag)] {
       code[target - 5] = 0xb8
       write(little(UInt64(tag), 4), target - 4)
       write([0xf3, 0x0f, 0x1e, 0xfa, 0xc3], target)
     }
   case ElfMachine.rv64:
-    write([0x17, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00], 0)
-    for (target, tag) in [(0x10, firstTag), (0x20, secondTag), (0x30, firstTag)] {
+    write([0x17, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00], startupAt)
+    for (target, tag) in [(firstTarget, firstTag), (secondTarget, secondTag), (thirdTarget, firstTag)] {
       write(little(UInt64(tag), 4), target - 4)
       write(little(UInt64(tag << 12 | 0x17), 4), target)
       write([0x67, 0x80, 0x00, 0x00], target + 4)
@@ -127,6 +134,9 @@ private func finishSignedProbeImage(
     guard let plan = inspectImageInitializers(
       signed, file: bytes, machine: machine, context: .processMainThread)
     else { return false }
+    if requiresEntry && !validUserProcessEntry(image: signed, file: bytes, machine: machine) {
+      return false
+    }
     return plan.count == initializerCount
   }
 }
@@ -134,12 +144,13 @@ private func finishSignedProbeImage(
 /// The signed image, or nil when the loader's own inspection does not accept
 /// what was laid out.
 func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
-  guard let code = entryCode(machine), let target = baselineTargetNote(machine),
+  guard let code = entryCode(machine, processEntry: true), let target = baselineTargetNote(machine),
     let optionalFeature = optionalDispatchFeature(machine)
   else { return nil }
   let codeAt = 0x4000
   let dataAt = 0x8000
   let metadataAt = 0xc000
+  let entryAt = codeAt + 0x10
   let dataBytes = 0x310
   let firstTag: UInt64 = 0xd441_5060
   let secondTag: UInt64 = 0xd8d1_d4c7
@@ -172,8 +183,8 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
     little(UInt64(names.count), 2) + names.flatMap { text($0) }
   }
   let dispatch = little(UInt64(dataAt + 0x20), 8) + little(firstTag, 4) + little(2, 2)
-    + little(UInt64(codeAt + 0x30), 8) + featureSet([optionalFeature])
-    + little(UInt64(codeAt + 0x10), 8) + featureSet([])
+    + little(UInt64(codeAt + 0x40), 8) + featureSet([optionalFeature])
+    + little(UInt64(codeAt + 0x20), 8) + featureSet([])
   // The feature byte follows the exactly-sized import slot area. Its name is
   // the same optional CPU feature as the preferred dispatch candidate, so a
   // CPU snapshot determines both independent forms of dispatch state. The TLS
@@ -196,8 +207,8 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   let initializerBytes = [0x54, 0x49, 0x4e, 0x49] + little(1, 2) + little(0, 2)
     + little(2, 4) + little(0, 4)
-    + initializerRecord(0x30, priority: 4, index: 9)
-    + initializerRecord(0x10, priority: 4, index: 11)
+    + initializerRecord(0x40, priority: 4, index: 9)
+    + initializerRecord(0x20, priority: 4, index: 11)
   let tables = [
     relative, authenticated, functionImport, runtime, dispatch, tlsOffsets, little(0, 4),
     featureBytes, dispatchFields,
@@ -233,7 +244,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   var file = [UInt8](repeating: 0, count: notesAt + notes.count)
   func put(_ bytes: [UInt8], _ at: Int) { file.replaceSubrange(at..<at + bytes.count, with: bytes) }
   put([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0)
-  put(little(3, 2) + little(UInt64(machine), 2) + little(1, 4) + little(UInt64(codeAt), 8)
+  put(little(3, 2) + little(UInt64(machine), 2) + little(1, 4) + little(UInt64(entryAt), 8)
     + little(64, 8) + little(UInt64(sectionsAt), 8) + little(0, 4) + little(64, 2)
     + little(56, 2) + little(5, 2) + little(64, 2) + little(12, 2) + little(11, 2), 16)
   func program(
@@ -253,19 +264,35 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
     + little(8, 8) + little(0x10, 8) + little(8, 8), 64 + 3 * 56)
   program(4, 4, 4, notesAt, 0, notes.count, 4)
   put(code, codeAt)
+  // `_tarwin_process_start` carries the startup ABI's fixed typed-entry
+  // evidence immediately before the first instruction (and, on rv64, as the
+  // LPAD label). The bytes precede the first instruction inside the same
+  // file-backed executable page; they are not another entry.
+  switch machine {
+  case ElfMachine.aarch64:
+    put(little(UInt64(TarwinProcessEntry.typeTag), 4), entryAt - 4)
+  case ElfMachine.x64:
+    file[entryAt - 5] = 0xb8
+    put(little(UInt64(TarwinProcessEntry.typeTag), 4), entryAt - 4)
+  case ElfMachine.rv64:
+    put(little(UInt64(TarwinProcessEntry.typeTag), 4), entryAt - 4)
+    put(little(UInt64(TarwinProcessEntry.typeTag << 12 | 0x17), 4), entryAt)
+  default:
+    return nil
+  }
   // Original words of the relocation slots: RVAs that become virtual
   // addresses when the image's load bias is added. Import, runtime and
   // dispatch slots start zero; binding installs their selected addresses. The
   // feature byte's signed zero is likewise input state, not CPU evidence;
   // the TLS slot's zero is not yet a thread-layout offset.
   put(little(1, 4) + little(0, 4) + little(1, 4) + little(1, 4), dataAt)
-  put(little(UInt64(codeAt), 8), dataAt + 0x100)
-  put(little(UInt64(codeAt + 4), 8), dataAt + 0x108)
-  put(little(UInt64(codeAt + 0x10), 8), dataAt + 0x200)
-  put(little(UInt64(codeAt + 0x20), 8), dataAt + 0x208)
+  put(little(UInt64(entryAt), 8), dataAt + 0x100)
+  put(little(UInt64(entryAt + 4), 8), dataAt + 0x108)
+  put(little(UInt64(entryAt + 0x10), 8), dataAt + 0x200)
+  put(little(UInt64(entryAt + 0x20), 8), dataAt + 0x208)
   // The signed dispatch-field input is the fallback candidate's RVA, as
   // TLD1 version 2 requires; it is not the selected virtual address.
-  put(little(UInt64(codeAt + 0x10), 8), dataAt + 0x38)
+  put(little(UInt64(codeAt + 0x20), 8), dataAt + 0x38)
   put([0x54, 0x4c, 0x53, 0x31, 0x32, 0x33, 0x34, 0x35], dataAt + 0x300)
   put(directory, directoryAt)
   put(initializerBytes, initializerAt)

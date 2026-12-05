@@ -202,16 +202,24 @@ func kvmGateExitRequestIsLatchedAndWakesAnIdleCpu() throws {
   #expect(cpu.completePortOutput(port: 0x80, width: 1, data: 0))
 
   // The guest idles with interrupts off: the run blocks in the kernel
-  // until another thread requests the exit.
+  // until another thread requests the exit. While execution owns the vCPU,
+  // closing its handle is refused: the machine and its memory may be closed
+  // only after that execution has left the kernel.
+  final class CloseAnswer: @unchecked Sendable { var closeWhileRunning = true }
+  let answer = CloseAnswer()
   let hypervisor = guest.hypervisor
+  let gate = guest.gate
   let handle = cpu.handle
   let waker = try #require(
     HostThread {
       usleep(50_000)
+      answer.closeWhileRunning = gate.close(handle: handle)
       _ = hypervisor.requestExit(cpu: handle)
     })
   #expect(try #require(cpu.run()).reason == .canceled)
   waker.join()
+  #expect(!answer.closeWhileRunning)
+  #expect(gate.close(handle: handle))
 }
 
 @Test(.enabled(if: kvmAvailable))

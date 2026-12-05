@@ -105,9 +105,12 @@ func verificationBootSet(
     #expect(streamed == buffered)
   }
 
-  /// A source with bulk extents uses them for every member digest and every
-  /// native-image member, while the proof remains the same inventory and
-  /// signature evidence.
+  /// A source with bulk extents uses them for every member digest, every
+  /// native-image member and the whole-archive identity digest, while the
+  /// proof remains the same inventory and signature evidence. The copy count
+  /// is the bounded pass count rather than any per-byte cost: twelve member
+  /// digest and native-image extent copies plus the archive's own 1 MiB
+  /// digest extents.
   @Test func bulkByteSourcesSupplyMemberDigestsAndNativeImageExtents() throws {
     let fixture = try verificationBootSet()
     let source = BulkCountingArchiveBytes(bytes: fixture.archive)
@@ -115,7 +118,8 @@ func verificationBootSet(
       source, architecture: .aarch64, driverNames: [bootDriverPath])
     let buffered = try verifyBootSetArtifact(
       fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
-    #expect(streamed == buffered && source.extentCopies == 12)
+    let archiveDigestExtents = (fixture.archive.count - 1) / (1 << 20) + 1
+    #expect(streamed == buffered && source.extentCopies == 12 + archiveDigestExtents)
   }
 
   /// Changing a member after packing is the exact member-digest refusal of

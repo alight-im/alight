@@ -157,8 +157,13 @@ public struct KernelPollSpace: ~Copyable, @unchecked Sendable {
     lock.lock()
     let answer = directory[0].revoke(process: process)
     var held: UnsafePointer<ObjectHeader>? = nil
+    // Invariant: the directory's slots are the pinned storage the
+    // initializer was promised; a released CPU's header is referenced by
+    // its grant while the lock is held.
     if case .released(let cpu) = answer { unsafe held = released(Int(cpu)) }
     lock.unlock()
+    // Invariant: `held` is nil or a header whose reference the release
+    // above transferred here.
     unsafe drop(held, machine: machine)
     return answer
   }
@@ -184,12 +189,18 @@ public struct KernelPollSpace: ~Copyable, @unchecked Sendable {
   /// A ring port was shut: it leaves the directory. Called with no handle
   /// table or port locked.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public func withdraw<M: CallMachine>(port: UInt64, machine: M) -> RingPollWithdrawal {
     lock.lock()
     let answer = directory[0].withdraw(port: port)
     var held: UnsafePointer<ObjectHeader>? = nil
+    // Invariant: the directory's slots are the pinned storage the
+    // initializer was promised; a withdrawn CPU's header is referenced by
+    // its grant while the lock is held.
     if case .withdrawn(let cpu?) = answer { unsafe held = released(Int(cpu)) }
     lock.unlock()
+    // Invariant: `held` is nil or a header whose reference the release
+    // above transferred here.
     unsafe drop(held, machine: machine)
     return answer
   }
@@ -214,8 +225,12 @@ public struct KernelPollSpace: ~Copyable, @unchecked Sendable {
   {
     lock.lock()
     let result = body(&directory[0])
+    // Invariant: the directory's slots are the pinned storage the
+    // initializer was promised; a released CPU's header is referenced by
+    // its grant while the lock is held.
     let held = unsafe released(cpu)
     lock.unlock()
+    // Invariant: the tuple carries `held` exactly as `released` handed it.
     return unsafe (result, held)
   }
 }
@@ -246,6 +261,8 @@ public struct KernelRingPoller<M: PortCallMachine>: RingPollMachine {
   // Invariant: The caller's promise above, taken once.
   public init(polling: UnsafePointer<KernelPollSpace>, cpu: UInt32, machine: M, settleLimit: Int = 64)
   {
+    // Invariant: `polling` is pinned kernel storage that outlives the
+    // poller; storing the pointer touches nothing.
     unsafe self.polling = polling
     self.cpu = cpu
     self.machine = machine

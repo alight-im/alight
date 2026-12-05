@@ -11,8 +11,12 @@
 # Validation is deliberately separate from validate_binary.sh's object-format
 # proof: that proof is byte-only and platform-neutral, while dependency
 # inspection uses the host platform's readelf or otool on the builder that
-# produced the artifact. Linux artifacts are inspected again after the
-# artifact round-trip in the Ubuntu release job.
+# produced the artifact. Linux validation also requires the architecture's
+# standard glibc program interpreter when the ELF is dynamically linked: an
+# interpreter baked into the build container's layout is as non-portable as
+# an RPATH even when every NEEDED entry is a bare system soname, while a
+# fully static executable has no interpreter to validate. Linux artifacts are
+# inspected again after the artifact round-trip in the Ubuntu release job.
 #
 # Usage: validate_runtime_dependencies.sh <file> <platform>
 #   platform: macos-arm64 | linux-x86_64 | linux-aarch64
@@ -43,11 +47,81 @@ validate_linux() {
     # whose exit status is exact, while a substitution interposes a subshell
     # whose own death can masquerade as the tool having failed.
     dynamic=$(mktemp "${TMPDIR:-/tmp}/tarwin-runtime-inspection.XXXXXX")
-    trap 'rm -f "$dynamic"' EXIT
+    program_headers=$(mktemp "${TMPDIR:-/tmp}/tarwin-program-headers.XXXXXX")
+    trap 'rm -f "$dynamic" "$program_headers"' EXIT
     if ! LC_ALL=C "$readelf_tool" -d "$file" >"$dynamic" 2>&1; then
         echo "$file: could not inspect ELF dynamic dependencies" >&2
         cat "$dynamic" >&2
         exit 1
+    fi
+    if ! LC_ALL=C "$readelf_tool" -l "$file" >"$program_headers" 2>&1; then
+        echo "$file: could not inspect ELF program headers" >&2
+        cat "$program_headers" >&2
+        exit 1
+    fi
+
+    # The INTERP program-header type and its decoded payload must agree.
+    # Counting the type as well as the payload keeps a dynamically linked
+    # artifact from being mistaken for a static one when readelf cannot decode
+    # or a future tool prints the payload in a shape this validator does not
+    # understand. The payload parser uses the line's final bracket rather than
+    # a character-class guess: even a punctuation-bearing foreign loader path
+    # must be inspected well enough to refuse, never overlooked as static.
+    interpreter_header_count=$(awk '
+        $1 == "INTERP" { count += 1 }
+        END { print count + 0 }
+    ' "$program_headers")
+    if ! interpreters=$(awk '
+        BEGIN { prefix = "[Requesting program interpreter: " }
+        {
+            start = index($0, prefix)
+            if (start == 0) next
+            text = substr($0, start + length(prefix))
+            if (length(text) < 2 ||
+                    substr(text, length(text), 1) != "]") {
+                malformed = 1
+                next
+            }
+            value = substr(text, 1, length(text) - 1)
+            if (value == "") {
+                malformed = 1
+            } else {
+                print value
+            }
+        }
+        END { exit malformed ? 1 : 0 }
+    ' "$program_headers"); then
+        echo "$file: could not parse the ELF program interpreter" >&2
+        exit 1
+    fi
+    interpreter_count=$(printf '%s\n' "$interpreters" | sed '/^$/d' | wc -l | tr -d ' ')
+    if [ "$interpreter_header_count" -ne "$interpreter_count" ]; then
+        echo "$file: ELF program-header and interpreter payload counts disagree" >&2
+        exit 1
+    fi
+    if [ "$interpreter_count" -gt 1 ]; then
+        echo "$file: ELF carries more than one program interpreter" >&2
+        exit 1
+    fi
+    if [ "$interpreter_count" -eq 1 ]; then
+        interpreter=$interpreters
+        case "$platform" in
+            linux-x86_64)
+                expected_interpreter=/lib64/ld-linux-x86-64.so.2
+                ;;
+            linux-aarch64)
+                expected_interpreter=/lib/ld-linux-aarch64.so.1
+                ;;
+            *)
+                echo "unknown Linux platform '$platform'" >&2
+                exit 2
+                ;;
+        esac
+        if [ "$interpreter" != "$expected_interpreter" ]; then
+            echo "$file: ELF program interpreter '$interpreter' is not the portable $platform system loader '$expected_interpreter'" >&2
+            echo "a release executable must enter through the architecture's standard system loader, not a toolchain or build-container path" >&2
+            exit 1
+        fi
     fi
     dependencies=$(awk '
         /\(NEEDED\)/ {
@@ -57,6 +131,11 @@ validate_linux() {
             }
         }
     ' "$dynamic")
+    if [ -n "$dependencies" ] && [ "$interpreter_count" -eq 0 ]; then
+        echo "$file: ELF carries dynamic dependencies but no program interpreter" >&2
+        echo "a dynamically linked release executable cannot start without its system loader" >&2
+        exit 1
+    fi
     search_paths=$(awk '
         /\((RPATH|RUNPATH)\)/ {
             line = $0
@@ -107,7 +186,11 @@ validate_linux() {
         exit 1
     fi
 
-    echo "$file: no Swift toolchain or non-portable path runtime dependencies"
+    if [ "$interpreter_count" -eq 1 ]; then
+        echo "$file: no Swift toolchain or non-portable path runtime dependencies; portable program interpreter $interpreter"
+    else
+        echo "$file: no Swift toolchain or non-portable path runtime dependencies; no program interpreter"
+    fi
 }
 
 validate_macos() {

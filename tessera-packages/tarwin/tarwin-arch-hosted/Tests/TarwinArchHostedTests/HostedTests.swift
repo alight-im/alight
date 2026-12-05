@@ -221,6 +221,53 @@ final class HostedTests: XCTestCase {
       executable: "/usr/bin/true", bootstrapPort: receive))
     XCTAssertThrowsError(try HostProcess.spawn(
       executable: "/usr/bin/true", arguments: ["BAD\u{0}ARGUMENT"], bootstrapPort: bootstrapSend))
+    XCTAssertThrowsError(try HostProcess.spawn(
+      executable: "/usr/bin/true", bootstrapPort: bootstrapSend, exceptionPort: receive))
+    XCTAssertThrowsError(try HostProcess.spawn(
+      executable: "/usr/bin/true", bootstrapPort: bootstrapSend, exceptionPort: bootstrapSend,
+      exceptionMask: 0))
+  }
+
+  /// A task host's exception handler exists before its first user instruction:
+  /// the spawn itself installs the exception port, so a fault at the child's
+  /// entry reaches the parent handler rather than escaping through the window
+  /// a post-launch installation command would have.
+  func testHostProcessSpawnInstallsExceptionPortBeforeEntry() throws {
+    final class Sink: HostExceptionSink, @unchecked Sendable {
+      let fault = DispatchSemaphore(value: 0)
+      func handle(_ exception: HostException) -> HostExceptionDisposition {
+        guard exception.kind == .badAccess, exception.faultAddress == 0x1000,
+          exception.handlingError == KERN_SUCCESS
+        else { return .terminate }
+        fault.signal()
+        var resumed = exception.state
+        resumed.pc += 4
+        return .resume(resumed)
+      }
+      func taskTerminationFinished(_ exception: HostException, status: Int32) {}
+    }
+
+    let sink = Sink()
+    let exceptions = try HostExceptionPort(sink: sink)
+    try withExtendedLifetime(exceptions) {
+      let exceptionSend = try exceptions.makeSend()
+      let bootstrap = try HostPort.receive()
+      let bootstrapSend = try bootstrap.makeSend()
+      let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent()
+        .appendingPathComponent("HostedExceptionProbe")
+      let process = try HostProcess.spawn(
+        executable: binary.path, arguments: ["--fault-only"],
+        bootstrapPort: bootstrapSend, exceptionPort: exceptionSend)
+      let queue = try HostEventQueue()
+      let exitToken = try process.registerExit(on: queue)
+      try process.resume()
+      XCTAssertEqual(sink.fault.wait(timeout: .now() + 2), .success)
+      let events = try queue.wait(timeoutNanos: 2_000_000_000)
+      XCTAssertEqual(events.first?.token, exitToken)
+      let exit = try XCTUnwrap(process.reap())
+      XCTAssertEqual(exit.exitCode, 7)
+      XCTAssertNil(exit.terminatingSignal)
+    }
   }
 
   func testWorkerPolicy() throws {

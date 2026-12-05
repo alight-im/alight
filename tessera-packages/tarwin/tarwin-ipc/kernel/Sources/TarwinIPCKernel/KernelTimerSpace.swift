@@ -196,7 +196,9 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
     @_semantics("tarwin.context.any") get { retired.load(ordering: .acquiring) }
   }
   /// The most live timer objects one process may create (Tarwin §32).
-  public static var maximumPerProcess: Int { 65_536 }
+  public static var maximumPerProcess: Int {
+    @_semantics("tarwin.context.any") get { 65_536 }
+  }
 
   /// Shards: the CPUs that program a timer for this space.
   public var shardCount: Int {
