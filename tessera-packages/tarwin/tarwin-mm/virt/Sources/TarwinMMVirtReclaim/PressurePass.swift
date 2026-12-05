@@ -104,7 +104,7 @@ private func executeVirtPressurePassCore<H: MatchTable>(
   withPoolSegment: PoolSegmentAccess,
   director: borrowing VirtFaultDirector,
   invalidate: (VirtShareEntry) -> Bool,
-  runAgingEpoch: () -> Void,
+  consumeAgingEpoch: (PoolCompressedAgingReport) -> Void,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
   var revocationCursor = VirtTranslationRevocationCursor()
@@ -120,7 +120,11 @@ private func executeVirtPressurePassCore<H: MatchTable>(
               space: space, directory: directory, thresholds: thresholds,
               swapEnabled: swapEnabled)
           },
-          runAgingEpoch: runAgingEpoch,
+          runAgingEpoch: {
+            let aging = executePoolAgingEpoch(
+              space: space, directory: &directory, withPoolSegment: withPoolSegment)
+            consumeAgingEpoch(aging)
+          },
           measureFreePages: measureFreePages
         ) { rung, pages in
           switch rung {
@@ -170,8 +174,9 @@ private func executeVirtPressurePassCore<H: MatchTable>(
 /// Execute one complete measured pressure pass over the real memory owner,
 /// with every rung of the ladder dispatched to its virt-joined mechanism.
 /// This entry point owns reclamation only; compositions that also run
-/// background LZ4-to-zstd maintenance use `executeVirtPressureMaintenancePass`
-/// so both consumers share one physical aging epoch.
+/// background codec and shard-evacuation maintenance use
+/// `executeVirtPressureMaintenancePass` so all consumers share one physical
+/// aging epoch and one fixed maintenance quantum.
 public func executeVirtPressurePass<H: MatchTable>(
   clock: inout AgingClock,
   freePages: UInt64,
@@ -206,23 +211,22 @@ public func executeVirtPressurePass<H: MatchTable>(
     backingScratch: backingScratch, unpinFilePage: unpinFilePage,
     withPoolSegment: withPoolSegment, director: director,
     invalidate: invalidate,
-    runAgingEpoch: {
-      _ = executePoolAgingEpoch(
-        space: space, directory: &directory, withPoolSegment: withPoolSegment)
-    },
+    consumeAgingEpoch: { _ in },
     measureFreePages: measureFreePages)
 }
 
-/// State of one unified pressure/recompression maintenance composition. The
-/// aging clock is readable but not externally advanceable, and the
-/// recompression scheduler is not public at all: no caller can inject an
-/// aging notice that would run after reclamation availability was already
-/// snapshotted. Aging epochs therefore have exactly one owner — this state's
-/// pressure-pass clock — while full conversion quanta still continue through
-/// the recompression scheduler's bounded continuation rule.
+/// State of one unified pressure/background maintenance composition. The
+/// aging clock is readable but not externally advanceable, and neither
+/// scheduler is externally mutable: no caller can inject an aging notice that
+/// would run after reclamation availability was already snapshotted, nor
+/// retarget an evacuation victim outside the serialized pass. Aging epochs
+/// therefore have exactly one owner — this state's pressure-pass clock — while
+/// conversion and victim-shard quanta continue through their bounded
+/// continuation rules.
 public struct VirtPressureMaintenanceState {
   var clockStorage = AgingClock()
   var recompression = VirtRecompressionMaintenanceState()
+  var evacuation = VirtEvacuationMaintenanceState()
 
   /// A snapshot of the pressure aging clock. It is intentionally a
   /// getter-only copy: callers may inspect epoch evidence but cannot advance
@@ -237,28 +241,40 @@ public struct VirtPressureMaintenanceState {
   public var recompressionContinuationPending: Bool {
     recompression.continuationPending
   }
+
+  /// Whether the last evacuation quantum ended inside a victim shard with a
+  /// clean full budget and therefore owes the next maintenance turn continued
+  /// work on that exact victim.
+  public var evacuationContinuationPending: Bool {
+    evacuation.continuationPending
+  }
 }
 
 /// What one unified pressure-thread maintenance turn did. `reclaim` is the
 /// measured ladder pass. `recompression` is nil only when that turn neither
-/// opened an aging epoch nor owed continuation; when it is present its cause
-/// distinguishes first aging-caused maintenance from continuation that
-/// deliberately performs no second aging epoch.
+/// opened an aging epoch nor owed conversion continuation. `evacuation` is
+/// likewise nil unless an aging epoch opened or victim continuation was owed;
+/// a non-nil evacuation report may contain only fixed selection evidence when
+/// no fragmented victim exists.
 public struct VirtPressureMaintenanceReport {
   public var reclaim: ReclaimPassReport
   public var recompression: VirtRecompressionMaintenanceReport?
+  public var evacuation: VirtEvacuationMaintenanceReport?
 
   public init(
     reclaim: ReclaimPassReport,
-    recompression: VirtRecompressionMaintenanceReport?
+    recompression: VirtRecompressionMaintenanceReport?,
+    evacuation: VirtEvacuationMaintenanceReport? = nil
   ) {
     self.reclaim = reclaim
     self.recompression = recompression
+    self.evacuation = evacuation
   }
 }
 
-/// Execute one pressure-thread turn whose reclamation pass and background
-/// recompression share the same physical aging epoch.
+/// Execute one pressure-thread turn whose reclamation pass, background
+/// recompression and victim-shard evacuation share the same physical aging
+/// epoch and maintenance quantum.
 ///
 /// This composition closes the ordering gap between the two virt-owned memory
 /// maintenance pieces. When the pass clock opens an epoch, the pool-wide
@@ -272,11 +288,15 @@ public struct VirtPressureMaintenanceReport {
 /// scratch is reused only after the measured pass has returned, so the two
 /// mechanisms never share live scratch storage.
 ///
-/// The recompression quantum is intentionally after reclamation, matching the
-/// pressure ordering: purge/evict/compress/swap answer the current deficit
-/// first, while background codec improvement spends only the remaining
-/// serialized turn. Every quantum remains bounded and no step sleeps, allocates
-/// or re-enters the memory owner.
+/// Maintenance is intentionally after reclamation, matching the pressure
+/// ordering: purge/evict/compress/swap answer the current deficit first.
+/// Recompression has background priority because it reduces storage in place;
+/// victim-shard evacuation receives only the blocks left in the same at-most
+/// 32-operation quantum. A recompression continuation or any conversion,
+/// coordination or victim-selection failure suppresses evacuation in that
+/// turn, so background movement cannot hide or amplify an ownership invariant
+/// failure. Every quantum remains bounded and no step sleeps, allocates or
+/// re-enters the memory owner.
 public func executeVirtPressureMaintenancePass<H: MatchTable>(
   state: inout VirtPressureMaintenanceState,
   freePages: UInt64,
@@ -311,6 +331,7 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
   // and the split also makes the exact serialization boundary explicit.
   var clock = state.clockStorage
   var recompressionState = state.recompression
+  var evacuationState = state.evacuation
   var sharedAging: PoolCompressedAgingReport? = nil
   let reclaim = executeVirtPressurePassCore(
     clock: &clock, freePages: freePages, watermarks: watermarks,
@@ -322,10 +343,9 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
     backingScratch: backingScratch, unpinFilePage: unpinFilePage,
     withPoolSegment: withPoolSegment, director: director,
     invalidate: invalidate,
-    runAgingEpoch: {
+    consumeAgingEpoch: { aging in
       recompressionState.noteAgingEpoch()
-      sharedAging = executePoolAgingEpoch(
-        space: space, directory: &directory, withPoolSegment: withPoolSegment)
+      sharedAging = aging
     },
     measureFreePages: measureFreePages)
 
@@ -336,8 +356,38 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
     withPoolSegment: withPoolSegment, director: director,
     revocationCursor: &revocationCursor, invalidate: invalidate,
     preaged: sharedAging)
+  var evacuation: VirtEvacuationMaintenanceReport? = nil
+  if sharedAging != nil || evacuationState.continuationPending {
+    let quantum =
+      recompressionBlocks < compactionExecutionLimit()
+      ? recompressionBlocks : compactionExecutionLimit()
+    var blocksRemaining = quantum
+    var mayEvacuate = true
+    if let recompression {
+      if recompression.ranVictimPass {
+        let victimPass = recompression.pass
+        let spent = victimPass.attempted + victimPass.blocked
+        blocksRemaining = spent >= quantum ? 0 : quantum - spent
+        mayEvacuate = !recompression.continuationPending
+          && victimPass.failed == 0 && victimPass.blocked == 0
+          && victimPass.transferFinishRefusals == 0
+          && !victimPass.victimRepeated && !victimPass.victimMissing
+      } else {
+        // Recompression was due but could not even complete victim selection
+        // or aging composition. Treat that invariant failure as exclusive
+        // evidence for this turn rather than reshuffling compressed bytes.
+        mayEvacuate = false
+      }
+    }
+    if mayEvacuate && blocksRemaining != 0 {
+      evacuation = executeVirtEvacuationMaintenance(
+        state: &evacuationState, directory: directory,
+        blocks: blocksRemaining, withPoolSegment: withPoolSegment)
+    }
+  }
   state.clockStorage = clock
   state.recompression = recompressionState
+  state.evacuation = evacuationState
   return VirtPressureMaintenanceReport(
-    reclaim: reclaim, recompression: recompression)
+    reclaim: reclaim, recompression: recompression, evacuation: evacuation)
 }

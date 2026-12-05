@@ -186,6 +186,172 @@ private func rvInitialTestTranslation(rootPhysical: UInt64 = 0x100000) -> RvUser
   #expect(word(Rv64TrapLayout.sstatus) & (3 << 32) == Rv64SStatus.uxl64)
 }
 
+@Test func initialStateAcceptsTransparentLargePageBacking() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
+  // The translation consumes this backing for its lifetime; the test leaks it
+  // deliberately rather than risking deallocation while the walk view exists.
+  guard var tables = RvUserTranslation(backing: storage, physical: 0x100000)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+  let entryBase = UInt64(0x1_0000_0000)
+  // Leave one unmapped large-page slot after the executable leaf: the
+  // mandatory stack guard must stay unmapped even though large translations
+  // cover their whole naturally aligned slots.
+  let stackBase = UInt64(0x1_0040_0000)
+  let tcbBase = UInt64(0x1_0080_0000)
+  let shadowBase = UInt64(0x1_00c0_0000)
+  guard
+    tables.insertLarge(
+      virtual: entryBase, physical: 0x200000, write: false, execute: true,
+      level: .page2MiB),
+    tables.insertLarge(
+      virtual: stackBase, physical: 0x400000, write: true, execute: false,
+      level: .page2MiB),
+    tables.insertLarge(
+      virtual: tcbBase, physical: 0x600000, write: true, execute: false,
+      level: .page2MiB)
+  else {
+    Issue.record("large-page construction failed")
+    return
+  }
+  for page in 0..<4 {
+    guard
+      tables.insertShadow(
+        virtual: shadowBase + UInt64(page) * 4096,
+        physical: 0x800000 + UInt64(page) * 4096)
+    else {
+      Issue.record("shadow-stack construction failed")
+      return
+    }
+  }
+
+  let stack = stackBase..<(stackBase + 8192)
+  let shadow = shadowBase..<(shadowBase + 4 * 4096)
+  guard
+    let control = RvInitialControlStack(
+      tables: tables, shadow: shadow, physical: 0x800000,
+      stackBytes: stack.upperBound - stack.lowerBound)
+  else {
+    Issue.record("control-stack proof rejected valid input")
+    return
+  }
+  #expect(RvInitialState(
+    tables: tables, entry: entryBase + 0x100,
+    imageRX: entryBase..<(entryBase + 4096), bootstrapChannel: 1,
+    stack: stack, tcb: tcbBase + 0x40, controlStack: control) != nil)
+}
+
+@Test func initialStateAcceptsAOneGiBLeafBehindTheCommittedStack() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
+  // The translation consumes this backing for its lifetime; the test leaks it
+  // deliberately rather than risking deallocation while the walk view exists.
+  guard var tables = RvUserTranslation(backing: storage, physical: 0x100000)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+  let entryBase = UInt64(0x1_0000_0000)
+  let tcbBase = UInt64(0x1_0000_8000)
+  let stackBase = UInt64(0x2_0000_0000)
+  let shadowBase = UInt64(0x1_0004_0000)
+  guard
+    tables.insert(virtual: entryBase, physical: 0x200000, write: false, execute: true),
+    tables.insert(virtual: tcbBase, physical: 0x201000, write: true, execute: false),
+    tables.insertLarge(
+      virtual: stackBase, physical: 0x4000_0000, write: true, execute: false,
+      level: .page1GiB)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+  for page in 0..<4 {
+    guard
+      tables.insertShadow(
+        virtual: shadowBase + UInt64(page) * 4096,
+        physical: 0x300000 + UInt64(page) * 4096)
+    else {
+      Issue.record("shadow-stack construction failed")
+      return
+    }
+  }
+
+  let stack = stackBase..<(stackBase + 8192)
+  let shadow = shadowBase..<(shadowBase + 4 * 4096)
+  guard
+    let control = RvInitialControlStack(
+      tables: tables, shadow: shadow, physical: 0x300000,
+      stackBytes: stack.upperBound - stack.lowerBound)
+  else {
+    Issue.record("control-stack proof rejected valid input")
+    return
+  }
+  #expect(RvInitialState(
+    tables: tables, entry: entryBase + 0x100,
+    imageRX: entryBase..<(entryBase + 4096), bootstrapChannel: 1,
+    stack: stack, tcb: tcbBase + 0x40, controlStack: control) != nil)
+}
+
+@Test func initialStateStillEnforcesRightsThroughALargeLeaf() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
+  // The translation consumes this backing for its lifetime; the test leaks it
+  // deliberately rather than risking deallocation while the walk view exists.
+  guard var tables = RvUserTranslation(backing: storage, physical: 0x100000)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+  let entryBase = UInt64(0x1_0000_0000)
+  // Leave one unmapped large-page slot after the executable leaf: the
+  // mandatory stack guard must stay unmapped even though large translations
+  // cover their whole naturally aligned slots.
+  let stackBase = UInt64(0x1_0040_0000)
+  let tcbBase = UInt64(0x1_0080_0000)
+  let shadowBase = UInt64(0x1_00c0_0000)
+  guard
+    tables.insertLarge(
+      virtual: entryBase, physical: 0x200000, write: false, execute: true,
+      level: .page2MiB),
+    // A read-only large leaf is memory, but it is not a committed writable
+    // user stack however naturally aligned and contiguous it is.
+    tables.insertLarge(
+      virtual: stackBase, physical: 0x400000, write: false, execute: false,
+      level: .page2MiB),
+    tables.insertLarge(
+      virtual: tcbBase, physical: 0x600000, write: true, execute: false,
+      level: .page2MiB)
+  else {
+    Issue.record("large-page construction failed")
+    return
+  }
+  for page in 0..<4 {
+    guard
+      tables.insertShadow(
+        virtual: shadowBase + UInt64(page) * 4096,
+        physical: 0x800000 + UInt64(page) * 4096)
+    else {
+      Issue.record("shadow-stack construction failed")
+      return
+    }
+  }
+
+  let stack = stackBase..<(stackBase + 8192)
+  let shadow = shadowBase..<(shadowBase + 4 * 4096)
+  guard
+    let control = RvInitialControlStack(
+      tables: tables, shadow: shadow, physical: 0x800000,
+      stackBytes: stack.upperBound - stack.lowerBound)
+  else {
+    Issue.record("control-stack proof rejected valid input")
+    return
+  }
+  #expect(RvInitialState(
+    tables: tables, entry: entryBase + 0x100,
+    imageRX: entryBase..<(entryBase + 4096), bootstrapChannel: 1,
+    stack: stack, tcb: tcbBase + 0x40, controlStack: control) == nil)
+}
+
 @Test func initialStateRejectsAShadowProofForAnotherThreadSize() {
   guard let tables = rvInitialTestTranslation() else {
     Issue.record("translation construction failed")

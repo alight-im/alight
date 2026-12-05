@@ -108,16 +108,25 @@ name: CI
 #   because cache entries are immutable, so a rebuilt generation supersedes
 #   the poisoned one in later prefix restores instead of occupying one exact
 #   key forever. A package whose external dependency resolution is not pinned
-#   by its own `Package.resolved` disables same-input reuse rather than
-#   letting a floating upstream release hide inside the cache. Cache restore
-#   and save are explicitly non-normative: a failed restore discards any
-#   partial `.build` tree before compiling, and a cache-service outage or
-#   partial failed-compile tree can never red-mark or poison a sound revision.
+#   by its own `Package.resolved` has an input the tree fingerprints cannot
+#   see, and the cached `.build` tree carries SwiftPM's resolved workspace
+#   state with it. Such a package therefore skips object-cache restore and
+#   save entirely rather than letting a floating upstream release hide in a
+#   supposedly incremental tree; dependency-closure fallback remains only for
+#   packages whose resolution inputs are pinned. The cache namespace's
+#   version rotates when those eligibility semantics change, so generations
+#   written under the older looser restoration rule can never re-enter.
+#   Cache restore and save are explicitly non-normative: a failed restore
+#   discards any partial `.build` tree before compiling, and a cache-service
+#   outage or partial failed-compile tree can never red-mark or poison a
+#   sound revision.
 #   The weekly and explicit full matrices deliberately do not restore those
 #   object caches: exact incremental reuse can leave unchanged inputs
 #   uncompiled, so the whole-tree environmental backstop would otherwise only
 #   relink and test what a previous environment compiled. Those cold builds
-#   still save their green trees for later incremental ranges. Cache inputs
+#   still save their green trees for later incremental ranges when their
+#   dependency resolution is pinned; unfingerprinted resolutions never enter
+#   the object cache in either direction. Cache inputs
 #   also include the workflow's normative compile and test steps because
 #   those steps define the validation invocations: objects built under
 #   earlier validation flags are not evidence for the current ones.
@@ -798,6 +807,28 @@ jobs:
           if [ "$pkg_workflow_cache_keys" -lt 6 ] ||
              [ "$bin_workflow_cache_keys" -lt 6 ]; then
             echo "object cache keys are not consistently namespaced by the workflow build input" >&2
+            exit 1
+          fi
+          # A cached `.build` tree carries SwiftPM's resolved workspace state
+          # as well as objects. Matrix filtering therefore marks whether the
+          # package's dependency resolution is fingerprintable, and both cache
+          # directions must stay behind that marker: widening across package
+          # generations is valid only when every external resolution input is
+          # pinned. These greps also match their own pattern lines once, so
+          # the matrix thresholds count one self-match plus the real wiring.
+          pinned_cache_entries=$(grep -cF \
+            'completeEntry["cacheResolutionPinned"]' "$workflow" || true)
+          if [ "$pinned_cache_entries" -lt 2 ]; then
+            echo "matrix entries do not carry dependency-resolution cache eligibility" >&2
+            exit 1
+          fi
+          pkg_cache_pin_gates=$(grep -cF \
+            'matrix.pkg.cacheResolutionPinned' "$workflow" || true)
+          bin_cache_pin_gates=$(grep -cF \
+            'matrix.bin.cacheResolutionPinned' "$workflow" || true)
+          if [ "$pkg_cache_pin_gates" -lt 3 ] ||
+             [ "$bin_cache_pin_gates" -lt 3 ]; then
+            echo "object cache restore or save is not gated on pinned dependency resolution" >&2
             exit 1
           fi
       - id: validation-base
@@ -2018,7 +2049,12 @@ jobs:
               return String(digest)
           }
 
-          var cacheKeys: [String: String] = [:]
+          struct CacheInput {
+              let key: String
+              let resolutionPinned: Bool
+          }
+
+          var cacheInputs: [String: CacheInput] = [:]
           var treeHashes: [String: String] = [:]
           var workflowCacheFingerprint: String?
 
@@ -2078,8 +2114,8 @@ jobs:
               return fingerprint
           }
 
-          func cacheKey(for package: String) -> String {
-              if let cached = cacheKeys[package] { return cached }
+          func cacheInput(for package: String) -> CacheInput {
+              if let cached = cacheInputs[package] { return cached }
               let closure = dependencyClosure(package)
               var inputs: [String] = []
               for path in closure {
@@ -2101,10 +2137,14 @@ jobs:
               }
               // `Package.resolved` at the package root pins every external
               // dependency in the closure. Without it, a floating upstream
-              // release is an input the tree hashes cannot see. An
-              // interpolated local dependency path is invisible to the static
-              // closure for the same reason. Both disable exact reuse while
-              // the restore fallback still keeps the incremental benefit.
+              // release is an input the tree hashes cannot see, and restoring
+              // the whole `.build` directory also restores SwiftPM's resolved
+              // workspace state. An interpolated local dependency path is
+              // invisible to the static closure for the same reason. Both
+              // shapes therefore make every object-cache generation unusable:
+              // even the deliberately wider dependency-closure fallback would
+              // carry an unfingerprinted resolution forward instead of merely
+              // reusing objects whose inputs are known to be the same.
               let pinned = FileManager.default.fileExists(
                   atPath: package + "/Package.resolved")
               var hasExternalDependencies = false
@@ -2123,12 +2163,21 @@ jobs:
                       }
                   }
               }
-              if hasDynamicDependencies || (!pinned && hasExternalDependencies) {
+              let resolutionPinned = !hasDynamicDependencies &&
+                  (!hasExternalDependencies || pinned)
+              if !resolutionPinned {
+                  // The matrix disables restore and save for this package.
+                  // Keep the key unique as defence in depth: if the workflow
+                  // wiring regresses before detection's contract check does,
+                  // an unfingerprinted resolution still cannot become
+                  // same-input evidence for another run.
                   inputs.append("unfingerprinted-resolution=" + UUID().uuidString)
               }
-              let key = sha256(inputs.joined(separator: "\n") + "\n")
-              cacheKeys[package] = key
-              return key
+              let input = CacheInput(
+                  key: sha256(inputs.joined(separator: "\n") + "\n"),
+                  resolutionPinned: resolutionPinned)
+              cacheInputs[package] = input
+              return input
           }
 
           func missingDependencies(_ package: String) -> [String] {
@@ -2425,7 +2474,10 @@ jobs:
                   let missing = missingDependencies(path)
                   if missing.isEmpty {
                       var completeEntry = entry
-                      completeEntry["cacheKey"] = cacheKey(for: path)
+                      let resolutionCacheInput = cacheInput(for: path)
+                      completeEntry["cacheKey"] = resolutionCacheInput.key
+                      completeEntry["cacheResolutionPinned"] =
+                          resolutionCacheInput.resolutionPinned
                       completeEntry["workflowCacheKey"] =
                           workflowBuildInputFingerprint()
                       complete.append(completeEntry)
@@ -2711,17 +2763,17 @@ jobs:
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
-        if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1'
+        if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1' && matrix.pkg.cacheResolutionPinned
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         # Cache is only an optimisation: an outage in the cache service must
         # slow the leg, never decide whether the revision is sound.
         continue-on-error: true
         with:
           path: ${{ matrix.pkg.path }}/.build
-          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v3-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-
-            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-
+            v3-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-
+            v3-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-
       # A failed restore can already have extracted part of the archive.
       # That partial tree is not merely a cold cache: object and module files
       # may be truncated in ways SwiftPM cannot attribute to the cache, so
@@ -2835,7 +2887,7 @@ jobs:
       - id: cache-generation
         env:
           MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
-          RESTORE_PREFIX: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-
+          RESTORE_PREFIX: v3-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-
         run: |
           same_input=0
           case "$MATCHED" in
@@ -2848,14 +2900,14 @@ jobs:
           fi
           echo "save=$save" >> "$GITHUB_OUTPUT"
       - name: Save the build cache
-        if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1'
+        if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1' && matrix.pkg.cacheResolutionPinned
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         # A cache write after a green build is useful to later runs but is no
         # part of this run's verdict.
         continue-on-error: true
         with:
           path: ${{ matrix.pkg.path }}/.build
-          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v3-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   binaries-linux:
     name: ${{ matrix.bin.name }} binaries (Linux ${{ matrix.bin.arch }}${{ matrix.bin.batchLabel }})
@@ -3025,15 +3077,15 @@ jobs:
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
-        if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1'
+        if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1' && matrix.bin.cacheResolutionPinned
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
+          key: v3-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
           restore-keys: |
-            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-
-            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-
+            v3-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-
+            v3-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-
       # Same partial-restore isolation as the debug legs. Forcing the rebuild
       # marker matters here too: the grouped products must all come from the
       # clean tree, never a mixture of partial-cache and rebuilt binaries.
@@ -3140,7 +3192,7 @@ jobs:
       - id: cache-generation
         env:
           MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
-          RESTORE_PREFIX: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-
+          RESTORE_PREFIX: v3-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-
         run: |
           same_input=0
           case "$MATCHED" in
@@ -3153,12 +3205,12 @@ jobs:
           fi
           echo "save=$save" >> "$GITHUB_OUTPUT"
       - name: Save the release cache
-        if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1'
+        if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1' && matrix.bin.cacheResolutionPinned
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
+          key: v3-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
       # Artifact upload is retried once after a backoff: the upload crosses
       # the network twice the build never does, and a transient outage here
       # would otherwise red-mark a leg whose compile and validation both

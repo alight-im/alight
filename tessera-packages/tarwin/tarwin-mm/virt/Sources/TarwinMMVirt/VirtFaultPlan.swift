@@ -381,6 +381,16 @@ public func planVirtFault(_ request: VirtFaultRequest, lookup: VirtMappingLookup
         // publications use the same file-cache frame. They must not revoke
         // existing writable consumers or perform a second lease upgrade.
         permission = .writable
+      } else if backing.lease == nil {
+        // A write that finds no lease is not an upgrade: there is no read
+        // lease whose token the pager could atomically retarget, and no
+        // consumer exists on a hole that has never had storage. The pager
+        // supplies the cache page through the read path, minted writable
+        // because the fault is a write; the completion is a lease arrival,
+        // exactly as a read fault's, never an in-place authority change of
+        // backing the fault classified.
+        operation = .pagerRead
+        permission = .writable
       } else {
         // The frame remains the file-cache frame, but writable authority must
         // not bypass the pager's exclusive-lease upgrade through a stale write

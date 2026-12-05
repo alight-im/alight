@@ -1553,6 +1553,13 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SystemResetProbe/
 # assembly-only and reports a processor model without an overflow-capable
 # cycle counter through its own NOT RUN boundary.
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/HardLockupProbe/run.sh"
+# The SBSA generic watchdog is the aarch64 dispatch watchdog boundary beside
+# the PMU hard-lockup source above: exact register ownership by the
+# production driver, dispatch refresh rules, first-stage timeout evidence
+# and warning-state refusal boot on QEMU's virt machine sbsa-gwdt hardware
+# emulation. The probe builds its kernel image in Embedded Swift through the
+# package's own compile path.
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/GenericWatchdogProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ContextSwitchProbe/run.sh"
@@ -3369,10 +3376,19 @@ write_verdict_report() {
             printf 'counts\texecuted=%s\tskipped=%s\tdeselected=%s\tfailed=%s\n' \
                 "$gates_executed" "$gates_skipped" "$gates_deselected" "$gates_failed"
             for report_kind in executed failed skipped deselected; do
-                if [ -f "$out/gate-$report_kind" ]; then
+                # The failure accounting file is gate-failures while the
+                # report record kind is failed: the records are the run's
+                # verdict accounting, and a failing run whose report never
+                # names which gate failed would carry the verdict without
+                # the evidence automation reads the report for.
+                report_kind_file=$out/gate-$report_kind
+                if [ "$report_kind" = failed ]; then
+                    report_kind_file=$out/gate-failures
+                fi
+                if [ -f "$report_kind_file" ]; then
                     while IFS= read -r report_gate; do
                         printf 'record\t%s\t%s\n' "$report_kind" "$report_gate"
-                    done < "$out/gate-$report_kind"
+                    done < "$report_kind_file"
                 fi
             done
         fi

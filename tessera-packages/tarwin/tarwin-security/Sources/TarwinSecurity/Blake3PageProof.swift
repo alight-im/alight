@@ -40,12 +40,13 @@ public struct Blake3ChunkProof: Equatable {
 /// The largest power-of-two chunk count strictly below `count`: the size of
 /// the left subtree in BLAKE3's recursive split, so the left subtree is
 /// always a complete binary tree and the right keeps at least one chunk.
-private func blake3LeftSplit(_ count: UInt64) -> UInt64 {
-  var highest = UInt64(1)
-  while highest < count { highest <<= 1 }
-  // highest is the smallest power of two >= count.
-  if highest == count { return count / 2 }
-  return highest / 2
+func blake3LeftSplit(_ count: UInt64) -> UInt64 {
+  guard count > 1 else { return 0 }
+  // The largest power of two not greater than count, computed without a
+  // shifting loop: malformed geometry with the high bit set must be refused
+  // after a bounded walk, never hang or overflow the loop's power probe.
+  let floorPower = UInt64(1) << (UInt64.bitWidth - 1 - count.leadingZeroBitCount)
+  return count & (count - 1) == 0 ? count / 2 : floorPower
 }
 
 /// The depth of the proof path for chunk `chunkIndex` in an image of
