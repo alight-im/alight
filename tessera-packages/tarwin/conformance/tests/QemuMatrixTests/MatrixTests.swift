@@ -1,4 +1,5 @@
 import Foundation
+import ProcessControl
 import Testing
 
 @testable import QemuMatrix
@@ -76,13 +77,29 @@ import Testing
   #expect(matrixSwiftQCommand(environment: ["PATH": "", "TARWIN_SWIFTQ": queue]) == queue)
 }
 
+
+@Test func matrixStatusesSeparateFailureFromMissingEvidence() {
+  #expect(matrixProfileStatus(expired: false, termination: .exit(0), captureExists: true) == .pass)
+  #expect(matrixProfileStatus(expired: false, termination: .exit(0), captureExists: false) == .notVerified)
+  #expect(matrixProfileStatus(expired: false, termination: .exit(2), captureExists: false) == .notVerified)
+  #expect(matrixProfileStatus(expired: false, termination: .spawnFailed(1), captureExists: false) == .notVerified)
+  #expect(matrixProfileStatus(expired: false, termination: .exit(1), captureExists: false) == .fail)
+  #expect(matrixProfileStatus(expired: false, termination: .signaled(9), captureExists: false) == .fail)
+  #expect(matrixProfileStatus(expired: true, termination: .exit(0), captureExists: true) == .fail)
+
+  #expect(matrixExitStatus([.pass, .pass]) == 0)
+  #expect(matrixExitStatus([.pass, .fail, .notVerified]) == 1)
+  #expect(matrixExitStatus([.pass, .notVerified]) == 2)
+  #expect(matrixExitStatus([]) == 2)
+}
+
 @Test func matrixReportIsMachineReadableAndDoesNotOverclaim() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: root) }
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   let report = root.appendingPathComponent("matrix.tsv")
   let row = MatrixCase(arch: "x64", key: "development.hv.stage-two", profile: "probe")
-  try writeMatrixReport([(row, false, "-", "runner.log")], to: report)
+  try writeMatrixReport([(row, .notVerified, "-", "runner.log")], to: report)
   let text = try String(contentsOf: report, encoding: .utf8)
   #expect(text == "arch\tcase\tstatus\tcapture\trunner-log\nx64\tdevelopment.hv.stage-two\tnot-verified\t-\trunner.log\n")
 }

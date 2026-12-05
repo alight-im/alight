@@ -763,67 +763,78 @@ import Testing
                 identity: 23, storage: bytes, slots: meta, shards: shards,
                 shardPositions: positions, victimPositions: victims, targetHeads: heads)
               else {
-            Issue.record("pool")
+                Issue.record("pool")
                 return
               }
 
               func frame(_ literals: Int, seed: UInt32) -> TestBytes {
-            var result = buffer(4096)
-            var x = seed
-            for index in 0..<literals {
-              x ^= x << 13
-              x ^= x >> 17
-              x ^= x << 5
-              result.data[index] = UInt8(truncatingIfNeeded: x)
-            }
-            return result
-          }
+                var result = buffer(4096)
+                var x = seed
+                for index in 0..<literals {
+                  x ^= x << 13
+                  x ^= x >> 17
+                  x ^= x << 5
+                  result.data[index] = UInt8(truncatingIfNeeded: x)
+                }
+                return result
+              }
 
-          var smallFrame = frame(600, seed: 17)
-          var largeFrame = frame(1900, seed: 29)
-          var mediumFrame = frame(1700, seed: 43)
-          var table = TestTable()
-          guard let small = pool.store(smallFrame, tagged: false, table: &table),
-            let large = pool.store(largeFrame, tagged: false, table: &table),
-            let medium = pool.store(mediumFrame, tagged: false, table: &table)
-          else {
-            Issue.record("stores")
-            return
-          }
+              // Store the victim first so heap placement begins it in shard
+              // zero. The two smaller blocks together fit in shard one, but
+              // leave less free room there than the victim's stored size.
+              let smallFrame = frame(600, seed: 17)
+              let largeFrame = frame(1900, seed: 29)
+              let mediumFrame = frame(1700, seed: 43)
+              var table = TestTable()
+              guard let large = pool.store(largeFrame, tagged: false, table: &table),
+                let medium = pool.store(mediumFrame, tagged: false, table: &table),
+                let small = pool.store(smallFrame, tagged: false, table: &table)
+              else {
+                Issue.record("stores")
+                return
+              }
 
-          // Put only the large victim occupant in shard zero, pack the two
-          // smaller blocks into shard one so it cannot accept the victim, and
-          // leave shard two empty. Moving the victim into that empty shard
-          // would undo reclaimed storage without increasing the empty count.
-          if pool.storageShard(of: small) != 1 {
-            #expect(pool.moveCompressedBlock(small, toShard: 1))
-          }
-          if pool.storageShard(of: medium) != 1 {
-            #expect(pool.moveCompressedBlock(medium, toShard: 1))
-          }
-          if pool.storageShard(of: large) != 0 {
-            #expect(pool.moveCompressedBlock(large, toShard: 0))
-          }
-          guard let targetFree = pool.shardFreeBytes(1) else {
-            Issue.record("target free")
-            return
-          }
-          #expect(targetFree < Int(large.storedBytes))
-          #expect(pool.shardOccupancyCount(2) == 0)
-          #expect(pool.shardUsedBytes(2) == 0)
+              // Pack the two smaller blocks into shard one and leave shard two
+              // empty. Moving the victim into that empty shard would merely
+              // exchange which shard is empty, not increase reclaimed storage.
+              if pool.storageShard(of: small) != 1,
+                !pool.moveCompressedBlock(small, toShard: 1)
+              {
+                Issue.record("move small")
+                return
+              }
+              if pool.storageShard(of: medium) != 1,
+                !pool.moveCompressedBlock(medium, toShard: 1)
+              {
+                Issue.record("move medium")
+                return
+              }
+              if pool.storageShard(of: large) != 0,
+                !pool.moveCompressedBlock(large, toShard: 0)
+              {
+                Issue.record("move large")
+                return
+              }
+              guard let targetFree = pool.shardFreeBytes(1) else {
+                Issue.record("target free")
+                return
+              }
+              #expect(targetFree < Int(large.storedBytes))
+              #expect(pool.shardOccupancyCount(2) == 0)
+              #expect(pool.shardUsedBytes(2) == 0)
 
-          let report = pool.evacuateShard(victim: 0, blocks: 1)
-          #expect(report.attempted == 1)
-          #expect(report.moved == 0)
-          #expect(report.failed == 1)
-          #expect(report.targetExhausted)
-          #expect(pool.storageShard(of: large) == 0)
-          #expect(pool.shardOccupancyCount(2) == 0)
-          #expect(pool.shardUsedBytes(2) == 0)
+              let report = pool.evacuateShard(victim: 0, blocks: 1)
+              #expect(report.attempted == 1)
+              #expect(report.moved == 0)
+              #expect(report.failed == 1)
+              #expect(report.targetExhausted)
+              #expect(pool.storageShard(of: large) == 0)
+              #expect(pool.shardOccupancyCount(2) == 0)
+              #expect(pool.shardUsedBytes(2) == 0)
 
-              #expect(pool.discard(small))
-              #expect(pool.discard(large))
-              #expect(pool.discard(medium))
+              #expect(pool.discard(small) == true)
+              #expect(pool.discard(large) == true)
+              #expect(pool.discard(medium) == true)
               #expect(pool.usedBytes == 0)
             }
           }

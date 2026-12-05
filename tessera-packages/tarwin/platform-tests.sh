@@ -193,8 +193,10 @@ embedded_toolchain_swift=
 embedded_toolchain_swiftc=
 embedded_toolchain_clang=
 embedded_toolchain_ld_lld=
+embedded_toolchain_lld_link=
 embedded_toolchain_llvm_nm=
 embedded_toolchain_llvm_objcopy=
+embedded_toolchain_llvm_objdump=
 
 embedded_toolchain() {
     if [ -z "$embedded_toolchain_state" ]; then
@@ -227,6 +229,13 @@ embedded_toolchain() {
                     embedded_toolchain_ld_lld=$(command -v ld.lld 2>/dev/null || true)
                 fi
             fi
+            embedded_toolchain_lld_link=$toolchain_bin/lld-link
+            if [ ! -x "$embedded_toolchain_lld_link" ]; then
+                embedded_toolchain_lld_link=
+                if llvm_tool lld-link; then
+                    embedded_toolchain_lld_link=$(command -v lld-link 2>/dev/null || true)
+                fi
+            fi
             embedded_toolchain_llvm_nm=$toolchain_bin/llvm-nm
             if [ ! -x "$embedded_toolchain_llvm_nm" ]; then
                 embedded_toolchain_llvm_nm=
@@ -241,6 +250,13 @@ embedded_toolchain() {
                     embedded_toolchain_llvm_objcopy=$(command -v llvm-objcopy 2>/dev/null || true)
                 fi
             fi
+            embedded_toolchain_llvm_objdump=$toolchain_bin/llvm-objdump
+            if [ ! -x "$embedded_toolchain_llvm_objdump" ]; then
+                embedded_toolchain_llvm_objdump=
+                if llvm_tool llvm-objdump; then
+                    embedded_toolchain_llvm_objdump=$(command -v llvm-objdump 2>/dev/null || true)
+                fi
+            fi
             if [ -n "$embedded_toolchain_swift" ] && [ -n "$embedded_toolchain_swiftc" ] &&
                 [ -n "$embedded_toolchain_clang" ] && [ -n "$embedded_toolchain_ld_lld" ]; then
                 shimdir=$out/embedded-toolchain-shims
@@ -250,6 +266,10 @@ embedded_toolchain() {
                 printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_CLANG" "$@"' >"$shimdir/clang"
                 printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD" "$@"' >"$shimdir/ld.lld"
                 chmod +x "$shimdir/swift" "$shimdir/swiftc" "$shimdir/clang" "$shimdir/ld.lld"
+                if [ -n "$embedded_toolchain_lld_link" ]; then
+                    printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LLD_LINK" "$@"' >"$shimdir/lld-link"
+                    chmod +x "$shimdir/lld-link"
+                fi
                 if [ -n "$embedded_toolchain_llvm_nm" ]; then
                     printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM" "$@"' >"$shimdir/llvm-nm"
                     chmod +x "$shimdir/llvm-nm"
@@ -257,6 +277,10 @@ embedded_toolchain() {
                 if [ -n "$embedded_toolchain_llvm_objcopy" ]; then
                     printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY" "$@"' >"$shimdir/llvm-objcopy"
                     chmod +x "$shimdir/llvm-objcopy"
+                fi
+                if [ -n "$embedded_toolchain_llvm_objdump" ]; then
+                    printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP" "$@"' >"$shimdir/llvm-objdump"
+                    chmod +x "$shimdir/llvm-objdump"
                 fi
                 embedded_toolchain_dir=$shimdir
                 embedded_toolchain_state=yes
@@ -266,6 +290,43 @@ embedded_toolchain() {
     [ "$embedded_toolchain_state" = yes ]
 }
 
+# Execution probes that compile through tools looked up on PATH need each
+# compiler, assembler, linker and object-tool invocation admitted to the
+# machine-wide queue without queueing the emulator time those compiles
+# prepare. These shims resolve back to the real embedded toolchain through
+# the environment run_script_embedded exports; TARWIN_EMBEDDED_COMPILE_QUEUE
+# selects them only for probes whose scripts do not queue their compiles
+# themselves.
+embedded_queue_dir=
+write_embedded_queue_shim() {
+    printf '%s\n' '#!/bin/sh' \
+        "exec \"\${TARWIN_SWIFTQ:-swiftq}\" run \"\$$2\" \"\$@\"" >"$embedded_queue_dir/$1"
+    chmod +x "$embedded_queue_dir/$1"
+}
+
+write_embedded_queue_shims() {
+    if [ -z "$embedded_queue_dir" ]; then
+        embedded_queue_dir=$out/embedded-compile-queue-shims
+        mkdir -p "$embedded_queue_dir"
+        write_embedded_queue_shim swift TARWIN_EMBEDDED_TOOLCHAIN_SWIFT
+        write_embedded_queue_shim swiftc TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC
+        write_embedded_queue_shim clang TARWIN_EMBEDDED_TOOLCHAIN_CLANG
+        write_embedded_queue_shim ld.lld TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD
+        if [ -n "$embedded_toolchain_lld_link" ]; then
+            write_embedded_queue_shim lld-link TARWIN_EMBEDDED_TOOLCHAIN_LLD_LINK
+        fi
+        if [ -n "$embedded_toolchain_llvm_nm" ]; then
+            write_embedded_queue_shim llvm-nm TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM
+        fi
+        if [ -n "$embedded_toolchain_llvm_objcopy" ]; then
+            write_embedded_queue_shim llvm-objcopy TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY
+        fi
+        if [ -n "$embedded_toolchain_llvm_objdump" ]; then
+            write_embedded_queue_shim llvm-objdump TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP
+        fi
+    fi
+}
+
 run_script_embedded() {
     script=$1
     shift
@@ -273,14 +334,30 @@ run_script_embedded() {
     compiler_path=$(command -v "$compiler" 2>/dev/null || true)
     host_swiftc=$(command -v swiftc 2>/dev/null || true)
     if embedded_toolchain; then
-        ( export TARWIN_EMBEDDED_SWIFTC="$embedded_toolchain_swiftc"
+        embedded_script_swiftc=$embedded_toolchain_swiftc
+        embedded_script_path=$embedded_toolchain_dir
+        if [ "${TARWIN_EMBEDDED_COMPILE_QUEUE:-}" = yes ]; then
+            write_embedded_queue_shims
+            embedded_script_swiftc=$embedded_queue_dir/swiftc
+            embedded_script_path=$embedded_queue_dir:$embedded_toolchain_dir
+        fi
+        ( if [ "${TARWIN_EMBEDDED_COMPILE_QUEUE:-}" = yes ]; then
+              # Firmware probes derive their tool bin from EMBEDDED_SWIFTC.
+              # In compile-queue mode that bin is the shim directory, so their
+              # explicit $bin/swiftc, clang and linker invocations are queued
+              # exactly like the literal tool lookups on PATH.
+              export EMBEDDED_SWIFTC="$embedded_script_swiftc"
+          fi
+          export TARWIN_EMBEDDED_SWIFTC="$embedded_script_swiftc"
           export TARWIN_EMBEDDED_TOOLCHAIN_SWIFT="$embedded_toolchain_swift"
           export TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC="$embedded_toolchain_swiftc"
           export TARWIN_EMBEDDED_TOOLCHAIN_CLANG="$embedded_toolchain_clang"
           export TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD="$embedded_toolchain_ld_lld"
+          export TARWIN_EMBEDDED_TOOLCHAIN_LLD_LINK="$embedded_toolchain_lld_link"
           export TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM="$embedded_toolchain_llvm_nm"
           export TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY="$embedded_toolchain_llvm_objcopy"
-          PATH="$embedded_toolchain_dir:$PATH"
+          export TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP="$embedded_toolchain_llvm_objdump"
+          PATH="$embedded_script_path:$PATH"
           export PATH
           if [ -z "${SWIFT_TOOLCHAIN:-}" ]; then export SWIFT_TOOLCHAIN="$embedded_toolchain_dir"; fi
           run_script "$script" "$@" )
@@ -2216,19 +2293,28 @@ fi
 # (EMBEDDED_SWIFTC), the QEMU firmware data directory (QEMU_FIRMWARE) holding
 # the edk2 code and variable-store images of each ISA, and for rv64 the
 # built edk2 BaseTools (EDK_BASETOOLS) whose GenFw assembles the RISC-V EFI
-# application. A host without the firmware harness is reported rather than
-# failed, exactly as a missing emulator is.
+# application. The probes invoke their compiler, clang and linkers directly
+# through the compiler's bin directory, so the harness materializes that bin
+# with compile-queue shims: every compile, assemble and link is queued while
+# the firmware machine's execution time stays outside the queue. A host
+# without the firmware harness is reported rather than failed, exactly as a
+# missing emulator is.
 firmware_probe_archs=""
-if [ -n "${EMBEDDED_SWIFTC:-}" ] && [ -n "${QEMU_FIRMWARE:-}" ]; then
+if [ -n "${EMBEDDED_SWIFTC:-}" ] && [ -n "${QEMU_FIRMWARE:-}" ] &&
+    have_swiftq && embedded_toolchain; then
     for fw_arch in aarch64 x86_64 riscv64; do
         case $fw_arch in
-            aarch64) fw_qemu=qemu-system-aarch64; fw_code=aarch64; fw_vars=arm ;;
-            x86_64) fw_qemu=qemu-system-x86_64; fw_code=x86_64; fw_vars=i386 ;;
-            riscv64) fw_qemu=qemu-system-riscv64; fw_code=riscv; fw_vars=riscv ;;
+            aarch64) fw_qemu=qemu-system-aarch64; fw_code=aarch64; fw_vars=arm; fw_target=aarch64-none-none-elf ;;
+            x86_64) fw_qemu=qemu-system-x86_64; fw_code=x86_64; fw_vars=i386; fw_target=x86_64-unknown-none-elf ;;
+            riscv64) fw_qemu=qemu-system-riscv64; fw_code=riscv; fw_vars=riscv; fw_target=riscv64-none-none-eabi ;;
         esac
         have "$fw_qemu" || continue
         [ -f "$QEMU_FIRMWARE/edk2-$fw_code-code.fd" ] || continue
         [ -f "$QEMU_FIRMWARE/edk2-$fw_vars-vars.fd" ] || continue
+        embedded_swift_capable "$fw_target" || continue
+        if [ "$fw_arch" != riscv64 ] && [ -z "$embedded_toolchain_lld_link" ]; then
+            continue
+        fi
         if [ "$fw_arch" = riscv64 ]; then
             { [ -n "${EDK_BASETOOLS:-}" ] && [ -x "${EDK_BASETOOLS}/Source/C/bin/GenFw" ]; } || continue
         fi
@@ -2239,36 +2325,29 @@ fi
 if [ -n "$firmware_probe_archs" ]; then
     # The architecture list is a deliberate word split: one argument per ISA.
     # shellcheck disable=SC2086
-    run_script "$root/tarboot/tests/FirmwareProbe/run.sh" $firmware_probe_archs
+    ( export TARWIN_EMBEDDED_COMPILE_QUEUE=yes
+      run_script_embedded "$root/tarboot/tests/FirmwareProbe/run.sh" $firmware_probe_archs )
     # shellcheck disable=SC2086
-    run_script "$root/tarwin-syscall/tests/ExecutionProbe/run.sh" $firmware_probe_archs
+    ( export TARWIN_EMBEDDED_COMPILE_QUEUE=yes
+      run_script_embedded "$root/tarwin-syscall/tests/ExecutionProbe/run.sh" $firmware_probe_archs )
     # shellcheck disable=SC2086
-    run_script "$root/tarwin-device/tests/FirmwarePCI/run.sh" $firmware_probe_archs
+    ( export TARWIN_EMBEDDED_COMPILE_QUEUE=yes
+      run_script_embedded "$root/tarwin-device/tests/FirmwarePCI/run.sh" $firmware_probe_archs )
     # The virtio guest controller probe boots the VirtioGuest driver sources
     # as an EFI application under the same EDK II firmware harness and drives
     # the emulated virtio-blk controller after ExitBootServices: boot
     # integration evidence of the real driver against a real controller,
     # beside the table, syscall and PCI interop probes above. Its firmware
     # requirements are exactly those of the interop probes, so the
-    # architecture selection is reused; beside them it needs the host
-    # swiftc for its drive and fixture programs and the embedded
-    # toolchain's own clang, lld-link and ld.lld. A host whose firmware
-    # harness is set up but whose embedded toolchain misses those
-    # companions is reported rather than failed, as everywhere above.
-    if have swiftc; then
-        virtio_bin=$(CDPATH= cd -- "$(dirname -- "$EMBEDDED_SWIFTC")" && pwd)
-        if [ -x "$virtio_bin/clang" ] && [ -x "$virtio_bin/lld-link" ] && [ -x "$virtio_bin/ld.lld" ]; then
-            # The architecture list is a deliberate word split: one argument per ISA.
-            # shellcheck disable=SC2086
-            run_script "$root/drivers/virtio/tests/GuestController/run.sh" $firmware_probe_archs
-        else
-            echo "virtio guest controller probe: not run on this host (clang, lld-link or ld.lld is not beside EMBEDDED_SWIFTC)" >&2
-        fi
-    else
-        echo "virtio guest controller probe: not run on this host (no host swiftc for its drive programs)" >&2
-    fi
+    # architecture selection is reused; its host drive and fixture programs
+    # compile through the same queued swiftc shim rather than bypassing the
+    # machine-wide queue as ordinary host compiles.
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    ( export TARWIN_EMBEDDED_COMPILE_QUEUE=yes
+      run_script_embedded "$root/drivers/virtio/tests/GuestController/run.sh" $firmware_probe_archs )
 else
-    echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI) and the virtio guest controller probe: not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images or per-ISA QEMU is missing)" >&2
+    echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI) and the virtio guest controller probe: not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images, per-ISA QEMU, the swiftq compile queue or a complete embedded toolchain is missing)" >&2
 fi
 
 # Measured-boot cold-remount integration: the BlockQTest host harness
@@ -2315,16 +2394,21 @@ fi
 # processor. They read EDK2_CODE/EDK2_VARS as direct image paths; where a
 # developer exports only the QEMU_FIRMWARE data directory, the harness
 # derives the per-ISA images from its edk2 layout. The probes need mtools,
-# openssl, python3, truncate, the LLVM linker tools and a work directory;
-# all machine-local harness equipment detected here rather than failed on.
+# openssl, python3, truncate and nice on PATH plus the complete embedded
+# toolchain and target-specific linker tools resolved above. Their scripts
+# compile with literal tool names and do not know the compile queue, so the
+# invocations below use the compile-tool shims: every Swift compile, assemble,
+# link and object copy is one machine-wide queue job while only the emulator
+# remains ordinary execution time.
 transfer_probe_tools=yes
-for tool in mformat mcopy mmd openssl python3 truncate nice clang; do
+for tool in mformat mcopy mmd openssl python3 truncate nice; do
     if ! have "$tool"; then
         transfer_probe_tools=
     fi
 done
-if [ -n "$transfer_probe_tools" ]; then
-    if have qemu-system-x86_64 && have lld-link; then
+if [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
+    if have qemu-system-x86_64 && [ -n "$embedded_toolchain_lld_link" ] &&
+        embedded_swift_capable x86_64-unknown-none-elf; then
         x64_code=
         x64_vars=
         if [ -n "${QEMU_FIRMWARE:-}" ]; then
@@ -2343,15 +2427,16 @@ if [ -n "$transfer_probe_tools" ]; then
         if [ -f "$x64_code" ] && [ -f "$x64_vars" ]; then
             x64_transfer_work=$out/x64-transfer
             mkdir "$x64_transfer_work"
-            ( export EDK2_CODE="$x64_code" EDK2_VARS="$x64_vars"
-              run_script "$root/tarboot/tests/X64TransferProbe/run.sh" "$x64_transfer_work" )
+            ( export EDK2_CODE="$x64_code" EDK2_VARS="$x64_vars" TARWIN_EMBEDDED_COMPILE_QUEUE=yes
+              run_script_embedded "$root/tarboot/tests/X64TransferProbe/run.sh" "$x64_transfer_work" )
         else
             echo "x64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 x64 images)" >&2
         fi
     else
-        echo "x64 transfer probe: not run on this host (qemu-system-x86_64 or lld-link is not on PATH)" >&2
+        echo "x64 transfer probe: not run on this host (qemu-system-x86_64 is missing, swiftc cannot compile Embedded Swift for x86_64-unknown-none-elf or the embedded toolchain has no lld-link)" >&2
     fi
-    if have qemu-system-riscv64 && have ld.lld && have llvm-objcopy; then
+    if have qemu-system-riscv64 && [ -n "$embedded_toolchain_llvm_objcopy" ] &&
+        [ -n "$embedded_toolchain_llvm_objdump" ] && embedded_swift_capable riscv64-none-none-eabi; then
         rv64_code=
         rv64_vars=
         if [ -n "${QEMU_FIRMWARE:-}" ]; then
@@ -2370,16 +2455,16 @@ if [ -n "$transfer_probe_tools" ]; then
         if [ -f "$rv64_code" ] && [ -f "$rv64_vars" ]; then
             rv64_transfer_work=$out/rv64-transfer
             mkdir "$rv64_transfer_work"
-            ( export EDK2_CODE="$rv64_code" EDK2_VARS="$rv64_vars"
-              run_script "$root/tarboot/tests/RV64TransferProbe/run.sh" "$rv64_transfer_work" )
+            ( export EDK2_CODE="$rv64_code" EDK2_VARS="$rv64_vars" TARWIN_EMBEDDED_COMPILE_QUEUE=yes
+              run_script_embedded "$root/tarboot/tests/RV64TransferProbe/run.sh" "$rv64_transfer_work" )
         else
             echo "rv64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 riscv images)" >&2
         fi
     else
-        echo "rv64 transfer probe: not run on this host (qemu-system-riscv64, ld.lld or llvm-objcopy is not on PATH)" >&2
+        echo "rv64 transfer probe: not run on this host (qemu-system-riscv64 is missing, swiftc cannot compile Embedded Swift for riscv64-none-none-eabi or the embedded toolchain has no llvm-objcopy/llvm-objdump)" >&2
     fi
 else
-    echo "x64/rv64 transfer probes: not run on this host (mtools, openssl, python3, truncate, nice or clang is not on PATH)" >&2
+    echo "x64/rv64 transfer probes: not run on this host (mtools, openssl, python3, truncate or nice is not on PATH, or the swiftq compile queue and complete embedded toolchain are unavailable)" >&2
 fi
 
 # The stop guest boots the conformance guest under QEMU and drives the debug

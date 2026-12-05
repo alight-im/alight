@@ -259,7 +259,7 @@ public struct CompressedSegment: ~Copyable {
     let wasLinked = old.targetPrevious != -2
     let oldFree = shardBytes - old.usedBytes
     let free = shardBytes - value.usedBytes
-    let eligible = value.occupancyCount < slotsPerShard && index != targetSuppressedShard
+    let eligible = evacuationTargetEligible(index)
     if wasLinked && (!eligible || oldFree != free) {
       unlinkEvacuationTarget(index, bucket: oldFree)
     }

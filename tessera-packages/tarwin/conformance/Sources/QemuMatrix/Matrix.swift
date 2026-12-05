@@ -104,10 +104,38 @@ struct ProfileNeed: Hashable {
   let fault: String?
 }
 
+enum MatrixStatus: String, Equatable {
+  case pass
+  case fail
+  case notVerified = "not-verified"
+}
+
 struct ProfileOutcome {
-  let passed: Bool
+  let status: MatrixStatus
   let capture: String
   let log: String
+}
+
+// The harness scripts reserve exit 2 for an unavailable or unimplemented
+// diagnostic and the fixed matrix invocation is valid, so that status is
+// missing evidence rather than a regression. Any other nonzero execution,
+// signal or timeout is a failed diagnostic. A zero exit without its UART
+// capture is incomplete harness evidence, never a pass.
+func matrixProfileStatus(
+  expired: Bool, termination: ControlledTermination, captureExists: Bool
+) -> MatrixStatus {
+  if expired { return .fail }
+  switch termination {
+  case .exit(0): return captureExists ? .pass : .notVerified
+  case .exit(2): return .notVerified
+  case .spawnFailed, .waitFailed: return .notVerified
+  case .exit, .signaled: return .fail
+  }
+}
+
+func matrixExitStatus(_ statuses: [MatrixStatus]) -> Int32 {
+  if statuses.contains(.fail) { return 1 }
+  return !statuses.isEmpty && statuses.allSatisfy { $0 == .pass } ? 0 : 2
 }
 
 private func runProfile(
@@ -115,7 +143,7 @@ private func runProfile(
   nice: String, shell: String, swiftq: String, environment: [String: String]
 ) -> ProfileOutcome {
   guard let isa = scriptISA(arch) else {
-    return ProfileOutcome(passed: false, capture: "-", log: "-")
+    return ProfileOutcome(status: .notVerified, capture: "-", log: "-")
   }
   let script = URL(fileURLWithPath: tarwinRoot)
     .appendingPathComponent("tarwin-hv/tests/StageTwoHarness/run.sh").path
@@ -126,7 +154,7 @@ private func runProfile(
   guard FileManager.default.createFile(atPath: logURL.path, contents: nil),
     let log = try? FileHandle(forWritingTo: logURL)
   else {
-    return ProfileOutcome(passed: false, capture: "-", log: logURL.path)
+    return ProfileOutcome(status: .notVerified, capture: "-", log: logURL.path)
   }
   defer { try? log.close() }
 
@@ -146,24 +174,26 @@ private func runProfile(
     ? "\(isa)-\(profile)-payload-fault.uart" : "\(isa)-\(profile).uart"
   let capture = captureDirectory.appendingPathComponent(captureName)
   let capturePath = FileManager.default.fileExists(atPath: capture.path) ? capture.path : "-"
-  var exitedZero = false
-  if case .exit(0) = run.termination { exitedZero = true }
+  let captureExists = FileManager.default.fileExists(atPath: capture.path)
   return ProfileOutcome(
-    passed: !run.expired && exitedZero,
+    status: matrixProfileStatus(
+      expired: run.expired, termination: run.termination, captureExists: captureExists),
     capture: capturePath, log: logURL.path)
 }
 
-func writeMatrixReport(_ rows: [(MatrixCase, Bool, String, String)], to url: URL) throws {
+func writeMatrixReport(_ rows: [(MatrixCase, MatrixStatus, String, String)], to url: URL) throws {
   var text = "arch\tcase\tstatus\tcapture\trunner-log\n"
-  for (row, passed, capture, log) in rows {
+  for (row, status, capture, log) in rows {
     text += [
-      row.arch, row.key, passed ? "pass" : "not-verified", capture, log,
+      row.arch, row.key, status.rawValue, capture, log,
     ].joined(separator: "\t") + "\n"
   }
   try text.write(to: url, atomically: true, encoding: .utf8)
 }
 
-// Returns zero only when every planned row actually executed and passed.
+// Returns zero only when every planned row actually executed and passed, one
+// when an executed diagnostic failed and two when evidence is missing or an
+// implementation boundary kept a planned row from executing.
 public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
   let fileManager = FileManager.default
   var isDirectory: ObjCBool = false
@@ -200,7 +230,7 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
   })
   for need in profiles {
     guard toolchain != nil, nice != nil, shell != nil, swiftq != nil, qemus[need.arch] != nil else {
-      outcomes[need] = ProfileOutcome(passed: false, capture: "-", log: "-")
+      outcomes[need] = ProfileOutcome(status: .notVerified, capture: "-", log: "-")
       continue
     }
     outcomes[need] = runProfile(
@@ -210,7 +240,7 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
 
   let rows = matrixCases().map { row in
     let outcome = outcomes[ProfileNeed(arch: row.arch, profile: row.profile, fault: row.fault)]
-    return (row, outcome?.passed ?? false, outcome?.capture ?? "-", outcome?.log ?? "-")
+    return (row, outcome?.status ?? .notVerified, outcome?.capture ?? "-", outcome?.log ?? "-")
   }
   do {
     try writeMatrixReport(rows, to: outputURL.appendingPathComponent("matrix.tsv"))
@@ -218,8 +248,8 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
     print("cannot write matrix report: \(error.localizedDescription)")
     return 2
   }
-  for (row, passed, _, _) in rows {
-    print("\(passed ? "PASS" : "NOT VERIFIED")\t\(row.arch)\t\(row.key)")
+  for (row, status, _, _) in rows {
+    print("\(status == .pass ? "PASS" : (status == .fail ? "FAIL" : "NOT VERIFIED"))\t\(row.arch)\t\(row.key)")
   }
   if toolchain == nil { print("NOT VERIFIED\tall\tcomplete Swift Embedded toolchain discovery") }
   if nice == nil { print("NOT VERIFIED\tall\tnice discovery") }
@@ -228,6 +258,5 @@ public func runQemuMatrix(tarwinRoot: String, output: String) -> Int32 {
   for arch in Set(matrixCases().map(\.arch)).sorted() where qemus[arch] == nil {
     print("NOT VERIFIED\t\(arch)\t\(qemuExecutable(arch) ?? "qemu") discovery")
   }
-  return rows.allSatisfy { $0.1 } && toolchain != nil && nice != nil && shell != nil && swiftq != nil
-    && qemus.count == 3 ? 0 : 1
+  return matrixExitStatus(rows.map(\.1))
 }

@@ -14,6 +14,16 @@ private func soCSingleX64ProcessorHold() -> SecondaryProcessorHold {
   return .x64(admitted)
 }
 
+private func soCSingleRV64ProcessorHold() -> SecondaryProcessorHold {
+  let admitted = [FirmwareProcessor.empty].withUnsafeBufferPointer { inventory in
+    admitRV64SecondaryHartHold(inventory: inventory, bootHardwareID: 0) { id in
+      id == 0 ? .started : .stopped
+    }
+  }
+  guard let admitted else { preconditionFailure("single-processor rv64 hold must admit") }
+  return .rv64(admitted)
+}
+
 private func soCRealDigestArchive(extraMembers: [InventoryMember], overlayPaths: [String] = [])
   -> ArchiveBytes
 {
@@ -42,14 +52,14 @@ private struct SoCPreparationFixture {
 
   init(
     nativeMembers: [InventoryMember]? = nil, overlays: [[UInt8]] = [],
-    configuration: String? = nil
+    configuration: String? = nil, machine: UInt16 = ElfMachine.x64
   ) {
-    kernel = kernelImageFixture()
+    kernel = kernelImageFixture(machine: machine)
     let drivers = validInventoryDrivers()
     nvme = drivers.nvme
     ufs = drivers.ufs
     archive = soCRealDigestArchive(
-      extraMembers: (nativeMembers ?? bootSetNativeImageMembers())
+      extraMembers: (nativeMembers ?? bootSetNativeImageMembers(machine: machine))
         + [InventoryMember(path: "kernel", payload: kernel)]
         + (configuration.map { [InventoryMember(path: "boot.json", payload: Array($0.utf8))] }
           ?? [])
@@ -76,10 +86,14 @@ private func withSoCKernelBootResult(
   omitPinnedBootInformation: Bool = false,
   measurementSucceeds: Bool = true,
   signer: BootSignerClass? = nil,
+  machine: UInt16 = ElfMachine.x64,
   events: inout [String],
   memory: inout [UInt8],
   body: (SoCKernelBootPreparation) -> Void
 ) {
+  let featureSet = machine == ElfMachine.rv64 ? kernelRV64FeatureSet : kernelX64FeatureSet
+  let hold = machine == ElfMachine.rv64 ? soCSingleRV64ProcessorHold() : soCSingleX64ProcessorHold()
+  let scale: UInt8? = machine == ElfMachine.rv64 ? nil : 2
   memory = [UInt8](repeating: 0xa5, count: 0x38000)
   memory.withUnsafeMutableBytes { physical in
     fixture.archive.data.withUnsafeBytes { originalArchive in
@@ -110,7 +124,7 @@ private func withSoCKernelBootResult(
               positions: KernelPositions(
                 region: 0xffff_8000_0000_0000..<0xffff_8000_4100_0000, spacing: 4096)!)
             fixture.kernel.withUnsafeBytes { kernelBytes in
-              kernelX64FeatureSet.withUnsafeBytes { trusted in
+              featureSet.withUnsafeBytes { trusted in
                 fixture.nvme.withUnsafeBytes { first in
                   fixture.ufs.withUnsafeBytes { second in
                     [first, second].withUnsafeBufferPointer { drivers in
@@ -135,7 +149,7 @@ private func withSoCKernelBootResult(
                           var verified: BootSignerClass?
                           let result = prepareMeasuredKernelBootOnSoC(
                             platform: admittedTestPlatform(),
-                            processorHold: soCSingleX64ProcessorHold(),
+                            processorHold: hold,
                             selection: .slot(.a),
                             archive: archive,
                             layout: layout,
@@ -169,11 +183,11 @@ private func withSoCKernelBootResult(
                               return measurementSucceeds && bootSet.count == archive.count
                                 && configuration.count > 0 && configuration[0] == 123
                             },
-                            machine: ElfMachine.x64,
+                            machine: machine,
                             currentTrain: LoaderTrainVersion(year: 26, month: 11, week: 1)!,
                             architectureBaselineSupported: true,
                             trustedFeatures: trusted,
-                            processVScale: 2,
+                            processVScale: scale,
                             kernelAdmission: { file, notes in
                               events.append(
                                 physical[0x22000] == 0x54 ? "kernelAfterHandoff" : "kernelBeforeHandoff")
@@ -417,6 +431,70 @@ private struct SoCTransferPhysicalMemory: ByteSource {
     cacheCleanToPointOfCoherency: { _ in reached = true; return true }
   ) { _, _ in reached = true; return true } == .refused)
   #expect(!reached)
+}
+
+@Test func soCRV64KernelBootTransfersOnlyThroughTheLiveEntryStateProof() {
+  let fixture = SoCPreparationFixture(machine: ElfMachine.rv64)
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var prepared: PreparedSoCKernelBoot?
+  withSoCKernelBootResult(fixture, machine: ElfMachine.rv64, events: &events, memory: &memory) {
+    result in
+    if case .prepared(let value) = result { prepared = value }
+  }
+  guard let prepared else {
+    Issue.record("expected prepared raw-SoC rv64 kernel boot")
+    return
+  }
+  let handoff = prepared.handoff
+  let tbib = prepared.bootInformation.base
+  #expect(prepared.installed.machine == ElfMachine.rv64)
+
+  func evidence(
+    a0: UInt64 = 0, a1: UInt64? = nil, bootHartID: UInt64 = 0,
+    satp: UInt64 = 0, sstatus: UInt64 = 0, tbibPhysical: UInt64? = nil
+  ) -> RV64KernelEntryEvidence {
+    RV64KernelEntryEvidence(
+      privilege: .hypervisorSupervisor, satp: satp, sstatus: sstatus,
+      a0: a0, a1: a1 ?? tbib, bootHartID: bootHartID, tbibPhysical: tbibPhysical ?? tbib)
+  }
+
+  var entered: (entry: UInt64, tbib: UInt64)?
+  let result = transferRV64MeasuredKernel(
+    handoff: handoff, processorHold: soCSingleRV64ProcessorHold(), evidence: evidence()
+  ) { entry, block in
+    entered = (entry, block)
+    return true
+  }
+  #expect(result == .transferEntered)
+  #expect(entered?.entry == prepared.installed.entryPhysical)
+  #expect(entered?.tbib == tbib)
+
+  // Nothing but the exact live entry state reaches the transfer boundary:
+  // a boot-information register that does not name the published block, live
+  // translation, unmasked supervisor interrupts, a hart-ID register that is
+  // not the boot hart's, evidence naming another block or a proof gathered
+  // for another architecture all refuse before the boundary, and a boundary
+  // that cannot transfer is terminal evidence rather than a retry.
+  var reached = false
+  for candidate in [
+    evidence(a1: tbib + 4096),
+    evidence(satp: 1),
+    evidence(sstatus: 2),
+    evidence(a0: 1),
+    evidence(tbibPhysical: tbib + 4096),
+  ] {
+    #expect(transferRV64MeasuredKernel(
+      handoff: handoff, processorHold: soCSingleRV64ProcessorHold(), evidence: candidate
+    ) { _, _ in reached = true; return true } == .refused)
+  }
+  #expect(transferRV64MeasuredKernel(
+    handoff: handoff, processorHold: soCSingleX64ProcessorHold(), evidence: evidence()
+  ) { _, _ in reached = true; return true } == .refused)
+  #expect(!reached)
+  #expect(transferRV64MeasuredKernel(
+    handoff: handoff, processorHold: soCSingleRV64ProcessorHold(), evidence: evidence()
+  ) { _, _ in false } == .transferFailed)
 }
 
 @Test func soCKernelBootHandsOverTheTreeWithTheBootSetOverlaysMerged() {

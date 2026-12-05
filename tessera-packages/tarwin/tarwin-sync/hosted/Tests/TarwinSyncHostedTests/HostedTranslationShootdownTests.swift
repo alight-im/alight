@@ -223,4 +223,109 @@ final class HostedTranslationShootdownTests: XCTestCase {
     remote.join()
     XCTAssertTrue(completed)
   }
+
+  /// Architectural input is validated before a generation is reserved: a
+  /// misaligned range or unknown identifier neither invalidates a cache nor
+  /// disturbs the coordinator, so the correctly formed operation that follows
+  /// still starts and produces exact completion evidence.
+  func testMalformedInvalidationIsRejectedBeforeStartingGeneration() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let unit = try XCTUnwrap(
+      HostedTranslationUnit(machine: machine, identifierBits: 2, broadcast: false))
+    let shootdown = try XCTUnwrap(HostedTranslationShootdown(machine: machine, unit: unit))
+    let table = unit.makeTable()
+    let memory = PageMemory(pageBytes: unit.pageBytes)
+    XCTAssertTrue(table.map(user, host: memory.base, pageCount: 1, access: .read))
+
+    let entered: Void? = machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      XCTAssertTrue(unit.install(table, identifier: 1, flushLocal: true))
+      XCTAssertEqual(readByte(unit, user), 81)
+      XCTAssertEqual(table.unmap(user, pageCount: 1), 1)
+      XCTAssertEqual(unit.staleTranslationCount, 1)
+
+      let targets = [0]
+      let misaligned = targets.withUnsafeBufferPointer { targetList in
+        unsafe shootdown.beginRangeInvalidation(
+          identifier: 1, address: user + 1, pageCount: 1,
+          initiatingCpu: 0, targets: targetList)
+      }
+      XCTAssertEqual(misaligned, .invalid)
+      let unknownIdentifier = targets.withUnsafeBufferPointer { targetList in
+        unsafe shootdown.beginIdentifierInvalidation(
+          identifier: 7, initiatingCpu: 0, targets: targetList)
+      }
+      XCTAssertEqual(unknownIdentifier, .invalid)
+      XCTAssertEqual(unit.staleTranslationCount, 1)
+      XCTAssertEqual(shootdown.completion(), .idle)
+
+      let valid = targets.withUnsafeBufferPointer { targetList in
+        unsafe shootdown.beginRangeInvalidation(
+          identifier: 1, address: user, pageCount: 1,
+          initiatingCpu: 0, targets: targetList)
+      }
+      guard case .complete = valid else {
+        XCTFail("valid invalidation did not complete: \(valid)")
+        return
+      }
+      XCTAssertEqual(unit.staleTranslationCount, 0)
+    }
+    XCTAssertEqual(entered != nil, true)
+  }
+
+  /// An offline target cannot accept inter-processor service. Delivery
+  /// failure is explicit and unpublished rather than completion evidence, and
+  /// the reservation is released so a generation over only reachable targets
+  /// can complete afterwards.
+  func testOfflineTargetFailsClosedAndAdmitsReachableRepair() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2))
+    let unit = try XCTUnwrap(HostedTranslationUnit(machine: machine, broadcast: false))
+    let shootdown = try XCTUnwrap(HostedTranslationShootdown(machine: machine, unit: unit))
+    let table = unit.makeTable()
+    let memory = PageMemory(pageBytes: unit.pageBytes)
+    XCTAssertTrue(table.map(user, host: memory.base, pageCount: 1, access: .read))
+
+    let entered: Void? = machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      XCTAssertTrue(unit.install(table, identifier: identifier, flushLocal: true))
+      XCTAssertEqual(readByte(unit, user), 81)
+      XCTAssertEqual(table.unmap(user, pageCount: 1), 1)
+      XCTAssertEqual(unit.staleTranslationCount, 1)
+
+      let unreachable = [0, 1]
+      let failed = unreachable.withUnsafeBufferPointer { targetList in
+        unsafe shootdown.beginRangeInvalidation(
+          identifier: identifier, address: user, pageCount: 1,
+          initiatingCpu: 0, targets: targetList)
+      }
+      XCTAssertEqual(failed, .failed)
+      // Failure is not a rollback promise: the initiating CPU's local
+      // invalidation has already happened, but without completion evidence
+      // the memory owner still cannot reuse backing for the generation.
+      XCTAssertEqual(unit.staleTranslationCount, 0)
+      XCTAssertEqual(shootdown.completion(), .idle)
+
+      let reachable = [0]
+      let repair = reachable.withUnsafeBufferPointer { targetList in
+        unsafe shootdown.beginRangeInvalidation(
+          identifier: identifier, address: user, pageCount: 1,
+          initiatingCpu: 0, targets: targetList)
+      }
+      guard case .complete = repair else {
+        XCTFail("reachable repair did not complete: \(repair)")
+        return
+      }
+      XCTAssertEqual(unit.staleTranslationCount, 0)
+    }
+    XCTAssertEqual(entered != nil, true)
+  }
+
+  /// The binding is exact machine ownership: a translation unit cannot be
+  /// composed through another machine's CPU table or interrupt delivery.
+  func testUnitFromAnotherMachineIsRejected() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let other = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let unit = try XCTUnwrap(HostedTranslationUnit(machine: machine, broadcast: false))
+    XCTAssertNil(HostedTranslationShootdown(machine: other, unit: unit))
+  }
 }

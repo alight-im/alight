@@ -1,0 +1,329 @@
+import Foundation
+import TarwinBlockHosted
+import TarwinDevice
+import TarwinIPC
+
+/// In-process composition for hosted removable FAT and exFAT servers.
+///
+/// This is the reusable form of the composition loop the hotplug contract
+/// requires: every accepted volume receives fresh stable ring memory, one
+/// client-side endpoint pair and one worker that owns the server-side
+/// endpoint pair and the server value. A medium change or removal stops each
+/// worker synchronously before the medium is scanned again or the ring memory
+/// is released. Client endpoint access is serialized with hotplug teardown,
+/// so a request operation cannot outlive the memory it uses.
+///
+/// The type is deliberately in-process. It is suitable for hosted tools and
+/// for composition tests; a kernel or multi-process product still has to
+/// hand the client endpoints to its own endpoint owner and wire ring arrival
+/// notifications there. Share access and peer signalling are composition
+/// policy and are therefore supplied by the caller. Those callbacks run on
+/// server-worker threads. They must not call back into this value or retain
+/// it in a cycle: teardown waits for the worker thread that is executing
+/// them.
+///
+/// Public operations are internally serialized. Client access is the two
+/// ring operations themselves rather than a borrow of endpoint state: pushing
+/// a request and popping a reply are indivisible with hotplug teardown. After
+/// either operation the worker is woken; an extra wake is harmless and covers
+/// both newly published requests and reply-ring space made available by a
+/// consumed reply.
+public final class HostedRemovableInProcess: @unchecked Sendable {
+  public typealias LoadShare = HostedRemovableServerWorker.LoadShare
+  public typealias StoreShare = HostedRemovableServerWorker.StoreShare
+  public typealias Signal = HostedRemovableServerWorker.Signal
+
+  private static let ringCount: UInt32 = 64
+  private static let ringStride: UInt32 = 64
+
+  /// The externally visible state of one ordinal's server worker.
+  public enum ServerState: Equatable {
+    /// No active incarnation has this ordinal.
+    case inactive
+    /// The incarnation is active and its worker has not reported a terminal end.
+    case running
+    /// The incarnation is still attached to the slot, but its server protocol
+    /// ended. Composition withdrawal removes the ordinal instead of exposing
+    /// it in this state.
+    case ended(HostedRemovableServerWorkerEnd)
+  }
+
+  /// Ring memory plus the client halves for one mount incarnation. The
+  /// server halves have already moved into the server owned by `worker`.
+  /// Keeping memory, endpoints and worker in one object is the lifetime
+  /// boundary: the worker is stopped before this object can be released, and
+  /// neither endpoint value is exposed outside serialized access.
+  private final class RingAllocation {
+    let volume: HostedRemovableVolume
+    let memory: UnsafeMutableRawBufferPointer
+    var clientRequests: RingEndpoint?
+    var clientReplies: RingEndpoint?
+    var worker: HostedRemovableServerWorker?
+
+    init(
+      volume: HostedRemovableVolume,
+      memory: UnsafeMutableRawBufferPointer,
+      clientRequests: consuming RingEndpoint,
+      clientReplies: consuming RingEndpoint
+    ) {
+      self.volume = volume
+      self.memory = memory
+      self.clientRequests = consume clientRequests
+      self.clientReplies = consume clientReplies
+    }
+
+    func start(
+      server: consuming HostedRemovableServerMount,
+      loadShare: @escaping LoadShare,
+      storeShare: @escaping StoreShare,
+      signalSpace: @escaping Signal,
+      signalReply: @escaping Signal
+    ) {
+      worker = HostedRemovableServerWorker(
+        server: consume server, loadShare: loadShare, storeShare: storeShare,
+        signalSpace: signalSpace, signalReply: signalReply)
+    }
+
+    func stop() {
+      let worker = self.worker
+      self.worker = nil
+      worker?.stop()
+    }
+
+    deinit {
+      // Normal composition teardown calls stop() before releasing the
+      // allocation. This fallback preserves the same ordering if a launch
+      // fails after a worker exists but before the allocation becomes active.
+      // Endpoints are destroyed explicitly before the mapping they borrow is
+      // released, even though the values themselves have no teardown action.
+      stop()
+      clientRequests = nil
+      clientReplies = nil
+      memory.deallocate()
+    }
+  }
+
+  private let lock = NSLock()
+  private let loadShare: LoadShare
+  private let storeShare: StoreShare
+  private let signalSpace: Signal
+  private let signalReply: Signal
+  private var pending: [RingAllocation] = []
+  private var active: [UInt64: RingAllocation] = [:]
+  private var nextEpoch: UInt64
+  private var supervisor: HostedRemovableHotplug? = nil
+
+  /// `firstEpoch` is the first A.5 epoch handed to a volume and must be
+  /// nonzero. Later epochs increase monotonically; exhaustion makes further
+  /// volumes fail validation rather than reuse an epoch.
+  public init?(
+    firstEpoch: UInt64 = 1,
+    readOnly: Bool = false,
+    loadShare: @escaping LoadShare,
+    storeShare: @escaping StoreShare,
+    signalSpace: @escaping Signal = {},
+    signalReply: @escaping Signal = {}
+  ) {
+    guard firstEpoch != 0 else { return nil }
+    self.nextEpoch = firstEpoch
+    self.loadShare = loadShare
+    self.storeShare = storeShare
+    self.signalSpace = signalSpace
+    self.signalReply = signalReply
+    self.supervisor = HostedRemovableHotplug(
+      readOnly: readOnly,
+      epoch: { [weak self] _ in self?.makeEpoch() ?? 0 },
+      endpoints: { [weak self] volume in
+        guard let self else { return nil }
+        return self.endpoints(for: volume)
+      },
+      start: { [weak self] launch, server in
+        guard let self else { return false }
+        return self.start(launch, server: consume server)
+      },
+      stop: { [weak self] launch, _ in self?.stop(launch) })
+  }
+
+  deinit {
+    // `HostedRemovableHotplug`'s own release hook cannot call back into this
+    // object while this object is already being destroyed. Withdraw the exact
+    // active and pending allocations here first; the supervisor then has no
+    // live launch left to stop.
+    lock.lock()
+    let allocations = Array(active.values) + pending
+    active.removeAll()
+    pending.removeAll()
+    lock.unlock()
+    for allocation in allocations { allocation.stop() }
+  }
+
+  /// The medium incarnation currently represented by the slot.
+  public var incarnation: UInt64 {
+    lock.lock()
+    defer { lock.unlock() }
+    return supervisor?.incarnation ?? 0
+  }
+
+  /// Whether the slot currently has a medium, including one whose scan or
+  /// launches failed.
+  public var mediumPresent: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return supervisor?.mediumPresent ?? false
+  }
+
+  /// Exactly the launches whose workers have not yet been withdrawn, in
+  /// start order.
+  public var activeLaunches: [HostedRemovableHotplugLaunch] {
+    lock.lock()
+    defer { lock.unlock() }
+    return supervisor?.activeLaunches ?? []
+  }
+
+  /// Attach a medium to an empty slot. Nil means the slot already has one.
+  @discardableResult
+  public func attach(device: HostedBlockDevice) -> HostedRemovableHotplugCycle? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let cycle = supervisor?.attach(device: device) else { return nil }
+    discardUnusedPending()
+    return cycle
+  }
+
+  /// Replace the medium's bytes while the same device object remains in the
+  /// slot. Every old worker is stopped before the new scan begins.
+  @discardableResult
+  public func change(device: HostedBlockDevice) -> HostedRemovableHotplugCycle? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let cycle = supervisor?.change(device: device) else { return nil }
+    discardUnusedPending()
+    return cycle
+  }
+
+  /// Remove the medium. Every returned launch has had its worker stopped
+  /// synchronously before this method returns.
+  @discardableResult
+  public func detach() -> [HostedRemovableHotplugLaunch]? {
+    lock.lock()
+    defer { lock.unlock() }
+    return supervisor?.detach()
+  }
+
+  /// The launch state for one active ordinal, or nil after withdrawal.
+  public func launch(ordinal: UInt64) -> HostedRemovableHotplugLaunch? {
+    lock.lock()
+    defer { lock.unlock() }
+    return supervisor?.activeLaunches.first(where: { $0.ordinal == ordinal })
+  }
+
+  /// Push one client request record on one active mount's ring. Nil means
+  /// the ordinal is not active; the ring result is otherwise exactly the
+  /// endpoint's result. The worker is woken after every access because even
+  /// a full-ring attempt can coincide with server-side progress.
+  @discardableResult
+  public func pushClient(ordinal: UInt64, record: borrowing RingRecord) -> RingStep? {
+    lock.lock()
+    guard let allocation = active[ordinal] else {
+      lock.unlock()
+      return nil
+    }
+    let step = allocation.clientRequests?.push(record)
+    allocation.worker?.wake()
+    lock.unlock()
+    return step
+  }
+
+  /// Pop one server reply record on one active mount's ring. Nil means the
+  /// ordinal is not active. Consuming a reply can make reply-ring space, so
+  /// the worker is woken after every access, including an empty poll.
+  @discardableResult
+  public func popClient(ordinal: UInt64, into record: inout RingRecord) -> RingStep? {
+    lock.lock()
+    guard let allocation = active[ordinal] else {
+      lock.unlock()
+      return nil
+    }
+    let step = allocation.clientReplies?.pop(into: &record)
+    allocation.worker?.wake()
+    lock.unlock()
+    return step
+  }
+
+  /// The exact worker state of one ordinal. `inactive` means the ordinal is
+  /// not currently owned by this composition at all; `running` means its
+  /// server remains in the A.5 loop; `ended` exposes why the synchronous
+  /// worker terminated without hiding a protocol stop as a healthy mount.
+  public func serverState(ordinal: UInt64) -> ServerState {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let allocation = active[ordinal] else { return .inactive }
+    if let end = allocation.worker?.end { return .ended(end) }
+    return .running
+  }
+
+  /// Notify one active worker that ring state may have changed. This remains
+  /// useful when caller-supplied share or signal behaviour completes
+  /// asynchronously; normal pushes and pops already wake the worker.
+  public func wake(ordinal: UInt64) {
+    lock.lock()
+    let worker = active[ordinal]?.worker
+    lock.unlock()
+    worker?.wake()
+  }
+
+  private func makeEpoch() -> UInt64 {
+    let candidate = nextEpoch
+    if candidate == 0 { return 0 }
+    nextEpoch = candidate == UInt64.max ? 0 : candidate + 1
+    return candidate
+  }
+
+  private func endpoints(for volume: HostedRemovableVolume) -> HostedRemovableRingEndpoints? {
+    let bytes = Int(RingFormat.records) + 2 * Int(Self.ringCount) * Int(Self.ringStride)
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+    guard let mapping = IoRingMapping(
+      initializing: memory, count: Self.ringCount, stride: Self.ringStride),
+      let serverRequests = mapping.endpoint(completion: false, producer: false),
+      let serverReplies = mapping.endpoint(completion: true, producer: true),
+      let clientRequests = mapping.endpoint(completion: false, producer: true),
+      let clientReplies = mapping.endpoint(completion: true, producer: false)
+    else {
+      memory.deallocate()
+      return nil
+    }
+    let allocation = RingAllocation(
+      volume: volume, memory: memory,
+      clientRequests: consume clientRequests, clientReplies: consume clientReplies)
+    pending.append(allocation)
+    return HostedRemovableRingEndpoints(
+      requests: consume serverRequests, replies: consume serverReplies)
+  }
+
+  private func start(
+    _ launch: HostedRemovableHotplugLaunch,
+    server: consuming HostedRemovableServerMount
+  ) -> Bool {
+    guard let index = pending.firstIndex(where: { $0.volume == launch.volume })
+    else { return false }
+    let allocation = pending.remove(at: index)
+    allocation.start(
+      server: consume server, loadShare: loadShare, storeShare: storeShare,
+      signalSpace: signalSpace, signalReply: signalReply)
+    active[launch.ordinal] = allocation
+    return true
+  }
+
+  private func stop(_ launch: HostedRemovableHotplugLaunch) {
+    guard let allocation = active.removeValue(forKey: launch.ordinal) else { return }
+    allocation.stop()
+  }
+
+  /// Ring allocation happens after file-system validation but before server
+  /// construction. A candidate that subsequently fails leaves an allocation
+  /// in `pending`; because `mountEach` is synchronous, anything still pending
+  /// when the scan returns belongs to a failed candidate and has no worker.
+  private func discardUnusedPending() {
+    pending.removeAll()
+  }
+}

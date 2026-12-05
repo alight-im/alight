@@ -29,6 +29,29 @@ private func kernelX64TargetNote() -> [UInt8] {
 let kernelX64FeatureSet = [UInt8(kernelX64Features.count), UInt8(kernelX64Features.count >> 8)]
   + kernelX64Features.flatMap(kernelWireText)
 
+// The rv64 baseline closure, exactly as `writeBaselineCPUFeatureSet` publishes
+// it for the machine: the same list the target note carries so the admitted
+// feature evidence supports the fixture image.
+private let kernelRV64Features =
+  "supm v zawrs zba zbb zbs zcb zcmop zfa zfhmin zicbom zicbop zicboz zicfilp zicfiss zicond zihintntl zihintpause zimop zvbb zvfhmin zvkt"
+  .split(separator: " ").map(String.init)
+
+private func kernelRV64TargetNote() -> [UInt8] {
+  kernelWireText("rv64.base")
+    + [UInt8(kernelRV64Features.count), UInt8(kernelRV64Features.count >> 8)]
+    + kernelRV64Features.flatMap(kernelWireText) + [0, 0]
+}
+
+let kernelRV64FeatureSet = [UInt8(kernelRV64Features.count), UInt8(kernelRV64Features.count >> 8)]
+  + kernelRV64Features.flatMap(kernelWireText)
+
+func kernelTargetNote(machine: UInt16) -> [UInt8] {
+  switch machine {
+  case ElfMachine.rv64: return kernelRV64TargetNote()
+  default: return kernelX64TargetNote()
+  }
+}
+
 private func kernelRecordSection() -> [UInt8] {
   let relative = kernelLE(0x2000, 8) + kernelLE(3, 8)
   let tables: [[UInt8]] = [relative, [], [], [], [], [], kernelLE(0, 4), []]
@@ -46,7 +69,9 @@ private func kernelRecordSection() -> [UInt8] {
   return bytes
 }
 
-func kernelImageFixture(profile: [UInt8] = [3, 4], entry: UInt64 = 2) -> [UInt8] {
+func kernelImageFixture(
+  profile: [UInt8] = [3, 4], entry: UInt64 = 2, machine: UInt16 = ElfMachine.x64
+) -> [UInt8] {
   var file = [UInt8](repeating: 0, count: 0x5000)
   func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
     putKernel(value, at, bytes, into: &file)
@@ -54,7 +79,7 @@ func kernelImageFixture(profile: [UInt8] = [3, 4], entry: UInt64 = 2) -> [UInt8]
   put(0x464c_457f, 0, 4)
   file[4...6] = [2, 1, 1]
   put(3, 16, 2)
-  put(UInt64(ElfMachine.x64), 18, 2)
+  put(UInt64(machine), 18, 2)
   put(1, 20, 4)
   put(entry, 24, 8)
   put(64, 32, 8)
@@ -88,7 +113,7 @@ func kernelImageFixture(profile: [UInt8] = [3, 4], entry: UInt64 = 2) -> [UInt8]
     (2, [0x5a]),
     (3, Array("[]".utf8)),
     (4, [26, 11, 1, 26, 11, 1, 26, 11, 1]),
-    (5, kernelX64TargetNote()),
+    (5, kernelTargetNote(machine: machine)),
     (7, profile),
   ] {
     put(8, note, 4)
@@ -118,12 +143,13 @@ func bootSetNativeImageMembers(
   initProcess: [UInt8]? = nil,
   deviceKitManager: [UInt8]? = nil,
   libTessera: [UInt8]? = nil,
-  driverImage: [UInt8]? = nil
+  driverImage: [UInt8]? = nil,
+  machine: UInt16 = ElfMachine.x64
 ) -> [InventoryMember] {
-  let initial = initProcess ?? kernelImageFixture(profile: [1, 0])
-  let manager = deviceKitManager ?? kernelImageFixture(profile: [1, 0])
-  let library = libTessera ?? kernelImageFixture(profile: [1, 1], entry: 0)
-  let driver = driverImage ?? kernelImageFixture(profile: [2, 3])
+  let initial = initProcess ?? kernelImageFixture(profile: [1, 0], machine: machine)
+  let manager = deviceKitManager ?? kernelImageFixture(profile: [1, 0], machine: machine)
+  let library = libTessera ?? kernelImageFixture(profile: [1, 1], entry: 0, machine: machine)
+  let driver = driverImage ?? kernelImageFixture(profile: [2, 3], machine: machine)
   return [
     InventoryMember(path: "tessera.init", payload: initial),
     InventoryMember(path: "devicekit.manager", payload: manager),

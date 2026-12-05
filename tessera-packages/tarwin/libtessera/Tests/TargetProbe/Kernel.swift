@@ -972,6 +972,10 @@ struct ObserverSettlingProvider<P: CallProvider>: CallProvider {
 typealias Router = CallProviderRouter
 typealias TaskContext = KernelTaskContext<ProbeMachine>
 typealias SystemAndRandom = Router<SystemInfoCalls<ServiceContext>, RandomCalls<ProbeRandomContext>>
+typealias RingPortContext = KernelRingPortContext<
+  ProbeMachine, ChannelContext, ChannelMemory, KernelRetirement<ProbeMachine>,
+  ChannelWriteNoPageTransfers
+>
 typealias ProbeDomain = UserCopyProvider<
   Router<
     HandleCalls<ChannelContext>,
@@ -993,7 +997,7 @@ typealias ProbeDomain = UserCopyProvider<
     Router<
       PortWaitCalls<PortContext, PortMemory, KernelPortWaiter<ProbeMachine>>,
     Router<
-      PortEnterCalls<PortContext>,
+      PortEnterCalls<RingPortContext>,
     Router<
       EventCalls<ObjectContext>,
       Router<
@@ -1033,6 +1037,10 @@ func composition() -> Composition {
     calls: context, channels: UnsafePointer(state.pointee.channels),
     transfers: ChannelWriteNoPageTransfers())
   let ports = PortContext(calls: context, ports: UnsafePointer(state.pointee.ports))
+  let channelRetirement = channels.retirement()
+  let ringPorts = RingPortContext(
+    ports: ports, space: channels, memory: ChannelMemory(),
+    lifecycle: channelRetirement, transfers: ChannelWriteNoPageTransfers())
   // The process has one thread, whose koid no job or process call here asks
   // for.
   let tasks = TaskContext(
@@ -1062,7 +1070,7 @@ func composition() -> Composition {
         second: Router(
         first: PortWaitCalls(space: ports, memory: PortMemory(), scheduler: ports.waiter()),
         second: Router(
-        first: PortEnterCalls(context: ports),
+        first: PortEnterCalls(context: ringPorts),
         second: Router(
         first: EventCalls(context: context),
         second: Router(
