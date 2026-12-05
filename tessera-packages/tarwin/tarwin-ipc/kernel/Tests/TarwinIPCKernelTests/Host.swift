@@ -493,7 +493,10 @@ final class Host: @unchecked Sendable {
     }
     func unpinPortRing(_ pin: UInt64) { host.unpinRing(pin) }
     func ringBackend(_ notifications: KernelPortNotifications<Machine>) -> RingBackend {
-      RingBackend(host: host, machine: self, notifications: notifications)
+      RingBackend(
+        observers: UnsafePointer(host.observers), timers: UnsafePointer(host.timers),
+        machine: self, channels: RingRefusedChannels(), calls: RingSumCalls(host: host),
+        notifications: notifications)
     }
     // The task half of the machine. No channel test kills, stops or exits
     // anything, so reaching one of these is a failure of the test itself.
@@ -530,36 +533,10 @@ final class Host: @unchecked Sendable {
   }
 }
 
-/// The owners of the operations a ring carries, as far as these tests go:
-/// signal waits and timers go to the kernel's observer and timer spaces, as
-/// a kernel routes them, and one asynchronous call finishes at once with the
-/// sum of its first two operands. Every other operation is refused the way
-/// an owner that does not carry it refuses.
-struct RingBackend: PortRingBackend, PortNotifications {
-  static let sumCall: UInt64 = 0x51
-  static let kind: UInt32 = 9
-  let host: Host
-  let machine: Host.Machine
-  var notifications: KernelPortNotifications<Host.Machine>
-
-  mutating func waitSignal(
-    process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode,
-    key: UInt64, table: inout HandleTable, at now: UInt64,
-    port: UInt64, queue: inout CompletionPort
-  ) -> SignalRingArmResult {
-    KernelRingSignals(observers: UnsafePointer(host.observers)).waitSignal(
-      process: process, object: object, mask: mask, mode: mode, key: key, table: table,
-      at: now, port: port, queue: &queue)
-  }
-  mutating func setTimer(
-    process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64,
-    wake: Bool, key: UInt64, table: inout HandleTable, at now: UInt64,
-    port: UInt64, queue: inout CompletionPort
-  ) -> TimerArmResult {
-    KernelRingTimers(timers: UnsafePointer(host.timers), machine: machine).setTimer(
-      process: process, object: object, first: first, period: period, slack: slack,
-      wake: wake, key: key, table: table, at: now, port: port, queue: &queue)
-  }
+/// Channel operations these object-ring tests do not carry. The production
+/// backend composition still routes them through one owner, so an unexpected
+/// operation is refused exactly instead of reaching the object adapters.
+struct RingRefusedChannels: PortRingChannelBackend {
   mutating func writeChannel(
     process: UInt64, object: UInt64, message: ChannelMessageSubmission,
     key: UInt64, table: inout HandleTable, at now: UInt64
@@ -573,6 +550,15 @@ struct RingBackend: PortRingBackend, PortNotifications {
     key: UInt64, table: inout HandleTable, at now: UInt64,
     port: UInt64, queue: inout CompletionPort
   ) -> RingOperationOutcome { .failure(2) }
+}
+
+/// The one asynchronous ring call these tests carry: it finishes at once
+/// with the sum of its first two operands. Every other number is unsupported.
+struct RingSumCalls: PortRingAsyncCallBackend {
+  static let sumCall: UInt64 = 0x51
+  static let kind: UInt32 = 9
+  let host: Host
+
   mutating func submitCall(
     process: UInt64, call: PortCallSubmission, table: inout HandleTable,
     at now: UInt64, port: UInt64, queue: inout CompletionPort
@@ -582,12 +568,15 @@ struct RingBackend: PortRingBackend, PortNotifications {
     return RingCallOutcome(
       kind: Self.kind, outcome: .success(result0: call.operand0 &+ call.operand1))
   }
-  mutating func portEvent(_ event: PortQueueEvent) { notifications.portEvent(event) }
-  mutating func wakeOne(port: UInt64) { notifications.wakeOne(port: port) }
-  mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
-    notifications.scheduleCancel(port: port, source: source, operation: operation)
-  }
 }
+
+/// The production object-ring backend composition, with the test's channel
+/// refusals and sum call injected. Every ring test therefore exercises the
+/// same signal/timer routing a kernel machine uses rather than a duplicate
+/// test-only adapter.
+typealias RingBackend = KernelObjectRingBackend<
+  Host.Machine, RingRefusedChannels, RingSumCalls
+>
 
 /// User memory for the channel calls: the host's word array stands for the
 /// caller's pages, captured and pinned by copying nothing but the names.
