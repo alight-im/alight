@@ -1,4 +1,158 @@
 # Tarwin specification audit
+Round 168, second increment, at 18292: fold the Tarwin-affecting landed
+changes of 18265 to 18292. They are 18265 (a hosted removable server whose
+protocol ends is terminal rather than a silent ring, recorded centrally as
+ST-088: client pushes and pops refuse it, explicit or first-access
+withdrawal proves the worker's synchronous terminal end, releases its ring
+allocation exactly once and removes the exact incarnation/ordinal launch
+identity from hotplug ownership, while a live worker still leaves only
+through the supervisor's stop hook; sections 11 and 20),
+18266 (machine inventory carries validated PCI power-management facts,
+recorded centrally as DV-160: a valid function without the capability has
+an exact D0-only zero-capability entry, malformed unreadable duplicated or
+unknown-version evidence has no entry even though the device remains
+enumerated at D0, power-control composition uses the enumeration
+transaction rather than rescanning mutable configuration space, and a
+missing entry is a fail-closed power-access refusal; sections 19 and 26),
+18270 (bootless composition and signed-W0 boundary checks preserve their
+verdicts as machine-readable evidence: `composition-validation.tsv` and
+`w0-validation.tsv` carry one row per checked boot with agrees, unrecorded,
+regressed, stale or inconsistent verdict and the recorded boundary detail,
+the checker fails rather than passing when its report cannot be written,
+and the host-suite runner copies both declared files into entry evidence
+beside the section 6 row reports; section 34),
+18271 (power deadline routing joins the deep timer lane, copied centrally
+as PW-154: `KernelPowerDeadlineRouter` owns the lane's power-service and
+thermal-poll registrations, ordinary machine hooks publish and replan in
+one serialized operation, a hook raised synchronously by its owner drain
+only republishes, the begin pass's due center root selects exactly the
+service or thermal drain and no foreign key drains power work, and the
+lane finish pass remains the only post-drain comparator write; sections 17
+and 26),
+18276 (platform-key enrollment transcript construction is a fallible
+prewrite boundary, copied centrally as SE-095: DER length, both public-key
+lengths, exact output length, overflow-checked address intervals and
+disjointness of the DER and public-key inputs from the whole output are
+proved before the first byte, adjacency remains valid, malformed shape or
+overlap is a write-nothing refusal, and verification propagates that
+refusal rather than consuming transcript bytes whose construction depended
+on storage addresses; section 25),
+18277 (the hosted PCI Express machine evidence now covers slot-control
+commands and the attention button: command completion is neither latched
+nor interrupted before the slot's command time, the field of an indicator
+command changes immediately while completion arrives later, a write that
+commands nothing produces no completion, completion is write-one-to-clear
+and absent on a slot without the capability, and an attention-button press
+latches before enablement, interrupts once for a new edge when armed and
+never exists on buttonless or fixed ports; sections 19 and 34),
+18278 (tarboot's aarch64 UEFI processor survey and kernel transfer become
+shared production machine code with execution evidence: the probe starts
+every other CPU through PSCI for its own identification-register read and
+waits until PSCI reports it off again, exits boot services, leaves
+firmware translation, proves every other CPU off, applies TarwinBoot's
+entry-state validation and enters a stand-in kernel through the production
+entry routine. The console judgment requires x0 equal to the
+boot-information block, EL2 entry, EL2 translation off, IRQ and FIQ masked,
+distinct evidence from every CPU and, in the default admitted mode on a
+capable CPU model, satisfaction of the mandatory section 5.1 admission;
+`TARBOOT_ADMISSION=any` explicitly separates transfer proof from admission
+on a lower model rather than weakening the production refusal. QEMU's EDK
+II remains below the platform floor, so this is exact transfer evidence,
+not admission of that firmware; sections 5, 6 and 34),
+18281 (multipath reassembly output converts to fixed memory, recorded
+centrally as NET-122: `MpReadableRing` formats ordered session output over
+memory fixed at pipe creation and sized to the initial receive budget, the
+budget never exceeds the storage, whole-mapping admission happens before
+bytes enter the session plane, ring append refusal is owner-geometry damage
+rather than wire loss, Fast Open adoption preflights its destructive prefix
+transfer against ring room, `adoptReceiveBufferLimit` refuses a capacity
+the fixed memory cannot honor while the smaller safe budget stays in force,
+and cursor consumption ends quadratic array head removal; sections 13 and
+21),
+18282 (rv64 cache-block maintenance gains bare-metal execution evidence:
+the QEMU/OpenSBI probe runs the production clean, flush and deterministic
+clean-then-invalidate span loops over three blocks bounded by guard blocks,
+proving the real Zicbom encodings retire without trapping and do not
+destroy clean memory while acknowledging that coherent emulation cannot
+prove every cache-microarchitectural effect. The new rv64 conformance
+driver discovers freestanding gates and probes, reports `NOT RUN` output as
+skipped evidence, fails skipped execution under `--require-run` and keeps
+ordered results with bounded parallel jobs; sections 5 and 34),
+18283 (production block kernel ports now have composition evidence with
+QoS stamping: the test wires `BlockKernelPorts` to
+`BlockQosSubmission.stamped`, a real IPC ring and `PortBlockQueue`, proves
+a client's higher request is lowered to the authenticated job ceiling on
+the published driver wire, and completes the terminal packet through the
+exact retained port object after release; sections 11, 20 and 34),
+18284 (the root platform gate no longer fails fast: it deliberately runs
+without `set -e`, records every executed gate once in files because most
+gates run in subshells, records each failing Swift suite, script, compile
+or direct tool as an independent verdict, preserves boot-tests.sh's
+missing-equipment exit distinction, continues after every failure and ends
+with a summary naming all failed gates rather than suppressing later boot,
+hosted user-mode and macOS integration evidence; section 34),
+18285 (tvmm migration gains session composition in ownership lockstep,
+recorded centrally as VM-078: source and destination transfer/control
+halves are read-only outside the session, data-plane frame intake forwards
+unchanged because it moves no ownership, prepared, commit, abort, abandon
+and retire exist only as operations that preflight and move both halves in
+one step, destination positions carry the transfer's exact stream
+frontiers, prepared exists only from the transfer's own prepared phase,
+commit acknowledgment requires caller durability evidence, and reconnect
+retransmission remains the control plane's exactly-once answer; section
+24),
+18286 (nested virtualization reflected exits preserve exact detail,
+recorded centrally as HV-035: memory-fault qualification carries operation,
+width, transfer register, permission and fault kind, port I/O carries
+width/direction/port, system-register exits carry direction, hypercalls
+carry their immediate and exceptions carry their exact kind, because the
+handling facts cannot reliably be reconstructed after the inner vCPU has
+advanced; section 23),
+18290 (cross-CPU deep-timer mutation evidence is serialized, copied
+centrally as TS-191: one-shot and periodic arming, rearming, cancellation,
+wake-mark mutation, external-source publication and withdrawal each have
+an `AndRemoteNeed` form that computes `DeepRemoteComparatorNeed` before
+lane serialization drops, refusal returns no evidence, the owner is kicked
+only for a missing or earlier concrete program, an already closed window,
+conversion or clock failure or unavailable deadline evidence, cancellation
+that leaves an earlier owner program is quiet, and hosted machine evidence
+proves a foreign arm repairs the owner comparator and fires exactly;
+section 17),
+18291 (x64 APX context preservation gains QEMU execution evidence: on a
+processor model with APX_F and XSAVE component 19 the probe exercises the
+complete eager R16...R31 machine-context ping-pong and, where IBPB is
+enumerated, the process-boundary extended form; a model without the
+evidence prints a bounded absence marker that is explicitly not positive
+execution evidence; sections 5, 13 and 34),
+and 18292 (the hosted macOS tablet device exposes pen switches exactly:
+its digitizer descriptor names tip, in-range, Button 1, Button 2, inverted
+and eraser in the first six one-bit usages, points report both barrel
+switches and tip pressure, and because macOS identifies the eraser end
+only in proximity events the translator preserves inversion for subsequent
+points of the same proximity stream and reports inverted and eraser
+together; section 19).
+
+Sequences 18267, 18268, 18269, 18272, 18273, 18279, 18280, 18287, 18288
+and 18289 are KiOS implementation work with no Tarwin implementation
+change in their landed paths. Sequences 18274 and 18275 are continuous
+integration or release automation outside the Tarwin implementation.
+Run here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the coverage supplement now records
+this evidence and the implementation-decision copy is recorded in its own
+file.
+
+Decision-log integrity in this increment: PW-154 is copied from
+`tarwin-power/decisions.md`, SE-095 from `tarwin-security/decisions.md`,
+TS-191 from `tarwin-time/decisions.md`, and NET-122 from the decision text
+in `tarwin-net/WORKER.md`. ST-088, DV-160, VM-078 and HV-035 are recorded
+centrally from the implementation because no separate package decision row
+exists. The PCI power paragraph landed in `tarwin-device/README.md` names
+the inventory facts as DV-159, but central DV-159 already records the SCMI
+pin-control decision; the central ledger therefore assigns DV-160 and the
+implementer still needs to renumber or correct that package reference. The
+central ledger's remaining duplicate identifiers AR-045, RC-014 and SY-001
+still require implementer renumbering.
+
 Round 168, first increment, at 18264: fold the Tarwin-affecting landed
 changes of 18237 to 18264. They are 18238 (x64 user protection keys are
 implemented as exact architectural mechanism evidence, recorded centrally as

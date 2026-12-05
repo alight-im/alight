@@ -1,6 +1,3 @@
-#if os(macOS)
-import CryptoKit
-#endif
 import Foundation
 import TarwinLoader
 import TarwinLoaderProtected
@@ -80,10 +77,37 @@ public final class HostedImageCache {
   }
 }
 
+/// One initializer of a loaded image at its final virtual address, in the
+/// canonical order admission validated. It exists only on a completed load:
+/// relocation writes, RELRO sealing and trap-site rewriting are part of the
+/// batch whose success publishes it (Tarwin §7.2 step 5). The caller runs
+/// the sequence on the process main thread for a process image or on the
+/// loading thread for an image loaded later, with the checked indirect call
+/// the record's type tag requires; this value does neither.
+public struct HostedLoadedInitializer: Equatable, Sendable {
+  /// The initializer entry's final virtual address in the task.
+  public let address: UInt64
+  /// The entry's nonzero TVISA type tag.
+  public let typeTag: UInt32
+  public let priority: UInt16
+  public let functionIndex: UInt32
+
+  public init(address: UInt64, typeTag: UInt32, priority: UInt16, functionIndex: UInt32) {
+    self.address = address
+    self.typeTag = typeTag
+    self.priority = priority
+    self.functionIndex = functionIndex
+  }
+}
+
 public struct HostedLoadedImage {
   public let range: Range<UInt64>
   public let entry: UInt64?
   public let siteMap: [UInt64: UInt64]
+  /// The image's initializers in canonical order at their final addresses.
+  /// Across a `loadGroup` the invocation sequence is the concatenation in
+  /// input order, which the resolver contract fixes dependencies-first.
+  public let initializers: [HostedLoadedInitializer]
   /// The image instance this load maps, in the kernel's protected
   /// code-signing records; nil from a loader made without them. A process
   /// mapping an instance whose record becomes `invalid` is terminated with
@@ -275,6 +299,11 @@ public final class HostedImageLoader {
     }
     return (HostedLoadedImage(
       range: range, entry: image.entry == 0 ? nil : base + image.entry, siteMap: siteMap,
+      initializers: image.initializers.map {
+        HostedLoadedInitializer(
+          address: base + $0.imageOffset, typeTag: $0.typeTag,
+          priority: $0.priority, functionIndex: $0.functionIndex)
+      },
       codeSigning: instance?.reference),
       commands + veneerCommands)
   }

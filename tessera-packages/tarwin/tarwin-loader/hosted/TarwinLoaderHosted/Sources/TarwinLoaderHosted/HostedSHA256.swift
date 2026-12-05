@@ -1,4 +1,3 @@
-#if os(Linux)
 import Foundation
 
 private let sha256RoundConstants: [UInt32] = [
@@ -76,9 +75,7 @@ func hostedLoaderSHA256(_ bytes: UnsafeRawBufferPointer) -> [UInt8] {
   }
   return digest
 }
-#endif
 
-#if os(Linux)
 struct SHA256 {
   struct Digest: Hashable, Sendable {
     let bytes: [UInt8]
@@ -88,4 +85,3 @@ struct SHA256 {
     data.withUnsafeBytes { Digest(bytes: hostedLoaderSHA256($0)) }
   }
 }
-#endif

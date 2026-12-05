@@ -38,10 +38,19 @@ public struct SwapVictimBatchEvidence: Equatable, Sendable {
   /// These are invariant failures of the caller's backing-ownership join, not
   /// compressed-owner conversion failures.
   public var transferFinishRefusals: UInt32
+  /// Incomplete backing transfers cancelled because their fan-out did not
+  /// drain inside this quantum. Cancellation reopens admission rather than
+  /// stranding users behind pressure work that may not resume.
+  public var incompleteTransferCancellations: UInt32
+  /// Cancellation of an incomplete backing transfer refused. This is
+  /// coordination-invariant evidence and ends the pass exactly as a finish
+  /// refusal does.
+  public var cancellationRefusals: UInt32
 
   public init(
     report: ObjectSwapBatchReport, liveBytes: UInt32, pageCount: UInt32, coldestAge: UInt8,
-    blocked: UInt32 = 0, transferFinishRefusals: UInt32 = 0
+    blocked: UInt32 = 0, transferFinishRefusals: UInt32 = 0,
+    incompleteTransferCancellations: UInt32 = 0, cancellationRefusals: UInt32 = 0
   ) {
     self.report = report
     self.liveBytes = liveBytes
@@ -49,6 +58,8 @@ public struct SwapVictimBatchEvidence: Equatable, Sendable {
     self.coldestAge = coldestAge
     self.blocked = blocked
     self.transferFinishRefusals = transferFinishRefusals
+    self.incompleteTransferCancellations = incompleteTransferCancellations
+    self.cancellationRefusals = cancellationRefusals
   }
 }
 
@@ -87,6 +98,11 @@ public struct SwapVictimPassReport: Equatable, Sendable {
   public var blocked: UInt32 = 0
   /// Coordination completion or cancellation refusals across victim batches.
   public var transferFinishRefusals: UInt32 = 0
+  /// Incomplete backing transfers cancelled across victim batches when their
+  /// fan-out could not drain inside the fixed quantum.
+  public var incompleteTransferCancellations: UInt32 = 0
+  /// Incomplete-transfer cancellation refusals across victim batches.
+  public var cancellationRefusals: UInt32 = 0
   /// No victim in the pool reached the swap threshold: the rung's honest
   /// pool-wide exhaustion evidence for the ladder.
   public var exhaustedVictims: Bool = false
@@ -166,6 +182,8 @@ public func executeSwapVictimPass(
     report.swapped += evidence.report.swapped
     report.blocked += evidence.blocked
     report.transferFinishRefusals += evidence.transferFinishRefusals
+    report.incompleteTransferCancellations += evidence.incompleteTransferCancellations
+    report.cancellationRefusals += evidence.cancellationRefusals
     // Exact absolute republication before reselection: victim ordering reads
     // these records, and conversion changes both what the segment holds and
     // how cold what remains is.
@@ -176,7 +194,9 @@ public func executeSwapVictimPass(
       report.failed += evidence.report.failed
       break
     }
-    if evidence.blocked != 0 || evidence.transferFinishRefusals != 0 { break }
+    if evidence.blocked != 0 || evidence.transferFinishRefusals != 0
+      || evidence.cancellationRefusals != 0
+    { break }
     if evidence.report.exhaustedCandidates { report.victimsDrained += 1 }
   }
   return report
@@ -192,7 +212,8 @@ public func swapVictimPassWorkRemains(
   _ report: SwapVictimPassReport, budget: UInt32
 ) -> Bool {
   if budget == 0 || report.failed != 0 || report.blocked != 0
-    || report.transferFinishRefusals != 0 || report.victimRepeated || report.victimMissing
+    || report.transferFinishRefusals != 0 || report.cancellationRefusals != 0
+    || report.victimRepeated || report.victimMissing
   {
     return false
   }

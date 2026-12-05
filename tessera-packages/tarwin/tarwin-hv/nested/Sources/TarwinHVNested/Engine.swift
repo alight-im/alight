@@ -172,20 +172,31 @@ public struct NestedVirtualizationEngine: Sendable {
         .control(NestedControlError(
           slot: NestedRegisterLayout.formatControl,
           value: control.encoded(slot: NestedRegisterLayout.formatControl) ?? 0,
-          reason: .reservedBits)))
+          reason: .unadmittedFeature)))
     }
     if !supportsCounterScaling, control.state.counterScale != 1 << 32 {
       return .controlFailure(
         .control(NestedControlError(
           slot: NestedRegisterLayout.counterScale,
           value: control.state.counterScale,
-          reason: .badCounterScale)))
+          reason: .unadmittedFeature)))
     }
 
     let mode: NestedTranslationMode
     if control.translationMode == 0 {
       mode = .direct
     } else {
+      guard NestedStageOneDescription.hasAlignedRoot(
+        mode: control.translationMode,
+        packedConfiguration: control.stage1Configuration,
+        rootIntermediateAddress: control.stage1Root)
+      else {
+        return .controlFailure(
+          .control(NestedControlError(
+            slot: NestedRegisterLayout.stage1Root,
+            value: control.stage1Root,
+            reason: .badStageOneRoot)))
+      }
       guard let description = NestedStageOneDescription(
         mode: control.translationMode,
         packedConfiguration: control.stage1Configuration,

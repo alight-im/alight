@@ -126,6 +126,11 @@ public struct SwapVictimRungReport: Equatable, Sendable {
   /// Backing-transfer completion or cancellation refusals across all passes.
   /// These are coordination invariant failures, never candidate refusals.
   public var transferFinishRefusals: UInt64 = 0
+  /// Incomplete backing transfers cancelled across all passes when fan-out
+  /// could not drain inside their fixed quanta.
+  public var incompleteTransferCancellations: UInt64 = 0
+  /// Incomplete-transfer cancellation refusals across all passes.
+  public var cancellationRefusals: UInt64 = 0
   /// No memory-resident victim reached the swap threshold in the final pass.
   public var exhaustedVictims = false
   /// Exact republication reselected a victim already attempted in one pass.
@@ -170,13 +175,15 @@ public func executeSwapVictimRung(
     report.failed += UInt64(pass.failed)
     report.blocked += UInt64(pass.blocked)
     report.transferFinishRefusals += UInt64(pass.transferFinishRefusals)
+    report.incompleteTransferCancellations += UInt64(pass.incompleteTransferCancellations)
+    report.cancellationRefusals += UInt64(pass.cancellationRefusals)
     report.exhaustedVictims = pass.exhaustedVictims
     report.victimRepeated = pass.victimRepeated
     report.victimMissing = pass.victimMissing
 
     if pass.failed != 0 || pass.blocked != 0 || pass.transferFinishRefusals != 0
-      || pass.victimRepeated || pass.victimMissing || pass.exhaustedVictims
-      || pass.swapped == 0
+      || pass.cancellationRefusals != 0 || pass.victimRepeated || pass.victimMissing
+      || pass.exhaustedVictims || pass.swapped == 0
     { break }
   }
   return report

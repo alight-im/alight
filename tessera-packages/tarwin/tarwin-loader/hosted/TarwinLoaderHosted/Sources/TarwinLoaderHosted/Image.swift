@@ -1,6 +1,3 @@
-#if os(macOS)
-import CryptoKit
-#endif
 import Foundation
 import TarwinLoader
 import TarwinMMHosted
@@ -24,6 +21,28 @@ public struct HostedRelocation {
   }
 }
 
+/// One native initializer of an admitted image, copied out of its signed
+/// `.tirinit` table at admission. The array an image carries is the exact
+/// canonical `(priority, function index)` order of the table; admission
+/// proves every entry a valid tagged local function entry of the image
+/// before the first record exists here.
+public struct HostedImageInitializer: Equatable, Sendable {
+  /// The initializer entry's image RVA.
+  public let imageOffset: UInt64
+  /// The entry's nonzero TVISA type tag, for the checked indirect call.
+  public let typeTag: UInt32
+  public let priority: UInt16
+  /// The original TVISA global function index, an ordering key only.
+  public let functionIndex: UInt32
+
+  public init(imageOffset: UInt64, typeTag: UInt32, priority: UInt16, functionIndex: UInt32) {
+    self.imageOffset = imageOffset
+    self.typeTag = typeTag
+    self.priority = priority
+    self.functionIndex = functionIndex
+  }
+}
+
 public struct HostedVerifiedImage {
   let identity: SHA256.Digest
   /// The copied ELF snapshot code pages are paged in from, and what was
@@ -42,6 +61,11 @@ public struct HostedVerifiedImage {
   public let threadLocalImage: Data?
   public let threadLocalSize: UInt64
   public let threadLocalAlignment: UInt64
+  /// The image's native initializers in canonical order, validated against
+  /// the same immutable snapshot at admission. Empty when the image has no
+  /// `.tirinit` section. They are evidence, not authorization: a loader
+  /// hands them out only once the load that carries them is complete.
+  public let initializers: [HostedImageInitializer]
 
   public static func admit(
     _ file: Data, requiresEntry: Bool,
@@ -133,5 +157,29 @@ public struct HostedVerifiedImage {
     self.threadLocalImage = tls
     self.threadLocalSize = tlsSize
     self.threadLocalAlignment = tlsAlignment
+
+    // Tarwin §7.2 step 5's table, validated at the admission boundary:
+    // an image whose `.tirinit` is malformed is not an image the loader may
+    // ever run, so admission refuses it rather than dropping the table.
+    // Validation does not depend on the initializer context; which thread
+    // the records run on is the caller's fact at each load, not a property
+    // of the signed bytes. The transient plan is sealed only to read the
+    // canonical records into owned storage; the execution edge is the
+    // completed load, structural in `HostedLoadedImage`, never this copy.
+    guard var plan = inspectImageInitializers(
+      layout, file: file, machine: ElfMachine.aarch64, context: .processMainThread)
+    else { throw HostedImageError.invalidImage }
+    var initializers: [HostedImageInitializer] = []
+    if plan.count != 0 {
+      guard plan.sealForExecution() else { throw HostedImageError.invalidImage }
+      while let record = plan.next() {
+        initializers.append(HostedImageInitializer(
+          imageOffset: record.imageOffset, typeTag: record.typeTag,
+          priority: record.priority, functionIndex: record.functionIndex))
+      }
+      guard plan.complete, initializers.count == plan.count
+      else { throw HostedImageError.invalidImage }
+    }
+    self.initializers = initializers
   }
 }

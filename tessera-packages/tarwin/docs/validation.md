@@ -118,6 +118,16 @@ QEMU, `timeout`, Embedded Swift target support, LLVM object tools, firmware,
 LLDB, `swtpm`, Metal or the compile queue is reported as missing harness
 evidence for that probe rather than as proof of success or failure.
 
+The gate's verdicts are independent evidence. It deliberately does not fail
+fast: every executed script, compile gate and Swift suite is recorded once,
+a failure is recorded against that gate, and the remaining gates still run.
+At the end the script either reports that no executed gate failed or lists
+every recorded failure and exits nonzero. This means one broken package does
+not suppress the boot matrix, hosted user-mode or macOS integration evidence
+behind it. Machine-local `not run` diagnostics are still missing evidence,
+not failures; the boot matrix's exit status 2 keeps that distinction rather
+than being folded into a boot contradiction.
+
 Important harness variables are:
 
 | Variable | Meaning |
@@ -158,6 +168,15 @@ the same point. Conversely, a composed-kernel boundary does not invalidate a
 passed handoff, configuration or slot scenario: those scenarios deliberately
 exercise the chain with tarboot's boot-path test kernel. Read the chain and
 configuration columns together.
+
+The bootless boundary checks also leave machine-readable verdict evidence:
+`composition-validation.tsv` for direct-kernel artifact composition and
+`w0-validation.tsv` for signed-W0 production. Each row names the architecture,
+configuration, verdict and recorded-boundary detail; the host-suite runner
+preserves the files beside the entry log. A missing or unwritable report is
+missing evidence, never a pass, and a stale row means the corresponding QEMU
+boot must establish and record the moved boundary in the same implementation
+change.
 
 The current UEFI recovery rows are explicit implementation boundaries: the
 recovery boot-set probe has only the raw-payload chain, and the x64 recovery

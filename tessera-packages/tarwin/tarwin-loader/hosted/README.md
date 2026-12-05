@@ -32,6 +32,20 @@ slot the field references. On AArch64 each destination is signed separately;
 the signed slot word is never copied into a field. The group is returned in
 input order only after the batch maps.
 
+Admission validates the optional `.tirinit` table against the same immutable
+snapshot: a malformed table (wrong order, a zero or mismatched type tag, an
+entry that is not a tagged local landing pad of the image) refuses the
+image. `HostedVerifiedImage.initializers` carries the canonical
+`(priority, function index)` sequence copied out of the signed bytes, and
+each `HostedLoadedImage.initializers` gives the same records at their final
+virtual addresses once the batch is mapped: relocation writes, RELRO sealing
+and trap rewriting are complete before any initializer exists there, and a
+rolled-back load hands none out. The group invocation sequence is the
+concatenation in input order, dependencies first. The kernel runs it on the
+process main thread for a process image or on the loading thread for an
+image loaded later, with the checked indirect call each record's type tag
+requires; the loader does neither.
+
 The task command transport is `HostedTaskCommandMappings`. Its exchange
 closure sends the frozen H2 command and the optional capability, waiting
 for its matching reply. A transport failure with unknown outcome must

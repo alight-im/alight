@@ -11,9 +11,13 @@ import TarwinMMVirt
 // edge must finish exactly the transfer whose mutation was attempted. This
 // target joins tarwin-mm's owner-aware compressed-to-swap conversion with
 // the virt director's `.swapOut` backing-transfer machine without moving
-// either mechanism out of its owner. Large fan-out costs repeated bounded
-// revocation quanta rather than one unbounded sweep, and a swapped block
-// can never escape the ownership edge that retires its compressed storage.
+// either mechanism out of its owner. Large fan-out costs bounded revocation
+// quanta rather than one unbounded sweep, and a swapped block can never
+// escape the ownership edge that retires its compressed storage. Because
+// pressure may turn to another rung before write-out resumes, a quantum that
+// cannot reach the conversion cancels its incomplete transfer before
+// returning: completed revocations remain real progress, while live users are
+// never stranded behind a mutation the pressure thread may not resume.
 
 /// What one bounded swap-revocation step proved. A step executes at most one
 /// director revocation batch. `readyForMutation` is the only truth the memory
@@ -34,6 +38,15 @@ public struct VirtSwapRevocationReport {
   /// retire the compressed block. Anything else means the conversion is
   /// forbidden in this quantum.
   public var readyForMutation = false
+  /// An incomplete transfer was cancelled before the quantum returned. The
+  /// revocations themselves remain real translation progress, while backing
+  /// admission is open again instead of being stranded behind write-out the
+  /// pressure thread may not resume.
+  public var incompleteTransferCancelled = false
+  /// Cancellation of an incomplete transfer refused. Correct serialized use
+  /// cannot produce this after the transfer was accepted; it is coordination
+  /// invariant evidence and never permission to convert.
+  public var cancellationRefused = false
 
   public init() {}
 }
@@ -67,9 +80,16 @@ private func virtSwapSource(
 /// execute at most one bounded revocation batch against it. The function
 /// never loops to fan-out size: if 32 consumers are drained and more remain,
 /// `readyForMutation` is false and the caller must refuse this conversion in
-/// this quantum. Its cursor survives in caller-owned fixed state, so the next
-/// serialized quantum resumes exactly after the nodes this one had not
-/// examined instead of rescanning sharing history.
+/// this quantum. Before returning, the incomplete transfer is cancelled again.
+/// Swap write-out is pressure work whose next rung is never guaranteed: the
+/// pass may meet its goal through cheaper memory, escalate to jetsam, or turn
+/// back to compression, so admission may not stay closed after the memory
+/// owner has stopped driving the mutation. Revocations already completed stay
+/// complete because their translations were removed; a consumer that faults
+/// again republishes and must be revoked by a later attempt. Cancellation also
+/// intentionally invalidates cursor continuity through the ledger's transfer
+/// key, so a later quantum scans the consumers then honestly published rather
+/// than trusting a scan position captured while admission was closed.
 ///
 /// `invalidate` is the translation owner's CPU or device invalidation port.
 /// It runs inside the caller's memory-owner serialization and must not mutate
@@ -105,6 +125,14 @@ public func executeVirtSwapRevocation(
       == .readyForMutation
   case .invalid, .conflict:
     break
+  }
+  if report.transferAccepted && !report.readyForMutation {
+    if director.cancelBackingTransfer(identity, mutation: .swapOut) {
+      report.incompleteTransferCancelled = true
+      _ = director.closeUnpublishedBacking(identity)
+    } else {
+      report.cancellationRefused = true
+    }
   }
   return report
 }
@@ -156,6 +184,14 @@ public struct VirtSwapBatchReport: Equatable, Sendable {
   /// revocation succeeded: coordination-invariant evidence, never candidate
   /// failure.
   public var transferFinishRefusals: UInt32 = 0
+  /// Incomplete transfers cancelled before their quanta returned because the
+  /// fan-out was not fully drained. Cancellation is the correctness edge that
+  /// keeps backing admission open when this batch stops driving the mutation.
+  public var incompleteTransferCancellations: UInt32 = 0
+  /// Incomplete-transfer cancellations the ledger refused. Correct serialized
+  /// use cannot produce this after the transfer was accepted; it is invariant
+  /// evidence and never permission to convert.
+  public var cancellationRefusals: UInt32 = 0
 
   public init() {}
 }
@@ -172,9 +208,9 @@ public struct VirtSwapBatchReport: Equatable, Sendable {
 ///    continued and one bounded revocation batch drains its consumers. A
 ///    candidate whose fan-out is larger than one revocation quantum is not
 ///    converted in this quantum: the batch truthfully reports a blocked
-///    conversion and stops, the transfer and cursor remain valid, and the
-///    next pressure quantum resumes rather than restarting or violating the
-///    bounded critical-section rule;
+///    conversion and stops, and the incomplete transfer is cancelled before
+///    the quantum returns so backing admission is never stranded behind
+///    write-out the pressure thread may not resume;
 /// 3. only after the ledger itself is `readyForMutation` does tarwin-mm's
 ///    owner-aware conversion run — ciphertext published before owners move,
 ///    clone-shared reference cardinality preserved, compressed references
@@ -224,11 +260,12 @@ public func executeVirtSwapBatch(
       report.base.failed += 1
       break
     }
-    let ready = executeVirtSwapRevocation(
+    let revocation = executeVirtSwapRevocation(
       object: candidate.handle, page: candidate.page, backing: backingBefore,
-      director: director, cursor: &revocationCursor, invalidate: invalidate
-    ).readyForMutation
-    guard ready else {
+      director: director, cursor: &revocationCursor, invalidate: invalidate)
+    if revocation.incompleteTransferCancelled { report.incompleteTransferCancellations += 1 }
+    if revocation.cancellationRefused { report.cancellationRefusals += 1 }
+    guard revocation.readyForMutation else {
       report.blocked += 1
       break
     }
@@ -267,8 +304,9 @@ public func executeVirtSwapBatch(
 /// join, exactly as `executeSwapVictimRung` composes the unjoined batch. A
 /// victim whose coldest candidate is still draining large fan-out reports
 /// zero production for the quantum; the rung then stops because victim
-/// reselection cannot cure a coordination state the next serialized quantum
-/// already resumes.
+/// reselection cannot cure the coordination state. The candidate's incomplete
+/// transfer has already been cancelled, so users are not locked out while the
+/// ladder chooses whether another pressure pass ever returns to swap.
 public func executeVirtSwapVictimRung(
   space: borrowing MemoryObjectSpace,
   directory: inout CompressedPoolDirectory,
@@ -310,7 +348,9 @@ public func executeVirtSwapVictimRung(
             pageCount: compressedSegmentPageCount(segment),
             coldestAge: coldest,
             blocked: batch.blocked,
-            transferFinishRefusals: batch.transferFinishRefusals)
+            transferFinishRefusals: batch.transferFinishRefusals,
+            incompleteTransferCancellations: batch.incompleteTransferCancellations,
+            cancellationRefusals: batch.cancellationRefusals)
         }
         guard accessed else { return nil }
         return evidence

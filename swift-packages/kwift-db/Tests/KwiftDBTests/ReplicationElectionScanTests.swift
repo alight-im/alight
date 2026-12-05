@@ -40,7 +40,7 @@ struct ReplicationElectionScanTests {
       message: .vote(term: Number(4), candidate: "candidate", lastIndex: Number(40), lastTerm: Number(1)),
       at: date
     )
-    guard case .voted(_, let staleGranted) = staleReplies.first?.message else {
+    guard case .voted(_, let staleGranted)? = staleReplies.first?.message else {
       Issue.record("the follower did not answer the stale vote request")
       return
     }
@@ -51,7 +51,7 @@ struct ReplicationElectionScanTests {
       message: .vote(term: Number(4), candidate: "candidate", lastIndex: Number(5), lastTerm: Number(3)),
       at: date
     )
-    guard case .voted(_, let currentGranted) = currentReplies.first?.message else {
+    guard case .voted(_, let currentGranted)? = currentReplies.first?.message else {
       Issue.record("the follower did not answer the current vote request")
       return
     }
@@ -103,7 +103,7 @@ struct ReplicationElectionScanTests {
     for offset in 1...8 {
       let started = clock.now
       let replies = try await follower.receive(from: "candidate", message: request, at: date.addingTimeInterval(Double(offset) / 100))
-      if case .voted(_, let granted) = replies.first?.message { #expect(!granted) }
+      if case .voted(_, let granted)? = replies.first?.message { #expect(!granted) }
       slowest = max(slowest, clock.now - started)
     }
     print("replication repeated vote refusal latency over a 1,199-entry log: slowest \(slowest)")
