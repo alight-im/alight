@@ -420,4 +420,34 @@ final class LifecycleAdmissionTests: XCTestCase {
       XCTAssertEqual(probe.finishAfterTermination(), true)
     }
   }
+
+  func testJobKillTerminationRunsInsideTheObjectReadEpoch() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      let process = fixture.makeProcess()
+      var admitted: LifecycleProcessToken?
+      switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+      case .success(let token): admitted = token
+      case .failure(let failure): XCTFail("admission failed: \(failure)")
+      }
+      guard let token = admitted else { return }
+      let probe = AdmissionEpochProbe(space: UnsafePointer(fixture.objectSpace))
+      let machine = AdmissionMachine(epochProbe: probe)
+      let application = LifecycleStandingApplication(
+        process: process.pointee.koid, previous: nil,
+        current: ProcessStanding(
+          gate: .terminate, jetsamBand: 0, ioRank: 0, cpuShare: 0, maxQos: 0, footprint: 0),
+        memoryMarkApplied: false, pressureBandApplied: false)
+      XCTAssertTrue(
+        registry.terminateForTerminalStanding(
+          application, token: token, tasks: fixture.tasks, machine: machine))
+
+      // As with the jetsam claimant, `terminated` runs before the task space
+      // drops its kernel reference: a grace period that cannot finish there
+      // is the exact evidence that the job-kill claimant's lookup plus
+      // attribution are inside the epoch that blocks process-slot reuse.
+      XCTAssertEqual(probe.finishInsideTerminated, false)
+      XCTAssertEqual(probe.finishAfterTermination(), true)
+    }
+  }
 }

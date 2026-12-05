@@ -11,7 +11,11 @@ import TarwinIPC
 /// endpoint pair and the server value. A medium change or removal stops each
 /// worker synchronously before the medium is scanned again or the ring memory
 /// is released. Client endpoint access is serialized with hotplug teardown,
-/// so a request operation cannot outlive the memory it uses.
+/// so a request operation cannot outlive the memory it uses. A worker whose
+/// server protocol ends is a terminal mount, not a quiet ring: client access
+/// refuses it immediately, and withdrawing it drops the supervisor's launch
+/// ownership so a later medium event cannot stop or report that incarnation
+/// a second time.
 ///
 /// The type is deliberately in-process. It is suitable for hosted tools and
 /// for composition tests; a kernel or multi-process product still has to
@@ -36,15 +40,28 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
   private static let ringCount: UInt32 = 64
   private static let ringStride: UInt32 = 64
 
+  /// One launch whose worker reached a terminal end and whose ring ownership
+  /// was withdrawn exactly once. `end` remains the worker's own reason; the
+  /// launch is the hotplug identity that no later medium event may repeat.
+  public struct EndedServer: Equatable {
+    public let launch: HostedRemovableHotplugLaunch
+    public let end: HostedRemovableServerWorkerEnd
+
+    public init(launch: HostedRemovableHotplugLaunch, end: HostedRemovableServerWorkerEnd) {
+      self.launch = launch
+      self.end = end
+    }
+  }
+
   /// The externally visible state of one ordinal's server worker.
   public enum ServerState: Equatable {
     /// No active incarnation has this ordinal.
     case inactive
     /// The incarnation is active and its worker has not reported a terminal end.
     case running
-    /// The incarnation is still attached to the slot, but its server protocol
-    /// ended. Composition withdrawal removes the ordinal instead of exposing
-    /// it in this state.
+    /// The incarnation is still owned by the slot, but its server protocol
+    /// ended. Client access already refuses it; `withdrawEnded` removes the
+    /// ordinal and releases the ring allocation exactly once.
     case ended(HostedRemovableServerWorkerEnd)
   }
 
@@ -228,6 +245,11 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
       lock.unlock()
       return nil
     }
+    if allocation.worker?.end != nil {
+      _ = withdrawEndedLocked(ordinal: ordinal)
+      lock.unlock()
+      return nil
+    }
     let step = allocation.clientRequests?.push(record)
     allocation.worker?.wake()
     lock.unlock()
@@ -244,10 +266,30 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
       lock.unlock()
       return nil
     }
+    if allocation.worker?.end != nil {
+      _ = withdrawEndedLocked(ordinal: ordinal)
+      lock.unlock()
+      return nil
+    }
     let step = allocation.clientReplies?.pop(into: &record)
     allocation.worker?.wake()
     lock.unlock()
     return step
+  }
+
+  /// Withdraw one ordinal whose worker has already terminated. Nil means the
+  /// ordinal is not active or its server is still running; a live server is
+  /// never withdrawn through this path. Because the terminal worker has
+  /// already destroyed its server, this withdrawal is synchronous without
+  /// waiting for new file-system work. The returned launch has also left the
+  /// hotplug supervisor's active list, so medium change and removal cannot
+  /// stop it again. Ring memory and both client endpoints are released with
+  /// the withdrawn allocation.
+  @discardableResult
+  public func withdrawEnded(ordinal: UInt64) -> EndedServer? {
+    lock.lock()
+    defer { lock.unlock() }
+    return withdrawEndedLocked(ordinal: ordinal)
   }
 
   /// The exact worker state of one ordinal. `inactive` means the ordinal is
@@ -317,6 +359,23 @@ public final class HostedRemovableInProcess: @unchecked Sendable {
   private func stop(_ launch: HostedRemovableHotplugLaunch) {
     guard let allocation = active.removeValue(forKey: launch.ordinal) else { return }
     allocation.stop()
+  }
+
+  /// The caller already holds `lock`. A worker reports `end` only after its
+  /// server value has been destroyed, so removing the allocation here cannot
+  /// release ring memory underneath file-system work. The supervisor is told
+  /// through its exact-identity internal withdrawal rather than its stop
+  /// hook: the terminal server is already withdrawn, and calling a stop hook
+  /// again would fabricate a second medium-event stop.
+  private func withdrawEndedLocked(ordinal: UInt64) -> EndedServer? {
+    guard let allocation = active[ordinal], let end = allocation.worker?.end,
+      let tracked = supervisor?.activeLaunches.first(where: { $0.ordinal == ordinal }),
+      supervisor?.withdrawAfterSynchronousStop(
+        incarnation: tracked.incarnation, ordinal: ordinal) != nil
+    else { return nil }
+    active.removeValue(forKey: ordinal)
+    allocation.stop()
+    return EndedServer(launch: tracked, end: end)
   }
 
   /// Ring allocation happens after file-system validation but before server

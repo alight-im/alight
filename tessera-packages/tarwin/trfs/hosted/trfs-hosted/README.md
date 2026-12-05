@@ -68,6 +68,17 @@ public API.
   guarantee that this incarnation never touches the medium again. The worker
   is one server incarnation only; replacement media receive a fresh worker,
   fresh rings and a fresh epoch rather than reusing its state.
+  `HostedRemovableInProcess` composes those primitives for hosted tools and
+  composition tests: every accepted volume receives fresh stable ring memory
+  and client endpoints, its server moves onto one worker, ring access is
+  serialized with hotplug teardown, and replacement media never reuse memory,
+  endpoints, ordinals or epochs. A worker whose server protocol ends is a
+  terminal mount, not a silent ring: client pushes and pops refuse it, and
+  withdrawal (explicitly or on the first later client access) releases its
+  ring allocation exactly once and removes the exact launch from hotplug
+  ownership before any later medium change or removal. This remains an
+  in-process primitive, not multi-process kernel composition; the product
+  still owns endpoint handoff, Memory shares and ring notification policy.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the

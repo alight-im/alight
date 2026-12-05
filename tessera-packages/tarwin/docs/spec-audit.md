@@ -1,4 +1,302 @@
 # Tarwin specification audit
+Round 167, first increment, at 18236: fold the Tarwin-affecting landed
+changes of 18175 to 18236. They are 18177 (multipath TCP session receive
+memory is bounded by the endpoint receive buffer, recorded in the session's
+adopted ReceiveBuffer: inbound mappings are admitted atomically at mapping
+granularity, so either the whole mapping enters the session reassembly plane
+or it stays inside the subflow's TCP receive window where ordinary flow
+control holds the peer, and because the data acknowledgment cannot pass a
+mapping left there a failed subflow never makes its sender discard data the
+session still needs. Unadmitted mappings are retried after application
+reads, forward progress is preserved under reassembly pressure, and the
+first attached subflow's negotiated receive capacity replaces the
+standalone default exactly once at attachment — a peer cannot make the
+session grow merely by adding paths, because a stream receive buffer cannot
+honestly resize after negotiation; section 21),
+18178 (a post-manifest artifact refused as damaged, short or faulted is not
+fetched again blind, recorded centrally as UP-070: the next step first asks
+for the manifest and its signature again, at most the record and
+`trainSignatureCapacity` bytes and never the payload, because the damage a
+republication of the source causes is indistinguishable from damage to the
+train itself and the objects of a replaced train never hash to the manifest
+the download holds. When the revalidated record is the one already held the
+artifacts verified before the refused one are still bound by it and the
+transfer continues at the refused artifact alone; when it is another, the
+download takes up the train the source serves now. A checkpoint taken
+inside the window records the refused artifact with the high bit of its
+artifact field set, so a service restart or power loss costs only the
+bounded revalidation; section 29),
+18182 (ALPS protocol version 7 touchpads join the PS/2 input driver:
+version 7 is detected by the same E6, E7 and EC reports, reads its sensor
+pitch registers, writes its mode register through monitor mode and decodes
+the two positions of its TWO and MULTI packets, tracking contact identities
+by nearest position. Its NEW discontinuity packets are ignored, its
+false-positive maximum second position is dropped, a clickpad's
+button-area bits count contacts rather than becoming right and middle
+buttons, bare pass-through PS/2 packets are dropped whole, and version 7
+carries no pressure — contact presence itself is the tip; section 19),
+18183 (reclaim best-fit compressed-shard evacuation routes through
+`CompressedSegment.evacuateShard`: when the caller provisioned exact
+free-byte target buckets that primitive chooses every target in fixed
+architecture-domain time, one bounded move consulting the bucket head
+rather than walking every shard of a large compressed pool, while pools
+built without that optional metadata use the segment's fixed-geometry
+compatibility scan with the same visible report. A zero quantum is inert
+even when the victim index itself is malformed, because bounded maintenance
+never pays victim validation or selection cost for work it was not asked to
+do, and the scale evidence measures one full indexed evacuation quantum
+across 8 and 64 shard geometries so any scaling signal is target selection
+rather than compressed population or copy size; section 13),
+18188 (the hosted outer-hardware composition evidence extends beyond the
+happy path: hardware redirection of the nested register window, outer-first
+interception without completing `enterGuest`, and exact budget boundaries
+before and after the inner quantum; section 23),
+18189 (the hosted system-call gate gains its complete composition:
+`HostedSystemCallGate.boot` creates a kernel with verified rewrite,
+enrollment and trap-authorization hooks already installed, `spawn` creates
+the kernel exception send right, spawns the cooperating task host, registers
+its audited gate endpoint and transfers task lifetime to the kernel in that
+order, and the service's receive worker validates each Mach request through
+the per-process single-use dispatcher and never parks for a blocked Tarwin
+thread. Ready continuations are pumped at the kernel tick while any wait is
+outstanding because the hosted kernel presently has no completion-ready
+wake edge, an idle service sleeps in its port set, and a fault that is not
+a verified gate breakpoint falls through to ordinary process termination;
+sections 10 and 34),
+18191 (CPU mitigation seed composition is allocation-free fixed source:
+the x64 vendor-family and ARM implementer-part seed rows append directly
+into the caller's `CpuMitigationTable` memory, a capacity failure is a
+precondition violation of fixed source rather than runtime input, and no
+seed path allocates; sections 5 and 25),
+18192 (hosted drawable presentation invalidates stale scanout: the
+completion edge revalidates the frame's mode generation before invoking the
+drawable, because Metal cannot cancel a committed copy, so a frame
+invalidated by resize, removal or output shutdown never reaches scanout,
+and the view reports presentation only after both the window blit has
+completed on the GPU and the matching drawable callback carries a finite,
+positive `presentedTime`, in either callback order — the driver copy and
+the window blit alone are not presentation; section 22),
+18193 (the 65,536-timer-per-process maximum gains hosted conformance
+through tarwin-time's production fixed-slot queue: exact reverse-ordered
+boundary admission, ordered whole drain, one more arming and one-deeper
+storage refused whole, generation reuse after cleanup, and simultaneous
+process owners on separate hosted processors exercising the boundary
+without overcommit; sections 32 and 34),
+18195 (the aarch64 user counter grant is exact in the fixed E2H+TGE host
+regime: CNTHCTL_EL2 rather than CNTKCTL_EL1 controls EL0 architectural
+timer state, bits zero and one control reads of the physical and virtual
+counters and CNTFRQ_EL0 while bits eight and nine control the virtual and
+physical timer register frames, publishing a grant replaces exactly the
+owned access field preserving every other control and is refused without
+changing machine state when the requested grant carries a bit outside the
+owned field or the readback does not prove the exact complete write, and
+direct CNTVCT host reads use the physical counter time base without the
+guest-virtualization offset while CNTVOFF_EL2 remains owned machine state
+proven by readback rather than a section 17.1 zero-offset prerequisite;
+sections 5 and 17),
+18197 (block QoS joins the task-lifecycle worker edge: the
+`TarwinBlockQosLifecycle` consumer publishes each scheduler/I/O policy's
+exact `ioRank` and terminating bit into the fixed process-ceiling
+projection without reinterpreting unrelated scheduler policy fields, a
+terminating publication unauthenticates new mediated client work
+immediately and remains one-way until exact removal, removal erases only
+the process KOID generation lifecycle names so a later process admitted
+into the same fixed slot starts without the old ceiling or condemned bit,
+fixed-capacity overflow is level state on the projection — `didOverflow`,
+never a silently dropped Boolean, because the lifecycle consumer protocol
+has no failure result — and the consumer is the production fanout,
+publishing the same policy and removal to block QoS and then to the
+composition's downstream lifecycle consumer; sections 11 and 20),
+18198 (ALPS version 7 contact tracking is exact: version 7 becomes a
+four-slot precision touchpad even though each packet positions at most two
+contacts, tracking identities by balanced position matching, so a
+replacement contact starts in an unused slot instead of being forced over
+a continuing contact; section 19),
+18199 (reclaim compaction targets stay aligned with evacuation semantics:
+compatibility target selection also rejects already-empty shards — moving
+victim bytes into one would leave the number of empty shards unchanged —
+reclaim explicitly applies its own pass bound before delegating, and
+compaction fixtures keep sparse targets occupied while proving empty
+shards are not targets; section 13),
+18200 (firmware boot probe compilation is admitted to the machine-wide
+compile queue: the harness materializes the embedded compiler's bin
+directory with compile-queue shims resolving back to the real toolchain,
+so every compile, assemble and link the firmware probes invoke explicitly
+is queued exactly like literal tool lookups on PATH while the firmware
+machine's execution time stays outside the queue, and a host without the
+firmware harness is reported rather than failed, exactly as a missing
+emulator is; section 34),
+18203 (the hosted shootdown machine binding proves its failure edges,
+extending the centrally recorded SY-047: malformed-input rejection before
+generation reservation, offline-target fail-closed recovery,
+mismatched-machine rejection, and masked-target abandonment followed by
+exact repair completion join the non-broadcast remote cache invalidation
+and broadcast synchronous completion evidence; sections 13 and 15),
+18204 (hosted gate registration hardens: registering a process endpoint
+the kernel does not contain is refused as `invalidProcess` rather than
+enrolling a foreign or dead task's trap authority, and duplicate or
+invalid endpoint registration is exact refusal evidence proven on a real
+booted hosted kernel; sections 10 and 34),
+18206 (rv64 kernel control transfer is proven on the host: the SoC kernel
+boot preparation admits a single-hart secondary-processor hold whose boot
+hart starts and whose kernel handoff transfers control only through the
+live entry-state proof, with the fixture images carrying the exact rv64
+baseline feature closure `writeBaselineCPUFeatureSet` publishes — supm, v,
+zawrs, zba, zbb, zbs, zcb, zcmop, zfa, zfhmin, zicbom, zicbop, zicboz,
+zicfilp, zicfiss, zicond, zihintntl, zihintpause, zimop, zvbb, zvfhmin and
+zvkt — so the admitted feature evidence supports the fixture image rather
+than a fabricated note; sections 6 and 34),
+18207 (removable servers compose in process: `HostedRemovableInProcess`
+gives each accepted volume fresh stable ring memory and client endpoints,
+moves its server onto a dedicated worker, serializes client endpoint
+access against hotplug teardown, and stops every old worker before ring
+memory can be released or new bytes are scanned, above the bounded
+whole-medium scan, exact per-partition re-authentication, batch launch
+boundary, never-repeated nonzero epochs and synchronous worker withdrawal
+of the pieces below it; section 20),
+18208 (rv64 instruction-cache publication is proven on real firmware: the
+bare-metal probe executes a mutable instruction fragment on QEMU/OpenSBI,
+overwrites instructions the hart has already fetched, synchronises through
+the production local FENCE.I primitive with no probe-private fence
+inserted, then completes a remote publication through firmware's real SBI
+RFENCE implementation in both targeted-hart and broadcast forms — and the
+probe never treats a missing RFENCE extension as publication evidence;
+sections 5 and 34),
+18209 (ring channel operations are proven in the target probe: the probe's
+port entry composes through the kernel's ring-channel port context, reads
+posted packets and signal completions out of the completion ring with no
+kernel entry, and a ring channel write and read are parked in the
+submission turn, carried out after its locks drop and completed as Io ring
+records with the event handle moved across the channel, while the
+freestanding link remains the allocation check for the harness-only probe
+kernel specialization; sections 16 and 34),
+18210 (hosted validation preserves evidence and separates verdicts: the
+runner executes registered entries sequentially through `nice -n 10`,
+checks package and script paths component by component with exact case so
+a case-insensitive macOS volume cannot hide wiring broken on
+case-sensitive validation systems, copies every declared evidence file
+into `<entry>.evidence` before compile and boot scratch is removed —
+a passing script whose declared evidence is absent or cannot be copied is
+`not-verified`, never a pass — puts each child in its own process group so
+a timeout terminates SwiftPM, compiler, shell, emulator and test
+descendants together, and treats a missing package, script, tool, host
+requirement, matching test, skipped test, known-issue run, silent script
+or filter, unset required environment variable, self-skipping probe and a
+zero-exit script that printed it did not run or declined positive
+execution evidence as `not-verified` rather than failure, so a zero-test
+filter can never pass and `host-suites.tsv` records execution kind,
+status, reason, exit code, duration, log path, requirements and
+traceability keys for every row; section 34),
+18211 (compressed evacuation target eligibility is maintained as one
+primitive: the eligibility rule — occupancy below the shard's slot
+capacity and not the suppressed shard — is the segment's own
+`evacuationTargetEligible` rather than an open-coded scan condition, so
+the indexed and compatibility paths cannot drift apart in which shards
+may receive moved bytes; section 13),
+18212 (independent mirror trains validate in parallel: extraction,
+authentication and metadata derivation of independent releases are
+independent work on disjoint bytes, so `mirrorrelease`,
+`mirrorreleasecheck` and `mirrorsitecheck` evaluate them in parallel
+bounded to the host's processor count, with results collected in canonical
+prefix order and the first failure reported exactly the one a sequential
+pass reports, so output bytes, error identity and reports are unchanged
+and only the wall time changes; sections 33 and 36),
+18213 (boot-set composition streams in `tarwin-image-compose`: the
+command packs the complete TIRA member set through tarboot's streaming
+file-backed producer so the archive's size is never the composing
+machine's resident memory requirement, independently proves the archive
+inventory and every native-image role over the written bytes before
+installation, installs the byte-identical canonical archive atomically
+only after every proof passes and never leaves a partial or unverified
+artifact at the destination, sorts members into input-order-independent
+bytes, reports the whole-archive BLAKE3-256 artifact identity, and by
+default refuses any unsigned native image so a production artifact cannot
+miss its hybrid signature proof, with `--allow-unsigned` the explicit
+bring-up exception; section 6),
+18214 (link closure resolution rollback exactness is proven under
+repetition: repeated resolution-and-rollback cycles over a pinned
+framework chain cost the same per round, so rollback cannot accumulate
+state, leak reservation bytes or degrade with repetition count; section
+7),
+18220 (train publication is bounded to the signed train window, recorded
+centrally as UP-071: a publication accepts at most the 52 delta base
+volumes of the window and refuses more bases before a base, boot set or
+image byte is read or written, so release output and update-mirror cost
+cannot grow with however many old volumes happened to be passed, while
+bases inside the window keep UP-052's behavior including duplicate-root
+folding and devices outside every published base still take the whole
+image exactly as section 29.1 provides; sections 29 and 33),
+18222 (the root platform gate runs the hosted driver and kernel
+conformance suites: every driver family — ACPI, GPIO, HID, I2C, NVMe,
+pinctrl, PS/2, RTC, SCMI, UFS, the USB classes and USB4 — and the kernel's
+device-restart, memory-reclaim, virtual-memory, IPv6, TCP, energy,
+channel, edge-semantics, wait-donation, debug-image, trace-export, probe
+and TVMM device-model packages stand inside the Darwin gate as hosted test
+targets over their production code, because none of them is a dependency
+test run, none is booted by the guest matrices as host evidence, and
+without this wiring the root gate never exercises them at all; section
+34),
+18225 (PCI reset routes are carried in the machine inventory, recorded
+centrally as DV-158: `probePciFunction` retains the exact function-level
+reset capability offsets it decoded during enumeration, and
+`MachineInventory.pciResetRoutes` publishes the complete reset route of
+every function that has one, computing the exclusive-bus bit bottom-up
+from the parent-bridge tree after ACS, aliasing and multifunction evidence
+have formed IOMMU groups — a secondary-bus reset is admitted only when
+every function below that bridge belongs to the requesting function's own
+group, a bus shared with another isolation group has no such route, and a
+function-level route remains exact even when bus reset is inadmissible, so
+restart composition builds `PciFunctionReset` from the same enumeration
+transaction instead of rescanning the capability list of a function that
+may already be failed or reset; section 19),
+18227 (TVISA operand-byte decoding is exact: operand bytes that name
+architectural registers are accepted even when an instruction does not
+consume them, matching the exact 16-byte TVISA encoding contract, while
+operand C remains the memory-access width for load and store where width
+validation already applies; section 23),
+and 18233 (the hosted kernel scheduler gains one validated boot
+composition: the composition pins the scheduler's storage bytes for the
+kernel's lifetime, derives exactly one processor description per hosted
+CPU, sizes `KernelScheduler.storageBytes` with the same thread, timer and
+wait-edge geometry, converts the machine counter through the clock before
+initializing scheduler time, rejects machine-shape mismatches, starts
+secondary CPUs in the scheduler idle context, and publishes a scheduler
+value whose copies all name the same pinned storage while the storage
+itself is never exposed — exposing it would let a caller invalidate the
+composition's lifetime rule while virtual CPUs are running; section 12),
+and 18235 (the rv64 instruction-cache probe is wired into
+`platform-tests.sh` beside the other booted probes, completing the
+cache-maintenance matrix: local FENCE.I replacement of instructions
+already fetched plus targeted and broadcast SBI RFENCE publication boot on
+QEMU/OpenSBI through the production primitives; section 34).
+
+Sequences
+18175, 18176, 18179, 18180, 18181, 18184, 18185, 18186, 18187, 18194,
+18201, 18202, 18215, 18216, 18217, 18218, 18219, 18223, 18224, 18226,
+18228, 18229, 18230, 18231, 18232 and 18236 are KiOS implementation work
+with no Tarwin implementation change in their landed paths. Sequence 18190
+is swift-packages replication work with no Tarwin implementation change in
+its landed paths. Sequences 18196 and 18205 are mirror
+continuous-integration metadata and documentation with no Tarwin
+implementation change. Sequence 18221 is release documentation with no
+Tarwin implementation change. Sequence 18234 is the Tarwin documentation
+audit fold of 18067 to 18174 itself. Sequences after 18236 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the coverage
+supplement already records this evidence and the implementation-decision
+copy is recorded in its own file.
+
+Decision-log integrity in this increment: UP-070 and UP-071 are copied
+from `tarwin-update/decisions.md`, and the central SY-047 row is recopied
+from `tarwin-sync/decisions.md` because 18203 extended its test evidence.
+DV-158 is recorded centrally
+from the implementation and `tarwin-device/README.md` because no separate
+package decision row exists. No other landed Tarwin path
+of 18175 to 18236 changed a package decision ledger, so no other central
+decision identifier is copied here. The central ledger's remaining
+duplicate identifiers AR-045, RC-014 and SY-001 still require implementer
+renumbering.
+
 Round 166, first increment, at 18174: fold the Tarwin-affecting landed
 changes of 18067 to 18174. They are 18067 (ALPS protocol version 4 touchpads
 join versions 1, 2, 3 and 6 in the PS/2 input driver: version 4 is detected

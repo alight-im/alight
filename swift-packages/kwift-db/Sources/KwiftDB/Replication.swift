@@ -304,8 +304,20 @@ public actor ReplicationLog {
 
   /// Appends a log entry under its one-based index.
   public func append(_ entry: ReplicationEntry) async throws {
+    try await append(contentsOf: [entry])
+  }
+
+  /// Appends contiguous log entries as one durable batch.
+  ///
+  /// A follower must make an append durable before acknowledging it, but the
+  /// entries in one append share that acknowledgement: writing them together
+  /// costs one synchronized commit rather than one per entry.
+  public func append(contentsOf entries: [ReplicationEntry]) async throws {
+    guard !entries.isEmpty else { return }
     var batch = WriteBatch()
-    batch.put(Array(try ValueCodec.encode(.document(Self.entryDocument(entry)))), for: try Self.entryKey(entry.index))
+    for entry in entries {
+      batch.put(Array(try ValueCodec.encode(.document(Self.entryDocument(entry)))), for: try Self.entryKey(entry.index))
+    }
     try await database.writeBatch(batch)
   }
 

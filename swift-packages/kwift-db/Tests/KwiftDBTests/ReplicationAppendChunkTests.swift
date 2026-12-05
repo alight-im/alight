@@ -101,6 +101,111 @@ struct ReplicationAppendChunkTests {
     try await followerDatabase.close()
   }
 
+  @Test("an empty heartbeat does not reread a long follower log")
+  func emptyHeartbeatDoesNotRereadLongFollowerLog() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "heartbeat-log-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) } catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+
+    let members = [Member(id: "leader", address: "leader"), Member(id: "follower", address: "follower")]
+    let logDirectory = root.appending(path: "follower-log")
+    try await Self.writeLogEntries(1...1_199, batchBytes: 2_048, in: logDirectory)
+
+    let database = try Database(directory: root.appending(path: "follower-data"))
+    let follower = try ReplicationNode(
+      group: try Group(members: members, me: "follower"),
+      database: database,
+      replicationDirectory: logDirectory
+    )
+    let date = Date(timeIntervalSince1970: 4_000)
+    try await follower.start(at: date)
+
+    let heartbeat = ReplicationMessage.append(
+      term: Number(2), leader: "leader", previousIndex: Number(1_199), previousTerm: Number(1),
+      entries: [], commit: Number(1), live: ["leader", "follower"]
+    )
+    // The first heartbeat establishes the term and leader. Measure later
+    // identical heartbeats, when no log entry changes at all.
+    _ = try await follower.receive(from: "leader", message: heartbeat, at: date)
+    let clock = ContinuousClock()
+    var slowest = Duration.zero
+    for offset in 1...8 {
+      let started = clock.now
+      _ = try await follower.receive(from: "leader", message: heartbeat, at: date.addingTimeInterval(Double(offset) / 100))
+      slowest = max(slowest, clock.now - started)
+    }
+    print("replication empty heartbeat latency over a 1,199-entry log: slowest \(slowest)")
+    #expect(slowest < .milliseconds(5), "slowest heartbeat took \(slowest)")
+    #expect(await follower.status().last == Number(1_199))
+
+    try await follower.close()
+    try await database.close()
+  }
+
+  @Test("replayed entries do not restore an older membership")
+  func replayedEntriesDoNotRestoreOlderMembership() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "membership-replay-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) } catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+
+    let leader = Member(id: "leader", address: "leader")
+    let followerMember = Member(id: "follower", address: "follower")
+    let initialMembers = [leader, followerMember]
+    let added = Member(id: "added", address: "added")
+    let olderMembers = initialMembers
+    let currentMembers = [leader, followerMember, added]
+    let logDirectory = root.appending(path: "follower-log")
+    try await Self.writeLogEntries(1...4, batchBytes: 8, in: logDirectory, memberships: [2: olderMembers, 3: currentMembers])
+
+    let database = try Database(directory: root.appending(path: "follower-data"))
+    let follower = try ReplicationNode(
+      group: try Group(members: initialMembers, me: "follower"),
+      database: database,
+      replicationDirectory: logDirectory
+    )
+    let date = Date(timeIntervalSince1970: 5_000)
+    try await follower.start(at: date)
+    #expect(await follower.currentMembers() == currentMembers)
+
+    _ = try await follower.receive(
+      from: "leader",
+      message: .append(
+        term: Number(2), leader: "leader", previousIndex: Number(1), previousTerm: Number(1),
+        entries: try Self.entries(2...2, batchBytes: 8, memberships: [2: olderMembers]),
+        commit: Number(1), live: ["leader", "follower"]
+      ),
+      at: date
+    )
+
+    #expect(await follower.currentMembers() == currentMembers)
+    #expect(await follower.status().last == Number(4))
+    try await follower.close()
+    try await database.close()
+  }
+
+  private static func writeLogEntries(
+    _ indexes: ClosedRange<Int64>, batchBytes: Int, in directory: URL,
+    memberships: [Int64: [Member]] = [:]
+  ) async throws {
+    let log = try ReplicationLog(directory: directory)
+    try await log.append(contentsOf: entries(indexes, batchBytes: batchBytes, memberships: memberships))
+    try await log.close()
+  }
+
+  private static func entries(
+    _ indexes: ClosedRange<Int64>, batchBytes: Int,
+    memberships: [Int64: [Member]] = [:]
+  ) throws -> [ReplicationEntry] {
+    try indexes.map { index in
+      var batch = WriteBatch()
+      let byte = UInt8(index % 251)
+      batch.put(Array(repeating: byte, count: batchBytes), for: [byte])
+      return ReplicationEntry(index: Number(index), term: Number(1), batch: batch, members: memberships[index])
+    }
+  }
+
   private static func largeBatch(_ index: Int64) -> WriteBatch {
     var batch = WriteBatch()
     let byte = UInt8(index)

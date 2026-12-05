@@ -617,6 +617,13 @@ public struct MachineInventory: Equatable {
   /// conventional functions or functions with no extended space.
   public let pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts]
   public let pciSvaDiscoveryRejections: [DeviceLocation: PciSvaDiscoveryRejection]
+  /// Validated PCI power-management evidence of every function whose
+  /// capability list enumeration could trust, by function location. A valid
+  /// function with no power capability carries an exact zero-capability entry;
+  /// no entry means malformed, unreadable, duplicated or unknown-version power
+  /// evidence and composition must fail power access closed rather than
+  /// rescanning configuration space a device may mutate.
+  public let pciPowerFacts: [DeviceLocation: PciPowerFacts]
   /// Native hot-plug slot evidence of root and downstream ports, by the
   /// port's own location. The slot owner uses this long-lived enumeration
   /// evidence to construct `PciHotPlugSlot` controllers rather than
@@ -729,6 +736,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var iommuTranslations: [DeviceLocation: MachineIommuTranslation] = [:]
   var pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts] = [:]
   var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
+  var pciPowerFacts: [DeviceLocation: PciPowerFacts] = [:]
   var pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts] = [:]
   var pciResetRoutes: [DeviceLocation: PciResetRoutes] = [:]
   func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
@@ -849,6 +857,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       let location = DeviceLocation.pci(segment: item.segment, requester: item.requester)
       if let facts = item.svaFacts { pciSvaFacts[location] = facts }
       if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
+      if let facts = item.powerFacts { pciPowerFacts[location] = facts }
       if let facts = item.hotplugSlotFacts { pciHotPlugSlotFacts[location] = facts }
       var resetRoutes = item.resetRoutes
       if resetExclusiveBuses[index] {
@@ -1251,6 +1260,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     devices: devices, interrupts: interrupts, companions: companions,
     matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
     pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
+    pciPowerFacts: pciPowerFacts,
     pciHotPlugSlotFacts: pciHotPlugSlotFacts,
     pciResetRoutes: pciResetRoutes,
     kernelRanges: kernelRanges, withheld: withheld)

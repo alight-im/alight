@@ -93,6 +93,20 @@ private func statisticsReply(
   return nil
 }
 
+/// Wait for one server worker's own terminal protocol end. The composition
+/// deliberately does not convert that end into a healthy detach by itself;
+/// the test chooses whether to withdraw it explicitly or let the next client
+/// access do so.
+private func terminalServerEnd(
+  service: HostedRemovableInProcess, ordinal: UInt64
+) -> HostedRemovableServerWorkerEnd? {
+  for _ in 0..<1000 {
+    if case .ended(let end) = service.serverState(ordinal: ordinal) { return end }
+    usleep(1000)
+  }
+  return nil
+}
+
 final class HostedSectorMediaTests: XCTestCase {
   var dir = ""
   override func setUp() { dir = tempDir() }
@@ -824,6 +838,60 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertEqual(stopped.count, 2)
     XCTAssertTrue(service.activeLaunches.isEmpty)
     XCTAssertNil(service.pushClient(ordinal: relaunched.ordinal, record: RingRecord()))
+  }
+
+  func testInProcessCompositionWithdrawsEndedServersExactlyOnce() throws {
+    let device = try twoPartitionDevice(dir + "/in-process-ended.img")
+    let shares = WorkerShares()
+    let service = try XCTUnwrap(HostedRemovableInProcess(
+      loadShare: shares.load, storeShare: shares.store))
+    _ = try XCTUnwrap(service.attach(device: device))
+    let first = try XCTUnwrap(service.activeLaunches.first)
+    let second = try XCTUnwrap(service.activeLaunches.last)
+
+    // A malformed record is a terminal protocol stop. The first server is
+    // withdrawn explicitly once its worker reports that end.
+    guard case .transferred? = service.pushClient(
+      ordinal: first.ordinal, record: RingRecord())
+    else {
+      XCTFail("the first malformed request did not reach the server ring")
+      return
+    }
+    XCTAssertEqual(
+      terminalServerEnd(service: service, ordinal: first.ordinal), .serverStopped)
+    XCTAssertEqual(service.serverState(ordinal: first.ordinal), .ended(.serverStopped))
+
+    let withdrawn = try XCTUnwrap(service.withdrawEnded(ordinal: first.ordinal))
+    XCTAssertEqual(withdrawn.launch, first)
+    XCTAssertEqual(withdrawn.end, .serverStopped)
+    XCTAssertNil(service.launch(ordinal: first.ordinal))
+    XCTAssertEqual(service.activeLaunches.map(\.ordinal), [second.ordinal])
+    XCTAssertEqual(service.serverState(ordinal: first.ordinal), .inactive)
+    XCTAssertNil(service.withdrawEnded(ordinal: first.ordinal))
+    XCTAssertNil(service.pushClient(ordinal: first.ordinal, record: RingRecord()))
+    var abandonedReply = RingRecord()
+    XCTAssertNil(service.popClient(ordinal: first.ordinal, into: &abandonedReply))
+
+    // The second server proves the fail-closed client path: once its worker
+    // has ended, another request is not committed to a silent ring and that
+    // access withdraws the already-terminal ownership exactly once.
+    guard case .transferred? = service.pushClient(
+      ordinal: second.ordinal, record: RingRecord())
+    else {
+      XCTFail("the second malformed request did not reach the server ring")
+      return
+    }
+    XCTAssertEqual(
+      terminalServerEnd(service: service, ordinal: second.ordinal), .serverStopped)
+    XCTAssertNil(service.pushClient(ordinal: second.ordinal, record: RingRecord()))
+    XCTAssertEqual(service.serverState(ordinal: second.ordinal), .inactive)
+    XCTAssertTrue(service.activeLaunches.isEmpty)
+
+    // Both terminal servers were already withdrawn. Removing the medium is
+    // still a valid slot event, but it has no server left to stop or report.
+    let stopped = try XCTUnwrap(service.detach())
+    XCTAssertTrue(stopped.isEmpty)
+    XCTAssertNil(service.detach())
   }
 
 }
