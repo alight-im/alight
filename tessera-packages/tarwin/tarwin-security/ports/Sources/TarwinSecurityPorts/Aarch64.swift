@@ -69,7 +69,7 @@
   /// part of per-CPU security initialization before user code runs, not a
   /// runtime operation.
   public struct Aarch64PermissionOverlay<CPUs: ProtectedPortCPUs, Mask: KernelInterruptMask>:
-    ProtectionKeyHardware
+    ProtectionKeyActivationHardware
   {
     private let cpus: CPUs
     private let mask: Mask
@@ -147,6 +147,10 @@
       return ArmStage1PermissionOverlay.permission(in: readPermissionOverlay(), index: index)
         == permission
     }
+
+    /// The activation operation of `ProtectionKeyActivationHardware`: the
+    /// same ordered POR/TCR2 proof and overlay-closing proof as `install`.
+    public func installWritesClosed() -> Bool { install() }
 
     public func openWrites() -> Bool {
       writeOverlayPermission(ArmStage1PermissionOverlay.openPermission)

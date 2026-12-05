@@ -13,6 +13,11 @@
 public enum MigrationAuthenticatedStream: UInt16, Sendable {
   case memory = 1
   case stoppedState = 2
+  /// The source-fencing control stream: small ownership-decision records
+  /// rather than machine state. It is a stream of its own, not a kind of
+  /// either data stream, so a control record can never be transplanted into
+  /// a memory or stopped-state position.
+  case control = 3
 }
 
 public enum MigrationAuthenticationDirection: UInt16, Sendable {

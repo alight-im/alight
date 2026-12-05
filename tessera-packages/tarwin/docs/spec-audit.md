@@ -1,4 +1,103 @@
 # Tarwin specification audit
+Round 164, first increment, at 18048: fold the Tarwin-affecting landed
+changes of 18032 to 18048. They are 18033 (the read-only virtual-disk
+stage-two harness is submitted through the machine-wide compile queue like
+the other direct stage-two guest wrappers: `check-storage-guest.sh` resolves
+the shared queue helper, invokes the harness under `nice` for arm, x64 and
+rv64 in both the no-fault and payload-fault forms, and host-suite registry
+coverage requires every StageTwoHarness wrapper it knows to use
+`tarwin_conformance_swiftq`, so guest compilation cannot bypass the shared
+build host merely because it happens inside a boot harness; sections 20 and
+34),
+18035 (kernel scheduler cluster records are indexed by compact cluster
+identifiers rather than by order of first appearance. The SMP coordinator
+already refuses non-compact identifiers, so composition counts members by
+identifier, stores the record at that index and links membership in fixed
+passes over logical CPUs rather than scanning the machine pairwise or
+walking unrelated processors for one cluster. `passes` and `carrier` are
+construction scratch only and are cleared before the scheduler exists;
+shuffled compact identifiers still address frequency and thermal reactions
+by the input cluster identifier while an unknown identifier refuses. This
+retires the per-processor membership comparison walk whose cost grew with
+the rest of the machine; sections 12 and 32),
+18039 (hosted machine system sleep is validated as a two-phase comparator
+transition. Suspend completion requires exact per-CPU disarm acknowledgments
+before secondary parking, memory self-refresh and the suspending CPU's
+deepest idle; an independent alarm is derived through `deepSleepClockPlan`
+from the lanes' Boot wake timers; an external wake may end the sleep before
+that alarm; and resume completion requires each target CPU to republish in
+the new epoch and reprogram its own comparator before acknowledgment. The
+validation uses a Boot deadline whose required compare word is numerically
+unchanged across the sleep, so early or missing delivery proves either
+machine ordering or comparator repair regressed, while Monotonic stands
+still and Boot advances exactly by the slept interval. This is package
+decision TS-189; section 17),
+18041 (removable-media hotplug launches are supervised as medium
+incarnations. Attach starts every authoritative FAT or exFAT range with a
+fresh nonzero epoch the supervisor has never used; a repeated or zero epoch
+refuses that volume before ring allocation or server handoff. A medium
+change stops every accepted server in reverse start order before the first
+read of the new scan even when the bytes appear unchanged, removal cannot
+stop one server twice, and a malformed scan or failed launch still holds
+the medium present until a later change or removal. The start hook must
+move a fully constructed server into composition ownership; a declined
+start consumes it rather than leaving a half-launched endpoint outside
+ownership. Tests cover ordinary ordering, repeated epochs, malformed media
+and change/remove lifetime; section 20),
+18044 (aarch64 user branch-target enforcement is composition-controlled
+machine state: BT0 is deliberately outside the kernel entry CFI bit set,
+`armEnableUserBranchTargetIdentification` requires the kernel control-flow
+bits already live, writes BT0 without replacing unrelated control state and
+accepts only exact readback as evidence. The EL0 fault probe on QEMU's virt
+machine proves enforcement over real stage-one translation and exception
+entry: an indirect branch to an instruction with no compatible BTI landing
+pad arrives at the target as a lower-AArch64 branch-target fault with the
+guarded-source BTYPE evidence and exact user frame, compatible jump-only
+and call-only landing pads execute, and the dispatcher can resume user
+execution afterward; sections 5, 6 and 34),
+18045 (the USB driver package gains the xHCI debug capability polled
+byte-pump engine. The engine discovers the capability through a bounded
+extended-capability-list walk, programs fixed-memory context, event and
+transfer rings, device identity and string descriptors, posts receive slots
+and moves debugger bytes in both directions with bounded polls, no
+interrupt and no allocation. Enumeration reaches the ready phase only when
+the host configures the debug device; host and device byte streams larger
+than every slot keep order, a cable pull returns the engine to cable wait
+and a later reconnect carries bytes again, a port reset re-enumerates
+without losing the stream, and loss of the enable bit underneath the engine
+is terminal failure evidence; sections 19 and 35), and
+18048 (PCIe shared-virtual-addressing register programming is a serialized
+state machine over mediated configuration access. Construction validates
+the ATS, PRI and PASID capability facts, translation-unit shift, selected
+PASID width, nonzero page-request allocation and requested execute or
+privileged permissions; live control is reread because firmware-enabled
+state is never adopted. Enable first fences unknown state in reverse use
+order — ATS off, PRI disabled, reset without restrobing an in-flight reset,
+stopped evidence and status cleared, then PASID off — before programming
+PASID permissions, the exact PRI allocation and enable, and ATS last.
+Teardown disables ATS first, quiesces PRI and releases its allocation
+before PASID is disabled. A non-completing transaction or reserved live bit
+is exact fault evidence, the opposite operation is busy, and an uncertain
+answer is retried by continuing the same operation rather than starting
+over; sections 13 and 19).
+
+Sequence 18032 is not a new behavior fold: its merged landing's rebased
+revision carries no diff because sequence 18009 had already landed the same
+blocking `Channel.call` ordering. It is evidence of request overlap, not a
+second implementation transition. Sequences 18034, 18036, 18037, 18038,
+18040, 18042, 18043, 18046 and 18047 are KiOS implementation work with no
+Tarwin implementation change in their landed paths. Sequences after 18048
+remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+coverage attribution correction and the implementation-decision copy are
+recorded in their own files.
+
+Decision-log integrity in this increment: TS-189 is copied verbatim from
+`tarwin-time/decisions.md`. No other landed Tarwin path of 18032 to 18048
+changed a package decision ledger, so no other central decision identifier
+is copied here. The central ledger's remaining duplicate identifiers
+AR-045, RC-014 and SY-001 still require implementer renumbering.
+
 Round 163, first increment, at 18031: fold the Tarwin-affecting landed
 changes of 18015 to 18031. They are 18016 (the device-sleep log clock
 composition is corrected for the serialized noncopyable boundary:

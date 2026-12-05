@@ -21,6 +21,8 @@ let package = Package(
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "KCore", package: "kcore"),
       ]),
-    .testTarget(name: "TarwinSecurityKernelTests", dependencies: ["TarwinSecurityKernel"]),
+    .testTarget(
+      name: "TarwinSecurityKernelTests",
+      dependencies: ["TarwinSecurityKernel", .product(name: "KCore", package: "kcore")]),
   ],
   swiftLanguageModes: [.v6])

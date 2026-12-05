@@ -145,8 +145,9 @@ final class MetalOutputTests: XCTestCase {
     XCTAssertNotNil(output.beginComposition(inFlight, queue: q, layers: [layerB]))
     XCTAssertNotNil(pump(output, inFlight))
 
-    let newGeneration = try XCTUnwrap(output.retireGeneration(for: mode(64, 48, identity: 7)))
-    XCTAssertEqual(newGeneration, 6)
+    XCTAssertNil(output.retireGeneration(for: mode(64, 48, identity: 7), to: 5))
+    let newGeneration = try XCTUnwrap(output.retireGeneration(for: mode(64, 48, identity: 7), to: 8))
+    XCTAssertEqual(newGeneration, 8)
     XCTAssertFalse(output.inputMapLive)
     XCTAssertNil(output.hit(x: 4, y: 4))
     XCTAssertEqual(output.scanningBacking, 41)
@@ -165,7 +166,7 @@ final class MetalOutputTests: XCTestCase {
     let newBacking = try texture(gpu, 64, 48)
     XCTAssertTrue(output.register(slot: 0, backing: 43, texture: newBacking))
     let proof = try XCTUnwrap(output.acquire(slot: 0, backing: 43))
-    XCTAssertEqual(proof.outputGeneration, 6)
+    XCTAssertEqual(proof.outputGeneration, 8)
     XCTAssertTrue(output.releaseUnlatched(proof, referencesDrained: true))
 
     output.remove()
@@ -173,6 +174,62 @@ final class MetalOutputTests: XCTestCase {
     XCTAssertFalse(output.register(slot: 1, backing: 44, texture: backing1))
     XCTAssertFalse(output.inputMapLive)
     XCTAssertNil(output.retireGeneration(for: mode()))
+  }
+
+  func testExternalCopyOwnershipFailureLatchAndDrain() throws {
+    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
+    let q = try XCTUnwrap(gpu.makeCommandQueue())
+    let output = try XCTUnwrap(
+      MosaicMetalOutput(compositor: 99, mode: mode(), generation: 5, poolSize: 2))
+    let backing0 = try texture(gpu, 96, 64)
+    let backing1 = try texture(gpu, 96, 64)
+    XCTAssertTrue(output.register(slot: 0, backing: 41, texture: backing0))
+    XCTAssertTrue(output.register(slot: 1, backing: 42, texture: backing1))
+
+    // Completion is not evidence before the copy's atomic admission, and a
+    // Mosaic composition cannot share the same acquisition.
+    let failed = try XCTUnwrap(output.acquire(slot: 0, backing: 41))
+    XCTAssertFalse(output.completeExternalCopy(failed, failed: false))
+    XCTAssertTrue(output.beginExternalCopy(failed))
+    XCTAssertFalse(output.beginExternalCopy(failed))
+    XCTAssertNil(output.beginComposition(failed, queue: q, layers: []))
+    XCTAssertFalse(output.latch(failed))
+
+    // A terminal failed copy leaves uncertain backing acquired. Its terminal
+    // answer is single-use and never becomes a second completion or a latch.
+    XCTAssertTrue(output.completeExternalCopy(failed, failed: true))
+    XCTAssertFalse(output.completeExternalCopy(failed, failed: true))
+    XCTAssertFalse(output.completeExternalCopy(failed, failed: false))
+    XCTAssertFalse(output.latch(failed))
+    XCTAssertNil(output.acquire(slot: 0, backing: 41))
+    XCTAssertFalse(output.releaseUnlatched(failed, referencesDrained: false))
+    XCTAssertTrue(output.releaseUnlatched(failed, referencesDrained: true))
+
+    // A successful external copy can latch and has an empty input map rather
+    // than invented hit geometry. Replacing it in the other slot is the
+    // atomic drain evidence that makes the first backing writable again.
+    let first = try XCTUnwrap(output.acquire(slot: 0, backing: 41))
+    XCTAssertTrue(output.beginExternalCopy(first))
+    XCTAssertTrue(output.completeExternalCopy(first, failed: false))
+    XCTAssertFalse(output.completeExternalCopy(first, failed: false))
+    XCTAssertTrue(output.latch(first))
+    XCTAssertEqual(output.scanningBacking, 41)
+    XCTAssertTrue(output.inputMapLive)
+    XCTAssertNil(output.hit(x: 0, y: 0))
+
+    let second = try XCTUnwrap(output.acquire(slot: 1, backing: 42))
+    XCTAssertTrue(output.beginExternalCopy(second))
+    XCTAssertTrue(output.completeExternalCopy(second, failed: false))
+    XCTAssertTrue(output.latch(second))
+    XCTAssertEqual(output.scanningBacking, 42)
+    XCTAssertNil(output.hit(x: 0, y: 0))
+    let replacement = try XCTUnwrap(output.acquire(slot: 0, backing: 41))
+    XCTAssertGreaterThan(replacement.acquisition, first.acquisition)
+    XCTAssertTrue(output.releaseUnlatched(replacement, referencesDrained: true))
+
+    XCTAssertTrue(output.releaseScanout())
+    XCTAssertNil(output.scanningBacking)
+    XCTAssertFalse(output.inputMapLive)
   }
 
   func testCopyFailureRequiresPositiveDrain() throws {

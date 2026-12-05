@@ -1442,6 +1442,13 @@ tarwin_rv64_fence_i:
 tarwin_rv64_write_stimecmp:
     csrw stimecmp, a0
     ret
+/* Readback of the whole comparator. Sstc makes stimecmp exact read-write
+   state on rv64, so composition can prove a deadline write instead of
+   trusting firmware's extension evidence. */
+.globl tarwin_rv64_read_stimecmp
+tarwin_rv64_read_stimecmp:
+    csrr a0, stimecmp
+    ret
 .globl tarwin_rv64_read_time
 tarwin_rv64_read_time:
     csrr a0, time

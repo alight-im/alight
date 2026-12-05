@@ -250,9 +250,21 @@ public final class HostedMetalGPU {
   }
 
   public func configure(_ mode: HostedOutputMode, compositor: UInt64) -> Bool {
-    guard compositor != 0 else { return false }
+    guard compositor != 0, mode.generation > (outputs[mode.output]?.generation ?? 0),
+      let outputMode = TvGpuOutputMode(
+        identity: mode.output, width: UInt32(mode.width), height: UInt32(mode.height))
+    else { return false }
     let output = outputs[mode.output] ?? Output()
-    guard mode.generation > output.generation else { return false }
+    if let owner = output.owner {
+      guard owner.compositor == compositor,
+        owner.retireGeneration(for: outputMode, to: mode.generation) != nil
+      else { return false }
+    } else {
+      guard let owner = MosaicMetalOutput(
+        compositor: compositor, mode: outputMode, generation: mode.generation, poolSize: 2)
+      else { return false }
+      output.owner = owner
+    }
     invalidate(output, generation: mode.generation)
     output.mode = mode
     output.compositor = compositor
@@ -270,31 +282,80 @@ public final class HostedMetalGPU {
   }
 
   private func invalidate(_ output: Output, generation: UInt64) {
+    // Reaching a new trusted mode generation is the host scanout detach
+    // evidence for the old latched frame. Pending unlatched copies still
+    // drain through their own completion or presentation acknowledgement.
+    if let owner = output.owner { owner.releaseScanout() }
     if let latched = output.latched { retireComposition(latched) }
     output.latched = nil
     output.mode = nil
     output.generation = generation
-    for backing in output.backings {
+    unregisterDrainedBackingRegistrations(output)
+  }
+
+  private func unregisterDrainedBackingRegistrations(_ output: Output) {
+    guard let owner = output.owner else { return }
+    for slot in 0..<2 {
+      guard let registered = owner.registeredBacking(slot: slot),
+        let backing = output.backings[slot],
+        registered == UInt64(backing.surface.surfaceID),
+        owner.unregister(slot: slot, backing: registered, referencesDrained: true)
+      else { continue }
       backing.pooled = false
       unregisterOutputBackingIfDrained(backing)
     }
-    output.backings.removeAll()
   }
 
-  private func backing(for output: Output, mode: HostedOutputMode) -> OutputBacking? {
-    if let existing = output.backings.first(where: {
-      !$0.compositionRetained && output.pending?.backing !== $0 && output.latched?.backing !== $0
-    }) { return existing }
-    // One backing can be latched for scanout while one is copied or offered.
-    // A replacement latch is the compositor's positive drain evidence for the
-    // backing it replaced, so two are sufficient without per-frame allocation.
-    guard output.backings.count < 2,
-      let (surface, texture) = MetalBacking.make(device: device, width: mode.width, height: mode.height)
-    else { return nil }
-    let backing = OutputBacking(surface: surface, texture: texture)
-    rememberOutputBacking(backing)
-    output.backings.append(backing)
-    return backing
+  /// Acquire a scanout backing through the output-generation owner. The
+  /// first pass uses registrations already live for this generation. The
+  /// second retires free old-generation registrations, reuses their backing
+  /// when its shape still matches, or creates one fixed slot replacement.
+  /// Busy scanout, copy or uncertain-failure slots are never reinterpreted.
+  private func backing(
+    for output: Output, mode: HostedOutputMode
+  ) -> (backing: OutputBacking, proof: MosaicMetalOutputProof)? {
+    guard let owner = output.owner else { return nil }
+    for slot in 0..<2 {
+      guard let registered = owner.registeredBacking(slot: slot),
+        let backing = output.backings[slot],
+        registered == UInt64(backing.surface.surfaceID),
+        let proof = owner.acquire(slot: slot, backing: registered)
+      else { continue }
+      return (backing, proof)
+    }
+
+    for slot in 0..<2 {
+      if let registered = owner.registeredBacking(slot: slot) {
+        guard owner.unregister(slot: slot, backing: registered, referencesDrained: true)
+        else { continue }
+        if let backing = output.backings[slot], registered == UInt64(backing.surface.surfaceID) {
+          backing.pooled = false
+          unregisterOutputBackingIfDrained(backing)
+        }
+      }
+
+      if let existing = output.backings[slot], existing.compositionRetained { continue }
+      if let existing = output.backings[slot],
+        existing.texture.width != mode.width || existing.texture.height != mode.height
+      {
+        output.backings.removeValue(forKey: slot)
+      }
+      if output.backings[slot] == nil {
+        guard let (surface, texture) = MetalBacking.make(
+          device: device, width: mode.width, height: mode.height)
+        else { continue }
+        output.backings[slot] = OutputBacking(surface: surface, texture: texture)
+      }
+      guard let backing = output.backings[slot] else { continue }
+      let backingID = UInt64(backing.surface.surfaceID)
+      guard owner.register(slot: slot, backing: backingID, texture: backing.texture),
+        let proof = owner.acquire(slot: slot, backing: backingID)
+      else { continue }
+      backing.pooled = true
+      rememberOutputBacking(backing)
+      return (backing, proof)
+    }
+    return nil
   }
 
   /// Host imports are trusted, but the disjoint-backing rule is not: a
@@ -333,11 +394,16 @@ public final class HostedMetalGPU {
       keys.append(key)
       layers.append(MosaicLayer(device: gpu, frame: p.command, x: p.x, y: p.y))
     }
-    guard let backing = backing(for: output, mode: mode),
-      let copy = MosaicComposition.begin(
-        by: compositor, backbuffer: backing.texture, queue: queue, layers: layers)
+    guard let owner = output.owner, let acquired = backing(for: output, mode: mode)
     else { return false }
-    enqueue(output, mode: mode, backing: backing, copy: .guest(copy, keys))
+    guard let copy = owner.beginComposition(acquired.proof, queue: queue, layers: layers)
+    else {
+      owner.releaseUnlatched(acquired.proof, referencesDrained: true)
+      return false
+    }
+    enqueue(
+      output, mode: mode, backing: acquired.backing, proof: acquired.proof,
+      copy: .guest(copy, keys))
     return true
   }
 
@@ -359,11 +425,22 @@ public final class HostedMetalGPU {
       else { return false }
       sources.append(source)
     }
-    guard let backing = backing(for: output, mode: mode),
-      let copy = HostImportCopy.begin(
-        sources: sources, placements: importedPlacements, target: backing.texture, queue: queue)
+    guard let owner = output.owner, let acquired = backing(for: output, mode: mode)
     else { return false }
-    enqueue(output, mode: mode, backing: backing, copy: .hostPending(copy))
+    guard owner.beginExternalCopy(acquired.proof) else {
+      owner.releaseUnlatched(acquired.proof, referencesDrained: true)
+      return false
+    }
+    guard let copy = HostImportCopy.begin(
+      sources: sources, placements: importedPlacements, target: acquired.backing.texture,
+      queue: queue)
+    else {
+      owner.releaseUnlatched(acquired.proof, referencesDrained: true)
+      return false
+    }
+    enqueue(
+      output, mode: mode, backing: acquired.backing, proof: acquired.proof,
+      copy: .hostPending(copy))
     return true
   }
 
@@ -377,7 +454,8 @@ public final class HostedMetalGPU {
   }
 
   private func enqueue(
-    _ output: Output, mode: HostedOutputMode, backing: OutputBacking, copy: Composition.Copy
+    _ output: Output, mode: HostedOutputMode, backing: OutputBacking,
+    proof: MosaicMetalOutputProof, copy: Composition.Copy
   ) {
     output.serial += 1
     let frame = HostedOutputFrame(
@@ -387,7 +465,30 @@ public final class HostedMetalGPU {
       for key in keys { compositionUses[key, default: 0] += 1 }
     }
     backing.compositionRetained = true
-    output.pending = Composition(frame: frame, copy: copy, backing: backing)
+    output.pending = Composition(frame: frame, copy: copy, backing: backing, proof: proof)
+  }
+
+  /// Retire an unlatched frame after its terminal acknowledgement. A failed
+  /// or discarded frame in the live generation leaves its backing registered
+  /// for immediate reuse. Once the mode is gone or the generation advanced,
+  /// that same acknowledgement is also positive drain evidence for retiring
+  /// the old generation's pool registration before import protection drops.
+  private func retirePending(_ output: Output, _ composition: Composition) {
+    if let owner = output.owner {
+      _ = owner.releaseUnlatched(composition.proof, referencesDrained: true)
+      let staleRegistration = output.mode == nil
+        || composition.proof.outputGeneration != output.generation
+      if staleRegistration,
+        owner.registeredBacking(slot: composition.proof.slot)
+          == UInt64(composition.backing.surface.surfaceID),
+        owner.unregister(
+          slot: composition.proof.slot,
+          backing: UInt64(composition.backing.surface.surfaceID), referencesDrained: true)
+      {
+        composition.backing.pooled = false
+      }
+    }
+    retireComposition(composition)
   }
 
   private func retireComposition(_ composition: Composition) {
@@ -413,8 +514,8 @@ public final class HostedMetalGPU {
     let importedReceipts: [HostedImportReceipt]
     let failed: Bool
     switch pending.copy {
-    case .guest(let copy, let keys):
-      guard let finished = copy.collect() else { return nil }
+    case .guest(_, let keys):
+      guard let owner = output.owner, let finished = owner.poll(pending.proof) else { return nil }
       receipts = finished
       importedReceipts = []
       var guestFailed = false
@@ -430,16 +531,18 @@ public final class HostedMetalGPU {
       }
       failed = guestFailed
     case .hostPending(let copy):
-      guard let finished = copy.collect() else { return nil }
+      guard let finished = copy.collect(), let owner = output.owner else { return nil }
+      let copyFailed = finished.contains { $0.phase != .released }
+      guard owner.completeExternalCopy(pending.proof, failed: copyFailed) else { return nil }
       pending.copy = .hostCollected
       receipts = []
       importedReceipts = finished
-      failed = finished.contains { $0.phase != .released }
+      failed = copyFailed
     case .hostCollected:
       return nil
     }
     guard !failed, output.mode?.generation == pending.frame.id.generation else {
-      retireComposition(pending)
+      retirePending(output, pending)
       output.pending = nil
       return HostedCompositionResult(receipts: receipts, importedReceipts: importedReceipts, frame: nil)
     }
@@ -461,20 +564,20 @@ public final class HostedMetalGPU {
     output.pending = nil
     if case .presented(_, let time) = result, time.isFinite, time > 0,
       output.mode?.generation == id.generation,
-      pending.latch(by: output.compositor)
+      output.owner?.latch(pending.proof) == true
     {
       if let latched = output.latched { retireComposition(latched) }
       output.latched = pending
       return true
     }
-    retireComposition(pending)
+    retirePending(output, pending)
     if case .discarded = result { return true }
     return false
   }
 
   public func hit(output id: UInt64, generation: UInt64, x: UInt32, y: UInt32) -> MosaicHit? {
     guard let output = outputs[id], output.mode?.generation == generation,
-      let hit = output.latched?.hit(x: x, y: y),
+      let hit = output.owner?.hit(x: x, y: y),
       let surface = surfaces[SurfaceKey(client: hit.client, context: hit.context, surface: hit.surface)],
       !surface.retired, !surface.retiring, surface.grant.epoch == hit.epoch
     else { return nil }
@@ -530,7 +633,7 @@ public final class HostedMetalGPU {
   private final class OutputBacking {
     let surface: IOSurface
     let texture: any MTLTexture
-    var pooled = true
+    var pooled = false
     var compositionRetained = false
 
     init(surface: IOSurface, texture: any MTLTexture) {
@@ -544,9 +647,10 @@ public final class HostedMetalGPU {
     var compositor: UInt64 = 0
     var generation: UInt64 = 0
     var serial: UInt64 = 0
+    var owner: MosaicMetalOutput?
     var pending: Composition?
     var latched: Composition?
-    var backings: [OutputBacking] = []
+    var backings: [Int: OutputBacking] = [:]
   }
 
   private final class Composition {
@@ -559,29 +663,18 @@ public final class HostedMetalGPU {
     let frame: HostedOutputFrame
     var copy: Copy
     let backing: OutputBacking
+    let proof: MosaicMetalOutputProof
     var offered = false
 
-    init(frame: HostedOutputFrame, copy: Copy, backing: OutputBacking) {
+    init(frame: HostedOutputFrame, copy: Copy, backing: OutputBacking, proof: MosaicMetalOutputProof) {
       self.frame = frame
       self.copy = copy
       self.backing = backing
+      self.proof = proof
     }
 
     func retire() {
       if case .guest(let composition, _) = copy { composition.retire() }
-    }
-
-    func latch(by compositor: UInt64) -> Bool {
-      switch copy {
-      case .guest(let composition, _): return composition.latch(by: compositor)
-      case .hostPending: return false
-      case .hostCollected: return true
-      }
-    }
-
-    func hit(x: UInt32, y: UInt32) -> MosaicHit? {
-      guard case .guest(let composition, _) = copy else { return nil }
-      return composition.hit(x: x, y: y)
     }
   }
 }

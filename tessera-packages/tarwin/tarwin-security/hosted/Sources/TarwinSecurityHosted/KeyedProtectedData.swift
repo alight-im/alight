@@ -1,3 +1,4 @@
+import KCore
 import TarwinArchHostedMachine
 import TarwinSecurity
 import TarwinSecurityKernel
@@ -5,10 +6,16 @@ import TarwinSecurityKernel
 // Tarwin.md section 25.2.1 gives two hardware forms of the protected-data
 // gate: a per-CPU alias everywhere, and a protection key or permission
 // overlay where the machine has one. `HostedProtectionKey` already carries
-// exactly the operations of `ProtectionKeyHardware`; the conformance is
-// deliberately empty so the protocol contract, not a second implementation,
-// is the boundary.
-extension HostedProtectionKey: @retroactive ProtectionKeyHardware {}
+// exactly the runtime operations of `ProtectionKeyHardware`; activation is
+// the hosted machine's initial close of the key on the calling CPU. The
+// conformance forwards to those operations rather than adding a second
+// implementation.
+extension HostedProtectionKey: @retroactive ProtectionKeyActivationHardware {
+  /// Hosted CPUs come online with every key writable, so boot activation is
+  /// the same proof as closing this key on the calling CPU. The machine's
+  /// register write itself validates CPU ownership and the key's shape.
+  public func installWritesClosed() -> Bool { closeWrites() }
+}
 
 /// The hosted machine's keyed memory as the kernel's protected data
 /// addresses it. `KeyedProtectedMemoryPort` writes directly through a
@@ -96,12 +103,17 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
   public let protectionKey: HostedProtectionKey
   public let memory: HostedKeyedMemory
   public let kernel: KernelProtectedData<HostedKeyedProtectedPort>
+  /// Exact-once, machine-wide activation evidence for this data's key. The
+  /// value is not handed out: it borrows the pinned storage owned below.
+  private let protectionKeyAdmission: ProtectionKeyAdmission
 
   private let state: UnsafeMutablePointer<ProtectedDataState>
   private let imageLinks: UnsafeMutableBufferPointer<UInt32>
   private let processLinks: UnsafeMutableBufferPointer<UInt32>
   private let writers: UnsafeMutableBufferPointer<GatedWriter>
   private let open: UnsafeMutableBufferPointer<Int>
+  private let admissionBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>
+  private let admissionControl: UnsafeMutablePointer<KernelAtomicUInt64>
 
   /// Protected data under `key` for the capacities and resource directory
   /// given, with `pageTablePageCount` translation-table pages after the
@@ -120,18 +132,26 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
         pageWordCount: probe.pageBytes / word, pageTablePageCount: pageTablePageCount),
       let memory = HostedKeyedMemory(
         machine: machine, pageCount: layoutWords.wordCount / layoutWords.pageWordCount,
-        key: keyIndex)
+        key: keyIndex),
+      let admissionWords = ProtectionKeyAdmission.bitmapWords(cpuCount: machine.cpuCount)
     else { return nil }
     let state = UnsafeMutablePointer<ProtectedDataState>.allocate(capacity: 1)
     let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity)
     let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity)
     let writers = UnsafeMutableBufferPointer<GatedWriter>.allocate(capacity: machine.cpuCount)
     let open = UnsafeMutableBufferPointer<Int>.allocate(capacity: machine.cpuCount)
-    guard let port = HostedKeyedProtectedPort(key: key, memory: memory, open: open),
+    let admissionBitmap = UnsafeMutableBufferPointer<KernelAtomicUInt64>.allocate(
+      capacity: admissionWords)
+    let admissionControl = UnsafeMutablePointer<KernelAtomicUInt64>.allocate(capacity: 1)
+    guard let admission = ProtectionKeyAdmission(
+      cpuCount: machine.cpuCount, bitmap: admissionBitmap, control: admissionControl),
+      let port = HostedKeyedProtectedPort(key: key, memory: memory, open: open),
       let kernel = KernelProtectedData(
         port: port, resources: layout, state: state, imageLinks: imageLinks,
         processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePageCount)
     else {
+      admissionControl.deallocate()
+      admissionBitmap.deallocate()
       open.deallocate()
       state.deallocate()
       imageLinks.deallocate()
@@ -143,11 +163,14 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
     protectionKey = key
     self.memory = memory
     self.kernel = kernel
+    protectionKeyAdmission = admission
     self.state = state
     self.imageLinks = imageLinks
     self.processLinks = processLinks
     self.writers = writers
     self.open = open
+    self.admissionBitmap = admissionBitmap
+    self.admissionControl = admissionControl
   }
 
   deinit {
@@ -156,15 +179,32 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
     writers.deinitialize()
     writers.deallocate()
     open.deallocate()
+    admissionControl.deallocate()
+    admissionBitmap.deallocate()
     imageLinks.deallocate()
     processLinks.deallocate()
   }
 
+  /// Admit the calling CPU's initial protection-key close into the
+  /// machine-wide boot proof. A repeated admission attempt never reopens or
+  /// re-runs the register operation; runtime restoration after an idle state
+  /// that lost the register remains `closeKeyOnCurrentCPU`.
+  @discardableResult
+  public func admitProtectionKeyOnCurrentCPU() -> ProtectionKeyCPUAdmissionOutcome {
+    protectionKeyAdmission.admitCurrentCPU(protectionKey)
+  }
+
+  /// Whether every machine CPU has completed activation and none failed.
+  public var protectionKeyMachineAdmitted: Bool { protectionKeyAdmission.machineAdmitted }
+
+  /// Whether activation failure has terminally refused the machine.
+  public var protectionKeyMachineFailed: Bool { protectionKeyAdmission.machineFailed }
+
   /// Put this data's key in its protecting state on the calling CPU.
   /// Hosted CPUs come online with every key writable, as hardware does;
-  /// the kernel performs this once in each CPU's start path before it
-  /// first uses protected data, and again after an idle state that lost
-  /// the register. False when the caller executes for no CPU.
+  /// boot activation is `admitProtectionKeyOnCurrentCPU`, while this close
+  /// is also the restoration after an idle state that lost the register.
+  /// False when the caller executes for no CPU.
   @discardableResult
   public func closeKeyOnCurrentCPU() -> Bool {
     guard let value = machine.protectionKeyRegister else { return false }
