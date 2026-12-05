@@ -151,6 +151,20 @@ final class Stage1Tests: XCTestCase {
                           }
                           XCTAssertFalse(evidence.developerMode)
 
+                          // The public pre-entry measurement returns opaque
+                          // proof for this archive; the initial-entry gate
+                          // cannot be satisfied by copying a digest.
+                          var entryLog = log + [UInt8](repeating: 0, count: 128)
+                          var entryState = MeasurementLog(used: UInt64(log.count), stopped: false)
+                          var entryPort = W1EmulatedTPM(pcr10: evidence.pcr10BeforeInit)
+                          let entryProof = entryLog.withUnsafeMutableBytes { buffer in
+                            r.measureInitForEntry(
+                              evidence: evidence, port: &entryPort, state: &entryState,
+                              log: buffer)
+                          }
+                          XCTAssertNotNil(entryProof)
+                          XCTAssertFalse(entryState.stopped)
+
                           var wrongConfiguration = configurationDigest
                           wrongConfiguration[0] ^= 1
                           let wrongConfigurationLog = w1MeasurementLog(

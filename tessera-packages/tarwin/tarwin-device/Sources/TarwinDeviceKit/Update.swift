@@ -65,6 +65,15 @@ public struct DriverUpdateCoordinator: Equatable, Sendable {
   /// state for `devicekit status`; it is not authority to start replacement.
   public var waitingForIdle: Bool { pending != nil && !replacing }
 
+  /// The monotonic millisecond deadline of the current continuous idle
+  /// interval, or nil when no update is waiting for one. The shell arms its
+  /// own timer at this exact instant; firing early is harmless because the
+  /// continuous interval is re-evaluated rather than assumed complete.
+  public var idleDeadline: UInt64? {
+    guard pending != nil, !replacing, let idleSince else { return nil }
+    return idleSince &+ Self.idleMilliseconds
+  }
+
   /// Record a newly installed update. `currentVersion` is the version of the
   /// driver instance currently bound to the node. A later installation
   /// supersedes an older still-pending offer; it never stacks two updates.
@@ -75,7 +84,13 @@ public struct DriverUpdateCoordinator: Equatable, Sendable {
   ) -> DriverUpdateInstruction? {
     pending = offer
     pendingZeroRestartState = offer.version != currentVersion
-    if !replacing, idleSince == nil, outstandingRequests == 0 { idleSince = now }
+    if !replacing {
+      if outstandingRequests == 0 {
+        if idleSince == nil { idleSince = now }
+      } else {
+        idleSince = nil
+      }
+    }
     return evaluate(at: now)
   }
 
@@ -125,5 +140,236 @@ public struct DriverUpdateCoordinator: Equatable, Sendable {
     idleSince = nil
     replacing = true
     return DriverUpdateInstruction(offer: offer, zeroRestartState: pendingZeroRestartState)
+  }
+}
+
+/// One update replacement the manager shell must start. `generation` is the
+/// exact completion token the shell returns to `replacementFinished`; it is
+/// nonzero, monotonically increasing across the center and never reused across
+/// nodes or node lifetimes, so a late completion of a superseded or removed
+/// replacement cannot be consumed as the end of another update.
+public struct DeviceKitDriverUpdateStart: Equatable, Sendable {
+  public let node: UInt64
+  public let generation: UInt64
+  public let instruction: DriverUpdateInstruction
+
+  public init(node: UInt64, generation: UInt64, instruction: DriverUpdateInstruction) {
+    self.node = node
+    self.generation = generation
+    self.instruction = instruction
+  }
+}
+
+/// The exact idle-point timer the shell arms for one node. A newer timer for
+/// the same node retires every older generation without a separate cancel
+/// message, exactly as the manager runtime's restart timers do.
+public struct DeviceKitDriverUpdateTimer: Equatable, Sendable {
+  public let node: UInt64
+  public let generation: UInt64
+  public let dueAt: UInt64
+
+  public init(node: UInt64, generation: UInt64, dueAt: UInt64) {
+    self.node = node
+    self.generation = generation
+    self.dueAt = dueAt
+  }
+}
+
+/// The ordered effects of one driver-update event. Starts are replacement
+/// instructions; timers are shell-owned idle timers. Both use the same
+/// nonzero center-wide generation space so every asynchronous answer is exact.
+public struct DeviceKitDriverUpdateDecision: Equatable, Sendable {
+  public var starts: [DeviceKitDriverUpdateStart] = []
+  public var timers: [DeviceKitDriverUpdateTimer] = []
+
+  public init() {}
+
+  public static let empty = DeviceKitDriverUpdateDecision()
+
+  public var isEmpty: Bool { starts.isEmpty && timers.isEmpty }
+}
+
+/// The manager's indexed driver-update ownership across every live node
+/// (DeviceKit.md section 8.8). `DriverUpdateCoordinator` decides one node's
+/// continuous idle interval; this center owns the asynchronous edges the
+/// coordinator deliberately leaves to the shell: which nodes exist, exact
+/// idle-timer generations, exact replacement-completion generations and
+/// removal of all update state before hot-unplug's first driver call.
+///
+/// The shell composes this value under the same serialization as
+/// `DeviceKitManagerRuntime`. When a start is emitted the shell performs the
+/// ordinary driver replacement path with `StopReason.update`, including the
+/// instruction's restart-state zeroing decision, and reports its completion
+/// exactly once with the start's generation. Success and failure both end
+/// that replacement; failure ownership inside the replacement remains the
+/// ordinary restart path's, while this center only owns whether a newer
+/// installed offer may begin counting idle time.
+public struct DeviceKitDriverUpdateCenter: Sendable {
+  private struct Row: Sendable {
+    var coordinator = DriverUpdateCoordinator()
+    var timer: (generation: UInt64, dueAt: UInt64)?
+    var replacementInFlight: UInt64?
+  }
+
+  /// One row per live node. Rows are explicit because installation reports
+  /// for unknown or already removed nodes must be inert rather than creating
+  /// update state for hardware the manager does not supervise.
+  private var rows: [UInt64: Row] = [:]
+  /// Center-wide generation source. Tokens are never reused across nodes or
+  /// node lifetimes, so a late answer cannot become valid merely because a
+  /// boot-local node identifier is later admitted again.
+  private var nextGeneration: UInt64 = 0
+
+  public init() {}
+
+  /// The number of live nodes whose update state this center owns.
+  public var supervisedNodeCount: Int { rows.count }
+
+  /// Register one newly discovered live node. Repeated discovery of the same
+  /// live node is a shell bookkeeping error and is inert; removal followed by
+  /// a genuinely new node lifetime registers a fresh row whose later tokens
+  /// still come from the center-wide never-reused generation source.
+  public mutating func nodeDiscovered(_ node: UInt64) {
+    guard rows[node] == nil else { return }
+    rows[node] = Row()
+  }
+
+  /// The exact live idle timer for a node, if one is armed.
+  public func pendingTimer(for node: UInt64) -> (generation: UInt64, dueAt: UInt64)? {
+    rows[node]?.timer
+  }
+
+  /// The exact replacement generation currently awaiting completion, if any.
+  public func replacementInFlight(for node: UInt64) -> UInt64? {
+    rows[node]?.replacementInFlight
+  }
+
+  /// Whether this live node has an installed update waiting for its idle
+  /// point. Unknown nodes have no pending update.
+  public func waitingForIdle(node: UInt64) -> Bool {
+    rows[node]?.coordinator.waitingForIdle ?? false
+  }
+
+  private mutating func mintGeneration() -> UInt64 {
+    nextGeneration &+= 1
+    // Zero is never live. Generation consumption cannot practically wrap,
+    // but exact ownership does not rely on that practicality argument.
+    if nextGeneration == 0 { nextGeneration = 1 }
+    return nextGeneration
+  }
+
+  /// Consume the one-node coordinator's answer and publish either a start or
+  /// the current exact idle timer. Re-arming the same deadline is elided
+  /// while it remains live; changing the deadline retires the older token by
+  /// replacement rather than depending on a cancellation transport.
+  private mutating func publish(
+    node: UInt64, row: inout Row, instruction: DriverUpdateInstruction?,
+    into decision: inout DeviceKitDriverUpdateDecision
+  ) {
+    if let instruction {
+      row.timer = nil
+      let generation = mintGeneration()
+      row.replacementInFlight = generation
+      decision.starts.append(
+        DeviceKitDriverUpdateStart(node: node, generation: generation, instruction: instruction))
+      return
+    }
+
+    guard let deadline = row.coordinator.idleDeadline else {
+      row.timer = nil
+      return
+    }
+    if row.timer?.dueAt == deadline { return }
+    let generation = mintGeneration()
+    row.timer = (generation: generation, dueAt: deadline)
+    decision.timers.append(
+      DeviceKitDriverUpdateTimer(node: node, generation: generation, dueAt: deadline))
+  }
+
+  /// Record an update installation for one live node. `currentVersion` is the
+  /// version of the instance currently bound when the installation report is
+  /// serialized. Reports for unknown or removed nodes are inert: they must
+  /// not allocate update rows or resurrect a device whose replacement is
+  /// already owned by removal.
+  public mutating func install(
+    node: UInt64, offer: DriverUpdateOffer, currentVersion: String,
+    outstandingRequests: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    guard var row = rows[node] else { return .empty }
+    var decision = DeviceKitDriverUpdateDecision()
+    let instruction = row.coordinator.install(
+      offer, currentVersion: currentVersion,
+      outstandingRequests: outstandingRequests, at: now)
+    publish(node: node, row: &row, instruction: instruction, into: &decision)
+    rows[node] = row
+    return decision
+  }
+
+  /// Report the exact outstanding-request count of one live node. Reports
+  /// for nodes the center does not supervise are inert. During a replacement
+  /// the one-node coordinator deliberately does not count time toward a
+  /// newer offer; the completion report supplies the exact count at the end
+  /// of that replacement.
+  public mutating func outstandingRequests(
+    node: UInt64, count: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    guard var row = rows[node] else { return .empty }
+    var decision = DeviceKitDriverUpdateDecision()
+    let instruction = row.coordinator.outstandingRequests(count, at: now)
+    publish(node: node, row: &row, instruction: instruction, into: &decision)
+    rows[node] = row
+    return decision
+  }
+
+  /// Fire an idle timer. Only the exact live generation of the exact node is
+  /// evaluated. A consumed early fire is rearmed for the same deadline under
+  /// a fresh generation; stale, foreign, zero or already consumed generations
+  /// are inert before they can start a replacement outside the continuous
+  /// section 8.8 idle point.
+  public mutating func idleTimerFired(
+    node: UInt64, generation: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    guard var row = rows[node], row.timer?.generation == generation else { return .empty }
+    row.timer = nil
+    var decision = DeviceKitDriverUpdateDecision()
+    let instruction = row.coordinator.idleTimer(at: now)
+    publish(node: node, row: &row, instruction: instruction, into: &decision)
+    rows[node] = row
+    return decision
+  }
+
+  /// Report that the replacement started by `generation` has finished, either
+  /// successfully or through the ordinary restart failure path. Only the
+  /// exact in-flight generation completes it. Completion of a replacement is
+  /// not itself success evidence and does not complete a newer update: if an
+  /// offer was installed during the replacement, its continuous idle interval
+  /// starts at this completion with the exact outstanding count reported here.
+  public mutating func replacementFinished(
+    node: UInt64, generation: UInt64, outstandingRequests: UInt64, at now: UInt64
+  ) -> DeviceKitDriverUpdateDecision {
+    guard var row = rows[node], row.replacementInFlight == generation else { return .empty }
+    row.replacementInFlight = nil
+    var decision = DeviceKitDriverUpdateDecision()
+    let instruction = row.coordinator.replacementFinished(
+      outstandingRequests: outstandingRequests, at: now)
+    publish(node: node, row: &row, instruction: instruction, into: &decision)
+    rows[node] = row
+    return decision
+  }
+
+  /// Commit update-state removal before hot-unplug's first asynchronous
+  /// prepare or stop call. Section 8.7 removal has no cancel edge, so pending
+  /// offers, live idle timers and replacement-completion ownership all end
+  /// here rather than after the script: a late timer or completion must never
+  /// start or account replacement work for hardware that is leaving.
+  public mutating func nodeRemovalBegan(_ node: UInt64) {
+    rows[node] = nil
+  }
+
+  /// Forget terminal update state after the removal transition. State was
+  /// already retired at removal commitment; this form is idempotent for
+  /// shells whose removal barrier naturally reports the final transition.
+  public mutating func nodeRemoved(_ node: UInt64) {
+    rows[node] = nil
   }
 }

@@ -147,6 +147,104 @@ private func rvInitialTestTranslation(rootPhysical: UInt64 = 0x100000) -> RvUser
   #expect(control?.root == tables.physicalRoot)
 }
 
+@Test func initialControlStackAdmitsExactFragmentedPhysicalBacking() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
+  // The translation consumes this backing for its lifetime; the test leaks it
+  // deliberately rather than risking deallocation while the walk view exists.
+  guard var tables = RvUserTranslation(backing: storage, physical: 0x100000)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+  let shadowBase = UInt64(0x1_0004_0000)
+  let physicalPages: [UInt64] = [0x700000, 0x790000, 0x701000, 0x780000]
+  for page in 0..<4 {
+    guard
+      tables.insertShadow(
+        virtual: shadowBase + UInt64(page) * 4096,
+        physical: physicalPages[page])
+    else {
+      Issue.record("shadow-stack construction failed")
+      return
+    }
+  }
+
+  let shadow = shadowBase..<(shadowBase + 4 * 4096)
+  let control = physicalPages.withUnsafeBufferPointer { pages in
+    RvInitialControlStack(
+      tables: tables, shadow: shadow, physicalPages: pages, stackBytes: 128 * 1024)
+  }
+  #expect(control != nil)
+  #expect(control?.pointer == shadow.upperBound)
+  #expect(control?.root == tables.physicalRoot)
+
+  // The list is exact backing evidence in virtual-page order, not a bag of
+  // pages: the same four pages in another order do not describe these leaves.
+  let reordered: [UInt64] = [physicalPages[1], physicalPages[0], physicalPages[2], physicalPages[3]]
+  #expect(reordered.withUnsafeBufferPointer { pages in
+    RvInitialControlStack(
+      tables: tables, shadow: shadow, physicalPages: pages, stackBytes: 128 * 1024)
+  } == nil)
+  #expect(Array(physicalPages.dropFirst()).withUnsafeBufferPointer { pages in
+    RvInitialControlStack(
+      tables: tables, shadow: shadow, physicalPages: pages, stackBytes: 128 * 1024)
+  } == nil)
+  let misaligned: [UInt64] = [0x700000, 0x790000, 0x701001, 0x780000]
+  #expect(misaligned.withUnsafeBufferPointer { pages in
+    RvInitialControlStack(
+      tables: tables, shadow: shadow, physicalPages: pages, stackBytes: 128 * 1024)
+  } == nil)
+}
+
+@Test func initialStateAdmitsAFragmentedShadowBackingProof() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 4096, alignment: 4096)
+  // The translation consumes this backing for its lifetime; the test leaks it
+  // deliberately rather than risking deallocation while the walk view exists.
+  guard var tables = RvUserTranslation(backing: storage, physical: 0x100000)
+  else {
+    Issue.record("translation construction failed")
+    return
+  }
+  let stack = UInt64(0x1_0002_0000)..<UInt64(0x1_0002_2000)
+  let shadowBase = UInt64(0x1_0004_0000)
+  let physicalPages: [UInt64] = [0x700000, 0x790000, 0x701000, 0x780000]
+  guard
+    tables.insert(virtual: 0x1_0000_0000, physical: 0x200000, write: false, execute: true),
+    tables.insert(virtual: 0x1_0000_8000, physical: 0x201000, write: true, execute: false),
+    tables.insert(virtual: stack.lowerBound, physical: 0x202000, write: true, execute: false),
+    tables.insert(virtual: stack.lowerBound + 4096, physical: 0x203000, write: true, execute: false)
+  else {
+    Issue.record("ordinary first-thread construction failed")
+    return
+  }
+  for page in 0..<4 {
+    guard
+      tables.insertShadow(
+        virtual: shadowBase + UInt64(page) * 4096,
+        physical: physicalPages[page])
+    else {
+      Issue.record("shadow-stack construction failed")
+      return
+    }
+  }
+  let shadow = shadowBase..<(shadowBase + 4 * 4096)
+  guard
+    let control = physicalPages.withUnsafeBufferPointer({ pages in
+      RvInitialControlStack(
+        tables: tables, shadow: shadow, physicalPages: pages,
+        stackBytes: stack.upperBound - stack.lowerBound)
+    })
+  else {
+    Issue.record("fragmented control-stack proof rejected")
+    return
+  }
+  #expect(RvInitialState(
+    tables: tables, entry: 0x1_0000_0100,
+    imageRX: UInt64(0x1_0000_0000)..<UInt64(0x1_0000_1000),
+    bootstrapChannel: 1, stack: stack, tcb: 0x1_0000_8040,
+    controlStack: control) != nil)
+}
+
 @Test func initialStateSerializesAnSRETFrame() {
   guard let tables = rvInitialTestTranslation() else {
     Issue.record("translation construction failed")
