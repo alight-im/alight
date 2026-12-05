@@ -2,6 +2,7 @@
   import CryptoKit
 #endif
 import Foundation
+import TarwinBoot
 import TarwinLoader
 import XCTest
 
@@ -133,6 +134,58 @@ final class Stage1Tests: XCTestCase {
                           XCTAssertEqual(
                             Data(SHA256.hash(data: Data(r.process.bytes))),
                             withUnsafeBytes(of: r.initSHA256) { Data($0) })
+
+                          let archiveDigest = withUnsafeBytes(of: r.archiveSHA256) { Array($0) }
+                          let configurationDigest = withUnsafeBytes(of: r.configurationSHA256) {
+                            Array($0)
+                          }
+                          let log = w1MeasurementLog(
+                            archiveDigest: archiveDigest, configurationDigest: configurationDigest)
+                          let verified = log.withUnsafeBytes { bytes in
+                            r.verifyFirmwareMeasurements(
+                              log: bytes, readPCR: w1LivePCRReader(for: log))
+                          }
+                          guard case .success(let evidence) = verified else {
+                            XCTFail("the exact ordered firmware measurements verify")
+                            return false
+                          }
+                          XCTAssertFalse(evidence.developerMode)
+
+                          var wrongConfiguration = configurationDigest
+                          wrongConfiguration[0] ^= 1
+                          let wrongConfigurationLog = w1MeasurementLog(
+                            archiveDigest: archiveDigest, configurationDigest: wrongConfiguration)
+                          let configurationResult = wrongConfigurationLog.withUnsafeBytes { bytes in
+                            r.verifyFirmwareMeasurements(
+                              log: bytes, readPCR: w1LivePCRReader(for: wrongConfigurationLog))
+                          }
+                          guard case .failure(.configurationDigestMismatch) = configurationResult
+                          else {
+                            XCTFail("a substituted boot configuration measurement is exact evidence")
+                            return false
+                          }
+
+                          var wrongArchive = archiveDigest
+                          wrongArchive[0] ^= 1
+                          let wrongArchiveLog = w1MeasurementLog(
+                            archiveDigest: wrongArchive, configurationDigest: configurationDigest)
+                          let archiveResult = wrongArchiveLog.withUnsafeBytes { bytes in
+                            r.verifyFirmwareMeasurements(
+                              log: bytes, readPCR: w1LivePCRReader(for: wrongArchiveLog))
+                          }
+                          guard case .failure(.archiveDigestMismatch) = archiveResult else {
+                            XCTFail("a substituted boot archive measurement is exact evidence")
+                            return false
+                          }
+
+                          let machineResult = log.withUnsafeBytes { bytes in
+                            r.verifyFirmwareMeasurements(
+                              log: bytes, readPCR: w1LivePCRReader(for: log, wrongIndex: 9))
+                          }
+                          guard case .failure(.pcrMismatch(index: 9)) = machineResult else {
+                            XCTFail("a disagreeing live PCR is machine evidence")
+                            return false
+                          }
                           return true
                         }
                       }
@@ -235,6 +288,119 @@ final class Stage1Tests: XCTestCase {
       a = archive
       s = sidecar
     }
+  }
+
+  func testFirmwareMeasurementsVerifyExactDigestsAndLivePCRs() {
+    func inline(_ byte: UInt8) -> InlineArray<32, UInt8> {
+      InlineArray<32, UInt8>(repeating: byte)
+    }
+    func bytes(_ value: borrowing InlineArray<32, UInt8>) -> [UInt8] {
+      withUnsafeBytes(of: value) { Array($0) }
+    }
+    let archiveDigest = inline(1)
+    let configurationDigest = inline(2)
+    let log = w1MeasurementLog(
+      archiveDigest: bytes(archiveDigest), configurationDigest: bytes(configurationDigest))
+    func verify(
+      _ bytes: [UInt8], archive: InlineArray<32, UInt8>, configuration: InlineArray<32, UInt8>,
+      reader: ((UInt8) -> InlineArray<32, UInt8>?)? = nil
+    ) -> Result<W1FirmwareMeasurementEvidence, W1FirmwareMeasurementFailure> {
+      bytes.withUnsafeBytes { logBytes in
+        verifyW1FirmwareMeasurements(
+          log: logBytes, archiveSHA256: archive, configurationSHA256: configuration,
+          readPCR: reader ?? w1LivePCRReader(for: bytes))
+      }
+    }
+    guard case .success(let evidence) = verify(
+      log, archive: archiveDigest, configuration: configurationDigest)
+    else {
+      XCTFail("the exact ordered firmware measurements verify")
+      return
+    }
+    XCTAssertFalse(evidence.developerMode)
+
+    var wrongArchive = archiveDigest
+    wrongArchive[0] ^= 1
+    guard case .failure(.archiveDigestMismatch) = verify(
+      log, archive: wrongArchive, configuration: configurationDigest)
+    else {
+      XCTFail("a substituted boot archive measurement is exact evidence")
+      return
+    }
+    var wrongConfiguration = configurationDigest
+    wrongConfiguration[0] ^= 1
+    guard case .failure(.configurationDigestMismatch) = verify(
+      log, archive: archiveDigest, configuration: wrongConfiguration)
+    else {
+      XCTFail("a substituted boot configuration measurement is exact evidence")
+      return
+    }
+    guard case .failure(.pcrMismatch(index: 9)) = verify(
+      log, archive: archiveDigest, configuration: configurationDigest,
+      reader: w1LivePCRReader(for: log, wrongIndex: 9))
+    else {
+      XCTFail("a disagreeing live PCR is machine evidence")
+      return
+    }
+
+    let developerDigest = withUnsafeBytes(of: developerModeMeasurementDigest()!) { Array($0) }
+    let separated = w1SpecHeader()
+      + w1MeasurementEvent(8, "Tarwin boot set", digest: bytes(archiveDigest))
+      + w1MeasurementEvent(9, "Tarwin boot configuration", digest: bytes(configurationDigest))
+      + w1MeasurementEvent(5, "firmware", digest: [UInt8](repeating: 9, count: 32))
+      + w1MeasurementEvent(9, "Tarwin developer mode", digest: developerDigest)
+    guard case .failure(.developerModeMeasurementMalformed) = verify(
+      separated, archive: archiveDigest, configuration: configurationDigest,
+      reader: w1LivePCRReader(for: separated))
+    else {
+      XCTFail("a developer statement not directly behind the configuration is exact evidence")
+      return
+    }
+  }
+
+}
+
+private func w1LE32(_ value: UInt32) -> [UInt8] {
+  (0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private func w1SpecHeader() -> [UInt8] {
+  let spec = Array("Spec ID Event03".utf8) + [0] + w1LE32(0) + [0, 2, 0, 2] + w1LE32(1)
+    + [11, 0, 32, 0, 0]
+  return w1LE32(0) + w1LE32(3) + [UInt8](repeating: 0, count: 20)
+    + w1LE32(UInt32(spec.count)) + spec
+}
+
+private func w1MeasurementEvent(
+  _ pcr: UInt32, _ label: String, digest: [UInt8], type: UInt32 = 13
+) -> [UInt8] {
+  w1LE32(pcr) + w1LE32(type) + w1LE32(1) + [11, 0] + digest
+    + w1LE32(UInt32(label.utf8.count)) + label.utf8
+}
+
+private func w1MeasurementLog(archiveDigest: [UInt8], configurationDigest: [UInt8]) -> [UInt8] {
+  w1SpecHeader()
+    + w1MeasurementEvent(5, "firmware", digest: [UInt8](repeating: 9, count: 32))
+    + w1MeasurementEvent(8, "Tarwin boot set", digest: archiveDigest)
+    + w1MeasurementEvent(9, "Tarwin boot configuration", digest: configurationDigest)
+}
+
+private func w1LivePCRReader(
+  for log: [UInt8], wrongIndex: UInt8? = nil, unreadable: UInt8? = nil
+) -> (UInt8) -> InlineArray<32, UInt8>? {
+  let zero = InlineArray<32, UInt8>(repeating: 0)
+  var values: [UInt8: InlineArray<32, UInt8>] = [:]
+  for index in [UInt8(8), UInt8(9)] {
+    log.withUnsafeBytes { bytes in
+      if var replayed = replayMeasuredPCR(bytes, index: index, initial: zero) {
+        if wrongIndex == index { replayed[0] ^= 0xff }
+        values[index] = replayed
+      }
+    }
+  }
+  return { index in
+    if unreadable == index { return nil }
+    return values[index]
   }
 }
 

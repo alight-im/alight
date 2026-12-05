@@ -26,6 +26,20 @@ internal enum CatalogKeySpace {
     return KeyRange(start: start, end: end)
   }
 
+  /// Whether every key in `range` stays on the same side of the catalog
+  /// boundary when catalog keys move into their isolated keyspace. Inside
+  /// either side translation is a prefix replacement, so server pairs remain
+  /// in the order the replica scans them; a range spanning the boundary is
+  /// not order-preserving and needs an order-independent reconciliation.
+  static func translationPreservesOrder(in range: KeyRange) -> Bool {
+    let catalogStart = localCatalogPrefix
+    let catalogEnd = upperBound(localCatalogPrefix)
+    if KeyOrder.compare(range.end, catalogStart) <= 0 { return true }
+    if KeyOrder.compare(range.start, catalogEnd) >= 0 { return true }
+    return KeyOrder.compare(range.start, catalogStart) >= 0
+      && KeyOrder.compare(range.end, catalogEnd) <= 0
+  }
+
   static func upperBound(_ prefix: [UInt8]) -> [UInt8] {
     var result = prefix
     for index in result.indices.reversed() where result[index] != .max {

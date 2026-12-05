@@ -69,9 +69,12 @@ The result borrows the same immutable member bytes, gives the exact RX
 intervals **as RVAs**, and resolves an import slot to a tagged export RVA.
 `archiveSHA256` covers the complete TIRA (excluding its detached signature);
 `configurationSHA256` covers exactly the authorized `boot.json` member, not
-reserialized JSON. Compare them against the ordered firmware event records.
-`initSHA256` covers the entire signed init ELF, not its archive directory
-entry, BLAKE3 build ID or rounded code range.
+reserialized JSON. `verifyFirmwareMeasurements` walks the protected log once,
+requires the ordered PCR 8 archive and PCR 9 configuration extend events to
+carry exactly those digests, applies the developer-mode statement rule and
+compares complete PCR 8/9 replays with live reads before returning the
+pre-init PCR 10 replay. `initSHA256` covers the entire signed init ELF, not
+its archive directory entry, BLAKE3 build ID or rounded code range.
 
 The separate debug `authorizeQEMUSystemRoot` profile requires those four
 members **and exactly one** uncompressed `system.trfs.root`. Ordinary W0/W1
