@@ -84,6 +84,7 @@ private func withSoCKernelBootResult(
   _ fixture: borrowing SoCPreparationFixture,
   initialBootInfo: BootInfo = soCInitialBootInfo(),
   omitPinnedBootInformation: Bool = false,
+  pinnedOverride: [SoCMemorySpan]? = nil,
   measurementSucceeds: Bool = true,
   signer: BootSignerClass? = nil,
   machine: UInt16 = ElfMachine.x64,
@@ -108,8 +109,8 @@ private func withSoCKernelBootResult(
       }
       let deviceTreePin = SoCMemorySpan(base: 0x21000, length: 0x1000)
       let bootInformation = SoCMemorySpan(base: 0x22000, length: 0x4000)
-      var pinnedValues = [bootSet, deviceTreePin]
-      if !omitPinnedBootInformation { pinnedValues.append(bootInformation) }
+      var pinnedValues = pinnedOverride ?? [bootSet, deviceTreePin]
+      if pinnedOverride == nil, !omitPinnedBootInformation { pinnedValues.append(bootInformation) }
       pinnedValues.withUnsafeBufferPointer { pinned in
         [SoCMemorySpan(base: 0x1000, length: 0x37000)].withUnsafeBufferPointer { banks in
           [SoCMemorySpan]().withUnsafeBufferPointer { empty in
@@ -290,6 +291,31 @@ private func statusOverlay(path: String, status: String) -> [UInt8] {
   #expect(Array(memory[0x26000..<0x26004]) == [1, 2, 3, 4])
   #expect(Array(memory[0x28000..<0x28008]) == [
     0x10, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff,
+  ])
+}
+
+@Test func soCKernelBootAcceptsPinnedOwnershipSplitAtAllocationBoundaries() {
+  let fixture = SoCPreparationFixture()
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var prepared: PreparedSoCKernelBoot?
+  // One contiguous boot-set extent whose chain allocation is split into two
+  // adjacent pinned extents. BO-101 coverage is bytewise, so this is complete
+  // ownership evidence rather than a layout refusal.
+  let splitPins = [
+    SoCMemorySpan(base: 0x1000, length: 0x10000),
+    SoCMemorySpan(base: 0x11000, length: 0x10000),
+    SoCMemorySpan(base: 0x21000, length: 0x1000),
+    SoCMemorySpan(base: 0x22000, length: 0x4000),
+  ]
+  withSoCKernelBootResult(
+    fixture, pinnedOverride: splitPins, events: &events, memory: &memory
+  ) { result in
+    if case .prepared(let value) = result { prepared = value }
+  }
+  #expect(prepared != nil)
+  #expect(events == [
+    "signature", "floor", "measure", "entropyVirtual", "entropyPhysical", "kernelAfterHandoff",
   ])
 }
 

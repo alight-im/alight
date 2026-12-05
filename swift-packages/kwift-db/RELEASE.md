@@ -29,6 +29,8 @@
 
 - Elections and vote decisions no longer reread the whole retained replication log to find the node's newest position: the node already tracks that position on every append, truncation and snapshot installation, so a vote round over a long log costs one point read for the newest entry's term rather than a scan of every entry.
 
+- Replication recovery now persists the log tip and newest retained membership in the same synchronized batches that move them, so restarting a follower is constant in the retained log's length after a one-time compatibility migration. Installing a leader snapshot also discards a divergent retained suffix atomically instead of letting it reappear as the follower's newest log entries after restart.
+
 ## Added
 
 - `Replica.keepLingering(_:)`: keeps up to a given number of queries subscribed after `unsubscribe`, newest kept. Subscribing again with the same name and arguments takes the lingering query back with its current result and readiness, so a page opened again shows at once with no round trip. Lingering queries report no events; the oldest past the limit are unsubscribed for real. The default, 0, keeps the spec's behaviour. `names` limits it to some queries, so one-off subscriptions (a search per keystroke) end at once instead of pushing the others out.

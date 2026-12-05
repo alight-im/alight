@@ -1095,6 +1095,15 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelFl
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh" aarch64-none-none-elf
+# The hardware access-flag probe is the walker half of the translation
+# matrix beside the live-translation and LPA2 probes above: it builds the
+# same kernel and transition roots through the package's own table writers,
+# then proves on QEMU's page-table walker that the translation control
+# programs exactly the access-flag contract (HA set, HD clear), that a user
+# leaf whose access flag software cleared in memory is re-set by the walker
+# itself on the next read or write rather than raising the access-flag
+# fault, and that the update is access-driven rather than speculative.
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/HardwareAccessProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MTEProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEStateProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEFirstUseProbe/run.sh"
