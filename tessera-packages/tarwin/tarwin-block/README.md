@@ -108,7 +108,11 @@ the exact retained port object. The same composition carries operation-handle
 ownership into cancellation: teardown of one owner removes exactly its
 operation before publication and finishes it as a cancellation after buffer
 retirement, while a different owner's stamped operation publishes and completes
-unchanged through the shared port.
+unchanged through the shared port. A driver restart replays exactly the stamped
+command under the new epoch: the enforced class reaches the wire byte-identically,
+the operation keeps its one port credit rather than reserving again, a completion
+of the dead driver's epoch is not accepted, and the replayed operation still
+finishes through the exact retained port object.
 `BlockKernelPortCallMachine` supplies the production Object.wait, observer
 and Port.wait wakeup path over the kernel object space. Its retention
 directory is caller-pinned fixed storage sized by the composition; the adapter

@@ -14,39 +14,45 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 [ "$#" -gt 0 ] || set -- aarch64 x64 rv64
 
-# Each guest judges a signed image of its own machine.  On aarch64 it is the
-# initial-process image of the interoperability boot set, the same bytes the
-# hosted loader tests authenticate, signed outside this repository's code.
-# On x64 and rv64 `probe-fixture` lays one out with the ProbeLib framework it
-# imports and signs both; it writes nothing the loader does not admit on the
-# host. AArch64's independently signed W1 image has no probe library, so its
-# dependency-closure suite is absent and its library fixture is empty.
+# Each guest judges a signed image of its own machine.  On aarch64 the image
+# integrity suite keeps the initial-process image of the interoperability boot
+# set, the same bytes the hosted loader tests authenticate, signed outside this
+# repository's code.  Every ISA also carries the repository-signed closure
+# fixture: `probe-fixture` lays out the executable and ProbeLib framework and
+# writes nothing the loader does not admit on the host.  On x64 and rv64 that
+# executable is the image under test; on aarch64 it is additional closure
+# evidence beside the independently signed image.
 fixture() {
   if [ "$1" = aarch64 ]; then
     [ -x "$out/extract" ] || nice -n 10 swiftc -O "$here/Extract.swift" -o "$out/extract"
     "$out/extract" "$loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR" \
       "$2/init.elf" "$2/root.der"
-    : >"$2/library.elf"
-  else
-    if [ ! -x "$out/build/release/probe-fixture" ]; then
-      # TarwinSecurity uses Swift 26 runtime types on the host; without an
-      # explicit macOS 26 target SwiftPM still uses the dependency package's
-      # older deployment floor for this host-only fixture build.
-      if [ "$(uname)" = Darwin ]; then
-        hosttriple="--triple $(uname -m)-apple-macosx26.0"
-      else
-        hosttriple=
-      fi
-      # Word splitting is deliberate: the optional pair expands to two
-      # arguments on Darwin and to nothing elsewhere.
-      # shellcheck disable=SC2086
-      nice -n 10 swift build --package-path "$loader" --scratch-path "$out/build" \
-        -c release -j 2 --product probe-fixture $hosttriple </dev/null >"$out/build.log" 2>&1 || {
-        cat "$out/build.log" >&2
-        exit 1
-      }
+  fi
+  if [ ! -x "$out/build/release/probe-fixture" ]; then
+    # TarwinSecurity uses Swift 26 runtime types on the host; without an
+    # explicit macOS 26 target SwiftPM still uses the dependency package's
+    # older deployment floor for this host-only fixture build.
+    if [ "$(uname)" = Darwin ]; then
+      hosttriple="--triple $(uname -m)-apple-macosx26.0"
+    else
+      hosttriple=
     fi
+    # Word splitting is deliberate: the optional pair expands to two
+    # arguments on Darwin and to nothing elsewhere.
+    # shellcheck disable=SC2086
+    nice -n 10 swift build --package-path "$loader" --scratch-path "$out/build" \
+      -c release -j 2 --product probe-fixture $hosttriple </dev/null >"$out/build.log" 2>&1 || {
+      cat "$out/build.log" >&2
+      exit 1
+    }
+  fi
+  if [ "$1" = aarch64 ]; then
+    "$out/build/release/probe-fixture" "$1" \
+      "$2/closure.elf" "$2/closure-root.der" "$2/library.elf"
+  else
     "$out/build/release/probe-fixture" "$1" "$2/init.elf" "$2/root.der" "$2/library.elf"
+    cp "$2/init.elf" "$2/closure.elf"
+    cp "$2/root.der" "$2/closure-root.der"
   fi
 }
 

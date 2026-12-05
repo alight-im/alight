@@ -681,6 +681,18 @@ public struct MpSubflowIntegrity {
   public init(role: Role) {
     self.role = role
   }
+  /// Restore a machine carried as scalar state in owner memory (decision
+  /// NET-123): the table holds the decisions already taken, and the machine
+  /// is reconstructed exactly where the pipe mutates it.
+  init(restoring role: Role, confirmed: Bool, closed: Bool) {
+    self.role = role
+    self.confirmed = confirmed
+    self.closed = closed
+  }
+  /// The scalar state a table carries, exactly as `restoring` reads it.
+  var carriedRole: Role { role }
+  var carriedConfirmed: Bool { confirmed }
+  var carriedClosed: Bool { closed }
   /// Until confirmation, every segment must carry DSS.
   public var dssMandatory: Bool { !confirmed && !closed }
   /// A data acknowledgment arrived. `hasDataAck` is whether it carried
