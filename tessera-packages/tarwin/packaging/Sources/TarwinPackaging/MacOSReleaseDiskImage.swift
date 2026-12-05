@@ -351,7 +351,7 @@ private func copyMacOSReleaseObjectToVolume<M: MutableVolumeMedia>(
   }
 }
 
-private func writeMacOSReleaseDiskImage(
+func writeMacOSReleaseDiskImage(
   release root: URL, inventory: TrainReleaseInventory, output: String
 ) throws -> UInt64 {
   let fileSizes = try macOSReleaseVolumeFileSizes(inventory)

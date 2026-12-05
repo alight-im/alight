@@ -29,8 +29,36 @@
 # Unset or empty, every gate runs.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-out=$(mktemp -d)
+out=$(mktemp -d) || {
+    echo "platform-tests.sh: cannot create the verdict accounting directory" >&2
+    exit 1
+}
 trap 'rm -rf "$out"' EXIT
+
+# Gate verdict accounting is itself part of the harness's evidence. The
+# marker below is inverted deliberately: once it has been created, removing
+# it needs no free storage, so even a subshell that discovers an accounting
+# append can no longer be written can still make the final summary fail
+# closed. Without that fail-closed path a full or damaged temporary volume
+# would turn missing gate records into a green run carrying no evidence.
+if ! : > "$out/gate-accounting-writes-ok"; then
+    echo "platform-tests.sh: cannot initialise gate verdict accounting in $out" >&2
+    exit 1
+fi
+record_gate_line() {
+    [ -f "$out/gate-accounting-writes-ok" ] || return 1
+    if ! printf '%s\n' "$2" >> "$out/$1"; then
+        rm -f "$out/gate-accounting-writes-ok"
+        return 1
+    fi
+}
+mark_gate_selection_reached() {
+    [ -f "$out/gate-accounting-writes-ok" ] || return 1
+    if ! : >> "$out/gate-selection-reached"; then
+        rm -f "$out/gate-accounting-writes-ok"
+        return 1
+    fi
+}
 
 # Gate verdict accounting. Every executed gate appends its name to
 # gate-executed exactly once, and a gate whose verdict is a failure
@@ -43,7 +71,7 @@ trap 'rm -rf "$out"' EXIT
 # invocation of run_script from the automatic recording, for the caller
 # that reads the real exit status itself and records the distinction.
 note_gate_failure() {
-    printf '%s\n' "$1" >> "$out/gate-failures"
+    record_gate_line gate-failures "$1"
 }
 
 # Machine-local absence is evidence of a different kind: a gate the host
@@ -57,7 +85,7 @@ note_gate_failure() {
 # is what the file records.
 skip_gate() {
     echo "$1" >&2
-    printf '%s\n' "${1%%:*}" >> "$out/gate-skipped"
+    record_gate_line gate-skipped "${1%%:*}"
 }
 
 # TARWIN_GATE_SELECT deselects a gate before it executes: the recorded name
@@ -123,13 +151,13 @@ gate_selected() {
         # this file to distinguish a scoped run from a vacuous one, where a
         # mistyped or renamed selector matched no gate the harness knows
         # and the run carries no evidence at all.
-        : >> "$out/gate-selection-reached"
+        mark_gate_selection_reached
     fi
     return "$gate_select_verdict"
 }
 
 note_gate_deselected() {
-    printf '%s\n' "$1" >> "$out/gate-deselected"
+    record_gate_line gate-deselected "$1"
 }
 
 # Composite boot gates sometimes share one expensive equipment probe (a QEMU
@@ -209,7 +237,7 @@ run_swift_gate() {
     if ! swift_suite_selected "$gate_package"; then
         return 0
     fi
-    printf '%s\n' "swift suite $gate_package" >> "$out/gate-executed"
+    record_gate_line gate-executed "swift suite $gate_package"
     if ! run_swiftq "$@"; then
         note_gate_failure "swift suite $gate_package"
     fi
@@ -230,7 +258,7 @@ run_script() {
         *bash*) interpreter=bash ;;
         *) interpreter=sh ;;
     esac
-    printf '%s\n' "$script" >> "$out/gate-executed"
+    record_gate_line gate-executed "$script"
     if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ]; then
         run_swiftq "$interpreter" "$script" "$@"
     else
@@ -1021,7 +1049,7 @@ done
 # package without this root gate following is missing integration evidence,
 # not a warning the run may ignore. The audit executes on every host because
 # it is a property of the tree rather than of machine-local equipment.
-printf '%s\n' "platform integration coverage audit" >> "$out/gate-executed"
+record_gate_line gate-executed "platform integration coverage audit"
 if [ -s "$coverage_unwired_scripts" ] || [ -s "$coverage_unwired_suites" ]; then
     echo "platform-tests.sh: integration entry point(s) this harness never wires (added in their package without the root gate following):" >&2
     while IFS= read -r coverage_script; do
@@ -2800,7 +2828,7 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
             note_gate_deselected "W1 embedded composition ($target)"
             continue
         fi
-        printf '%s\n' "W1 embedded composition ($target)" >> "$out/gate-executed"
+        record_gate_line gate-executed "W1 embedded composition ($target)"
         if run_swiftq "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
             -Xswiftc -enable-experimental-feature -Xswiftc Embedded \
             -Xswiftc -enable-experimental-feature -Xswiftc Extern \
@@ -3128,6 +3156,14 @@ fi
 # host" lines interleaved above are machine-local absence, never failures.
 # Any recorded failure is a failing verdict of the tree under test: list
 # every one and exit nonzero so the root integration gate fails as a whole.
+# If accounting itself could not be written, even in one subshell, none of
+# those counts is evidence: report the harness failure rather than letting
+# partial files pass for a complete verdict.
+if [ ! -f "$out/gate-accounting-writes-ok" ]; then
+    echo "platform-tests.sh: gate verdict accounting could not be written" >&2
+    echo "platform-tests.sh: the run carries no reliable evidence" >&2
+    exit 1
+fi
 gates_executed=0
 if [ -f "$out/gate-executed" ]; then
     gates_executed=$(wc -l < "$out/gate-executed" | tr -d ' ')

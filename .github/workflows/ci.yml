@@ -59,14 +59,20 @@ name: CI
 #   `cancel-in-progress: false` retires a queued run when another arrives.
 #   Bounded `timeout-minutes` on every job keeps one hung compile or test
 #   from occupying a runner for the six-hour
-#   default and starving the uncancelled queue behind it. Detection enforces
+#   default and starving the uncancelled queue behind it. Trigger filters
+#   are the same class of defect one level up: a `paths`, `branches`, `tags`
+#   or `types` filter on the push or pull-request trigger never starts a run
+#   at all, so the matching revision gets no verdict, and on this mirror a
+#   tail commit skipped that way may never be validated because the schedule
+#   that would batch it later does not reliably fire. Detection enforces
 #   that structure on every run: a reintroduced concurrency key, an unbounded
 #   job, an implicit matrix fail-fast policy, a job-level continue-on-error
 #   (which rewrites a failed leg's result to success before the aggregate
-#   reads it) or an aggregate job that no longer runs unconditionally over
-#   every detection and matrix result fails before validation can become a
-#   checkpoint, so the uncancelled queue contract cannot silently
-#   regress while remaining green evidence for later ranges.
+#   reads it), a trigger filter that skips validation verdicts, a missing
+#   validation trigger or an aggregate job that no longer runs
+#   unconditionally over every detection and matrix result fails before
+#   validation can become a checkpoint, so the uncancelled queue contract
+#   cannot silently regress while remaining green evidence for later ranges.
 # - The `ci` job aggregates every matrix into one stable check name — the
 #   matrix legs have dynamic names branch protection cannot require — and
 #   fails whenever any leg fails or is cancelled, so a red run can never
@@ -326,6 +332,54 @@ jobs:
             echo "a concurrency group cannot appear in uncancelled mirror CI" >&2
             exit 1
           fi
+          # Cancellation inside a started run is not the only skip surface.
+          # A filter key on the push or pull-request trigger — paths,
+          # paths-ignore, branches, branches-ignore, tags, tags-ignore or
+          # types — decides before any run exists whether the revision is
+          # validated at all. The batched checkpoint chain covers an
+          # intermediate skipped commit inside a later range, but a tail
+          # commit skipped this way may never receive a verdict on this
+          # mirror because the hourly schedule does not reliably fire.
+          # Validate the trigger block structurally: trigger names are the
+          # two-space keys under `on:`, their filter keys sit at four, and
+          # nested values sit deeper, so indentation is again the structural
+          # discriminator. Every validation trigger has to be present too:
+          # dropping push, pull_request, schedule or workflow_dispatch
+          # removes the verdict or the cadence backstop for every revision
+          # that trigger covered, which is the same skip behavior one level
+          # up.
+          awk '
+            /^on:[[:space:]]*$/ { in_on = 1; next }
+            in_on && /^[^[:space:]#]/ { in_on = 0; next }
+            !in_on { next }
+            /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+              trigger = $1
+              sub(/:$/, "", trigger)
+              triggers[trigger] = 1
+              next
+            }
+            /^  [A-Za-z0-9_-]+:[[:space:]]/ {
+              trigger = $1
+              sub(/:$/, "", trigger)
+              triggers[trigger] = 1
+              next
+            }
+            trigger != "" && /^    (paths|paths-ignore|branches|branches-ignore|tags|tags-ignore|types):/ &&
+              (trigger == "push" || trigger == "pull_request") {
+              print "trigger " trigger " carries a filter key that skips validation verdicts" > "/dev/stderr"
+              missing = 1
+            }
+            END {
+              split("push pull_request schedule workflow_dispatch", names, " ")
+              for (name_index in names) {
+                if (!(names[name_index] in triggers)) {
+                  print "workflow trigger " names[name_index] " is missing; its revisions lose their verdicts or cadence" > "/dev/stderr"
+                  missing = 1
+                }
+              }
+              exit missing
+            }
+          ' "$workflow"
           awk '
             /^jobs:[[:space:]]*$/ { in_jobs = 1; next }
             !in_jobs { next }

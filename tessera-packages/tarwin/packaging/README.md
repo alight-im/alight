@@ -453,6 +453,52 @@ inventory imply the same deterministic FAT geometry, partition table and disk
 length. Finder metadata or any other write cannot therefore be accepted as a
 Tarwin release image.
 
+## Release bundles
+
+Release CI ships the install layout and its two macOS transports as one
+family. Validating `release/`, `release.zip` and `release.dmg` separately
+proves that each artifact is authentic, but not that all three belong to the
+same train: a valid transport from an older or otherwise different release
+would pass its own check beside the wrong layout. `releasebundle` and
+`releasebundlecheck` close that release-assembly gap.
+
+```
+tarwin-package-pack releasebundle --package <archive> --output <bundle> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack releasebundlecheck --release-bundle <bundle> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+The bundle root carries exactly `release/` (the complete TRL1 release
+layout), `release.zip` (its canonical ZIP64 transport) and `release.dmg`
+(its canonical UDIF transport). Staging authenticates the package and
+recovery pair before the layout is written, then produces both transports
+from that same staged layout in parallel. Neither transport revalidates the
+just-staged layout from scratch during production; their object copies still
+recompute and enforce the authenticated inventory digests, so a replaced
+artifact cannot ride into either output. The whole bundle is staged below a
+private sibling, synchronized and renamed only when all three outputs are
+complete.
+
+`releasebundlecheck` first validates `release/` exactly as `releasecheck`,
+then validates the archive and disk image end to end in parallel. The
+authenticated release report inside each transport must equal the layout's
+report exactly, including train, security version, recovery boot-set facts
+and the complete TRL1 inventory. A mixed family therefore fails closed even
+when every artifact is individually a valid Tarwin release. Foreign, missing
+or wrongly typed bundle entries fail before validation; `.DS_Store` and
+`._*` names at the bundle root are ignored as macOS metadata because bundle
+consumers never interpret them. The transports remain transport forms rather
+than additional install artifacts: installation trust still comes only from
+the signed train and recovery boot set inside `release/`.
+
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
@@ -783,6 +829,8 @@ canonical inventory codec,
 the macOS-native ZIP64 transport of that layout,
 `stageMacOSTrainReleaseDiskImage` and `validateMacOSTrainReleaseDiskImage`
 for the attachable read-only UDIF transport of that layout,
+`stageTrainReleaseBundle` and `validateTrainReleaseBundle` for the atomic
+layout/ZIP64/UDIF release family and its mixed-artifact validation,
 plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact,
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,

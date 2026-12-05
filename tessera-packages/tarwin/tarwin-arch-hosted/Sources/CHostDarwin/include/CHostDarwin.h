@@ -91,6 +91,17 @@ void th_mach_read_ool_descriptor(const void *, th_mach_ool_descriptor *);
 void th_mach_write_guarded_port_descriptor(void *, const th_mach_guarded_port_descriptor *);
 void th_mach_read_guarded_port_descriptor(const void *, th_mach_guarded_port_descriptor *);
 
+typedef void *th_workgroup_join_token_t;
+void *th_workgroup_interval_create(const char *, int *);
+void th_workgroup_interval_destroy(void *);
+int th_workgroup_interval_join(void *, th_workgroup_join_token_t *);
+void th_workgroup_interval_leave(void *, th_workgroup_join_token_t);
+int th_workgroup_interval_start(void *, uint64_t, uint64_t);
+int th_workgroup_interval_update(void *, uint64_t);
+int th_workgroup_interval_finish(void *);
+void th_workgroup_interval_cancel(void *);
+int th_workgroup_interval_testcancel(void *);
+
 typedef struct { pthread_override_t override; int realtime; } th_scheduling_state;
 int th_initialize_worker(void);
 int th_apply_policy(pthread_t, th_scheduling_state *, int, uint64_t, uint64_t, uint64_t);

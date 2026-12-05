@@ -156,6 +156,23 @@ silently claiming realtime service. `waitUntilFinished()` must not be called
 on the worker itself. Memory-pressure callbacks run on a private Dispatch
 queue; cancellation does not interrupt a callback in flight.
 
+`HostWorkInterval` is the hosted layer's XNU interval workgroup (HS-010). It
+owns one `os_workgroup_interval_t` in the Mach absolute-time clock, converts
+Tarwin nanosecond start and deadline values with the same no-early rounding
+as host timers, and does not make its creator a member implicitly. Membership
+is scoped per thread through `withMembership`: joining and leaving are exact
+and nest in reverse order even when the body throws, so a thread cannot exit
+with a live join token. An interval start timestamp is when that instance
+began, normally now or the recent past rather than a future period boundary.
+`start`, `update` and `finish` call XNU directly and
+surface its ordering refusals: a second start before finish, an update or
+finish outside the current instance, a malformed interval and work after
+cancellation all fail rather than being hidden by the wrapper. Intervals are
+repeatable, cancellation is permanent and destruction cancels before the last
+object reference is released. Linux has no kernel work interval object, so
+construction fails closed there rather than pretending a thread attribute is
+one.
+
 Exceptions use `EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES`, retrieving
 `ARM_THREAD_STATE64` from the supplied faulting thread right. This avoids
 depending on protected-identity exception APIs for this stage. Sinks run on
@@ -195,7 +212,9 @@ send and receive at a small and a large size: the first three are the
 evidence that registration, cancellation and dispatch do not follow the
 number of registrations the queue holds, and the round trip is the hosted
 evidence for the gate budget of TarwinHosted.md section 6 beside unrelated
-queued traffic.
+queued traffic. `HostWorkIntervalBenchmarks` prints start, update and finish
+progress reporting beside unrelated live workgroups, the evidence that XNU's
+work interval path does not scan the process's other workgroups.
 
 ## The hosted architecture port
 

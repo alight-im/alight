@@ -475,7 +475,14 @@ public struct SwiftPMDriver: Sendable {
     kiosModules: KiosModuleSet, destination: Destination?,
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) -> [String] {
-    var flags = macroPluginFlags(kiosModules.macroPlugins)
+    // A package build that carries a KiOS framework compiles that framework in the same SwiftPM
+    // graph. It must therefore carry the framework ABI mode even when the framework-set SDK build
+    // is not the entry point.
+    let frameworkModules = Set(FrameworkAliases.all.map(\.kiosModule))
+    var flags = frameworkModules.isDisjoint(with: kiosModules.modules)
+      ? []
+      : ["-Xswiftc", "-enable-library-evolution"]
+    flags += macroPluginFlags(kiosModules.macroPlugins)
     flags += openSourceFoundationFlags(modules: kiosModules.modules, destination: destination)
     for archive in kiosModules.linkerArchives {
       flags += ["-Xlinker", archive.path]

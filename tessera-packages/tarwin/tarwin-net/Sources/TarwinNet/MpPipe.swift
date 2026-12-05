@@ -26,7 +26,14 @@ public struct MpPipe {
   /// while output is pending — so a service cycle can meet a full pipe.
   /// The mapping stays installed at `next`. Before publication it may be
   /// shortened if the current window or MSS no longer fits the slice.
-  private var pending: [UInt64: (mapping: MpMapping, payload: PacketBytes, installed: Bool)] = [:]
+  /// Entries are fixed memory sized to the pipe's subflow capacity
+  /// (decision NET-126); they store mappings rather than payload pointers,
+  /// with the send stream lending its ring view back at each service pass.
+  private var pending: MpPendingTable
+  /// Hosted owner of the pending-assignment storage, intermediate exactly
+  /// like the readable and integrity stores until the whole pipe layout
+  /// becomes owner-supplied.
+  private let pendingStore: MpPendingStore
   /// Endpoint ReceiveBuffer capacity for the session's reassembly surface.
   /// Ordered bytes waiting for the application plus bytes held out of order
   /// never exceed it. The first attached subflow replaces the standalone
@@ -150,6 +157,11 @@ public struct MpPipe {
     let machines = MpIntegrityStore()
     integrityStore = machines
     integrity = MpIntegrityTable(formatting: machines.words, capacity: MpIntegrityStore.subflows)!
+    let assignments = MpPendingStore()
+    pendingStore = assignments
+    // The store uses the integrity capacity, a small valid constant, so
+    // formatting cannot fail.
+    pending = MpPendingTable(formatting: assignments.words, capacity: MpPendingStore.subflows)!
     self.session = session
     self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpPipeScheduler(idsn: session.localIdsn &+ 1)
@@ -242,7 +254,7 @@ public struct MpPipe {
     // If another subflow survived, its authenticated join already proved
     // the peer knows the keys even though the initial path is gone.
     if initialSubflow == id { initialMappingRequired = false }
-    pending.removeValue(forKey: id)
+    _ = pending.remove(id)
     failResets.removeValue(forKey: id)
     failAcks.removeValue(forKey: id)
     reverseFailAcks.remove(id)
@@ -305,9 +317,20 @@ public struct MpPipe {
     if case .awaiting(let deadline, _, _, _) = removalProbes[id] { return deadline }
     return nil
   }
+  /// One held assignment with its payload lent back out of the scheduler's
+  /// fixed ring. A table entry without such a view is an owner-memory
+  /// invariant violation, never peer input: the both-levels rule keeps the
+  /// bytes lent until after service either publishes or drops the entry.
+  private func pendingChunk(_ id: UInt64)
+    -> (mapping: MpMapping, payload: PacketBytes, installed: Bool)?
+  {
+    guard let mapping = pending.mapping(of: id) else { return nil }
+    guard let payload = scheduler.payloadView(for: mapping) else { preconditionFailure() }
+    return (mapping, payload, pending.installed(id))
+  }
   func hasPendingService(_ id: UInt64, writableBytes: Int, canPersist: Bool) -> Bool {
     if hasPendingControl(id) { return true }
-    guard let chunk = pending[id] else { return false }
+    guard let chunk = pendingChunk(id) else { return false }
     let room = max(writableBytes, canPersist ? 1 : 0)
     return room > 0 && (chunk.payload.count <= room
       || scheduler.canShortenUnsent(chunk.mapping, to: room))
@@ -330,7 +353,7 @@ public struct MpPipe {
     var others: [UInt64] = []
     integrity.forEach { if $0 != id { others.append($0) } }
     for other in others {
-      pending.removeValue(forKey: other)
+      _ = pending.remove(other)
       scheduler.removeSubflow(other)
       scheduler.subflowFailed(other)
       fallbackResets.insert(other)
@@ -340,7 +363,7 @@ public struct MpPipe {
 
   private mutating func scheduleInterferenceReset(_ id: UInt64) {
     controlEvents.append(.subflowReset(id: id, transient: false, reason: 6))
-    pending.removeValue(forKey: id)
+    _ = pending.remove(id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
     interferenceResets.insert(id)
@@ -494,7 +517,7 @@ public struct MpPipe {
       guard connection.resetWithMultipathFail(dataSequence: failure, at: now, emit: emit)
       else { return 0 }
       failResets.removeValue(forKey: id)
-      pending.removeValue(forKey: id)
+      _ = pending.remove(id)
       removeSubflow(id)
       return 0
     }
@@ -590,7 +613,7 @@ public struct MpPipe {
       addressEchoes.removeFirst()
       return 0
     }
-    if withdrawalClosures.contains(id), pending[id] == nil {
+    if withdrawalClosures.contains(id), !pending.contains(id) {
       guard connection.finish(at: now, emit: emit) else { return 0 }
       withdrawalClosures.remove(id)
       return 0
@@ -600,43 +623,47 @@ public struct MpPipe {
     }
     if let initialSubflow, initialMappingRequired, id != initialSubflow { return 0 }
     let room = min(limit, max(connection.writableBytes, connection.canQueuePersistByte ? 1 : 0))
-    if pending[id] == nil {
+    if !pending.contains(id) {
       // Size by what the connection can fully take this cycle: partial
       // writes corrupt the mapping binding, so the grant never exceeds
       // the writable allowance.
       guard room > 0 else { return 0 }
-      guard let (mapping, payload) = scheduler.assignment(
+      guard let (mapping, _) = scheduler.assignment(
         subflow: id, limit: room, allowFinOnPayload: !connection.needsInitialCapableData)
       else { return 0 }
-      pending[id] = (mapping, payload, false)
+      // One entry per live subflow always fits the table sized to the
+      // subflow registry; failure here is owner-memory corruption.
+      precondition(pending.insert(mapping))
     }
-    guard var chunk = pending[id] else { return 0 }
+    guard var chunk = pendingChunk(id) else { return 0 }
     if chunk.payload.count > room, room > 0 {
       guard !chunk.installed || connection.hasUnsentMapping(chunk.mapping),
         let shortened = scheduler.shortenUnsent(chunk.mapping, to: room)
       else { return 0 }
       if chunk.installed { connection.shortenUnsentMapping(chunk.mapping, to: room) }
       chunk.mapping = shortened
-      guard let shortenedPayload = chunk.payload.slice(0, room) else { return 0 }
+      guard let shortenedPayload = scheduler.payloadView(for: shortened) else {
+        preconditionFailure()
+      }
       chunk.payload = shortenedPayload
-      pending[id] = chunk
+      precondition(pending.store(shortened, installed: chunk.installed))
     }
     if !chunk.installed {
       guard connection.assignMapping(
         dsn: chunk.mapping.dsn, payloadBytes: chunk.payload.count, fin: chunk.mapping.dataFin)
       else {
-        pending.removeValue(forKey: id)
+        _ = pending.remove(id)
         return 0
       }
       chunk.installed = true
-      pending[id] = chunk
+      precondition(pending.markInstalled(id, true))
     }
     // Standalone fin: no payload rides, so the DATA_FIN travels on the
     // subflow's TCP FIN instead — the mapping table entry the assignment
     // installed is exactly what the FIN segment's DSS emission looks up.
     if chunk.payload.isEmpty, chunk.mapping.dataFin {
       guard connection.finish(at: now, emit: emit) else { return 0 }
-      pending.removeValue(forKey: id)
+      _ = pending.remove(id)
       return 0
     }
     // A window or MSS change after assignment must not turn a retry into
@@ -646,7 +673,7 @@ public struct MpPipe {
     else { return 0 }
     let written = connection.write(chunk.payload, at: now, emit: emit)
     if written == chunk.payload.count {
-      pending.removeValue(forKey: id)
+      _ = pending.remove(id)
       if initialSubflow == id, !connection.needsInitialCapableData {
         initialMappingRequired = false
       }
@@ -661,7 +688,7 @@ public struct MpPipe {
     // subflow cannot continue this session. Composition must size limits
     // by effective MSS and window so this never happens; when it does,
     // the honest answer is subflow failure, not silent skew.
-    pending.removeValue(forKey: id)
+    _ = pending.remove(id)
     scheduler.subflowFailed(id)
     return written
   }
@@ -684,7 +711,7 @@ public struct MpPipe {
     if connection.multipathProtocolResetPending {
       if protocolResets.insert(id).inserted {
         controlEvents.append(.subflowReset(id: id, transient: false, reason: 1))
-        pending.removeValue(forKey: id)
+        _ = pending.remove(id)
         failAcks.removeValue(forKey: id)
         failResets.removeValue(forKey: id)
         interferenceResets.remove(id)
@@ -867,14 +894,14 @@ public struct MpPipe {
       if !rst.transient {
         // Dead at multipath level: stop scheduling onto it. Any pending
         // assignment is invalid — the peer will never map it.
-        pending.removeValue(forKey: id)
+        _ = pending.remove(id)
         removeSubflow(id)
       }
     }
     if connection.state == .reset {
       // abort() advances SND.UNA to SND.NXT; do not mistake that local
       // cleanup for acknowledgments from the peer.
-      pending.removeValue(forKey: id)
+      _ = pending.remove(id)
       failResets.removeValue(forKey: id)
       removeSubflow(id)
       connection.removeMultipathSubflowAcked { _ in }
@@ -930,6 +957,30 @@ public struct MpPipe {
   public func coupledCwnd(_ id: UInt64) -> UInt64? { scheduler.coupledCwnd(id) }
   public var bufferedBytes: Int { scheduler.bufferedBytes }
   public var dataAckPosition: UInt64 { plane.dataAck }
+}
+
+/// Hosted owner of one pipe's pending-assignment table storage (decision
+/// NET-126). Creation fixes the memory geometry at the same subflow count
+/// as the integrity registry: because removal drops an entry before the
+/// subflow id can be reused and service holds at most one assignment per
+/// subflow, correct pipe operation never reaches the table's full state.
+/// The bound is still explicit memory rather than a growing dictionary.
+final class MpPendingStore {
+  static var subflows: Int { MpIntegrityStore.subflows }
+  let words: UnsafeMutableBufferPointer<UInt64>
+
+  init() {
+    // The capacity is a small compile-time constant, so the geometry is
+    // always valid.
+    let count = MpPendingTable.storageWords(capacity: Self.subflows)!
+    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    words.initialize(repeating: 0)
+  }
+
+  deinit {
+    words.deinitialize()
+    words.deallocate()
+  }
 }
 
 /// Hosted owner of one pipe's integrity-table storage (decision NET-123).

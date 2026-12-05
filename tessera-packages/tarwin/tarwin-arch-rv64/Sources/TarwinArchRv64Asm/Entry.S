@@ -1457,6 +1457,39 @@ tarwin_rv64_take_sie:
 tarwin_rv64_wfi:
     wfi
     ret
+/* Zawrs wake-word primitives. The load forms the reservation with acquire
+   ordering. Signal is one release/acquire atomic increment, so the store
+   both publishes the generation and invalidates every reservation covering
+   it. Wait repeats the load because a generation that already differs means
+   no wait may begin; when it matches, the reservation closes the race with
+   a signal sent before WRS executes. The architecture itself is permitted
+   to end either wait early, so completion is only a prompt to inspect the
+   generation and run conditions again. The encodings are written as words
+   so assembling the primitive does not depend on the host assembler's
+   Zawrs mnemonic support; the admission closure proves the hart implements
+   the instructions. */
+.globl tarwin_rv64_store_wait_load
+tarwin_rv64_store_wait_load:
+    lr.d.aq a0, (a0)
+    ret
+.globl tarwin_rv64_store_wait_signal
+tarwin_rv64_store_wait_signal:
+    li t0, 1
+    amoadd.d.aqrl a0, t0, (a0)
+    addi a0, a0, 1
+    ret
+.globl tarwin_rv64_store_wait
+tarwin_rv64_store_wait:
+    lr.d.aq t0, (a0)
+    bne t0, a1, 1f
+    beqz a2, 2f
+    .word 0x00d00073              /* wrs.nto */
+    j 3f
+2:  .word 0x01d00073              /* wrs.sto */
+3:  li a0, 2
+    ret
+1:  li a0, 1
+    ret
 .globl tarwin_rv64_pause
 tarwin_rv64_pause:
     .word 0x0100000f              /* Zihintpause: pause */

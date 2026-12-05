@@ -69,6 +69,9 @@ for symbol in \
   tarwin_rv64_clear_sie \
   tarwin_rv64_take_sie \
   tarwin_rv64_wfi \
+  tarwin_rv64_store_wait_load \
+  tarwin_rv64_store_wait_signal \
+  tarwin_rv64_store_wait \
   tarwin_rv64_pause \
   tarwin_sbi_model_identity \
   tarwin_sbi_rfence_present \
@@ -155,7 +158,7 @@ grep -q hfence.vvma "$out/disassembly"
 # Hypervisor fence wildcards are register-number forms, never zero values in
 # general registers: each primitive must carry all four x0/non-x0 encodings.
 python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
-import sys
+import re, sys
 text = open(sys.argv[1]).read()
 
 def body(symbol):
@@ -166,8 +169,25 @@ def body(symbol):
         line = raw.split('/*')[0].strip()
         if not line or line.endswith(':'):
             continue
+        line = re.sub(r'^[0-9]+:\s+', '', line)
         result.append(' '.join(line.split()))
     return result
+
+store_wait = body('tarwin_rv64_store_wait')
+expected_store_wait = [
+    'lr.d.aq t0, (a0)',
+    'bne t0, a1, 1f',
+    'beqz a2, 2f',
+    '.word 0x00d00073',
+    'j 3f',
+    '.word 0x01d00073',
+    'li a0, 2',
+    'ret',
+    'li a0, 1',
+    'ret',
+]
+if store_wait != expected_store_wait:
+    raise SystemExit('tarwin_rv64_store_wait is not the exact Zawrs reservation sequence')
 
 for symbol, instruction in [
     ('tarwin_rv64_hfence_gvma', 'hfence.gvma'),

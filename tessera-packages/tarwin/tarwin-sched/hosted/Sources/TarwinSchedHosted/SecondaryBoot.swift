@@ -39,14 +39,21 @@ public struct SecondaryCPUStart: Equatable, Sendable {
 public struct SecondaryArrivalEvidence: Equatable, Sendable {
   /// The CPUs that reached the kernel entry, in arrival order.
   public var arrivalOrder: [Int]
+  /// What each arriving CPU established at its kernel entry, in the same
+  /// order. A record is written only after that CPU installed its keys,
+  /// execution controls and per-CPU base.
+  public var entries: [HostedKernelEntryRecord]
   /// Accepted CPUs that had not reached the entry when the wait ended.
   public var missing: [Int]
   /// Whether the wait ended at the deadline rather than by every accepted
   /// CPU having arrived.
   public var expired: Bool
 
-  public init(arrivalOrder: [Int], missing: [Int], expired: Bool) {
+  public init(
+    arrivalOrder: [Int], entries: [HostedKernelEntryRecord] = [], missing: [Int], expired: Bool
+  ) {
     self.arrivalOrder = arrivalOrder
+    self.entries = entries
     self.missing = missing
     self.expired = expired
   }
@@ -78,6 +85,8 @@ final class SecondaryBootRendezvous: @unchecked Sendable {
   private var expected: [Int]
   /// The CPUs that reached the entry, in arrival order.
   private var order: [Int]
+  /// What each of those CPUs established there, in the same order.
+  private var entries: [HostedKernelEntryRecord]
 
   init(cpuCount: Int) {
     mutex = .allocate(capacity: 1)
@@ -99,6 +108,7 @@ final class SecondaryBootRendezvous: @unchecked Sendable {
     arrived = [Bool](repeating: false, count: cpuCount)
     expected = []
     order = []
+    entries = []
   }
 
   deinit {
@@ -115,13 +125,15 @@ final class SecondaryBootRendezvous: @unchecked Sendable {
     pthread_mutex_unlock(mutex)
   }
 
-  /// The first kernel code a started CPU runs: it records itself before
-  /// anything else, exactly the rendezvous write of a hardware entry.
-  func arrive(cpu: Int) {
+  /// A started CPU records itself at its kernel entry, after installing
+  /// the state `entry` describes and before it becomes the scheduler's idle
+  /// context. This is the rendezvous write of a hardware entry.
+  func arrive(cpu: Int, entry: HostedKernelEntryRecord) {
     pthread_mutex_lock(mutex)
     if cpu >= 0, cpu < arrived.count, !arrived[cpu] {
       arrived[cpu] = true
       order.append(cpu)
+      entries.append(entry)
     }
     pthread_cond_broadcast(condition)
     pthread_mutex_unlock(mutex)
@@ -155,7 +167,7 @@ final class SecondaryBootRendezvous: @unchecked Sendable {
       cpu < 0 || cpu >= arrived.count || !arrived[cpu]
     }
     let evidence = SecondaryArrivalEvidence(
-      arrivalOrder: order, missing: missing, expired: !missing.isEmpty)
+      arrivalOrder: order, entries: entries, missing: missing, expired: !missing.isEmpty)
     pthread_mutex_unlock(mutex)
     return evidence
   }

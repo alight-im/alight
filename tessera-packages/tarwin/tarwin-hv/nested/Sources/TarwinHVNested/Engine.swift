@@ -118,6 +118,50 @@ public enum NestedInnerRunResult: Equatable, Sendable {
     instructionsExecuted: UInt64)
 }
 
+/// The speculation principal one inner vCPU is on the machine it runs.
+///
+/// A guest's taken branches and its load and store data stay in the physical
+/// CPU's predictor and buffers, and the `samplePredictor` and `sampleBuffers`
+/// instructions report what a guest finds there that it did not put there
+/// itself. The machine keys that ownership by guest identity, so the identity
+/// one run carries decides which residue is foreign to it. An inner guest is
+/// a different security principal from the outer guest hypervisor and from
+/// every other inner vCPU: attributing inner writes to the outer identity
+/// would make an inner guest's residue invisible to its siblings and to the
+/// hypervisor, and would show the inner guest its host's residue as its own,
+/// neither of which the machine it is nested under can produce.
+///
+/// The derivation is keyed by the inner address space — translation mode,
+/// stage-one configuration and stage-one root — because that is the
+/// principal boundary the residue question has. The register page cannot
+/// key it: one outer vCPU has exactly one window page, which its hypervisor
+/// reuses for every inner vCPU it ever runs, so page keying would conflate
+/// every sibling inner guest into one principal. Two vCPUs of one inner
+/// guest share one stage-one root and correctly share one principal across
+/// entries and across outer vCPUs; two guests with different roots are
+/// different principals. Guests a hypervisor deliberately runs in one
+/// address space share memory outright, so residue visibility between them
+/// is moot, and editing a root only ever makes old residue foreign — the
+/// direction that cannot hide a leak. Bit 63 is always set; machine guest
+/// identities are small numbers with the bit clear, so no inner principal
+/// is ever an outer one.
+public func nestedInnerGuestIdentity(
+  outer: UInt64, translationMode: UInt64, stage1Configuration: UInt64, stage1Root: UInt64
+) -> UInt64 {
+  // Direct translation has no stage one: every direct-mode inner guest of
+  // one outer guest shares the outer address space, so the ignored control
+  // words must not manufacture distinct principals out of leftover writes.
+  let keyingRoot = translationMode == 0 ? 0 : stage1Root
+  let keyingConfiguration = translationMode == 0 ? 0 : stage1Configuration
+  var z = outer ^ (keyingRoot &+ 0x9E37_79B9_7F4A_7C15)
+  z = z &+ translationMode &* 0xBF58_476D_1CE4_E5B9
+  z = z ^ keyingConfiguration &* 0x94D0_49BB_1331_11EB
+  z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+  z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+  z = z ^ (z >> 31)
+  return z | (UInt64(1) << 63)
+}
+
 /// One nesting level of Tarwin virtualization. The engine is intentionally
 /// independent of a host CPU port: hardware with FEAT_NV2, VMCS shadowing or
 /// nested SVM, or nested H supplies the same outer stage-two translation,
@@ -146,7 +190,9 @@ public struct NestedVirtualizationEngine: Sendable {
   /// describes, writes the complete architectural state back, and classifies
   /// the stop. The serialized-vCPU rule of the outer hypervisor applies: no
   /// other actor may mutate the control page or inner stage-one tables while
-  /// this call runs.
+  /// this call runs. `guestIdentity` is the outer guest's machine principal;
+  /// the inner run never carries it, since the inner vCPU is a different
+  /// principal (`nestedInnerGuestIdentity`).
   public func enterAndRun<M: NestedPhysicalMemory & NestedByteMemory, S: NestedStageTwoSpace, H: TVISAHardware>(
     registerPageBase: UInt64,
     registerPageBytes: UInt64,
@@ -220,7 +266,10 @@ public struct NestedVirtualizationEngine: Sendable {
     let enteredExecuted = state.executed
     let exit = interpreter.run(
       state: &state, memory: bus, hardware: &hardware,
-      instructionBudget: instructionBudget, guestIdentity: guestIdentity)
+      instructionBudget: instructionBudget,
+      guestIdentity: nestedInnerGuestIdentity(
+        outer: guestIdentity, translationMode: control.translationMode,
+        stage1Configuration: control.stage1Configuration, stage1Root: control.stage1Root))
     control.state = state
     let instructionsExecuted = state.executed &- enteredExecuted
 

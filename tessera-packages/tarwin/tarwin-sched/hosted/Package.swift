@@ -18,6 +18,7 @@ let package = Package(
     .package(name: "TarwinTimeDeep", path: "../../tarwin-time/deep"),
     .package(path: "../../tarwin-arch-hosted"),
     .package(path: "../../tarwin-power"),
+    .package(path: "../../kcore"),
   ],
   targets: [
     .target(
@@ -29,6 +30,7 @@ let package = Package(
         .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "KCore", package: "kcore"),
       ]),
     .testTarget(name: "TarwinSchedHostedTests", dependencies: ["TarwinSchedHosted"]),
   ],

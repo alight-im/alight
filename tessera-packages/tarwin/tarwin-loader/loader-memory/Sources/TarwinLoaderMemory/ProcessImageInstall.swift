@@ -280,11 +280,19 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     self.layout = layout
     self.frame = frame
     self.context = context
-    for at in slots.indices {
-      slots[at] = ProcessImageSlot()
-      slots[at].nextFree = at + 1 < slots.count ? at + 1 : -1
+    // Initialization is the first write through the pinned extents, so it
+    // is also the first ownership proof. Malformed overlapping memory never
+    // becomes an installer whose first slot write corrupts the layout or
+    // frame it overlaps; every later entry point refuses it instead.
+    if processImageInstallerPinnedMemoryOwnership(slots: slots, layout: layout, frame: frame) {
+      for at in slots.indices {
+        slots[at] = ProcessImageSlot()
+        slots[at].nextFree = at + 1 < slots.count ? at + 1 : -1
+      }
+      free = slots.isEmpty ? -1 : 0
+    } else {
+      free = -1
     }
-    free = slots.isEmpty ? -1 : 0
   }
 
   /// Whether the slots, layout and frame pinned for the process are exact
@@ -353,16 +361,22 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     _ admission: LoaderExecutionAdmission, _ resources: ProcessImageResources<Machine>,
     owner: ProcessImageOwner?
   ) -> ProcessImageOpen<Int> {
-    guard pinnedMemoryIsOwned, resourcesSeparateFromPinnedMemory(resources) else {
+    guard pinnedMemoryIsOwned else {
       provider.giveBack(resources)
       return .refused(.invalid)
     }
     let image: InspectedImage
     switch admission {
     case .refused(let refusal):
+      // A refused admission never adopts the resources, so their extents do
+      // not decide which admission refusal the caller receives.
       provider.giveBack(resources)
       return .refused(refusal)
     case .admitted(let admitted, _): image = admitted
+    }
+    guard resourcesSeparateFromPinnedMemory(resources) else {
+      provider.giveBack(resources)
+      return .refused(.invalid)
     }
     let slot = free
     guard slot >= 0 else {
@@ -437,7 +451,8 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   }
 
   public mutating func importAddresses(of image: Int) -> UnsafeMutableBufferPointer<UInt64>? {
-    opened(image)?.resources.importAddresses
+    guard pinnedMemoryIsOwned else { return nil }
+    return opened(image)?.resources.importAddresses
   }
 
   /// Install one open image. `imports` is immutable resolved-address input
@@ -698,19 +713,27 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
 
   /// The placement of an open image, once drawn.
   public func placement(of image: Int) -> ImagePlacementReservation? {
-    opened(image)?.placement
+    guard pinnedMemoryIsOwned else { return nil }
+    return opened(image)?.placement
   }
 
   /// The launch of the process's executable, once installed: its entry
   /// address and its entitlement record (section 11.2 step 1).
-  public func launched(_ image: Int) -> ImageProcessLaunched? { opened(image)?.launched }
+  public func launched(_ image: Int) -> ImageProcessLaunched? {
+    guard pinnedMemoryIsOwned else { return nil }
+    return opened(image)?.launched
+  }
 
   /// The process's hold on an installed image's instance.
-  public func instance(of image: Int) -> ImageProcessInstance? { opened(image)?.bound?.instance }
+  public func instance(of image: Int) -> ImageProcessInstance? {
+    guard pinnedMemoryIsOwned else { return nil }
+    return opened(image)?.bound?.instance
+  }
 
   /// An installed image's part of the main thread's static TLS area, for
   /// `ProcessMainThreadArea.make`.
   public func threadLocals(of image: Int) -> ProcessTLSImage? {
+    guard pinnedMemoryIsOwned else { return nil }
     guard let open = opened(image), open.bound != nil, let tls = open.tls else { return nil }
     return ProcessTLSImage(
       reservation: tls, data: UnsafePointer(open.resources.data),
@@ -726,7 +749,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     -> ImageInstanceMapping<Machine>?
   {
     guard pinnedMemoryIsOwned,
-      separateFromPinnedStateMemory(loaderMemoryTypedExtent(frame)),
+      separateFromPinnedMemory(loaderMemoryTypedExtent(frame)),
       let open = opened(image), let bound = open.bound
     else { return nil }
     return ImageInstanceMapping(
@@ -823,5 +846,8 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   }
 
   /// The executable segment of an open image, with its page index.
-  public func code(of image: Int) -> NativeExecutableSegment? { opened(image)?.resources.code }
+  public func code(of image: Int) -> NativeExecutableSegment? {
+    guard pinnedMemoryIsOwned else { return nil }
+    return opened(image)?.resources.code
+  }
 }
