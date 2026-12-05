@@ -21,37 +21,46 @@ Files at the top:
 - `.github/workflows/`: the mirror's CI: `ci.yml` builds and tests the
   published Swift packages dirtied by a pull request's exact merge input or
   by a batched main validation range (`.github/scripts/detect_dirty.swift`
-  walks the mirror's package graph) in the Linux matrix. Mirror pushes do not
-  trigger the workflow:
-  they are synthetic Cairn backports that can arrive seconds apart, so main
-  is validated in batches instead. An hourly batch diffs the newest
-  reachable green scheduled or manual validation checkpoint on the same
-  branch to the current head: a checkpoint is accepted only when GitHub's
-  comparison API proves the tested head descends from it, and green runs
-  left behind on rewritten mirror history are skipped. When the comparison
-  instead proves the tested head is an ancestor of a newer green run's head,
-  that newer endpoint validation is not evidence for the older tree: net
-  diffs can hide content that later changed again or was reverted, so the
-  scan continues to an older green checkpoint this head descends from and
-  the late batch still validates its own range rather than passing as a
-  no-op. A failed hourly batch is never a checkpoint, so
-  its range remains inside the next delta. Before the first green checkpoint
-  the chain restarts from the parent of the oldest scheduled or manual batch
-  found in the bounded scan of GitHub's batch history, so a failed first
-  batch remains inside every later range; only when no earlier batch is
-  visible does a genuinely first batch bootstrap from the tested commit's
-  parent. If that checkpoint scan cannot be completed, detection treats
-  every package as dirty rather than risking an unvalidated gap.
-  Pull-request validation
+  walks the mirror's package graph) in the Linux matrix. Every default-branch
+  push triggers a batch: mirror pushes are synthetic Cairn backports that can
+  arrive seconds apart and are the one trigger GitHub reliably delivers on
+  this mirror, while the hourly and weekly schedule entries remain redundant
+  backstops rather than the chain's driver. A push to another branch keeps
+  its event-local range rather than joining the default branch's checkpoint
+  chain. Once a green checkpoint exists a batch diffs the newest reachable
+  green push, scheduled or manual validation checkpoint on the same branch to
+  the current head: a checkpoint is accepted only when GitHub's comparison
+  API proves the tested head descends from it, and green runs left behind on
+  rewritten mirror history are skipped. When the comparison instead proves
+  the tested head is an ancestor of a newer green run's head, that newer
+  endpoint validation is not evidence for the older tree: net diffs can hide
+  content that later changed again or was reverted, so the scan continues to
+  an older green checkpoint this head descends from and the late batch still
+  validates its own range rather than passing as a no-op. A default-branch
+  push whose head is already covered by a queued or in-flight batch at the
+  same or a descendant head deliberately does no work: the covering batch's
+  range contains this push's commits. Coverage is an ancestry test rather
+  than a timing guess, and a failed coverage query fails toward a duplicate
+  matrix rather than skipping validation. A frontier push with no covering
+  batch always runs, so a burst still validates its newest tree. A failed
+  batch is never a checkpoint, so its range remains inside the next delta.
+  Before the first green checkpoint the chain restarts from the parent of
+  the oldest push, scheduled or manual batch found in the bounded scan of
+  GitHub's batch history, so a failed first batch remains inside every later
+  range; only when no earlier batch is visible does a genuinely first batch
+  bootstrap from the tested commit's parent. If that checkpoint scan cannot
+  be completed, detection treats every package as dirty rather than risking
+  an unvalidated gap. Pull-request validation
   diffs the checked-out merge commit against its first parent when the
   checkout really is a merge commit, so a base branch that advanced after
   the event cannot pull unrelated base changes into the range; a non-merge
   head checkout falls back to the event's recorded base. Pull requests are
   never checkpoints because their merge commits are ephemeral rather than
-  durable mirror history. A schedule-cadenced full matrix is the
-  whole-tree backstop; the weekly cron entry is only an extra trigger because
-  a run cannot tell which schedule entry started it. A manual dispatch
-  defaults to the full matrix and can opt into the same checkpointed delta.
+  durable mirror history. A cadence-driven full matrix is the whole-tree
+  backstop for default-branch pushes and scheduled batches; the weekly cron
+  entry is only an extra trigger because a run cannot tell which schedule
+  entry started it. A manual dispatch defaults to the full matrix and can opt
+  into the same checkpointed delta.
   Only a package whose transitive local dependency closure is present in the
   mirror enters the matrix; one outside the closure is omitted and reported
   in the run summary rather than failing later in SwiftPM resolution. The
@@ -125,17 +134,18 @@ Files at the top:
   accepted. A genuine resolution or compile failure either matches no outage
   signature or fails the retry exactly as before. An explicit full manual
   dispatch has no validation base and therefore detects every package.
-  Scheduled full validation is cadenced by artifacts rather than the cron
-  entry that happened to start a run: a green scheduled full run publishes a
-  checkpoint artifact, and a later scheduled batch becomes full when that
-  checkpoint is absent, untrusted, unreadable or older than the cadence
-  slack unless a live one-day attempt lease is throttling a full-matrix
-  retry. Both artifact lookups prove provenance from the owning run: only
-  this workflow's scheduled event on the same branch counts, and the
-  checkpoint must come from completed success. The lease never becomes
-  green evidence, and only scheduled runs publish either artifact, so a
-  manual full dispatch of another branch cannot reset main's whole-tree
-  clock. The full matrix gives environmental drift in otherwise undisturbed
+  Cadence-driven full validation is artifact-based rather than tied to the
+  trigger that started a run: a green default-branch push or scheduled full
+  run publishes a checkpoint artifact, and a later default-branch push or
+  scheduled batch becomes full when that checkpoint is absent, untrusted,
+  unreadable or older than the cadence slack unless a live one-day attempt
+  lease is throttling a full-matrix retry. Both artifact lookups prove
+  provenance from the owning run: only this workflow's push or scheduled
+  event on the same branch counts, and the checkpoint must come from
+  completed success. The lease never becomes green evidence, and only push
+  and scheduled runs publish either artifact, so a manual full dispatch of
+  another branch cannot reset main's whole-tree clock. The full matrix gives
+  environmental drift in otherwise undisturbed
   packages a verdict that belongs to no range wherever their dependency
   closure is mirrored.
   Runs upload the dirty registered release products' Linux binaries as

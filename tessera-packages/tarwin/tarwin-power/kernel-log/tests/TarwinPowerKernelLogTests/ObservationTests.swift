@@ -234,7 +234,7 @@ final class TarwinPowerKernelLogTests: XCTestCase {
     let resume = DeviceSleepRequest(
       id: 8, device: 71, kind: .resume, reason: .restart, deadline: 210)
 
-    try withUnsafePointer(to: box.log) { pointer in
+    withUnsafePointer(to: box.log) { pointer in
       var link = unsafe DeviceSleepLogLink(link: base, log: pointer, cpu: 4)
       link.unanswered(suspend)
       link.unanswered(resume)
@@ -252,13 +252,17 @@ final class TarwinPowerKernelLogTests: XCTestCase {
     let storage = UnsafeMutableRawBufferPointer.allocate(
       byteCount: Int(try XCTUnwrap(KernelLog.storageBytes(capacity: 16))), alignment: 4096)
     defer { storage.deallocate() }
-    let log = try XCTUnwrap(
-      KernelLog(storage: storage, capacity: 16, filter: KernelLogFilter(defaultLevel: nil)))
+    guard let log = KernelLog(
+      storage: storage, capacity: 16, filter: KernelLogFilter(defaultLevel: nil))
+    else {
+      XCTFail("a valid filtered kernel log could not be initialized")
+      return
+    }
     let base = DeviceLink()
     let request = DeviceSleepRequest(
       id: 9, device: 90, kind: .suspend, reason: .powerOff, deadline: 300)
 
-    try withUnsafePointer(to: log) { pointer in
+    withUnsafePointer(to: log) { pointer in
       var link = unsafe DeviceSleepLogLink(link: base, log: pointer, cpu: 0)
       link.unanswered(request)
       XCTAssertEqual(link.lastUnansweredLogResult, .filtered)
@@ -276,7 +280,7 @@ final class TarwinPowerKernelLogTests: XCTestCase {
       id: 10, device: 91, kind: .resume, reason: .restart, deadline: 400)
     base.replies = [DeviceSleepReply(id: 10, status: .done)]
 
-    try withUnsafePointer(to: box.log) { pointer in
+    withUnsafePointer(to: box.log) { pointer in
       var link = unsafe DeviceSleepLogLink(link: base, log: pointer, cpu: 0)
       XCTAssertTrue(link.post(request))
       XCTAssertEqual(link.nextReply(until: 400), DeviceSleepReply(id: 10, status: .done))

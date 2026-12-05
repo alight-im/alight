@@ -231,36 +231,41 @@ checks pass.
 **Do not bump `package.kira` versions to rotate release notes.** Release-note
 rotation never changes a package manifest and never publishes anything.
 
-Day-to-day binaries do not come from tagged releases, and main mirror pushes
-do not each start CI. They are synthetic Cairn backports that can arrive
-seconds apart, so `ci.yml` validates main in batches. Once a green checkpoint
-exists, an hourly scheduled batch (or a manual dispatch whose `full` input is
-false) diffs the newest reachable green scheduled or manual validation on the
-same branch to the current head: a checkpoint is accepted only when GitHub's
-comparison API proves the tested head descends from it, the scan walks green
-batched runs newest-first, and a green run left behind on rewritten or
-force-pushed mirror history is skipped rather than diffed backwards. When
-the comparison instead proves the tested head is an ancestor of a newer
-green run's head, that newer endpoint validation is not evidence for the
-older tree: incremental validation diffs net endpoints, and an intermediate
-package state can be invisible there after another change or a revert. The
-scan therefore continues to an older green checkpoint this head descends
-from, and the late batch still reaches a complete verdict over its own
-validation range rather than passing as a no-op. A failed checkpointed
+Day-to-day binaries do not come from tagged releases. Main mirror pushes are
+synthetic Cairn backports that can arrive seconds apart, but they are also
+the one trigger GitHub reliably delivers on the mirror, so every
+default-branch push starts a batched `ci.yml` validation. The hourly and
+weekly schedules remain redundant backstops rather than the chain's driver,
+and a push to another branch keeps its event-local range rather than joining
+the default branch's checkpoint chain. Once a green checkpoint exists, a
+default-branch push, a scheduled batch or a manual dispatch whose `full`
+input is false diffs the newest reachable green push, scheduled or manual
+validation on the same branch to the current head: a checkpoint is accepted
+only when GitHub's comparison API proves the tested head descends from it,
+the scan walks green batched runs newest-first, and a green run left behind
+on rewritten or force-pushed mirror history is skipped rather than diffed
+backwards. When the comparison instead proves the tested head is an ancestor
+of a newer green run's head, that newer endpoint validation is not evidence
+for the older tree: incremental validation diffs net endpoints, and an
+intermediate package state can be invisible there after another change or a
+revert. The scan therefore continues to an older green checkpoint this head
+descends from, and the late batch still reaches a complete verdict over its
+own validation range rather than passing as a no-op. A failed checkpointed
 batch never becomes a checkpoint, so the next delta still contains that
 batch's range. Before the first green checkpoint the chain restarts from the
-parent of the oldest scheduled or manual batch found in the bounded scan of
-GitHub's batch history, so a failed first batch remains inside every later
-range; only when no earlier batch is visible does a genuinely first batch
-bootstrap from the tested commit's parent. If that checkpoint scan cannot be
-completed — an API outage, a scan that overruns its hard time budget or a
-base that cannot be confirmed as an ancestor of the tested head — detection
-treats every package as dirty rather than risking an unvalidated gap, while
-a scan that produces no deliberate answer at all is a detector defect that
-fails the run instead of silently paying the full matrix on every batch.
-A schedule-cadenced full matrix is the whole-tree backstop. A manual dispatch
-defaults to the full matrix. Pull requests still receive an independent
-verdict against their own base. When a main validation range dirties a package
+parent of the oldest push, scheduled or manual batch found in the bounded
+scan of GitHub's batch history, so a failed first batch remains inside every
+later range; only when no earlier batch is visible does a genuinely first
+batch bootstrap from the tested commit's parent. If that checkpoint scan
+cannot be completed — an API outage, a scan that overruns its hard time
+budget or a base that cannot be confirmed as an ancestor of the tested head —
+detection treats every package as dirty rather than risking an unvalidated
+gap, while a scan that produces no deliberate answer at all is a detector
+defect that fails the run instead of silently paying the full matrix on
+every batch. A cadence-driven full matrix is the whole-tree backstop for
+default-branch pushes and scheduled batches. A manual dispatch defaults to
+the full matrix. Pull requests still receive an independent verdict against
+their own base. When a main validation range dirties a package
 registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs build its
 registered executable products release-mode and upload them as Actions
 artifacts for both Linux x86_64 and Linux aarch64. Those artifacts belong to
@@ -302,8 +307,9 @@ compile or test failure carrying incremental-cache corruption signatures is
 retried once from a clean tree; genuine compile errors match no corruption
 signature, fail once and stay red.
 
-A schedule-cadenced full matrix and an explicit full manual dispatch are the
-exception to restoration: they do not restore incremental object trees.
+A cadence-driven full matrix, whether started by a default-branch push or a
+schedule, and an explicit full manual dispatch are the exception to
+restoration: they do not restore incremental object trees.
 Exact reuse can leave unchanged inputs uncompiled, so the environmental
 backstop would otherwise only relink and test what a previous environment
 compiled. Those cold builds still save their green trees for later incremental ranges.
@@ -360,33 +366,47 @@ matrix and reports the omission rather than failing. Their omission is a
 mirror boundary verdict, not a broken export: every other local dependency
 of theirs resolves inside the fully mirrored `tessera-packages` tree.
 
-The high-frequency workflow runs on pull requests, manual dispatches and two
-schedules, never on main pushes. A pull request validates its exact merge
-input: when the checkout is the merge commit GitHub created, detection diffs
-that commit against its first parent, the base-branch head GitHub merged
-into, so a base branch that advanced after the event cannot pull unrelated
-base changes into the range. A non-merge head checkout falls back to the
-event's recorded base. Pull-request artifacts are review evidence, not the
-binary distribution channel, and pull requests never become validation
-checkpoints because their merge commits are ephemeral rather than durable
-mirror history. The hourly schedule uses the checkpoint chain described
-above, so overlapping synthetic mirror commits are covered once in one
-range rather than once each. The weekly schedule is only an extra trigger:
-because schedule payloads do not identify their cron entry and queued runs
-can start late, detection consults the full-validation checkpoint artifact
-instead. A green scheduled full run publishes that checkpoint; when it is
-absent, untrusted, unreadable or older than the cadence slack, a later
-scheduled batch becomes full unless a live one-day attempt lease is
-throttling a full-matrix retry. Both artifact lookups prove provenance
-from the owning run: only this workflow's scheduled event on the same branch
-counts, and the checkpoint must come from completed success. The lease never
-becomes green evidence, and only scheduled runs publish either artifact, so
-a manual full dispatch of another branch cannot reset main's whole-tree
-clock. An explicit full manual dispatch also has no validation base, so
-detection treats every package as dirty. A successful full run therefore
-rebuilds every registered Linux product whose package closure is present on
-both architectures and refreshes the 30-day artifact retention window even
-when no validation range touched the package, while giving the
+The high-frequency workflow runs on pull requests, pushes, manual dispatches
+and two schedules. Default-branch pushes are the checkpoint chain's driver
+because mirror backports are the one trigger GitHub reliably delivers here;
+the hourly and weekly schedules remain redundant backstops. A push to another
+branch diffs the event's recorded preceding head and remains prompt feedback
+for that branch rather than joining main's batching chain. A pull request
+validates its exact merge input: when the checkout is the merge commit GitHub
+created, detection diffs that commit against its first parent, the
+base-branch head GitHub merged into, so a base branch that advanced after
+the event cannot pull unrelated base changes into the range. A non-merge head
+checkout falls back to the event's recorded base. Pull-request artifacts are
+review evidence, not the binary distribution channel, and pull requests never
+become validation checkpoints because their merge commits are ephemeral
+rather than durable mirror history. The default-branch push chain uses the
+checkpoint chain described above, so overlapping synthetic mirror commits are
+covered once in one range rather than once each. A push whose head is already
+covered by a queued or in-flight push, scheduled or manual batch at the same
+or a descendant head deliberately does no work: the covering batch's range
+contains this push's commits, so the duplicate matrices stay empty. Coverage
+is an ancestry test rather than a timing guess; when the API cannot prove
+coverage, detection pays a duplicate matrix rather than risking an
+unvalidated gap. Because coverage chains end at a frontier batch with no
+newer covering run, a burst still always validates its newest tree.
+
+The full-matrix cadence is artifact-based because schedule payloads do not
+identify their cron entry, queued runs can start late and pushes are now the
+chain's driver. After the coverage check, both default-branch pushes and
+scheduled batches consult the full-validation checkpoint artifact. A green
+full run started by either event publishes that checkpoint; when it is
+absent, untrusted, unreadable or older than the cadence slack, a later push
+or scheduled batch becomes full unless a live one-day attempt lease is
+throttling a full-matrix retry. Both artifact lookups prove provenance from
+the owning run: only this workflow's push or scheduled event on the same
+branch counts, and the checkpoint must come from completed success. The lease
+never becomes green evidence, and only push and scheduled runs publish either
+artifact, so a manual full dispatch of another branch cannot reset main's
+whole-tree clock. An explicit full manual dispatch also has no validation
+base, so detection treats every package as dirty. A successful full run
+therefore rebuilds every registered Linux product whose package closure is
+present on both architectures and refreshes the 30-day artifact retention
+window even when no validation range touched the package, while giving the
 closure-complete Linux matrix a standing verdict on environmental drift
 (toolchain, runner-image and dependency-host changes) outside any individual
 range.

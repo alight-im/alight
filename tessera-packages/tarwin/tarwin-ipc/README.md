@@ -564,10 +564,16 @@ record of a submission ring is the same call. In a large-message composition
 both forms prepare an eligible request's copy-on-write capture before the
 transaction, port and channel commit locks; the commit consumes that one
 prepared token, and a request refused before the commit releases it unused.
-`KernelChannelCalls` and `LargeIPCCalls` also copy the call's Appendix A.3
-argument tail through the caller's immutable-input boundary before
-invocation, so the twelve-word system-call form reaches the provider exactly
-rather than failing at the register/tail split.
+The blocking form's start is never wrapped in the memory manager's sleeping
+serialization because it may direct-switch; `KernelServiceContext` performs
+that preparation itself before the boundary, while
+`PrecapturedLargeBlockingChannelCallCaller` is the adapter for another
+blocking context. Reply collection and call cleanup are serialized memory
+work, and the caller's park is never serialized. `KernelChannelCalls` and
+`LargeIPCCalls` also copy the call's Appendix A.3 argument tail through the
+caller's immutable-input boundary before invocation, so the twelve-word
+system-call form reaches the provider exactly rather than failing at the
+register/tail split.
 
 What ends a call is found under a pair's lock, where the caller's memory
 cannot be written. It is parked on the call's port as work (the port reads
