@@ -180,3 +180,75 @@ public func checkDeepTimerLaneInterruptInstance(
   _ = lane.disarmComparatorInterrupts(hardware: &hardware, mask: mask, restore: restore)
   return seen
 }
+
+// Instantiate the machine clock-refresh rendezvous with heap allocation
+// disabled. `memory` carries, in order, `cpuCount` mailbox states, `cpuCount`
+// mailbox references, `cpuCount` coordinator scratch indexes and `cpuCount`
+// input target indexes. This compile-time instance proves the ticket state
+// machine, exact target capture and completion scan allocate nothing.
+// Invariant: `memory` is pinned backing for the four regions, exclusively
+// held for the rendezvous this compile-time instance represents.
+public func checkDeepClockRefreshRendezvousInstance(
+  _ memory: UnsafeMutableRawPointer, _ cpuCount: Int
+) -> UInt64 {
+  let stateStride = MemoryLayout<DeepClockRefreshCpuState>.stride
+  let referenceStride = MemoryLayout<DeepClockRefreshCpuReference>.stride
+  let intStride = MemoryLayout<Int>.stride
+  let stateBase = unsafe memory.bindMemory(to: DeepClockRefreshCpuState.self, capacity: cpuCount)
+  let states = unsafe UnsafeMutableBufferPointer(start: stateBase, count: cpuCount)
+  let referenceBase = unsafe (memory + stateStride * cpuCount)
+    .bindMemory(to: DeepClockRefreshCpuReference.self, capacity: cpuCount)
+  let references = unsafe UnsafeMutableBufferPointer(start: referenceBase, count: cpuCount)
+  let scratchBase = unsafe (memory + stateStride * cpuCount + referenceStride * cpuCount)
+    .bindMemory(to: Int.self, capacity: cpuCount)
+  let scratch = unsafe UnsafeMutableBufferPointer(start: scratchBase, count: cpuCount)
+  let targetBase = unsafe (
+    memory + stateStride * cpuCount + referenceStride * cpuCount + intStride * cpuCount
+  ).bindMemory(to: Int.self, capacity: cpuCount)
+  let targets = unsafe UnsafeMutableBufferPointer(start: targetBase, count: cpuCount)
+  for index in states.indices {
+    unsafe states.initializeElement(at: index, to: DeepClockRefreshCpuState())
+    unsafe references.initializeElement(
+      at: index, to: DeepClockRefreshCpuReference(UnsafePointer(stateBase + index)))
+    unsafe scratch.initializeElement(at: index, to: 0)
+    unsafe targets.initializeElement(at: index, to: index)
+  }
+  guard cpuCount != 0,
+    let rendezvous = unsafe DeepClockRefreshRendezvous(
+      cpus: UnsafeBufferPointer(start: references.baseAddress, count: references.count),
+      targetScratch: scratch)
+  else { return 0 }
+  var seen: UInt64 = 1
+  var kicks: UInt64 = 0
+  let start = unsafe rendezvous.beginAfterPublication(
+    initiatingCpu: 0,
+    targets: UnsafeBufferPointer(start: targets.baseAddress, count: targets.count),
+    publish: { true },
+    refreshLocal: { ticket in
+      seen &+= ticket & 1
+      return true
+    },
+    kick: { _, ticket in
+      kicks &+= ticket & 1
+      return true
+    })
+  switch start {
+  case .complete(let ticket), .pending(let ticket): seen &+= ticket & 1
+  case .busy: seen &+= 2
+  case .invalid: seen &+= 4
+  case .rejected: seen &+= 8
+  case .failed: seen &+= 16
+  }
+  for cpu in 1..<cpuCount {
+    if let ticket = rendezvous.requestedRefresh(on: cpu),
+      rendezvous.acknowledgeRefresh(on: cpu, ticket: ticket)
+    {
+      seen &+= 32
+    }
+  }
+  switch rendezvous.completion() {
+  case .idle: seen &+= 64
+  case .pending(let ticket), .complete(let ticket): seen &+= ticket & 1
+  }
+  return seen &+ kicks
+}

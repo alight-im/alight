@@ -87,10 +87,15 @@ public enum RvIMSIC {
     guestIndex: UInt32 = 0,
     groupIndex: UInt32 = 0
   ) -> UInt64? {
+    // Firmware supplies these widths and shifts. Widen before adding them:
+    // malicious or malformed facts must be refused, never overflow the UInt8
+    // arithmetic of the validator itself.
+    let firstGroupBit = UInt16(12) + UInt16(guestIndexBits) + UInt16(hartIndexBits)
+    let groupEnd = UInt16(groupIndexShift) + UInt16(groupIndexBits)
     guard base != 0, base & 4095 == 0,
       guestIndexBits <= 12, hartIndexBits <= 16, groupIndexBits <= 16,
-      groupIndexShift >= 12 + guestIndexBits + hartIndexBits,
-      groupIndexShift + groupIndexBits <= 56,
+      UInt16(groupIndexShift) >= firstGroupBit,
+      groupEnd <= 56,
       hartIndexBits == 0 || hartIndex < UInt32(1) << hartIndexBits,
       guestIndexBits == 0 || guestIndex < UInt32(1) << guestIndexBits,
       groupIndexBits == 0 || groupIndex < UInt32(1) << groupIndexBits,

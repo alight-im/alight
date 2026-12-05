@@ -11,17 +11,13 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 swiftc=${SWIFTC:-swiftc}
 command -v "$swiftc" > /dev/null || { echo "check-kernel-profile: $swiftc not found on PATH" >&2; exit 2; }
-files="ConnectionTable TcpConnectionLayout EndpointGrant EndpointShutdown ApplicationPolicy UdpErrors EthernetInput EthernetRoutes RxCompletionRetries RxDriver TcpStates TxBridge TxPins NetBuffers NetBytes TimerQueue Sha256 Ipv4 Ipv6Chain Datagram Rss Pacing AccEcn BbrControl CubicControl PragueControl TcpSegment TcpReset TcpReceiveCoalescing TcpFastOpen IpHeader UdpOutput RawOutput RawInput Icmp IcmpGeneration TcpSegmentation WordMap MultipathTokens AcceptQueue LiaControl UdpOffload FlowTable TcpReceive IpReassembly Neighbors RssIngress PacketFilter EndpointFilter Mptcp InterfaceTx MpHandshake RxRing NetInterface EndpointRingTable ApplicationPolicyTable RouterDiscovery GroupMembership NdRuntime MptcpData MpScheduler MpSession Receive MessageRing DatagramEgress Tunnel TcpOutput TcpFlights TcpPath MpMappings MpSubflowEvents TcpReferenceHolds TcpReferenceReleaseTable TcpOptionSpace TcpPeerSyn TcpHalfOpens TcpJoinResets NetRxLanes Pings"
+files="ConnectionTable TcpConnection TcpConnectionLayout EndpointGrant EndpointShutdown ApplicationPolicy UdpErrors EthernetInput EthernetRoutes RxCompletionRetries RxDriver TcpStates TxBridge TxPins NetBuffers NetBytes TimerQueue Sha256 Ipv4 Ipv6Chain Datagram Rss Pacing AccEcn BbrControl CubicControl PragueControl TcpSegment TcpReset TcpReceiveCoalescing TcpFastOpen IpHeader UdpOutput RawOutput RawInput Icmp IcmpGeneration TcpSegmentation WordMap MultipathTokens AcceptQueue LiaControl UdpOffload FlowTable TcpReceive IpReassembly Neighbors RssIngress PacketFilter EndpointFilter Mptcp InterfaceTx MpHandshake RxRing NetInterface EndpointRingTable ApplicationPolicyTable RouterDiscovery GroupMembership NdRuntime MptcpData MpScheduler MpSession Receive MessageRing DatagramEgress Tunnel TcpOutput TcpFlights TcpPath MpMappings MpSubflowEvents TcpReferenceHolds TcpReferenceReleaseTable TcpOptionSpace TcpPeerSyn TcpHalfOpens TcpJoinResets NetRxLanes Pings"
 set --
 for file in $files; do set -- "$@" "$here/Sources/TarwinNet/$file.swift"; done
-# Files that no longer name a collection or a class but whose full embedded
-# compile is still under probe; the shape check holds them to what they have
-# reached until the compile list can honestly admit them.
-shaped="TcpConnection"
 # A parameter or property of array, dictionary or set type compiles without
 # allocating yet still makes the caller allocate; a converted file has none.
 status=0
-for file in "$@" $(for name in $shaped; do echo "$here/Sources/TarwinNet/$name.swift"; done); do
+for file in "$@"; do
   if grep -nE '\[[A-Z][A-Za-z0-9]*( *: *[A-Z][A-Za-z0-9]*)?\]|\b(Array|ArraySlice|ContiguousArray|Dictionary|Set)\b|\bclass\b' "$file" \
     | grep -vE '^[0-9]+: *//'; then
     echo "check-kernel-profile: $file uses a collection or class type" >&2

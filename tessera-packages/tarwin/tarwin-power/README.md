@@ -566,7 +566,8 @@ patterns of several devices dispatch through one table to the right worker
 and binding, including rollback, removal refusal and unknown-device refusal.
 A tapped packet is measured with 16 and 4,096 devices holding patterns, and
 table lookup at 16 and 4,096 registered devices. No network driver registers
-with `wakeOnPattern` set yet.
+with `wakeOnPattern` set yet, and no production kernel composition consumes
+the table from its sleep path yet.
 
 Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
 suspend and resume on planes of 64 and 4,096 devices and plane construction
