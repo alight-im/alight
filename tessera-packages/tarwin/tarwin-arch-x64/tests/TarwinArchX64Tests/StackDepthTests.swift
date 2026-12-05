@@ -65,6 +65,8 @@ private func effect(_ bytes: [UInt8], at address: UInt64 = 0) -> StackEffect? {
   #expect(effect([0xc2, 0x08, 0x00]) == .leave)  // ret 8
   #expect(effect([0x48, 0xcf]) == .leave)  // iretq
   #expect(effect([0x48, 0x0f, 0x07]) == .leave)  // sysretq
+  #expect(effect([0xf2, 0x0f, 0x01, 0xca]) == .leave)  // erets
+  #expect(effect([0xf3, 0x0f, 0x01, 0xca]) == .leave)  // eretu
   #expect(effect([0x0f, 0x0b]) == .stop)  // ud2
   #expect(effect([0x90]) == .padding)  // nop
   #expect(effect([0x0f, 0x1f, 0x44, 0x00, 0x00]) == .padding)  // nop dword [rax + rax]

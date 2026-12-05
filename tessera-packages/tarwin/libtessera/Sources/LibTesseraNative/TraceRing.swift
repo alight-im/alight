@@ -14,9 +14,11 @@ public struct TraceCategory {
   public let name: UnsafeRawBufferPointer
   public let hash: UInt64
 
-  /// Nil for an empty name or one longer than 64 bytes.
+  /// Nil for an empty or malformed UTF-8 name, or one longer than 64 bytes.
   public init?(_ name: UnsafeRawBufferPointer) {
-    guard name.count >= 1, name.count <= UserTraceRecord.maximumCategory else { return nil }
+    guard name.count >= 1, name.count <= UserTraceRecord.maximumCategory,
+      wireValidUTF8(name)
+    else { return nil }
     self.name = name
     hash = TraceCategory.hash(name)
   }
@@ -202,6 +204,7 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
   ) -> Outcome {
     let nameCount = name.count
     guard nameCount <= UserTraceRecord.maximumName, (nameCount == 0) == (kind == .end),
+      wireValidUTF8(name),
       arguments.count
         <= UserTraceRecord.byteCount - UserTraceRecord.payloadOffset - category.name.count
         - nameCount

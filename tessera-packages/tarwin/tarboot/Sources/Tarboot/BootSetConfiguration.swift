@@ -64,7 +64,7 @@ private struct BootConfigurationMemberName: ByteSource {
 public func authenticateBootSetConfiguration<S: ByteSource>(
   archive: S,
   scratch: UnsafeMutableRawBufferPointer,
-  allowedKernelOptions: UInt64,
+  allowedKernelOptions: () -> UInt64,
   flagBit: (UnsafeRawBufferPointer) -> UInt8?,
   archiveSignature: (S) -> Bool,
   memberDigest: (S, UInt64, UInt64, UnsafeRawBufferPointer) -> Bool
@@ -96,7 +96,7 @@ public func authenticateBootSetConfiguration<S: ByteSource>(
   for i in 0..<count { scratch[i] = archive.byteAt(member.offset + UInt64(i)) }
   let bytes = UnsafeRawBufferPointer(rebasing: scratch[..<count])
   guard let configuration = parseBootConfiguration(
-    bytes, allowedKernelOptions: allowedKernelOptions, flagBit: flagBit)
+    bytes, allowedKernelOptions: allowedKernelOptions(), flagBit: flagBit)
   else { return .refused(.malformedConfiguration) }
   return .authenticated(configuration)
 }

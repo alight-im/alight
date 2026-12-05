@@ -70,10 +70,13 @@ struct ReportSlot: Equatable, Sendable {
 }
 
 /// A number in a report and what one count of it is worth in the unit the
-/// driver works in.
+/// driver works in: the value is `scale` times the counts plus `offset`
+/// (a temperature in kelvin or degrees Fahrenheit is a shifted one in
+/// degrees Celsius; everything else has no shift).
 struct ScaledSlot: Equatable, Sendable {
   let slot: ReportSlot
   let scale: Double
+  var offset: Double = 0
 }
 
 /// An enumerated property: a named array whose value is the position of a
@@ -185,33 +188,45 @@ public struct HIDSensorLayout: Sendable {
 
   private enum Quantity {
     case acceleration, angularVelocity, magneticFlux, pressure, illuminance, distance
-    case temperature, humidity, none
+    case temperature, humidity, angle, count, none
 
     /// What one unit of the field is in the unit samples are in: m/s²,
-    /// rad/s, µT, hPa, lux, cm, °C, percent. Nil for a unit the driver does
-    /// not know. Left unspecified, a field is in the unit the usage tables
-    /// give the usage (g, degrees per second, milligauss, bar, lux, metres,
-    /// degrees Celsius, percent).
-    func factor(unit: UInt32) -> Double? {
+    /// rad/s, µT, hPa, lux, cm, °C, percent, radians, steps. Nil for a unit
+    /// the driver does not know. Left unspecified, a field is in the unit
+    /// the usage tables give the usage (g, degrees per second, milligauss,
+    /// bar, lux, metres, degrees Celsius, percent, degrees, a count).
+    ///
+    /// The scale is of one count before the field's unit exponent; the
+    /// offset is of the scaled value, so a temperature is exact at any
+    /// exponent: degrees Celsius are counts times the exponent's power
+    /// times five ninths minus thirty-two times five ninths, whatever the
+    /// exponent.
+    func factor(unit: UInt32) -> (scale: Double, offset: Double)? {
       switch (self, unit) {
       case (.acceleration, SensorUnit.unspecified), (.acceleration, SensorUnit.standardGravity):
-        return 9.80665
-      case (.acceleration, SensorUnit.metrePerSecondSquared): return 1
+        return (9.80665, 0)
+      case (.acceleration, SensorUnit.metrePerSecondSquared): return (1, 0)
       case (.angularVelocity, SensorUnit.unspecified),
         (.angularVelocity, SensorUnit.degreesPerSecond):
-        return Double.pi / 180
-      case (.angularVelocity, SensorUnit.radianPerSecond): return 1
+        return (Double.pi / 180, 0)
+      case (.angularVelocity, SensorUnit.radianPerSecond): return (1, 0)
       case (.magneticFlux, SensorUnit.unspecified), (.magneticFlux, SensorUnit.milligauss):
-        return 0.1
-      case (.magneticFlux, SensorUnit.gauss): return 100
-      case (.pressure, SensorUnit.unspecified): return 1000
-      case (.pressure, SensorUnit.pascal): return 0.01
-      case (.illuminance, SensorUnit.unspecified), (.illuminance, SensorUnit.lux): return 1
-      case (.distance, SensorUnit.unspecified): return 100
-      case (.distance, SensorUnit.centimetre): return 1
-      case (.temperature, SensorUnit.unspecified): return 1
-      case (.humidity, SensorUnit.unspecified), (.humidity, SensorUnit.percent): return 1
-      case (.none, _): return 1
+        return (0.1, 0)
+      case (.magneticFlux, SensorUnit.gauss): return (100, 0)
+      case (.pressure, SensorUnit.unspecified): return (1000, 0)
+      case (.pressure, SensorUnit.pascal): return (0.01, 0)
+      case (.illuminance, SensorUnit.unspecified), (.illuminance, SensorUnit.lux): return (1, 0)
+      case (.distance, SensorUnit.unspecified): return (100, 0)
+      case (.distance, SensorUnit.centimetre): return (1, 0)
+      case (.temperature, SensorUnit.unspecified): return (1, 0)
+      case (.temperature, SensorUnit.kelvin): return (1, -273.15)
+      case (.temperature, SensorUnit.fahrenheit): return (5.0 / 9.0, -32.0 * 5.0 / 9.0)
+      case (.humidity, SensorUnit.unspecified), (.humidity, SensorUnit.percent): return (1, 0)
+      case (.angle, SensorUnit.unspecified), (.angle, SensorUnit.degrees):
+        return (Double.pi / 180, 0)
+      case (.angle, SensorUnit.radian): return (1, 0)
+      case (.count, SensorUnit.unspecified): return (1, 0)
+      case (.none, _): return (1, 0)
       default: return nil
       }
     }
@@ -246,6 +261,13 @@ public struct HIDSensorLayout: Sendable {
       return Recipe(kind: .humidity, data: [SensorUsage.relativeHumidity], quantity: .humidity)
     case SensorUsage.deviceOrientation:
       return Recipe(kind: .rotationVector, data: [SensorUsage.quaternion], quantity: .none)
+    case SensorUsage.linearAccelerometer:
+      let x = SensorUsage.accelerationX
+      return Recipe(kind: .linearAcceleration, data: [x, x + 1, x + 2], quantity: .acceleration)
+    case SensorUsage.pedometer:
+      return Recipe(kind: .stepCounter, data: [SensorUsage.stepCount], quantity: .count)
+    case SensorUsage.hingeAngleSensor:
+      return Recipe(kind: .hinge, data: [SensorUsage.hingeAngle], quantity: .angle)
     default: return nil
     }
   }
@@ -367,7 +389,8 @@ public struct HIDSensorLayout: Sendable {
       report = field.reportID
       channels.append(
         ScaledSlot(
-          slot: ReportSlot(field, element: element), scale: factor * power(field.unitExponent)))
+          slot: ReportSlot(field, element: element), scale: factor.scale * power(field.unitExponent),
+          offset: factor.offset))
       return .success(())
     }
     for wanted in recipe.data {
@@ -429,7 +452,8 @@ public struct HIDSensorLayout: Sendable {
               && SensorUsage.dataRange.contains(usage.id & ~SensorUsage.modifierMask))
           guard named, let factor = recipe.quantity.factor(unit: field.unit) else { continue }
           return ScaledSlot(
-            slot: ReportSlot(field, element: element), scale: factor * power(field.unitExponent))
+            slot: ReportSlot(field, element: element),
+            scale: factor.scale * power(field.unitExponent), offset: factor.offset)
         }
       }
       return nil

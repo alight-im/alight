@@ -252,7 +252,7 @@ private func validSoCBootLayout(
   driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
   scratch: UnsafeMutableRawBufferPointer,
   digestScratch: inout BootBlake3Scratch,
-  allowedKernelOptions: UInt64,
+  allowedKernelOptions: () -> UInt64,
   flagBit: (UnsafeRawBufferPointer) -> UInt8?,
   archiveSignature: (UnsafeRawBufferPointer) -> Bool,
   measure: (_ bootSet: UnsafeRawBufferPointer, _ configuration: UnsafeRawBufferPointer) -> Bool,

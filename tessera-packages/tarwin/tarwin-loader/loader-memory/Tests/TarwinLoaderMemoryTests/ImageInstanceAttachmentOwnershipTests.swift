@@ -1,0 +1,238 @@
+import XCTest
+import TarwinLoaderMemory
+import TarwinLoader
+import TarwinMM
+
+private struct OwnershipMachine: ImageMemoryMachine {
+  mutating func readImagePage(
+    fileOffset: UInt64, into frame: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool { false }
+  mutating func revokeTranslations(
+    space: UnsafePointer<UserAddressSpace>, base: UInt64, size: UInt64)
+  {}
+  mutating func destroyCodeObject(_ object: MemoryObjectHandle) {}
+}
+
+/// The memory manager storage `ImageInstanceMapping` needs, in memory the
+/// test owns. No object is created: only the object space's page geometry is
+/// part of this test.
+private final class OwnershipMemoryWorld {
+  static let page = 16384
+  let objects: UnsafeMutablePointer<MemoryObjectSpace>
+  private var releases: [() -> Void] = []
+
+  init() throws {
+    let records = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: 1)
+    records.initialize(repeating: MemoryObjectRecord())
+    let entries = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(capacity: 1)
+    entries.initialize(repeating: MemoryObjectPage())
+    let slots = UnsafeMutableBufferPointer<MemoryPageSlot>.allocate(capacity: 1)
+    slots.initialize(repeating: MemoryPageSlot())
+    let index = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
+    index.initialize(to: MemoryObjectSpaceIndex())
+    let bytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Self.page, alignment: Self.page)
+    bytes.initializeMemory(as: UInt8.self, repeating: 0)
+    objects = UnsafeMutablePointer<MemoryObjectSpace>.allocate(capacity: 1)
+    guard
+      let made = MemoryObjectSpace(
+        objects: records, entries: entries, pages: slots, bytes: bytes, index: index,
+        pageCapacity: 1, pageSize: Self.page)
+    else { throw CancellationError() }
+    objects.initialize(to: made)
+    releases.append { [objects] in
+      objects.deinitialize(count: 1)
+      objects.deallocate()
+      records.deallocate()
+      entries.deallocate()
+      slots.deallocate()
+      index.deallocate()
+      bytes.deallocate()
+    }
+  }
+
+  deinit { for release in releases.reversed() { release() } }
+
+  func process() throws -> UnsafePointer<UserAddressSpace> {
+    let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 1)
+    mappings.initialize(repeating: MappingRecord())
+    let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 1)
+    reservations.initialize(repeating: ReservationRecord())
+    let index = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
+    index.initialize(to: UserAddressSpaceIndex())
+    let space = UnsafeMutablePointer<UserAddressSpace>.allocate(capacity: 1)
+    guard
+      let made = UserAddressSpace(
+        mappings: mappings, reservations: reservations, index: index,
+        architecture: .aarch64, userBits: 47)
+    else { throw CancellationError() }
+    space.initialize(to: made)
+    releases.append {
+      space.deinitialize(count: 1)
+      space.deallocate()
+      mappings.deallocate()
+      reservations.deallocate()
+      index.deallocate()
+    }
+    return UnsafePointer(space)
+  }
+}
+
+/// One signed image with one AArch64 code page. Only its executable segment
+/// is needed; the signature structure is what `NativeExecutableSegment`
+/// inspects and verifies.
+private func codeSegment() throws -> NativeExecutableSegment {
+  var file = [UInt8](repeating: 0, count: 0x9000)
+  func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
+    for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+  }
+  put(0x464c_457f, 0, 4)
+  file[4...6] = [2, 1, 1]
+  put(3, 16, 2)
+  put(UInt64(ElfMachine.aarch64), 18, 2)
+  put(1, 20, 4)
+  put(0x4000, 24, 8)
+  put(64, 32, 8)
+  put(64, 52, 2)
+  put(56, 54, 2)
+  put(2, 56, 2)
+  func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: UInt64,
+    _ address: UInt64, _ bytes: UInt64)
+  {
+    let at = 64 + index * 56
+    put(type, at, 4)
+    put(flags, at + 4, 4)
+    put(offset, at + 8, 8)
+    put(address, at + 16, 8)
+    put(bytes, at + 32, 8)
+    put(bytes, at + 40, 8)
+    put(type == 1 ? 0x4000 : 1, at + 48, 8)
+  }
+  program(0, 1, 5, 0x4000, 0x4000, 0x100)
+  let noteStart = 0x8000
+  var notePosition = noteStart
+  func note(_ type: UInt64, _ desc: [UInt8], _ patch: ((Int) -> Void)? = nil) {
+    let at = notePosition
+    put(8, at, 4)
+    put(UInt64(desc.count), at + 4, 4)
+    put(type, at + 8, 4)
+    file[at + 12..<at + 20] = Array("Tessera\0".utf8)[...]
+    file[at + 20..<at + 20 + desc.count] = desc[...]
+    patch?(at + 20)
+    notePosition += 20 + ((desc.count + 3) & ~3)
+  }
+  var buildIDAt = 0
+  note(1, [UInt8](repeating: 0, count: 32)) { buildIDAt = $0 }
+  let chain = Array(#"{"ed25519":["AQ==","Ag=="],"mldsa65":["Aw==","Ag=="]}"#.utf8)
+  var signature = [UInt8](repeating: 0, count: 8 + chain.count + 64 + 3309)
+  signature[0] = 0x54; signature[1] = 0x53; signature[2] = 0x47; signature[3] = 0x31
+  for i in 0..<4 { signature[4 + i] = UInt8(truncatingIfNeeded: chain.count >> (8 * i)) }
+  signature[8..<8 + chain.count] = chain[...]
+  note(2, signature)
+  note(3, Array("[]".utf8))
+  note(4, [26, 11, 1, 26, 11, 1, 26, 11, 1])
+  func field(_ name: String) -> [UInt8] { [UInt8(name.utf8.count), 0] + Array(name.utf8) }
+  let features =
+    "crc lse lse2 rdm rcpc rcpc2 jscvt fcma dotprod frintts flagm flagm2 sb ssbs bti pauth fp16"
+    .split(separator: " ").map(String.init).sorted()
+  note(5, field("aarch64.base") + [UInt8(features.count), 0] + features.flatMap(field) + [1, 1])
+  note(7, [0, 0])
+  program(1, 4, 4, UInt64(noteStart), 0, UInt64(notePosition - noteStart))
+  for i in 0x100..<0x180 { file[0x4000 + i] = UInt8(truncatingIfNeeded: i) }
+
+  let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
+  let root = try file.withUnsafeBytes { bytes in
+    let image = try XCTUnwrap(inspectELF(
+      bytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
+      finalized: false, requiresEntry: true))
+    var stack = [BlakeCv](repeating: zero, count: 54)
+    return try stack.withUnsafeMutableBufferPointer {
+      try XCTUnwrap(nativeSigningID(bytes, image: image, scratch: $0))
+    }
+  }
+  let words = [root.w0, root.w1, root.w2, root.w3, root.w4, root.w5, root.w6, root.w7]
+  for word in 0..<8 {
+    for byte in 0..<4 {
+      file[buildIDAt + word * 4 + byte] = UInt8(truncatingIfNeeded: words[word] >> (byte * 8))
+    }
+  }
+  return try file.withUnsafeBytes { fileBytes in
+    let image = try XCTUnwrap(
+      inspectELF(
+        fileBytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
+        finalized: false, requiresEntry: true))
+    var nodes = [BlakeCv](
+      repeating: zero, count: try XCTUnwrap(NativePageIndex.capacity(fileBytes: file.count)))
+    let index = try nodes.withUnsafeMutableBufferPointer {
+      try XCTUnwrap(NativePageIndex(file: fileBytes, image: image, storage: $0))
+    }
+    return try XCTUnwrap(
+      NativeExecutableSegment(file: fileBytes, image: image, programHeader: 64, index: index))
+  }
+}
+
+// An attachment index is reusable across instances whose tables are shared.
+// A mapping made for one cached instance must not accept another instance's
+// live attachment merely because the element index is valid in the shared
+// table.
+final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
+  func testAMappingRefusesAnAttachmentOwnedByAnotherCachedInstance() throws {
+    let segment = try codeSegment()
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let nodes = UnsafeMutableBufferPointer<ImageSharingCacheNode>.allocate(capacity: 2)
+    nodes.initialize(repeating: ImageSharingCacheNode())
+    let codes = UnsafeMutableBufferPointer<ImageCodeState>.allocate(capacity: 2)
+    codes.initialize(repeating: ImageCodeState())
+    let datas = UnsafeMutableBufferPointer<ImageDataState>.allocate(capacity: 2)
+    datas.initialize(repeating: ImageDataState())
+    let records = UnsafeMutableBufferPointer<ImageInstanceRecord>.allocate(capacity: 2)
+    records.initialize(repeating: ImageInstanceRecord())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 2)
+    attachments.initialize(repeating: ImageAttachment())
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    frame.initialize(repeating: 0)
+    defer {
+      frame.deallocate()
+      attachments.deallocate()
+      records.deallocate()
+      datas.deallocate()
+      codes.deallocate()
+      nodes.deallocate()
+    }
+    guard
+      let madeCache = ImageInstanceCache(
+        nodes: nodes, codes: codes, datas: datas, records: records, attachments: attachments)
+    else {
+      XCTFail("the cache fixture refused its storage")
+      return
+    }
+    var cache = madeCache
+    func hold(_ week: UInt8) throws -> ImageInstanceHold {
+      let train = try XCTUnwrap(LoaderTrainVersion(year: 26, month: 11, week: week))
+      guard case .held(let hold) = cache.acquire(segment, runningTrain: train) else {
+        XCTFail("the cache fixture refused an instance")
+        throw CancellationError()
+      }
+      return hold
+    }
+    let first = try hold(1)
+    let second = try hold(2)
+    let slot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: 0, state: first.storage.code,
+      attachments: first.storage.attachments, reserved: first.storage.reservedAttachment))
+
+    var mapping = try XCTUnwrap(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: first.storage.code,
+      attachments: first.storage.attachments, attachment: slot, frame: frame,
+      machine: OwnershipMachine()))
+    XCTAssertNil(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: second.storage.code,
+      attachments: first.storage.attachments, attachment: slot, frame: frame,
+      machine: OwnershipMachine()))
+
+    _ = mapping.detach()
+    _ = cache.release(first)
+    _ = cache.release(second)
+  }
+}

@@ -311,7 +311,7 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
     authenticationScratch: UnsafeMutableRawBufferPointer,
     digestScratch: inout BootBlake3Scratch,
-    allowedKernelOptions: UInt64,
+    allowedKernelOptions: () -> UInt64,
     flagBit: (UnsafeRawBufferPointer) -> UInt8?,
     archiveSignature: (
       _ archive: UnsafeRawBufferPointer, _ signature: UnsafeRawBufferPointer

@@ -33,7 +33,7 @@ public enum CPUStartupSecurityFeature: UInt8 {
 
 /// A small, non-allocating set of security features reported by one CPU's
 /// architecture entry code. This is software evidence, not a wire encoding.
-public struct CPUStartupSecurityFeatureSet: Equatable {
+public struct CPUStartupSecurityFeatureSet: Equatable, Sendable {
   public private(set) var rawValue: UInt32 = 0
 
   public init() {}
@@ -67,6 +67,21 @@ public struct CPUStartupSecurityFeatureSet: Equatable {
     }
     return features
   }
+
+  /// The required evidence this report does not carry.
+  public func missingFeatures(required: Self) -> Self {
+    var missing = Self()
+    missing.rawValue = required.rawValue & ~rawValue
+    return missing
+  }
+
+  /// Evidence outside the architecture's required report. Unknown or extra
+  /// evidence is not interchangeable with the mandatory evidence.
+  public func unexpectedFeatures(required: Self) -> Self {
+    var unexpected = Self()
+    unexpected.rawValue = rawValue & ~required.rawValue
+    return unexpected
+  }
 }
 
 /// A validated startup command for one non-boot CPU. Architecture code uses
@@ -88,6 +103,79 @@ private func cpuStartupExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<
   let start = UInt(bitPattern: base)
   guard UInt(bytes) <= UInt.max - start else { return nil }
   return start..<(start + UInt(bytes))
+}
+
+/// The exact reason a firmware processor inventory cannot drive secondary
+/// startup. Memory failures are validated locally before any firmware record
+/// is trusted; identity failures name the inventory entry that fails closed.
+public enum CPUStartupAdmissionFailure: Error, Equatable {
+  case unsupportedTransport
+  case emptyInventory
+  case inventoryExceedsTarwinLimit
+  case stateScratchTooSmall(required: Int, provided: Int)
+  case inventoryExceedsAddressSpace
+  case invalidInventoryMemory
+  case invalidStateMemory
+  case inventoryStateOverlap
+  case misalignedInventory
+  case malformedHardwareID(inventoryIndex: Int, hardwareID: UInt64)
+  case duplicateProcessorHardwareID(inventoryIndex: Int, hardwareID: UInt64)
+  case duplicateProcessorACPIUID(inventoryIndex: Int, acpiUID: UInt32)
+  case bootProcessorAbsent(hardwareID: UInt64)
+}
+
+/// The exact refusal of one startup state transition. The request token is
+/// checked before its state, and the one-shot state is checked before the
+/// feature evidence so a repeated or out-of-order report cannot be mistaken
+/// for bad security evidence.
+public enum CPUStartupTransitionFailure: Error, Equatable {
+  case unknownInventoryIndex(Int)
+  case processorIdentityMismatch(inventoryIndex: Int)
+  case startupNotIssued(inventoryIndex: Int)
+  case securityEvidenceMismatch(
+    missing: CPUStartupSecurityFeatureSet, unexpected: CPUStartupSecurityFeatureSet)
+  case securityEvidenceAlreadyPublished(inventoryIndex: Int)
+  case securityEvidenceNotReady(inventoryIndex: Int)
+  case kernelAlreadyEntered(inventoryIndex: Int)
+  case startupEvidenceCorrupted(inventoryIndex: Int)
+}
+
+/// Whether a published processor is the boot processor or a secondary.
+public enum CPUPublicationRole: UInt8, Sendable {
+  case boot
+  case secondary
+}
+
+/// One immutable processor identity published to the kernel after the CPU has
+/// entered through the security-first startup path. The inventory index is
+/// publication order as well as firmware order.
+public struct PublishedCPU: Equatable, Sendable {
+  public let inventoryIndex: Int
+  public let hardwareID: UInt64
+  public let acpiUID: UInt32?
+  public let role: CPUPublicationRole
+
+  public init(
+    inventoryIndex: Int, hardwareID: UInt64, acpiUID: UInt32?, role: CPUPublicationRole
+  ) {
+    self.inventoryIndex = inventoryIndex
+    self.hardwareID = hardwareID
+    self.acpiUID = acpiUID
+    self.role = role
+  }
+}
+
+/// The exact reason kernel CPU publication cannot occur. No publication entry
+/// is written until scratch, memory ownership and every secondary's terminal
+/// startup state have all been validated.
+public enum CPUPublicationFailure: Error, Equatable {
+  case scratchTooSmall(required: Int, provided: Int)
+  case invalidScratchMemory
+  case misalignedScratch
+  case scratchOverlapsInventory
+  case scratchOverlapsStartupState
+  case secondaryNotEntered(inventoryIndex: Int, hardwareID: UInt64)
+  case startupEvidenceCorrupted(inventoryIndex: Int)
 }
 
 /// Validated secondary-CPU startup order and security-first admission state.
@@ -113,50 +201,110 @@ public struct CPUStartupController {
   public var processorCount: Int { processors.count }
   public var issueComplete: Bool { scan == processors.count }
 
-  public init?(
+  private static func validateInventory(
     family: ProcessorFamily, transport: CPUStartupTransport,
     processors: UnsafeBufferPointer<FirmwareProcessor>,
     states: UnsafeMutableBufferPointer<UInt8>, bootHardwareID: UInt64
-  ) {
-    guard transport.supports(family), processors.count > 0,
-      processors.count <= FirmwareProcessor.maximumCount, states.count >= processors.count,
-      processors.count <= Int.max / MemoryLayout<FirmwareProcessor>.stride,
-      let processorMemory = cpuStartupExtent(
-        UnsafeRawPointer(processors.baseAddress),
-        processors.count * MemoryLayout<FirmwareProcessor>.stride),
-      let stateMemory = cpuStartupExtent(
-        UnsafeRawPointer(states.baseAddress),
-        states.count * MemoryLayout<UInt8>.stride),
-      !processorMemory.overlaps(stateMemory),
-      let processorBase = processors.baseAddress,
+  ) -> Result<Int, CPUStartupAdmissionFailure> {
+    guard transport.supports(family) else { return .failure(.unsupportedTransport) }
+    guard processors.count > 0 else { return .failure(.emptyInventory) }
+    guard processors.count <= Int.max / MemoryLayout<FirmwareProcessor>.stride else {
+      return .failure(.inventoryExceedsAddressSpace)
+    }
+    guard processors.count <= FirmwareProcessor.maximumCount else {
+      return .failure(.inventoryExceedsTarwinLimit)
+    }
+    guard states.count >= processors.count else {
+      return .failure(.stateScratchTooSmall(required: processors.count, provided: states.count))
+    }
+    guard let processorMemory = cpuStartupExtent(
+      UnsafeRawPointer(processors.baseAddress),
+      processors.count * MemoryLayout<FirmwareProcessor>.stride)
+    else { return .failure(.invalidInventoryMemory) }
+    guard let stateMemory = cpuStartupExtent(
+      UnsafeRawPointer(states.baseAddress),
+      states.count * MemoryLayout<UInt8>.stride)
+    else { return .failure(.invalidStateMemory) }
+    guard !processorMemory.overlaps(stateMemory) else {
+      return .failure(.inventoryStateOverlap)
+    }
+    guard let processorBase = processors.baseAddress,
       UInt(bitPattern: processorBase) % UInt(MemoryLayout<FirmwareProcessor>.alignment) == 0
-    else { return nil }
+    else { return .failure(.misalignedInventory) }
+
     var boot: Int?
     for i in processors.indices {
       let processor = processors[i]
+      let validHardwareID: Bool
       switch family {
-      case .arm64: guard processor.hardwareID & ~UInt64(0xff00_ffffff) == 0 else { return nil }
-      case .x64: guard processor.hardwareID < UInt32.max else { return nil }
-      case .rv64: guard processor.hardwareID != .max else { return nil }
+      case .arm64: validHardwareID = processor.hardwareID & ~UInt64(0xff00_ffffff) == 0
+      case .x64: validHardwareID = processor.hardwareID < UInt32.max
+      case .rv64: validHardwareID = processor.hardwareID != .max
       }
-      for j in 0..<i
-      where processors[j].hardwareID == processor.hardwareID
-        || (processor.acpiUID != nil && processor.acpiUID == processors[j].acpiUID)
-      {
-        return nil
+      guard validHardwareID else {
+        return .failure(
+          .malformedHardwareID(inventoryIndex: i, hardwareID: processor.hardwareID))
       }
-      if processor.hardwareID == bootHardwareID {
-        guard boot == nil else { return nil }
-        boot = i
+      for j in 0..<i {
+        if processors[j].hardwareID == processor.hardwareID {
+          return .failure(
+            .duplicateProcessorHardwareID(inventoryIndex: i, hardwareID: processor.hardwareID))
+        }
+        if let uid = processor.acpiUID, processors[j].acpiUID == uid {
+          return .failure(.duplicateProcessorACPIUID(inventoryIndex: i, acpiUID: uid))
+        }
       }
+      if processor.hardwareID == bootHardwareID { boot = i }
     }
-    guard let boot else { return nil }
+    guard let boot else { return .failure(.bootProcessorAbsent(hardwareID: bootHardwareID)) }
+    return .success(boot)
+  }
+
+  private init(
+    validatedFamily family: ProcessorFamily, transport: CPUStartupTransport,
+    processors: UnsafeBufferPointer<FirmwareProcessor>,
+    states: UnsafeMutableBufferPointer<UInt8>, bootIndex boot: Int
+  ) {
     for i in 0..<processors.count { states[i] = 0 }
     self.processors = processors
     self.states = states
     self.transport = transport
     requiredSecurityFeatures = .required(for: family)
     bootIndex = boot
+  }
+
+  public init?(
+    family: ProcessorFamily, transport: CPUStartupTransport,
+    processors: UnsafeBufferPointer<FirmwareProcessor>,
+    states: UnsafeMutableBufferPointer<UInt8>, bootHardwareID: UInt64
+  ) {
+    guard case .success(let boot) = Self.validateInventory(
+      family: family, transport: transport, processors: processors, states: states,
+      bootHardwareID: bootHardwareID)
+    else { return nil }
+    self.init(
+      validatedFamily: family, transport: transport, processors: processors, states: states,
+      bootIndex: boot)
+  }
+
+  /// Admission with exact public failure evidence. This is the checked form
+  /// boot composition uses; the optional initializer remains for callers that
+  /// already collapse every refusal into a terminal bad-boot path.
+  public static func admit(
+    family: ProcessorFamily, transport: CPUStartupTransport,
+    processors: UnsafeBufferPointer<FirmwareProcessor>,
+    states: UnsafeMutableBufferPointer<UInt8>, bootHardwareID: UInt64
+  ) -> Result<Self, CPUStartupAdmissionFailure> {
+    switch validateInventory(
+      family: family, transport: transport, processors: processors, states: states,
+      bootHardwareID: bootHardwareID)
+    {
+    case .success(let boot):
+      return .success(Self(
+        validatedFamily: family, transport: transport, processors: processors, states: states,
+        bootIndex: boot))
+    case .failure(let failure): return .failure(failure)
+    }
   }
 
   /// Issue the next secondary in immutable inventory order. Nil means no
@@ -177,32 +325,74 @@ public struct CPUStartupController {
     return nil
   }
 
+  private func transitionRequestFailure(
+    _ request: CPUStartupRequest
+  ) -> CPUStartupTransitionFailure? {
+    guard request.inventoryIndex >= 0, request.inventoryIndex < processors.count else {
+      return .unknownInventoryIndex(request.inventoryIndex)
+    }
+    guard processors[request.inventoryIndex].hardwareID == request.hardwareID,
+      processors[request.inventoryIndex].acpiUID == request.acpiUID
+    else { return .processorIdentityMismatch(inventoryIndex: request.inventoryIndex) }
+    return nil
+  }
+
+  /// Publish that the started CPU has already enabled its required security
+  /// features, preserving the exact refusal when publication cannot occur.
+  public mutating func admitSecurityFeatures(
+    _ request: CPUStartupRequest, features: CPUStartupSecurityFeatureSet
+  ) -> Result<Void, CPUStartupTransitionFailure> {
+    if let failure = transitionRequestFailure(request) { return .failure(failure) }
+    let index = request.inventoryIndex
+    switch states[index] {
+    case 0: return .failure(.startupNotIssued(inventoryIndex: index))
+    case 1: break
+    case 2: return .failure(.securityEvidenceAlreadyPublished(inventoryIndex: index))
+    case 3: return .failure(.kernelAlreadyEntered(inventoryIndex: index))
+    default: return .failure(.startupEvidenceCorrupted(inventoryIndex: index))
+    }
+    let missing = features.missingFeatures(required: requiredSecurityFeatures)
+    let unexpected = features.unexpectedFeatures(required: requiredSecurityFeatures)
+    guard missing.rawValue == 0, unexpected.rawValue == 0 else {
+      return .failure(.securityEvidenceMismatch(missing: missing, unexpected: unexpected))
+    }
+    states[index] = 2
+    return .success(())
+  }
+
   /// Publish that the started CPU has already enabled its required security
   /// features. Incomplete or incorrect evidence leaves the CPU outside the
   /// kernel; valid evidence is consumed by this one-shot transition.
   public mutating func securityFeaturesReady(
     _ request: CPUStartupRequest, features: CPUStartupSecurityFeatureSet
   ) -> Bool {
-    guard request.inventoryIndex >= 0, request.inventoryIndex < processors.count,
-      processors[request.inventoryIndex].hardwareID == request.hardwareID,
-      processors[request.inventoryIndex].acpiUID == request.acpiUID,
-      features == requiredSecurityFeatures,
-      states[request.inventoryIndex] == 1
-    else { return false }
-    states[request.inventoryIndex] = 2
-    return true
+    if case .success = admitSecurityFeatures(request, features: features) { return true }
+    return false
+  }
+
+  /// Admit the CPU to ordinary kernel code only after its security-ready
+  /// transition, preserving the exact refusal when ordering is violated.
+  public mutating func admitKernelEntry(
+    _ request: CPUStartupRequest
+  ) -> Result<Void, CPUStartupTransitionFailure> {
+    if let failure = transitionRequestFailure(request) { return .failure(failure) }
+    let index = request.inventoryIndex
+    switch states[index] {
+    case 0: return .failure(.startupNotIssued(inventoryIndex: index))
+    case 1: return .failure(.securityEvidenceNotReady(inventoryIndex: index))
+    case 2:
+      states[index] = 3
+      return .success(())
+    case 3: return .failure(.kernelAlreadyEntered(inventoryIndex: index))
+    default: return .failure(.startupEvidenceCorrupted(inventoryIndex: index))
+    }
   }
 
   /// Admit the CPU to ordinary kernel code only after its security-ready
   /// transition. This does not represent scheduler admission.
   public mutating func enterKernel(_ request: CPUStartupRequest) -> Bool {
-    guard request.inventoryIndex >= 0, request.inventoryIndex < processors.count,
-      processors[request.inventoryIndex].hardwareID == request.hardwareID,
-      processors[request.inventoryIndex].acpiUID == request.acpiUID,
-      states[request.inventoryIndex] == 2
-    else { return false }
-    states[request.inventoryIndex] = 3
-    return true
+    if case .success = admitKernelEntry(request) { return true }
+    return false
   }
 
   /// True only when every firmware-enabled secondary has entered the kernel.
@@ -210,5 +400,67 @@ public struct CPUStartupController {
   public func allSecondaryKernelsEntered() -> Bool {
     for i in processors.indices where i != bootIndex && states[i] != 3 { return false }
     return true
+  }
+
+  /// Publish the complete CPU population in immutable firmware order for
+  /// scheduler admission. Publication is all-or-nothing: it writes nothing
+  /// unless caller-owned output is disjoint, large enough and every secondary
+  /// has already completed security-first kernel entry. The boot processor is
+  /// published as `.boot`; architectural entry code is responsible for having
+  /// enabled its mandatory features before the first kernel call.
+  public func publishKernelEnteredCPUs(
+    into publication: UnsafeMutableBufferPointer<PublishedCPU>
+  ) -> Result<Int, CPUPublicationFailure> {
+    guard publication.count >= processors.count else {
+      return .failure(.scratchTooSmall(required: processors.count, provided: publication.count))
+    }
+    guard let publicationBase = publication.baseAddress else {
+      return .failure(.invalidScratchMemory)
+    }
+    guard UInt(bitPattern: publicationBase) % UInt(MemoryLayout<PublishedCPU>.alignment) == 0
+    else { return .failure(.misalignedScratch) }
+    guard let publicationMemory = cpuStartupExtent(
+      UnsafeRawPointer(publicationBase),
+      processors.count * MemoryLayout<PublishedCPU>.stride)
+    else { return .failure(.invalidScratchMemory) }
+    guard let processorMemory = cpuStartupExtent(
+      UnsafeRawPointer(processors.baseAddress),
+      processors.count * MemoryLayout<FirmwareProcessor>.stride),
+      let stateMemory = cpuStartupExtent(
+        UnsafeRawPointer(states.baseAddress), processors.count * MemoryLayout<UInt8>.stride)
+    else { return .failure(.startupEvidenceCorrupted(inventoryIndex: 0)) }
+    guard !publicationMemory.overlaps(processorMemory) else {
+      return .failure(.scratchOverlapsInventory)
+    }
+    guard !publicationMemory.overlaps(stateMemory) else {
+      return .failure(.scratchOverlapsStartupState)
+    }
+
+    for i in processors.indices where i != bootIndex {
+      // A state can leave zero only after the one-shot issuer has passed this
+      // inventory entry. Preloaded or otherwise unissued nonzero evidence is
+      // corruption, never proof that the CPU started.
+      if scan <= i {
+        if states[i] == 0 {
+          return .failure(
+            .secondaryNotEntered(inventoryIndex: i, hardwareID: processors[i].hardwareID))
+        }
+        return .failure(.startupEvidenceCorrupted(inventoryIndex: i))
+      }
+      switch states[i] {
+      case 0, 1, 2:
+        return .failure(
+          .secondaryNotEntered(inventoryIndex: i, hardwareID: processors[i].hardwareID))
+      case 3: break
+      default: return .failure(.startupEvidenceCorrupted(inventoryIndex: i))
+      }
+    }
+    for i in processors.indices {
+      let processor = processors[i]
+      publication[i] = PublishedCPU(
+        inventoryIndex: i, hardwareID: processor.hardwareID, acpiUID: processor.acpiUID,
+        role: i == bootIndex ? .boot : .secondary)
+    }
+    return .success(processors.count)
   }
 }

@@ -39,6 +39,45 @@ import Testing
   }
 }
 
+@Test func logAndTraceTextIsUTF8BeforeEntry() throws {
+  try onEveryISA { tessera, seen in
+    let malformed: [UInt8] = [0xED, 0xA0, 0x80]
+    try malformed.withUnsafeBytes { bad in
+      refused { try tessera.logWrite(.info, subsystem: bad, category: bad, message: bad) }
+      #expect(!tessera.traceEnabled(category: bad))
+      refused { try tessera.traceBegin(category: bad, name: bad) }
+      refused { try tessera.traceInstant(category: bad, name: bad) }
+      refused { try tessera.traceCounter(category: bad, name: bad, value: 1) }
+      refused { try tessera.traceFlow(category: bad, name: bad, flowId: 1, phase: .start) }
+      refused { try tessera.traceEnd(category: bad) }
+    }
+    let truncated: [UInt8] = [0xC3]
+    refused {
+      try truncated.withUnsafeBytes {
+        try tessera.logWrite(
+          .info, subsystem: UnsafeRawBufferPointer(start: nil, count: 0),
+          category: UnsafeRawBufferPointer(start: nil, count: 0), message: $0)
+      }
+    }
+    #expect(seen.log.isEmpty && seen.trace.isEmpty)
+    #expect(tessera.gate.entries == 0)
+  }
+}
+
+@Test func anOverlongLogMessageIsCutAtAScalarBoundary() throws {
+  try onEveryISA { tessera, seen in
+    var long = [UInt8](repeating: UInt8(ascii: "x"), count: 4_095)
+    long += [0xC3, 0xA9, UInt8(ascii: "z")]
+    try long.withUnsafeBytes { message in
+      try tessera.logWrite(
+        .info, subsystem: UnsafeRawBufferPointer(start: nil, count: 0),
+        category: UnsafeRawBufferPointer(start: nil, count: 0), message: message)
+    }
+    #expect(seen.log.count == 1)
+    #expect(seen.log[0].message == String(repeating: "x", count: 4_095))
+  }
+}
+
 @Test func traceEventsCarryTheirNamesAndValues() throws {
   try onEveryISA { tessera, seen in
     seen.enabledCategories = ["render"]
@@ -101,6 +140,15 @@ import Testing
     let long = [UInt8](repeating: 1, count: 500)
     refused {
       try long.withUnsafeBytes {
+        try tessera.wakeLockAcquire(
+          kind: .cpu, reason: $0, timeout: 0, port: Handle(raw: 9), key: 4)
+      }
+    }
+    #expect(seen.wakeLocks.count == 1)
+
+    let malformed: [UInt8] = [0xED, 0xA0, 0x80]
+    refused {
+      try malformed.withUnsafeBytes {
         try tessera.wakeLockAcquire(
           kind: .cpu, reason: $0, timeout: 0, port: Handle(raw: 9), key: 4)
       }
@@ -178,6 +226,16 @@ import Testing
       [8, 24].map { raw.loadUnaligned(fromByteOffset: $0, as: UInt64.self) }
     }
     #expect(handles == [0x71, 0x72])
+
+    // A process name is a UTF-8 string: malformed bytes never enter the kernel.
+    let malformed: [UInt8] = [0xED, 0xA0, 0x80]
+    refused {
+      try malformed.withUnsafeBytes {
+        try tessera.processLaunch(
+          executable: Handle(raw: 0x21), name: $0, port: Handle(raw: 0x9), key: 1)
+      }
+    }
+    #expect(seen.launches.count == 1)
 
     // The System channel is the Launcher's to mint: refused before entry.
     let forged = [StartupEntry(tag: .system, rights: 0, handle: Handle(raw: 0x73))]

@@ -299,9 +299,17 @@ private func reference(
         })
     }
     #expect(ring.dropped == 0)
-    // A category is one to sixty-four bytes.
+    // A category is one to sixty-four bytes of UTF-8, and an event name is
+    // UTF-8 too. Opaque argument bytes are not text and stay unrestricted.
     #expect(withCategory("", { _ in true }) == nil)
     #expect(withCategory(String(repeating: "c", count: 65), { _ in true }) == nil)
+    #expect(withCategory(String(repeating: "c", count: 64), { _ in true }) != nil)
+    let malformed: [UInt8] = [0xED, 0xA0, 0x80]
+    #expect(bytes(malformed, { TraceCategory($0) != nil }) == false)
+    inCategory("c", { category in
+        #expect(bytes(malformed, { ring.begin(category, name: $0) }) == .invalid)
+        #expect(bytes(malformed, { ring.counter(category, name: $0, value: 1) }) == .invalid)
+      })
   }
 
   @Test func aRingOrBitmapTheTraceServiceWouldNotMakeIsNotWritten() {

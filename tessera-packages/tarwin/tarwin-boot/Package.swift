@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinBoot",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinBoot", targets: ["TarwinBoot"])],
   dependencies: [.package(path: "../kcore")],
   targets: [

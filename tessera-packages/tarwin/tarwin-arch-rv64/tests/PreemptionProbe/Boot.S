@@ -15,6 +15,7 @@
 .equ PROBE_OFFSET, 0xffff800000000000
 .equ MEMORY_BASE, 0x80000000
 .equ USER_BASE, 0x100000000          /* user addresses start at 4 GiB */
+.equ USER_MAP_BYTES, 16777216        /* first 16 MiB; the rest is unmapped */
 .equ STACK_BYTES, 32768
 .equ SHADOW_BYTES, 4096
 .equ CONTEXT_SLOT, 1024
@@ -40,7 +41,27 @@ _start:
     sd t2, 0(t3)
     li t2, ((MEMORY_BASE >> 12) << 10) | 0xcf     /* V R W X A D */
     sd t2, (MEMORY_BASE >> 30) * 8(t1)
-    li t2, ((MEMORY_BASE >> 12) << 10) | 0xdf     /* and U */
+    /* The user alias is not one whole gigabyte leaf: eight 2 MiB leaves
+       cover the image, and every entry after them stays invalid. That makes
+       a user-copy fault at the end of the alias a page fault, rather than a
+       physical-memory access fault beyond QEMU's smaller RAM. */
+    lla t4, boot_user_pages
+    li t5, USER_MAP_BYTES >> 21
+    li t6, 0
+1:  li t2, MEMORY_BASE
+    slli t3, t6, 21
+    add t2, t2, t3
+    srli t2, t2, 12
+    slli t2, t2, 10
+    ori t2, t2, 0xdf                      /* V R W X A D U */
+    slli t3, t6, 3
+    add t3, t4, t3
+    sd t2, 0(t3)
+    addi t6, t6, 1
+    blt t6, t5, 1b
+    srli t2, t4, 12
+    slli t2, t2, 10
+    ori t2, t2, 1                         /* user gigabyte's 2 MiB table */
     sd t2, (USER_BASE >> 30) * 8(t1)
     srli t0, t0, 12
     li t2, 9 << 60
@@ -170,6 +191,8 @@ address_of probe_percpu_address, probe_percpu
 address_of probe_exception_stack_top, probe_exception_stack_top_label
 address_of probe_exception_shadow_top, probe_exception_shadow_top_label
 address_of probe_words_address, probe_words
+address_of probe_copy_fault_words_address, probe_copy_fault_words
+address_of probe_copy_buffers_address, probe_copy_buffers
 address_of probe_worker_address, probe_worker
 address_of probe_user_thread_address, probe_user_thread
 
@@ -186,6 +209,13 @@ address_of probe_user_thread_address, probe_user_thread
 user_address_of probe_user_code_address, probe_user_code
 user_address_of probe_user_stack_top, probe_user_stack_top_label
 user_address_of probe_user_words_address, probe_words
+user_address_of probe_user_copy_buffers_address, probe_copy_buffers
+
+/* uint64_t probe_user_mapped_bytes(void): bytes mapped at USER_BASE. */
+.globl probe_user_mapped_bytes
+probe_user_mapped_bytes:
+    li a0, USER_MAP_BYTES
+    ret
 
 /* uint64_t probe_thread_stack_top(index) */
 .globl probe_thread_stack_top
@@ -350,3 +380,8 @@ probe_contexts: .zero 4 * CONTEXT_SLOT
 .balign 64
 probe_percpu: .zero 128
 probe_words: .zero 64
+.balign 8
+probe_copy_fault_words: .zero 112
+probe_copy_buffers: .zero 128
+.balign 4096
+boot_user_pages: .zero 4096

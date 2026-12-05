@@ -39,7 +39,7 @@ func admitInventory(
             securityFloor: securityFloor,
             driverNames: drivers,
             scratch: scratchBytes,
-            allowedKernelOptions: 0,
+            allowedKernelOptions: { 0 },
             flagBit: inventoryFlagBit,
             archiveSignature: { source in
               signatureValid && source.byteCount() == archive.byteCount()

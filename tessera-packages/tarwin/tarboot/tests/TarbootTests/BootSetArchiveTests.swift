@@ -29,7 +29,7 @@ private func admit(_ bytes: [UInt8]) -> BootSetAuthentication {
       return scratch.withUnsafeMutableBytes { scratchBytes in
         authenticateBootSet(
           archive: archive, driverNames: drivers, scratch: scratchBytes,
-          allowedKernelOptions: 0, flagBit: { _ in nil }, archiveSignature: { _ in true },
+          allowedKernelOptions: { 0 }, flagBit: { _ in nil }, archiveSignature: { _ in true },
           memberDigest: { source, offset, size, expected in
             bootMemberDigestMatches(
               source, offset: offset, length: size, expected: expected, scratch: &digestScratch)

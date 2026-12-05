@@ -46,7 +46,7 @@ public enum ProtectedBootSetAdmission {
   securityFloor: UInt64?,
   driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
   scratch: UnsafeMutableRawBufferPointer,
-  allowedKernelOptions: UInt64,
+  allowedKernelOptions: () -> UInt64,
   flagBit: (UnsafeRawBufferPointer) -> UInt8?,
   archiveSignature: (Archive) -> Bool,
   memberDigest: (Archive, UInt64, UInt64, UnsafeRawBufferPointer) -> Bool

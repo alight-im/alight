@@ -81,6 +81,8 @@ public struct LaunchRequest {
     else { throw TesseraError(.invalidArgument) }
     let nameCount = Wire.u64(bytes, 40)
     guard nameCount <= 64 else { throw TesseraError(.invalidArgument) }
+    let nameBytes = UnsafeRawBufferPointer(rebasing: bytes[48..<(48 + Int(nameCount))])
+    guard wireValidUTF8(nameBytes) else { throw TesseraError(.invalidArgument) }
     id = Wire.u64(bytes, 0)
     parentProcess = Wire.u64(bytes, 8)
     parentJob = Wire.u64(bytes, 16)

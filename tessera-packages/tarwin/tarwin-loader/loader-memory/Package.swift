@@ -5,8 +5,9 @@ import PackageDescription
 // sections 7.2 step 3, 7.4, 13.3 and 25.3): the conformer of
 // `ImageInstanceMemory` over `TarwinMM`'s address spaces and memory objects.
 // A package of its own because the loader core and `TarwinLoaderKernel` do
-// not depend on the memory manager. Its tests run on the hosted machine, in
-// `../hosted/TarwinLoaderProtected`.
+// not depend on the memory manager. Its memory-manager integration tests run
+// on the hosted machine, in `../hosted/TarwinLoaderProtected`; package-local
+// tests cover ownership invariants directly.
 let package = Package(
   name: "TarwinLoaderMemory",
   platforms: [.macOS(.v15)],
@@ -28,6 +29,13 @@ let package = Package(
         .product(name: "TarwinLoaderLinking", package: "TarwinLoaderLinking"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinSecurityKernel", package: "TarwinSecurityKernel"),
+        .product(name: "TarwinMM", package: "TarwinMM"),
+      ]),
+    .testTarget(
+      name: "TarwinLoaderMemoryTests",
+      dependencies: [
+        "TarwinLoaderMemory",
+        .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "TarwinMM", package: "TarwinMM"),
       ])
   ],

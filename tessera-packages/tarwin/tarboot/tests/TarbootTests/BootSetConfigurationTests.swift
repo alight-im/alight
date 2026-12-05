@@ -76,7 +76,7 @@ private func authenticate(
     authenticateBootSetConfiguration(
       archive: archive,
       scratch: buffer,
-      allowedKernelOptions: 4,
+      allowedKernelOptions: { 4 },
       flagBit: flagBit,
       archiveSignature: { source in
         events.append("archive-signature")

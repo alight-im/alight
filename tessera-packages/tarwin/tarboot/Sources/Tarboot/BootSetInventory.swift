@@ -233,7 +233,7 @@ private func validMember(_ member: BootMember) -> BootMember {
   archive: S,
   driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
   scratch: UnsafeMutableRawBufferPointer,
-  allowedKernelOptions: UInt64,
+  allowedKernelOptions: () -> UInt64,
   flagBit: (UnsafeRawBufferPointer) -> UInt8?,
   archiveSignature: (S) -> Bool,
   memberDigest: (S, UInt64, UInt64, UnsafeRawBufferPointer) -> Bool
@@ -346,7 +346,7 @@ private func validMember(_ member: BootMember) -> BootMember {
   }
   let configurationBytes = UnsafeRawBufferPointer(rebasing: scratch[..<configurationLength])
   guard let configuration = parseBootConfiguration(
-    configurationBytes, allowedKernelOptions: allowedKernelOptions, flagBit: flagBit)
+    configurationBytes, allowedKernelOptions: allowedKernelOptions(), flagBit: flagBit)
   else { return .refused(.malformed(.configuration)) }
 
   var validDrivers = InlineArray<16, BootMember>(repeating: emptyMember())
@@ -383,7 +383,7 @@ private func validMember(_ member: BootMember) -> BootMember {
   driverNames: UnsafeBufferPointer<UnsafeRawBufferPointer>,
   scratch: UnsafeMutableRawBufferPointer,
   digestScratch: inout BootBlake3Scratch,
-  allowedKernelOptions: UInt64,
+  allowedKernelOptions: () -> UInt64,
   flagBit: (UnsafeRawBufferPointer) -> UInt8?,
   archiveSignature: (S) -> Bool
 ) -> BootSetAuthentication {

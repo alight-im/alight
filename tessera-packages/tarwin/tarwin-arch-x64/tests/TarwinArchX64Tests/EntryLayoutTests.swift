@@ -107,6 +107,48 @@ import Testing
   #expect(!rejectedResults)
 }
 
+@Test func trapFramePreservesDeliveredFREDEventEvidence() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0)
+  guard let event = X64FREDEventInfo(
+    selector: UInt16(X64SegmentLayout.userData), stiState: false, softwareEvent: true,
+    vector: 1, type: .other, inEnclave: false, longMode: true, nested: false,
+    instructionLength: 2),
+    let cs = X64FREDCS(selector: UInt16(X64SegmentLayout.userCode), stackLevel: 0, waitingForEvent: true)
+  else {
+    Issue.record("architectural FRED words rejected")
+    return
+  }
+  storage.baseAddress!.storeBytes(of: UInt64(1), toByteOffset: X64TrapLayout.fred, as: UInt64.self)
+  storage.baseAddress!.storeBytes(of: event.rawValue, toByteOffset: X64TrapLayout.fredEventInfo, as: UInt64.self)
+  storage.baseAddress!.storeBytes(of: UInt64(0xfeed_cafe), toByteOffset: X64TrapLayout.fredEventData, as: UInt64.self)
+  storage.baseAddress!.storeBytes(of: cs.rawValue, toByteOffset: X64TrapLayout.fredCS, as: UInt64.self)
+  guard let frame = X64TrapFrame(bytes: storage) else {
+    Issue.record("frame init")
+    return
+  }
+  let usesFRED = frame.usesFRED
+  let decodedEvent = frame.fredEventInfo
+  let decodedData = frame.fredEventData
+  let decodedCS = frame.fredCS
+  #expect(usesFRED)
+  #expect(decodedEvent == event)
+  #expect(decodedData == 0xfeed_cafe)
+  #expect(decodedCS == cs)
+
+  storage.baseAddress!.storeBytes(of: UInt64(0), toByteOffset: X64TrapLayout.fred, as: UInt64.self)
+  let legacyUsesFRED = frame.usesFRED
+  let legacyEvent = frame.fredEventInfo
+  let legacyData = frame.fredEventData
+  let legacyCS = frame.fredCS
+  #expect(!legacyUsesFRED)
+  #expect(legacyEvent == nil)
+  #expect(legacyData == nil)
+  #expect(legacyCS == nil)
+}
+
 @Test func interruptDescriptorsEncodeOffsetsAndValidateTheGate() {
   let offset: UInt64 = 0xffff_8000_0000_1180
   guard let gate = X64InterruptDescriptor(offset: offset, ist: 2) else {

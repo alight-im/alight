@@ -36,6 +36,10 @@ public protocol ImageMemoryMachine {
 /// image's reservation starts in it.
 public struct ImageAttachment {
   var space: UnsafePointer<UserAddressSpace>?
+  /// The instance state this attachment belongs to. A shared attachment table
+  /// makes the element index ambiguous without it: one instance's attachment
+  /// must never become a mapping of another instance after reuse.
+  var owner: UnsafeMutablePointer<ImageCodeState>?
   var base: UInt64 = 0
   var codeMapped = false
   var next = -1
@@ -113,6 +117,7 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
   ) {
     guard attachment >= 0, attachment < attachments.count,
       let space = attachments[attachment].space,
+      attachments[attachment].owner == state,
       code.pageSize == space.pointee.pageSize, Int(code.pageSize) == objects.pointee.pageSize,
       frame.count == Int(code.pageSize), code.rva % code.pageSize == 0,
       code.fileBytes != 0, code.fileBytes <= UInt64.max - (code.pageSize - 1)
@@ -327,6 +332,7 @@ public enum ImageInstanceAttachments {
       state.pointee.freeHead = attachments[slot].next
     }
     attachments[slot].space = space
+    attachments[slot].owner = state
     attachments[slot].base = base
     attachments[slot].codeMapped = false
     attachments[slot].previous = -1

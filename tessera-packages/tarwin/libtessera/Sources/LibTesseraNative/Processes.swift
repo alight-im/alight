@@ -163,6 +163,7 @@ extension LibTessera {
     port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard name.count <= 64 else { throw TesseraError(.nameTooLong) }
+    guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
     guard initialHandles.count <= LaunchOptions.maximumInitialHandles else {
       throw TesseraError(.outOfRange)
     }
