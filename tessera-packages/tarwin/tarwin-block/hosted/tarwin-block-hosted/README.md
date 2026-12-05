@@ -27,13 +27,17 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   flush, discard, zero, atomic) against the image. tarwind passes the request, its
   private vector snapshot and a `map` that returns pinned host memory for
   each granted range, including the vector list; the driver validates shape,
-  directions and pairwise-disjoint vectors before DMA-copying. Vector
-  boundaries may split image blocks: block-aligned requests use direct I/O,
-  while split requests preserve the vector list's byte order through one-block
-  staging. Atomic writes gather their vectors in logical order into one
-  contiguous unit and complete through the device's journal, durable before
-  the completion is published. `serveRecord` is the wire boundary: it decodes
-  one A.4 record,
+  directions and pairwise-disjoint vectors before DMA-copying. A driver bound
+  to a `HostedBlockDma` moves client memory through that device-DMA unit,
+  in the hosted composition the hosted IOMMU, rather than dereferencing the
+  validation evidence, so exact device-read/device-write authority and
+  invalidation behaviour decide whether memory is reached. Vector
+  boundaries may split image blocks: block-aligned requests use direct I/O
+  or bounded whole-block DMA staging, while split requests preserve the
+  vector list's byte order through one-block staging. Atomic writes gather
+  their vectors in logical order into one contiguous unit and complete
+  through the device's journal, durable before the completion is published.
+  `serveRecord` is the wire boundary: it decodes
   snapshots and validates the vector elements (reserved words included) once,
   and only then touches data. A malformed record has no trusted identity and
   returns no completion. A refused range fails the request. Flushing
@@ -71,7 +75,12 @@ records of each ring carry their own queue field, that a completion offered
 to the wrong queue's `finish` is refused with the operation kept in flight,
 and that a driver restart replays each in-flight operation on the queue its
 command names under the new epoch — never migrated across ring pairs — with
-stale-epoch completions of either queue refused.
+stale-epoch completions of either queue refused. `HostedIommuLoopbackTests`
+puts the hosted IOMMU beneath that same scheduler/wire/service composition:
+write sources are device-read pages, read destinations are device-write
+pages, a read offered a read-only destination completes unsupported with the
+unit's permission fault and unchanged client memory, and split-vector and
+atomic writes gather through the unit in exact byte order.
 
 The package lives one level down (`hosted/tarwin-block-hosted/`) so its
 SwiftPM identity does not clash with the other `hosted/` packages.

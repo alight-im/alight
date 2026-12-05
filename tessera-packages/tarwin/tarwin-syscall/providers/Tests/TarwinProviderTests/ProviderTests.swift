@@ -1070,6 +1070,48 @@ final class ProviderTests: XCTestCase {
     XCTAssertTrue(calls.context.records[1].3.isEmpty)
     XCTAssertEqual(calls.context.records[2].1.count, 64)
     XCTAssertEqual(calls.context.records[2].3.count, 4096)
+
+    // x64 has six argument registers, so Log.write's last two words arrive
+    // in the Appendix A.3 block named by the last register. The dispatcher's
+    // copy reaches the same fault-recoverable user memory as the record.
+    let tailAt = UInt64(0x1400)
+    for (index, word) in [UInt64(0x1200), UInt64(5)].enumerated() {
+      for byte in 0..<8 {
+        calls.context.memory[0x400 + index * 8 + byte] =
+          UInt8(truncatingIfNeeded: word >> (byte * 8))
+      }
+    }
+    let registers = CallRegisters(3, 0x1000, 3, 0x1100, 2, tailAt)
+    var scratch = [UInt64](repeating: 0, count: 7)
+    let dispatched = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .x64, savedPC: 0x1002, libraryCode: 0x1000..<0x2000,
+        userRange: calls.context.userRange, number: TarwinCall.logWrite,
+        registers: registers, scratch: storage, provider: &calls)
+    }
+    guard case .returned(let tailResult) = dispatched else {
+      return XCTFail("the x64 log write returns")
+    }
+    XCTAssertEqual(tailResult.status, 0)
+    XCTAssertEqual(calls.context.records.count, 4)
+    XCTAssertEqual(calls.context.records[3].3, [67, 67, 67, 67, 67])
+
+    // A fault inside the argument block refuses the call before invocation:
+    // no partial tail reaches the record path.
+    calls.context.faultAt = tailAt + 1
+    let faulted = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .x64, savedPC: 0x1002, libraryCode: 0x1000..<0x2000,
+        userRange: calls.context.userRange, number: TarwinCall.logWrite,
+        registers: registers, scratch: storage, provider: &calls)
+    }
+    guard case .returned(let faultResult) = faulted else {
+      return XCTFail("the faulting x64 log write returns")
+    }
+    XCTAssertEqual(faultResult.code, 1)
+    XCTAssertEqual(calls.context.records.count, 4)
+    calls.context.faultAt = nil
+
     // Unknown numbers are Unsupported.
     XCTAssertEqual(
       [UInt64(0)].withUnsafeBufferPointer {

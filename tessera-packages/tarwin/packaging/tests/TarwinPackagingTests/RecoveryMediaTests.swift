@@ -2,6 +2,7 @@ import Foundation
 import TarbootSet
 import TarwinBoot
 import TarwinFAT
+import TarwinImage
 import TarwinUpdate
 import TarwinUpdateAuthority
 import XCTest
@@ -240,6 +241,10 @@ final class RecoveryMediaTests: XCTestCase {
     }
   }
 
+  // The recorded pair is a complete aarch64 recovery boot set whose kernel,
+  // early executables, LibTessera and boot driver are hybrid-signed native
+  // images. Its QEMU-only development root is enrolled by the test options;
+  // no private key material is part of the fixture.
   private func signedRecoveryFixture() throws -> (
     archive: [UInt8], signature: [UInt8], root: [UInt8]
   ) {
@@ -272,6 +277,25 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(report.systemRoot, sha256(Array("recovery-system".utf8)))
     XCTAssertEqual(report.kernelOptions, 0)
     XCTAssertFalse(report.debugImage)
+    XCTAssertEqual(report.kernelArchitecture, .aarch64)
+  }
+
+  func testRecoveryKernelArchitectureMustMatchTheTrain() throws {
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    let root = sha256([1])
+    let kernel = sha256([2])
+    let publication = TrainPublicationReport(
+      train: train, systemRoot: root, securityVersion: 7, kernelDigest: kernel,
+      wholeImageBytes: 1, deltaBases: [], kernelArchitecture: .aarch64)
+    let matching = RecoveryBootSetReport(
+      securityVersion: 7, systemRoot: root, kernelDigest: kernel,
+      kernelOptions: 0, debugImage: false, kernelArchitecture: .aarch64)
+    try requireMatchingRecoveryArchitecture(train: publication, bootSet: matching)
+    let mismatched = RecoveryBootSetReport(
+      securityVersion: 7, systemRoot: root, kernelDigest: kernel,
+      kernelOptions: 0, debugImage: false, kernelArchitecture: .x64)
+    XCTAssertThrowsError(
+      try requireMatchingRecoveryArchitecture(train: publication, bootSet: mismatched))
   }
 
   func testProductionAuthenticationRejectsTamperingAndTheSecurityFloor() throws {

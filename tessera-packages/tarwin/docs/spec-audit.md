@@ -1,4 +1,155 @@
 # Tarwin specification audit
+Round 135, first increment, at 16986: fold the Tarwin-affecting landed
+changes of 16951 to 16986. They are 16952 (loader page-in now proves the
+ownership of its three memory extents before population: the pinned page
+frame, witness scratch and immutable page-index nodes must be pairwise
+disjoint, only the exact pinned frame verification filled may be published
+as a code-object page, and rollback clears no same-sized foreign frame;
+section 7), 16953 (cancelling a sleeping or directly waiting thread's
+one-shot timer now settles and reprograms the tickless comparator on the
+processor whose queue owned the timer: local cancellation settles in place,
+remote cancellation sends a reschedule only when the queue really removed
+the timer, thread removal uses the same path, and exactly one interrupt
+reaches the owner rather than a stale or missing reprogramming; sections
+12 and 17), 16954 (lifecycle registration memory became process memory,
+recorded centrally as TA-008: one occupied registration charges its fixed
+record plus footprint-report and teardown-completion index nodes together
+with the initial image footprint before lifecycle or pressure admission,
+job ceilings and jetsam victim selection see the same total, failure rolls
+the charge back exactly, and ordinary process-footprint detach reverses it
+without requiring teardown to mutate a dead member; sections 11 and 13),
+16955 (GPIO interrupt conversion now carries the controller node already
+resolved through the interrupt map into specifier decoding instead of
+resolving its phandle a second time, keeping the resulting scoped line
+bound to the controller evidence that was actually admitted; section 19),
+16956 (the rv64 live-translation probe now executes Svnapot on QEMU's
+walker in both Sv48 and Sv57 regimes: a naturally aligned 64 KiB mapping is
+inserted as sixteen replicated final-level entries, every 4 KiB virtual
+page reaches its own physical page with distinct read/write patterns, and
+a host emulator without the `svnapot` property reports absent harness
+rather than translation failure; sections 5, 13 and 34), 16957 (Perfetto
+counter declaration export became backpressure-exact, recorded centrally
+as OB-116: interning or packet construction never retires a descriptor,
+output acceptance does, a refused descriptor is retried before the first
+counter event, an accepted one is never duplicated by later backpressure,
+and contradictory allocator state fails closed as invalid evidence;
+section 28), 16960 (secondary-processor startup is composed into early
+boot, recorded centrally as BO-119: the startup controller is validated
+against the admitted firmware inventory and any x64 mailbox binding before
+the first machine-visible doorbell, memory inventory establishment must
+precede startup, processors are driven strictly one at a time in immutable
+inventory order, security evidence must precede kernel-entry evidence,
+timeouts and architecture failures keep their exact identities, and the
+composition's one drive attempt is consumed before the first doorbell so
+an uncertain transaction is never retried into a double start; sections 5
+and 6), 16961 (the kernel `Channel.call` provider and large-call provider
+now copy the Appendix A.3 argument tail through the caller's immutable
+user-input boundary before invocation can take an object, port or channel
+lock, so the twelve-word system-call form reaches the provider exactly;
+the native kernel path proves the five words beyond aarch64's register
+split select and complete the intended port and key; sections 10 and 16),
+16963 (the aarch64 power-port idle probe runs `ArmIdlePort` itself on
+QEMU, recorded centrally as PW-139: through the production port it proves
+WFI wake without firmware, admission and refusal of CPU_SUSPEND shapes,
+pre-firmware rejection for bad power-state words, unmasked interrupts or
+live vector state, timer wake from standby and power-down states, exact
+firmware-error mapping, and restoration of registers, system state,
+translation and pointer-authentication keys after the firmware stand-in
+really discards the CPU; sections 26 and 34), 16965 (the aarch64
+permission overlay is initialized in the only safe order, recorded
+centrally as SE-080: POR_EL2 is written completely before TCR2_EL2.POE is
+enabled, non-gate indices receive unrestricted read/write/execute because
+the overlay masks rather than replaces leaf permissions, the gate index is
+read-only, and the security execution probe carries the protected-data
+port lifetime while reporting FEAT_S1POE execution as absent under QEMU's
+emulated CPUs; section 25), 16967 (device diagnostics became exact
+ownership evidence: a slot creation refused because a device has no IOMMU
+coverage raises the typed `TARWIN-D0001` event exactly once per refusal,
+outside the device lock and with group and epoch zero because no lease can
+exist, while restart diagnostics carry the registry node they concern so
+failure ownership survives hot-plug replacement of a group's node;
+sections 19 and 35), 16968 (compile-bearing stage-two hypervisor, Metal
+and VMX/Bochs diagnostic invocations are submitted through the shared
+swiftq queue, and the QEMU matrix discovers `TARWIN_SWIFTQ` or `swiftq`
+and reports missing harness evidence rather than silently bypassing the
+machine-wide compile limit; section 34), 16970 (KMetal command buffers
+now record direct and indexed draws: encoding validates the live context,
+render operation class and same-context render pipeline, freezes the
+pipeline facts, preserves exact primitive, vertex, instance, index-width,
+index-buffer, base-vertex and base-instance parameters, rejects overflow,
+misalignment and foreign or wrongly accessed index memory, and commit
+revalidates and pins the pipeline and index memory for the device-use
+lifetime; section 22), 16976 (platform integration now boots the aarch64
+and rv64 production power-port idle probes beside the architecture
+firmware-idle probes and corrects the x64 halt-idle probe path, so the
+integration matrix reaches idle through the port objects the kernel
+composition uses rather than only through architecture primitives;
+sections 26 and 34), 16977 (aarch64 hypervisor guest entry and exit now
+exist as real assembly with a live QEMU probe: the run state block carries
+all guest integer registers, stack pointers, link, status and HCR, exit
+writes back exact state and syndrome/fault evidence at the correct
+lower-EL vector slot, entry and exit perform the section-25.8 predictor
+overwrite, host callee-saved state, stack, vector base and HCR return
+unchanged with no guest values left in caller-saved registers, and one
+synchronous hypervisor-call exit plus one real timer-interrupt exit
+execute on the emulated machine; sections 23, 25 and 34), 16978
+(resident-compression execution cost gained the scale evidence RC-024
+required: cold compressible populations of 96 and 768 resident pages drain
+through fixed 32-page single-segment and pool-wide batches, and per-batch
+cost remains flat across the eightfold population growth, so one bounded
+batch pays for the pages compressed rather than the resident population;
+sections 13 and 34), 16979 (hosted synchronization conformance gained a
+three-case suite over production kernel objects and the production run
+queue: sleeping-mutex FIFO handoff, donation publication/recomputation and
+cancellation; reader-writer writer preference, donation to every owner,
+single-writer drain and batched reader grants; and wait-queue counted FIFO
+wakes, exact cardinality, generation-checked exactly-once cancellation
+and permanent completion; sections 15 and 34), 16982 (the aarch64 UEFI
+stand-in's machine tree now describes the QEMU virt PCIe host bridge and
+the SMMUv3 derived from the machine's own IORT, including MSI and IOMMU
+translation maps and interrupt routing beside the existing memory,
+processor, GIC, timer, PSCI, UART and firmware-configuration evidence,
+with host structural validation of the published tree; sections 5, 6 and
+19), 16984 (kernel heap establishment is bound to boot entropy evidence,
+recorded centrally as BO-120: the eight immutable handoff seed words must
+not all be zero, admission is one-shot and stateless, heap establishment
+without it is exact absent-artifact evidence because the randomized
+allocator-range draw would otherwise have no machine-secret authority,
+and the seed is taken exactly once for kernel randomness rather than
+copied into a second owner; sections 7, 14 and 31), and 16986 (the USB4
+native host interface now has its DeviceKit driver: start resets a
+version-2-or-later host router, programs and interrupts the control
+rings in the slot's IOMMU domain, enumerates the fabric, applies live
+tunnel policy, retries approvals deferred while locked, services plug
+events on interrupt rounds without dropping frames observed during
+synchronous configuration access, tears rings down before their DMA
+memory can leave, avoids writes to removed hardware, keeps the wake-
+capable router powered through sleep and services accumulated work on
+resume; section 19).
+
+Sequences 16951, 16962, 16964, 16971, 16973, 16975, 16980, 16981 and
+16985 are KiOS work with no Tarwin implementation change in their landed
+paths. Sequence 16972 is shared ModelBoard indexing outside Tarwin.
+Sequences 16958 and 16969 are continuous-integration or release
+automation, 16959 and 16983 are package-map and release documentation,
+and 16974 is this audit's own previous landing; none changes Tarwin
+implementation. Sequence 16966 landed merged with an empty final diff
+after rebase; the hosted TRFS anchor publication it was titled for had
+already landed and been folded at 16947, so it adds no new implementation
+evidence. Sequences from 16987 remain unaudited. Run here: nothing; every
+fold is read-only source evidence. No status word changed. No
+specification text changed; the implementation-decision repair is
+recorded below.
+
+Decision-log integrity repaired in this increment: TA-008, OB-116,
+PW-139 and SE-080 are copied from their package rows. BO-119 and BO-120
+are recorded centrally from `tarwin-boot/decisions.md`, which uses that
+package's proposed-decision ledger rather than the central row format.
+PW-139's package row carries rejected alternatives as a fourth table
+cell; they are preserved inside the central row's reason cell because
+this ledger has exactly Id/Decision/Reason, while the malformed package
+table shape remains outside this request's owned paths.
+
 Round 134, first increment, at 16950: fold the Tarwin-affecting landed
 changes of 16925 to 16950. They are 16926 (PS/2 active multiplexing now
 routes wake capability correctly: arming the physical auxiliary interrupt

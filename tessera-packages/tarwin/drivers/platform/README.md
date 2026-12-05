@@ -15,6 +15,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `designWareGPIODescription(acpi:controller:)` | Reads a DesignWare GPIO controller's port indexes and widths from the `_DSD` device properties of its child devices, including children too data-like to become platform nodes themselves |
 | `PlatformGPIORegistry` | Joins a consumer node's GPIO interrupt resource to the controller's registry node and validates the scoped line a manager hands back; device-tree interrupts resolved to a GPIO controller are carried in the same `gpioInterrupt` form as ACPI `GpioInt` |
 | `PlatformPowerRegistry` | Joins a consumer node's power-plane dependencies — clocks, resets, power domains, interconnect paths and supplies — to the registry nodes of the controllers firmware names, so the manager learns exactly which dependencies the implementation it connects answers for; GPIO lines and pin-control states are dependencies of their own families, not of this index |
+| `PlatformPinControlRegistry` | Joins every state a consumer's `pinctrl-N` properties list to the registry node of the pin controller below which the state is described, preserving the property position, name, firmware handle and state path so the manager can select exactly the states one controller implementation answers for |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
 
 A node's identities are ordered most specific first (each `compatible`
@@ -72,6 +73,19 @@ hold is refused rather than guessed. GPIO lines and pin-control states are
 carried in the same `dependencies` list but are not power-plane services:
 the GPIO and PinControl families resolve them, so this index never answers
 them.
+
+`PlatformPins`'s `PlatformPinControlRegistry` is the corresponding indexed
+view of pin-control states. State nodes are data rather than devices, so a
+state is joined to the nearest described proper ancestor of its node: in a
+well-formed tree that ancestor is the pin controller, including when a
+grouping node without a device description sits between them. `states(of:)`
+answers every state a consumer lists, in dependency order and in the order
+of each `pinctrl-N` property; `states(of:on:)` selects those of one
+controller implementation. A state with no bound controller ancestor, or a
+controller registry node the binding does not hold, is refused rather than
+guessed. `stateNumber(for:controller:)` resolves the state's firmware
+handle through the implementation the manager connected, leaving selection
+and replacement policy to that manager.
 
 Firmware is not trusted. A malformed tree is refused whole. AML runs under a
 step budget, a nesting bound and size bounds, and reaches hardware only

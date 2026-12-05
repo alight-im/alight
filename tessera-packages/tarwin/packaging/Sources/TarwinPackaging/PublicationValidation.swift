@@ -1,6 +1,7 @@
 import Foundation
 import Tarboot
 import TarwinBoot
+import TarwinImage
 import TarwinUpdate
 import TarwinUpdateAuthority
 
@@ -18,6 +19,7 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
   case manifestSignature(String)
   case bootSetAuthentication(BootSlot)
   case kernelSignature(BootSlot)
+  case bootSetArtifact(String)
   case bootSetMismatch(String)
   case manifestMismatch(String)
   case invalidDelta(String)
@@ -38,6 +40,7 @@ public enum TrainPublicationValidationError: Error, Equatable, CustomStringConve
       return "boot set for slot \(slot == .a ? "A" : "B") does not authenticate"
     case .kernelSignature(let slot):
       return "kernel image for slot \(slot == .a ? "A" : "B") is not signed by the boot set signer"
+    case .bootSetArtifact(let detail): return "boot-set artifact does not verify: \(detail)"
     case .bootSetMismatch(let detail): return "boot sets disagree: \(detail)"
     case .manifestMismatch(let detail): return "manifest mismatch: \(detail)"
     case .invalidDelta(let detail): return "invalid system image stream: \(detail)"
@@ -56,10 +59,15 @@ public struct TrainPublicationReport: Equatable {
   public var wholeImageBytes: UInt64
   /// The base roots of validated delta editions, in directory-name order.
   public var deltaBases: [Digest256]
+  /// The kernel architecture both slot artifacts verified as, when artifact
+  /// validation was part of this proof. The authority-only test seam leaves
+  /// this nil; production publication validation always establishes it.
+  public var kernelArchitecture: KernelImageArchitecture?
 
   public init(
     train: TarwinTrainVersion, systemRoot: Digest256, securityVersion: UInt64,
-    kernelDigest: Digest256, wholeImageBytes: UInt64, deltaBases: [Digest256]
+    kernelDigest: Digest256, wholeImageBytes: UInt64, deltaBases: [Digest256],
+    kernelArchitecture: KernelImageArchitecture? = nil
   ) {
     self.train = train
     self.systemRoot = systemRoot
@@ -67,6 +75,7 @@ public struct TrainPublicationReport: Equatable {
     self.kernelDigest = kernelDigest
     self.wholeImageBytes = wholeImageBytes
     self.deltaBases = deltaBases
+    self.kernelArchitecture = kernelArchitecture
   }
 }
 
@@ -469,16 +478,43 @@ private func validatePublicationNamespace(_ root: URL) throws {
   }
 }
 
+/// Verify the complete native-image artifact contract of both authenticated
+/// boot-set archives when the caller supplies the installation's driver
+/// inventory. The authority-only form of validation leaves this seam out so
+/// layout tests need not carry native-image fixtures; every production
+/// options-based entry point supplies it.
+private func checkBootSetArtifacts(
+  _ bootA: CheckedBootSet, _ bootB: CheckedBootSet, driverNames: [String]?
+) throws -> KernelImageArchitecture? {
+  guard let driverNames else { return nil }
+  func one(_ bootSet: CheckedBootSet, slot: BootSlot) throws -> KernelImageArchitecture {
+    switch checkBootSetArtifact(
+      bootSet.archive, driverNames: driverNames, label: "slot \(slotLetter(slot))")
+    {
+    case .success(let architecture): return architecture
+    case .failure(let failure): throw publicationError(.bootSetArtifact(failure.detail))
+    }
+  }
+  let architectureA = try one(bootA, slot: .a)
+  let architectureB = try one(bootB, slot: .b)
+  guard architectureA == architectureB else {
+    throw publicationError(.bootSetMismatch("A and B kernel architectures differ"))
+  }
+  return architectureA
+}
+
 /// Validate a complete publication directory with an already composed train
 /// authority. This is the layout and metadata contract independent of how the
 /// cryptographic authority is constructed.
 func validateTrainPublication(
-  directory root: URL, authority: TrainPackageAuthority, securityFloor: UInt64 = 0
+  directory root: URL, authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
+  artifactDrivers: [String]? = nil
 ) throws -> TrainPublicationReport {
   try rejectPartialObjects(root)
   try validatePublicationNamespace(root)
   let bootA = try checkBootSet(root, slot: .a, authority: authority)
   let bootB = try checkBootSet(root, slot: .b, authority: authority)
+  let kernelArchitecture = try checkBootSetArtifacts(bootA, bootB, driverNames: artifactDrivers)
   guard bootA.claims.securityVersion >= securityFloor else {
     throw publicationError(.bootSetMismatch("security version is below the floor"))
   }
@@ -524,5 +560,6 @@ func validateTrainPublication(
   return TrainPublicationReport(
     train: whole.manifest.train, systemRoot: whole.manifest.targetRoot,
     securityVersion: whole.manifest.securityVersion, kernelDigest: kernel,
-    wholeImageBytes: whole.wholeImageBytes, deltaBases: deltaBases)
+    wholeImageBytes: whole.wholeImageBytes, deltaBases: deltaBases,
+    kernelArchitecture: kernelArchitecture)
 }

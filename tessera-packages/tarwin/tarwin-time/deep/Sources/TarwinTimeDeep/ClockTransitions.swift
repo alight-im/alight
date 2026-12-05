@@ -169,3 +169,107 @@ public func deepResumeClockAndLane<Hardware: DeepDeadlineTimerHardware>(
   else { return .snapshotUnavailable }
   return .resumed(refresh)
 }
+
+// MARK: Interrupt-safe forms
+//
+// Clock publication, lane publication refresh and comparator programming are
+// one same-CPU critical section. Masking must begin before the first counter
+// or hardware access: a comparator interrupt inside the transition could
+// otherwise drain, republish and reprogram the lane underneath it, after
+// which the transition would resume with stale lane and comparator state.
+// Each form restores the exact caller token once, including when resource
+// authorization or the clock transition itself is rejected.
+
+/// Interrupt-safe form of `deepRefreshLaneAfterClockPublication`. The center
+/// sample, fire-now decision and architectural program are inside the masked
+/// section, and the exact ticket is restored after all hardware access ends.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepRefreshLaneAfterClockPublicationInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane, hardware: inout Hardware,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepLaneClockRefresh? {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepRefreshLaneAfterClockPublication(clock: clock, lane: &lane, hardware: &hardware)
+}
+
+/// Interrupt-safe UTC step composition. Publication of the step, every lane
+/// publication repair and the comparator program are one masked operation;
+/// rejection still restores the exact token exactly once.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepStepUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  to utc: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepClockLaneTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepStepUTCAndRefreshLane(
+    to: utc, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: clockResource)
+}
+
+/// Interrupt-safe UTC slew composition with the same masking contract as
+/// `deepStepUTCAndRefreshLaneInterrupts`.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepSlewUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  by ns: Int64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepClockLaneTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepSlewUTCAndRefreshLane(
+    by: ns, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: clockResource)
+}
+
+/// Interrupt-safe leap-smear composition with the same masking contract as
+/// `deepStepUTCAndRefreshLaneInterrupts`.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  _ leap: LeapSecond, startingAtBoot start: UInt64, clock: inout DeepTimePageClock,
+  lane: inout DeepTimerLane, hardware: inout Hardware, authorizedBy clockResource: UInt64,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepClockLaneTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepLeapUTCAndRefreshLane(
+    leap, startingAtBoot: start, clock: &clock, lane: &lane,
+    hardware: &hardware, authorizedBy: clockResource)
+}
+
+/// Interrupt-safe suspend composition. The clock publication and comparator
+/// disarm cannot be split by a comparator interrupt on the CPU going to
+/// sleep; the exact token is restored even when power authorization fails.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepSuspendClockAndLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepSleepClockTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepSuspendClockAndLane(
+    clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: powerResource)
+}
+
+/// Interrupt-safe resume composition. The resumed clock publication, old
+/// comparator-epoch discard, lane republication and new architectural program
+/// are one masked critical section whose exact token is always restored.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepResumeClockAndLaneInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  sleptNS: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepSleepClockTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return deepResumeClockAndLane(
+    sleptNS: sleptNS, clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: powerResource)
+}

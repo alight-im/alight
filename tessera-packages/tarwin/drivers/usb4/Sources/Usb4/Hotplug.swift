@@ -117,7 +117,16 @@ public final class Usb4ConnectionManager {
   @discardableResult
   public func begin(now: inout UInt64) -> [Usb4Route] {
     topology = enumerator.enumerate(now: &now)
-    return tunnelManager.apply(topology: topology, now: &now)
+    var established = tunnelManager.apply(topology: topology, now: &now)
+    // Enumeration's synchronous accesses may already have received plug
+    // events. They were returned to the channel's pending stream rather
+    // than dropped; answer them before the first interrupt round depends
+    // on another event arriving.
+    let events = channel.service(now: now).plugEvents
+    if !events.isEmpty {
+      established += handle(events: events, now: &now)
+    }
+    return established
   }
 
   /// Answers one round of hot-plug events in arrival order. An unplug
@@ -127,6 +136,21 @@ public final class Usb4ConnectionManager {
   /// the routes newly given a tunnel.
   @discardableResult
   public func handle(events: [Usb4PlugEvent], now: inout UInt64) -> [Usb4Route] {
+    var pending = events
+    var established: [Usb4Route] = []
+    while !pending.isEmpty {
+      established += handleNow(events: pending, now: &now)
+      // The accesses above pump the control channel. Events they observed
+      // are pending there and belong to this same fabric round, ahead of
+      // whatever a later interrupt carries.
+      pending = channel.service(now: now).plugEvents
+    }
+    return established
+  }
+
+  /// One batch of plug events, without yet draining events the accesses it
+  /// performs observe.
+  private func handleNow(events: [Usb4PlugEvent], now: inout UInt64) -> [Usb4Route] {
     var scanRoots: [Usb4Route] = []
     var changed = false
     for event in events {
@@ -177,6 +201,11 @@ public final class Usb4ConnectionManager {
   /// re-ask — plug and unplug — do not repeat by themselves.
   @discardableResult
   public func retryPending(now: inout UInt64) -> [Usb4Route] {
-    tunnelManager.apply(topology: topology, now: &now)
+    var established = tunnelManager.apply(topology: topology, now: &now)
+    let events = channel.service(now: now).plugEvents
+    if !events.isEmpty {
+      established += handle(events: events, now: &now)
+    }
+    return established
   }
 }

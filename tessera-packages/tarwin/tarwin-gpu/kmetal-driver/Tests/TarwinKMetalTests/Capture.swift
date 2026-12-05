@@ -56,23 +56,25 @@ private func withCapture(
 private func capturePipeline(
   _ pipelines: inout KMetalPipelineTable, _ programs: inout KMetalProgramTable,
   _ buffers: inout KMetalBufferTable, space: inout KMetalAddressAllocator,
-  context: borrowing KMetalContext, adapter: KMetalProgramAdapter
+  context: borrowing KMetalContext, adapter: KMetalProgramAdapter,
+  operation: UInt64 = KMetalOperation.compute, binding: UInt64 = 71
 ) -> KMetalPipeline? {
   guard
     let binary = buffers.create(
-      context: context, space: &space, binding: 71, bytes: 0x2000,
+      context: context, space: &space, binding: binding, bytes: 0x2000,
       access: KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceExecute),
     let program = programs.create(
       context: context, buffers: &buffers, buffer: binary, offset: 0, adapter: adapter,
       evidence: KMetalProgramEvidence(
         form: .verifiedBinary, verifier: 17, family: 9, revision: 3, engine: 4,
         digest: KMetalProgramDigest(7, 8, 9, 10), bytes: 0x1800),
-      operation: KMetalOperation.compute)
+      operation: operation)
   else { return nil }
   var list = KMetalPipelineProgramList()
   guard list.append(program) else { return nil }
   return pipelines.create(
-    context: context, programs: &programs, kind: .compute, state: 0x5eed, list: list)
+    context: context, programs: &programs,
+    kind: operation == KMetalOperation.compute ? .compute : .render, state: 0x5eed, list: list)
 }
 
 /// Frame capture: the capturing context's own commands, metadata and
@@ -85,9 +87,15 @@ final class KMetalCaptureTests: XCTestCase {
         let session = capture.begin(context: context),
         let pipeline = capturePipeline(
           &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter),
+        let renderPipeline = capturePipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter,
+          operation: KMetalOperation.render, binding: 73),
         let data = buffers.create(
           context: context, space: &space, binding: 72, bytes: 0x1000,
           access: KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceWrite),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 74, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceRead),
         var batch = KMetalCommandBuffer(context: context, slots: commands)
       else { return XCTFail() }
 
@@ -98,13 +106,19 @@ final class KMetalCaptureTests: XCTestCase {
           pipeline: pipeline, threadsPerGrid: KMetalDispatchSize(17, 9, 3),
           threadsPerThreadgroup: KMetalDispatchSize(8, 4, 2),
           context: context, pipelines: pipelines))
+      XCTAssertNil(
+        batch.drawPrimitives(
+          pipeline: renderPipeline, primitive: .triangle,
+          indirectBuffer: arguments, indirectOffset: 0x20,
+          context: context, buffers: buffers, pipelines: pipelines))
       XCTAssertTrue(batch.commit(context: context, buffers: &buffers, pipelines: &pipelines))
 
       XCTAssertNil(capture.record(batch: batch, capture: session, context: context))
-      XCTAssertEqual(capture.recordCount(session), 2)
+      XCTAssertEqual(capture.recordCount(session), 3)
       guard
         let first = capture.record(session, at: 0),
-        let second = capture.record(session, at: 1)
+        let second = capture.record(session, at: 1),
+        let third = capture.record(session, at: 2)
       else { return XCTFail("records missing") }
       XCTAssertEqual(first.kind, .command)
       XCTAssertEqual(first.batch, 1)
@@ -120,7 +134,14 @@ final class KMetalCaptureTests: XCTestCase {
       XCTAssertEqual(second.recordedCommand?.dispatch?.pipeline.state, 0x5eed)
       XCTAssertEqual(
         second.recordedCommand?.dispatch?.pipeline.stage0?.digest, KMetalProgramDigest(7, 8, 9, 10))
-      XCTAssertNil(capture.record(session, at: 2))
+      XCTAssertEqual(third.batch, 1)
+      XCTAssertEqual(third.command, 2)
+      XCTAssertEqual(third.recordedCommand?.kind, .indirectDraw)
+      XCTAssertEqual(third.recordedCommand?.indirectDraw?.arguments.buffer, arguments)
+      XCTAssertEqual(third.recordedCommand?.indirectDraw?.arguments.offset, 0x20)
+      XCTAssertEqual(third.recordedCommand?.indirectDraw?.arguments.bytes, 16)
+      XCTAssertEqual(third.recordedCommand?.indirectDraw?.pipeline.ticket, renderPipeline)
+      XCTAssertNil(capture.record(session, at: 3))
       XCTAssertEqual(capture.facts(of: session)?.batches, 1)
       XCTAssertEqual(capture.facts(of: session)?.saturated, false)
     }

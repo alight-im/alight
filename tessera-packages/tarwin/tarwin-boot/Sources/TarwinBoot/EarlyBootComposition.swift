@@ -1,5 +1,16 @@
 import KCore
 
+/// The virtual-memory extent of a caller-supplied byte or element buffer,
+/// or nothing when the pointer arithmetic itself is not representable. These
+/// addresses are used only for overlap refusal; they never confer ownership.
+private func compositionBufferExtent(_ base: UnsafeRawPointer?, byteCount: Int) -> Range<UInt>? {
+  guard let base, byteCount >= 0 else { return nil }
+  let start = UInt(bitPattern: base)
+  let (end, overflow) = start.addingReportingOverflow(UInt(byteCount))
+  guard !overflow else { return nil }
+  return start..<end
+}
+
 /// The exact reason one early-boot composition transition cannot occur.
 /// Ordering refusals come from the heap establishment ordering evidence and
 /// are never renumbered here; every other case is a consistency or admission
@@ -20,6 +31,19 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   case inventoryMapIncomplete
   case zeroUsableMemory
   case usableMemoryOverflow(entryIndex: Int)
+  /// The inventory scratch cannot hold even the worst case of one usable
+  /// extent per memory-map descriptor. The exact maximum is derivable from
+  /// the immutable map before the first output write.
+  case memoryInventoryScratchTooSmall(required: Int, provided: Int)
+  /// The inventory scratch's pointer arithmetic is not representable.
+  case invalidMemoryInventoryScratch
+  /// The inventory scratch is not aligned for the region records it must
+  /// carry. Writing there would manufacture corrupted inventory evidence.
+  case misalignedMemoryInventoryScratch
+  /// The inventory scratch overlaps the immutable boot-information block.
+  case memoryInventoryScratchOverlapsBootBlock
+  /// The inventory scratch overlaps the map bytes it is validated from.
+  case memoryInventoryScratchOverlapsMap
   case processorPublication(CPUPublicationFailure)
   /// The capability reduction's population is not the published processor
   /// population. Machine security cannot activate over a different machine
@@ -197,6 +221,15 @@ public struct EarlyBootComposition {
   public private(set) var runtimeServices: UEFIRuntimeServiceTable?
   /// Total bytes of usable (kind 0) memory in the admitted inventory.
   public private(set) var usableMemoryBytes: UInt64?
+  /// The number of usable physical regions the inventory artifact carries.
+  /// The records themselves remain in caller-pinned scratch because the
+  /// composition performs no allocation; this count and the accessor below
+  /// copy evidence out without exposing the scratch's lifetime.
+  public private(set) var usableMemoryRegionCount: Int?
+  private var usableMemoryRegions: UnsafeBufferPointer<PhysicalRegion>?
+  /// The admitted boot-information block's virtual-memory extent, retained
+  /// only so later output scratch cannot overwrite the immutable evidence.
+  private var bootBlockMemory: Range<UInt>?
   /// The number of processors ACPI discovery wrote in immutable firmware
   /// order. The buffer below is the caller-pinned artifact those entries
   /// occupy; publication compares the startup controller against exactly
@@ -262,6 +295,7 @@ public struct EarlyBootComposition {
         return .failure(.ordering(.handoffAlreadyAdmitted))
       }
       bootInfo = info
+      bootBlockMemory = compositionBufferExtent(block.baseAddress, byteCount: 4096)
       return .success(())
     }
   }
@@ -418,12 +452,28 @@ public struct EarlyBootComposition {
     return .success(seed)
   }
 
+  /// Copy one usable-memory region out of the admitted inventory. The copy
+  /// is evidence, not ownership: the caller-pinned artifact must remain
+  /// pinned and unmutated for the boot memory composition that consumes it.
+  public func usableMemoryRegion(at index: Int) -> PhysicalRegion? {
+    guard let regions = usableMemoryRegions, index >= 0, index < regions.count else { return nil }
+    return regions[index]
+  }
+
   /// Establish the physical memory inventory from the same pinned map bytes
-  /// admission validated, computing the machine's usable-memory total from
-  /// the kind-0 descriptors. The sum is checked arithmetic: an overflowing
-  /// inventory is corruption evidence, never a wrapped machine size.
+  /// admission validated, preserving every usable extent as boot evidence
+  /// and computing the machine's usable-memory total from it. `scratch` is
+  /// caller-pinned fixed storage with worst-case capacity of one region per
+  /// memory-map descriptor: validating the complete map before writing would
+  /// make the artifact depend on a second reading of mutable bytes, while an
+  /// allocation-sized exact count is unavailable before that first reading.
+  /// A short, misaligned, unrepresentable or overlapping scratch is exact
+  /// caller evidence before any output write. The sum is checked arithmetic:
+  /// an overflowing inventory is corruption evidence, never a wrapped
+  /// machine size.
   @unsafe public mutating func establishMemoryInventory(
-    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64,
+    scratch: UnsafeMutableBufferPointer<PhysicalRegion>
   ) -> Result<UInt64, EarlyBootCompositionFailure> {
     guard bootInfo != nil else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard usableMemoryBytes == nil else {
@@ -443,9 +493,33 @@ public struct EarlyBootComposition {
         .memoryMapTruncated(requiredBytes: mapBytes, providedBytes: UInt64(map.count)))
     }
 
+    let descriptorCount = Int(info.mapCount)
+    guard scratch.count >= descriptorCount else {
+      return .failure(
+        .memoryInventoryScratchTooSmall(required: descriptorCount, provided: scratch.count))
+    }
+    guard let scratchBase = scratch.baseAddress else { return .failure(.invalidMemoryInventoryScratch) }
+    guard UInt(bitPattern: scratchBase) % UInt(MemoryLayout<PhysicalRegion>.alignment) == 0 else {
+      return .failure(.misalignedMemoryInventoryScratch)
+    }
+    let (scratchByteCount, scratchBytesOverflow) = UInt(scratch.count)
+      .multipliedReportingOverflow(by: UInt(MemoryLayout<PhysicalRegion>.stride))
+    guard !scratchBytesOverflow,
+      let scratchMemory = compositionBufferExtent(
+        UnsafeRawPointer(scratchBase), byteCount: Int(scratchByteCount)),
+      let mapMemory = compositionBufferExtent(map.baseAddress, byteCount: map.count)
+    else { return .failure(.invalidMemoryInventoryScratch) }
+    if let bootBlockMemory, scratchMemory.overlaps(bootBlockMemory) {
+      return .failure(.memoryInventoryScratchOverlapsBootBlock)
+    }
+    guard !scratchMemory.overlaps(mapMemory) else {
+      return .failure(.memoryInventoryScratchOverlapsMap)
+    }
+
     var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
     var usable: UInt64 = 0
-    for i in 0..<Int(info.mapCount) {
+    var regionCount = 0
+    for i in 0..<descriptorCount {
       func word(_ offset: Int) -> UInt64 {
         UInt64(littleEndian: map.loadUnaligned(fromByteOffset: i * 32 + offset, as: UInt64.self))
       }
@@ -455,9 +529,14 @@ public struct EarlyBootComposition {
       guard acceptRegion(&cursor, base: base, length: length, typeAndAttributes: flags,
         reserved: word(24))
       else { return .failure(.inventoryMapMutated(entryIndex: i)) }
-      if UInt32(truncatingIfNeeded: flags) == 0 {
+      let kind = UInt32(truncatingIfNeeded: flags)
+      if kind == 0 {
         let (sum, overflow) = usable.addingReportingOverflow(length)
         guard !overflow else { return .failure(.usableMemoryOverflow(entryIndex: i)) }
+        scratch[regionCount] = PhysicalRegion(
+          base: base, length: length, kind: kind,
+          attributes: UInt32(truncatingIfNeeded: flags >> 32))
+        regionCount += 1
         usable = sum
       }
     }
@@ -467,6 +546,8 @@ public struct EarlyBootComposition {
       return .failure(.ordering(.memoryInventoryAlreadyEstablished))
     }
     usableMemoryBytes = usable
+    usableMemoryRegionCount = regionCount
+    usableMemoryRegions = UnsafeBufferPointer(start: scratchBase, count: regionCount)
     return .success(usable)
   }
 

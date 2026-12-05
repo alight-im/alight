@@ -1,6 +1,6 @@
 import KCore
 
-public struct PhysicalRegion {
+public struct PhysicalRegion: Equatable, Sendable {
   public internal(set) var base: UInt64
   public internal(set) var length: UInt64
   public internal(set) var kind: UInt32

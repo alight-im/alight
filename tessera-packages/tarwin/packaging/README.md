@@ -11,6 +11,10 @@ media. It validates the complete layout rather than sampling it:
   device authenticates them, against caller-supplied enrolled roots and the
   caller's boot-driver inventory.
 - Each kernel image carries its own signature by the boot set's signer.
+- Each boot-set archive verifies as a complete native-image artifact: the
+  kernel, early executables, LibTessera and every policy-selected driver are
+  well-formed Tessera-profile images of the roles the boot-set inventory
+  assigns them, and slots A and B carry the same kernel architecture.
 - Every `TRAIN-A.MAN`/`TRAIN-B.MAN` is exactly one signed manifest, its
   signature fits the update transport's capacity, and the manifest names the
   boot-set archive and detached signature beside it by size and SHA-256.
@@ -160,9 +164,11 @@ the same enrolled roots, revocation state, trust policy, driver inventory and
 security floor as the train package, requires the kernel image's own
 signature to verify under the same signer class as the boot-set archive,
 admits the pair only when its signed boot configuration selects the recovery
-path (slot 2), and then stages it beside the authenticated whole-image train.
-`bootmediacheck` performs the same
-authentication and checks the complete medium byte for byte.
+path (slot 2), verifies the recovery pair's complete native-image artifact
+contract and requires its kernel architecture to be the train's, and then
+stages it beside the authenticated whole-image train. `bootmediacheck`
+performs the same authentication and checks the complete medium byte for
+byte.
 
 ```
 tarwin-package-pack bootmedia --package <archive> --output <media-root> \
@@ -337,8 +343,9 @@ the authenticated publication's or they are rejected.
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
-`TrainPublicationValidationError` cases a caller can present,
-`validateTrainPackage` for the end-to-end artifact gate,
+`TrainPublicationValidationError` cases a caller can present, with the report
+carrying the kernel architecture established by boot-set artifact validation,
+plus `validateTrainPackage` for the end-to-end artifact gate,
 `validateTrainMirror` and the host-side `TrainMirrorConnection` for the
 served-mirror distribution gate,
 `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the

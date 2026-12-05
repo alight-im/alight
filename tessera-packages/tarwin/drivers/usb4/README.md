@@ -94,8 +94,10 @@ services the control channel and answers the plug events it carried.
 Approval deferred because the system was locked is retried through
 `systemUnlocked`. A normal stop disables the rings and clears their
 register entries before their DMA memory can be released; removal does
-not write to hardware that has gone. The host router stays powered in
-sleep as the fabric's wake source, and resume services what accumulated.
+not write to hardware that has gone. In a context-retaining sleep state
+the host router stays powered as the fabric's wake source, and resume
+services what accumulated; power states that lose the interface's context
+are refused until save and restoration exist.
 
 ## What is not here yet
 

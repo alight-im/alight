@@ -58,6 +58,8 @@ public struct KMetalCaptureRecordSlot {
   internal var indirectDispatch: KMetalRecordedIndirectDispatch?
   internal var draw: KMetalRecordedDraw?
   internal var indexedDraw: KMetalRecordedIndexedDraw?
+  internal var indirectDraw: KMetalRecordedIndirectDraw?
+  internal var indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
   /// A payload record's validated source memory.
   internal var payloadRange = KMetalBufferRange(
     buffer: KMetalBuffer(raw: 0), binding: 0, offset: 0, address: 0, bytes: 0)
@@ -233,6 +235,8 @@ public struct KMetalCaptureTable: ~Copyable {
       records[index].indirectDispatch = command.indirectDispatch
       records[index].draw = command.draw
       records[index].indexedDraw = command.indexedDraw
+      records[index].indirectDraw = command.indirectDraw
+      records[index].indirectIndexedDraw = command.indirectIndexedDraw
       slot.pointee.records = index + 1
       recorded += 1
     }
@@ -296,7 +300,8 @@ public struct KMetalCaptureTable: ~Copyable {
     let command = KMetalRecordedCommand(
       kind: entry.commandKind, destination: entry.destination, source: entry.source,
       value: entry.value, dispatch: entry.dispatch, indirectDispatch: entry.indirectDispatch,
-      draw: entry.draw, indexedDraw: entry.indexedDraw)
+      draw: entry.draw, indexedDraw: entry.indexedDraw,
+      indirectDraw: entry.indirectDraw, indirectIndexedDraw: entry.indirectIndexedDraw)
     return KMetalCaptureRecord(
       kind: entry.kind, batch: entry.batch, command: entry.command,
       recordedCommand: entry.kind == .command ? command : nil,

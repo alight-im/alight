@@ -52,15 +52,19 @@
   /// writes for that key; opening clears the key's pair on this CPU and
   /// closing sets write-disable again. No translation changes, so nothing
   /// is invalidated.
+  ///
+  /// The caller has proved PKS on every CPU before constructing this port.
+  /// `install()` enables CR4.PKS on the calling CPU and leaves this key
+  /// closed. It is part of per-CPU security initialization before user code
+  /// runs, not a runtime operation.
   public struct X64ProtectionKey<CPUs: ProtectedPortCPUs>: ProtectionKeyHardware {
     private let cpus: CPUs
     private let mask = X64InterruptFlagMask()
     private let key: UInt8
 
     /// Nil unless `key` is one a leaf can carry and is not key zero, which
-    /// guards all other kernel memory and stays open. The caller has proved
-    /// PKS on every CPU and set CR4.PKS: without it IA32_PKRS does not
-    /// exist and the key in a leaf guards nothing.
+    /// guards all other kernel memory and stays open. Construction alone
+    /// changes no machine state: `install()` is the per-CPU activation.
     public init?(cpus: CPUs, key: UInt8) {
       guard key != 0, X64SupervisorProtectionKeys.validKey(key) else { return nil }
       self.cpus = cpus
@@ -79,6 +83,31 @@
     /// CPU loads before it first reads protected data.
     public func closedKeys(_ value: UInt64) -> UInt64 {
       value & ~(UInt64(3) << (UInt64(key) * 2)) | writeDisable
+    }
+
+    /// Enable the key mechanism on this CPU and leave this key's pages
+    /// read-only. False, after restoring the interrupt state exactly as it
+    /// was found, when the caller runs on no CPU of the machine, the control
+    /// register did not take or the key cannot be closed. A false return is
+    /// security-initialization failure: the CPU must not be admitted to run
+    /// user code.
+    ///
+    /// IA32_PKRS is not architecturally accessible while CR4.PKS is clear,
+    /// so the control bit must be written before the register can be closed.
+    /// Interrupts stay masked across that ordered pair, keeping the window in
+    /// which the key may still be open to this one CPU's boot initialization;
+    /// it ends before user code or another interrupt handler can run there.
+    public func install() -> Bool {
+      guard currentCPU() != nil else { return false }
+      let interruptState = maskInterrupts()
+      defer { restoreInterrupts(interruptState) }
+      let control = x64ReadControl4()
+      if control & X64CR4.pks == 0 {
+        let enabled = control | X64CR4.pks
+        x64WriteControl4(enabled)
+        guard x64ReadControl4() == enabled else { return false }
+      }
+      return closeWrites()
     }
 
     public func openWrites() -> Bool {

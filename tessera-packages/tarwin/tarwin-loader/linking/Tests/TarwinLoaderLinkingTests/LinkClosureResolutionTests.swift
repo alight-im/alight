@@ -258,11 +258,13 @@ final class LinkClosureResolutionTests: XCTestCase {
     steps explicitSteps: [LoaderImageLoadStep]? = nil,
     markCount: Int? = nil,
     firstStart: UInt64 = 0,
-    overlapStartsWithWords: Bool = false
+    overlapStartsWithWords: Bool = false,
+    startsOverride: [UInt64]? = nil
   ) -> (LinkClosureResolution, [[UInt64]]) {
     let detailed = resolveDetailed(
       images: images, modules: modules, steps: explicitSteps, markCount: markCount,
-      firstStart: firstStart, overlapStartsWithWords: overlapStartsWithWords)
+      firstStart: firstStart, overlapStartsWithWords: overlapStartsWithWords,
+      startsOverride: startsOverride)
     return (detailed.result, detailed.lists)
   }
 
@@ -275,7 +277,8 @@ final class LinkClosureResolutionTests: XCTestCase {
     steps explicitSteps: [LoaderImageLoadStep]? = nil,
     markCount: Int? = nil,
     firstStart: UInt64 = 0,
-    overlapStartsWithWords: Bool = false
+    overlapStartsWithWords: Bool = false,
+    startsOverride: [UInt64]? = nil
   ) -> (
     result: LinkClosureResolution, lists: [[UInt64]], handles: [ImageModuleHandle?],
     steps: [LoaderImageLoadStep]
@@ -322,7 +325,11 @@ final class LinkClosureResolutionTests: XCTestCase {
       total += counts[index]
       starts[index + 1] = UInt64(total)
     }
-    starts[0] = firstStart
+    if let startsOverride {
+      starts = startsOverride
+    } else {
+      starts[0] = firstStart
+    }
     let wordCapacity = max(total, overlapStartsWithWords ? elements.count + 1 : 1)
     let wordAllocation = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCapacity)
     wordAllocation.initialize(repeating: 0)
@@ -649,6 +656,26 @@ final class LinkClosureResolutionTests: XCTestCase {
     let modules = Modules(capacity: 4)
     let (result, _) = resolve(
       images: [(root, "", 0x8000_0000, false)], modules: modules, firstStart: 1)
+    XCTAssertEqual(result, .invalid)
+  }
+
+  func testFlatImportAddressSlicesMustMatchImportRecordCounts() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [
+        (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
+      ], modules: modules, startsOverride: [0, 0, 1])
     XCTAssertEqual(result, .invalid)
   }
 

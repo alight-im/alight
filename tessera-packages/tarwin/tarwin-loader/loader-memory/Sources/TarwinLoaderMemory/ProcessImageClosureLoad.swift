@@ -88,8 +88,14 @@ extension ProcessImageMemoryInstaller {
   /// over the same indexing. `addresses`, `handles` and `orderMarks` are
   /// the pinned flat resolution storage `resolveLinkClosure` specifies, and
   /// `modules` the process's module table. `installed`, parallel to
-  /// `images`, receives each image's install evidence on success. All
-  /// caller-pinned storage the batch writes — the image records, flat import
+  /// `images`, receives each image's install evidence on success. Each
+  /// image's slice of the flat import storage must have exactly the
+  /// import-record count its validated directory describes. The batch
+  /// replaces the export index of every newly opened image with the index
+  /// pinned in that slot's authoritative instance resources before
+  /// resolution; caller-assembled closure records cannot substitute another
+  /// image's exports. All caller-pinned storage the batch writes — the image
+  /// records, flat import
   /// words, handles, order marks and install evidence — must be disjoint
   /// from one another and from the slot, order, start, file, record and
   /// module-name input extents. Ownership is proved before the first
@@ -187,6 +193,14 @@ extension ProcessImageMemoryInstaller {
       let index = Int(step.image)
       guard index < count else { return .invalid }
       let slot = slots[index]
+      let evidence = images[index]
+      // The flat output slice is part of the input contract, not something
+      // resolution may discover after placements have been drawn. The
+      // validated directory's count is exact: linkage validation has already
+      // made the table consume its bytes.
+      guard UInt64(evidence.validated.directory[.imports].count)
+        == addresses.starts[index + 1] - addresses.starts[index]
+      else { return .invalid }
       if step.reuseExisting {
         guard slot < 0 else { return .invalid }
         continue
@@ -194,7 +208,6 @@ extension ProcessImageMemoryInstaller {
       guard let open = opened(slot), open.bound == nil, open.placement == nil else {
         return .invalid
       }
-      let evidence = images[index]
       guard evidence.validated.file.baseAddress == open.resources.file.baseAddress,
         evidence.validated.file.count == open.resources.file.count,
         evidence.validated.section.baseAddress == open.section.baseAddress,
@@ -204,6 +217,18 @@ extension ProcessImageMemoryInstaller {
       else { return .invalid }
       for at in 0..<evidence.name.count {
         guard evidence.name[at] == open.resources.name[at] else { return .invalid }
+      }
+    }
+
+    // Resolution binds the instance the process actually opened. The export
+    // index pinned with that instance is authoritative; the index carried by
+    // caller-assembled closure scratch is not evidence against it. This is
+    // a separate pass so every `.invalid` input refusal above leaves even the
+    // caller's scratch closure exactly as it was handed in.
+    for step in order where !step.reuseExisting {
+      let index = Int(step.image)
+      if let open = opened(slots[index]) {
+        images[index].exports = open.resources.exports
       }
     }
 

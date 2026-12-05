@@ -2,21 +2,41 @@ import TarwinTime
 import TarwinTimeDeep
 import XCTest
 
+private final class TransitionInterruptRecorder {
+  var events: [String] = []
+  let ticket: UInt64 = 91
+
+  func mask() -> UInt64 {
+    events.append("mask")
+    return ticket
+  }
+
+  func restore(_ ticket: UInt64) {
+    events.append("restore(\(ticket))")
+  }
+}
+
 private struct TransitionHardware: DeepDeadlineTimerHardware {
   var counter: UInt64 = 0
   var programmed: UInt64? = nil
   var programs = 0
   var cancels = 0
+  var recorder: TransitionInterruptRecorder?
 
-  mutating func readCounter() -> UInt64 { counter }
+  mutating func readCounter() -> UInt64 {
+    recorder?.events.append("read")
+    return counter
+  }
 
   mutating func programDeadline(_ counter: UInt64) -> Bool {
+    recorder?.events.append("program(\(counter))")
     programmed = counter
     programs += 1
     return true
   }
 
   mutating func cancelDeadline() {
+    recorder?.events.append("cancel")
     programmed = nil
     cancels += 1
   }
@@ -168,6 +188,119 @@ final class DeepClockTransitionTests: XCTestCase {
         deepResumeClockAndLane(
           sleptNS: 10, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7),
         .rejected)
+    }
+  }
+
+  func testUTCStepInterruptFormMasksPublicationRefreshAndProgram() throws {
+    try withClockAndLane { clock, lane, hardware in
+      let recorder = TransitionInterruptRecorder()
+      hardware.recorder = recorder
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 100, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 44))
+
+      let result = deepStepUTCAndRefreshLaneInterrupts(
+        to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 7,
+        mask: recorder.mask, restore: recorder.restore)
+      XCTAssertEqual(
+        result,
+        .applied(DeepLaneClockRefresh(
+          publicationsCurrent: true,
+          comparator: .armed(counter: 100, changed: true, uncertain: false))))
+      XCTAssertEqual(
+        recorder.events,
+        ["mask", "read", "read", "read", "program(100)", "restore(91)"])
+    }
+  }
+
+  func testAwakeInterruptFormsRestoreExactlyOnceWhenRejected() throws {
+    try withClockAndLane { clock, lane, hardware in
+      let recorder = TransitionInterruptRecorder()
+      hardware.recorder = recorder
+      XCTAssertEqual(
+        deepStepUTCAndRefreshLaneInterrupts(
+          to: 10_000, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9,
+          mask: recorder.mask, restore: recorder.restore),
+        .rejected)
+      XCTAssertEqual(recorder.events, ["mask", "read", "restore(91)"])
+
+      recorder.events.removeAll()
+      XCTAssertEqual(
+        deepSlewUTCAndRefreshLaneInterrupts(
+          by: 100, clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9,
+          mask: recorder.mask, restore: recorder.restore),
+        .rejected)
+      XCTAssertEqual(recorder.events, ["mask", "read", "restore(91)"])
+
+      recorder.events.removeAll()
+      XCTAssertEqual(
+        deepLeapUTCAndRefreshLaneInterrupts(
+          .insertion, startingAtBoot: 1_000, clock: &clock, lane: &lane,
+          hardware: &hardware, authorizedBy: 9,
+          mask: recorder.mask, restore: recorder.restore),
+        .rejected)
+      XCTAssertEqual(recorder.events, ["mask", "read", "restore(91)"])
+    }
+  }
+
+  func testDirectRefreshInterruptFormMasksTheComparatorProgram() throws {
+    try withClockAndLane { clock, lane, hardware in
+      let recorder = TransitionInterruptRecorder()
+      hardware.recorder = recorder
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 300, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 45))
+
+      let refresh = deepRefreshLaneAfterClockPublicationInterrupts(
+        clock: clock, lane: &lane, hardware: &hardware,
+        mask: recorder.mask, restore: recorder.restore)
+      XCTAssertEqual(
+        refresh,
+        DeepLaneClockRefresh(
+          publicationsCurrent: true,
+          comparator: .armed(counter: 300, changed: true, uncertain: false)))
+      XCTAssertEqual(
+        recorder.events, ["mask", "read", "read", "program(300)", "restore(91)"])
+    }
+  }
+
+  func testSuspendAndResumeInterruptFormsKeepHardwareInsideTheMask() throws {
+    try withClockAndLane { clock, lane, hardware in
+      let recorder = TransitionInterruptRecorder()
+      hardware.recorder = recorder
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 88))
+      XCTAssertEqual(
+        lane.replanComparator(clock: clocks, hardware: &hardware),
+        .armed(counter: 2_000, changed: true, uncertain: false))
+      recorder.events.removeAll()
+
+      XCTAssertEqual(
+        deepSuspendClockAndLaneInterrupts(
+          clock: &clock, lane: &lane, hardware: &hardware, authorizedBy: 9,
+          mask: recorder.mask, restore: recorder.restore),
+        .suspended(comparatorDisarmed: true))
+      XCTAssertEqual(recorder.events, ["mask", "read", "cancel", "restore(91)"])
+
+      hardware.counter = 200
+      recorder.events.removeAll()
+      XCTAssertEqual(
+        deepResumeClockAndLaneInterrupts(
+          sleptNS: 1_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 9, mask: recorder.mask, restore: recorder.restore),
+        .resumed(DeepLaneClockRefresh(
+          publicationsCurrent: true,
+          comparator: .armed(counter: 1_200, changed: true, uncertain: false))))
+      XCTAssertEqual(
+        recorder.events,
+        ["mask", "read", "read", "read", "program(1200)", "restore(91)"])
     }
   }
 

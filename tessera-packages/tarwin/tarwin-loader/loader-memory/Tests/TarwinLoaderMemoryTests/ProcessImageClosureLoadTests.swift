@@ -816,6 +816,49 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     installer.close(opened.slots[1])
   }
 
+  func testAnImportAddressSliceMustMatchTheImagesImportRecords() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    let (result, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: [0, 0, 0], modules: &modules)
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(harness.provider.events.isEmpty)
+    XCTAssertEqual(installer.openCount, 2)
+    installer.close(opened.slots[0])
+    installer.close(opened.slots[1])
+  }
+
+  func testResolutionUsesTheOpenedInstancesExportsNotClosureScratch() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    // Caller-assembled closure scratch names the wrong index for `aaa`: `bbb`
+    // exports `other`, not the `object` `bbb` imports. The batch must resolve
+    // through the export index pinned with the opened `aaa` instance instead.
+    closure[0].exports = opened.images[1].exports
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    let (result, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+    guard case .installRefused = result else {
+      XCTFail("authoritative instance exports did not reach install, got \(result)")
+      return
+    }
+  }
+
   func testAReusedStepWithASlotIsInvalid() throws {
     guard let harness = Harness() else { throw XCTSkip("harness does not build") }
     var installer = harness.installer()

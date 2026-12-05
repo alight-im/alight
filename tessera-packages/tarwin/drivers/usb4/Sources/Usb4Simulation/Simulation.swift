@@ -287,6 +287,16 @@ public final class SimulatedNhi: Usb4RegisterBlock {
     tx ? Usb4Registers.txRingBase : Usb4Registers.rxRingBase
   }
 
+  /// The packed fields of one ring descriptor, for tests checking what the
+  /// driver asked the interface to do.
+  public func descriptorFields(tx: Bool, index: Int) -> UInt32? {
+    let entry = ringEntry(tx: tx)
+    let descriptors = UInt64(read32(entry)) | UInt64(read32(entry + 4)) << 32
+    guard case let .success(bytes) = memory.read(descriptors + UInt64(index * 16 + 8), count: 4)
+    else { return nil }
+    return UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+  }
+
   /// Runs the interface: consumes posted transmit descriptors, answers
   /// their packets through the network, fills posted receive descriptors
   /// with answers and events.

@@ -111,20 +111,37 @@ freezes the pipeline facts; commit revalidates the pipeline and the index
 memory and counts both, so neither the program memory nor the index memory
 can be reused while the device may still read the command. The pipeline-aware
 commit and finish forms are mandatory for a batch containing a draw exactly
-as they are for one containing a dispatch. Vertex buffer bindings, render
-targets, family state and hardware-limit validation remain the family
-backend's command validation, since the generic pipeline admission
-deliberately does not interpret family-private state. `KMetalDrawTests`
-checks exact direct and indexed draw geometry, frozen pipeline evidence,
-index-memory resolution and lifetime drain of both pipeline and index
-memory, and every refusal. `KMetalCommandBufferTests` runs the recorded blit
-commands through a memory executor keyed by GPU address and checks the bytes,
-the refusals and the drain, plus flat encode/commit/finish cost over
-thousands of retired batches. `KMetalComputeDispatchTests` checks exact
-direct and indirect dispatch geometry, frozen pipeline evidence, GPU-address
-resolution, pipeline-aware lifetime drain of both pipeline and indirect
-arguments memory, and flat dispatch cost. Run
-`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch|KMetalDraw"`.
+as they are for one containing a dispatch. Indirect draws are recorded in
+both KMetal forms: four execution-time `UInt32` values for vertex count,
+instance count, vertex start and base instance, or five for index count,
+instance count, first index, signed base vertex and base instance. Encoding
+never copies or trusts those argument bytes; it validates the live context
+and render pipeline, then resolves the exact 16- or 20-byte device-read
+range either as buffer plus offset or as a GPU address inside one admitted
+buffer of the context's address space. The first GPU address must be 4-byte
+aligned. An indirect indexed draw also resolves the whole declared index
+extent as device-read memory, naturally aligned to the 16- or 32-bit index
+width; how much of that extent the device reads remains execution-time data.
+Commit revalidates the pipeline, the index memory and the arguments memory
+and counts each, so none can be reused while the device may still read the
+command. Vertex buffer bindings, render targets, family state and
+hardware-limit validation remain the family backend's command validation,
+since the generic pipeline admission deliberately does not interpret
+family-private state. `KMetalDrawTests` checks exact direct, indexed and
+indirect draw geometry, frozen pipeline evidence, object and GPU-address
+memory resolution, lifetime drain of pipeline, index and indirect-arguments
+memory, and every refusal. `KMetalCaptureTests` checks that an indirect
+draw's private copy is captured exactly as submitted.
+`KMetalCommandBufferTests` runs the recorded blit commands through a memory
+executor keyed by GPU address and checks the bytes, the refusals and the
+drain, plus flat encode/commit/finish cost over thousands of retired
+batches. `KMetalComputeDispatchTests` checks exact direct and indirect
+dispatch geometry, frozen pipeline evidence, GPU-address resolution,
+pipeline-aware lifetime drain of both pipeline and indirect arguments
+memory, and flat dispatch cost. `KMetalIndirectDrawScaleBenchmarkTests`
+holds indirect-draw encode, commit and finish cost flat over thousands of
+retired batches. Run
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
 
 ## Capture
 

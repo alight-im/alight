@@ -169,9 +169,18 @@ final class Usb4DriverTests: XCTestCase {
     XCTAssertEqual(bench.environment.line.bound?.port, 70)
     XCTAssertEqual(bench.environment.line.bound?.key, 71)
     XCTAssertEqual(bench.nhi.read32(Usb4Registers.reset) & Usb4Registers.hostRouterReset, 0)
-    XCTAssertEqual(bench.nhi.read32(Usb4Registers.txOptionsBase) & Usb4Registers.ringEnable, Usb4Registers.ringEnable)
-    XCTAssertEqual(bench.nhi.read32(Usb4Registers.rxOptionsBase) & Usb4Registers.ringEnable, Usb4Registers.ringEnable)
+    XCTAssertEqual(
+      bench.nhi.read32(Usb4Registers.txOptionsBase) & (Usb4Registers.ringEnable | Usb4Registers.ringRaw),
+      Usb4Registers.ringEnable | Usb4Registers.ringRaw)
+    XCTAssertEqual(
+      bench.nhi.read32(Usb4Registers.rxOptionsBase) & (Usb4Registers.ringEnable | Usb4Registers.ringRaw),
+      Usb4Registers.ringEnable | Usb4Registers.ringRaw)
+    XCTAssertEqual(bench.nhi.read32(Usb4Registers.rxOptionsBase + 4), 0xffff_ffff)
     XCTAssertEqual(bench.nhi.read32(Usb4Registers.ringInterruptBase), 1 | 1 << 12)
+    XCTAssertEqual(try XCTUnwrap(bench.nhi.descriptorFields(tx: true, index: 0)) & (0x3 << 20), 0x3 << 20)
+    // Receive frame slots the fabric did not need remain posted unchanged;
+    // completed hardware writebacks do not retain the driver-owned flags.
+    XCTAssertEqual(try XCTUnwrap(bench.nhi.descriptorFields(tx: false, index: 15)) & (0x3 << 20), 0x3 << 20)
     XCTAssertEqual(bench.manager.properties["power.wakeCapable"], .bool(true))
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("routers 2"))
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("usb3 tunnels 1"))
@@ -225,6 +234,26 @@ final class Usb4DriverTests: XCTestCase {
     let events = channel.service(now: now).plugEvents
     XCTAssertTrue(events.contains { $0.route == .host && $0.port == 1 && !$0.unplug })
     XCTAssertTrue(events.contains { $0.route == route && $0.port == 0 && !$0.unplug })
+  }
+
+  func testStandbyResumeServicesAccumulatedEventsAndOffIsRefused() async throws {
+    let bench = Bench()
+    bench.bareHost()
+    try await bench.start().get()
+    guard case .failure(.unsupported(_)) = await bench.driver.suspend(target: .off) else {
+      return XCTFail("context-losing power-down must not be silently accepted")
+    }
+    try await bench.driver.suspend(target: .standby).get()
+
+    _ = bench.plugDevice()
+    bench.nhi.service()
+    bench.driver.interruptDelivered()
+    XCTAssertEqual(bench.environment.line.completions, 1)
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("routers 1"))
+
+    try await bench.driver.resume().get()
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("routers 2"))
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("pcie tunnels 1"))
   }
 
   func testStopDisablesTheControlRingsAndTheirInterrupts() async throws {
