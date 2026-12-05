@@ -395,6 +395,12 @@ extension KernelStreamContext: StreamContext {
       address, count, calls.machine.userRange.lowerBound, calls.machine.userRange.upperBound)
   }
 
+  // Invariant: `into` is the dispatcher's kernel scratch; the user address
+  // goes only to the machine's fault-recoverable accessors.
+  public mutating func readBytes(from address: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
+    unsafe calls.readBytes(from: address, into: into)
+  }
+
   // Invariant: `words` holds the argument count the provider checked for
   // `number`, so every index is inside it.
   public mutating func forward(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> StreamOutcome {

@@ -46,6 +46,20 @@ public protocol StreamContext {
   mutating func buffer(stream: UInt64, index: UInt64) -> (StreamOutcome?, UInt64)
   /// Validate one user span.
   mutating func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool
+  /// Copy through the fault-recoverable unprivileged user accessor. The
+  /// provider uses it only for the Appendix A.3 argument tail, whose span
+  /// the dispatcher has already proved; a call's payload copies remain the
+  /// boundary's own.
+  mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
+}
+
+public extension StreamContext {
+  /// Fail-closed default for a boundary composed before the tail copy was
+  /// wired: the dispatcher refuses the argument tail as InvalidArgument
+  /// rather than invoking the call with its registers alone. A composition
+  /// whose calls carry tails implements this with its fault-recoverable
+  /// unprivileged copy.
+  mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool { false }
 }
 
 public struct StreamCalls<C: StreamContext>: CallProvider {
@@ -63,7 +77,13 @@ public struct StreamCalls<C: StreamContext>: CallProvider {
     default: return nil
     }
   }
-  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    unsafe copyTailWordsThroughBytes(from: address, into: destination) { from, bytes in
+      unsafe context.readBytes(from: from, into: bytes)
+    }
+  }
 
   private static func error(_ code: UInt32) -> CallResult {
     CallResult(status: syscallStatus(code, 1))

@@ -321,6 +321,19 @@ private func tarwinRoot() -> URL {
   Issue.record("unknown suite must be a usage error")
 }
 
+@Test func scaleSelectionRunsTheMassiveScaleTarget() {
+  guard case .run(_, _, let entries) = parseHostSuiteArguments(["/tarwin", "/out", "--suite", "scale"])
+  else {
+    Issue.record("scale must be a selectable host suite")
+    return
+  }
+  #expect(entries.count == 1)
+  #expect(entries.contains { entry in
+    entry.id == "scale.massive" && entry.packagePath == "conformance/scale"
+      && entry.filter == "ScaleConformanceTests" && entry.additionalSuites.contains("objects-ipc")
+  })
+}
+
 @Test func allSelectionIncludesEveryRegisteredEntry() {
   guard case .run(_, _, let entries) = parseHostSuiteArguments(["/tarwin", "/out", "--all"])
   else {

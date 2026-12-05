@@ -664,6 +664,78 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
   }
 
+  // MARK: ACPI DMAR coverage composition
+
+  /// One segment-zero host carrying the machine's validated DMAR as its
+  /// translation evidence.
+  private func vtdHost(scopes: [[UInt8]], all: Bool = false) -> MachinePciHost {
+    MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255,
+      iommu: .vtd(FirmwareVtdSet(table: dmarTable(scopes: scopes, all: all, segment: 0))))
+  }
+
+  /// INCLUDE_PCI_ALL covers ordinary endpoints without merging their
+  /// requester identities: unlike device-tree or IORT streams, legacy VT-d
+  /// translation names the requester itself and creates no firmware alias.
+  func testVtdIncludeAllCoversWithoutJoiningRequesters() throws {
+    let host = vtdHost(scopes: [], all: true)
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(pci(0, 0)))
+    let second = try XCTUnwrap(inventory.device(pci(0, 1)))
+    XCTAssertNotNil(first.group)
+    XCTAssertNotNil(second.group)
+    XCTAssertNotEqual(first.group, second.group)
+  }
+
+  /// If one function of a multi-function device lacks a direct endpoint
+  /// scope, the whole inseparable hardware group loses coverage rather than
+  /// the covered function receiving authority over the uncovered half.
+  func testVtdUncoveredMemberUncoversItsWholeInseparableGroup() throws {
+    let host = vtdHost(scopes: [dmarScope(1, id: 0)])
+    var sim = SimMachine()
+    sim.add(endpoint().multifunction, bus: 0, device: 0, function: 0)
+    sim.add(endpoint(), bus: 0, device: 0, function: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 0))).group)
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0, 1))).group)
+  }
+
+  /// A requester-shaped interrupt-source identifier is not PCI endpoint
+  /// coverage even under INCLUDE_PCI_ALL; the ordinary endpoint beside it
+  /// remains covered.
+  func testVtdInterruptSourceIdentifierIsNotSlotCoverage() throws {
+    let excluded = UInt16(4 << 3)
+    let host = vtdHost(scopes: [dmarScope(3, id: excluded, number: 2)], all: true)
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 4)
+    sim.add(endpoint(), bus: 0, device: 5)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 4))).group)
+    XCTAssertNotNil(try XCTUnwrap(inventory.device(pci(0, 5))).group)
+  }
+
+  /// A table that fails validation is not partially trusted: enumeration
+  /// still lists the function, but it can never receive a slot.
+  func testMalformedVtdRefusesEveryFunctionBehindTheHost() throws {
+    let table = dmarTable(scopes: [], all: true, segment: 0)
+    var bytes = table.bytes
+    bytes[20] ^= 0xff
+    let host = MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255,
+      iommu: .vtd(FirmwareVtdSet(table: DmarTableBytes(bytes: bytes))))
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
+  }
+
   func testGroupsFollowIsolationEvidence() throws {
     var sim = SimMachine()
     // Two endpoints behind ports that enforce ACS: each alone.

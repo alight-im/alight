@@ -11,7 +11,11 @@
 // then runs with the guarded control stack on: a forged return and an
 // ordinary store into the stack are refused by the CPU, two threads switch
 // with their own stacks, and exceptions run on the CPU's exception shadow
-// stack, nested ones too, while thread work runs on the thread's.
+// stack, nested ones too, while thread work runs on the thread's. Finally a
+// real EL0 thread runs with user GCS enabled: a checked call is live when a
+// syscall traps, the vector captures and restores GCSPR_EL0 exactly, the
+// checked return completes, and a second syscall proves the user control
+// stack popped back to its initial end marker.
 //
 // A nonzero result or the argument of `probe_fail` is a failure number,
 // printed by Boot.S as two letters ('a' is 0): the high and low four bits.
@@ -50,6 +54,16 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_try_write") func tryWrite(_ address: UInt64, _ value: UInt64) -> UInt64
 @_extern(c, "probe_try_forged_return") func tryForgedReturn() -> UInt64
 @_extern(c, "probe_last_syndrome") func lastSyndrome() -> UInt64
+@_extern(c, "probe_user_text_start_address") func userTextStart() -> UInt64
+@_extern(c, "probe_user_main_address") func userMain() -> UInt64
+@_extern(c, "probe_roots_address") func probeRootsAddress() -> UInt64
+@_extern(c, "probe_user_frame_address") func userFrameAddress() -> UInt64
+@_extern(c, "probe_write_user_gcs_control") func writeUserGCSControl(_ control: UInt64)
+
+struct ProbeRoots: ~Copyable {
+  let host: ArmFinishedKernelRoot
+  let user: ArmFinishedUserRoot
+}
 
 let pageBytes: UInt64 = 16384
 let imageOffset: UInt64 = 0xffff_8000_0000_0000
@@ -72,6 +86,17 @@ let transitionTables: UInt64 = 0x4110_0000
 let bootShadowFrame: UInt64 = 0x4130_0000
 let secondShadowFrame: UInt64 = 0x4130_4000
 let exceptionShadowFrame: UInt64 = 0x4130_8000
+let userTables: UInt64 = 0x4160_0000
+let userTablePages: UInt64 = 16
+let userStackFrame: UInt64 = 0x4170_0000
+let userTCBFrame: UInt64 = 0x4170_4000
+let userShadowFrame: UInt64 = 0x4170_8000
+
+let userCodePage: UInt64 = 1 << 32
+let userOrdinaryBase: UInt64 = 1 << 43
+let userTCBPage = userOrdinaryBase + pageBytes
+let userShadow = (userOrdinaryBase + 3 * pageBytes)..<(userOrdinaryBase + 4 * pageBytes)
+let userStack = (userOrdinaryBase + 16 * pageBytes)..<(userOrdinaryBase + 17 * pageBytes)
 
 // One CPU runs this image with interrupts masked; each word is written by
 // the only code that owns it.
@@ -81,6 +106,7 @@ nonisolated(unsafe) var nestedDispatches: UInt64 = 0
 nonisolated(unsafe) var threadWorks: UInt64 = 0
 nonisolated(unsafe) var interruptedPointer: UInt64 = 0
 nonisolated(unsafe) var outerExceptionPointer: UInt64 = 0
+nonisolated(unsafe) var userTraps: UInt64 = 0
 
 /// The features the CPU reports, as the admission code would hand them on.
 func features() -> ArmOptionalProcessorFeatures {
@@ -210,10 +236,55 @@ public func probeBoot() -> UInt64 {
     stacks.exceptionPointer == exceptionShadow.upperBound
   else { return 9 }
 
+  // Build the first user root while physical memory is directly addressable.
+  // The user text input section is page-aligned in Boot.S; only its first
+  // page is executable at EL0.  The TCB, ordinary stack and control stack are
+  // distinct frames and their descriptors come from the package's guarded
+  // permission layout.
+  let userText = userTextStart()
+  let userEntryPhysical = userMain()
+  guard userText & 16383 == 0, userEntryPhysical > userText,
+    userEntryPhysical - userText >= 4, userEntryPhysical - userText < pageBytes - 4,
+    let userBase = unsafe UnsafeMutableRawPointer(bitPattern: UInt(userTables))
+  else { return 13 }
+  guard
+    var user = unsafe ArmUserTranslation(
+      backing: UnsafeMutableRawBufferPointer(
+        start: userBase, count: Int(userTablePages) * 16384),
+      physical: userTables, layout: .guarded),
+    user.insert(
+      virtual: userCodePage, physical: userText, write: false, execute: true),
+    user.insert(
+      virtual: userTCBPage, physical: userTCBFrame, write: true, execute: false),
+    user.insert(
+      virtual: userStack.lowerBound, physical: userStackFrame, write: true, execute: false),
+    user.insertControlPage(virtual: userShadow.lowerBound, physical: userShadowFrame)
+  else { return 14 }
+  let userEntry = userCodePage + userEntryPhysical - userText
+  guard
+    let control = ArmInitialControlStack(
+      tables: user, shadow: userShadow, physical: userShadowFrame, stackBytes: pageBytes),
+    control.pointer == userShadow.upperBound - 8,
+    let state = ArmInitialState(
+      tables: user, entry: userEntry, imageRX: userCodePage..<userCodePage + pageBytes,
+      bootstrapChannel: 1, stack: userStack, tcb: userTCBPage, controlStack: control),
+    let frameBase = unsafe UnsafeMutableRawPointer(bitPattern: UInt(userFrameAddress())),
+    unsafe state.writeTrapFrame(
+      into: UnsafeMutableRawBufferPointer(
+        start: frameBase, count: ArmTrapLayout.allocationSize)),
+    let finishedUser = user.finish()
+  else { return 15 }
+
   guard armMapEnableTrampoline(into: &transition) else { return 10 }
   guard let finishedKernel = kernel.finish(), let finishedTransition = transition.finish(),
     let configuration = configuration()
   else { return 11 }
+  // The finished roots are move-only proofs. Put them in pinned probe memory
+  // before translation so the high-half continuation can borrow the same
+  // proofs when it publishes the user root.
+  unsafe UnsafeMutablePointer<ProbeRoots>(bitPattern: UInt(probeRootsAddress()))!.initialize(
+    to: ProbeRoots(host: finishedKernel, user: finishedUser))
+  let roots = unsafe UnsafePointer<ProbeRoots>(bitPattern: UInt(probeRootsAddress()))!
   // armEnableTranslation's precondition: the indirection registers hold the
   // configuration's values before the MMU goes on.
   guard let tcr2 = configuration.translationControl2,
@@ -223,10 +294,10 @@ public func probeBoot() -> UInt64 {
   armWriteEL2PermissionIndirection(pir)
   armWriteEL0PermissionIndirection(pire0)
   armWriteEL2TranslationControl2(tcr2)
-  let control = armReadEL2SystemControl() | 1 | (1 << 2) | (1 << 12) | (1 << 19)
+  let systemControl = armReadEL2SystemControl() | 1 | (1 << 2) | (1 << 12) | (1 << 19)
   _ = armEnableTranslation(
-    transition: finishedTransition, kernel: finishedKernel, configuration: configuration,
-    systemControl: control, continuation: highEntry() + imageOffset,
+    transition: finishedTransition, kernel: roots.pointee.host, configuration: configuration,
+    systemControl: systemControl, continuation: highEntry() + imageOffset,
     stackTop: bootStackTop() + imageOffset, argument: 0)
   return 12
 }
@@ -392,8 +463,24 @@ func guarded(_ argument: UInt64) -> Never {
   guard dispatches == 2, nestedDispatches == 2, threadWorks == 1,
     outerExceptionPointer == firstOuter, armReadGCSPointer() == here
   else { fail(0x37) }
-  reportPass()
-  while true {}
+
+  // User GCS: publish the user root built against the unpublished tables in
+  // probe_boot, enable EL0 control-flow enforcement, and enter the validated
+  // first frame.  The syscall dispatcher below proves both capture and
+  // restoration of GCSPR_EL0; reaching its second user syscall is the pass.
+  guard let configuration = configuration() else { fail(0x38) }
+  let roots = unsafe UnsafePointer<ProbeRoots>(bitPattern: UInt(probeRootsAddress()))!
+  guard
+    unsafe switchArmUserRoot(
+      roots.pointee.user, host: roots.pointee.host, asid: 1, asidBits: asidBits(),
+      configuration: configuration)
+  else { fail(0x39) }
+  store(
+    perCPUAddress(), ArmPerCPUExceptionLayout.userGCS,
+    load(perCPUAddress(), ArmPerCPUExceptionLayout.userGCS)
+      | ArmPerCPUExceptionLayout.userGCSActive)
+  writeUserGCSControl(ArmInitialControlStack.control)
+  unsafe enterArmUserFrame(frame: userFrameAddress(), kernelStackTop: bootStackTop())
 }
 
 @_cdecl("probe_second")
@@ -414,12 +501,35 @@ func dispatch(_ frame: UInt64, _ slot: UInt64) {
   let pointer = armReadGCSPointer()
   let sp = stackPointer()
   let saved = load(frame, ArmTrapLayout.kernelGCSPointer)
-  guard slot == UInt64(ArmExceptionVectorSlot.currentSPxSync.rawValue),
-    within(pointer, exceptionShadow), sp < exceptionStackTop(),
+  guard within(pointer, exceptionShadow), sp < exceptionStackTop(),
     sp >= exceptionStackTop() - 32768, pointerOneCallDown() == pointer - 8
   else { fail(0x50) }
   let syndrome = ArmExceptionSyndrome(rawValue: load(frame, ArmTrapLayout.esr))
   guard syndrome.exceptionClass == .svc64 else { fail(0x51) }
+  if slot == UInt64(ArmExceptionVectorSlot.lowerA64Sync.rawValue) {
+    let initialPointer = userShadow.upperBound - 8
+    let captured = load(frame, ArmTrapLayout.userGCSPointer)
+    guard within(pointer, exceptionShadow), sp < exceptionStackTop(),
+      sp >= exceptionStackTop() - 32768
+    else { fail(0x70) }
+    switch syndrome.immediate16 {
+    case 0x66:
+      // The SVC is inside the user call: the entry is live and exactly one
+      // return-address entry below the initial end marker.
+      guard userTraps == 0, captured == initialPointer - 8 else { fail(0x71) }
+      userTraps = 1
+    case 0x67:
+      // The first return restored that pointer exactly, the checked user ret
+      // popped it, and this second trap captured the initial end marker.
+      guard userTraps == 1, captured == initialPointer else { fail(0x72) }
+      reportPass()
+      while true {}
+    default:
+      fail(0x73)
+    }
+    return
+  }
+  guard slot == UInt64(ArmExceptionVectorSlot.currentSPxSync.rawValue) else { fail(0x50) }
   switch syndrome.immediate16 {
   case 0x55, 0x56:
     // First level: the frame holds the thread's pointer, and this CPU's

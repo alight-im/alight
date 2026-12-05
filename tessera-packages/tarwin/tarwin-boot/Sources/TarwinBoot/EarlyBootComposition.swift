@@ -287,15 +287,22 @@ public struct EarlyBootComposition {
   public var heapEstablished: Bool { ordering.heapEstablished }
 
   /// Admit the structural handoff as the composition's first transition.
-  /// The deep ownership admission proof runs exactly as it does standalone;
-  /// the composition adds only the ordering evidence that nothing else
-  /// happened before it.
+  /// The deep ownership admission proof runs exactly as it does standalone,
+  /// including the producer's membership in the receiving kernel's approved
+  /// train window; the composition adds only the ordering evidence that
+  /// nothing else happened before it. `trainHistory` is immutable approved
+  /// window storage owned by the kernel image for the duration of the call.
   @unsafe public mutating func admitHandoff(
     block: UnsafeRawBufferPointer, at address: UInt64,
-    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64,
+    currentTrain: TarwinTrainVersion,
+    trainHistory: UnsafeBufferPointer<TarwinTrainVersion>
   ) -> Result<Void, EarlyBootCompositionFailure> {
     guard bootInfo == nil else { return .failure(.ordering(.handoffAlreadyAdmitted)) }
-    switch TarwinBoot.admitHandoffOwnership(block: block, at: address, map: map, at: mapAddress) {
+    switch TarwinBoot.admitHandoffOwnership(
+      block: block, at: address, map: map, at: mapAddress,
+      currentTrain: currentTrain, trainHistory: trainHistory)
+    {
     case .failure(let failure):
       return .failure(.handoffAdmission(failure))
     case .success(let info):

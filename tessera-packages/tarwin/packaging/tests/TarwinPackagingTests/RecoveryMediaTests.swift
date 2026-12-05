@@ -109,7 +109,7 @@ private func makeBootSet(slot: String, targetRoot: Digest256) throws -> [UInt8] 
   let configuration = Array(
     "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":7,\"slot\":\"\(slot)\"}".utf8)
   return try packBootSetArchive([
-    BootSetMember(path: "kernel", bytes: [1, 2, 3, 4]),
+    BootSetMember(path: "kernel", bytes: try packagingBootSetImage(.kernel)),
     BootSetMember(path: "boot.json", bytes: configuration),
     BootSetMember(path: "tessera.init", bytes: [2]),
     BootSetMember(path: "devicekit.manager", bytes: [3]),

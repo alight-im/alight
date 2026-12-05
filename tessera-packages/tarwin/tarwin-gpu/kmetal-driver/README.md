@@ -132,16 +132,32 @@ indirect draw geometry, frozen pipeline evidence, object and GPU-address
 memory resolution, lifetime drain of pipeline, index and indirect-arguments
 memory, and every refusal. `KMetalCaptureTests` checks that an indirect
 draw's private copy is captured exactly as submitted.
+Texture-to-texture copies are recorded with texel-exact origins and extents.
+Encoding validates the live context and render operation class, resolves both
+textures of that same context, requires the explicit `blitSource` and
+`blitDestination` usage capabilities, requires exact format, compression and
+sample-count compatibility, checks both slice and mip-level references and
+the whole region against both mip extents, and refuses overlapping texels of
+one binding, slice and level. The record freezes both texture admissions and
+the exact geometry. Texture-aware commit and finish forms are mandatory for a
+batch containing such a copy: commit revalidates the frozen texture facts
+against live admission and counts each texture once per command, so memory
+cannot leave while the device may still read or write it. Compressed-block
+alignment, layout constraints and hardware limits remain the family backend's
+validation because those facts are family-private.
 `KMetalCommandBufferTests` runs the recorded blit commands through a memory
 executor keyed by GPU address and checks the bytes, the refusals and the
 drain, plus flat encode/commit/finish cost over thousands of retired
-batches. `KMetalComputeDispatchTests` checks exact direct and indirect
+batches. `KMetalTextureCopyTests` checks exact private texture evidence,
+usage and geometry refusals, overlap rejection, texture lifetime drain,
+refusal of texture-unaware submission and exact capture evidence.
+`KMetalComputeDispatchTests` checks exact direct and indirect
 dispatch geometry, frozen pipeline evidence, GPU-address resolution,
 pipeline-aware lifetime drain of both pipeline and indirect arguments
 memory, and flat dispatch cost. `KMetalIndirectDrawScaleBenchmarkTests`
 holds indirect-draw encode, commit and finish cost flat over thousands of
 retired batches. Run
-`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
 
 ## Capture
 

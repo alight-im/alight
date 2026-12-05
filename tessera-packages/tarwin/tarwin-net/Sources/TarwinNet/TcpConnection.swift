@@ -68,24 +68,16 @@ private struct TcpOutputSlab: ~Copyable {
   private let words: UnsafeMutableBufferPointer<UInt64>
   private let bytes: UnsafeMutableRawBufferPointer
 
-  init(byteCapacity: Int = TcpConnection.outputByteCapacity) {
-    guard
-      let needed = TcpOutputRing.storageWords(references: TcpConnectionLayout.referenceRecords),
-      byteCapacity >= 1, byteCapacity <= TcpOutputRing.byteBound
-    else { preconditionFailure("output capacity out of range") }
-    words = .allocate(capacity: needed)
-    words.initialize(repeating: 0)
-    bytes = .allocate(byteCount: byteCapacity, alignment: 8)
+  /// Attach to the layout's output slices of the connection slab. The
+  /// memory is the owner's, fixed for the connection's life; a slice that
+  /// does not format is owner corruption, not input.
+  init(words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer) {
+    self.words = words
+    self.bytes = bytes
     precondition(
       TcpOutputRing(
         formatting: words, bytes: bytes, references: TcpConnectionLayout.referenceRecords) != nil,
-      "fresh output storage does not format")
-  }
-
-  deinit {
-    // The words are trivial; deallocation needs no deinitialization.
-    bytes.deallocate()
-    words.deallocate()
+      "output slab slice does not format")
   }
 
   private func withRing<R>(_ body: (TcpOutputRing) -> R) -> R {
@@ -156,25 +148,18 @@ private struct TcpFlightSlab: ~Copyable {
   private let words: UnsafeMutableBufferPointer<UInt64>
   private let bytes: UnsafeMutableRawBufferPointer
 
+  /// Attach to the layout's flight slices of the connection slab, fixed
+  /// for the connection's life; a slice that does not format is owner
+  /// corruption, not input.
   init(
-    byteCapacity: Int = TcpConnection.outputByteCapacity,
+    words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer,
     flights: Int = TcpConnectionLayout.flightRecords
   ) {
-    guard let needed = TcpFlightRing.storageWords(flights: flights),
-      byteCapacity >= 1, byteCapacity <= TcpFlightRing.byteBound
-    else { preconditionFailure("flight capacity out of range") }
-    words = .allocate(capacity: needed)
-    words.initialize(repeating: 0)
-    bytes = .allocate(byteCount: byteCapacity, alignment: 8)
+    self.words = words
+    self.bytes = bytes
     precondition(
       TcpFlightRing(formatting: words, bytes: bytes, flights: flights) != nil,
-      "fresh flight storage does not format")
-  }
-
-  deinit {
-    // The words are trivial; deallocation needs no deinitialization.
-    bytes.deallocate()
-    words.deallocate()
+      "flight slab slice does not format")
   }
 
   /// A view over the storage. The ring is a value because copies name the
@@ -200,13 +185,13 @@ private struct TcpFlightSlab: ~Copyable {
   subscript(index: Int) -> TcpFlight {
     get {
       guard let flight = withRing({ $0.flight(index) }) else {
-        preconditionFailure("no flight \(index)")
+        preconditionFailure("no such flight")
       }
       return flight
     }
     nonmutating set {
       let replaced = withRing { $0.replace(index, with: newValue) }
-      precondition(replaced, "no flight \(index)")
+      precondition(replaced, "no such flight")
     }
   }
 
@@ -313,19 +298,14 @@ private struct TcpFlightSlab: ~Copyable {
 private struct TcpReferenceHoldSlab: ~Copyable {
   private let words: UnsafeMutableBufferPointer<UInt64>
 
-  init() {
-    guard let needed = TcpReferenceHolds.storageWords(holds: TcpConnectionLayout.holdRecords)
-    else { preconditionFailure("reference hold capacity out of range") }
-    words = .allocate(capacity: needed)
-    words.initialize(repeating: 0)
+  /// Attach to the layout's reference-hold slice of the connection slab,
+  /// fixed for the connection's life; a slice that does not format is
+  /// owner corruption, not input.
+  init(words: UnsafeMutableBufferPointer<UInt64>) {
+    self.words = words
     precondition(
       TcpReferenceHolds(formatting: words, holds: TcpConnectionLayout.holdRecords) != nil,
-      "fresh reference hold storage does not format")
-  }
-
-  deinit {
-    // The words are trivial; deallocation needs no deinitialization.
-    words.deallocate()
+      "reference hold slab slice does not format")
   }
 
   private func withHolds<R>(_ body: (TcpReferenceHolds) -> R) -> R {
@@ -364,13 +344,11 @@ private struct TcpReferenceHoldSlab: ~Copyable {
 private struct TcpSegmentScratchSlab: ~Copyable {
   private let bytes: UnsafeMutableRawBufferPointer
 
-  init(byteCount: Int) {
-    precondition(byteCount > 0, "segment scratch capacity out of range")
-    bytes = .allocate(byteCount: byteCount, alignment: 8)
-  }
-
-  deinit {
-    bytes.deallocate()
+  /// Attach to the layout's scratch slice of the connection slab, fixed
+  /// for the connection's life.
+  init(bytes: UnsafeMutableRawBufferPointer) {
+    precondition(bytes.count > 0, "segment scratch capacity out of range")
+    self.bytes = bytes
   }
 
   /// Exactly `room` bytes of the fixed memory. A larger request is a sizing
@@ -395,24 +373,27 @@ private struct TcpReceiveSlab: ~Copyable {
   private let ring: UnsafeMutableRawBufferPointer
   private let runs: UnsafeMutableBufferPointer<UInt64>
 
+  /// Form the window over the layout's receive slices of the connection
+  /// slab. The memory is fixed for the connection's life; `capacity`
+  /// past the ring slice or `maxGaps` past the run slice is owner
+  /// corruption, never input.
   init?(
-    next: UInt32, capacity: Int, maxGaps: Int = 16, sackNegotiated: Bool, swsMss: Int? = nil
+    next: UInt32, capacity: Int, maxGaps: Int = 16, sackNegotiated: Bool, swsMss: Int? = nil,
+    ring: UnsafeMutableRawBufferPointer, runs: UnsafeMutableBufferPointer<UInt64>
   ) {
     guard
       let core = TcpReassembly(
         next: next, capacity: capacity, maxGaps: maxGaps, sackNegotiated: sackNegotiated,
         swsMss: swsMss)
     else { return nil }
+    precondition(capacity <= ring.count, "receive window wider than the slab ring")
+    precondition(maxGaps <= runs.count, "receive gaps wider than the slab runs")
     self.core = core
-    ring = .allocate(byteCount: capacity, alignment: 8)
-    runs = .allocate(capacity: maxGaps)
+    self.ring = ring
+    self.runs = runs
+    // A fresh window holds no out-of-order runs; the words mean nothing
+    // until the first gap, and the core maintains the invariant from here.
     runs.initialize(repeating: 0)
-  }
-
-  deinit {
-    // The words are trivial; deallocation needs no deinitialization.
-    runs.deallocate()
-    ring.deallocate()
   }
 
   /// Form the window afresh in the same memory, as the handshake's answer
@@ -484,19 +465,14 @@ private struct TcpReceiveSlab: ~Copyable {
 private struct MpMappingSlab: ~Copyable {
   private let words: UnsafeMutableBufferPointer<UInt64>
 
-  init(mappings: Int = TcpConnectionLayout.mappingRecords) {
-    guard let needed = MpMappingRing.storageWords(mappings: mappings)
-    else { preconditionFailure("mapping capacity out of range") }
-    words = .allocate(capacity: needed)
-    words.initialize(repeating: 0)
+  /// Attach to the layout's mapping slice of the connection slab, fixed
+  /// for the connection's life; a slice that does not format is owner
+  /// corruption, not input.
+  init(words: UnsafeMutableBufferPointer<UInt64>, mappings: Int = TcpConnectionLayout.mappingRecords) {
+    self.words = words
     precondition(
       MpMappingRing(formatting: words, mappings: mappings) != nil,
-      "fresh mapping storage does not format")
-  }
-
-  deinit {
-    // The words are trivial; deallocation needs no deinitialization.
-    words.deallocate()
+      "mapping slab slice does not format")
   }
 
   private func withRing<R>(_ body: (MpMappingRing) -> R) -> R {
@@ -544,19 +520,17 @@ private struct MpMappingSlab: ~Copyable {
 private struct MpSubflowEventSlab: ~Copyable {
   private let words: UnsafeMutableBufferPointer<UInt64>
 
-  init(capacity: MpSubflowEventCapacity = TcpConnectionLayout.mpEventCapacity) {
-    guard let needed = MpSubflowEvents.storageWords(capacity)
-    else { preconditionFailure("event capacity out of range") }
-    words = .allocate(capacity: needed)
-    words.initialize(repeating: 0)
+  /// Attach to the layout's event slices of the connection slab, fixed
+  /// for the connection's life; a slice that does not format is owner
+  /// corruption, not input.
+  init(
+    words: UnsafeMutableBufferPointer<UInt64>,
+    capacity: MpSubflowEventCapacity = TcpConnectionLayout.mpEventCapacity
+  ) {
+    self.words = words
     precondition(
       MpSubflowEvents(formatting: words, capacity) != nil,
-      "fresh event storage does not format")
-  }
-
-  deinit {
-    // The words are trivial; deallocation needs no deinitialization.
-    words.deallocate()
+      "event slab slice does not format")
   }
 
   private func withEvents<R>(_ body: (MpSubflowEvents) -> R) -> R {
@@ -596,6 +570,45 @@ private struct MpSubflowEventSlab: ~Copyable {
   func removeAll() { withEvents { $0.removeAll() } }
 }
 
+/// Connection-level multipath receive plane over slab storage (decision
+/// NET-111, the keystone of the kernel-profile conversion program in
+/// WORKER.md). The core is `MpReceiveStream` exactly. On the first subflow
+/// the connection ingests only bytes exactly at the data-sequence tip — a
+/// mapping ahead of the tip is dropped at the input guard rather than
+/// reordered, because reordering across subflows is the session layer's
+/// plane — so the ring capacity is zero and the run words are never read
+/// nor written; they exist because the stream form takes its run storage
+/// on every call. The array-owning plane's growth was dead code for
+/// exactly this use, which is why nothing here grows either.
+private struct MpConnectionPlane {
+  private var core: MpReceiveStream
+  private let runs: UnsafeMutableBufferPointer<UInt64>
+
+  /// The capacities are the layout's constants, so formation cannot
+  /// refuse; a short run slice is owner corruption.
+  init(idsn: UInt64, runs: UnsafeMutableBufferPointer<UInt64>) {
+    guard let core = MpReceiveStream(
+      idsn: idsn, capacity: 0, maxRuns: TcpConnectionLayout.planeRunWords)
+    else { preconditionFailure("connection plane capacity out of range") }
+    precondition(runs.count >= TcpConnectionLayout.planeRunWords, "plane runs shorter than the layout")
+    self.core = core
+    self.runs = runs
+  }
+
+  /// The cumulative data acknowledgment for the next outgoing DSS option.
+  var dataAck: UInt64 { core.dataAck }
+
+  /// Ingest one at-tip mapping whose bytes the caller delivers itself;
+  /// true when this call completes the DATA_FIN. The emit is discarded —
+  /// the subflow's own window delivers these same bytes to the endpoint,
+  /// exactly as the array-owning plane's caller already documented.
+  mutating func receive(dsn: UInt64, payload: PacketBytes, dataFin: Bool) -> Bool {
+    core.receive(
+      dsn: dsn, payload: payload, dataFin: dataFin,
+      ring: UnsafeMutableRawBufferPointer(start: nil, count: 0), runs: runs) { _ in }
+  }
+}
+
 /// Conservative active opener: one unacknowledged segment. Serialize on
 /// one lock; callbacks never reenter. The caller authorizes the interface
 /// and epoch at ingress and on *every* egress, including retransmissions.
@@ -605,7 +618,20 @@ public struct TcpConnection: ~Copyable {
   /// pins never outlive it.
   deinit {
     referenceHolds.each { referenceRelease?($0, false) }
+    if slabOwned {
+      slabBytes.deallocate()
+      slabWords.deallocate()
+    }
   }
+  /// The slab base memory every ring, table and scratch of this connection
+  /// is a slice of, laid out by `TcpConnectionLayout` from the creation
+  /// parameters. `slabOwned` is set only by hosted creation, which made the
+  /// memory for this one connection and releases it here; a kernel
+  /// composition's slot memory outlives every connection made in it and is
+  /// never the connection's to release.
+  private let slabWords: UnsafeMutableBufferPointer<UInt64>
+  private let slabBytes: UnsafeMutableRawBufferPointer
+  private let slabOwned: Bool
   public private(set) var state: TcpState = .idle
   public private(set) var path: TcpPath
   private let capacity: Int, retryLimit: Int
@@ -613,7 +639,7 @@ public struct TcpConnection: ~Copyable {
     peerMss = 0
   private var rx: TcpReceiveSlab, ackPending = false, clock: UInt64 = 0,
     expires: UInt64 = 0
-  private let flights = TcpFlightSlab()
+  private let flights: TcpFlightSlab
   /// A previously attempted ACK was rejected by the egress queue.
   private var ackRetryPending = false
   /// RFC 1122 delayed-acknowledgement state. `delayedAcknowledgementDelay`
@@ -638,7 +664,7 @@ public struct TcpConnection: ~Copyable {
   /// the already accepted bytes when transmit space returns.
   private(set) var outputEgressBackpressured = false
   private var crossed: TcpPeerSyn?
-  private let output = TcpOutputSlab()
+  private let output: TcpOutputSlab
   private var corkUntil: UInt64?
   /// Where each segment is written before it is handed on. The capacity is
   /// fixed from the path at creation; emission bounds are proved against it
@@ -647,7 +673,7 @@ public struct TcpConnection: ~Copyable {
   /// Sources with bytes not yet acknowledged, oldest first, and the
   /// owner's report of their release (decision NET-077). Acknowledgment is
   /// cumulative, so sources finish in the order they were written.
-  private var referenceHolds = TcpReferenceHoldSlab()
+  private var referenceHolds: TcpReferenceHoldSlab
   private var referenceRelease: ((UInt64, Bool) -> Void)?
   private var fastOpenStart: TcpFastOpenStart = .disabled
   /// Cookie learned from the SYN/ACK, for the composition-owned cache.
@@ -858,13 +884,16 @@ public struct TcpConnection: ~Copyable {
   /// strictly in-order so it is a passthrough, but it is the authoritative
   /// data-ack position and fin state — the session's reordering across
   /// subflows plugs into exactly this object.
-  private var mpPlane: MpReceivePlane?
+  private var mpPlane: MpConnectionPlane?
+  /// The plane's run words in the slab, kept because negotiation completes
+  /// after creation: the plane is formed then, over memory fixed here.
+  private let mpPlaneRuns: UnsafeMutableBufferPointer<UInt64>
   /// Subflow-sequence-keyed mapping table: the source of truth for DSS
   /// emission. First-subflow mode populates it linearly at first emission;
   /// session mode installs mappings from the scheduler. Retransmissions
   /// look up by sequence — a mapping, once bound, never changes (RFC 8684
   /// §3.3.1 first-copy binding).
-  private let mpMappings = MpMappingSlab()
+  private let mpMappings: MpMappingSlab
   /// Session mode: mappings arrive from the scheduler instead of being
   /// derived linearly. Set once by composition before data flows.
   private var mpExternalMappings = false
@@ -895,7 +924,7 @@ public struct TcpConnection: ~Copyable {
   /// the full data sequence numbers of inbound DSS checksum failures —
   /// RFC 8684 §3.7 requires MP_FAIL to name the failing segment's exact
   /// start, not a count or the receiver's ack position.
-  private let mpEvents = MpSubflowEventSlab()
+  private let mpEvents: MpSubflowEventSlab
   /// A finite inbound mapping whose payload spans several contiguous TCP
   /// segments. Payload copies are bounded by the 16-bit wire length and
   /// retained only until the checksum can be validated; no byte enters the
@@ -924,7 +953,7 @@ public struct TcpConnection: ~Copyable {
   /// conservative RFC 7413 limit and a segmentation superframe by the frame
   /// cap less the maximum headers. The request adds the maximum IP/TCP
   /// header before it knows how many option bytes the segment will actually use.
-  private static func segmentScratchBytes(path: TcpPath) -> Int {
+  static func segmentScratchBytes(path: TcpPath) -> Int {
     let header = path.headerLength(optionBytes: tcpOptionLimit)
     let fastOpenPayload = path.ip == 20 ? 536 : 1220
     let frameCap = min(path.tcpSegmentationFrameBytes, 65_535)
@@ -933,15 +962,37 @@ public struct TcpConnection: ~Copyable {
   }
 
   /// Supply a private per-connection timestamp offset to offer timestamps.
+  ///
+  /// The connection allocates nothing: every ring, table and scratch it
+  /// works over is a slice of the owner-supplied slab `slabWords`/`slabBytes`,
+  /// laid out by `TcpConnectionLayout` for these creation parameters. The
+  /// slab must be at least the layout's `wordCount` words and `byteCount`
+  /// bytes; larger memory is a uniform slot the layout uses a prefix of.
+  /// `ownsSlab` is only for the hosted creation that made the memory: the
+  /// connection releases it at destruction. A creation that returns nil has
+  /// touched nothing — the slab remains the caller's.
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
     timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
     multipathKey: UInt64? = nil, multipathRequireChecksum: Bool = false,
-    multipathJoin: MpJoinHandshake? = nil
+    multipathJoin: MpJoinHandshake? = nil,
+    slabWords: UnsafeMutableBufferPointer<UInt64>,
+    slabBytes: UnsafeMutableRawBufferPointer, ownsSlab: Bool
   ) {
     guard multipathKey == nil || multipathJoin == nil, !multipathRequireChecksum || multipathKey != nil,
       (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
-      let window = TcpReceiveSlab(next: 0, capacity: receiveBytes, sackNegotiated: false)
+      let layout = TcpConnectionLayout(
+        sendBudget: Self.outputByteCapacity, receiveBytes: receiveBytes,
+        scratchBytes: Self.segmentScratchBytes(path: path))
+    else { return nil }
+    precondition(
+      slabWords.count >= layout.wordCount && slabBytes.count >= layout.byteCount,
+      "connection slab smaller than its layout")
+    guard
+      let window = TcpReceiveSlab(
+        next: 0, capacity: receiveBytes, sackNegotiated: false,
+        ring: TcpConnectionLayout.slice(slabBytes, layout.receiveBytesRange),
+        runs: TcpConnectionLayout.slice(slabWords, layout.runWords))
     else { return nil }
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
@@ -952,7 +1003,22 @@ public struct TcpConnection: ~Copyable {
     mpSendBase = initialSequence &+ 1
     roundSeq = initialSequence
     self.path = path
-    segmentRoom = TcpSegmentScratchSlab(byteCount: Self.segmentScratchBytes(path: path))
+    output = TcpOutputSlab(
+      words: TcpConnectionLayout.slice(slabWords, layout.outputWords),
+      bytes: TcpConnectionLayout.slice(slabBytes, layout.outputBytesRange))
+    flights = TcpFlightSlab(
+      words: TcpConnectionLayout.slice(slabWords, layout.flightWords),
+      bytes: TcpConnectionLayout.slice(slabBytes, layout.flightBytesRange))
+    referenceHolds = TcpReferenceHoldSlab(
+      words: TcpConnectionLayout.slice(slabWords, layout.holdWords))
+    mpMappings = MpMappingSlab(words: TcpConnectionLayout.slice(slabWords, layout.mappingWords))
+    mpEvents = MpSubflowEventSlab(words: TcpConnectionLayout.slice(slabWords, layout.eventWords))
+    mpPlaneRuns = TcpConnectionLayout.slice(slabWords, layout.planeWords)
+    self.slabWords = slabWords
+    self.slabBytes = slabBytes
+    slabOwned = ownsSlab
+    segmentRoom = TcpSegmentScratchSlab(
+      bytes: TcpConnectionLayout.slice(slabBytes, layout.scratchRange))
     next = initialSequence
     una = initialSequence
     capacity = receiveBytes
@@ -968,13 +1034,18 @@ public struct TcpConnection: ~Copyable {
   // segment. No full-sized receive buffer is allocated for the initial SYN.
   // `payload` is the SYN's payload, of which the prefix the listener
   // accepted with a Fast Open cookie becomes the first bytes received.
+  /// `slabWords`/`slabBytes`/`ownsSlab` are the owner-supplied slab exactly
+  /// as in the active open: the connection allocates nothing, and a refused
+  /// creation leaves the slab in the caller's hands.
   init?(
     accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn,
     payload: PacketBytes = PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)), capacity: Int,
     timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr,
     multipathResponder: MpResponder? = nil,
     multipathJoinResponder: MpJoinResponder? = nil,
-    earlySynReceived: Bool = false
+    earlySynReceived: Bool = false,
+    slabWords: UnsafeMutableBufferPointer<UInt64>,
+    slabBytes: UnsafeMutableRawBufferPointer, ownsSlab: Bool
   ) {
     mpPassive = multipathResponder
     mpJoinPassive = multipathJoinResponder
@@ -990,14 +1061,39 @@ public struct TcpConnection: ~Copyable {
       accurate = true
       expectHandshakeAce = true
     }
+    guard
+      let layout = TcpConnectionLayout(
+        sendBudget: Self.outputByteCapacity, receiveBytes: capacity,
+        scratchBytes: Self.segmentScratchBytes(path: path))
+    else { return nil }
+    precondition(
+      slabWords.count >= layout.wordCount && slabBytes.count >= layout.byteCount,
+      "connection slab smaller than its layout")
     guard let accepted = payload.slice(0, peer.fastOpenAcceptedBytes),
       let window = TcpReceiveSlab(
         next: peer.sequence &+ 1,
         capacity: peer.scale == nil ? min(65535, capacity) : capacity, sackNegotiated: peer.sack,
-        swsMss: min(Int(peer.mss ?? UInt16(path.ip == 20 ? 536 : 1220)), path.mss))
+        swsMss: min(Int(peer.mss ?? UInt16(path.ip == 20 ? 536 : 1220)), path.mss),
+        ring: TcpConnectionLayout.slice(slabBytes, layout.receiveBytesRange),
+        runs: TcpConnectionLayout.slice(slabWords, layout.runWords))
     else { return nil }
     self.path = path
-    segmentRoom = TcpSegmentScratchSlab(byteCount: Self.segmentScratchBytes(path: path))
+    output = TcpOutputSlab(
+      words: TcpConnectionLayout.slice(slabWords, layout.outputWords),
+      bytes: TcpConnectionLayout.slice(slabBytes, layout.outputBytesRange))
+    flights = TcpFlightSlab(
+      words: TcpConnectionLayout.slice(slabWords, layout.flightWords),
+      bytes: TcpConnectionLayout.slice(slabBytes, layout.flightBytesRange))
+    referenceHolds = TcpReferenceHoldSlab(
+      words: TcpConnectionLayout.slice(slabWords, layout.holdWords))
+    mpMappings = MpMappingSlab(words: TcpConnectionLayout.slice(slabWords, layout.mappingWords))
+    mpEvents = MpSubflowEventSlab(words: TcpConnectionLayout.slice(slabWords, layout.eventWords))
+    mpPlaneRuns = TcpConnectionLayout.slice(slabWords, layout.planeWords)
+    self.slabWords = slabWords
+    self.slabBytes = slabBytes
+    slabOwned = ownsSlab
+    segmentRoom = TcpSegmentScratchSlab(
+      bytes: TcpConnectionLayout.slice(slabBytes, layout.scratchRange))
     self.capacity = capacity
     self.timestampOffset = timestampOffset
     retryLimit = 5
@@ -1092,7 +1188,7 @@ public struct TcpConnection: ~Copyable {
     else { return 0 }
     let payload = tcpSegmentationActive ? tcpSegmentationPayloadLimit : outputLimit
     return flightRecordEmission(
-      nagleEmission(max(0, min(sendAllowance, payload, sendBufferRemaining))), segment: outputLimit)
+      nagleEmission(max(0, min(sendAllowance, min(payload, sendBufferRemaining)))), segment: outputLimit)
   }
   /// Bytes a buffered endpoint write can accept into kernel ownership right
   /// now. Unlike `writableBytes` this is not a one-shot transmission size:
@@ -1517,7 +1613,7 @@ public struct TcpConnection: ~Copyable {
     mpChecksum = checksum
     mpRecvTip = peerIdsn &+ 1
     mpSendAcked = localIdsn &+ 1
-    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
+    mpPlane = MpConnectionPlane(idsn: peerIdsn &+ 1, runs: mpPlaneRuns)
   }
   /// Passive arming runs in the accepted init, not at establish — accepted
   /// connections are born established and never pass through it. The
@@ -1532,7 +1628,7 @@ public struct TcpConnection: ~Copyable {
     mpChecksum = checksum
     mpRecvTip = peerIdsn &+ 1
     mpSendAcked = localIdsn &+ 1
-    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
+    mpPlane = MpConnectionPlane(idsn: peerIdsn &+ 1, runs: mpPlaneRuns)
   }
   /// Connection-level sequence of a subflow position, linear on the first
   /// subflow. nil when not capable.
@@ -1954,9 +2050,7 @@ public struct TcpConnection: ~Copyable {
     // — the subflow's own rx window delivers these same bytes to the
     // endpoint, and multi-subflow reordering is the session layer's input
     // path, not this one.
-    if mpPlane?.receive(
-      dsn: fullDsn, payload: p.payload, dataFin: dss.dataFin, capacity: capacity) == true
-    {
+    if mpPlane?.receive(dsn: fullDsn, payload: p.payload, dataFin: dss.dataFin) == true {
       mpPeerFin = true
     }
     if let position = mpPlane?.dataAck { mpRecvTip = position }
@@ -2041,7 +2135,7 @@ public struct TcpConnection: ~Copyable {
     mpChecksum = checksum
     mpRecvTip = peerIdsn &+ 1
     mpSendAcked = localIdsn &+ 1
-    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
+    mpPlane = MpConnectionPlane(idsn: peerIdsn &+ 1, runs: mpPlaneRuns)
     return true
   }
   /// Passive-side arming of a joined subflow: the listener validated the
@@ -2055,7 +2149,7 @@ public struct TcpConnection: ~Copyable {
     mpChecksum = checksum
     mpRecvTip = peerIdsn &+ 1
     mpSendAcked = localIdsn &+ 1
-    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
+    mpPlane = MpConnectionPlane(idsn: peerIdsn &+ 1, runs: mpPlaneRuns)
     return true
   }
   /// Join handshake outcome for composition/tests.
@@ -2640,7 +2734,7 @@ public struct TcpConnection: ~Copyable {
       bytesSent += 1
       return 1
     }
-    let offered = min(payload, bytes.count, sendBufferRemaining)
+    let offered = min(payload, min(bytes.count, sendBufferRemaining))
     let usable = usablePeerWindowBytes
     var permitted = senderSwsWindowPermits(queued: offered, usable: usable)
     if !permitted, offered > 0, usable > 0 {
@@ -2848,11 +2942,11 @@ public struct TcpConnection: ~Copyable {
       if ack {
         if multipath != nil {
           multipath?.receiveSynAck(option: p.multipath(0))
-          if multipath?.ackOptionBody() != nil { mpAckOwed = true }
+          if multipath?.ackOptionOwed == true { mpAckOwed = true }
         }
         if mpJoin != nil {
           mpJoin?.receiveSynAck(option: p.multipath(1))
-          if mpJoin?.ackOptionBody() != nil { joinConfirmation = .proofOwed }
+          if mpJoin?.ackOptionOwed == true { joinConfirmation = .proofOwed }
           if mpJoin?.outcome == .failed { mpJoinRejectPending = true }
         }
         if let echo = p.options.timestampEcho { latestTimestampEcho = echo }
@@ -3426,7 +3520,7 @@ public struct TcpConnection: ~Copyable {
   /// The effective maximum segment: peer advertisement, path MTU and the
   /// PMTUD ceiling, whichever is tightest.
   var effectiveMss: Int {
-    min(peerMss, path.mss, pmtuCap ?? Int.max)
+    min(peerMss, min(path.mss, pmtuCap ?? Int.max))
   }
   var outputLimit: Int {
     let multipathBytes =
@@ -3778,7 +3872,7 @@ public struct TcpConnection: ~Copyable {
     while !output.isEmpty {
       let tsoLimit = tcpSegmentationActive ? tcpSegmentationPayloadLimit : payload
       let swsAllowance = senderSwsOutputAllowance(at: now)
-      let allowance = min(sendAllowance, tsoLimit, swsAllowance)
+      let allowance = min(sendAllowance, min(tsoLimit, swsAllowance))
       // One segment is owned bytes or one source range, so emission stops
       // at the end of the head run.
       // Use the records still free, but never invent a larger segment

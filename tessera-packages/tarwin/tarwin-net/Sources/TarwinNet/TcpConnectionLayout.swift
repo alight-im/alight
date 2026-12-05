@@ -38,13 +38,14 @@
 public struct TcpConnectionLayout: Equatable, Sendable {
   /// Ranges of the words buffer, in order: output ring words, flight ring
   /// words, reference-hold words, receive run words, multipath mapping
-  /// ring words, subflow event queue words.
+  /// ring words, subflow event queue words, connection-plane run words.
   public let outputWords: Range<Int>
   public let flightWords: Range<Int>
   public let holdWords: Range<Int>
   public let runWords: Range<Int>
   public let mappingWords: Range<Int>
   public let eventWords: Range<Int>
+  public let planeWords: Range<Int>
   /// Ranges of the bytes buffer, in order: receive ring, output ring,
   /// flight ring, emission scratch.
   public let receiveBytesRange: Range<Int>
@@ -93,6 +94,14 @@ public struct TcpConnectionLayout: Equatable, Sendable {
       inbound: 16, control: 16, resets: 4, acknowledgments: 16, dataAcks: 16,
       checksumFailures: 8)
   }
+  /// Run words of the connection-level multipath receive plane. On the
+  /// first subflow the connection ingests only bytes exactly at the
+  /// data-sequence tip, so the plane's ring capacity is zero and these
+  /// words are never read nor written; they exist because the stream
+  /// form takes its run storage on every call. 32 matches the capacity
+  /// the array-owning plane reserved, keeping the door open to a
+  /// nonzero ring without a layout change.
+  public static var planeRunWords: Int { 32 }
 
   /// Compute the slab layout for one connection, or nil when a parameter
   /// is outside what the ring forms admit. `scratchBytes` is the
@@ -136,6 +145,8 @@ public struct TcpConnectionLayout: Equatable, Sendable {
     wordAt += mappingWordCount
     eventWords = wordAt..<(wordAt + eventWordCount)
     wordAt += eventWordCount
+    planeWords = wordAt..<(wordAt + TcpConnectionLayout.planeRunWords)
+    wordAt += TcpConnectionLayout.planeRunWords
 
     var byteAt = 0
     receiveBytesRange = byteAt..<(byteAt + receiveBytes)
@@ -148,7 +159,7 @@ public struct TcpConnectionLayout: Equatable, Sendable {
   }
 
   /// Words the slab's words buffer must hold.
-  public var wordCount: Int { eventWords.upperBound }
+  public var wordCount: Int { planeWords.upperBound }
   /// Bytes the slab's bytes buffer must hold.
   public var byteCount: Int { scratchRange.upperBound }
   /// The slab's memory footprint, for owner accounting.

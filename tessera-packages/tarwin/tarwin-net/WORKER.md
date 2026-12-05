@@ -452,9 +452,43 @@ kernel-profile list plus its forms:
    shape. The growing `MpMappingQueue`/`MpSubflowEventQueue` wrappers no
    longer reach the connection; deleting them is part of the later
    LegacyArrayForms retirement.
-6. Array-form emission/input adapters in LegacyArrayForms stay hosted —
+7. Array-form emission/input adapters in LegacyArrayForms stay hosted —
    the kernel profile speaks `TcpEmission`/`TcpArrival` directly, which
    the file already does internally.
+
+Step 1 storage migration LANDED (NET-111): the slab is owner-supplied end
+to end. Every slab structure (`TcpOutputSlab`, `TcpFlightSlab`,
+`TcpReferenceHoldSlab`, `TcpSegmentScratchSlab`, `TcpReceiveSlab`,
+`MpMappingSlab`, `MpSubflowEventSlab`) attaches caller memory instead of
+allocating; `TcpConnection` takes `slabWords`/`slabBytes` plus an
+ownership flag in its primitive initializers, sizes them against
+`TcpConnectionLayout` (which grows `planeWords`, 32 run words for the
+capacity-zero multipath receive plane the connection carries inline as
+`MpConnectionPlane`), and deallocates only what it owns. Hosted
+allocation moves to `TcpConnectionHosted.swift`, deliberately outside
+the kernel-profile list: the two initializers the hosted surface
+answers validate exactly what the primitive initializers validate,
+allocate the layout's memory and delegate with `ownsSlab: true`. A
+creation returning nil touches nothing. Variadic `min`/`max` nests and
+interpolated precondition messages — both silent array machinery — are
+out of the file. `MpHandshake`/`MpJoinHandshake` answer
+`ackOptionOwed` without reaching the acknowledging body.
+
+What still blocks `TcpConnection` in `check-kernel-profile.sh`'s compiled
+list: the `-no-allocations` compile of the full set fails on three
+instantiations no user code names — `_ContiguousArrayStorage<String.Index>`,
+`_ContiguousArrayStorage<UInt8>` and
+`__SwiftNativeNSArrayWithContiguousStorage` — all at `<unknown>:0`.
+Forensics so far: the base set (everything but TcpConnection) compiles
+clean; the post-optimization IR of the full set contains zero allocation
+call sites, so every array the diagnostic sees is dead before codegen and
+the failure is pre-DCE instantiation liveness, not a real allocation;
+a probe exercising `MpCapable.decode`/`MpJoin.decode`/`mpJoinHmac` over
+the base set reproduces nothing, ruling out the multipath decode/HMAC
+path. The next move is a probe bisection of what TcpConnection uniquely
+reaches — slab formatting inits, the receive plane, InlineArray<13,
+UInt32> multipath option access — adding one surface at a time to the
+probe until the instantiations appear.
 
 ### Step 2: the pump and worker object graph
 

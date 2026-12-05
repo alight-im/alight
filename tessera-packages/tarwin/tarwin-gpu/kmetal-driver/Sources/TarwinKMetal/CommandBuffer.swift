@@ -20,6 +20,8 @@ public enum KMetalCommandKind: UInt8 {
   /// Run a render pipeline whose indices and draw geometry the device reads
   /// from validated index and indirect-arguments buffers at execution time.
   case indirectIndexedDraw = 8
+  /// Copy a validated texel region between two textures.
+  case textureCopy = 9
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -42,6 +44,9 @@ public enum KMetalCommandRefusal: Equatable {
   case invalidDispatch
   /// The draw geometry is not representable exactly.
   case invalidDraw
+  /// The texture copy geometry, usage or object pair is not one the contract
+  /// admits.
+  case invalidTextureCopy
   /// The command storage is full.
   case full
   /// The command buffer was committed; it records nothing more.
@@ -234,6 +239,91 @@ public struct KMetalRecordedIndirectIndexedDraw: Equatable {
   public let pipeline: KMetalRecordedPipeline
 }
 
+/// A texel position inside one mip level and slice of a texture. Coordinates
+/// are exact unsigned texel coordinates; negative client input never reaches
+/// this driver contract.
+public struct KMetalTextureOrigin: Equatable {
+  public let x: UInt64
+  public let y: UInt64
+  public let z: UInt64
+
+  public init(x: UInt64 = 0, y: UInt64 = 0, z: UInt64 = 0) {
+    self.x = x
+    self.y = y
+    self.z = z
+  }
+}
+
+/// A texel extent on three axes.
+public struct KMetalTextureExtent: Equatable {
+  public let width: UInt64
+  public let height: UInt64
+  public let depth: UInt64
+
+  public init(width: UInt64, height: UInt64, depth: UInt64 = 1) {
+    self.width = width
+    self.height = height
+    self.depth = depth
+  }
+}
+
+/// The frozen texture facts a copy command carries. They are copied out of
+/// admission when the command is encoded so execution never depends on a
+/// client reference that may close while the batch is in flight.
+public struct KMetalRecordedTexture: Equatable {
+  public let ticket: KMetalTexture
+  public let binding: UInt64
+  public let width: UInt32
+  public let height: UInt32
+  public let depth: UInt32
+  public let layers: UInt32
+  public let mipLevels: UInt32
+  public let sampleCount: UInt32
+  public let format: UInt32
+  public let layout: UInt32
+  public let compression: UInt32
+  public let usage: UInt64
+
+  internal init(ticket: KMetalTexture, description: KMetalTextureDescription) {
+    self.ticket = ticket
+    binding = description.binding
+    width = description.width
+    height = description.height
+    depth = description.depth
+    layers = description.layers
+    mipLevels = description.mipLevels
+    sampleCount = description.sampleCount
+    format = description.format
+    layout = description.layout
+    compression = description.compression
+    usage = description.usage
+  }
+
+  internal func matches(_ description: KMetalTextureDescription) -> Bool {
+    binding == description.binding && width == description.width && height == description.height
+      && depth == description.depth && layers == description.layers
+      && mipLevels == description.mipLevels && sampleCount == description.sampleCount
+      && format == description.format && layout == description.layout
+      && compression == description.compression && usage == description.usage
+  }
+}
+
+/// One texture-to-texture copy. The origins and size are exact texel geometry
+/// validated against the two textures' mip levels; slice, compressed-block and
+/// family layout constraints beyond that geometry remain the family backend's
+/// command validation.
+public struct KMetalRecordedTextureCopy: Equatable {
+  public let source: KMetalRecordedTexture
+  public let destination: KMetalRecordedTexture
+  public let sourceSlice: UInt32
+  public let sourceLevel: UInt32
+  public let sourceOrigin: KMetalTextureOrigin
+  public let destinationSlice: UInt32
+  public let destinationLevel: UInt32
+  public let destinationOrigin: KMetalTextureOrigin
+  public let size: KMetalTextureExtent
+}
+
 /// One recorded command, validated and copied into private storage when it
 /// was encoded (Tarwin.md section 22.5 rule 3: validation happens on private
 /// copies). What it carries is the driver's evidence — the local object
@@ -261,6 +351,8 @@ public struct KMetalRecordedCommand: Equatable {
   public let indirectDraw: KMetalRecordedIndirectDraw?
   /// The frozen indirect indexed draw; nil for every other command.
   public let indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
+  /// The frozen texture copy; nil for every other command.
+  public let textureCopy: KMetalRecordedTextureCopy?
 }
 
 /// Caller-owned storage of one command.
@@ -277,6 +369,7 @@ public struct KMetalCommandSlot {
   internal var indexedDraw: KMetalRecordedIndexedDraw?
   internal var indirectDraw: KMetalRecordedIndirectDraw?
   internal var indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
+  internal var textureCopy: KMetalRecordedTextureCopy?
 
   public init() {}
 }
@@ -346,7 +439,8 @@ public struct KMetalCommandBuffer: ~Copyable {
       kind: slot.kind, destination: slot.destination, source: slot.source, value: slot.value,
       dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch,
       draw: slot.draw, indexedDraw: slot.indexedDraw,
-      indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw)
+      indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw,
+      textureCopy: slot.textureCopy)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -363,7 +457,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     indirectDispatch: KMetalRecordedIndirectDispatch? = nil,
     draw: KMetalRecordedDraw? = nil, indexedDraw: KMetalRecordedIndexedDraw? = nil,
     indirectDraw: KMetalRecordedIndirectDraw? = nil,
-    indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw? = nil
+    indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw? = nil,
+    textureCopy: KMetalRecordedTextureCopy? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -377,6 +472,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].indexedDraw = indexedDraw
     slots[count].indirectDraw = indirectDraw
     slots[count].indirectIndexedDraw = indirectIndexedDraw
+    slots[count].textureCopy = textureCopy
     count += 1
     return nil
   }
@@ -672,8 +768,105 @@ public struct KMetalCommandBuffer: ~Copyable {
       threadsPerThreadgroup: nil, arguments: range)
   }
 
+  private static func mipDimension(_ base: UInt32, level: UInt32) -> UInt64 {
+    let shifts = min(level, 32)
+    let shifted = shifts == 32 ? 0 : base >> shifts
+    return UInt64(max(1, shifted))
+  }
+
+  private static func textureRegionFits(
+    _ origin: KMetalTextureOrigin, size: KMetalTextureExtent,
+    description: KMetalTextureDescription, level: UInt32
+  ) -> Bool {
+    let width = mipDimension(description.width, level: level)
+    let height = mipDimension(description.height, level: level)
+    let depth = mipDimension(description.depth, level: level)
+    return origin.x <= width && size.width <= width - origin.x
+      && origin.y <= height && size.height <= height - origin.y
+      && origin.z <= depth && size.depth <= depth - origin.z
+  }
+
+  private static func texelSpansOverlap(
+    _ firstStart: UInt64, _ firstCount: UInt64, _ secondStart: UInt64, _ secondCount: UInt64
+  ) -> Bool {
+    firstStart < secondStart + secondCount && secondStart < firstStart + firstCount
+  }
+
+  private static func textureRegionsOverlap(
+    sourceOrigin: KMetalTextureOrigin, destinationOrigin: KMetalTextureOrigin,
+    size: KMetalTextureExtent
+  ) -> Bool {
+    texelSpansOverlap(sourceOrigin.x, size.width, destinationOrigin.x, size.width)
+      && texelSpansOverlap(sourceOrigin.y, size.height, destinationOrigin.y, size.height)
+      && texelSpansOverlap(sourceOrigin.z, size.depth, destinationOrigin.z, size.depth)
+  }
+
+  /// Record a copy of a texel region between two textures of the same live
+  /// context (Tarwin.md sections 22.5, 22.6, 22.7 and 22.8). Encoding
+  /// validates the context and render operation class, resolves both textures
+  /// again rather than trusting client object numbers, requires explicit
+  /// blit-source and blit-destination usage, checks exact format, compression
+  /// and sample-count compatibility, the destination and source slices and
+  /// mip levels, and the whole region against both mip extents. A region of
+  /// zero extent is no submission at all. Two regions of one binding in one
+  /// slice and level must be disjoint; compressed-block alignment, layout
+  /// constraints and hardware limits are the family backend's validation,
+  /// since those facts are family-private. The recorded command freezes both
+  /// texture admissions, and the texture-aware commit counts both objects so
+  /// memory cannot leave while the device may still read or write them.
+  public mutating func copy(
+    from sourceTexture: KMetalTexture, sourceSlice: UInt32, sourceLevel: UInt32,
+    sourceOrigin: KMetalTextureOrigin, size: KMetalTextureExtent,
+    to destinationTexture: KMetalTexture, destinationSlice: UInt32,
+    destinationLevel: UInt32, destinationOrigin: KMetalTextureOrigin,
+    context: borrowing KMetalContext, textures: borrowing KMetalTextureTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard size.width != 0, size.height != 0, size.depth != 0 else { return .invalidTextureCopy }
+    guard
+      let sourceDescription = textures.resolve(sourceTexture, context: context),
+      let destinationDescription = textures.resolve(destinationTexture, context: context)
+    else { return .invalidTextureCopy }
+    guard
+      sourceDescription.permitsUsage(KMetalTextureUsage.blitSource),
+      destinationDescription.permitsUsage(KMetalTextureUsage.blitDestination),
+      sourceDescription.format == destinationDescription.format,
+      sourceDescription.compression == destinationDescription.compression,
+      sourceDescription.sampleCount == destinationDescription.sampleCount,
+      sourceSlice < sourceDescription.layers, sourceLevel < sourceDescription.mipLevels,
+      destinationSlice < destinationDescription.layers,
+      destinationLevel < destinationDescription.mipLevels,
+      Self.textureRegionFits(
+        sourceOrigin, size: size, description: sourceDescription, level: sourceLevel),
+      Self.textureRegionFits(
+        destinationOrigin, size: size, description: destinationDescription,
+        level: destinationLevel)
+    else { return .invalidTextureCopy }
+    if sourceDescription.binding == destinationDescription.binding,
+      sourceSlice == destinationSlice, sourceLevel == destinationLevel,
+      Self.textureRegionsOverlap(
+        sourceOrigin: sourceOrigin, destinationOrigin: destinationOrigin, size: size)
+    { return .overlapping }
+    let copy = KMetalRecordedTextureCopy(
+      source: KMetalRecordedTexture(ticket: sourceTexture, description: sourceDescription),
+      destination: KMetalRecordedTexture(ticket: destinationTexture, description: destinationDescription),
+      sourceSlice: sourceSlice, sourceLevel: sourceLevel, sourceOrigin: sourceOrigin,
+      destinationSlice: destinationSlice, destinationLevel: destinationLevel,
+      destinationOrigin: destinationOrigin, size: size)
+    return record(
+      kind: .textureCopy, destination: Self.emptyRange(), source: nil, value: 0,
+      textureCopy: copy)
+  }
+
   private func recordsPipelineWork() -> Bool {
     for index in 0..<count where slots[index].live && Self.isPipelineWork(slots[index].kind) {
+      return true
+    }
+    return false
+  }
+
+  private func recordsTextureWork() -> Bool {
+    for index in 0..<count where slots[index].live && slots[index].kind == .textureCopy {
       return true
     }
     return false
@@ -683,7 +876,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     switch kind {
     case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
       return true
-    case .fill, .copy: return false
+    case .fill, .copy, .textureCopy: return false
     }
   }
 
@@ -912,6 +1105,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: borrowing KMetalBufferTable
   ) -> Bool {
+    if slot.kind == .textureCopy { return true }
     if slot.kind == .dispatch || slot.kind == .draw { return true }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch,
@@ -965,7 +1159,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     case .indirectIndexedDraw:
       pipeline = slot.indirectIndexedDraw?.pipeline
       render = true
-    case .fill, .copy:
+    case .fill, .copy, .textureCopy:
       return true
     }
     guard let pipeline,
@@ -986,6 +1180,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: inout KMetalBufferTable
   ) -> Bool {
+    if slot.kind == .textureCopy { return true }
     if slot.kind == .dispatch || slot.kind == .draw { return true }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch else { return false }
@@ -1020,6 +1215,7 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func endBufferUses(
     of slot: KMetalCommandSlot, buffers: inout KMetalBufferTable
   ) {
+    if slot.kind == .textureCopy { return }
     if slot.kind == .dispatch || slot.kind == .draw { return }
     if slot.kind == .indirectDispatch {
       if let indirect = slot.indirectDispatch { buffers.endUse(indirect.arguments.buffer) }
@@ -1064,7 +1260,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       ticket = slot.indirectDraw?.pipeline.ticket
     case .indirectIndexedDraw:
       ticket = slot.indirectIndexedDraw?.pipeline.ticket
-    case .fill, .copy:
+    case .fill, .copy, .textureCopy:
       return true
     }
     guard let ticket else { return false }
@@ -1089,18 +1285,56 @@ public struct KMetalCommandBuffer: ~Copyable {
     }
   }
 
+  private static func validateTextureUse(
+    of slot: KMetalCommandSlot, context: borrowing KMetalContext,
+    textures: borrowing KMetalTextureTable
+  ) -> Bool {
+    guard slot.kind == .textureCopy else { return true }
+    guard let copy = slot.textureCopy,
+      let source = textures.resolve(copy.source.ticket, context: context),
+      copy.source.matches(source),
+      let destination = textures.resolve(copy.destination.ticket, context: context),
+      copy.destination.matches(destination),
+      source.permitsUsage(KMetalTextureUsage.blitSource),
+      destination.permitsUsage(KMetalTextureUsage.blitDestination)
+    else { return false }
+    return true
+  }
+
+  private static func beginTextureUse(
+    of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
+  ) -> Bool {
+    guard slot.kind == .textureCopy else { return true }
+    guard let copy = slot.textureCopy else { return false }
+    guard textures.retain(copy.source.ticket) else { return false }
+    guard textures.retain(copy.destination.ticket) else {
+      textures.release(copy.source.ticket)
+      return false
+    }
+    return true
+  }
+
+  private static func endTextureUse(
+    of slot: KMetalCommandSlot, textures: inout KMetalTextureTable
+  ) {
+    guard slot.kind == .textureCopy, let copy = slot.textureCopy else { return }
+    textures.release(copy.destination.ticket)
+    textures.release(copy.source.ticket)
+  }
+
   /// Submit explicitly (Tarwin.md section 22.8 rule 1) a batch with no
-  /// dispatch or draw. Every buffer a recorded command names is validated
-  /// again against the live context and epoch — nothing submitted earlier is
-  /// trusted — and then counts one use for each command that names it, so its
-  /// memory cannot leave while the device may still hold the command. False,
-  /// with nothing counted, when the context no longer admits work, any buffer
-  /// stopped resolving, or the batch contains a dispatch or draw; such a
-  /// batch is never partially submitted.
+  /// dispatch, draw or texture copy. Every buffer a recorded command names is
+  /// validated again against the live context and epoch — nothing submitted
+  /// earlier is trusted — and then counts one use for each command that names
+  /// it, so its memory cannot leave while the device may still hold the
+  /// command. False, with nothing counted, when the context no longer admits
+  /// work, any buffer stopped resolving, or the batch contains a dispatch,
+  /// draw or texture copy; such a batch is never partially submitted.
   public mutating func commit(
     context: borrowing KMetalContext, buffers: inout KMetalBufferTable
   ) -> Bool {
-    guard !committed, !finished, count != 0, admits(context) == nil, !recordsPipelineWork()
+    guard !committed, !finished, count != 0, admits(context) == nil, !recordsPipelineWork(),
+      !recordsTextureWork()
     else { return false }
     for index in 0..<count where !Self.validateBufferUses(
       of: slots[index], context: context, buffers: buffers)
@@ -1125,16 +1359,17 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   /// Submit explicitly a batch that may contain compute dispatches and
-  /// draws. Every buffer and pipeline is revalidated against the live context
-  /// and epoch, then counted once per command that names it. The frozen
-  /// dispatch and draw facts must still be exactly what the live pipeline
-  /// admission resolves to. False with nothing counted when any object
-  /// stopped resolving; the batch is never partially submitted.
+  /// draws but no texture copy. Every buffer and pipeline is revalidated
+  /// against the live context and epoch, then counted once per command that
+  /// names it. The frozen dispatch and draw facts must still be exactly what
+  /// the live pipeline admission resolves to. False with nothing counted when
+  /// any object stopped resolving; the batch is never partially submitted.
   public mutating func commit(
     context: borrowing KMetalContext, buffers: inout KMetalBufferTable,
     pipelines: inout KMetalPipelineTable
   ) -> Bool {
-    guard !committed, !finished, count != 0, admits(context) == nil else { return false }
+    guard !committed, !finished, count != 0, admits(context) == nil, !recordsTextureWork()
+    else { return false }
     for index in 0..<count {
       let slot = slots[index]
       guard
@@ -1169,6 +1404,101 @@ public struct KMetalCommandBuffer: ~Copyable {
     return true
   }
 
+  /// Submit explicitly a batch with no dispatch or draw that may contain
+  /// texture copies. Buffers and textures are revalidated, then each object
+  /// is counted once per command that names it; failure rolls every counted
+  /// use back, so the batch is never partially submitted.
+  public mutating func commit(
+    context: borrowing KMetalContext, buffers: inout KMetalBufferTable,
+    textures: inout KMetalTextureTable
+  ) -> Bool {
+    guard !committed, !finished, count != 0, admits(context) == nil, !recordsPipelineWork()
+    else { return false }
+    for index in 0..<count {
+      let slot = slots[index]
+      guard
+        Self.validateBufferUses(of: slot, context: context, buffers: buffers),
+        Self.validateTextureUse(of: slot, context: context, textures: textures)
+      else { return false }
+    }
+    var counted = 0
+    var failed = false
+    while counted < count, !failed {
+      let slot = slots[counted]
+      if Self.beginBufferUses(of: slot, context: context, buffers: &buffers) {
+        if Self.beginTextureUse(of: slot, textures: &textures) {
+          counted += 1
+        } else {
+          Self.endBufferUses(of: slot, buffers: &buffers)
+          failed = true
+        }
+      } else {
+        failed = true
+      }
+    }
+    guard !failed else {
+      for index in 0..<counted {
+        let slot = slots[index]
+        Self.endTextureUse(of: slot, textures: &textures)
+        Self.endBufferUses(of: slot, buffers: &buffers)
+      }
+      return false
+    }
+    committed = true
+    return true
+  }
+
+  /// Submit explicitly a batch that may contain compute dispatches, draws
+  /// and texture copies. Every object is revalidated and counted once per
+  /// command that names it; the frozen texture and pipeline facts must still
+  /// be exactly what live admission resolves to.
+  public mutating func commit(
+    context: borrowing KMetalContext, buffers: inout KMetalBufferTable,
+    textures: inout KMetalTextureTable, pipelines: inout KMetalPipelineTable
+  ) -> Bool {
+    guard !committed, !finished, count != 0, admits(context) == nil else { return false }
+    for index in 0..<count {
+      let slot = slots[index]
+      guard
+        Self.validateBufferUses(of: slot, context: context, buffers: buffers),
+        Self.validatePipelineUse(of: slot, context: context, pipelines: pipelines),
+        Self.validateTextureUse(of: slot, context: context, textures: textures)
+      else { return false }
+    }
+    var counted = 0
+    var failed = false
+    while counted < count, !failed {
+      let slot = slots[counted]
+      if Self.beginBufferUses(of: slot, context: context, buffers: &buffers) {
+        if Self.beginTextureUse(of: slot, textures: &textures) {
+          if Self.beginPipelineUse(of: slot, context: context, pipelines: &pipelines) {
+            counted += 1
+          } else {
+            Self.endTextureUse(of: slot, textures: &textures)
+            Self.endBufferUses(of: slot, buffers: &buffers)
+            failed = true
+          }
+        } else {
+          Self.endBufferUses(of: slot, buffers: &buffers)
+          failed = true
+        }
+      } else {
+        failed = true
+      }
+    }
+    guard !failed else {
+      for index in 0..<counted {
+        let slot = slots[index]
+        Self.endPipelineUse(of: slot, pipelines: &pipelines)
+        Self.endTextureUse(of: slot, textures: &textures)
+        Self.endBufferUses(of: slot, buffers: &buffers)
+      }
+      return false
+    }
+    committed = true
+    return true
+  }
+
   /// Abandon an uncommitted buffer: its records are dropped and the storage
   /// is free for another buffer. Nothing was counted, so nothing ends. False
   /// for a committed batch, whose records the executor still reads; that
@@ -1183,11 +1513,10 @@ public struct KMetalCommandBuffer: ~Copyable {
   /// The executor's report that exactly this batch completed or was
   /// discarded: every buffer use `commit` counted ends (Tarwin.md section
   /// 22.6 rule 1). False when the buffer was never committed, was finished
-  /// before, or contains a dispatch or draw; such a batch must finish
-  /// through the pipeline-aware form so its pipeline use ends exactly once
-  /// too.
+  /// before, or contains a dispatch, draw or texture copy; such a batch must
+  /// finish through the form accounting for every object it names.
   public mutating func finish(buffers: inout KMetalBufferTable) -> Bool {
-    guard committed, !finished, !recordsPipelineWork() else { return false }
+    guard committed, !finished, !recordsPipelineWork(), !recordsTextureWork() else { return false }
     finished = true
     for index in 0..<count {
       Self.endBufferUses(of: slots[index], buffers: &buffers)
@@ -1197,15 +1526,50 @@ public struct KMetalCommandBuffer: ~Copyable {
   }
 
   /// The executor's report for a batch committed with pipeline accounting:
-  /// every buffer and pipeline use ends exactly once.
+  /// every buffer and pipeline use ends exactly once. A batch containing a
+  /// texture copy must finish through a texture-aware form.
   public mutating func finish(
     buffers: inout KMetalBufferTable, pipelines: inout KMetalPipelineTable
+  ) -> Bool {
+    guard committed, !finished, !recordsTextureWork() else { return false }
+    finished = true
+    for index in 0..<count {
+      let slot = slots[index]
+      Self.endPipelineUse(of: slot, pipelines: &pipelines)
+      Self.endBufferUses(of: slot, buffers: &buffers)
+      slots[index].live = false
+    }
+    return true
+  }
+
+  /// The executor's report for a batch committed with texture accounting:
+  /// every buffer and texture use ends exactly once.
+  public mutating func finish(
+    buffers: inout KMetalBufferTable, textures: inout KMetalTextureTable
+  ) -> Bool {
+    guard committed, !finished, !recordsPipelineWork() else { return false }
+    finished = true
+    for index in 0..<count {
+      let slot = slots[index]
+      Self.endTextureUse(of: slot, textures: &textures)
+      Self.endBufferUses(of: slot, buffers: &buffers)
+      slots[index].live = false
+    }
+    return true
+  }
+
+  /// The executor's report for a batch committed with texture and pipeline
+  /// accounting: every buffer, texture and pipeline use ends exactly once.
+  public mutating func finish(
+    buffers: inout KMetalBufferTable, textures: inout KMetalTextureTable,
+    pipelines: inout KMetalPipelineTable
   ) -> Bool {
     guard committed, !finished else { return false }
     finished = true
     for index in 0..<count {
       let slot = slots[index]
       Self.endPipelineUse(of: slot, pipelines: &pipelines)
+      Self.endTextureUse(of: slot, textures: &textures)
       Self.endBufferUses(of: slot, buffers: &buffers)
       slots[index].live = false
     }

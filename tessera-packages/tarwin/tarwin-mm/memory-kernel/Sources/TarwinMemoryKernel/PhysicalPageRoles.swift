@@ -9,11 +9,11 @@ import TarwinSecurity
 /// role of the object kind that owns it; everything else is unknown and
 /// therefore refused by the gate.
 ///
-/// File-pager leases are deliberately not guessed. Their frames belong to
-/// the pager rather than to this object space, and this oracle has no
-/// pager-owned reverse metadata yet, so they answer nil until that owner is
-/// composed. Fail-closed unknown is correct there: a writable alias must
-/// never be opened on a role inferred from the requested mapping.
+/// File-pager leases are answered from the memory manager's exact reverse
+/// lease ownership rather than guessed from the requested mapping. The pager
+/// owns the cache frame itself, but every live lease of it is owned by a
+/// memory-object entry; only that ownership may open a mapping through the
+/// gate. Frames with no such live owner remain unknown and fail closed.
 @safe
 public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
   public let objects: UnsafePointer<MemoryObjectSpace>
@@ -60,13 +60,31 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
     base >= regionBase && bytes <= regionBytes && base - regionBase <= regionBytes - bytes
   }
 
-  /// Combine every backing owner of one frame into its single physical
-  /// role. A copy-on-write clone head does not make a shared code frame
-  /// writable data: while any owner is a code object, the frame remains
-  /// signed-image code for every owner. Ordinary anonymous, file-private,
-  /// clone and contiguous owners all carry the anonymous-data role. Physical
-  /// objects cannot be cloned, so a physical owner mixed with anything else
-  /// is inconsistent ownership and fails closed.
+  /// Combine owner evidence into one physical role. A copy-on-write clone
+  /// head does not make a shared code frame writable data: while any owner
+  /// is a code object, the frame remains signed-image code for every owner.
+  /// Ordinary anonymous, file-private, clone and contiguous owners all carry
+  /// the anonymous-data role. Physical objects cannot be cloned, so a
+  /// physical owner mixed with anything else is inconsistent ownership and
+  /// fails closed.
+  private func combinedRole(
+    data: Bool, code: Bool, physical: Bool, physicalUse: PhysicalMemoryUse?,
+    inconsistent: Bool
+  ) -> PageRole? {
+    guard !inconsistent else { return nil }
+    if physical {
+      guard !data, !code, let use = physicalUse else { return nil }
+      switch use {
+      case .mmioRange: return .deviceMemory
+      case .firmwareTable: return .kernelData
+      }
+    }
+    if code { return .signedImageCode }
+    return data ? .anonymous : nil
+  }
+
+  /// Combine every backing owner of one resident frame into its single
+  /// physical role.
   private func role(frame: Int) -> PageRole? {
     var data = false
     var code = false
@@ -87,16 +105,56 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
         inconsistent = true
       }
     }
-    guard valid, !inconsistent else { return nil }
-    if physical {
-      guard !data, !code, let use = physicalUse else { return nil }
-      switch use {
-      case .mmioRange: return .deviceMemory
-      case .firmwareTable: return .kernelData
+    guard valid else { return nil }
+    return combinedRole(
+      data: data, code: code, physical: physical, physicalUse: physicalUse,
+      inconsistent: inconsistent)
+  }
+
+  /// Combine every memory-object owner of one pager frame into its physical
+  /// role. Independent leases of the same cache frame are all visited; a
+  /// frame whose owners disagree about a physical-object use, or whose lease
+  /// reverse metadata is inconsistent, fails closed.
+  private func leaseRole(physicalAddress: UInt64) -> PageRole? {
+    var data = false
+    var code = false
+    var physical = false
+    var physicalUse: PhysicalMemoryUse?
+    var inconsistent = false
+    let valid = unsafe objects.pointee.forEachFileLeaseOwner(physicalAddress) { kind, use in
+      switch kind {
+      case .anonymous, .clone, .file, .contiguous:
+        data = true
+      case .code:
+        code = true
+      case .physical:
+        if physical, physicalUse != use { inconsistent = true }
+        physical = true
+        physicalUse = use
+      case .empty, .shared:
+        inconsistent = true
       }
     }
-    if code { return .signedImageCode }
-    return data ? .anonymous : nil
+    guard valid else { return nil }
+    return combinedRole(
+      data: data, code: code, physical: physical, physicalUse: physicalUse,
+      inconsistent: inconsistent)
+  }
+
+  /// Answer the uniform lease-backed role of a whole page-aligned extent, or
+  /// nil when any page is not live pager-backed memory owned by this space.
+  private func leaseRangeRole(physicalAddress: UInt64, byteCount: UInt64, pageSize: UInt64) -> PageRole? {
+    guard alignedTo(physicalAddress, alignment: pageSize), byteCount % pageSize == 0,
+      byteCount / pageSize <= UInt64(Int.max)
+    else { return nil }
+    guard let answer = leaseRole(physicalAddress: physicalAddress) else { return nil }
+    var page: UInt64 = 1
+    let count = byteCount / pageSize
+    while page < count {
+      guard leaseRole(physicalAddress: physicalAddress + page * pageSize) == answer else { return nil }
+      page += 1
+    }
+    return answer
   }
 
   /// Answer the single role of exactly `[physicalAddress, +byteCount)`.
@@ -115,18 +173,23 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
     }
 
     let pageSize = UInt64(unsafe objects.pointee.pageSize)
-    guard contains(physicalAddress, byteCount, regionBase: frameBase, regionBytes: frameBytes),
-      alignedTo(physicalAddress, alignment: pageSize), byteCount % pageSize == 0
-    else { return nil }
-    let first = Int((physicalAddress - frameBase) / pageSize)
-    let count = Int(byteCount / pageSize)
-    guard first < frameCount, count <= frameCount - first else { return nil }
-    guard let answer = role(frame: first) else { return nil }
-    var frame = first + 1
-    while frame < first + count {
-      guard role(frame: frame) == answer else { return nil }
-      frame += 1
+    if contains(physicalAddress, byteCount, regionBase: frameBase, regionBytes: frameBytes) {
+      // A pager frame overlapping the object frame extent is inconsistent
+      // ownership. It must fail closed here rather than being believed as a
+      // lease merely because an entry names the same physical address.
+      guard alignedTo(physicalAddress, alignment: pageSize), byteCount % pageSize == 0
+      else { return nil }
+      let first = Int((physicalAddress - frameBase) / pageSize)
+      let count = Int(byteCount / pageSize)
+      guard first < frameCount, count <= frameCount - first else { return nil }
+      guard let answer = role(frame: first) else { return nil }
+      var frame = first + 1
+      while frame < first + count {
+        guard role(frame: frame) == answer else { return nil }
+        frame += 1
+      }
+      return answer
     }
-    return answer
+    return leaseRangeRole(physicalAddress: physicalAddress, byteCount: byteCount, pageSize: pageSize)
   }
 }

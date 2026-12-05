@@ -89,7 +89,7 @@ struct HostSuiteEntry: Equatable, Sendable {
 let hostSuiteNames = [
   "objects-ipc", "system-calls", "scheduling", "memory", "allocator",
   "loader-signing", "security", "devices", "gpu", "storage", "network", "hypervisor",
-  "power", "boot-update", "probes", "platform", "limits",
+  "power", "boot-update", "probes", "platform", "limits", "scale",
 ]
 
 private let objectCases = ["objects.types-rights-signals", "objects.handle-lifetime"]
@@ -223,6 +223,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "conformance.limits", suite: "limits", package: "conformance",
     filter: "LimitsConformanceTests", relatedCases: limitCases),
+  HostSuiteEntry(
+    "scale.massive", suite: "scale", package: "conformance/scale",
+    filter: "ScaleConformanceTests", relatedCases: limitCases,
+    additionalSuites: [
+      "objects-ipc", "scheduling", "memory", "network", "hypervisor", "probes",
+    ]),
   HostSuiteEntry(
     "conformance.security", suite: "security", package: "conformance",
     filter: "SecurityConformanceTests",

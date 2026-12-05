@@ -297,6 +297,101 @@ final class PhysicalPageRoleTests: XCTestCase {
     XCTAssertEqual(outcome, true)
   }
 
+  func testFilePagerLeaseRoleFollowsLiveReverseOwnershipAndEviction() {
+    let storage = SpaceStorage()
+    let outcome = storage.withSpace { space -> Bool in
+      guard let file = space.create(kind: .file, pages: 1, fileObject: 7, fileSize: 4096),
+        let clone = space.clone(file)
+      else { return false }
+      let leasePhysical: UInt64 = 0x3000_0000
+      var nextToken: UInt64 = 1
+      var unpins = 0
+      let pin: FilePagePin = { object, offset, validBytes, pageSize, _ in
+        guard object == 7, offset == 0, validBytes == 4096, pageSize == 4096
+        else { return FilePageLease(token: 0, physical: 0) }
+        let token = nextToken
+        nextToken += 1
+        return FilePageLease(token: token, physical: leasePhysical)
+      }
+      let unpin: FilePageUnpin = { _, _ in unpins += 1 }
+      let upgrade: FilePageUpgrade = { _ in FilePageLease(token: 0, physical: 0) }
+      var compressedBytes = [UInt8](repeating: 0, count: 4096)
+      var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+      var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+      let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+      let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+      let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+      let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+      defer {
+        keyMemory.deallocate()
+        nonceMemory.deallocate()
+        scratchMemory.deallocate()
+        secondScratchMemory.deallocate()
+      }
+      keyMemory.initialize(repeating: 1, count: 32)
+      nonceMemory.initialize(repeating: 0, count: 24)
+      scratchMemory.initialize(repeating: 0, count: 4096)
+      secondScratchMemory.initialize(repeating: 0, count: 4096)
+      let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+      let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+      let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+      let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4096)
+      guard let swapKey = BootSwapKey(key: keyBuffer) else { return false }
+      return compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+        compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+          swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+            guard var pool = CompressedSegment(identity: 77, storage: poolStorage, slots: slotBuffer)
+            else { return false }
+            var ledger = SwapLedger(slots: swapSlotBuffer)
+            let swapImage = [UInt8](repeating: 0, count: 4096)
+            let committed = swapImage.withUnsafeBufferPointer { image in
+              space.commit(
+                file, pageRange: 0..<1, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+                && space.commit(
+                  clone, pageRange: 0..<1, frameScratch: scratch,
+                  compressedPool: &pool, ledger: &ledger, key: swapKey,
+                  swapInput: { _ in UnsafeRawBufferPointer(image) },
+                  compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                  pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+            guard committed, space.fileLeaseOwnerCount() == 2 else { return false }
+            var owners: [MemoryObjectKind] = []
+            guard space.forEachFileLeaseOwner(leasePhysical, { kind, _ in owners.append(kind) }),
+              owners.count == 2, owners.contains(.file), owners.contains(.clone),
+              space.lastFileLeaseOwnerVisitCount() == 2
+            else { return false }
+            guard let beforeEviction = withUnsafePointer(to: space, { pointer in
+              guard let roles = MemoryObjectPageRoles(
+                objects: pointer, frameBase: 0x1000_0000,
+                tableRegionBase: 0x2000_0000, tableRegionBytes: 0x1000)
+              else { return nil as PageRole? }
+              return roles.pageRole(physicalAddress: leasePhysical, byteCount: 4096)
+            }) else { return false }
+            guard beforeEviction == .anonymous,
+              space.evictCleanFilePage(unpinFilePage: unpin, revokeTranslations: { _, _ in true }),
+              space.evictCleanFilePage(unpinFilePage: unpin, revokeTranslations: { _, _ in true }),
+              unpins == 2, space.fileLeaseOwnerCount() == 0,
+              !space.forEachFileLeaseOwner(leasePhysical, { _, _ in })
+            else { return false }
+            return withUnsafePointer(to: space) { pointer in
+              guard let roles = MemoryObjectPageRoles(
+                objects: pointer, frameBase: 0x1000_0000,
+                tableRegionBase: 0x2000_0000, tableRegionBytes: 0x1000)
+              else { return false }
+              return roles.pageRole(physicalAddress: leasePhysical, byteCount: 4096) == nil
+                && roles.pageRole(physicalAddress: leasePhysical + 4096, byteCount: 4096) == nil
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(outcome, true)
+  }
+
   func testOracleRejectsOverlappingGeometryAndUnknownExtents() {
     let storage = SpaceStorage()
     let outcome = storage.withSpace { space -> Bool in

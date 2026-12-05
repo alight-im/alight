@@ -287,14 +287,18 @@ public struct MachinePciRouting: Equatable, Sendable {
 /// slot. `map` is the host's validated scalar `iommu-map`; covered
 /// requesters arriving under one stream identifier are inseparable, and a
 /// requester the map does not translate has no DMA coverage. `iort` is the
-/// ACPI equivalent: the machine's validated I/O remapping table, resolved
-/// per host segment, where the same stream-coincidence and coverage rules
-/// apply and a malformed table or root complex uncovers the whole host.
+/// ACPI equivalent for Arm machines: the machine's validated I/O remapping
+/// table, resolved per host segment, where the same stream-coincidence and
+/// coverage rules apply and a malformed table or root complex uncovers the
+/// whole host. `vtd` is x64 ACPI DMAR evidence: legacy VT-d translation
+/// keeps the requester identifier itself, so coverage joins no additional
+/// aliases, while uncovered or malformed coverage still fails closed.
 public enum MachinePciIommu: Equatable, Sendable {
   case unspecified
   case none
   case map(FirmwareIommuNexus)
   case iort(FirmwareIortSet)
+  case vtd(FirmwareVtdSet)
 }
 
 /// One PCI host bridge: an ECAM segment window and what firmware says of it.
@@ -728,6 +732,15 @@ public func enumerateMachine<A: PciEnumerationAccess>(
           } else {
             firstStreamRequester[key] = index
           }
+        case .untranslated, .malformed:
+          directCoverage[index] = false
+        }
+      }
+    } else if case .vtd(let table) = host.iommu {
+      for (index, item) in evidence.enumerated() {
+        switch table.translation(segment: host.segment, requester: item.requester) {
+        case .covered:
+          break
         case .untranslated, .malformed:
           directCoverage[index] = false
         }

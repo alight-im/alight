@@ -82,12 +82,16 @@ private func establishCompositionInventory(
 private func admitComposition(
   _ fixture: CompositionFixture, into composition: inout EarlyBootComposition
 ) -> EarlyBootCompositionFailure? {
-  fixture.block.withUnsafeBytes { block in
-    fixture.map.withUnsafeBytes { map in
-      if case .failure(let failure) = composition.admitHandoff(
-        block: block, at: fixture.blockAddress, map: map, at: fixture.mapAddress)
-      { return failure }
-      return nil
+  let trainHistory = [TarwinTrainVersion.current]
+  return trainHistory.withUnsafeBufferPointer { history in
+    fixture.block.withUnsafeBytes { block in
+      fixture.map.withUnsafeBytes { map in
+        if case .failure(let failure) = composition.admitHandoff(
+          block: block, at: fixture.blockAddress, map: map, at: fixture.mapAddress,
+          currentTrain: .current, trainHistory: history)
+        { return failure }
+        return nil
+      }
     }
   }
 }
@@ -387,6 +391,15 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(
     layout.heapExtent.length == 4 << 20 && composition.heapEstablished
       && layout.heapExtent.base == 0xffff_8000_0000_0000 + 5 * 4096)
+}
+
+@Test func aProducerOutsideTheApprovedTrainWindowCannotEnterTheComposition() {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.week = 2
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  let failure = admitComposition(fixture, into: &composition)
+  #expect(failure == .handoffAdmission(.producerTrainOutsideWindow) && composition.bootInfo == nil)
 }
 
 @Test func inventoryBeforeTheHandoffIsNamedExactly() {

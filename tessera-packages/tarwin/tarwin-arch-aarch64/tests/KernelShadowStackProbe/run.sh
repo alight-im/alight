@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run Tarwin's kernel on aarch64 guarded control stacks (Tarwin section 8.3,
 # FEAT_GCS) on QEMU: the shadow-stack page permission, turning the stack on,
-# a forged return, a thread switch and the exception shadow stack.
+# a forged return, a thread switch, the exception shadow stack and live user
+# GCSPR_EL0 capture/restoration across a checked user call, syscall and return.
 #
 # The emulator is `$QEMU`, or `qemu-system-aarch64` from PATH. One whose
 # `max` CPU has no FEAT_GCS or FEAT_S1PIE cannot run the probe: that is
@@ -35,4 +36,4 @@ if grep -Fx 'AARCH64-KERNEL-SHADOW-STACK-ABSENT' "$out/qemu.log" >/dev/null; the
 fi
 grep -Fx 'AARCH64-KERNEL-SHADOW-STACK' "$out/qemu.log" >/dev/null
 
-echo "aarch64 kernel shadow stack: page permission, enable, forged return, thread switch and exception shadow stack passed"
+echo "aarch64 kernel/user shadow stacks: kernel control flow and user GCSPR capture/restore passed"

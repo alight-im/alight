@@ -48,6 +48,20 @@ public protocol NamespaceContext {
   mutating func watchRead(watch: UInt64, out: UInt64, outBytes: UInt64) -> (NamespaceOutcome?, UInt64)
   /// Validate one user span.
   mutating func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool
+  /// Copy through the fault-recoverable unprivileged user accessor. The
+  /// provider uses it only for the Appendix A.3 argument tail, whose span
+  /// the dispatcher has already proved; a call's payload copies remain the
+  /// boundary's own.
+  mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
+}
+
+public extension NamespaceContext {
+  /// Fail-closed default for a boundary composed before the tail copy was
+  /// wired: the dispatcher refuses the argument tail as InvalidArgument
+  /// rather than invoking the call with its registers alone. A composition
+  /// whose calls carry tails implements this with its fault-recoverable
+  /// unprivileged copy.
+  mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool { false }
 }
 
 public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
@@ -73,7 +87,13 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
     default: return nil
     }
   }
-  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    unsafe copyTailWordsThroughBytes(from: address, into: destination) { from, bytes in
+      unsafe context.readBytes(from: from, into: bytes)
+    }
+  }
 
   private static func error(_ code: UInt32) -> CallResult {
     CallResult(status: syscallStatus(code, 1))

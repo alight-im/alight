@@ -286,12 +286,13 @@ every host.
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
-automation publishes beside the archive (`TRM1`, documented at the top of
-`TrainReleaseMetadata.swift`): the train, its security version, target
-system root, kernel and system call table digests, the package's own digest
-and size, and every image edition with its base root, size and digest. A
-mirror or device learns what an update decision needs without downloading
-the archive.
+automation publishes beside the archive (`TRM1` format version 2, documented
+at the top of `TrainReleaseMetadata.swift`): the train, its security version,
+target system root, kernel architecture, kernel and system call table
+digests, the package's own digest and size, and every image edition with its
+base root, size and digest. A mirror or device learns what an update
+decision needs without downloading the archive; in particular it never
+offers an update artifact for the wrong kernel architecture.
 
 ```
 tarwin-package-pack metadata --package <archive> --output <metadata>
@@ -299,13 +300,16 @@ tarwin-package-pack metacheck --package <archive> --metadata <metadata>
 ```
 
 Emission verifies the archive end to end first, then decodes the signed
-manifests the archive carries and cross-checks them against the archive's
-index: a manifest whose claimed image size or digest is not the image
-object's indexed digest never becomes metadata. The record is reproducible
-- one archive, one byte sequence on every host - so release automation
-checks reproduction with `metacheck`, which byte-compares a served pair.
-Metadata binds digests only; authenticating the signatures against enrolled
-roots remains `tarwin-package-check`'s contract.
+manifests the archive carries and cross-checks them against the archived
+objects: a manifest whose claimed boot-set archive, detached signature,
+kernel member digest, image size or image digest is not what the archive
+carries never becomes metadata. The kernel architecture is read from both
+boot-set kernel images and emission refuses the archive when they differ.
+The record is reproducible - one archive, one byte sequence on every host -
+so release automation checks reproduction with `metacheck`, which
+byte-compares a served pair. Metadata binds digests and the architecture
+only; authenticating the signatures against enrolled roots remains
+`tarwin-package-check`'s contract.
 
 ## Served-mirror validation
 

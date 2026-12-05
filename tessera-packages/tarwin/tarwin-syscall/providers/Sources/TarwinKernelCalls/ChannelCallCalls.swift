@@ -30,6 +30,20 @@ public protocol ChannelCallContext {
     responseHandles: UInt64, responseHandleCapacity: UInt32,
     deadline: UInt64, port: UInt64, key: UInt64
   ) -> ChannelCallOutcome
+  /// Copy through the fault-recoverable unprivileged user accessor. The
+  /// provider uses it only for the Appendix A.3 argument tail, whose span
+  /// the dispatcher has already proved; a call's payload copies remain the
+  /// boundary's own.
+  mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
+}
+
+public extension ChannelCallContext {
+  /// Fail-closed default for a boundary composed before the tail copy was
+  /// wired: the dispatcher refuses the argument tail as InvalidArgument
+  /// rather than invoking the call with its registers alone. A composition
+  /// whose calls carry tails implements this with its fault-recoverable
+  /// unprivileged copy.
+  mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool { false }
 }
 
 /// Channel.call is asynchronous: the completion carries the response byte
@@ -44,7 +58,13 @@ public struct ChannelCallCalls<C: ChannelCallContext>: CallProvider {
   public func argumentCount(for number: UInt64) -> UInt32? {
     number == TarwinCall.channelCall ? 12 : nil
   }
-  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    unsafe copyTailWordsThroughBytes(from: address, into: destination) { from, bytes in
+      unsafe context.readBytes(from: from, into: bytes)
+    }
+  }
 
   private static func error(_ code: UInt32) -> CallResult {
     CallResult(status: syscallStatus(code, 1))

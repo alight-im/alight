@@ -99,9 +99,16 @@ func printContents(_ contents: TrainPackageContents) {
 }
 
 func printMetadata(_ metadata: TrainReleaseMetadata) {
+  let architecture: String
+  switch metadata.kernelArchitecture {
+  case .aarch64: architecture = "aarch64"
+  case .x64: architecture = "x64"
+  case .rv64: architecture = "rv64"
+  }
   print("train \(metadata.train.year).\(metadata.train.month).\(metadata.train.week)")
   print("system root \(hex(metadata.systemRoot))")
   print("security version \(metadata.securityVersion)")
+  print("kernel architecture \(architecture)")
   print("kernel digest \(hex(metadata.kernelDigest))")
   print("system call table \(hex(metadata.systemCallTable))")
   print("package digest \(hex(metadata.packageDigest))")

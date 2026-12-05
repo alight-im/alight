@@ -34,4 +34,7 @@ These are host component evidence over the production kernel primitives
 on-target acceptance keys still require execution on Tarwin.
 
 Run with `swift test` in this directory, or one suite with
-`swift test --filter <test name>`.
+`swift test --filter <test name>`. The host-suite runner wires the whole
+target as entry `scale.massive` in suite `scale`, so `--all` and
+`--suite scale` include the sustained-population evidence with the rest of
+the development harness rather than leaving it as a manual package run.

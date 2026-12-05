@@ -44,12 +44,12 @@ func guid(
 /// freed: the tree must remain owned and resident until tarboot has copied
 /// it into its own loader-owned backing (decision BO-098).
 ///
-/// On aarch64 the tree describes the machine: memory, processors, the GIC
-/// the MADT states with its maintenance interrupt, the SMMU the IORT states,
-/// the PCI host bridge, timer, performance monitor, real-time clock, GPIO
-/// power key, platform bus and virtio-mmio transports, flash banks, the
-/// fixed peripheral clock, PSCI, console UART and firmware configuration
-/// device (`DeviceTree.swift`),
+/// On aarch64 the tree describes the machine: memory, processors with their
+/// topology and caches, the GIC the MADT states with its maintenance
+/// interrupt, the SMMU the IORT states, the PCI host bridge, timer,
+/// performance monitor, real-time clock, GPIO power key, platform bus and
+/// virtio-mmio transports, flash banks, the fixed peripheral clock, PSCI,
+/// console UART and firmware configuration device (`DeviceTree.swift`),
 /// so a kernel reading its interrupt controller, processors and translation
 /// evidence from the device tree finds the machine it runs on.
 /// What the machine cannot tell — no MADT or no GIC and translation service
@@ -66,14 +66,15 @@ func installPlatformDeviceTree(_ boot: UnsafeRawPointer, system: UnsafeRawPointe
   else { return false }
   var address: UInt64 = 0
   #if arch(arm64)
-    // Eight loader-data pages: four for the tree, one of strings scratch
-    // and three the memory map is read into first.
-    guard allocatePages(0, 2, 8, &address) == 0,
+    // Twelve loader-data pages: eight for the tree (the processor cache and
+    // topology description of a 64-processor machine does not fit four), one
+    // of strings scratch and three the memory map is read into first.
+    guard allocatePages(0, 2, 12, &address) == 0,
       let base = UnsafeMutableRawPointer(bitPattern: UInt(address))
     else { return false }
-    for index in 0..<(8 * 4096) { base.storeBytes(of: 0, toByteOffset: index, as: UInt8.self) }
+    for index in 0..<(12 * 4096) { base.storeBytes(of: 0, toByteOffset: index, as: UInt8.self) }
     let treeBytes = machineTree(
-      boot, system: system, into: base, scratch: base.advanced(by: 4 * 4096))
+      boot, system: system, into: base, scratch: base.advanced(by: 8 * 4096))
     if treeBytes == 0 {
       installEmptyTree(into: base)
     }
@@ -107,7 +108,7 @@ func installEmptyTree(into base: UnsafeMutableRawPointer) {
 }
 
 #if arch(arm64)
-  /// Builds the machine's device tree into `output` (four zeroed pages)
+  /// Builds the machine's device tree into `output` (eight zeroed pages)
   /// with `scratch` (one page, reused after the memory map is read) for the
   /// strings block. Returns the tree's length, or zero when the machine's
   /// evidence does not describe one.
@@ -123,7 +124,7 @@ func installEmptyTree(into base: UnsafeMutableRawPointer) {
       let madt = findACPITable(system, signature: 0x4349_5041)  // "APIC"
     else { return 0 }
     let madtBytes = Int(madt.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
-    guard madtBytes >= 44, madtBytes < 4096 else { return 0 }
+    guard madtBytes >= 44 else { return 0 }
 
     // The memory map after the scratch page: the map of a QEMU machine is
     // small, but firmware fragments it; three pages are generous.
@@ -149,13 +150,13 @@ func installEmptyTree(into base: UnsafeMutableRawPointer) {
     guard let iort = findACPITable(system, signature: 0x5452_4f49)  // "IORT"
     else { return 0 }
     let iortBytes = Int(iort.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
-    guard iortBytes >= 48, iortBytes < 4096,
+    guard iortBytes >= 48,
       let smmu = readIORTSmmuv3(UnsafeRawPointer(iort), bytes: iortBytes)
     else { return 0 }
     return withUnsafePointer(to: mpidrs) { buffer in
       buffer.withMemoryRebound(to: UInt64.self, capacity: 64) {
         buildMachineTree(
-          output: output, capacity: 4 * 4096,
+          output: output, capacity: 8 * 4096,
           strings: scratch, stringsCapacity: 4096,
           memoryBase: 0x4000_0000, memoryBytes: memory,
           processors: UnsafePointer($0), processorCount: facts.processorCount,
