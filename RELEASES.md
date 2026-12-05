@@ -51,20 +51,26 @@ the authenticated extraction and rejects foreign objects other than the
 directories. The fixed namespace means a stale or unrelated file beside the
 train fails release validation instead of being published unnoticed.
 
-`tarwin-package-pack metadata` writes the canonical `TRM1` release metadata
-record: the train and security versions, target system root, kernel and
-system-call-table digests, package size and digest, and every image edition's
-base root, image size and digest. A mirror or device can make an update
-decision from that small record without downloading the archive.
+`tarwin-package-pack metadata` writes the canonical `TRM1` format-version-2
+release metadata record: the train and security versions, target system root,
+kernel architecture, kernel and system-call-table digests, package size and
+digest, and every image edition's base root, image size and digest. A mirror
+or device can make an update decision from that small record without
+downloading the archive; in particular it never offers an update artifact for
+the wrong kernel architecture.
 
 Emission verifies the archive end to end, decodes the signed manifests it
-carries and cross-checks every claimed image size and digest against the
-archive index. `tarwin-package-pack metacheck` byte-compares a served
-archive/metadata pair, so reproduction is part of release validation. `TRM1`
-binds digests only; authenticating the train's signers against enrolled roots
-remains `tarwin-package-check`'s contract. `TARWIN-CHANGES.md` stays the
-human-readable release record, `TRM1` the machine-read update record and
-`TRL1` the machine-read layout inventory; each serves a distinct contract.
+carries and cross-checks the claimed boot-set archive, detached signature,
+kernel member digest, image size and image digest against the archived
+objects. The kernel architecture is read from both boot-set kernel images and
+emission refuses mixed architectures. `tarwin-package-pack metacheck`
+byte-compares a served archive/metadata pair, so reproduction is part of
+release validation. `TRM1` is evidence about the archived bytes and
+architecture, not signer authentication; authenticating the train's signers
+against enrolled roots remains `tarwin-package-check`'s contract.
+`TARWIN-CHANGES.md` stays the human-readable release record, `TRM1` the
+machine-read update record and `TRL1` the machine-read layout inventory;
+each serves a distinct contract.
 
 Neither the package archive nor its self-contained release layout is what a
 device downloads: update objects are served behind an HTTP/1.1 mirror.
@@ -93,18 +99,28 @@ upload as published only after this check passes.
 **Do not bump `package.kira` versions to rotate release notes.** Release-note
 rotation never changes a package manifest and never publishes anything.
 
-Day-to-day binaries do not come from tagged releases. When a main push dirties
-a package registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs
-build its registered executable products release-mode and upload them as
-Actions artifacts for both Linux x86_64 and Linux aarch64. Those artifacts
-belong to the run that built them and expire after 30 days. The matrix groups
-a package's products by architecture into one build job so they share the
-checkout and incremental release object tree, but the distribution contract
-is unchanged: upload fans out into one `<product>-linux-<arch>` artifact per
-product. An incremental run does not carry artifacts for packages it did not
-dirty, so the current binary for an undisturbed package is on the latest main
-run whose dirty closure included it and whose binary leg for that product
-succeeded, not automatically on the newest main run. Mirror CI is deliberately
+Day-to-day binaries do not come from tagged releases, and main mirror pushes
+do not each start CI. They are synthetic Cairn backports that can arrive
+seconds apart, so `ci.yml` validates main in batches. Once a green checkpoint
+exists, an hourly scheduled batch (or a manual dispatch whose `full` input is
+false) diffs the newest successful scheduled or manual validation on the same
+branch to the current head. A failed checkpointed batch never becomes a
+checkpoint, so the next delta still contains that batch's range. Before the
+first checkpoint a batch bootstraps from the tested commit's parent; the weekly full
+matrix is the whole-tree backstop. A manual dispatch defaults to the full
+matrix. Pull requests still receive an independent verdict against their own
+base. When a main validation range dirties a package registered in
+`releaseProducts`, `ci.yml`'s `binaries-linux` jobs build its registered
+executable products release-mode and upload them as Actions artifacts for both
+Linux x86_64 and Linux aarch64. Those artifacts belong to the run that built
+them and expire after 30 days. The matrix groups a package's products by
+architecture into one build job so they share the checkout and incremental
+release object tree, but the distribution contract is unchanged: upload fans
+out into one `<product>-linux-<arch>` artifact per product. An incremental run
+does not carry artifacts for packages its range did not dirty, so the current
+binary for an undisturbed package is on the latest main validation run whose
+dirty closure included it and whose binary leg for that product succeeded, not
+automatically on the newest validation run. Mirror CI is deliberately
 Linux-only; macOS arm64 builds are the release workflow's job.
 
 Those binary jobs are incremental without being cache-trusting. SwiftPM object
@@ -124,7 +140,7 @@ package, so the leg discards any partial `.build` tree before compiling and
 forces a replacement generation after the clean rebuild even when the failed
 restore still reported a same-input matched key; grouped release-binary
 products come from one tree, never a mixture of partial-cache and rebuilt
-objects. Cache restore and save failure is outside the push verdict. A
+objects. Cache restore and save failure is outside the run's verdict. A
 compile or test failure carrying incremental-cache corruption signatures is
 retried once from a clean tree; genuine compile errors match no corruption
 signature, fail once and stay red.
@@ -135,13 +151,13 @@ dependency closure is absent from the public checkout and reports that
 omission in the run summary. The omission is a mirror boundary verdict only
 while the missing tree is one the mirror never published: detection
 classifies each absent dependency against `GITHUB_MIRROR_ALLOW_LIST.txt`,
-and a dependency missing under an allow-listed tree means the push deleted
-or renamed it, or the mirror export itself is inconsistent. That push must
-not pass green through the omission of its broken dependents, so detection
-fails the run and names the package and the missing dependency instead. The
-allow list rather than the push diff is the oracle, so the verdict holds on
-every everything-dirty fallback, whatever its cause. One fallback is
-deliberate even when a diff exists: a push that deletes or renames any
+and a dependency missing under an allow-listed tree means the validation
+range deleted or renamed it, or the mirror export itself is inconsistent.
+That range must not pass green through the omission of its broken dependents,
+so detection fails the run and names the package and the missing dependency
+instead. The allow list rather than the range diff is the oracle, so the
+verdict holds on every everything-dirty fallback, whatever its cause. One
+fallback is deliberate even when a diff exists: deleting or renaming any
 `Package.swift` removes the current-checkout graph node that would map the
 deletion back to its package and reverse-close over the dependents the removal
 may have broken, so detection treats every covered package as dirty rather than
@@ -174,20 +190,22 @@ matrix and reports the omission rather than failing. Their omission is a
 mirror boundary verdict, not a broken export: every other local dependency
 of theirs resolves inside the fully mirrored `tessera-packages` tree.
 
-The high-frequency workflow runs on main pushes, pull requests, manual
-dispatches and a weekly schedule. Push and pull-request runs use the event
-base for incremental detection; pull-request artifacts are review evidence,
-not the binary distribution channel. Scheduled and manually dispatched runs
-have no event base, so detection treats every package as dirty. A successful
-weekly run therefore rebuilds every registered Linux product whose package
-closure is present on both architectures and refreshes the 30-day artifact
-retention window even when no push touched the package, while giving the
-closure-complete Linux matrix a standing verdict on environmental drift —
-toolchain, runner-image and dependency-host changes — outside any individual
-push.
+The high-frequency workflow runs on pull requests, manual dispatches and two
+schedules, never on main pushes. Pull-request runs use the event base for
+incremental detection; pull-request artifacts are review evidence, not the
+binary distribution channel. The hourly schedule uses the checkpoint chain
+described above, so overlapping synthetic mirror commits are covered once in
+one range rather than once each. The weekly schedule and a full manual
+dispatch have no validation base, so detection treats every package as dirty.
+A successful full run therefore rebuilds every registered Linux product whose
+package closure is present on both architectures and refreshes the 30-day
+artifact retention window even when no validation range touched the package,
+while giving the closure-complete Linux matrix a standing verdict on
+environmental drift (toolchain, runner-image and dependency-host changes)
+outside any individual range.
 
 `.github` is not package source. The workflow removes those paths from the
-package input and, whenever a pushed diff includes them, adds the first
+package input and, whenever a validation range includes them, adds the first
 available smoke package in this order: `tessera-packages/tarwin/tarwin-image`,
 `tessera-packages/tarwin/packaging`, `infrastructure/meshscale` or
 `infrastructure/cairn-swift`. Tarwin's host tools come first because their
@@ -213,17 +231,21 @@ plan also classifies every package in the release export closure against
 `GITHUB_MIRROR_ALLOW_LIST.txt` and refuses any dependency the mirror does
 not publish. An unmirrored dependency therefore cannot be compiled into a
 public binary merely because it was resolvable where the release was
-planned. Registered Tarwin packages run their release validation suites on
-Linux and macOS before the build matrix starts. A validation filter names a
-whole test target or one suite type, never an individual method, so a release
-runs a complete suite rather than one convenient case, and planning resolves
-every registered filter against the tagged checkout's declared test targets
-and the suite types their sources declare: a filter naming no target or
-suite fails the plan before any matrix starts, so a renamed or phantom
-suite cannot be published past. A suite is evidence, not just a zero exit
-status: a filter that matches no test, a skipped test or a known issue each
-fail the validation, so release tooling is never published merely because
-it compiled.
+planned. The provenance boundary is stricter than path resolution: a remote
+package dependency fetches bytes outside the tagged export at build time and
+a computed local dependency path cannot be statically exported or checked
+against the mirror boundary, so either one refuses the plan before any
+builder starts. Registered Tarwin packages run their release validation
+suites on Linux and macOS before the build matrix starts. A validation
+filter names a whole test target or one suite type, never an individual
+method, so a release runs a complete suite rather than one convenient case,
+and planning resolves every registered filter against the tagged checkout's
+declared test targets and the suite types their sources declare: a filter
+naming no target or suite fails the plan before any matrix starts, so a
+renamed or phantom suite cannot be published past. A suite is evidence, not
+just a zero exit status: a filter that matches no test, a skipped test or a
+known issue each fail the validation, so release tooling is never published
+merely because it compiled.
 
 A release build never uses the workflow checkout's working tree or a
 pre-existing build directory. Every release product is built release-mode

@@ -121,12 +121,10 @@ public func checkDeepTimerLaneInterruptInstance(
       monotonicStorage: monotonicSlots, bootStorage: bootSlots,
       centerStorage: centerSlots, identities: identities, wakesSystem: true),
     var queue = unsafe DeepUTCTimerQueue(storage: utcSlots, identity: 4, wakesSystem: true),
-    var threadCPUQueue = unsafe OneShotTimers(
-      storage: threadCPUSlots, identity: 5, domain: .threadCpu, wakesSystem: false,
-      clockBinding: .thread(6)),
-    var processCPUQueue = unsafe OneShotTimers(
-      storage: processCPUSlots, identity: 7, domain: .processCpu, wakesSystem: false,
-      clockBinding: .process(8))
+    var threadCPUQueue = unsafe DeepThreadCPUTimerQueue(
+      storage: threadCPUSlots, identity: 5, thread: 6),
+    var processCPUQueue = unsafe DeepProcessCPUTimerQueue(
+      storage: processCPUSlots, identity: 7, process: 8)
   else { return 0 }
   let clock = unsafe clocks.pointee
   var hardware = DeepCheckHardware()
@@ -161,17 +159,17 @@ public func checkDeepTimerLaneInterruptInstance(
   if let cpuSource = lane.registerDeadlineSource(token: 9, domain: .monotonic) {
     let now = SystemTime(monotonic: 0, boot: 0, utc: nil)
     if threadCPUQueue.arm(
-      deadline: 1_000, at: now.withCPUTime(thread: 100), tolerance: .strict, cookie: 9) != nil {
-      let threadPublication = deepPublishThreadCPUAccountingAndReplanInterrupts(
-        lane: &lane, source: cpuSource, queue: threadCPUQueue, consumedCPUTime: 100,
+      deadline: 1_000, consumedCPUTime: 100, at: now, tolerance: .strict, cookie: 9) != nil {
+      let threadPublication = threadCPUQueue.publishAccountingAndReplanInterrupts(
+        into: &lane, key: cpuSource, consumedCPUTime: 100,
         at: now, clock: clock, hardware: &hardware, mask: mask, restore: restore)
       if threadPublication.mutation { seen += 64 }
     }
+    let processSample = ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1)
     if processCPUQueue.arm(
-      deadline: 1_000, at: now.withCPUTime(process: 100), tolerance: .strict, cookie: 10) != nil {
-      let processPublication = deepPublishProcessCPUAccountingAndReplanInterrupts(
-        lane: &lane, source: cpuSource, queue: processCPUQueue,
-        sample: ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1),
+      deadline: 1_000, sample: processSample, at: now, tolerance: .strict, cookie: 10) != nil {
+      let processPublication = processCPUQueue.publishAccountingAndReplanInterrupts(
+        into: &lane, key: cpuSource, sample: processSample,
         at: now, clock: clock, hardware: &hardware, mask: mask, restore: restore)
       if processPublication.mutation { seen += 128 }
     }

@@ -15,22 +15,31 @@ this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
 
 Files at the top:
 
-- `.github/workflows/`: the mirror's CI — `ci.yml` builds and tests the
-  published Swift packages a push or pull request dirties
-  (`.github/scripts/detect_dirty.swift` walks the mirror's package graph) in
-  the Linux matrix. Only a package whose transitive local dependency closure
-  is present in the mirror enters that matrix; one outside the closure is
-  omitted and reported in the run summary rather than failing later in
-  SwiftPM resolution. The omission is a mirror boundary verdict only while
-  the missing tree is one the mirror never published: detection classifies
-  each absent dependency against `GITHUB_MIRROR_ALLOW_LIST.txt`, and a
-  dependency missing under an allow-listed tree means the push deleted or
-  renamed it, or the export itself is inconsistent, so detection fails the
-  run and names the package and the missing dependency rather than letting
-  the broken dependents pass green by omission. The allow list rather than
-  the push diff is the oracle, so the verdict holds on every everything-dirty
+- `.github/workflows/`: the mirror's CI: `ci.yml` builds and tests the
+  published Swift packages a pull request or batched main validation range
+  dirties (`.github/scripts/detect_dirty.swift` walks the mirror's package
+  graph) in the Linux matrix. Mirror pushes do not trigger the workflow:
+  they are synthetic Cairn backports that can arrive seconds apart, so main
+  is validated in batches instead. An hourly batch diffs the newest green
+  scheduled or manual validation checkpoint on the same branch to the current
+  head; a failed hourly batch is never a checkpoint, so its range remains
+  inside the next delta. Before the first checkpoint the batch
+  bootstraps from the tested commit's parent, while the weekly full matrix is
+  the whole-tree backstop. A manual dispatch defaults to the full matrix and
+  can opt into the same checkpointed delta. Only a package whose transitive
+  local dependency closure is present in the mirror enters the matrix; one
+  outside the closure is omitted and reported in the run summary rather than
+  failing later in SwiftPM resolution. The omission is a mirror boundary
+  verdict only while the missing tree is one the mirror never published:
+  detection classifies each absent dependency against
+  `GITHUB_MIRROR_ALLOW_LIST.txt`, and a dependency missing under an
+  allow-listed tree means the validation range deleted or renamed it, or the
+  export itself is inconsistent, so detection fails the run and names the
+  package and the missing dependency rather than letting the broken
+  dependents pass green by omission. The allow list rather than the range
+  diff is the oracle, so the verdict holds on every everything-dirty
   fallback, whatever its cause. One fallback is deliberate even when a diff
-  exists: a push that deletes or renames any `Package.swift` removes the
+  exists: deleting or renaming any `Package.swift` removes the
   current-checkout graph node that would map the deletion back to its package
   and reverse-close over the dependents the removal may have broken, so
   detection treats every covered package as dirty rather than risking a green
@@ -53,33 +62,35 @@ Files at the top:
   A restore that fails outright discards any partially extracted `.build`
   tree before compiling and forces a replacement generation after the clean
   rebuild even when the failed restore still reported a same-input matched
-  key. Cache restore and save failures never decide the push's verdict, and
+  key. Cache restore and save failures never decide the run's verdict, and
   a compile failure with incremental-cache corruption signatures is rebuilt
-  once from a clean tree. A manual or weekly scheduled run has no event base and
-  therefore detects every package, giving environmental drift in otherwise
-  undisturbed packages a full-matrix verdict that belongs to no push wherever
-  their dependency closure is mirrored. Runs upload the dirty registered
-  release products' Linux binaries as Actions artifacts retained for 30 days.
-  Products of one package and architecture share a grouped build job and its
-  incremental object tree, while upload still publishes one
-  `<product>-linux-<arch>` artifact per product; an incremental run does not
-  carry artifacts for packages it did not build. A push touching `.github`
-  uses the first available smoke package among `tarwin-image`, Tarwin
-  packaging, MeshScale and Cairn. Tarwin's host tools come first because
-  their local dependency closure stays inside the fully mirrored
-  `tessera-packages` tree. The injected smoke package must survive closure
-  filtering into both the Linux build/test and release-binary matrices; its
-  omission fails detection as a mirror-contract failure rather than passing
-  green as no work. When no smoke package exists, detection falls back to
-  every package. `release.yml` makes a tagged
-  binary release of one published package on demand, after registered
-  validation, reproducible scratch builds and exact asset verification pass.
-  Planning resolves every validation filter to a test target or suite type
-  the tagged checkout declares, so a renamed or phantom suite fails the plan
-  before any build starts. Its plan refuses any local dependency in the
-  release export closure that the allow list does not publish, even when a
-  private monorepo checkout can resolve it, so unpublished code cannot be
-  compiled into a public binary.
+  once from a clean tree. The weekly full matrix and a full manual dispatch
+  have no validation base and therefore detect every package, giving
+  environmental drift in otherwise undisturbed packages a full-matrix verdict
+  that belongs to no range wherever their dependency closure is mirrored.
+  Runs upload the dirty registered release products' Linux binaries as
+  Actions artifacts retained for 30 days. Products of one package and
+  architecture share a grouped build job and its incremental object tree,
+  while upload still publishes one `<product>-linux-<arch>` artifact per
+  product; an incremental run does not carry artifacts for packages it did
+  not build. A validation range touching `.github` uses the first available
+  smoke package among `tarwin-image`, Tarwin packaging, MeshScale and Cairn.
+  Tarwin's host tools come first because their local dependency closure stays
+  inside the fully mirrored `tessera-packages` tree. The injected smoke
+  package must survive closure filtering into both the Linux build/test and
+  release-binary matrices; its omission fails detection as a mirror-contract
+  failure rather than passing green as no work. When no smoke package exists,
+  detection falls back to every package. `release.yml` makes a tagged binary
+  release of one published package on demand, after registered validation,
+  reproducible scratch builds and exact asset verification pass. Planning
+  resolves every validation filter to a test target or suite type the tagged
+  checkout declares, so a renamed or phantom suite fails the plan before any
+  build starts. Its plan refuses any local dependency in the release export
+  closure that the allow list does not publish, even when a private monorepo
+  checkout can resolve it, so unpublished code cannot be compiled into a
+  public binary. Remote dependencies and computed local dependency paths are
+  refused outright because their bytes are not statically carried by the
+  tagged export.
   Its checkouts, artifact transfers and idempotent publication step retry
   once across transient network loss without weakening the exact-tag and
   asset-set contract. Publication resumes only into non-draft release state
