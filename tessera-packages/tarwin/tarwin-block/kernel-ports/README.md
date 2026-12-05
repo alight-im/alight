@@ -1,0 +1,82 @@
+# tarwin-block/kernel-ports — TarwinBlockKernel
+
+Kernel-side completion-port provider of the block layer (Tarwin sections
+20.1 and 20.2): the join between the block scheduler's `IoPorts` boundary
+and the native kernel's real port objects, so port-backed block work runs
+against the same port machinery every other kernel client uses rather than
+a block-private imitation of it. It is a package of its own because the
+port-object owner depends on the call and scheduler packages, while the
+block scheduler itself remains independent of them. Tarwin section 8.1
+rule 1: compiled with strict memory safety.
+
+## What the integration guarantees
+
+- `BlockKernelPorts` is the production `IoPorts`. A new reservation resolves
+  only a live, still-open PORT KOID (`withOpenPort` runs beneath the port
+  lock) and retains the exact port object behind it, so work already
+  outstanding finishes or cancels against that object after the last
+  closeable handle has closed the port, while close still refuses new work.
+  Retention lives in a caller-pinned fixed hash directory: one slot per
+  simultaneous unresolved operation port, buckets at least as many as slots
+  so a full directory cannot collapse into lookups proportional to
+  outstanding operations, and construction refuses a narrower table. The
+  adapter allocates nothing and stores no ring or packet data of its own.
+- `withLockedPort` revisits only a retained object. Ports whose reservation
+  was never made, or whose last reference has already gone, are absent
+  rather than silently resolved by KOID again: close must not resurrect
+  them for an old operation. The final reference drop removes the directory
+  entry before releasing the object reference, so no later lookup can race
+  into a dying object, and the port space's destruction hook runs when that
+  was the object's last reference.
+- `BlockKernelPortSpace` is the object-space boundary. `KernelPortSpace`
+  satisfies it with the production lookups: open-port resolution under the
+  port lock, retained-port revisits running the completion queue beneath
+  `PortObject`'s ring and readiness machinery, and the object owner's
+  destruction hook. None of these operations allocates or scans the object
+  table.
+- `BlockKernelPortCallMachine` is the production event and wake provider
+  over the native call kernel. Readiness wakes `Object.wait` sleepers and
+  publishes observer work exactly as the IPC port context does, ring
+  traffic goes to the port machine's event hook, and port completions wake
+  the FIFO `Port.wait` sleepers by the same object-wait key — the port KOID
+  at offset zero — that `KernelPortNotifications` uses. Event callbacks run
+  beneath the port lock, so the machine only queues or publishes there and
+  never reenters the port or the block queue; the scheduler change runs
+  beneath the wait-table bucket lock while the actual switch or donation
+  remains the call machine's work.
+
+## Composition evidence
+
+Run filtered package tests on the host. `PortSpaceTests` covers the
+retention directory against a real object header and completion port:
+rejection of a bucket table narrower than the slot count, outstanding work
+surviving port close while new work is refused, capacity failing closed and
+reuse never dropping the wrong reference, exact-object completion and wake
+routing, and close finishing without a packet while releasing the exact
+object. The integration tests compose the production provider with
+`BlockQosSubmission.stamped`, a real IPC ring and the port-backed
+scheduler: the authenticated ceiling is the class on the published wire
+request, owner cancellation selects exactly the mediated operation whose
+reservation carries that owner, a driver restart replays the stamped
+command byte-identically under the new epoch without reserving a second
+credit, a completion of the dead driver's epoch is refused, and the
+terminal packet returns through the exact retained port object. These are
+host compositions over the native objects; they do not boot a Tarwin
+kernel.
+
+`check-embedded.sh` compiles this module together with
+`TarwinBlockQosKernel` and the kernel modules they join as allocation-free
+freestanding Embedded Swift objects for the three kernel targets. It is an
+object-only profile check; it does not link or boot a kernel.
+
+## Boundary
+
+The package depends on the block scheduler and QoS enforcement for the
+operations it binds, on `tarwin-ipc` and its kernel object space for the
+port machinery, on `tarwin-object` for object lifetimes and on the syscall
+providers for the call-machine contract. Memory-object pinning remains the
+memory owner's provider boundary rather than block state. The composition
+chooses where its lock order permits block submission to enter the
+scheduler; serialization is the device owner's existing serialization of
+one `PortBlockQueue` and its `IoPorts`, with port locks providing the
+object-side ordering.

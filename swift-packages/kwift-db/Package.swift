@@ -44,10 +44,9 @@ let package = Package(
       dependencies: [
         .product(name: "Logging", package: "swift-log"),
       ],
-      // The storage engine is optimized in debug builds too: unoptimized, its
-      // generic byte comparisons and codecs run about 16 times slower, and
-      // apps under development read their replica on every screen.
-      swiftSettings: languageSettings + [.unsafeFlags(["-O"], .when(configuration: .debug))]
+      // No unsafe optimization flags: they make the package unusable as a
+      // dependency. Storage hot paths use memcmp and unsafe buffers instead.
+      swiftSettings: languageSettings
     ),
     // The sync engines over QUIC (spec section 8.6), on SwiftNIO.
     .target(

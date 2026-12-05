@@ -66,9 +66,13 @@ public struct FirmwareRegion {
 
   /// Memory whose published kind may hold firmware-table bytes without
   /// becoming usable or another handoff object. Read-protected memory is not
-  /// readable backing however the map classifies it.
+  /// readable backing however the map classifies it. Conventional memory is
+  /// the unallocated pool however it is attributed, and memory-mapped I/O is
+  /// not memory at all: bytes found in either are never firmware's own table
+  /// evidence, whatever the handoff kind their attributes produce.
   var firmwareTableBacking: Bool {
     guard attributes & 0x2000 == 0 else { return false }
+    guard type != 7, type != 11, type != 12 else { return false }
     let kind = bootMapKind(afterExit: false)
     return kind == 1 || kind == 3 || kind == 4 || kind == 5 || kind == 6
   }

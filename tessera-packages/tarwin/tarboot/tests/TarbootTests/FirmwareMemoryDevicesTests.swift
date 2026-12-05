@@ -188,13 +188,19 @@ private func entryPoint(wide: Bool, address: UInt64, length: UInt64) -> [UInt8] 
   func installed(
     _ locations: FirmwareTableLocations, tableType: UInt32 = 6, described: UInt64 = described
   ) -> UInt64 {
+    // The fake machine is built around the allocation itself so the memory
+    // inventory is sorted and non-overlapping wherever the host places it.
+    // Only the SMBIOS entry and table extents are real memory and read; the
+    // remaining extents are never dereferenced, their kinds and lengths are
+    // the whole of their evidence.
+    let memoryBase = base + 3 * 4096
     let regions = [
       FirmwareRegion(base: base, length: 4096, type: 6, attributes: 0),
       FirmwareRegion(base: base + 4096, length: 4096, type: tableType, attributes: 0),
-      FirmwareRegion(base: 0x1_0000_0000, length: described - 8192, type: 7, attributes: 0),
+      FirmwareRegion(base: memoryBase, length: described - 8192, type: 7, attributes: 0),
       // Reserved address space and a device window are not memory.
-      FirmwareRegion(base: 0x8_0000_0000, length: 4 * gibibyte, type: 0, attributes: 0),
-      FirmwareRegion(base: 0x9_0000_0000, length: gibibyte, type: 11, attributes: 0),
+      FirmwareRegion(base: memoryBase + described, length: 4 * gibibyte, type: 0, attributes: 0),
+      FirmwareRegion(base: memoryBase + described + 4 * gibibyte, length: gibibyte, type: 11, attributes: 0),
     ]
     return regions.withUnsafeBufferPointer { firmwareInstalledMemoryBytes(locations, in: $0) }
   }
