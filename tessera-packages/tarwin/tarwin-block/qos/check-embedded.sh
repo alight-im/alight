@@ -3,7 +3,7 @@
 # allocation. Object-only profile check; it does not boot a kernel.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH='' cd -- "$here/../../.." && pwd)
+root=$(CDPATH='' cd -- "$here/../.." && pwd)
 compiler=${SWIFTC:-swiftc}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

@@ -1,0 +1,402 @@
+/* Bare-metal execution probe for first rv64 user entry and syscall return.
+ *
+ * The measured objects are the real tarwin_rv64_sret_frame and
+ * tarwin_rv64_trap_entry paths in Entry.S. The harness enters one complete
+ * user frame, makes an ecall with a distinct value in every integer register,
+ * validates the supervisor frame and per-CPU transition exactly, clobbers the
+ * kernel-side registers before returning, and then verifies in user mode that
+ * every integer register and the program counter resume exactly. Firmware.S
+ * supplies only the platform's machine-mode boundary.
+ */
+
+.equ UART, 0x10000000
+.equ FRAME_RA, 0
+.equ FRAME_SP, 8
+.equ FRAME_GP, 16
+.equ FRAME_TP, 24
+.equ FRAME_T0, 32
+.equ FRAME_T1, 40
+.equ FRAME_T2, 48
+.equ FRAME_S0, 56
+.equ FRAME_S1, 64
+.equ FRAME_A0, 72
+.equ FRAME_A1, 80
+.equ FRAME_A2, 88
+.equ FRAME_A3, 96
+.equ FRAME_A4, 104
+.equ FRAME_A5, 112
+.equ FRAME_A6, 120
+.equ FRAME_A7, 128
+.equ FRAME_S2, 136
+.equ FRAME_S3, 144
+.equ FRAME_S4, 152
+.equ FRAME_S5, 160
+.equ FRAME_S6, 168
+.equ FRAME_S7, 176
+.equ FRAME_S8, 184
+.equ FRAME_S9, 192
+.equ FRAME_S10, 200
+.equ FRAME_S11, 208
+.equ FRAME_T3, 216
+.equ FRAME_T4, 224
+.equ FRAME_T5, 232
+.equ FRAME_T6, 240
+.equ FRAME_SEPC, 248
+.equ FRAME_SSTATUS, 256
+.equ FRAME_SCAUSE, 264
+.equ FRAME_STVAL, 272
+.equ FRAME_FROM_USER, 288
+.equ FRAME_USER_SSP, 552
+.equ FRAME_ALLOC, 560
+.equ PERCPU_EXCEPTION_TOP, 0
+.equ PERCPU_EXCEPTION_NESTING, 8
+.equ PERCPU_USER_TP, 32
+.equ PERCPU_ENTRY_USER_SSP, 56
+.equ PERCPU_KERNEL_SSP, 64
+.equ PERCPU_THREAD_WORK, 72
+.equ PERCPU_THREAD_STACK_TOP, 80
+.equ PERCPU_SPECULATION, 88
+.equ USER_PASS_CALL, 0x5454
+.equ USER_FAIL_CALL, 0x5555
+
+.option arch, +zicfiss, +zicfilp
+
+.macro CLOBBER_KERNEL_REGISTERS
+    li ra, 0x6666
+    li gp, 0x6666
+    li t0, 0x6666
+    li t1, 0x6666
+    li t2, 0x6666
+    li s0, 0x6666
+    li s1, 0x6666
+    li a0, 0x6666
+    li a1, 0x6666
+    li a2, 0x6666
+    li a3, 0x6666
+    li a4, 0x6666
+    li a5, 0x6666
+    li a6, 0x6666
+    li a7, 0x6666
+    li s2, 0x6666
+    li s3, 0x6666
+    li s4, 0x6666
+    li s5, 0x6666
+    li s6, 0x6666
+    li s7, 0x6666
+    li s8, 0x6666
+    li s9, 0x6666
+    li s10, 0x6666
+    li s11, 0x6666
+    li t3, 0x6666
+    li t4, 0x6666
+    li t5, 0x6666
+    li t6, 0x6666
+.endm
+
+.section .text.boot,"ax",@progbits
+.balign 4
+.globl supervisor_start
+supervisor_start:
+    la t0, probe_trap
+    csrw stvec, t0
+    la sp, probe_stack_top
+    li a0, 0
+    la a1, boot_block
+    j tarwin_rv64_kernel_entry
+
+.balign 4
+.globl tarwin_kernel_bootstrap
+tarwin_kernel_bootstrap:
+    lpad 0
+    /* Publish this hart's control block in the architectural kernel form:
+       tp names it while sscratch is zero. */
+    la tp, percpu
+    csrw sscratch, zero
+    la t0, exception_stack_top
+    sd t0, PERCPU_EXCEPTION_TOP(tp)
+    sd zero, PERCPU_EXCEPTION_NESTING(tp)
+    sd zero, PERCPU_USER_TP(tp)
+    sd zero, PERCPU_ENTRY_USER_SSP(tp)
+    sd zero, PERCPU_KERNEL_SSP(tp)
+    sd zero, PERCPU_THREAD_WORK(tp)
+    la t0, kernel_thread_stack_top
+    sd t0, PERCPU_THREAD_STACK_TOP(tp)
+    sd zero, PERCPU_SPECULATION(tp)
+    la t0, tarwin_rv64_trap_entry
+    csrw stvec, t0
+
+    /* First user entry through the real primitive. .bss has zeroed every
+       floating-point, vector-control, scratch and cause field in the frame. */
+    la t0, user_frame
+    la t1, user_stack_top - 512
+    sd t1, FRAME_SP(t0)
+    li t1, 0x1104
+    sd t1, FRAME_TP(t0)
+    la t1, user_code
+    sd t1, FRAME_SEPC(t0)
+    sd zero, FRAME_SSTATUS(t0)       /* U-mode, interrupts stay masked */
+    la t1, user_shadow_stack_top
+    sd t1, FRAME_USER_SSP(t0)
+    la a1, exception_stack_top
+    mv a0, t0
+    call tarwin_rv64_sret_frame
+    j fail
+
+/* User mode: put one distinct value in every integer register, syscall, then
+ * store the returned register image before using any register as scratch.
+ * sp itself is the storage base; the stores do not modify it. */
+.balign 4
+user_code:
+    li ra, 0x1101
+    li gp, 0x1103
+    li t0, 0x1105
+    li t1, 0x1106
+    li t2, 0x1107
+    li s0, 0x1108
+    li s1, 0x1109
+    li a0, 0x110a
+    li a1, 0x110b
+    li a2, 0x110c
+    li a3, 0x110d
+    li a4, 0x110e
+    li a5, 0x110f
+    li a6, 0x1110
+    li a7, 0x1111
+    li s2, 0x1112
+    li s3, 0x1113
+    li s4, 0x1114
+    li s5, 0x1115
+    li s6, 0x1116
+    li s7, 0x1117
+    li s8, 0x1118
+    li s9, 0x1119
+    li s10, 0x111a
+    li s11, 0x111b
+    li t3, 0x111c
+    li t4, 0x111d
+    li t5, 0x111e
+    li t6, 0x111f
+user_first_ecall:
+    ecall
+    sd ra, 0(sp)
+    sd sp, 8(sp)
+    sd gp, 16(sp)
+    sd tp, 24(sp)
+    sd t0, 32(sp)
+    sd t1, 40(sp)
+    sd t2, 48(sp)
+    sd s0, 56(sp)
+    sd s1, 64(sp)
+    sd a0, 72(sp)
+    sd a1, 80(sp)
+    sd a2, 88(sp)
+    sd a3, 96(sp)
+    sd a4, 104(sp)
+    sd a5, 112(sp)
+    sd a6, 120(sp)
+    sd a7, 128(sp)
+    sd s2, 136(sp)
+    sd s3, 144(sp)
+    sd s4, 152(sp)
+    sd s5, 160(sp)
+    sd s6, 168(sp)
+    sd s7, 176(sp)
+    sd s8, 184(sp)
+    sd s9, 192(sp)
+    sd s10, 200(sp)
+    sd s11, 208(sp)
+    sd t3, 216(sp)
+    sd t4, 224(sp)
+    sd t5, 232(sp)
+    sd t6, 240(sp)
+
+    la t0, expected_user_registers
+    li t1, 0
+    li t2, 248
+1:
+    add t3, t0, t1
+    ld t4, 0(t3)
+    add t3, sp, t1
+    ld t5, 0(t3)
+    bne t4, t5, user_verify_failed
+    addi t1, t1, 8
+    bne t1, t2, 1b
+    li a7, USER_PASS_CALL
+    ecall
+
+user_verify_failed:
+    li a7, USER_FAIL_CALL
+    ecall
+0:  j 0b
+
+/* Composition-owned dispatch. The first call is the measured syscall. Check
+ * the whole frame, trap facts, exception-stack switch and kernel tp/sscratch
+ * invariant, advance sepc once as a syscall completion must, and then destroy
+ * every kernel register the restore path is responsible for reloading. */
+.balign 4
+.globl tarwin_rv64_exception_dispatch
+tarwin_rv64_exception_dispatch:
+    lpad 0
+    addi sp, sp, -16
+    sd ra, 8(sp)
+
+    ld t0, FRAME_SCAUSE(a0)
+    li t1, 8                        /* environment call from U-mode */
+    bne t0, t1, fail
+    ld t0, FRAME_STVAL(a0)
+    bnez t0, fail
+    ld t0, FRAME_FROM_USER(a0)
+    li t1, 1
+    bne t0, t1, fail
+    ld t0, FRAME_SSTATUS(a0)
+    andi t0, t0, 0x100              /* SPP: previous privilege user */
+    bnez t0, fail
+    csrr t0, sscratch
+    bnez t0, fail
+    la t0, percpu
+    bne tp, t0, fail
+    bne sp, a0, fail
+    addi t0, a0, FRAME_ALLOC
+    la t1, exception_stack_top
+    bne t0, t1, fail
+    ld t0, PERCPU_EXCEPTION_NESTING(tp)
+    li t1, 1
+    bne t0, t1, fail
+    ld t0, FRAME_USER_SSP(a0)
+    la t1, user_shadow_stack_top
+    bne t0, t1, fail
+
+    la t3, call_count
+    ld t4, 0(t3)
+    addi t5, t4, 1
+    sd t5, 0(t3)
+    bnez t4, outcome_call
+
+    ld t0, FRAME_SEPC(a0)
+    la t1, user_first_ecall
+    bne t0, t1, fail
+
+    /* On the first call, the frame's first 31 qwords are exactly the user
+       x1...x31 image in register order. */
+    la t0, expected_user_registers
+    li t1, 0
+    li t2, 248
+1:
+    add t3, a0, t1
+    ld t4, 0(t3)
+    add t3, t0, t1
+    ld t5, 0(t3)
+    bne t4, t5, fail
+    addi t1, t1, 8
+    bne t1, t2, 1b
+
+    ld t0, FRAME_SEPC(a0)
+    addi t0, t0, 4
+    sd t0, FRAME_SEPC(a0)
+    CLOBBER_KERNEL_REGISTERS
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    ret
+
+/* The second user ecall carries only the verification verdict; the run ends
+ * here rather than returning into code after the outcome report. */
+.balign 4
+outcome_call:
+    ld t0, FRAME_A7(a0)
+    li t1, USER_PASS_CALL
+    beq t0, t1, outcome_pass
+    li t1, USER_FAIL_CALL
+    beq t0, t1, outcome_failed
+    j fail
+
+.balign 4
+outcome_pass:
+    la a0, pass_message
+    call write_uart
+    li a1, 0
+    j shutdown
+
+.balign 4
+outcome_failed:
+    la a0, failure_message
+    call write_uart
+    li a1, 1
+    j shutdown
+
+/* No thread work is requested in this probe. */
+.balign 4
+.globl tarwin_rv64_thread_work
+tarwin_rv64_thread_work:
+    lpad 0
+    j fail
+
+.balign 4
+fail:
+    la sp, probe_stack_top
+    la a0, trap_fail_message
+    call write_uart
+    li a1, 1
+    j shutdown
+
+.balign 4
+shutdown:
+    li a7, 0x53525354               /* SBI SRST */
+    li a6, 0
+    li a0, 0
+    ecall
+0:  j 0b
+
+/* Firmware traps mean the run no longer tests the supervisor path. */
+.balign 4
+probe_trap:
+    j fail
+
+.balign 4
+write_uart:
+    lpad 0
+    li t1, UART
+1:  lbu t0, 0(a0)
+    beqz t0, 2f
+    sb t0, 0(t1)
+    addi a0, a0, 1
+    j 1b
+2:  ret
+
+.section .rodata,"a",@progbits
+pass_message: .asciz "RV64-USER-MODE-ENTRY-SYSCALL-EXACT\n"
+failure_message: .asciz "RV64-USER-MODE-ENTRY-FAIL user-register round trip\n"
+trap_fail_message: .asciz "RV64-USER-MODE-ENTRY-FAIL trap frame\n"
+
+.balign 8
+expected_user_registers:
+    .quad 0x1101                    /* ra */
+    .quad user_stack_top - 512      /* sp */
+    .quad 0x1103                    /* gp */
+    .quad 0x1104                    /* tp */
+    .quad 0x1105, 0x1106, 0x1107    /* t0...t2 */
+    .quad 0x1108, 0x1109            /* s0...s1 */
+    .quad 0x110a, 0x110b, 0x110c, 0x110d, 0x110e, 0x110f, 0x1110, 0x1111
+    .quad 0x1112, 0x1113, 0x1114, 0x1115, 0x1116, 0x1117
+    .quad 0x1118, 0x1119, 0x111a, 0x111b
+    .quad 0x111c, 0x111d, 0x111e, 0x111f
+boot_block: .quad 0x5442494254424954
+
+.section .data,"aw",@progbits
+.balign 8
+call_count: .quad 0
+
+.section .bss
+.balign 16
+percpu: .zero 96
+user_frame: .zero 560
+.balign 16
+    .zero 16384
+probe_stack_top:
+    .zero 16384
+exception_stack_top:
+    .zero 16384
+kernel_thread_stack_top:
+    .zero 16384
+user_stack_top:
+    .zero 4096
+user_shadow_stack_top:

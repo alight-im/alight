@@ -9,6 +9,20 @@ name: Release
 # Day-to-day binaries do not come from here: every push already uploads the
 # latest builds as Actions artifacts (ci.yml's `binaries-*` jobs). This
 # workflow is for pinning a tag to them.
+#
+# Reliability rules baked in here:
+# - the plan job refuses unknown packages, malformed tags and tags that
+#   already exist, so a bad invocation fails in seconds instead of after
+#   the whole build matrix has run;
+# - binaries are staged from SwiftPM's own `--show-bin-path`, never by
+#   searching `.build`, so a stale or wrong-architecture artifact can never
+#   be picked up;
+# - every staged binary is validated for object format and machine
+#   architecture when it is built, and again in the release job after the
+#   artifact round-trip (which does not preserve executable bits — every
+#   file is chmodded back before publishing);
+# - the release job runs only when every build succeeded, and the release
+#   carries a checksums.txt so downloads can be verified.
 
 on:
   workflow_dispatch:
@@ -36,8 +50,17 @@ jobs:
       linux: ${{ steps.info.outputs.linux }}
     steps:
       - uses: actions/checkout@v4
+      - name: Refuse a tag that already exists
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "tag $TAG already exists on origin" >&2
+            exit 1
+          fi
       - id: info
-        run: swift .github/scripts/detect_dirty.swift --release-info "${{ inputs.package }}"
+        run: swift .github/scripts/detect_dirty.swift \
+          --release-info "${{ inputs.package }}" --tag "${{ inputs.tag }}"
 
   build-macos:
     name: ${{ matrix.bin.product }} (macOS)
@@ -59,10 +82,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
-            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
-          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
+          binpath=$(cd "${{ matrix.bin.path }}" \
+            && swift build -c release --show-bin-path)
+          bin="$binpath/${{ matrix.bin.product }}"
+          [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
           cp "$bin" "out/${{ matrix.bin.product }}-macos-arm64"
+          bash .github/scripts/validate_binary.sh \
+            "out/${{ matrix.bin.product }}-macos-arm64" macos-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: rel-${{ matrix.bin.product }}-macos-arm64
@@ -88,10 +114,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
-            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
-          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
+          binpath=$(cd "${{ matrix.bin.path }}" \
+            && swift build -c release --show-bin-path)
+          bin="$binpath/${{ matrix.bin.product }}"
+          [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
           cp "$bin" "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}"
+          bash .github/scripts/validate_binary.sh \
+            "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}" \
+            "linux-${{ matrix.bin.arch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: rel-${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
@@ -110,6 +140,25 @@ jobs:
           pattern: rel-*
           path: dist
           merge-multiple: true
+      - name: Validate and checksum the binaries
+        run: |
+          set -euo pipefail
+          [ "$(find dist -type f | wc -l)" -gt 0 ] || {
+            echo "no binaries were built" >&2; exit 1; }
+          # The artifact round-trip does not preserve executable bits.
+          chmod +x dist/*
+          for f in dist/*; do
+            case "$f" in
+              *-macos-arm64) platform=macos-arm64 ;;
+              *-linux-x86_64) platform=linux-x86_64 ;;
+              *-linux-aarch64) platform=linux-aarch64 ;;
+              *) echo "$f: artifact name carries no known platform" >&2
+                 exit 1 ;;
+            esac
+            bash .github/scripts/validate_binary.sh "$f" "$platform"
+          done
+          (cd dist && sha256sum ./* > checksums.txt)
+          cat dist/checksums.txt
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -117,9 +166,6 @@ jobs:
           PKG: ${{ inputs.package }}
         run: |
           set -euo pipefail
-          ls -la dist
-          [ "$(find dist -type f | wc -l)" -gt 0 ] || {
-            echo "no binaries were built" >&2; exit 1; }
           if [ -f "$PKG/RELEASE.md" ]; then
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
               --notes-file "$PKG/RELEASE.md" dist/*

@@ -1,75 +1,105 @@
 #!/bin/sh
-# This checks Swift machine code, not KLF kernel-profile TIR or a bootable image.
+# Machine-code gates, freestanding probes, boot integration and hosted user-mode checks.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-"$root/kcore/tests/check-kernel-profile.sh"
-"$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh"
-"$root/tarwin-arch-x64/tests/check-kernel-profile.sh"
-"$root/tarwin-arch-rv64/tests/check-kernel-profile.sh"
-"$root/tarwin-time/tests/check-kernel-profile.sh"
-"$root/tarwin-sched/tests/check-kernel-profile.sh"
-"$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
-"$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
-"$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
-"$root/tarwin-arch-x64/tests/check-embedded.sh"
-"$root/tarwin-arch-rv64/tests/check-embedded.sh"
-"$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
-"$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/ShootdownProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh"
-"$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
-"$root/tarwin-arch-x64/tests/check-stack-depth.sh"
-"$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/PreemptionProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/IPIProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/ShootdownProbe/run.sh"
-"$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh"
-"$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
-"$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh"
-"$root/tarwin-arch-x64/tests/PreemptionProbe/run.sh"
-"$root/tarwin-arch-x64/tests/IPIProbe/run.sh"
-"$root/tarwin-arch-x64/tests/KernelDebugProbe/run.sh"
-"$root/tarwin-arch-x64/tests/KernelDebugSMPProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/KernelDebugProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh"
-"$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh"
-"$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh"
-"$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
-"$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
-"$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
-"$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/KernelEntryProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
-"$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
-"$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh"
-"$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
-"$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh"
-"$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh"
-"$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh"
-"$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
-"$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
-"$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
-for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-mm tarwin-time tarwin-sched; do
+
+# The checked-in diagnostics are deliberately not executable files. Run each
+# through the shell its first line names rather than depending on file modes.
+run_script() {
+    script=$1
+    shift
+    first=$(sed -n '1p' "$script")
+    case $first in
+        *bash*) bash "$script" "$@" ;;
+        *) sh "$script" "$@" ;;
+    esac
+}
+
+run_script "$root/kcore/tests/check-kernel-profile.sh"
+run_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh"
+run_script "$root/tarwin-arch-x64/tests/check-kernel-profile.sh"
+run_script "$root/tarwin-arch-rv64/tests/check-kernel-profile.sh"
+run_script "$root/tarwin-time/tests/check-kernel-profile.sh"
+run_script "$root/tarwin-sched/tests/check-kernel-profile.sh"
+run_script "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
+run_script "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
+run_script "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
+run_script "$root/tarwin-arch-x64/tests/check-embedded.sh"
+run_script "$root/tarwin-arch-rv64/tests/check-embedded.sh"
+run_script "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
+run_script "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/ShootdownProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
+run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
+run_script "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/PreemptionProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/IPIProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/ShootdownProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/PreemptionProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/IPIProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/KernelDebugProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/KernelDebugSMPProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/KernelDebugProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/KernelEntryProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
+run_script "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
+
+for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
     swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
 done
 swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
+
+# Boot TarwinBoot's measured slot-selection and fallback behavior in the
+# three-ISA conformance guest. This is a real boot of the guest image under
+# QEMU; it is not a claim that a production kernel image boots yet.
+run_script "$root/conformance/check-boot-guest.sh"
+
+# The hosted composition and sandboxed task preflight are macOS integration
+# paths. They boot Tarwind in user mode, exercise its syscall gate and start
+# the real tarwin-task executable; they are not native-boot evidence.
+if [ "$(uname -s)" = Darwin ]; then
+    swift test --package-path "$root/conformance/tarwind-hosted" \
+        --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
+    run_script "$root/conformance/hosted-e2e/check.sh"
+else
+    echo "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)" >&2
+fi
 
 if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
     composition="$root/../tessera/build/tarwin"
