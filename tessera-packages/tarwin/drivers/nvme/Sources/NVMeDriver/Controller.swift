@@ -104,9 +104,7 @@ public struct NVMeController: ~Copyable {
     }
     try identify(1, 0)
     let controllerPowerFailBlocks = UInt64(io.load(pages.scratch + 528) & 0xffff) + 1
-    let maxBytes = transferLimit(
-      mdts: UInt8(truncatingIfNeeded: io.load(pages.scratch + 76) >> 8),
-      lists: !pages.lists.isEmpty)
+    let mdts = UInt8(truncatingIfNeeded: io.load(pages.scratch + 76) >> 8)
     let sizes = io.load(pages.scratch + 512)
     let oncs = io.load(pages.scratch + 520)
     var writeZeroes = oncs & (1 << 3) != 0
@@ -118,7 +116,7 @@ public struct NVMeController: ~Copyable {
     // controller page is the conservative write-zero ceiling. The value is
     // kept as a power-of-two page exponent because WZSL is encoded that way.
     var maxZeroPageShift = 0
-    if oncs & (1 << 2) != 0, !pages.lists.isEmpty {
+    if oncs & (1 << 2) != 0 {
       // One range of one LBA is safe without optional command-set limits.
       maxDiscard = 1
     }
@@ -202,14 +200,7 @@ public struct NVMeController: ~Copyable {
       }
     }
     let atomicUnit = UInt32(unit)
-    guard (9...12).contains(shift), format & 65535 == 0,
-      let limits = BlockLimits(
-        capacity: blocks, blockBytes: 1 << shift, maxVectors: pages.lists.isEmpty ? 2 : 513,
-        flush: true, fua: true,
-        discard: maxDiscard != 0, zero: writeZeroes,
-        readOnly: (io.load(pages.scratch + 96) >> 24) & 1 != 0,
-        atomicUnit: atomicUnit)
-    else { throw NVMeError.configuration }
+    guard (9...12).contains(shift), format & 65535 == 0 else { throw NVMeError.configuration }
     // One controller page holds 2^(12 - shift) logical blocks; NLB's
     // sixteen bits cap every command at 65536 blocks regardless of WZSL.
     let zeroBlockShift = maxZeroPageShift + 12 - Int(shift)
@@ -227,6 +218,25 @@ public struct NVMeController: ~Copyable {
     let allocation = try execute(number)
     let grantedPairs = Int(min(allocation >> 16, allocation & 0xffff)) + 1
     let pairs = min(requestedPairs, grantedPairs)
+    // Block limits are device-wide while every queue owns its own PRP pool.
+    // The smallest pool of a pair actually established is therefore the
+    // composition ceiling: a request admitted under it is within every
+    // hardware queue's list capacity, while larger pools still add
+    // concurrency on their own queue.
+    let listPoolFloor = ([pages.lists.count] + pages.ioQueues.prefix(pairs - 1).map {
+      $0.lists.count
+    }).min() ?? 0
+    if listPoolFloor == 0 { maxDiscard = 0 }
+    let maxBytes = transferLimit(mdts: mdts, listPages: listPoolFloor, blockShift: shift)
+    guard
+      let limits = BlockLimits(
+        capacity: blocks, blockBytes: 1 << shift,
+        maxVectors: UInt32(prpDataPageCapacity(listPages: listPoolFloor)),
+        flush: true, fua: true,
+        discard: maxDiscard != 0, zero: writeZeroes,
+        readOnly: (io.load(pages.scratch + 96) >> 24) & 1 != 0,
+        atomicUnit: atomicUnit)
+    else { throw NVMeError.configuration }
     var create = Command(5)
     create.prp1 = pages.cq
     create.d10 = UInt32(depth - 1) << 16 | 1
@@ -315,9 +325,10 @@ public struct NVMeController: ~Copyable {
         else { throw NVMeError.configuration }
         spans.append(v)
       }
+      let laneListPages = lanes[Int(wireQueue)].queue.listPageCount
       guard
         spans.withUnsafeBufferPointer({ limits.checkVectors(r, snapshot: $0, validate: allows) }),
-        let prps = pagePointers(spans, maxPages: pages.lists.isEmpty ? 2 : 513)
+        let prps = pagePointers(spans, maxPages: prpDataPageCapacity(listPages: laneListPages))
       else { throw NVMeError.configuration }
       cmd.prp1 = prps[0]
       if prps.count == 2 { cmd.prp2 = prps[1] }
@@ -407,9 +418,16 @@ public struct NVMeController: ~Copyable {
   }
 }
 private let strideWords = Swift.stride(from: UInt64(0), to: 4096, by: 4)
-func transferLimit(mdts: UInt8, lists: Bool) -> UInt64 {
-  let ceiling: UInt8 = lists ? 9 : 1
-  return UInt64(4096) << (mdts == 0 ? ceiling : min(mdts, ceiling))
+func transferLimit(mdts: UInt8, listPages: Int, blockShift: UInt32) -> UInt64 {
+  let pageCapacity = prpDataPageCapacity(listPages: listPages)
+  let capacityShift = 12 + Int.bitWidth - 1 - pageCapacity.leadingZeroBitCount
+  // NLB is sixteen bits in every read and write. The byte ceiling is the
+  // largest power-of-two controller-page count both the command's block
+  // count and the composed PRP capacity can represent; MDTS lowers it to
+  // the controller's own power-of-two transfer bound when there is one.
+  var shift = min(16 + Int(blockShift), capacityShift)
+  if mdts != 0 { shift = min(shift, 12 + Int(mdts)) }
+  return UInt64(1) << shift
 }
 
 /// PRP1 may start within a page. A discontiguous grant can follow only

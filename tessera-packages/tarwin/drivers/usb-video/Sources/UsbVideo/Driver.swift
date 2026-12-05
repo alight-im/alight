@@ -181,6 +181,16 @@ private final class Stream {
   /// The frame identifier of the frame that last ended.
   var ended: UInt8?
   var frameTime: UInt64 = 0
+  /// dwClockFrequency the stream was committed with: the units the
+  /// camera stamps its payload headers in, in hertz. Zero below revision
+  /// 1.1 of the class, which does not carry it.
+  var clockFrequency: UInt32 = 0
+  /// The presentation stamp of the frame being put together, and the
+  /// source clock reading and arrival time of the first payload that
+  /// carried a clock reference, all as the camera gave them.
+  var pts: UInt32?
+  var stc: UInt32?
+  var anchorTime: UInt64 = 0
   // The payload that is arriving: whether its bytes belong to the frame
   // being put together, whether it ends the frame, how much of it came.
   var inPayload = false
@@ -728,6 +738,12 @@ public final class UsbVideoDriver {
     }
     stream.setting = setting
     stream.probe = Array(bytes.prefix(probeBytes))
+    // dwClockFrequency, a revision 1.1 field.
+    stream.clockFrequency =
+      bytes.count >= 30
+      ? UInt32(bytes[26]) | UInt32(bytes[27]) << 8 | UInt32(bytes[28]) << 16
+        | UInt32(bytes[29]) << 24
+      : 0
     stream.frameBytes = frameBytes
     stream.exact = exact != nil
     stream.payloadLimit = Int(min(payloadSize, UInt32(Int32.max)))
@@ -992,6 +1008,7 @@ public final class UsbVideoDriver {
     stream.format = nil
     stream.setting = nil
     stream.probe = []
+    stream.clockFrequency = 0
     stream.buffer.setState(.closed)
   }
 
@@ -1202,7 +1219,29 @@ public final class UsbVideoDriver {
       stream.bad = false
       stream.fid = fid
       stream.frameTime = time
+      stream.pts = nil
+      stream.stc = nil
       stream.buffer.begin()
+    }
+    // The presentation stamp is the frame's own in every payload; the
+    // clock reference of the first payload that carries one is the
+    // frame's anchor. Both sit in the header after its two first bytes,
+    // the stamp before the reference (USB Video Class 1.5, section
+    // 2.4.3.3).
+    let length = Int(bytes[first])
+    func word(_ at: Int) -> UInt32 {
+      UInt32(bytes[first + at]) | UInt32(bytes[first + at + 1]) << 8
+        | UInt32(bytes[first + at + 2]) << 16 | UInt32(bytes[first + at + 3]) << 24
+    }
+    if info & 4 != 0, length >= 6 {
+      if stream.pts == nil { stream.pts = word(2) }
+      if info & 8 != 0, length >= 12, stream.stc == nil {
+        stream.stc = word(6)
+        stream.anchorTime = time
+      }
+    } else if info & 8 != 0, length >= 8, stream.stc == nil {
+      stream.stc = word(2)
+      stream.anchorTime = time
     }
     stream.taking = true
     stream.endsFrame = info & 2 != 0
@@ -1225,6 +1264,27 @@ public final class UsbVideoDriver {
     }
   }
 
+  /// The monotonic time at which the frame being finished was captured.
+  /// A camera that stamps its payloads with a presentation time and a
+  /// clock reference gives both in the units of its own clock: the
+  /// reference is the clock read as the frame's first bytes went on the
+  /// bus, so the capture is the reference's arrival less the ticks
+  /// between the two stamps. The ticks are subtracted in the camera's
+  /// own units, where wrap of the 32-bit clock cancels, and a camera
+  /// whose stamps are more than a second apart is not believed. A frame
+  /// the camera does not stamp is timed as its first bytes arrive.
+  private func captureTime(_ stream: Stream) -> UInt64 {
+    guard stream.clockFrequency != 0, let pts = stream.pts, let stc = stream.stc else {
+      return stream.frameTime
+    }
+    let frequency = UInt64(stream.clockFrequency)
+    let elapsed = UInt64(stc &- pts)
+    guard elapsed <= frequency else { return stream.frameTime }
+    let nanos = elapsed * 1_000_000_000 / frequency
+    guard nanos <= stream.anchorTime else { return stream.frameTime }
+    return stream.anchorTime - nanos
+  }
+
   private func finish(_ stream: Stream, _ result: inout UsbVideoService) {
     guard stream.assembling else { return }
     stream.assembling = false
@@ -1240,7 +1300,7 @@ public final class UsbVideoDriver {
       }
     }
     if whole {
-      stream.buffer.finish(timestamp: stream.frameTime)
+      stream.buffer.finish(timestamp: captureTime(stream))
       stream.counters.frames += 1
       result.frameReady.insert(stream.index)
     } else {

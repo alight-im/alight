@@ -151,6 +151,13 @@ cat "$here/MachineCheckProbe/stack-depth.annotations" >>"$out/check.annotations"
 "$tool" "$out/machine-check-probe.elf" --annotations "$out/check.annotations" | tee "$out/log"
 grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 
+# The hard-lockup probe links the performance-counter NMI path under vector 2.
+sh "$here/HardLockupProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/lockup.annotations"
+cat "$here/HardLockupProbe/stack-depth.annotations" >>"$out/lockup.annotations"
+"$tool" "$out/hard-lockup-probe.elf" --annotations "$out/lockup.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+
 # The kernel floating-point probe links the vector bracket's save and restore
 # with the kernel's whole exception path; the bracket entry is in what was
 # measured.

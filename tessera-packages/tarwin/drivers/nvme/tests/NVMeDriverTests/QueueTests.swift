@@ -460,11 +460,16 @@ final class QueueTests: XCTestCase {
     XCTAssertNil(plan([(0x1ffc, (2 << 20) + 5)]))
     XCTAssertNil(plan([(0x1ffc, 4), (0xb000, 8192), (0xc000, 8)]))
     XCTAssertNil(plan([(0x1ffc, 4), (0xb000, 3), (0xb004, 8188)]))
-    XCTAssertEqual(transferLimit(mdts: 0, lists: true), 2 << 20)
-    XCTAssertEqual(transferLimit(mdts: 1, lists: true), 8192)
-    XCTAssertEqual(transferLimit(mdts: 3, lists: true), 32768)
-    XCTAssertEqual(transferLimit(mdts: 255, lists: true), 2 << 20)
-    XCTAssertEqual(transferLimit(mdts: 8, lists: false), 8192)
+    XCTAssertEqual(transferLimit(mdts: 0, listPages: 1, blockShift: 9), 2 << 20)
+    XCTAssertEqual(transferLimit(mdts: 1, listPages: 1, blockShift: 9), 8192)
+    XCTAssertEqual(transferLimit(mdts: 3, listPages: 1, blockShift: 9), 32768)
+    XCTAssertEqual(transferLimit(mdts: 255, listPages: 1, blockShift: 9), 2 << 20)
+    XCTAssertEqual(transferLimit(mdts: 8, listPages: 0, blockShift: 9), 8192)
+    XCTAssertEqual(transferLimit(mdts: 0, listPages: 2, blockShift: 9), 4 << 20)
+    XCTAssertEqual(transferLimit(mdts: 0, listPages: 4, blockShift: 9), 4 << 20)
+    XCTAssertEqual(transferLimit(mdts: 0, listPages: 5, blockShift: 9), 8 << 20)
+    XCTAssertEqual(transferLimit(mdts: 0, listPages: 63, blockShift: 9), 32 << 20)
+    XCTAssertEqual(transferLimit(mdts: 0, listPages: 63, blockShift: 12), 64 << 20)
     XCTAssertNil(
       NVMePages(
         adminSubmission: 4096, adminCompletion: 8192,
@@ -473,6 +478,55 @@ final class QueueTests: XCTestCase {
       adminSubmission: 4096, adminCompletion: 8192,
       submission: 12288, completion: 16384, identify: 20480, prpLists: [24576])!
     XCTAssertFalse(pages.disjoint(24575, 2))
+  }
+
+  func testChainedPRPListPagesAreLinkedOwnedAndReleasedTogether() throws {
+    XCTAssertEqual(prpListEntryCapacity(listPages: 1), 512)
+    XCTAssertEqual(prpListEntryCapacity(listPages: 2), 1023)
+    XCTAssertEqual(prpListEntryCapacity(listPages: 3), 1534)
+    XCTAssertEqual(prpDataPageCapacity(listPages: 2), 1024)
+    XCTAssertEqual(prpListPagesNeeded(entries: 512), 1)
+    XCTAssertEqual(prpListPagesNeeded(entries: 513), 2)
+    XCTAssertEqual(prpListPagesNeeded(entries: 1023), 2)
+    XCTAssertEqual(prpListPagesNeeded(entries: 1024), 3)
+
+    let m = Memory()
+    var q = Queue(
+      id: 1, depth: 4, sq: 0x1000, cq: 0x2000, stride: 4,
+      lists: [0x9000, 0xa000, 0xb000])
+    var cmd = Command(1)
+    cmd.prp1 = 0xab00
+    let entries = (0..<1023).map { UInt64(0x1_0000_0000) + UInt64($0) * 0x1000 }
+    try q.submit(cmd, 1, m, payload: .prpList(entries[...]))
+    XCTAssertEqual(m.load(0x1020), 0x9000)
+    XCTAssertEqual(m.load(0x9000 + 511 * 8), 0xa000)
+    XCTAssertEqual(m.load(0x9000 + 511 * 8 + 4), 0)
+    XCTAssertEqual(m.load(0xa000), UInt32(truncatingIfNeeded: entries[511]))
+    XCTAssertEqual(m.load(0xa004), UInt32(entries[511] >> 32))
+    XCTAssertEqual(m.load(0xa008), UInt32(truncatingIfNeeded: entries[512]))
+    XCTAssertEqual(m.load(0xa000 + 511 * 8), UInt32(truncatingIfNeeded: entries[1022]))
+    XCTAssertEqual(m.load(0xb000), 0)
+
+    // Two list pages are owned by the live command. The one page left in
+    // the pool cannot carry another command of this size, and the attempt
+    // must not overwrite either owned page or publish another command.
+    let doorbells = m.registers[0x1008]
+    XCTAssertThrowsError(try q.submit(cmd, 2, m, payload: .prpList(entries[...]))) {
+      XCTAssertEqual($0 as? NVMeError, .busy)
+    }
+    XCTAssertEqual(m.registers[0x1008], doorbells)
+    XCTAssertEqual(m.load(0x9000 + 511 * 8), 0xa000)
+    XCTAssertEqual(m.load(0xa000), UInt32(truncatingIfNeeded: entries[511]))
+
+    m.cqe(0, head: 1, id: 0, phase: 1)
+    XCTAssertEqual(try q.poll(m)?.token, 1)
+    let longer = entries + [UInt64(0x1_0000_0000) + UInt64(1023) * 0x1000]
+    try q.submit(cmd, 2, m, payload: .prpList(longer[...]))
+    XCTAssertEqual(m.load(0x1020 + 64), 0x9000)
+    XCTAssertEqual(m.load(0x9000 + 511 * 8), 0xa000)
+    XCTAssertEqual(m.load(0xa000 + 511 * 8), 0xb000)
+    XCTAssertEqual(m.load(0xb000), UInt32(truncatingIfNeeded: longer[1022]))
+    XCTAssertEqual(m.load(0xb008), UInt32(truncatingIfNeeded: longer[1023]))
   }
 
   func testOnlyMatchingCompletionReleasesPrivateList() throws {

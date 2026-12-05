@@ -23,9 +23,17 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
   the bulk endpoint), and assembles frames from payloads by their headers.
   Only whole frames are delivered: one that lost a payload, that the camera
   marked as wrong, or that has not the bytes its format says is dropped
-  and counted, and the next one still arrives. Changes the camera reports
-  on its status endpoint (a privacy shutter, a control it adjusts itself,
-  its button) are read back and told to the client.
+  and counted, and the next one still arrives. A camera that stamps its
+  payloads (the presentation time and source clock reference of the
+  payload headers) has its frames timed as they were captured: the
+  reference is the camera's clock read as the frame's first bytes went on
+  the bus, so the capture is that clock reference's arrival less the
+  ticks between the two stamps, in the units dwClockFrequency names. A
+  frame whose stamps are absent or a second or more apart is timed as its
+  first bytes arrive, as every frame of a camera that does not stamp is.
+  Changes the camera reports on its status endpoint (a privacy shutter, a
+  control it adjusts itself, its button) are read back and told to the
+  client.
 - `UsbVideoNodeDriver` is the DeviceKit driver around it (`NodeDriver.swift`),
   bound to the node of the function's VideoControl interface. It opens the
   `UsbDevice` session on that node (refusing a node that does not reach the
@@ -60,6 +68,5 @@ bulk transfers.
   not exist yet.
 - Frame-based and stream-based formats (H.264, H.265 and the others that
   come as payload formats of their own), still image capture, extension
-  units, pan, tilt and the other controls `CameraControl` does not name,
-  and the latency of a clock recovered from the payload headers' PTS and
-  SCR fields (frames are stamped as they arrive).
+  units, and pan, tilt and the other controls `CameraControl` does not
+  name.

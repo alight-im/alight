@@ -24,6 +24,16 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     public var status = true
     /// The size of a bulk payload.
     public var bulkPayloadBytes = 20_000
+    /// Whether the payload headers carry a presentation stamp and a clock
+    /// reference, as a camera that times its frames does.
+    public var timestamps = true
+    /// How fast or slow the camera's own clock runs against the bus's,
+    /// in parts per million; a real oscillator is never exact.
+    public var clockDriftPPM = 0
+    /// How long after its capture a frame's first bytes go on the bus:
+    /// the sensor's exposure and readout pipeline. The frame's
+    /// presentation stamp stays its capture instant.
+    public var pipelineMicroseconds = 0
     public init() {}
   }
 
@@ -59,7 +69,13 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   public static let intervals: [UInt32] = [333_333, 666_666]
   /// What an isochronous setting moves in a microframe, by alternate.
   public static let settingBytes = [0, 512, 1024, 2048, 3072]
-  static let headerBytes = 12
+  /// The payload header's length: its two fixed bytes, the four of the
+  /// presentation stamp and the six of the clock reference a camera that
+  /// times its frames adds.
+  var headerBytes: Int { options.timestamps ? 12 : 2 }
+  /// The camera clock's frequency, as dwClockFrequency of the stream
+  /// parameters says it.
+  static let clockFrequency: UInt64 = 48_000_000
 
   public let options: Options
   /// Frames by number, from one, that go wrong.
@@ -73,6 +89,9 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   public private(set) var streaming = false
   /// Control values by entity << 8 | selector.
   public private(set) var values: [UInt16: Int32] = [:]
+  /// The bus time, in microseconds, at which each frame of the current
+  /// run was captured, in frame order.
+  public private(set) var captureTimes: [UInt64] = []
 
   private var probe: [UInt8] = []
   private var notifications: [[UInt8]] = []
@@ -83,6 +102,21 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   private var needsZeroLength = false
   private var frameNumber = 0
   private var microframe = 0
+  /// The bus time at which the stream began: frame one is captured one
+  /// frame interval later.
+  private var captureBase: UInt64 = 0
+  /// Whether the frame on its way has had the clock reference of its
+  /// first bytes put in its payloads.
+  private var anchored = false
+
+  /// The camera's own clock at a bus time, in the units the stream
+  /// parameters say it runs at, wrapping as a device's does. Its drift
+  /// against the bus clock is a real oscillator's.
+  private func ticks(_ micros: UInt64) -> UInt32 {
+    let nominal = Int64(micros * Self.clockFrequency / 1_000_000)
+    let ticks = nominal + nominal * Int64(options.clockDriftPPM) / 1_000_000
+    return UInt32(truncatingIfNeeded: UInt64(bitPattern: max(0, ticks)))
+  }
 
   private var probeBytes: Int { options.version >= 0x0150 ? 48 : options.version >= 0x0110 ? 34 : 26 }
 
@@ -115,7 +149,7 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     entities += [9, 0x24, 3, 3, 0x01, 0x01, 0, 2, 0]
     let total = 13 + entities.count
     entities =
-      [13, 0x24, 1] + le16(Int(options.version)) + le16(total) + le32(48_000_000) + [1, 1]
+      [13, 0x24, 1] + le16(Int(options.version)) + le16(total) + le32(Int(Self.clockFrequency)) + [1, 1]
       + entities
 
     // The streaming interface's formats.
@@ -238,37 +272,58 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     } else {
       // Enough to move a frame in the time of one.
       let microframes = max(1, Int(interval) / 1250)
-      let needed = (frameBytes + microframes - 1) / microframes + Self.headerBytes
+      let needed = (frameBytes + microframes - 1) / microframes + headerBytes
       payload = Self.settingBytes.first { $0 >= needed } ?? Self.settingBytes.last!
     }
     var bytes: [UInt8] = [1, 0, mode.format, mode.frame]
     bytes += le32(Int(interval)) + [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     bytes += le32(frameBytes) + le32(payload)
-    if probeBytes >= 34 { bytes += le32(48_000_000) + [3, UInt8(options.version >> 4 & 0xf), 0, 0] }
+    if probeBytes >= 34 { bytes += le32(Int(Self.clockFrequency)) + [3, UInt8(options.version >> 4 & 0xf), 0, 0] }
     bytes += [UInt8](repeating: 0, count: probeBytes - bytes.count)
     return bytes
   }
 
-  /// Cuts the next frame into payloads.
+  /// Cuts the next frame into payloads. The frame's presentation stamp
+  /// is its capture instant in the camera clock's units: the sensor
+  /// exposes a frame every frame interval of the stream parameters from
+  /// when the stream began, whether the bus has kept up or not. The
+  /// clock reference is written when the frame's first bytes go on the
+  /// bus, as the class specifies.
   private func prepare() {
     guard let mode else { return }
     frameNumber += 1
     let fault = faults[frameNumber]
     var bytes = Self.frame(frameNumber, mode: mode)
     if case .short? = fault { bytes.removeLast(bytes.count / 3) }
-    let most = (options.bulk ? options.bulkPayloadBytes : word(committed!, 22)) - Self.headerBytes
+    let most = (options.bulk ? options.bulkPayloadBytes : word(committed!, 22)) - headerBytes
+    let interval = word(committed!, 4)
+    let capture: UInt64
+    if options.bulk {
+      capture = captureBase + UInt64(frameNumber - 1) * UInt64(interval) / 10
+    } else {
+      capture = captureBase + UInt64((frameNumber - 1) * max(1, interval / 1250)) * 125
+    }
+    let pts = ticks(capture)
+    captureTimes.append(capture)
     payloads = []
+    anchored = false
     var offset = 0
     let fid: UInt8 = frameNumber % 2 == 1 ? 1 : 0
     repeat {
       let count = min(most, bytes.count - offset)
       let last = offset + count == bytes.count
-      var info: UInt8 = 0x8c | fid
+      var info: UInt8 = 0x80 | fid
+      if options.timestamps { info |= 0x0c }
       if last { info |= 2 }
       if last, case .noEndOfFrame? = fault { info &= ~2 }
       if case .errorBit? = fault, offset == 0 { info |= 0x40 }
-      var header: [UInt8] = [UInt8(Self.headerBytes), info]
-      header += [UInt8](repeating: UInt8(truncatingIfNeeded: frameNumber), count: Self.headerBytes - 2)
+      var header: [UInt8] = [UInt8(headerBytes), info]
+      if options.timestamps {
+        header += [
+          UInt8(pts & 0xff), UInt8(pts >> 8 & 0xff), UInt8(pts >> 16 & 0xff), UInt8(pts >> 24 & 0xff),
+        ]
+        header += [UInt8](repeating: 0, count: 6)
+      }
       if case .badHeader? = fault, payloads.count == 1 { header[0] = 1 }
       payloads.append(header + bytes[offset..<offset + count])
       offset += count
@@ -280,11 +335,33 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     payloadOffset = 0
   }
 
+  /// The frame's first bytes are going on the bus: the clock reference
+  /// is the camera clock read now and the bus's frame counter, written
+  /// the same into every payload of the frame, as the revision of the
+  /// class the camera answers to has it.
+  private func anchor() {
+    guard options.timestamps, !anchored else { return }
+    anchored = true
+    let now = clock.microseconds
+    let stc = ticks(now)
+    let sof = UInt16(truncatingIfNeeded: now / 1000) & 2047
+    for index in payloads.indices where payloads[index].count >= 12 {
+      payloads[index][6] = UInt8(truncatingIfNeeded: stc)
+      payloads[index][7] = UInt8(truncatingIfNeeded: stc >> 8)
+      payloads[index][8] = UInt8(truncatingIfNeeded: stc >> 16)
+      payloads[index][9] = UInt8(truncatingIfNeeded: stc >> 24)
+      payloads[index][10] = UInt8(truncatingIfNeeded: sof)
+      payloads[index][11] = UInt8(truncatingIfNeeded: sof >> 8)
+    }
+  }
+
   private func begin() {
     streaming = true
     frameNumber = 0
     framesSent = 0
     microframe = 0
+    captureBase = clock.microseconds
+    captureTimes = []
     payloads = []
     nextPayload = 0
     needsZeroLength = false
@@ -309,11 +386,14 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     guard endpoint == 0x81, streaming, !silent, let committed else { return nil }
     defer { microframe += 1 }
     if nextPayload >= payloads.count {
-      // The next frame begins when its time comes.
+      // The next frame goes on the bus when its time comes: its capture
+      // plus the sensor pipeline behind it.
       let period = max(1, word(committed, 4) / 1250)
-      guard microframe >= frameNumber * period else { return nil }
+      let pipeline = (options.pipelineMicroseconds + 124) / 125
+      guard microframe >= frameNumber * period + pipeline else { return nil }
       prepare()
     }
+    if !anchored, !payloads[nextPayload].isEmpty { anchor() }
     let payload = payloads[nextPayload]
     nextPayload += 1
     if nextPayload == payloads.count { framesSent += 1 }
@@ -344,6 +424,7 @@ public final class SimulatedCamera: SimulatedUsbDevice {
         prepare()
       }
     }
+    if !anchored { anchor() }
     let payload = payloads[nextPayload]
     let count = min(length, payload.count - payloadOffset)
     let part = Array(payload[payloadOffset..<payloadOffset + count])

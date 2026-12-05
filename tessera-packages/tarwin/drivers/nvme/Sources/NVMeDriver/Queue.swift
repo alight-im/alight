@@ -42,7 +42,7 @@ public struct NVMePages {
     [aSQ, aCQ, sq, cq, scratch] + lists + ioQueues.flatMap(\.pages)
   }
   /// Queue, Identify and optional device-readable PRP list pages are pinned
-  /// and exclusive to this controller epoch. No chained lists. `ioQueues`
+  /// and exclusive to this controller epoch. `ioQueues`
   /// supplies the pages of additional I/O queue pairs in wire-queue order:
   /// wire queue 0 is always the pair of `submission`/`completion` (queue
   /// identifier 1), and `ioQueues[i]` is wire queue i + 1 (queue identifier
@@ -89,13 +89,14 @@ struct Queue: ~Copyable {
   let id: Int, depth: Int, sq: UInt64, cq: UInt64, db: UInt64, stride: UInt64
   private var tail = 0, sqHead = 0, head = 0, phase: UInt32 = 1, next: UInt16 = 0
   private var live: [UInt16: (
-    token: UInt64, fetchedAfter: UInt64, list: UInt64?, submittedAt: UInt64
+    token: UInt64, fetchedAfter: UInt64, lists: [UInt64], submittedAt: UInt64
   )] = [:]
   private let listPages: [UInt64], commandTimeoutNs: UInt64
   private var issued: UInt64 = 0, fetched: UInt64 = 0
   private var pending: [Done] = []
   private(set) var poisoned = false
   private(set) var timedOut = false
+  var listPageCount: Int { listPages.count }
   var idle: Bool { live.isEmpty && pending.isEmpty }
   init(
     id: Int, depth: Int, sq: UInt64, cq: UInt64, stride: UInt64, lists: [UInt64] = [],
@@ -136,32 +137,51 @@ struct Queue: ~Copyable {
       throw NVMeError.busy
     }
     while live[next] != nil { next &+= 1 }
-    func privatePage() throws -> UInt64 {
-      guard !listPages.isEmpty else { throw NVMeError.configuration }
-      guard let page = listPages.first(where: { page in !live.values.contains { $0.list == page } })
-      else { throw NVMeError.busy }
-      return page
+    func privatePages(_ count: Int) throws -> [UInt64] {
+      guard !listPages.isEmpty, count <= listPages.count else { throw NVMeError.configuration }
+      var chosen: [UInt64] = []
+      for page in listPages where chosen.count < count {
+        if !live.values.contains(where: { $0.lists.contains(page) }) { chosen.append(page) }
+      }
+      guard chosen.count == count else { throw NVMeError.busy }
+      return chosen
     }
-    var list: UInt64?
+    var lists: [UInt64] = []
     var prp1 = cmd.prp1
     var prp2 = cmd.prp2
     switch payload {
     case .none: break
     case .prpList(let listEntries):
-      guard (2...512).contains(listEntries.count), prp2 == 0 else { throw NVMeError.configuration }
-      let page = try privatePage()
-      list = page
-      prp2 = page
-      for (i, addr) in listEntries.enumerated() {
-        io.store(page + UInt64(i * 8), UInt32(truncatingIfNeeded: addr))
-        io.store(page + UInt64(i * 8 + 4), UInt32(addr >> 32))
+      guard listEntries.count >= 2,
+        listEntries.count <= prpListEntryCapacity(listPages: listPages.count), prp2 == 0
+      else { throw NVMeError.configuration }
+      let pages = try privatePages(prpListPagesNeeded(entries: listEntries.count))
+      lists = pages
+      prp2 = pages[0]
+      var entries = listEntries.makeIterator()
+      var remaining = listEntries.count
+      for (position, page) in pages.enumerated() {
+        let last = position == pages.count - 1
+        let dataEntries = last ? min(512, remaining) : 511
+        for slot in 0..<dataEntries {
+          guard let addr = entries.next() else { throw NVMeError.configuration }
+          io.store(page + UInt64(slot * 8), UInt32(truncatingIfNeeded: addr))
+          io.store(page + UInt64(slot * 8 + 4), UInt32(addr >> 32))
+        }
+        remaining -= dataEntries
+        if !last {
+          let next = pages[position + 1]
+          io.store(page + 511 * 8, UInt32(truncatingIfNeeded: next))
+          io.store(page + 511 * 8 + 4, UInt32(next >> 32))
+        }
       }
+      guard remaining == 0, entries.next() == nil else { throw NVMeError.configuration }
     case .deallocate(let lba, let blocks):
       guard cmd.opcode == 9, cmd.d10 == 0, cmd.d11 == 4, cmd.d12 == 0, blocks != 0,
         prp1 == 0, prp2 == 0
       else { throw NVMeError.configuration }
-      let page = try privatePage()
-      list = page
+      let page = try privatePages(1)[0]
+      lists = [page]
       prp1 = page
       io.store(page, 0)
       io.store(page + 4, blocks)
@@ -191,7 +211,7 @@ struct Queue: ~Copyable {
     tail = new
     io.release()
     io.setRegister(db, UInt32(tail))
-    live[cid] = (token, issued, list, io.nowNs())
+    live[cid] = (token, issued, lists, io.nowNs())
   }
   private mutating func reap(_ io: any NVMeAccess) throws -> Done? {
     let entry = cq + UInt64(head * 16)
@@ -242,4 +262,22 @@ struct Queue: ~Copyable {
     if !pending.isEmpty { return pending.removeFirst() }
     return nil
   }
+}
+
+/// PRP data entries a pool can hold, excluding the direct PRP1. One page
+/// holds 512 entries when it is the whole list; once a chain is needed,
+/// every non-final page's last entry is the next page's address, so a pool
+/// of n pages holds 512 + (n - 1) * 511 data entries.
+func prpListEntryCapacity(listPages count: Int) -> Int {
+  count == 0 ? 0 : 512 + (count - 1) * 511
+}
+
+/// Data pages PRP1 plus a pool of list pages can name. Without a list the
+/// two direct PRPs name two pages.
+func prpDataPageCapacity(listPages count: Int) -> Int {
+  count == 0 ? 2 : 1 + prpListEntryCapacity(listPages: count)
+}
+
+func prpListPagesNeeded(entries count: Int) -> Int {
+  count <= 512 ? 1 : 1 + (count - 512 + 510) / 511
 }
