@@ -48,7 +48,7 @@ final class HandleTablePerformanceTests: XCTestCase {
     let lookupCount = 8192
     var state: UInt64 = 0x9e37_79b9_7f4a_7c15
     var accepted: UInt64 = 0
-    measure {
+    measureKernelOperations {
       for _ in 0..<lookupCount {
         state ^= state << 13
         state ^= state >> 7
@@ -113,7 +113,7 @@ final class HandleTablePerformanceTests: XCTestCase {
     else { return XCTFail("benchmark setup mint failed") }
     moving = initial
 
-    measure {
+    measureKernelOperations {
       for _ in 0..<2048 {
         let outcome = table.closeDetailed(moving) { _ in }
         XCTAssertTrue(outcome.closed)
@@ -147,7 +147,7 @@ final class HandleTablePerformanceTests: XCTestCase {
       storage.deallocate()
     }
 
-    measure {
+    measureKernelOperations {
       for _ in 0..<256 {
         for _ in 0..<3 {
           guard case .installed = table.install(

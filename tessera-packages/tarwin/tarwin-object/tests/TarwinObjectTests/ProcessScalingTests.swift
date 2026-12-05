@@ -144,7 +144,7 @@ final class ProcessScalingTests: XCTestCase {
         else { return XCTFail("initial join failed") }
       }
       var visited = 0
-      measure {
+      measureKernelOperations {
         for _ in 0..<1024 {
           process.visitActiveThreads { _ in visited &+= 1 }
         }
@@ -167,7 +167,7 @@ final class ProcessScalingTests: XCTestCase {
       }
       var random: UInt64 = 0x9E37_79B9_7F4A_7C15
       var failed = false
-      measure {
+      measureKernelOperations {
         for _ in 0..<1024 {
           random ^= random << 13
           random ^= random >> 7

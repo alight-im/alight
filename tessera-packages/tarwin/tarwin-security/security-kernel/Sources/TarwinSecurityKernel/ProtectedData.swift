@@ -24,19 +24,37 @@ import TarwinSecurity
 /// A store that the gate refuses is reported in the operation's own result.
 protocol GateRefusable {
   static func gateRefused(_ outcome: GatedWriteOutcome) -> Self
+  /// The same result when a failed open was proved fatal because its
+  /// settling close could not establish the closed state.
+  func replacingOpenFailureWithCloseFailure() -> Self
 }
 
 extension GatedWriteOutcome: GateRefusable {
   static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { outcome }
+  func replacingOpenFailureWithCloseFailure() -> Self {
+    self == .aliasOpenFailed ? .aliasCloseFailed : self
+  }
 }
 extension CodeSigningNaming: GateRefusable {
   static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { .refused(outcome) }
+  func replacingOpenFailureWithCloseFailure() -> Self {
+    guard case .refused(.aliasOpenFailed) = self else { return self }
+    return .refused(.aliasCloseFailed)
+  }
 }
 extension EntitlementInstallation: GateRefusable {
   static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { .refused(outcome) }
+  func replacingOpenFailureWithCloseFailure() -> Self {
+    guard case .refused(.aliasOpenFailed) = self else { return self }
+    return .refused(.aliasCloseFailed)
+  }
 }
 extension ProtectedResourceCreation: GateRefusable {
   static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { .storeFailed(outcome) }
+  func replacingOpenFailureWithCloseFailure() -> Self {
+    guard case .storeFailed(.aliasOpenFailed) = self else { return self }
+    return .storeFailed(.aliasCloseFailed)
+  }
 }
 
 /// Where the protected data lies in a port's run: code-signing records from
@@ -217,10 +235,15 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       return .gateRefused(.aliasCloseFailed)
     }
     let result = body(&writers[entry.cpu], &state.pointee)
+    // `GatedWriter` receives only a boolean open operation, so an unsettled
+    // failed open reaches it as `aliasOpenFailed`. Once the settling close
+    // has failed, the operation's exact outcome is the fatal close failure:
+    // ordinary execution must never treat it as a retryable open refusal.
+    let exactResult = aliasLeftOpen ? result.replacingOpenFailureWithCloseFailure() : result
     leave()
     // After a failed close the writer left this CPU masked; it stays so.
     if !aliasLeftOpen { port.restoreInterrupts(entry.state) }
-    return result
+    return exactResult
   }
 
   /// A count read under the store lock. A caller on no CPU cannot be inside
@@ -377,7 +400,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       unmaskInterrupts: { pageTablePages.unmaskInterrupts($0) })
     // After a failed close the writer left this CPU masked; it stays so.
     if !aliasLeftOpen { port.restoreInterrupts(interrupts) }
-    return outcome
+    return aliasLeftOpen ? outcome.replacingOpenFailureWithCloseFailure() : outcome
   }
 
   /// Clear one protected translation-table page. `page` counts pages from
@@ -423,7 +446,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       closeAlias: { pageTablePages.closeAlias() },
       unmaskInterrupts: { pageTablePages.unmaskInterrupts($0) })
     if !aliasLeftOpen { port.restoreInterrupts(interrupts) }
-    return outcome
+    return aliasLeftOpen ? outcome.replacingOpenFailureWithCloseFailure() : outcome
   }
 
   // MARK: Rights of resources

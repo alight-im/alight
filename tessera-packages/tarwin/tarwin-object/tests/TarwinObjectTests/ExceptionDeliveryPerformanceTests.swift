@@ -53,7 +53,7 @@ final class ExceptionDeliveryPerformanceTests: XCTestCase {
           cause: .permission, threadKoid: 91, processKoid: processHeader.koid,
           faultingAddress: 0x8000, registers: registers, backtrace: frames)!
         var completed = 0
-        measure {
+        measureKernelOperations {
           for _ in 0..<20 {
             let outcome = deliverException(
               message, process: process, tree: tree,

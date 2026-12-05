@@ -26,11 +26,28 @@ public protocol ProtectedMemoryPort {
   /// Read a word through the read-only mapping. Zero outside the run.
   func load(_ word: Int) -> UInt64
   /// Open the calling CPU's writable alias for the page holding `word`.
+  /// False means the gate's write is refused; it does not by itself prove
+  /// that no part of the architecture's opening mechanism changed state.
   func openAlias(forWord word: Int) -> Bool
+  /// Put the opening mechanism back into its certainly-closed state after
+  /// `openAlias` returned false. True means either the failed open never
+  /// touched the mechanism or every uncertain change was withdrawn. False
+  /// is fatal protected-data evidence: a writable alias or key may remain.
+  /// Implementations must not close an alias that was already open before
+  /// the failed call, since that alias belongs to the outer write using it.
+  func settleOpenFailure(forWord word: Int) -> Bool
   /// Write a word through the calling CPU's open alias; false when the
   /// word is not in the page the alias is open for.
   func store(_ word: Int, _ value: UInt64) -> Bool
   func closeAlias() -> Bool
+}
+
+extension ProtectedMemoryPort {
+  /// A port that does not document and implement its exact failed-open
+  /// withdrawal cannot prove the mechanism closed. Failing closed here is
+  /// deliberate: an unknown port never turns that uncertainty into a
+  /// retryable open refusal beside a possibly writable alias.
+  public func settleOpenFailure(forWord word: Int) -> Bool { false }
 }
 
 /// The kernel memory a `KernelProtectedData` works in besides the protected
@@ -74,10 +91,20 @@ public struct KernelProtectedRecordPages<Port: ProtectedMemoryPort>: ProtectedRe
   public func maskInterrupts() -> Port.InterruptState { port.maskInterrupts() }
 
   public func openAlias(forWord index: Int) -> Bool {
-    guard state.pointee.aliasLeftOpen.loadAcquire() == 0, let word = word(index) else {
+    guard state.pointee.aliasLeftOpen.loadAcquire() == 0, let word = word(index),
+      let cpu = port.currentCPU(), cpu >= 0, cpu < port.cpuCount
+    else {
       return false
     }
-    return port.openAlias(forWord: word)
+    if port.openAlias(forWord: word) { return true }
+    // A false open is not enough evidence on hardware-backed ports: the
+    // architecture may have published part of the opening mechanism before
+    // discovering the failure. Settle it now, while this CPU is still the
+    // one the failed open ran on and before interrupts can be restored.
+    if !port.settleOpenFailure(forWord: word) {
+      state.pointee.aliasLeftOpen.storeRelease(1)
+    }
+    return false
   }
 
   public func store(_ index: Int, _ value: UInt64) -> Bool {
@@ -92,5 +119,11 @@ public struct KernelProtectedRecordPages<Port: ProtectedMemoryPort>: ProtectedRe
     return false
   }
 
-  public func unmaskInterrupts(_ state: Port.InterruptState) { port.restoreInterrupts(state) }
+  public func unmaskInterrupts(_ state: Port.InterruptState) {
+    // The writer treats a failed open as an ordinary refusal. When settling
+    // that open failed, ordinary execution must nevertheless never resume
+    // beside a writable alias or key of uncertain state.
+    guard self.state.pointee.aliasLeftOpen.loadAcquire() == 0 else { return }
+    port.restoreInterrupts(state)
+  }
 }

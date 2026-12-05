@@ -338,6 +338,30 @@ final class HardwarePortTests: XCTestCase {
     }
   }
 
+  func testAnAliasPublicationFailureThatCannotBeWithdrawnEndsAllStores() throws {
+    let fixture = try HardwareFixture(cpus: 2, port: aliasPort)
+    let (hardware, data) = (fixture.hardware, fixture.data)
+    hardware.run(cpu: 0) {
+      hardware.publishFails = true
+      hardware.withdrawFails = true
+      guard
+        case .refused(.aliasCloseFailed) = data.nameImage(
+          source: .verifiedImage, identity: identity(1), canonicalByteCount: 0x4000, train: 26)
+      else { return XCTFail("the unsettled open was reported as retryable") }
+      XCTAssertTrue(data.aliasLeftOpen)
+      // Interrupts stay masked because settling the failed open could not
+      // prove the writable translation gone.
+      XCTAssertTrue(hardware.interruptsMasked)
+      XCTAssertEqual(hardware.entries[0], 0)
+      XCTAssertFalse(fixture.port.store(0, 1), "the uncertain translation is never usable")
+    }
+    hardware.publishFails = false
+    hardware.withdrawFails = false
+    hardware.run(cpu: 1) {
+      XCTAssertEqual(data.createResource(kind: 1, object: 1, rights: 1), .aliasCloseFailed)
+    }
+  }
+
   func testATranslationThatCannotBeRemovedEndsAllStores() throws {
     let fixture = try HardwareFixture(cpus: 2, port: aliasPort)
     let (hardware, data) = (fixture.hardware, fixture.data)
@@ -468,21 +492,25 @@ final class HardwarePortTests: XCTestCase {
     XCTAssertFalse(hardware.writable(run))
   }
 
-  func testAKeyThatDoesNotCloseEndsAllStores() throws {
-    let fixture = try HardwareFixture(cpus: 1, port: keyedPort)
+  func testAKeyThatCannotBeSettledAfterOpenFailureEndsAllStores() throws {
+    let fixture = try HardwareFixture(cpus: 2, port: keyedPort)
     let (hardware, data) = (fixture.hardware, fixture.data)
     hardware.run(cpu: 0) {
       hardware.keyFails = true
       guard
-        case .refused(.aliasOpenFailed) = data.nameImage(
+        case .refused(.aliasCloseFailed) = data.nameImage(
           source: .verifiedImage, identity: identity(1), canonicalByteCount: 0x4000, train: 26)
-      else { return XCTFail("stored without the key") }
-      // The refused open could not prove the key closed either.
-      hardware.keyFails = false
-      guard
-        case .refused(.aliasOpenFailed) = data.nameImage(
-          source: .verifiedImage, identity: identity(1), canonicalByteCount: 0x4000, train: 26)
-      else { return XCTFail("stored beside a key of unknown state") }
+      else { return XCTFail("the unsettled key was reported as retryable") }
+      // The failed open's settling close failed too: ordinary execution
+      // stays masked on this CPU rather than continuing beside a key of
+      // unknown state.
+      XCTAssertTrue(data.aliasLeftOpen)
+      XCTAssertTrue(hardware.interruptsMasked)
+      XCTAssertFalse(fixture.port.store(0, 1), "the uncertain key is never usable")
+    }
+    hardware.keyFails = false
+    hardware.run(cpu: 1) {
+      XCTAssertEqual(data.createResource(kind: 1, object: 1, rights: 1), .aliasCloseFailed)
     }
     XCTAssertEqual(fixture.port.load(0), 0)
   }
