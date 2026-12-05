@@ -75,6 +75,334 @@ private func readLiveAttestationPCRs<Port: TpmPort>(_ port: inout Port) -> Attes
   }
 }
 
+// MARK: security.measured-firmware
+
+private struct HostedMeasuredFirmwareRun {
+  var transport = false
+  var started = false
+  var initialPCRsZero = false
+  var measured = false
+  var exactLogBytes = false
+  var eventShape = false
+  var handoffVerified = false
+  var wrongBootDigestRefused = false
+  var wrongConfigurationDigestRefused = false
+  var mutatedBootDigestRefused = false
+  var mutatedPayloadRefused = false
+  var truncatedLogRefused = false
+  var liveMismatchRefused = false
+  var wrongDeveloperExpectationRefused = false
+  var reset = false
+
+  var complete: Bool {
+    transport && started && initialPCRsZero && measured && exactLogBytes && eventShape
+      && handoffVerified && wrongBootDigestRefused && wrongConfigurationDigestRefused
+      && mutatedBootDigestRefused && mutatedPayloadRefused && truncatedLogRefused
+      && liveMismatchRefused && wrongDeveloperExpectationRefused
+  }
+}
+
+private func measuredFirmwareDigest(_ bytes: [UInt8]) -> InlineArray<32, UInt8>? {
+  bytes.withUnsafeBytes { bootMeasurementSHA256($0) }
+}
+
+private func measuredFirmwareEntries(_ bytes: [UInt8]) -> [EventLogFormat.Entry]? {
+  bytes.withUnsafeBytes { log in
+    guard let format = EventLogFormat(log) else { return nil }
+    var entries: [EventLogFormat.Entry] = []
+    var position = format.firstEvent
+    while position < log.count {
+      guard let event = format.event(log, at: position) else { return nil }
+      entries.append(event)
+      position = event.payload.upperBound
+    }
+    return position == log.count ? entries : nil
+  }
+}
+
+private func measuredFirmwarePayload(
+  _ bytes: [UInt8], _ event: EventLogFormat.Entry, _ label: StaticString
+) -> Bool {
+  guard event.payload.count == label.utf8CodeUnitCount else { return false }
+  for index in 0..<event.payload.count
+  where bytes[event.payload.lowerBound + index] != label.utf8Start[index] {
+    return false
+  }
+  return true
+}
+
+private func measuredFirmwareDigestMatches(
+  _ bytes: [UInt8], _ event: EventLogFormat.Entry, _ digest: InlineArray<32, UInt8>
+) -> Bool {
+  for index in 0..<32 where bytes[event.sha256 + index] != digest[index] { return false }
+  return true
+}
+
+private func verifyMeasuredFirmwareHandoff(
+  _ bytes: [UInt8], bootSetDigest: InlineArray<32, UInt8>,
+  bootConfigurationDigest: InlineArray<32, UInt8>, expectDeveloperMode: Bool,
+  livePCRs: AttestationPCRState? = nil
+) -> Result<TarbootMeasurementHandoff, MeasuredBootRejection> {
+  bytes.withUnsafeBytes { log in
+    verifyTarbootMeasurementHandoff(
+      log, bootSetDigest: bootSetDigest, bootConfigurationDigest: bootConfigurationDigest,
+      expectDeveloperMode: expectDeveloperMode, livePCRs: livePCRs)
+  }
+}
+
+private func measuredFirmwareRejected(
+  _ result: Result<TarbootMeasurementHandoff, MeasuredBootRejection>,
+  _ rejection: MeasuredBootRejection
+) -> Bool {
+  guard case .failure(let error) = result else { return false }
+  return error == rejection
+}
+
+private func measuredFirmwareFails(
+  _ result: Result<TarbootMeasurementHandoff, MeasuredBootRejection>
+) -> Bool {
+  if case .failure = result { return true }
+  return false
+}
+
+/// One cold boot's firmware measurements on the hosted TPM. The measurement,
+/// event-log publication, PCR reads, replay and rejection probes are all the
+/// production tarboot/tarwin-attest paths; only the boot-set bytes are the
+/// case's fixture. `resetAtEnd` models firmware rebooting after the boot, so
+/// the caller can boot the next machine on the same reset domain.
+private func runMeasuredFirmwareBoot(
+  _ machine: HostedMachine, developerMode: Bool, resetAtEnd: Bool,
+  checks: inout HostedSecurityChecks
+) -> HostedMeasuredFirmwareRun? {
+  machine.run(cpu: 0) {
+    var result = HostedMeasuredFirmwareRun()
+    let bootSetContent = [UInt8](0..<64).map { UInt8(3 &+ $0) }
+    let configurationContent = [UInt8](0..<48).map { UInt8(90 &+ $0) }
+    guard let bootSetDigest = measuredFirmwareDigest(bootSetContent),
+      let configurationDigest = measuredFirmwareDigest(configurationContent),
+      let statementDigest = tarwinDeveloperModeDigest()
+    else {
+      checks.expect(false, "the production measurement digests compute")
+      return result
+    }
+
+    var scratchBytes = [UInt8](repeating: 0, count: 4096)
+    var logBytes = [UInt8](repeating: 0, count: 4096)
+    scratchBytes.withUnsafeMutableBytes { scratch in
+      logBytes.withUnsafeMutableBytes { logStorage in
+        defer {
+          if resetAtEnd { result.reset = machine.reset(.warm) }
+        }
+        guard var port = TPMFIFO(
+          registers: HostedTPMWindow(machine.resetDomain.rootOfTrust),
+          scratch: scratch, pollLimit: 4096)
+        else {
+          checks.expect(false, "the production FIFO transport binds the hosted TPM window")
+          return
+        }
+        result.transport = true
+        result.started = startSoCTPM(&port)
+        checks.expect(result.started, "the hosted TPM starts through the production sequence")
+        guard result.started else { return }
+
+        result.initialPCRsZero = readLiveAttestationPCRs(&port) == AttestationPCRState()
+        checks.expect(
+          result.initialPCRsZero,
+          "the boot begins with the exact zero cold-boot PCR state")
+
+        guard var logState = beginSoCEventLog(logStorage) else {
+          checks.expect(false, "the production event-log header publishes")
+          return
+        }
+        result.measured = bootSetContent.withUnsafeBytes { bootSet in
+          configurationContent.withUnsafeBytes { configuration in
+            measureSoCBootSet(
+              &port, state: &logState, log: logStorage,
+              bootSet: bootSet, configuration: configuration,
+              developerMode: developerMode)
+          }
+        }
+        checks.expect(
+          result.measured,
+          "tarboot's production measurements extend PCRs 8 and 9 through the hosted TPM")
+        guard result.measured else { return }
+
+        result.exactLogBytes = logState.used == socBootEventLogBytes(developerMode: developerMode)
+        checks.expect(
+          result.exactLogBytes,
+          "the published log ends exactly behind its firmware measurement events")
+        let usedLogBytes = Array(
+          UnsafeRawBufferPointer(start: logStorage.baseAddress, count: Int(logState.used)))
+        guard let entries = measuredFirmwareEntries(usedLogBytes),
+          entries.count == (developerMode ? 3 : 2),
+          let bootEvent = entries.first,
+          let configurationEvent = entries.dropFirst().first
+        else {
+          checks.expect(false, "the published log walks as exactly its measurement events")
+          return
+        }
+        result.eventShape = bootEvent.pcr == 8 && bootEvent.type == 13
+          && configurationEvent.pcr == 9 && configurationEvent.type == 13
+          && measuredFirmwarePayload(usedLogBytes, bootEvent, "Tarwin boot set")
+          && measuredFirmwareDigestMatches(usedLogBytes, bootEvent, bootSetDigest)
+          && measuredFirmwarePayload(
+            usedLogBytes, configurationEvent, "Tarwin boot configuration")
+          && measuredFirmwareDigestMatches(usedLogBytes, configurationEvent, configurationDigest)
+          && (!developerMode
+            || (entries.count == 3 && entries[2].pcr == 9 && entries[2].type == 13
+              && measuredFirmwarePayload(usedLogBytes, entries[2], developerModeMeasurementLabel)
+              && measuredFirmwareDigestMatches(usedLogBytes, entries[2], statementDigest)))
+        checks.expect(
+          result.eventShape,
+          "the exact boot-set, configuration and developer-mode measurements are ordered on PCRs 8 and 9")
+
+        guard let live = readLiveAttestationPCRs(&port) else {
+          checks.expect(false, "the production PCR read answers on the hosted TPM")
+          return
+        }
+        if case .success(let handoff) = verifyMeasuredFirmwareHandoff(
+          usedLogBytes, bootSetDigest: bootSetDigest,
+          bootConfigurationDigest: configurationDigest,
+          expectDeveloperMode: developerMode, livePCRs: live)
+        {
+          result.handoffVerified = handoff.developerModeMeasured == developerMode
+        }
+        checks.expect(
+          result.handoffVerified,
+          "the complete log replays to the live hosted TPM registers exactly")
+
+        var wrongBootDigest = bootSetDigest
+        wrongBootDigest[0] ^= 1
+        result.wrongBootDigestRefused = measuredFirmwareRejected(
+          verifyMeasuredFirmwareHandoff(
+            usedLogBytes, bootSetDigest: wrongBootDigest,
+            bootConfigurationDigest: configurationDigest,
+            expectDeveloperMode: developerMode),
+          .invalidBootSetEvent)
+        checks.expect(
+          result.wrongBootDigestRefused,
+          "a boot-set digest the measurements do not carry is refused")
+
+        var wrongConfigurationDigest = configurationDigest
+        wrongConfigurationDigest[0] ^= 1
+        result.wrongConfigurationDigestRefused = measuredFirmwareRejected(
+          verifyMeasuredFirmwareHandoff(
+            usedLogBytes, bootSetDigest: bootSetDigest,
+            bootConfigurationDigest: wrongConfigurationDigest,
+            expectDeveloperMode: developerMode),
+          .invalidBootConfigurationEvent)
+        checks.expect(
+          result.wrongConfigurationDigestRefused,
+          "a configuration digest the measurements do not carry is refused")
+
+        var digestMutated = usedLogBytes
+        digestMutated[bootEvent.sha256] ^= 1
+        result.mutatedBootDigestRefused = measuredFirmwareRejected(
+          verifyMeasuredFirmwareHandoff(
+            digestMutated, bootSetDigest: bootSetDigest,
+            bootConfigurationDigest: configurationDigest,
+            expectDeveloperMode: developerMode),
+          .invalidBootSetEvent)
+        checks.expect(
+          result.mutatedBootDigestRefused,
+          "a substituted boot-set measurement digest is refused")
+
+        var payloadMutated = usedLogBytes
+        payloadMutated[bootEvent.payload.lowerBound] ^= 1
+        result.mutatedPayloadRefused = measuredFirmwareFails(
+          verifyMeasuredFirmwareHandoff(
+            payloadMutated, bootSetDigest: bootSetDigest,
+            bootConfigurationDigest: configurationDigest,
+            expectDeveloperMode: developerMode))
+        checks.expect(
+          result.mutatedPayloadRefused,
+          "a substituted measurement-event payload is refused")
+
+        let truncated = Array(usedLogBytes.dropLast(1))
+        result.truncatedLogRefused = measuredFirmwareFails(
+          verifyMeasuredFirmwareHandoff(
+            truncated, bootSetDigest: bootSetDigest,
+            bootConfigurationDigest: configurationDigest,
+            expectDeveloperMode: developerMode))
+        checks.expect(result.truncatedLogRefused, "a truncated measurement log is refused")
+
+        result.liveMismatchRefused = measuredFirmwareRejected(
+          verifyMeasuredFirmwareHandoff(
+            usedLogBytes, bootSetDigest: bootSetDigest,
+            bootConfigurationDigest: configurationDigest,
+            expectDeveloperMode: developerMode,
+            livePCRs: AttestationPCRState()),
+          .livePCRMismatch)
+        checks.expect(
+          result.liveMismatchRefused,
+          "live registers that do not match the independent replay are refused")
+
+        let wrongExpectation = verifyMeasuredFirmwareHandoff(
+          usedLogBytes, bootSetDigest: bootSetDigest,
+          bootConfigurationDigest: configurationDigest,
+          expectDeveloperMode: !developerMode)
+        result.wrongDeveloperExpectationRefused = developerMode
+          ? measuredFirmwareRejected(wrongExpectation, .invalidDeveloperModeEvent)
+          : measuredFirmwareRejected(wrongExpectation, .incompleteBootChain)
+        checks.expect(
+          result.wrongDeveloperExpectationRefused,
+          "the developer-mode measurement is required exactly when the boot mode carries it")
+      }
+    }
+    return result
+  }
+}
+
+/// `security.measured-firmware`: two independent boots on one platform,
+/// release mode and developer mode, prove the exact firmware measurement
+/// chain. The warm reset between them makes the second boot's zero PCR state
+/// platform behavior rather than a fresh-model assumption.
+private func runMeasuredFirmwareConformance(context: HostedCaseContext) -> HostedCaseOutcome {
+  var checks = HostedSecurityChecks()
+  guard let first = runMeasuredFirmwareBoot(
+    context.machine, developerMode: false, resetAtEnd: true, checks: &checks)
+  else {
+    return .notVerified("the hosted machine refused the measured-firmware CPU")
+  }
+  checks.expect(first.complete, "the release-mode firmware measurement sequence completes exactly")
+  checks.expect(first.reset, "the first measured boot resets through firmware")
+  guard context.machine.isReset, context.machine.powerOff() else {
+    checks.expect(false, "the reset measured-firmware machine tears down for the next boot")
+    let rows = ["security-behavior\tmeasured-firmware\tfailed-incomplete"]
+      + checks.failures.map { "security-observation\t" + $0 }
+    return .failed("the measured-firmware machine did not reset exactly", rows: rows)
+  }
+  guard let secondMachine = HostedMachine(
+    cpuCount: 1, counter: .manual(start: 2_000), resetDomain: context.machine.resetDomain)
+  else {
+    return .notVerified("the platform refused the developer-mode measured-firmware boot")
+  }
+  guard let second = runMeasuredFirmwareBoot(
+    secondMachine, developerMode: true, resetAtEnd: false, checks: &checks)
+  else {
+    return .notVerified("the second hosted machine refused the measured-firmware CPU")
+  }
+  checks.expect(
+    second.complete, "the developer-mode firmware measurement sequence completes exactly")
+
+  let passed = first.complete && first.reset && second.complete && checks.failureCount == 0
+  let row = "security-behavior\tmeasured-firmware\t"
+    + (passed ? "completed-passed" : "completed-failed")
+  let rows = [row] + checks.failures.map { "security-observation\t" + $0 }
+  return passed
+    ? .passed(
+      "release and developer-mode firmware measurements replayed to the live TPM exactly",
+      rows: rows)
+    : .failed("the production measured-firmware chain did not hold", rows: rows)
+}
+
+func makeMeasuredFirmwareCase() -> HostedCase {
+  HostedCase(
+    key: "security.measured-firmware", suite: HostedSuiteName.security,
+    title: "release and developer-mode firmware measurement against live PCRs",
+    body: runMeasuredFirmwareConformance)
+}
+
 /// The complete finite sequence of challenge observations, in measurement
 /// order. False only when the hosted machine itself refused to run the
 /// composition; individual production-behavior observations are checks.
@@ -440,6 +768,6 @@ func attestationAcceptanceCases() -> [HostedCase] {
     hostedAcceptanceSecurityMachineCase(
       key: "security.attestation-challenge", behavior: "attestation-challenge",
       title: "measured-boot attestation challenge over the hosted TPM",
-      body: attestationChallenge)
+      body: attestationChallenge),
   ]
 }

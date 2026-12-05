@@ -56,6 +56,16 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testMeasuredFirmwareHolds() {
+    let result = run("security.measured-firmware")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "measured firmware wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "security-behavior\tmeasured-firmware\tcompleted-passed"
+      })
+  }
+
   func testSystemCallDispatchSemanticsHold() {
     let result = run("hosted.syscall.dispatch-origin-arguments")
     XCTAssertEqual(

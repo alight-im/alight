@@ -224,6 +224,7 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "powerEnergyAccounts", number: 67920),
   SyscallCallDefinition(symbol: "powerShutdown", number: 67936),
   SyscallCallDefinition(symbol: "powerSleep", number: 67952),
+  SyscallCallDefinition(symbol: "powerPublishInfo", number: 67968),
   SyscallCallDefinition(symbol: "deviceRootChange", number: 68096),
   SyscallCallDefinition(symbol: "deviceRootChangeEvent", number: 68097),
   SyscallCallDefinition(symbol: "deviceRootCreateSlot", number: 68098),

@@ -16,7 +16,11 @@ run_script() {
         *) interpreter=sh ;;
     esac
     set +e
-    "$interpreter" "$script" "$@"
+    if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ]; then
+        run_swiftq "$interpreter" "$script" "$@"
+    else
+        "$interpreter" "$script" "$@"
+    fi
     status=$?
     set -e
     # 77 is the probes' own skip verdict: the host cannot execute the probe
@@ -318,6 +322,38 @@ run_embedded_probe() {
 # A compile-time kernel-profile or embedded-code gate is not parameterized by
 # ISA: it either compiles every target its script inspects or produces no
 # evidence. Require all of those targets before running it.
+#
+# Most of these gates predate per-compiler queueing inside their package and
+# invoke swiftc, clang or ld.lld directly. Their whole process is compile
+# work, so run that process as one queued job rather than letting its nested
+# compiler invocations bypass the machine-wide limit. A gate that already
+# knows the compile queue must not be wrapped again: its individual compiler
+# jobs are queued by the gate itself and a wrapper would nest queue waits.
+script_queues_compiles() {
+    # Mentions in comments are prose, not queueing evidence. Treat any
+    # remaining queue reference as queue-aware: a false positive only leaves
+    # that gate's own arrangement unchanged, while wrapping a gate whose
+    # helper already queues would nest one queue wait inside another.
+    sed -n '/^[[:space:]]*#/!p' "$1" | grep -Eiq 'swiftq'
+}
+
+# The host compile-only analogue of the embedded gate wrapper below. Do not
+# use this for a probe that boots or measures a machine after compiling:
+# queue time is for the compile work, not the execution it prepares.
+run_compile_script() {
+    script=$1
+    shift
+    if ! have_swiftq; then
+        echo "$script: not run on this host (the swiftq compile queue is not available)" >&2
+        return 0
+    fi
+    if script_queues_compiles "$script"; then
+        run_script "$script" "$@"
+    else
+        ( export TARWIN_SCRIPT_QUEUE=yes; run_script "$script" "$@" )
+    fi
+}
+
 run_embedded_script() {
     script=$1
     shift
@@ -335,7 +371,11 @@ run_embedded_script() {
         echo "$script: not run on this host (swiftc cannot compile Embedded Swift for$embedded_missing_targets)" >&2
         return 0
     fi
-    run_script_embedded "$script"
+    if script_queues_compiles "$script"; then
+        run_script_embedded "$script"
+    else
+        ( export TARWIN_SCRIPT_QUEUE=yes; run_script_embedded "$script" )
+    fi
 }
 
 # Several execution probes take the architectures to run as arguments and
@@ -638,16 +678,16 @@ for tool in clang llvm-nm llvm-objdump; do
     fi
 done
 if [ -n "$entry_assembly_tools" ]; then
-    run_script "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
-    run_script "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
-    run_script "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
+    run_compile_script "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
+    run_compile_script "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
+    run_compile_script "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
 else
     echo "entry assembly checks: not run on this host (clang, llvm-nm or llvm-objdump is not available)" >&2
 fi
 run_embedded_script "$root/tarwin-arch-x64/tests/check-embedded.sh" x86_64-unknown-none-elf
 run_embedded_script "$root/tarwin-arch-rv64/tests/check-embedded.sh" riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-arch-aarch64/tests/check-embedded-typecheck.sh" aarch64-none-none-elf
-run_script "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
+run_compile_script "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh" aarch64-none-none-elf
@@ -1420,7 +1460,7 @@ if have nice; then
 else
     echo "TRFS journal and kernel embedded gates: not run on this host (nice is not on PATH)" >&2
 fi
-run_script "$root/trfs/tests/GuestIO/check.sh"
+run_compile_script "$root/trfs/tests/GuestIO/check.sh"
 
 # The TRFS guest boots are boot integration evidence beside the read-only
 # storage guest above: each compiles TRFS, the kernel keyring, the block
@@ -1925,7 +1965,7 @@ fi
 # the host swiftc and python3, both machine-local harness equipment detected
 # here rather than failed on.
 if have swiftc && have python3; then
-    run_script "$root/tarboot/uefi/qemu/platform/check-tree.sh"
+    run_compile_script "$root/tarboot/uefi/qemu/platform/check-tree.sh"
 else
     echo "platform stand-in device-tree check: not run on this host (swiftc or python3 is not on PATH)" >&2
 fi
