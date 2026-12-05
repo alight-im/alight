@@ -381,6 +381,17 @@ The hosted implementation is real, but its scope is exact:
 - macOS driver packages exercise host Metal, HID, audio, power and display
   services. Hosted Metal validation reads pixels back from the real Metal
   queue.
+- The hosted macOS power host owns proactive IOKit assertions centrally in
+  `MacPowerHost.assertions`. While hosted-machine policy requires continuity
+  it may prevent automatic user-idle system sleep, and while scanout is
+  active it may prevent user-idle display dimming. These assertions do not
+  prevent lid close, explicit user sleep, low-battery sleep or thermal sleep,
+  and independent components must not take competing assertions around the
+  central power owner. Acquisition and release are exact and idempotent:
+  creation failure leaves no assertion, release failure keeps the identifier
+  tracked for retry, and `stop()` releases every owned assertion. This is
+  host power-policy integration evidence, not physical battery or thermal
+  endurance evidence.
 
 These are user-mode integration facts. They do not mean a full Tessera.app or
 a signed guest application userland is finished.

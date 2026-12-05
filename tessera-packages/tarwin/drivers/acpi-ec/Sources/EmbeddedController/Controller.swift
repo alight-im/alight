@@ -1,8 +1,8 @@
 // The ACPI embedded controller (ACPI 6.4 section 12, `PNP0C09`): the
 // microcontroller of a laptop that keeps the battery, the lid, the fans and
-// the hot keys, reached through a data port and a status/command port. This
-// file is the protocol: reading and writing the controller's byte-wide
-// address space, and asking it which event it raised.
+// the hot keys, reached through a data byte register and a status/command
+// byte register. This file is the protocol: reading and writing the
+// controller's byte-wide address space, and asking it which event it raised.
 //
 // The controller is untrusted: every wait is bounded, every byte it gives
 // is taken as data, and nothing here traps on what it reads.
@@ -16,7 +16,56 @@ public protocol ECPortBackend: Sendable {
   func store8(port: UInt16, value: UInt8) -> Result<Void, DriverError>
 }
 
-public protocol ECDelay: AnyObject {
+/// One byte-wide controller register, however the process reaches it. The
+/// embedded controller's protocol is the same whether firmware describes
+/// system-I/O ports or two memory-mapped bytes; each backend instance names
+/// exactly one register so a data byte can never be sent to the command
+/// register by accident.
+public protocol ECRegisterBackend: Sendable {
+  func load8() -> Result<UInt8, DriverError>
+  func store8(_ value: UInt8) -> Result<Void, DriverError>
+}
+
+/// One system-I/O port as a byte-wide controller register.
+public struct ECPortRegisterBackend: ECRegisterBackend {
+  private let ports: any ECPortBackend
+  private let port: UInt16
+
+  public init(ports: any ECPortBackend, port: UInt16) {
+    self.ports = ports
+    self.port = port
+  }
+
+  public func load8() -> Result<UInt8, DriverError> { ports.load8(port: port) }
+  public func store8(_ value: UInt8) -> Result<Void, DriverError> {
+    ports.store8(port: port, value: value)
+  }
+}
+
+/// One byte of a memory-mapped register block as a controller register.
+/// `registers` is the process's exclusive device-memory mapping and `offset`
+/// the register's byte within it.
+public struct ECMemoryRegisterBackend: ECRegisterBackend {
+  private let registers: any MmioRegisterBackend
+  private let offset: UInt64
+
+  public init?(registers: any MmioRegisterBackend, offset: UInt64) {
+    guard offset < registers.byteCount else { return nil }
+    self.registers = registers
+    self.offset = offset
+  }
+
+  public func load8() -> Result<UInt8, DriverError> {
+    registers.load(offset: offset, width: .u8, ordering: .ordered).map {
+      UInt8(truncatingIfNeeded: $0)
+    }
+  }
+  public func store8(_ value: UInt8) -> Result<Void, DriverError> {
+    registers.store(offset: offset, width: .u8, value: UInt64(value), ordering: .ordered)
+  }
+}
+
+public protocol ECDelay: AnyObject, Sendable {
   /// Returns after at least this long has passed for the controller.
   func wait(microseconds: UInt64)
 }
@@ -55,11 +104,10 @@ public enum ECEventState: Equatable, Sendable {
   case stuck
 }
 
-public struct EmbeddedControllerPorts {
-  private let ports: any ECPortBackend
+public struct EmbeddedControllerPorts: Sendable {
+  private let dataRegister: any ECRegisterBackend
+  private let commandRegister: any ECRegisterBackend
   private let delay: any ECDelay
-  private let dataPort: UInt16
-  private let commandPort: UInt16
   /// Set once the controller did not acknowledge burst mode; it is not
   /// asked again.
   private var burstRefused = false
@@ -82,16 +130,16 @@ public struct EmbeddedControllerPorts {
   }
   private static let burstAcknowledge: UInt8 = 0x90
 
-  /// `dataPort` and `commandPort` come from the device's firmware resources
-  /// (the first and second I/O port of `_CRS`).
+  /// The controller's data and status/command registers. The caller grants
+  /// the two distinct registers firmware describes; each backend names only
+  /// its own register so the protocol cannot transpose them.
   public init(
-    ports: any ECPortBackend, delay: any ECDelay, dataPort: UInt16 = 0x62,
-    commandPort: UInt16 = 0x66
+    data dataRegister: any ECRegisterBackend, command commandRegister: any ECRegisterBackend,
+    delay: any ECDelay
   ) throws(DriverError) {
-    self.ports = ports
+    self.dataRegister = dataRegister
+    self.commandRegister = commandRegister
     self.delay = delay
-    self.dataPort = dataPort
-    self.commandPort = commandPort
     // A bus with no controller on it reads as all ones.
     guard try status != 0xff else { throw .deviceNotResponding }
     // Whoever had the controller before may have left it in burst mode or
@@ -101,10 +149,21 @@ public struct EmbeddedControllerPorts {
     try discardOutput()
   }
 
+  /// `dataPort` and `commandPort` come from the device's firmware resources
+  /// (the first and second I/O port of `_CRS`).
+  public init(
+    ports: any ECPortBackend, delay: any ECDelay, dataPort: UInt16 = 0x62,
+    commandPort: UInt16 = 0x66
+  ) throws(DriverError) {
+    try self.init(
+      data: ECPortRegisterBackend(ports: ports, port: dataPort),
+      command: ECPortRegisterBackend(ports: ports, port: commandPort), delay: delay)
+  }
+
   // MARK: Bytes
 
   private var status: UInt8 {
-    get throws(DriverError) { try ports.load8(port: commandPort).get() }
+    get throws(DriverError) { try commandRegister.load8().get() }
   }
 
   /// Polls the status port until `ready` holds, backing off from 5 µs to
@@ -132,7 +191,7 @@ public struct EmbeddedControllerPorts {
   /// not mistaken for the next answer.
   private mutating func discardOutput() throws(DriverError) {
     if try status & Status.outputFull != 0 {
-      _ = try ports.load8(port: dataPort).get()
+      _ = try dataRegister.load8().get()
       counters.strayBytes += 1
     }
   }
@@ -140,17 +199,17 @@ public struct EmbeddedControllerPorts {
   private mutating func command(_ code: UInt8) throws(DriverError) {
     try awaitInputEmpty()
     try discardOutput()
-    try ports.store8(port: commandPort, value: code).get()
+    try commandRegister.store8(code).get()
   }
 
   private mutating func send(_ byte: UInt8) throws(DriverError) {
     try awaitInputEmpty()
-    try ports.store8(port: dataPort, value: byte).get()
+    try dataRegister.store8(byte).get()
   }
 
   private mutating func answer() throws(DriverError) -> UInt8 {
     try poll { $0 & Status.outputFull != 0 }
-    return try ports.load8(port: dataPort).get()
+    return try dataRegister.load8().get()
   }
 
   /// Asks the controller to serve nothing else for a run of bytes. Whether

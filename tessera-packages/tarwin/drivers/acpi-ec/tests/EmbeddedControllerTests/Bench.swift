@@ -26,6 +26,7 @@ final class Line: InterruptSourceBackend, @unchecked Sendable {
 final class Environment: ECDriverEnvironment, @unchecked Sendable {
   let model: SimulatedEmbeddedController
   var line: Line? = Line()
+  var registerBlock: ECRegisterBlock?
   var shared = false
   var signals = 0
   var locks = 0
@@ -52,9 +53,10 @@ final class Environment: ECDriverEnvironment, @unchecked Sendable {
     }
   }
 
-  func ports(_ slot: DeviceSlotHandle) -> Result<ECPortBlock, DriverError> {
-    .success(
-      ECPortBlock(
+  func registers(_ slot: DeviceSlotHandle) -> Result<ECRegisterBlock, DriverError> {
+    if let registerBlock { return .success(registerBlock) }
+    return .success(
+      ECRegisterBlock(
         ports: Ports(environment: self), dataPort: 0x62, commandPort: 0x66,
         sharedWithFirmware: shared))
   }
@@ -75,6 +77,35 @@ final class Environment: ECDriverEnvironment, @unchecked Sendable {
   }
   func schedulePoll(afterMilliseconds: UInt32?) { polls.append(afterMilliseconds) }
   func signalQueries() { signals += 1 }
+}
+
+/// The simulated controller behind two memory-mapped byte registers: data
+/// at offset zero, status/command at offset four.
+struct ECModelMemoryRegisters: MmioRegisterBackend {
+  let model: SimulatedEmbeddedController
+  let byteCount: UInt64 = 8
+
+  private func port(_ offset: UInt64) -> UInt16? {
+    offset == 0 ? 0x62 : offset == 4 ? 0x66 : nil
+  }
+
+  func load(offset: UInt64, width: MmioAccessWidth, ordering: MmioOrdering)
+    -> Result<UInt64, DriverError>
+  {
+    guard width == .u8, ordering == .ordered, let port = port(offset) else {
+      return .failure(.invalidRequest("not the controller's byte register"))
+    }
+    return model.load8(port: port).map { UInt64($0) }
+  }
+
+  func store(offset: UInt64, width: MmioAccessWidth, value: UInt64, ordering: MmioOrdering)
+    -> Result<Void, DriverError>
+  {
+    guard width == .u8, ordering == .ordered, value <= 0xff, let port = port(offset) else {
+      return .failure(.invalidRequest("not the controller's byte register"))
+    }
+    return model.store8(port: port, value: UInt8(value))
+  }
 }
 
 struct Silent: PowerControl, DriverLog {

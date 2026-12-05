@@ -18,7 +18,10 @@ hardware that is not HID is translated to HID).
 - `PS2HIDDriver` is one device: a `HIDInputDevice` over `PS2HIDTransport`
   plus the decoder for its bytes. Keyboards use scan code set 2 untranslated
   and report one bit per Keyboard/Keypad usage, so any number of held keys
-  is reported; lights are the HID output report. Mice report five buttons,
+  is reported; the multimedia, browser and application keys behind the
+  extended prefix are independent Consumer controls, and sleep and wake are
+  System controls, so several of them can be held with typing or
+  with one another. Lights are the HID output report. Mice report five buttons,
   16-bit relative X and Y and a wheel; the wheel and five-button packet
   forms are switched on when the mouse has them. Synaptics touchpads are
   detected before the IntelliMouse forms: their sliced queries read the
