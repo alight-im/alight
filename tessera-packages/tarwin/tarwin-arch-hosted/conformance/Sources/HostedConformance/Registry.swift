@@ -94,6 +94,7 @@ public func hostedSuites() -> [HostedSuite] {
         makeLogFilterRingCase(), makePerCPUEventsCase(), makeUserRingCase(),
         makeTraceMonotonicCase(), makeTraceCountersOwnershipCase(),
         makeTraceCounterCallchainsCase(),
+        makeDebugDumpCase(),
         makePanicWarmResetCase(),
       ]),
   ]

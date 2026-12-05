@@ -128,21 +128,33 @@ kernel's whole `TarwindKernelTests` target in the sibling
 That is direct user-mode kernel evidence distinct from
 `integration.tarwind-hosted`, which runs the conformance composition checks.
 
-`integration.hosted-kernel-conformance` is the end-to-end evidence path for
-the sibling `tarwin-arch-hosted/conformance` driver. It builds the real
-`tarwin-hosted-conformance` executable through the compile queue, boots
-fifty-six fresh hosted kernel compositions across objects/IPC, syscall
-dispatch and user-copy isolation, the implemented scheduling cases, the time
-cases, the complete memory, allocator, loader and security behavior
+`integration.hosted-kernel-conformance` is the bounded core end-to-end
+evidence path for the sibling `tarwin-arch-hosted/conformance` driver. It
+builds the real `tarwin-hosted-conformance` executable through the compile
+queue, boots fifty-six fresh hosted kernel compositions across objects/IPC,
+syscall dispatch and user-copy isolation, the implemented scheduling cases,
+the time cases, the complete memory, allocator, loader and security behavior
 populations, the whole boot-and-update behavior set and the exact CPU limit,
 then validates the strict `tarwin-hosted-conformance` index and one
 `tarwin-hosted-case` capture per key. The host-suite runner publishes that
 index and every capture from the entry work directory. The supplemental
 `hosted.syscall.*` cases are deliberately absent from acceptance traceability;
 all of these rows are hosted development evidence and can never satisfy the
-three-ISA acceptance requirement. Device, power, probe, trace and deep-limit
-hosted cases remain outside this recurring core gate even when the driver
-implements them.
+three-ISA acceptance requirement.
+
+`integration.hosted-kernel-extended-conformance` reuses the same strict
+execution and envelope validator for the remaining implemented
+acceptance-catalog hosted population: device DMA, interrupt, restart and
+hot-plug behavior, the power cases, probe verifier and hook behavior,
+nineteen exact limits beyond the core CPU limit, and the implemented trace
+ring, monotonicity, counter-ownership, callchain and panic-warm-reset cases.
+It is a separate entry because exact million-entry populations and broad
+device/power/trace evidence are deliberately more expensive than the bounded
+core gate; separating the populations keeps a core failure report quick
+without allowing the extended implemented registry to become untested dead
+code. Both entries share
+`conformance/hosted-kernel-conformance-common.sh`, so the index, binding,
+capture-shape and pass-row rules cannot drift apart.
 
 The hosted user-mode ABI lane is part of the same registry rather than only
 the platform gate: `syscall.libtessera-native-backend`,

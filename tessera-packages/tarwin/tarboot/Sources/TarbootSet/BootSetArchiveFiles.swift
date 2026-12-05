@@ -1,4 +1,13 @@
 import Foundation
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#elseif canImport(Bionic)
+  import Bionic
+#endif
 import KCore
 import Tarboot
 
@@ -28,6 +37,11 @@ public enum BootSetArchiveFileError: Error, Equatable, Sendable {
   /// The temporary archive could not be written, flushed, validated or moved
   /// into place. No partial archive is left at the requested destination.
   case unwritableArchive(String)
+  /// The replacement rename succeeded, but the directory entry could not be
+  /// proven durable. The destination may already name the new archive; the
+  /// caller must treat the installation as unproven rather than assuming the
+  /// old archive remains.
+  case undurableArchive(String)
 }
 
 private struct InputMember {
@@ -256,23 +270,53 @@ private func writtenArchiveReadable(
   }
 }
 
+#if canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+  /// Persist the directory entry installed by `rename`. File data was already
+  /// synchronized before this point; without the directory synchronization a
+  /// power cut can still roll the name back to the old archive or to no
+  /// archive even though the new bytes are on disk.
+  private func synchronizeArchiveDirectory(of destination: String) -> Bool {
+    let parent = URL(fileURLWithPath: destination).deletingLastPathComponent().path
+    return parent.withCString { path in
+      let descriptor = open(path, O_RDONLY)
+      guard descriptor >= 0 else { return false }
+      defer { close(descriptor) }
+      return fsync(descriptor) == 0
+    }
+  }
+#endif
+
 private func installArchive(
   temporary: String, destination: String
 ) throws(BootSetArchiveFileError) {
-  let manager = FileManager.default
-  let temporaryURL = URL(fileURLWithPath: temporary)
-  let destinationURL = URL(fileURLWithPath: destination)
-  do {
-    if manager.fileExists(atPath: destination) {
-      _ = try manager.replaceItemAt(destinationURL, withItemAt: temporaryURL)
-    } else {
-      try manager.moveItem(at: temporaryURL, to: destinationURL)
+  #if canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+    // POSIX rename is the atomic replacement primitive this artifact needs:
+    // readers at the destination see either the whole old archive or the
+    // whole new archive, never a partially copied destination. Keeping the
+    // temporary in the same directory (as writeArchive does) makes the rename
+    // one filesystem operation rather than a copy.
+    let renamed = temporary.withCString { temporaryPath in
+      destination.withCString { destinationPath in
+        rename(temporaryPath, destinationPath)
+      }
     }
-  } catch let error as BootSetArchiveFileError {
-    throw error
-  } catch {
-    throw .unwritableArchive(destination)
-  }
+    guard renamed == 0 else { throw .unwritableArchive(destination) }
+    guard synchronizeArchiveDirectory(of: destination)
+    else { throw .undurableArchive(destination) }
+  #else
+    let manager = FileManager.default
+    let temporaryURL = URL(fileURLWithPath: temporary)
+    let destinationURL = URL(fileURLWithPath: destination)
+    do {
+      if manager.fileExists(atPath: destination) {
+        _ = try manager.replaceItemAt(destinationURL, withItemAt: temporaryURL)
+      } else {
+        try manager.moveItem(at: temporaryURL, to: destinationURL)
+      }
+    } catch {
+      throw .unwritableArchive(destination)
+    }
+  #endif
 }
 
 private func writeArchive(
@@ -341,8 +385,10 @@ private func writeArchive(
 /// Pack member files into one archive at `destination`, streaming every
 /// payload through bounded memory. The resulting bytes and ordering are the
 /// same canonical archive `packBootSetArchive` returns for equal contents.
-/// Replacement is atomic where the host file system provides atomic file
-/// replacement; a failed pack never installs a partial destination.
+/// On POSIX, replacement is one atomic rename followed by synchronization of
+/// the containing directory. A failed pack never installs a partial
+/// destination; `undurableArchive` is the exact outcome in which the atomic
+/// replacement itself succeeded but durability of that name is unproven.
 @discardableResult
 public func packBootSetArchiveFiles(
   _ members: [BootSetFileMember], to destination: String

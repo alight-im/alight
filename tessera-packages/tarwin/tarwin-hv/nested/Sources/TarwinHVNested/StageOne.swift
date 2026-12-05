@@ -7,10 +7,10 @@
 /// - bit 16: hardware access-flag/accessed-and-dirty updates
 /// - bit 17: aarch64 dirty-bit management, x64 CR0.WP, rv64 SUM
 /// - bit 18: aarch64 WXN, x64 NXE, rv64 Zicfiss shadow-stack memory
-/// - bit 19: x64 SMEP, otherwise reserved-zero
-/// - bit 20: x64 SMAP, otherwise reserved-zero
-/// - bits 21...28: aarch64 translation-granule shift (12 or 14),
-///   reserved-zero on x64 and rv64
+/// - bit 19: x64 SMEP, rv64 Svnapot, otherwise reserved-zero
+/// - bit 20: x64 SMAP, rv64 Svpbmt, otherwise reserved-zero
+/// - bits 21...28: aarch64 translation-granule shift (12 or 14);
+///   bit 21 is rv64 Svrsw60t59b, and all are reserved-zero on x64
 ///
 /// Every bit not named here is reserved and must be zero. This packing is a
 /// Tarwin nested-virtualization contract, not a hardware descriptor format.
@@ -55,6 +55,9 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       if configuration.accessAndDirtyBits { value |= 1 << 16 }
       if configuration.supervisorUserMemoryAccess { value |= 1 << 17 }
       if configuration.shadowStack { value |= 1 << 18 }
+      if configuration.svnapot { value |= 1 << 19 }
+      if configuration.svpbmt { value |= 1 << 20 }
+      if configuration.softwareBits60To59 { value |= 1 << 21 }
       return value
     }
   }
@@ -111,14 +114,15 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       guard configuration.valid else { return nil }
       self = .x64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     case 3:
-      // Bit 18 is the rv64 shadow-stack exposure; every higher bit remains
-      // reserved so malformed control cannot smuggle a future encoding into
-      // a version-one register page.
-      guard packedConfiguration >> 19 == 0 else { return nil }
+      // Bits 18...21 are the rv64 optional-memory exposures; every higher
+      // bit remains reserved so malformed control cannot smuggle a future
+      // encoding into a version-one register page.
+      guard packedConfiguration >> 22 == 0 else { return nil }
       let configuration = RVStageOneConfiguration(
         levels: first, physicalBits: physical,
         supervisorUserMemoryAccess: flag(17), accessAndDirtyBits: flag(16),
-        shadowStack: flag(18))
+        shadowStack: flag(18), svnapot: flag(19), svpbmt: flag(20),
+        softwareBits60To59: flag(21))
       guard configuration.valid else { return nil }
       self = .rv64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     default:

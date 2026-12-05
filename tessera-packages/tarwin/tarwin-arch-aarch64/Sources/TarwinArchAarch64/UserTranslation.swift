@@ -317,13 +317,16 @@ private struct ArmPrivateRoot: ~Copyable {
     let code = role == .code
     let intended = armUserPage(pa, write: !code, execute: code, lpa2: format == .bits52)
     if leaf == intended | (code ? 1 << 50 : 0) { return true }
-    // Initial data may be published in its clean dirty-tracked form. It is
-    // still exactly writable data; the read-only AP bit is the clean-write
-    // observation mechanism, not a reduced right.
+    // Initial data may be published in either dirty-tracked form. It is
+    // still exactly writable data: the read-only AP bit of the clean form is
+    // the write-observation mechanism, and its loss in the dirty form is the
+    // consumed evidence, never a reduced right.
     guard !code, layout == .direct else { return false }
     let clean = armDirectDirtyTrackingInitialEntry(
       intended, level: 3, layout: .direct, format: format)
-    return clean != 0 && leaf == clean
+    guard clean != 0 else { return false }
+    let dirty = armDirectDirtyAfterWriteEntry(clean, level: 3, layout: .direct, format: format)
+    return leaf == clean || leaf == dirty
   }
 
   // Invariant: `words` is the root's whole backing, bound and zeroed by the
@@ -633,7 +636,16 @@ public struct ArmUserTranslation: ~Copyable {
           physical + offset, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
       }
       let expected = leaf | (UInt64(1) << 52) | (execute ? UInt64(1) << 50 : 0)
-      guard leaf != 0, unsafe root.words[cell] == expected else { return false }
+      guard leaf != 0 else { return false }
+      if dirtyTracked {
+        let dirtyLeaf = armDirectDirtyAfterWriteEntry(
+          leaf, level: 3, layout: root.layout, format: root.format)
+        let dirtyExpected = dirtyLeaf | (UInt64(1) << 52)
+        let published = unsafe root.words[cell]
+        guard published == expected || published == dirtyExpected else { return false }
+      } else {
+        guard unsafe root.words[cell] == expected else { return false }
+      }
     }
     return true
   }
@@ -662,7 +674,13 @@ public struct ArmUserTranslation: ~Copyable {
         physical, write: write, execute: execute, cachePolicy: cachePolicy, format: root.format)
     }
     guard leaf != 0 else { return false }
-    let expected = dirtyTracked ? leaf : (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
+    if dirtyTracked {
+      let dirtyLeaf = armDirectDirtyAfterWriteEntry(
+        leaf, level: 2, layout: root.layout, format: root.format)
+      let published = unsafe root.words[cell]
+      return published == leaf || published == dirtyLeaf
+    }
+    let expected = (leaf & ~UInt64(3)) | 1 | (execute ? UInt64(1) << 50 : 0)
     return unsafe root.words[cell] == expected
   }
 

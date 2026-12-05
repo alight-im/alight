@@ -2932,25 +2932,31 @@ elif [ "$(uname -s)" = Darwin ]; then
         --scratch-path "$out/host-kernel-ports"
     run_swift_gate swift test --package-path "$root/tarwin-arch-hosted/conformance" \
         --scratch-path "$out/hosted-conformance"
-    # The hosted kernel conformance driver is the execution half of that
-    # composition: rather than scoring the runner's own behavior, it builds
-    # the tarwin-hosted-conformance product and boots one fresh production
-    # TarwinArchHostedMachine per cross-suite smoke case — object lifetime,
-    # IPC rings, syscall dispatch origins, scheduling, copy-on-write memory,
-    # loader integrity, security admission, boot fallback and exact limits —
-    # validating the driver-owned evidence envelope of every boot. The same
-    # hosted development evidence the suite above carries, never native
-    # acceptance. The script queues its own dependency-graph build through
-    # the compile queue and reuses SwiftPM's package build directory, so it
-    # runs unwrapped here exactly like the hosted-e2e preflight; the harness
-    # supplies no work directory, leaving the evidence scratch internal. Its
-    # missing-equipment exits are usage and host-check failures rather than
-    # the probes' 77, so the nice check is lifted here exactly as for the
-    # Metal host validation below.
+    # The hosted kernel conformance drivers are the execution half of that
+    # composition: rather than scoring the runner's own behavior, they build
+    # the tarwin-hosted-conformance product and boot one fresh production
+    # TarwinArchHostedMachine per case, validating the driver-owned evidence
+    # envelope of every boot. The bounded core population carries the
+    # cross-suite smoke cases — object lifetime, IPC rings, syscall dispatch
+    # origins, scheduling, copy-on-write memory, loader integrity, security
+    # admission, boot fallback and the exact CPU limit. The extended
+    # population beside it covers the implemented acceptance-catalog device,
+    # power, probe, exact-limit and trace cases whose million-entry and broad
+    # device evidence is deliberately too expensive for the core report;
+    # leaving it unwired would make that implemented registry untested dead
+    # code. Both are the same hosted development evidence the suite above
+    # carries, never native acceptance. The scripts queue their own
+    # dependency-graph build through the compile queue and reuse SwiftPM's
+    # package build directory, so they run unwrapped here exactly like the
+    # hosted-e2e preflight; the harness supplies no work directory, leaving
+    # the evidence scratch internal. Their missing-equipment exits are usage
+    # and host-check failures rather than the probes' 77, so the nice check
+    # is lifted here exactly as for the Metal host validation below.
     if have nice; then
         run_script "$root/conformance/check-hosted-kernel-conformance.sh"
+        run_script "$root/conformance/check-hosted-kernel-extended-conformance.sh"
     else
-        skip_gate "hosted kernel conformance driver: not run on this host (nice is not on PATH)"
+        skip_gate "hosted kernel conformance drivers: not run on this host (nice is not on PATH)"
     fi
     # Malformed-input and massive-scale host conformance. The fuzz harnesses
     # feed valid, tampered and arbitrary bytes to the kernel's input surfaces

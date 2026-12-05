@@ -221,4 +221,47 @@ private func admit(_ bytes: [UInt8], driverPath: String = "drivers/nvme") -> Boo
     }
     #expect(!FileManager.default.fileExists(atPath: output.path))
   }
+
+  /// Replacement is publication of a separately written object, not mutation
+  /// of the old archive beneath readers that already have it open or linked.
+  @Test func filePackingPublishesReplacementWithoutMutatingTheOldArchive() throws {
+    let members = fullSet()
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = try writeMemberFiles(members, in: directory)
+    let output = directory.appendingPathComponent("BOOT.TIR")
+    let retained = directory.appendingPathComponent("retained-old-archive")
+
+    let oldBytes = [UInt8](repeating: 0x41, count: 97)
+    try Data(oldBytes).write(to: output)
+    try FileManager.default.linkItem(at: output, to: retained)
+    _ = try packCompleteBootSetArchiveFiles(
+      files, driverNames: ["drivers/nvme"], to: output.path)
+
+    #expect([UInt8](try Data(contentsOf: retained)) == oldBytes)
+    #expect([UInt8](try Data(contentsOf: output)) != oldBytes)
+    let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    #expect(!names.contains(where: { $0.hasPrefix("BOOT.TIR.tmp.") }))
+  }
+
+  @Test func filePackingNeverReplacesANonfileDestination() throws {
+    let members = fullSet()
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = try writeMemberFiles(members, in: directory)
+    let output = directory.appendingPathComponent("BOOT.TIR")
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+
+    #expect(throws: BootSetArchiveFileError.unwritableArchive(output.path)) {
+      try packCompleteBootSetArchiveFiles(
+        files, driverNames: ["drivers/nvme"], to: output.path)
+    }
+    var isDirectory = ObjCBool(false)
+    #expect(FileManager.default.fileExists(atPath: output.path, isDirectory: &isDirectory))
+    #expect(isDirectory.boolValue)
+    let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    #expect(!names.contains(where: { $0.hasPrefix("BOOT.TIR.tmp.") }))
+  }
 }
