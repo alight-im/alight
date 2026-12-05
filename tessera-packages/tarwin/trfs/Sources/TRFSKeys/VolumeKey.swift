@@ -40,12 +40,15 @@ public enum TrfsVolumeKey {
   ) -> Bool {
     let object = key.objectID
     return key.operate(forMount: identity) { reference -> Bool? in
-      keyring.withStoragePair(reference) { tweakKey, dataKey in
+      unsafe keyring.withStoragePair(reference) { tweakKey, dataKey in
         guard
-          let cipher = TrfsAes256XtsCipher(
+          let cipher = unsafe TrfsAes256XtsCipher(
             keyObject: object, tweakKey: tweakKey, dataKey: dataKey)
         else { return false }
-        storage.initialize(to: cipher)
+        // Invariant: `storage` is uninitialized pinned memory of exactly
+        // one cipher, as the function contracts, so this initializes the
+        // one value it will hold.
+        unsafe storage.initialize(to: cipher)
         return true
       }
     } ?? false
@@ -62,15 +65,17 @@ public enum TrfsVolumeKey {
     keyring: borrowing KernelKeyring, privatePage: SectorPin, ciphertext: SectorPin
   ) -> TrfsEncryptedMedia<IO, TrfsAes256XtsCipher>? {
     guard let binding = Self.binding(of: key, mounting: identity),
-      keyPortable(storage, with: key, mounting: identity, keyring: keyring)
+      unsafe keyPortable(storage, with: key, mounting: identity, keyring: keyring)
     else { return nil }
     guard
-      let media = TrfsEncryptedMedia(
+      let media = unsafe TrfsEncryptedMedia(
         io: io, cipher: storage, privatePage: privatePage, ciphertext: ciphertext,
         binding: binding)
     else {
-      storage.pointee.eraseKeyframes()
-      storage.deinitialize(count: 1)
+      // Invariant: the keying above succeeded, so `storage` is initialized
+      // with the one cipher this erases and ends.
+      unsafe storage.pointee.eraseKeyframes()
+      unsafe storage.deinitialize(count: 1)
       return nil
     }
     return media
@@ -86,17 +91,19 @@ public enum TrfsVolumeKey {
       privatePage: SectorPin, ciphertext: SectorPin
     ) -> TrfsEncryptedMedia<IO, TrfsCpuAesXtsCipher<Bracket>>? {
       guard let binding = Self.binding(of: key, mounting: identity),
-        keyCpu(
+        unsafe keyCpu(
           storage, with: key, mounting: identity, keyring: keyring, bracket: bracket,
           riscvScalarCrypto: riscvScalarCrypto)
       else { return nil }
       guard
-        let media = TrfsEncryptedMedia(
+        let media = unsafe TrfsEncryptedMedia(
           io: io, cipher: storage, privatePage: privatePage, ciphertext: ciphertext,
           binding: binding)
       else {
-        storage.pointee.eraseKeyframes()
-        storage.deinitialize(count: 1)
+        // Invariant: the keying above succeeded, so `storage` is
+        // initialized with the one cipher this erases and ends.
+        unsafe storage.pointee.eraseKeyframes()
+        unsafe storage.deinitialize(count: 1)
         return nil
       }
       return media
@@ -114,13 +121,16 @@ public enum TrfsVolumeKey {
     ) -> Bool {
       let object = key.objectID
       return key.operate(forMount: identity) { reference -> Bool? in
-        keyring.withStoragePair(reference) { tweakKey, dataKey in
+        unsafe keyring.withStoragePair(reference) { tweakKey, dataKey in
           guard
-            let cipher = TrfsCpuAesXtsCipher(
+            let cipher = unsafe TrfsCpuAesXtsCipher(
               keyObject: object, tweakKey: tweakKey, dataKey: dataKey, bracket: bracket,
               riscvScalarCrypto: riscvScalarCrypto)
           else { return false }
-          storage.initialize(to: cipher)
+          // Invariant: `storage` is uninitialized pinned memory of exactly
+          // one cipher, as the function contracts, so this initializes the
+          // one value it will hold.
+          unsafe storage.initialize(to: cipher)
           return true
         }
       } ?? false

@@ -523,6 +523,26 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testTraceCountersOwnershipHolds() {
+    let result = run("trace.counters-ownership")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "counter ownership wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tdestruction-releases-active-counter-exactly-once\tcompleted-passed"
+      })
+  }
+
+  func testTraceCounterCallchainsHold() {
+    let result = run("trace.counter-callchains")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "counter call chains wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "trace-behavior\tsample-carries-exact-frame-and-shadow-chains\tcompleted-passed"
+      })
+  }
+
   func testTracePanicWarmResetHolds() {
     let result = run("trace.panic-warm-reset")
     XCTAssertEqual(

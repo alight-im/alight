@@ -20,11 +20,12 @@ public typealias PacketWakeMatch =
 
 extension NetWorker {
   /// Match what this interface receives against its device's wake patterns
-  /// for the sleep `token`. The sleep path calls this on the network task
-  /// once the device's patterns are armed (`WakeSourceRegistry.armForSleep`),
-  /// as that device's `arm`, and `endPacketWake` when they are disarmed, so
-  /// an interface of a running machine has no handler and pays nothing per
-  /// packet.
+  /// for the sleep `token`. The sleep path reaches this pair on the network
+  /// task through the device's `PacketWakeDeviceBinding`: the registry arms
+  /// and disarms every pattern registration, while the binding attaches this
+  /// one device-wide tap for the first pattern and removes it with the last,
+  /// so an interface of a running machine has no handler and pays nothing
+  /// per packet.
   ///
   /// `watch` and `gate` are the device's watch and the sleep controller's
   /// gate in their pinned storage, `kick` is the gate's platform kick and

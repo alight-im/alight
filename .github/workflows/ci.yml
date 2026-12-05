@@ -1,10 +1,23 @@
 name: CI
 
-# Monorepo CI, Swift only. The `detect` job diffs the push and works out
-# which Swift packages are dirty — packages that changed plus everything that
-# depends on them through local `.package(path:)` edges — and the Linux matrix
-# jobs build and test only those, each against its own restored SwiftPM cache.
-# A push that touches no Swift package starts no build job.
+# Monorepo CI, Swift only. The `detect` job diffs the commit under test
+# against its validation base and works out which Swift packages are dirty —
+# packages that changed plus everything that depends on them through local
+# `.package(path:)` edges — and the Linux matrix jobs build and test only
+# those, each against its own restored SwiftPM cache. A validation range that
+# touches no Swift package starts no build job.
+#
+# Mirror pushes do not trigger this workflow. They are synthetic Cairn
+# backports and can arrive seconds apart while the mirror catches up; one
+# uncancellable matrix per push would queue faster than any finite runner pool
+# can drain. Canonical review already happened in Cairn, so main is validated
+# here in scheduled batches instead: once a green checkpoint exists each
+# batch diffs it to the current head, covering every later net source change
+# once rather than once per synthetic mirror commit. The first batch in a
+# checkpoint chain starts at the tested commit's parent rather than multiplying
+# expensive full matrices before the first checkpoint can land; the weekly
+# full matrix is the whole-tree backstop. Pull requests still receive an
+# independent verdict for their own merge commit.
 #
 # This high-frequency mirror workflow intentionally uses no macOS runners:
 # neither macOS jobs nor iOS simulator jobs run here. Tagged releases and
@@ -17,10 +30,12 @@ name: CI
 #
 # Reliability rules, deliberate for a mirror whose canonical history moves
 # in Cairn and lands here in bursts:
-# - Nothing cancels or skips an in-flight run: every push gets a complete,
-#   independent verdict. Bounded `timeout-minutes` on every job keeps one
-#   hung compile or test from occupying a runner for the six-hour default
-#   and starving the uncancelled queue behind it.
+# - Nothing cancels or skips an in-flight run: every pull request and every
+#   scheduled batch gets a complete verdict. There is deliberately no
+#   `concurrency` group, because even `cancel-in-progress: false` retires a
+#   queued run when another arrives. Bounded `timeout-minutes` on every job
+#   keeps one hung compile or test from occupying a runner for the six-hour
+#   default and starving the uncancelled queue behind it.
 # - The `ci` job aggregates every matrix into one stable check name — the
 #   matrix legs have dynamic names branch protection cannot require — and
 #   fails whenever any leg fails or is cancelled, so a red run can never
@@ -47,14 +62,14 @@ name: CI
 #   letting a floating upstream release hide inside the cache. Cache restore
 #   and save are explicitly non-normative: a failed restore discards any
 #   partial `.build` tree before compiling, and a cache-service outage or
-#   partial failed-compile tree can never red-mark or poison a sound push.
-# - Environmental failures are isolated from verdicts: the push's base
+#   partial failed-compile tree can never red-mark or poison a sound revision.
+# - Environmental failures are isolated from verdicts: the validation base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
-#   can never turn one push into hours of pointless full-matrix building;
+#   can never turn one range into hours of pointless full-matrix building;
 #   and a compile whose errors carry the signatures of a corrupted
 #   restored incremental cache is retried once from a clean tree, so a
-#   poisoned cache entry can never red-mark a sound push. Genuinely broken
+#   poisoned cache entry can never red-mark a sound revision. Genuinely broken
 #   code matches no corruption signature, fails once and stays red — the
 #   retry never masks a real verdict.
 # - Transient network failure is isolated the same way: a compile or test
@@ -70,31 +85,31 @@ name: CI
 # - The environmental network boundary extends to the actions themselves:
 #   every checkout and the artifact upload are retried once after a short
 #   backoff when they fail, so a transient outage in the action's own fetch
-#   or upload cannot red-mark a push whose code never even ran. A genuine
+#   or upload cannot red-mark a run whose code never even ran. A genuine
 #   outage fails the retry exactly as it failed the first attempt, and the
 #   upload retry overwrites so a truncated artifact left behind by a dropped
 #   connection cannot turn the retry into a name collision.
 # - Detection checks out one parent beyond the tested commit and fetches the
-#   event base only when that object is absent. A linear mirror push — the
-#   common case while Cairn lands in bursts — therefore does not pay a second
-#   network round trip before dirty-package detection can start, while a deep
-#   or rewritten base still uses the retried fetch and deliberate fallback.
-#   Each fetch attempt is bounded so a wedged connection falls through to the
-#   retry and the fallback instead of hanging until the job timeout turns an
-#   environmental outage into a red verdict on the push.
-# - Push verdicts cover only what the push dirtied, so environmental drift in
-#   undisturbed packages — a mutable `swift:` container image update, a
-#   runner image change, a retired upstream dependency host — would otherwise
-#   surface weeks later against an innocent push. A weekly scheduled run has
-#   no event base, so detection treats every package as dirty and the whole
-#   matrix gets a verdict that belongs to no push.
+#   validation base only when that object is absent. A pull request's merge
+#   parent therefore usually avoids a second network round trip before
+#   dirty-package detection can start, while a batched or rewritten base uses
+#   the retried fetch and deliberate fallback. Each fetch attempt is bounded
+#   so a wedged connection falls through to the retry and the fallback instead
+#   of hanging until the job timeout turns an environmental outage into a red
+#   verdict on the run.
+# - Incremental verdicts cover only what their validation range dirtied, so
+#   environmental drift in undisturbed packages — a mutable `swift:` container
+#   image update, a runner image change, a retired upstream dependency host —
+#   would otherwise surface weeks later against an innocent range. The weekly
+#   scheduled run deliberately has no base, so detection treats every package
+#   as dirty and the whole matrix gets a verdict that belongs to no range.
 # - Mirror-boundary omissions are never a verdict, but a breakage inside the
 #   boundary is: a package whose local dependency closure is absent from the
 #   checkout is omitted only while the missing tree is one the mirror never
 #   published. When the missing tree is one the mirror carries, the absence
-#   means this push deleted or renamed the dependency — or the export itself
-#   is inconsistent — and filtering the broken dependents out of every matrix
-#   would let that push pass green, so detection fails the run instead.
+#   means this validation range deleted or renamed the dependency — or the
+#   export itself is inconsistent — and filtering the broken dependents out of
+#   every matrix would let that range pass green, so detection fails the run.
 # - Matrix filtering fails closed rather than converting detector or wiring
 #   defects into no-work passes: absent matrix outputs, malformed entries and
 #   a matrix package whose own manifest is missing are detection failures.
@@ -103,29 +118,39 @@ name: CI
 #   incremental objects with another. Product names outside the artifact and
 #   shell-list contract are refused for the same reason. Duplicate Linux
 #   artifact names are refused before upload retries can overwrite one
-#   published binary with another. Infrastructure pushes inject a smoke
+#   published binary with another. Infrastructure ranges inject a smoke
 #   package, and filtering requires that package to reach both Linux matrices:
 #   an omitted smoke input is a detection or mirror-contract failure, never a
 #   green no-op.
 # - Deleting or renaming a package manifest removes the current-checkout
 #   graph node whose files would otherwise map the deletion back to that
 #   package. Detection cannot know which dependents the removed node used to
-#   reverse-close over, so such a push deliberately falls back to the
+#   reverse-close over, so such a deletion deliberately falls back to the
 #   everything-dirty matrix rather than risking a green run that exercises
 #   none of the dependents it broke.
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      full:
+        description: Validate every package instead of the delta since the newest green validation
+        required: false
+        default: true
+        type: boolean
   schedule:
-    # Monday 04:17 UTC: off the top of the hour, outside the mirror's burst
-    # windows, and infrequent enough that a full-matrix run costs little
-    # against the push traffic it protects.
+    # Seven minutes past each hour: frequent enough to keep the mirror current
+    # while batching the one-minute Cairn backports into one validation range.
+    # The hour matters: starting a faster overlapping batch cannot reuse the
+    # still-running batch as its green base, so it would redo the same range
+    # rather than reduce runner demand.
+    - cron: '7 * * * *'
+    # Monday 04:17 UTC: a complete matrix, so environmental drift in a
+    # package no validation range has touched still gets a verdict.
     - cron: '17 4 * * 1'
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -140,15 +165,15 @@ jobs:
     steps:
       # Checkout is retried once after a backoff: a transient network outage
       # during the action's own fetch is environmental, not a verdict on the
-      # push, and a second attempt either succeeds or fails the job exactly
+      # tested revision, and a second attempt either succeeds or fails exactly
       # as the first attempt would have.
       - id: checkout-first
         uses: actions/checkout@v7
         continue-on-error: true
         with:
-          # Depth two carries the tested commit and its parent. That parent
-          # is the push event's base for the linear mirror updates that make
-          # up nearly every run, so the fetch below usually has nothing to do.
+          # Depth two carries the tested commit and its parent. That parent is
+          # a pull request's usual validation base, so those fetches below often
+          # have nothing to do; batched bases use the retried fetch instead.
           fetch-depth: 2
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
@@ -156,13 +181,208 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      - name: Fetch the base of the push
+      - id: validation-base
+        name: Choose the validation base
         env:
-          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.pull_request.base.sha }}
+          SCHEDULE: ${{ github.event.schedule }}
+          FULL_INPUT: ${{ inputs.full }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Pull requests diff against their merge base. The weekly drift run
+          # and explicit full dispatches have no base. Other scheduled and
+          # manual runs checkpoint from the newest green batched validation on
+          # the same branch: a failed batch is deliberately never a checkpoint,
+          # so the next range still contains everything it was meant to cover.
+          # With no green checkpoint at all, the chain bootstraps from the
+          # tested commit's parent and leaves whole-tree evidence to the weekly
+          # full matrix. Pull requests are never checkpoints because their merge
+          # commits are ephemeral rather than durable mirror history.
+          base=""
+          need_base=0
+          case "$EVENT_NAME" in
+            pull_request)
+              base="$EVENT_BEFORE" ;;
+            workflow_dispatch)
+              if [ "$FULL_INPUT" != true ]; then
+                need_base=1
+              fi ;;
+            schedule)
+              if [ "$SCHEDULE" != '17 4 * * 1' ]; then
+                need_base=1
+              fi ;;
+          esac
+          if [ "$need_base" -eq 1 ]; then
+            cat > .ci-validation-base.swift <<'SWIFT'
+          import Foundation
+          #if canImport(FoundationNetworking)
+          import FoundationNetworking
+          #endif
+
+          final class QueryResult: @unchecked Sendable {
+              var data: Data?
+              var failure = "no response"
+          }
+
+          func queryRuns(url: URL, token: String) -> Data? {
+              for attempt in 1...3 {
+                  var request = URLRequest(url: url)
+                  request.timeoutInterval = 20
+                  request.setValue("application/vnd.github+json",
+                                   forHTTPHeaderField: "Accept")
+                  request.setValue("2022-11-28",
+                                   forHTTPHeaderField: "X-GitHub-Api-Version")
+                  if !token.isEmpty {
+                      request.setValue("Bearer \(token)",
+                                       forHTTPHeaderField: "Authorization")
+                  }
+                  let result = QueryResult()
+                  let semaphore = DispatchSemaphore(value: 0)
+                  let task = URLSession.shared.dataTask(with: request) {
+                      data, response, error in
+                      if let error {
+                          result.failure = error.localizedDescription
+                      } else if let http = response as? HTTPURLResponse {
+                          if (200..<300).contains(http.statusCode) {
+                              result.data = data
+                          } else {
+                              result.failure = "HTTP \(http.statusCode)"
+                          }
+                      }
+                      semaphore.signal()
+                  }
+                  task.resume()
+                  if semaphore.wait(timeout: .now() + 25) == .timedOut {
+                      task.cancel()
+                      result.failure = "timed out"
+                  }
+                  if let data = result.data {
+                      return data
+                  }
+                  FileHandle.standardError.write(Data(
+                      ("validation-base query attempt \(attempt) failed: " +
+                       result.failure + "\n").utf8))
+                  if attempt < 3 {
+                      Thread.sleep(forTimeInterval: TimeInterval(attempt * 5))
+                  }
+              }
+              return nil
+          }
+
+          func validationURL(
+              repository: String, branch: String, event: String) -> URL? {
+              guard var components = URLComponents(
+                  string: "https://api.github.com/repos/" + repository +
+                      "/actions/workflows/ci.yml/runs")
+              else { return nil }
+              components.queryItems = [
+                  URLQueryItem(name: "branch", value: branch),
+                  URLQueryItem(name: "status", value: "success"),
+                  URLQueryItem(name: "event", value: event),
+                  URLQueryItem(name: "per_page", value: "1"),
+              ]
+              return components.url
+          }
+
+          let environment = ProcessInfo.processInfo.environment
+          guard let repository = environment["REPOSITORY"], !repository.isEmpty,
+                let branch = environment["BRANCH_NAME"], !branch.isEmpty
+          else {
+              FileHandle.standardError.write(Data(
+                  "validation-base query lacks repository or branch metadata\n".utf8))
+              exit(0)
+          }
+          var bestSHA = ""
+          var bestCreated = ""
+          var querySucceeded = false
+          var queryFailed = false
+          for event in ["schedule", "workflow_dispatch"] {
+              guard let url = validationURL(
+                  repository: repository, branch: branch, event: event)
+              else {
+                  queryFailed = true
+                  continue
+              }
+              guard let data = queryRuns(
+                  url: url, token: environment["GH_TOKEN"] ?? "")
+              else {
+                  queryFailed = true
+                  continue
+              }
+              guard let object = try? JSONSerialization.jsonObject(with: data),
+                    let response = object as? [String: Any],
+                    let runs = response["workflow_runs"] as? [[String: Any]]
+              else {
+                  queryFailed = true
+                  continue
+              }
+              querySucceeded = true
+              guard let run = runs.first,
+                    let runEvent = run["event"] as? String,
+                    runEvent == event,
+                    let sha = run["head_sha"] as? String,
+                    sha.range(of: #"^[0-9a-f]{40}$"#,
+                              options: [.regularExpression, .caseInsensitive]) != nil,
+                    let created = run["created_at"] as? String
+              else { continue }
+              // GitHub's UTC timestamp shape is lexicographically ordered.
+              // Take the newer of the newest green scheduled validation and
+              // the newest green manual validation; either is a checkpoint in
+              // the same branch's validation chain.
+              if bestSHA.isEmpty || created > bestCreated {
+                  bestSHA = sha
+                  bestCreated = created
+              }
+          }
+          if !bestSHA.isEmpty {
+              print("sha:" + bestSHA)
+          } else if queryFailed {
+              print("error")
+          } else if querySucceeded {
+              print("none")
+          } else {
+              print("error")
+          }
+          SWIFT
+            checkpoint=$(swift .ci-validation-base.swift)
+            rm -f .ci-validation-base.swift
+            case "$checkpoint" in
+              sha:*)
+                base=${checkpoint#sha:}
+                echo "validation base is the newest green batched run: $base" ;;
+              none)
+                # A first batch cannot checkpoint from a validation that has
+                # never completed. Bootstrapping from the whole tree would
+                # multiply one expensive full matrix once an hour while that
+                # first matrix is still running. The weekly full matrix is the
+                # whole-tree backstop, so start the incremental chain at the
+                # tested commit's parent instead.
+                if parent=$(git rev-parse --verify 'HEAD^' 2>/dev/null); then
+                  base=$parent
+                  echo "no green validation checkpoint; bootstrapping from parent $base"
+                else
+                  echo "no green validation checkpoint or parent;" \
+                    "detection treats every package as dirty" >&2
+                fi ;;
+              error)
+                echo "validation-base query failed after retries;" \
+                  "detection treats every package as dirty" >&2 ;;
+              *)
+                echo "validation-base query produced no checkpoint;" \
+                  "detection treats every package as dirty" >&2 ;;
+            esac
+          fi
+          echo "before=$base" >> "$GITHUB_OUTPUT"
+      - name: Fetch the validation base
+        env:
+          BEFORE: ${{ steps.validation-base.outputs.before }}
         run: |
           case "$BEFORE" in \
             ''|0000000000000000000000000000000000000000)
-              echo "no base commit in the event;" \
+              echo "no validation base;" \
                 "detection treats every package as dirty"
               exit 0 ;;
           esac
@@ -170,8 +390,8 @@ jobs:
             echo "base $BEFORE is already present; detection diffs against it"
             exit 0
           fi
-          # The base is absent when one push carries several commits or the
-          # mirror history was rewritten. Retry the fetch: a transient network
+          # The base is absent when one validation range covers several
+          # commits or mirror history was rewritten. Retry the fetch: a transient network
           # failure here must not silently turn into the everything-dirty
           # fallback, which costs a full matrix of pointless building on every
           # leg. A base that stays unfetchable falls through to that same
@@ -181,7 +401,7 @@ jobs:
             # Bound each attempt: a wedged connection can otherwise hang
             # inside git until the job timeout kills detection outright,
             # turning an environmental outage into a red verdict on the
-            # push. Timed-out and failed attempts both retry; only a base
+            # run. Timed-out and failed attempts both retry; only a base
             # that stays unfetchable reaches the deliberate fallback.
             if timeout 120 git fetch --depth 1 origin "$BEFORE"; then
               fetched=1
@@ -202,13 +422,13 @@ jobs:
           fi
       - id: dirty
         env:
-          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+          BEFORE: ${{ steps.validation-base.outputs.before }}
           AFTER: ${{ github.sha }}
         run: |
           # Infrastructure under `.github` is not package source. Treating it
           # as package input makes every one-line workflow or script adjustment
-          # fan out into the complete matrix on a mirror whose pushes arrive
-          # seconds apart. Strip it, but add one mirrored package with release
+          # fan out into the complete matrix when validation ranges already
+          # arrive hourly. Strip it, but add one mirrored package with release
           # products as a smoke input when infrastructure changed so the run
           # still exercises the build, test, binary and upload steps it defines.
           all="$RUNNER_TEMP/all-changed-files"
@@ -220,10 +440,10 @@ jobs:
               "$BEFORE" "$AFTER" > "$deleted"
             awk '$0 !~ /^\.github\//' "$all" > "$files"
             if grep -qE '(^|/)Package\.swift$' "$deleted"; then
-              # The detector scans the checkout after the push. Once a
+              # The detector scans the checkout at the tested revision. Once a
               # package's manifest is gone, the files deleted with it belong
               # to no package node there, so the reverse dependency closure
-              # never reaches the dependents this push broke. Package removal
+              # never reaches the dependents the deletion broke. Package removal
               # is rare; pay the complete matrix rather than let that shape
               # of deletion pass as no work.
               echo "a deleted or renamed package manifest removes its" \
@@ -463,12 +683,12 @@ jobs:
           // missing local dependency sorts one of two ways. Outside every
           // allow-listed tree it is the deliberate mirror boundary: the package
           // was never part of this checkout and omission is correct. Under an
-          // allow-listed tree the dependency should be here — this push deleted
-          // or renamed it, or the export itself is inconsistent — and treating
-          // that as the boundary would let a push that breaks SwiftPM resolution
+          // allow-listed tree the dependency should be here — this validation
+          // range deleted or renamed it, or the export itself is inconsistent —
+          // and treating that as the boundary would let a range that breaks SwiftPM
           // for its dependents pass green, because the broken dependents would
           // be filtered out of every matrix instead of failing. The allow-list
-          // is the boundary oracle rather than the push diff so the verdict
+          // is the boundary oracle rather than the range diff so the verdict
           // holds on the everything-dirty fallback paths too, where no diff
           // exists. An absent allow-list carries no boundary information and
           // reclassifies nothing.
@@ -705,7 +925,7 @@ jobs:
                   "These packages are absent themselves or declare `.package(path:)`",
                   "dependencies on trees the mirror publishes, but the dependency is",
                   "absent from this checkout.",
-                  "SwiftPM cannot even resolve these packages, so the push that removed",
+                  "SwiftPM cannot even resolve these packages, so the range that removed",
                   "or renamed the dependency — or the mirror export that dropped it — is",
                   "a failure, not a mirror-boundary omission. Omitting the packages from",
                   "the matrices is precisely what must not pass green here, so detection",
@@ -739,7 +959,7 @@ jobs:
                   let report = [
                       "## Infrastructure smoke input missing from the matrices",
                       "",
-                      "`\(smokePackage)` was injected because this push touched `.github`,",
+                      "`\(smokePackage)` was injected because this range touched `.github`,",
                       "but mirror-closure filtering left it out of: " +
                           missingSmokeMatrices.joined(separator: ", ") + ".",
                       "The smoke input proves nothing unless it reaches both a Linux",
@@ -791,7 +1011,7 @@ jobs:
     strategy:
       fail-fast: false
       # Keep every leg, but bound this run's runner footprint so overlapping
-      # uncancelled pushes can make progress instead of queueing behind one
+      # uncancelled runs can make progress instead of queueing behind one
       # full monorepo fan-out.
       max-parallel: 4
       matrix:
@@ -812,7 +1032,7 @@ jobs:
       - id: cache-restore
         uses: actions/cache/restore@v6
         # Cache is only an optimisation: an outage in the cache service must
-        # slow the leg, never decide whether the push is sound.
+        # slow the leg, never decide whether the revision is sound.
         continue-on-error: true
         with:
           path: ${{ matrix.pkg.path }}/.build
@@ -984,7 +1204,7 @@ jobs:
               return 0
             fi
             # Same corrupted-cache isolation as the debug legs: a poisoned
-            # release cache must not red-mark a sound push, while a genuine
+            # release cache must not red-mark a sound revision, while a genuine
             # compile error matches no corruption signature and stays red.
             # Rebuild the whole group after cleaning so products that linked
             # before the corruption was discovered are still present when the

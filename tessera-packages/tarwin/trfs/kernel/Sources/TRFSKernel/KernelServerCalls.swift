@@ -411,11 +411,11 @@ extension KernelFileContext {
         context.modified(view)
         return FileAnswer()
       case TarwinCall.fileAllocate:
-        let error = mount.volume.allocateFile(
+        let error = unsafe mount.volume.allocateFile(
           file: found.file, offset: words[1], length: words[2],
           options: UInt32(truncatingIfNeeded: words[3]), limit: UInt64.max)
         if let error { return .failed(error) }
-        if words[3] != 0 { context.modified(view) }
+        if unsafe words[3] != 0 { context.modified(view) }
         return FileAnswer()
       case TarwinCall.fileClone:
         // The boundary proved the source handle with Read. The clone is one

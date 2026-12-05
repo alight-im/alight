@@ -30,7 +30,7 @@ public struct KernelServerMount<Link: FsServerLink>: ~Copyable {
   // is inside the count just checked.
   public init?(volume: consuming ServerVolume<Link>, scratch: UnsafeMutableRawBufferPointer) {
     let fixed = Self.pageBytes + Self.nameBytes * 2
-    guard let base = unsafe scratch.baseAddress, scratch.count > fixed,
+    guard let base = scratch.baseAddress, scratch.count > fixed,
       (scratch.count - fixed) % Self.pageBytes == 0
     else { return nil }
     var at = 0

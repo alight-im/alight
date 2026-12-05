@@ -109,6 +109,60 @@ public enum TrfsBlockBegin: Equatable {
   case refused
 }
 
+/// The channel's pinned submission storage: a slab of elements allocated
+/// and pinned by the caller, who keeps it alive and initialized for as long
+/// as the channel exists and touches it only through the channel. Tarwin
+/// section 8.1 rule 1: the unsafe pointer enters here once. The slab is
+/// indexed only with a token the channel issued, a position its own bucket
+/// chain produced or an index it has compared with `count`; the accessor
+/// asserts that. Mutual exclusion between accesses is the channel's
+/// serialization.
+@safe
+struct SubmissionTable: @unchecked Sendable {
+  private let base: UnsafeMutablePointer<TrfsBlockSubmission>
+  let count: Int
+
+  // Invariant: The caller's promise, taken once: `storage` outlives every
+  // copy of this value and is reached only through it.
+  @_semantics("tarwin.context.any")
+  init(_ storage: UnsafeMutableBufferPointer<TrfsBlockSubmission>) {
+    unsafe self.base = storage.baseAddress!
+    self.count = storage.count
+  }
+
+  subscript(index: Int) -> TrfsBlockSubmission {
+    // Invariant: `index` is a slot of this slab (the channel's obligation,
+    // stated on the type and asserted here), and the slab is initialized and
+    // alive by the initializer's contract.
+    @_semantics("tarwin.context.any")
+    @inline(__always)
+    unsafeAddress {
+      assert(index >= 0 && index < count)
+      return unsafe UnsafePointer(base + index)
+    }
+    // Invariant: As for the read accessor.
+    @_semantics("tarwin.context.any")
+    @inline(__always)
+    nonmutating unsafeMutableAddress {
+      assert(index >= 0 && index < count)
+      return unsafe base + index
+    }
+  }
+
+  /// Initialize every slot as empty, linked into one free chain.
+  // Invariant: `index` is a slot of this slab by construction of the loop,
+  // the slab is alive by the initializer's contract and not yet initialized,
+  // so overwriting it leaks nothing.
+  @_semantics("tarwin.context.any")
+  func initializeEmpty() {
+    for index in 0..<count {
+      var empty = TrfsBlockSubmission()
+      empty.chain = index + 1 < count ? Int32(index + 1) : -1
+      unsafe (base + index).initialize(to: empty)
+    }
+  }
+}
+
 /// The kernel file system's exclusive client of one block device:
 /// scheduler, rings, and one pinned vector-list element per command it can
 /// have outstanding. Calls are serialized, but a thread sleeping in `run`
@@ -116,12 +170,13 @@ public enum TrfsBlockBegin: Equatable {
 /// and the scheduler orders them by the class each was issued at (section
 /// 20.2). Commands are published, replayed across driver restarts and
 /// retired here.
+@safe
 public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
   public var scheduler: BlockQueue
   public var link: Link
   var rings: TrfsBlockRings
   let list: SectorPin
-  let table: UnsafeMutableBufferPointer<TrfsBlockSubmission>
+  let table: SubmissionTable
   var vacant: Int32 = -1
   /// Submissions begun and not yet ended.
   public private(set) var outstanding = 0
@@ -137,18 +192,18 @@ public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
   ) {
     guard vectorList.physical % 8 == 0, !scheduler.offline, scheduler.count == 0,
       submissions.count > 0, submissions.count <= Int(Int32.max),
-      vectorList.bytes.count / 16 >= submissions.count
+      unsafe vectorList.bytes.count / 16 >= submissions.count
     else { return nil }
-    for index in 0..<submissions.count {
-      var empty = TrfsBlockSubmission()
-      empty.chain = index + 1 < submissions.count ? Int32(index + 1) : -1
-      (submissions.baseAddress! + index).initialize(to: empty)
-    }
+    // Invariant: `submissions` is the caller-pinned slab the type contract
+    // states; the table only ever indexes it inside `count`, asserted in
+    // the accessor.
+    let table = unsafe SubmissionTable(submissions)
+    table.initializeEmpty()
     self.scheduler = scheduler
     self.rings = rings
     self.link = link
     self.list = vectorList
-    self.table = submissions
+    self.table = table
     self.vacant = 0
   }
 
@@ -166,7 +221,7 @@ public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
   private func element(_ token: Int) -> UInt64 { list.physical + UInt64(token) * 16 }
 
   private static func find(
-    _ id: UInt64, in table: UnsafeMutableBufferPointer<TrfsBlockSubmission>
+    _ id: UInt64, in table: SubmissionTable
   ) -> Int? {
     guard id != 0 else { return nil }
     var at = table[Int(id % UInt64(table.count))].bucket
@@ -179,7 +234,7 @@ public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
 
   private static func record(
     _ status: BlockStatus, for id: UInt64,
-    in table: UnsafeMutableBufferPointer<TrfsBlockSubmission>
+    in table: SubmissionTable
   ) {
     if let at = find(id, in: table), table[at].status == nil { table[at].status = status }
   }
@@ -204,9 +259,12 @@ public struct TrfsBlockChannel<Link: TrfsBlockLink & ~Copyable>: ~Copyable {
     let token = Int(vacant)
     if transfers {
       let at = token * 16
-      list.bytes.storeBytes(of: data.littleEndian, toByteOffset: at, as: UInt64.self)
-      list.bytes.storeBytes(of: UInt32(bytes).littleEndian, toByteOffset: at + 8, as: UInt32.self)
-      list.bytes.storeBytes(of: 0, toByteOffset: at + 12, as: UInt32.self)
+      // Invariant: `at` is the first byte of the token's own 16-byte element
+      // of the pinned vector list, which is alive for the channel's whole
+      // life, so the whole element is writable here.
+      unsafe list.bytes.storeBytes(of: data.littleEndian, toByteOffset: at, as: UInt64.self)
+      unsafe list.bytes.storeBytes(of: UInt32(bytes).littleEndian, toByteOffset: at + 8, as: UInt32.self)
+      unsafe list.bytes.storeBytes(of: 0, toByteOffset: at + 12, as: UInt32.self)
       guard
         link.grant(
           data: data, bytes: bytes, deviceWrites: command.op == .read, list: element(token))

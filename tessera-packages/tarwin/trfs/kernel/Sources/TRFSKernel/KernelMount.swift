@@ -36,7 +36,7 @@ public struct KernelMount<Media: TrfsMedia>: ~Copyable {
     scratch: UnsafeMutableRawBufferPointer
   ) {
     let fixed = TrfsWalkStorage.byteCount + Self.pageBytes * 2 + Self.nameBytes
-    guard let base = unsafe scratch.baseAddress, scratch.count > fixed,
+    guard let base = scratch.baseAddress, scratch.count > fixed,
       (scratch.count - fixed) % Self.pageBytes == 0,
       let walk = unsafe TrfsWalkStorage(
         bytes: UnsafeMutableRawBufferPointer(start: base, count: TrfsWalkStorage.byteCount))

@@ -71,7 +71,7 @@ public func executePoolCompressionRung<H: MatchTable>(
     let quantum = UInt64(compressionBatchExecutionLimit())
     let budget = UInt32(remaining < quantum ? remaining : quantum)
     if budget == 0 { break }
-    let batch = executePoolCompressionBatch(
+    let batch = unsafe executePoolCompressionBatch(
       space: space, directory: &directory, coldThreshold: coldThreshold,
       blocks: budget, frameScratch: frameScratch, table: &table,
       withPoolSegment: withPoolSegment, revokeTranslations: revokeTranslations)
