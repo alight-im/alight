@@ -59,14 +59,20 @@ func hmacSHA256(
 
 /// HKDF-SHA-256: extract with `salt` from `inputKey`, then expand with the
 /// two parts of the information string (`label` then `context`, simply
-/// concatenated) to fill `output`. False when `output` is empty or longer
-/// than the function can produce (255 blocks of 32 bytes).
+/// concatenated) to fill `output`. False when `output` is empty, longer than
+/// the function can produce (255 blocks of 32 bytes), or overlapping an input;
+/// an overlap is a write-nothing refusal, not an in-place operation.
 func hkdfSHA256(
   salt: UnsafeRawBufferPointer, inputKey: UnsafeRawBufferPointer,
   label: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
   into output: UnsafeMutableRawBufferPointer
 ) -> Bool {
-  guard output.count > 0, output.count <= 255 * 32 else { return false }
+  guard output.count > 0, output.count <= 255 * 32,
+    outputDisjoint(from: salt, into: output),
+    outputDisjoint(from: inputKey, into: output),
+    outputDisjoint(from: label, into: output),
+    outputDisjoint(from: context, into: output)
+  else { return false }
   var pseudorandomKey = InlineArray<32, UInt8>(repeating: 0)
   var extract = HMACSHA256(key: salt)
   extract.update(inputKey)

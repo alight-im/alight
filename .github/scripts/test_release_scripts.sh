@@ -8,8 +8,11 @@
 # cannot fail is not evidence.
 #
 # Usage: test_release_scripts.sh
-# Requires bash, git, python3 with PyYAML and — for the detect_dirty.swift
-# section — a swift toolchain on PATH.
+# Requires bash, git, awk and — for the detect_dirty.swift section — a swift
+# toolchain on PATH. It deliberately avoids Python: the release container
+# carries Swift but does not promise a Python interpreter, so making the
+# harness depend on one would keep release validation red for environmental
+# reasons rather than evidence.
 set -euo pipefail
 
 scripts=$(cd "$(dirname "$0")" && pwd)
@@ -57,26 +60,50 @@ expect_in() {
 
 echo "== validate_binary.sh =="
 
+write_hex() {
+    # write_hex <hex-byte-string>: emit exact fixture bytes without depending
+    # on a host scripting language the release container does not guarantee.
+    hex=$1
+    escaped=
+    for ((index = 0; index < ${#hex}; index += 2)); do
+        escaped="$escaped\\x${hex:index:2}"
+    done
+    printf '%b' "$escaped"
+}
+
+write_hex_at() {
+    hex=$1
+    file=$2
+    offset=$3
+    write_hex "$hex" | dd of="$file" bs=1 seek="$offset" conv=notrunc 2>/dev/null
+}
+
+zero_file() {
+    dd if=/dev/zero of="$1" bs=1 count="$2" 2>/dev/null
+}
+
 macho_thin() {
     # macho_thin <output> <cputype-hex>: thin Mach-O magic + cputype + padding.
-    python3 - "$1" "$2" <<'EOF'
-import sys
-header = bytes.fromhex("cffaedfe") + bytes.fromhex(sys.argv[2])
-open(sys.argv[1], "wb").write(header + b"\0" * 64)
-EOF
+    zero_file "$1" 72
+    write_hex_at cffaedfe "$1" 0
+    write_hex_at "$2" "$1" 4
+}
+
+fat_macho() {
+    # fat_macho <output> <cputype-hex>: big-endian fat header with one slice.
+    zero_file "$1" 128
+    write_hex_at cafebabe "$1" 0
+    write_hex_at 00000001 "$1" 4
+    write_hex_at "$2" "$1" 8
 }
 
 elf() {
     # elf <output> <type-hex> <machine-hex>: ELF magic, e_type at offset 16,
     # e_machine at offset 18.
-    python3 - "$1" "$2" "$3" <<'EOF'
-import sys
-blob = bytearray(64)
-blob[0:4] = bytes.fromhex("7f454c46")
-blob[16:18] = bytes.fromhex(sys.argv[2])
-blob[18:20] = bytes.fromhex(sys.argv[3])
-open(sys.argv[1], "wb").write(bytes(blob))
-EOF
+    zero_file "$1" 64
+    write_hex_at 7f454c46 "$1" 0
+    write_hex_at "$2" "$1" 16
+    write_hex_at "$3" "$1" 18
 }
 
 binaries="$work/binaries"
@@ -92,25 +119,11 @@ check "thin x86 Mach-O refused for macos-arm64" 1 \
 expect_in "x86 refusal names arm64" "not arm64"
 
 # Fat Mach-O (big-endian): magic cafebabe, one slice whose cputype is arm64.
-python3 - "$binaries/fat-arm64" <<'EOF'
-import sys
-blob = bytearray(128)
-blob[0:4] = bytes.fromhex("cafebabe")
-blob[4:8] = (1).to_bytes(4, "big")
-blob[8:12] = bytes.fromhex("0100000c")
-open(sys.argv[1], "wb").write(bytes(blob))
-EOF
+fat_macho "$binaries/fat-arm64" 0100000c
 check "fat Mach-O with arm64 slice accepted" 0 \
     bash "$scripts/validate_binary.sh" "$binaries/fat-arm64" macos-arm64
 
-python3 - "$binaries/fat-noarm" <<'EOF'
-import sys
-blob = bytearray(128)
-blob[0:4] = bytes.fromhex("cafebabe")
-blob[4:8] = (1).to_bytes(4, "big")
-blob[8:12] = bytes.fromhex("01000007")
-open(sys.argv[1], "wb").write(bytes(blob))
-EOF
+fat_macho "$binaries/fat-noarm" 01000007
 check "fat Mach-O without arm64 slice refused" 1 \
     bash "$scripts/validate_binary.sh" "$binaries/fat-noarm" macos-arm64
 expect_in "fat refusal names the missing slice" "no arm64 slice"
@@ -592,101 +605,205 @@ fi
 
 echo "== release.yml structural checks =="
 
-set +e
-python3 - "$scripts/../workflows/release.yml" <<'EOF'
-import subprocess
-import sys
-import tempfile
-import os
+structural_failed=0
+structural_error() {
+    echo "FAIL release.yml: $*"
+    structural_failed=1
+}
 
-try:
-    import yaml
-except ImportError:
-    print("skipped release.yml checks: PyYAML unavailable")
-    sys.exit(0)
+release_workflow="$scripts/../workflows/release.yml"
+extracted_scripts="$work/release-run-scripts"
+mkdir -p "$extracted_scripts"
 
-path = sys.argv[1]
-with open(path) as handle:
-    workflow = yaml.safe_load(handle)
+# Extract every run step using YAML's indentation and block-scalar rules. The
+# release container guarantees awk but not Python or a YAML module; validating
+# the workflow must therefore not depend on either. This is deliberately a
+# narrow extractor for the workflow's own shape rather than a general parser.
+awk -v outdir="$extracted_scripts" '
+function leading_spaces(line,   n) {
+    n = 0
+    while (substr(line, n + 1, 1) == " ") n++
+    return n
+}
+inblock {
+    ind = leading_spaces($0)
+    if ($0 ~ /^[[:space:]]*$/) {
+        print "" >> file
+        next
+    }
+    if (ind > runindent) {
+        if (!blockindent) blockindent = ind
+        print substr($0, blockindent + 1) >> file
+        next
+    }
+    close(file)
+    inblock = 0
+}
+{
+    ind = leading_spaces($0)
+    if ($0 ~ /^[[:space:]]*run: \|/) {
+        n++
+        file = outdir "/script-" n ".sh"
+        close(file)
+        runindent = ind
+        blockindent = 0
+        inblock = 1
+        next
+    }
+    if ($0 ~ /^[[:space:]]*run: /) {
+        n++
+        file = outdir "/script-" n ".sh"
+        text = $0
+        sub(/^[[:space:]]*run:[[:space:]]+/, "", text)
+        print text > file
+        close(file)
+    }
+}
+END {
+    if (inblock) close(file)
+    print n > (outdir "/count")
+}
+' "$release_workflow"
 
-failures = []
+script_count=$(cat "$extracted_scripts/count")
+if [ "$script_count" -eq 0 ]; then
+    structural_error "no run steps were extracted"
+fi
+for script in "$extracted_scripts"/script-*.sh; do
+    [ -e "$script" ] || continue
+    if ! bash -n "$script" 2>"$work/bash-n-error"; then
+        structural_error "$(basename "$script") does not parse: $(cat "$work/bash-n-error")"
+    fi
+    if grep -Fq '${{ inputs' "$script"; then
+        structural_error "$(basename "$script") interpolates dispatch inputs into shell source"
+    fi
+done
 
-jobs = workflow.get("jobs", {})
-if not jobs:
-    failures.append("release.yml declares no jobs")
-for name, job in jobs.items():
-    if "timeout-minutes" not in job:
-        failures.append(f"job {name} has no timeout-minutes")
-    for step in job.get("steps", []):
-        script = step.get("run")
-        if script is None:
-            continue
-        label = f"{name}/{step.get('name', step.get('id', 'run'))}"
-        with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".sh", delete=False) as temp:
-            temp.write(script)
-            temp_path = temp.name
-        # bash -n parses without executing; -o pipefail and unset variables
-        # are workflow runtime behaviour, not syntax.
-        result = subprocess.run(["bash", "-n", temp_path],
-                                capture_output=True, text=True)
-        os.unlink(temp_path)
-        if result.returncode != 0:
-            failures.append(f"{label}: bash -n fails: {result.stderr.strip()}")
-        if "${{ inputs" in script:
-            failures.append(
-                f"{label}: dispatch inputs interpolated into shell source")
+job_table="$work/release-job-table"
+awk '
+BEGIN { injobs = 0; job = "" }
+/^jobs:/ { injobs = 1; next }
+injobs && $0 ~ /^  [A-Za-z0-9_-]+:$/ {
+    job = $0
+    sub(/^  /, "", job)
+    sub(/:$/, "", job)
+    jobs[++count] = job
+    timeout[job] = 0
+    condition[job] = ""
+    contents[job] = ""
+    next
+}
+injobs && job != "" && $0 ~ /^    timeout-minutes:/ {
+    timeout[job] = 1
+    next
+}
+injobs && job != "" && $0 ~ /^    if:/ {
+    value = $0
+    sub(/^    if:[[:space:]]*/, "", value)
+    condition[job] = value
+    next
+}
+injobs && job != "" && $0 ~ /^      contents:/ {
+    value = $0
+    sub(/^      contents:[[:space:]]*/, "", value)
+    contents[job] = value
+    next
+}
+END {
+    for (i = 1; i <= count; i++) {
+        job = jobs[i]
+        printf "%s\001%d\001%s\001%s\n", \
+            job, timeout[job], condition[job], contents[job]
+    }
+}
+' "$release_workflow" > "$job_table"
 
-if workflow.get("permissions", {}).get("contents") != "read":
-    failures.append("workflow default token is not read-only")
-if jobs.get("release", {}).get("permissions", {}).get("contents") != "write":
-    failures.append("release publication lacks explicit contents: write")
-for name, job in jobs.items():
-    if name != "release" and job.get("permissions", {}).get("contents") == "write":
-        failures.append(f"job {name} carries unnecessary contents: write")
+if [ ! -s "$job_table" ]; then
+    structural_error "release.yml declares no jobs"
+fi
 
-release_jobs = ["plan", "validate-linux", "validate-macos",
-                "build-macos", "build-linux", "release"]
-for name in release_jobs:
-    condition = jobs.get(name, {}).get("if", "")
-    if "github.event_name == 'workflow_dispatch'" not in condition:
-        failures.append(f"release job {name} is not limited to manual dispatch")
+job_count=0
+while IFS=$'\001' read -r job_name has_timeout condition contents; do
+    [ -n "$job_name" ] || continue
+    job_count=$((job_count + 1))
+    if [ "$has_timeout" != 1 ]; then
+        structural_error "job $job_name has no timeout-minutes"
+    fi
+    case "$job_name" in
+        plan|validate-linux|validate-macos|build-macos|build-linux|release)
+            case "$condition" in
+                *"github.event_name == 'workflow_dispatch'"*) ;;
+                *) structural_error "release job $job_name is not limited to manual dispatch" ;;
+            esac
+            ;;
+        automation-test)
+            if [ "$condition" != "github.event_name != 'workflow_dispatch'" ]; then
+                structural_error "automation-test does not run only for push/pull validation"
+            fi
+            ;;
+    esac
+    if [ "$job_name" = release ]; then
+        if [ "$contents" != write ]; then
+            structural_error "release publication lacks explicit contents: write"
+        fi
+    elif [ "$contents" = write ]; then
+        structural_error "job $job_name carries unnecessary contents: write"
+    fi
+done < "$job_table"
 
-automation = jobs.get("automation-test", {})
-if automation.get("if") != "github.event_name != 'workflow_dispatch'":
-    failures.append("automation-test does not run only for push/pull validation")
-automation_steps = automation.get("steps", [])
-if not any("test_release_scripts.sh" in step.get("run", "")
-           for step in automation_steps):
-    failures.append("push/pull validation does not regression-test the automation")
+for required in automation-test plan validate-linux validate-macos \
+        build-macos build-linux release; do
+    if ! awk -F '\001' -v want="$required" \
+            '$1 == want { found = 1 } END { exit !found }' "$job_table"; then
+        structural_error "release.yml declares no $required job"
+    fi
+done
 
-plan_steps = jobs.get("plan", {}).get("steps", [])
-if not any("test_release_scripts.sh" in step.get("run", "")
-           for step in plan_steps):
-    failures.append("plan does not regression-test the release automation")
+top_contents=$(awk '
+    /^permissions:/ { in_permissions = 1; next }
+    in_permissions && /^  contents:/ {
+        value = $0
+        sub(/^  contents:[[:space:]]*/, "", value)
+        print value
+        exit
+    }
+' "$release_workflow")
+if [ "$top_contents" != read ]; then
+    structural_error "workflow default token is not read-only"
+fi
 
-on = workflow.get(True) or workflow.get("on", {})
-if "workflow_dispatch" not in on:
-    failures.append("release.yml is not manually dispatched")
-for event in ["push", "pull_request"]:
-    paths = on.get(event, {}).get("paths", [])
-    if ".github/workflows/release.yml" not in paths or \
-            ".github/scripts/**" not in paths:
-        failures.append(f"{event} does not validate release automation changes")
-if on.get("push", {}).get("branches") != ["main"]:
-    failures.append("push validation is not limited to main")
+regression_counts=$(awk '
+    /^jobs:/ { injobs = 1; next }
+    injobs && $0 ~ /^  [A-Za-z0-9_-]+:$/ {
+        job = $0
+        sub(/^  /, "", job)
+        sub(/:$/, "", job)
+    }
+    injobs && $0 == "        run: bash .github/scripts/test_release_scripts.sh" {
+        count[job]++
+    }
+    END { printf "%d %d", count["automation-test"], count["plan"] }
+' "$release_workflow")
+if [ "$regression_counts" != "1 1" ]; then
+    structural_error "automation-test and plan do not each regression-test the automation"
+fi
 
-if failures:
-    for failure in failures:
-        print(f"FAIL release.yml: {failure}")
-    sys.exit(1)
-print(f"ok   release.yml: {len(jobs)} jobs carry timeouts, "
-      "every embedded script parses and inputs pass through the environment")
-EOF
-structural_status=$?
-set -e
-if [ "$structural_status" -eq 0 ]; then
+grep -Eq '^  workflow_dispatch:' "$release_workflow" || \
+    structural_error "release.yml is not manually dispatched"
+grep -Eq '^  push:' "$release_workflow" || \
+    structural_error "push validation trigger is missing"
+grep -Eq '^  pull_request:' "$release_workflow" || \
+    structural_error "pull-request validation trigger is missing"
+grep -Eq '^    branches: \[main\]$' "$release_workflow" || \
+    structural_error "push validation is not limited to main"
+if [ "$(grep -Ec '^      - \.github/workflows/release\.yml$' "$release_workflow")" -ne 2 ] || \
+       [ "$(grep -Ec '^      - \.github/scripts/\*\*$' "$release_workflow")" -ne 2 ]; then
+    structural_error "push/pull validation does not cover the workflow and scripts"
+fi
+
+if [ "$structural_failed" -eq 0 ]; then
     passes=$((passes + 1))
+    echo "ok   release.yml: $job_count jobs carry timeouts, every embedded script parses"
 else
     failures=$((failures + 1))
 fi

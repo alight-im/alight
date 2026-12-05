@@ -92,6 +92,22 @@ run whose dirty closure included it and whose binary leg for that product
 succeeded, not automatically on the newest main run. Mirror CI is deliberately
 Linux-only; macOS arm64 builds are the release workflow's job.
 
+Those binary jobs are incremental without being cache-trusting. SwiftPM object
+caches are keyed by toolchain, purpose, architecture and a fingerprint of the
+package's local dependency closure. Restore prefers the newest generation for
+exactly that input and then any generation for the same package and toolchain.
+An unchanged input does not save a duplicate generation. When a package has
+external dependency resolution that its own `Package.resolved` does not pin,
+or a manifest interpolates a local dependency path the static graph cannot
+fingerprint, same-input reuse is disabled so an invisible input cannot hide
+inside the cache. A successful build saves only when no same-input generation
+was restored or a corrupted restore had to be rebuilt, and every save uses a
+unique generation key because cache entries are immutable, so the rebuilt
+tree supersedes the poisoned one in later prefix restores. Cache restore and
+save failure is outside the push verdict. A compile or test failure carrying
+incremental-cache corruption signatures is retried once from a clean tree;
+genuine compile errors match no corruption signature, fail once and stay red.
+
 Registration alone does not make a package buildable in the mirror. Before
 matrix creation the workflow omits a package whose transitive local
 dependency closure is absent from the public checkout and reports that

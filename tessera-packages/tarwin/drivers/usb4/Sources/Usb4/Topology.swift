@@ -87,6 +87,10 @@ public struct Usb4Adapter: Equatable, Sendable {
   public var linkUp = false
   public var currentSpeed: UInt32 = 0
   public var currentWidth: UInt32 = 0
+  /// The inclusive HopID limits of ADP_CS_5. HopIDs 0 through 7 belong
+  /// to the fabric's own paths.
+  public var maxInputHopID: UInt16 = 0
+  public var maxOutputHopID: UInt16 = 0
 }
 
 /// One router of the fabric.
@@ -144,13 +148,15 @@ public struct Usb4Enumerator {
       var adapters: [Usb4Adapter] = []
       for number in 0...maxPort {
         guard case let .success(space) = channel.readConfig(
-          route: route, port: UInt8(number), space: .port, offset: 0, length: 4, delay: delay,
+          route: route, port: UInt8(number), space: .port, offset: 0, length: 6, delay: delay,
           now: &now)
         else {
           topology.inaccessible.append((route, UInt8(number)))
           continue
         }
         var adapter = Usb4Adapter(number: UInt8(number), type: Usb4AdapterType(rawValue: space[2] & 0xff_ffff))
+        adapter.maxInputHopID = UInt16(truncatingIfNeeded: space[5]) & 0x7ff
+        adapter.maxOutputHopID = UInt16(truncatingIfNeeded: space[5] >> 11) & 0x7ff
         if adapter.type == .lane {
           // LANE_ADP_CS_1: current speed bits 19:16, width bits 25:20.
           guard case let .success(lane) = channel.readConfig(

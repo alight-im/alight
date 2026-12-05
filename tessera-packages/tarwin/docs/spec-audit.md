@@ -1,4 +1,108 @@
 # Tarwin specification audit
+Round 130, first increment, at 16820: fold the Tarwin-affecting landed
+changes of 16800 to 16820. They are 16800 (the rv64 user-fault and
+wired-interrupt probes wired into both `platform-tests.sh` and the
+host-suite registry, so the existing user-fault boot evidence and the
+architectural wired-interrupt boot evidence run in the platform matrix
+rather than only by folklore invocation; sections 5 and 34), 16801
+(non-keyed hosted protected data gained the optional protected
+translation-table region keyed protected data already carried, recorded
+centrally as SE-078: `HostedProtectedData` sizes its allocation and
+`KernelProtectedData` composition from the caller's `pageTablePageCount`,
+exposes `pageTablePages`, and leaves entry validation, whole-page clearing,
+per-CPU alias use and exact failure behavior in `KernelProtectedData`,
+with zero still the record-only default; section 25), 16802 (tarboot's
+boot-set archive producer encodes member path lengths as canonical
+variable-length integers rather than one byte, removing the producer's
+127-byte ceiling so driver paths through the installation policy's
+256-byte bound can be packed, while empty, absolute, duplicate,
+zero-containing, trailing-slash and otherwise invalid paths remain
+refusals and the packed archive is still read back through the real
+member lookup before emission; section 6), 16804 (occupied job-tree
+registry slots are charged to their owning jobs, recorded centrally as
+JT-007: creating a child job atomically charges its occupied `JobNode`
+slot to the owner parent and rolls the charge back if fixed registry
+capacity is exhausted before admission, attaching a process charges its
+occupied `JobMember` slot to the containing job, release happens exactly
+at object removal or member detach even in a killed subtree, and the
+kernel-owned root job slot is never charged to a user job; sections 11
+and 13), 16807 (the virtio guest controller boot probe is wired into
+`platform-tests.sh`: the real VirtioGuest driver sources boot as an EFI
+application under the same EDK II firmware harness and drive the emulated
+virtio-blk controller after ExitBootServices, with missing host `swiftc`
+or embedded-toolchain companion linkers reported as host-tool absence
+rather than kernel failure; sections 20 and 34), 16811 (bounded virtual
+translation revocation scans became resumable: a cursor bound to the
+backing identity, revocation scope, handoff-transfer generation and
+serial names the first unexamined exact-chain node, stale cursors restart
+at the chain head rather than trusting a reused slot, transfer
+cancellation or completion abandons the scan by changing its key, a
+refusal rewinds the cursor to the refused target, and successful quanta
+commit past already examined non-target consumers so draining a sparse
+write or execute fan-out is proportional to the scoped targets plus one
+exact-chain pass rather than quadratic in unrelated read-only
+translations; section 13), 16812 (`GuestRadixStageTwoView` bridges the
+hypervisor's guest radix tables into the nested stage-two translation
+interface for sv48x4, NPT and EPT: every lookup rewalks the live
+published table memory, byte offsets and effective read/write/execute
+permissions translate exactly, malformed fixed fields fail closed as
+missing, missing translations remain distinct from permission refusals,
+and detach or reinstall is visible after the composition's invalidation
+because the view caches nothing; section 23), 16813 (device-tree IOMMU
+stream-identifier resolution: the immutable inventory carries bounded
+`#iommu-cells`, `iommus`, `iommu-map` and `iommu-map-mask` evidence,
+`FirmwareIommuSet` resolves translation units once by phandle, direct
+variable-width `iommus` records fail exactly the malformed device rather
+than being half consumed, fixed four-cell nexus rows apply the mask
+before comparison and take their output displacement from the masked
+input, overlapping or overflowing rows and targets that are not
+translation units refuse the whole nexus, indexed lookup answers exact
+stream identifiers, and an uncovered requester is untranslated rather
+than isolated by guessing; section 19), 16814 (the x64 ACPI
+multiprocessor-wakeup doorbell is issued by real boot code, recorded
+centrally as BO-116: `X64WakeupMailboxTransaction` validates the exact
+admitted mailbox mapping, encodable non-broadcast APIC identity, nonzero
+page-aligned below-1-MiB trampoline and containment of the possibly
+unaligned ACPI entry before any write, writes APIC identifier, wakeup
+vector and zero command-reserved bytes without touching either reserved
+region, publishes Wake last across a release fence and volatile-polls
+until firmware clears the command; the ten-second acknowledgment budget
+is terminal evidence after publication, never a fallback to INIT-SIPI-SIPI
+that could start the same processor twice; sections 5 and 6), 16815
+(`tarwin-image-verify` composes tarboot's detached TSG1 boot-set
+signature authentication over hosted artifact bytes: the archive is
+streamed only for the domain-separated transcript, independently supplied
+enrolled roots assign signer classes, canonical TRV1 revocations and a
+trusted Unix instant are required, malformed envelopes and revocation
+lists are distinct from authentication refusal, both hybrid signatures
+and certificate chains must authenticate the exact archive before the
+internal TIRA and native-image proofs are reported, and signer policy,
+train admission and CPU admission remain outside artifact evidence;
+sections 6 and 33), and 16817 (production startup channel writes compose
+the boot-service startup plan with the real channel machinery: an
+exclusively owned unpublished bootstrap peer reserves only queue room,
+withdrawal mutates nothing, publication uses the channel pair's
+kernel-authority write so already narrowed startup capabilities are
+consumed exactly once without requiring user Transfer rights, bytes and
+handles keep the one startup message format and exact batch movement, and
+signal publication, failure preflight and deferred object retirement are
+those of every other channel send; sections 11 and 16).
+
+Sequences 16803, 16805, 16806, 16808, 16809, 16810, 16818 and 16820 are
+KiOS work with no Tarwin implementation change in their landed paths.
+Sequence 16816 is this audit's own previous landing and has no
+implementation change. Sequence 16819 is continuous-integration cache
+automation with no Tarwin implementation change. Sequences from 16821
+remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: SE-078, JT-007 and
+BO-116 are copied or recast from their package rows. The tarwin-time TS
+numbering collision recorded in round 122 and distinct colliding
+identifiers AR-045, RC-014, SY-001 and SY-028 still require implementer
+renumbering.
+
 Round 129, first increment, at 16799: fold the Tarwin-affecting landed
 changes of 16779 to 16799. They are 16779 (the debugger stop escalated to
 the non-maskable signal, recorded centrally as OB-113: `stopAll` gives the

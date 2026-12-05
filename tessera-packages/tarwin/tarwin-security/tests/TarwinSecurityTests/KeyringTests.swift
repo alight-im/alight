@@ -143,6 +143,61 @@ final class KeyringPrimitiveParityTests: XCTestCase {
     }
   }
 
+  func testKeyWrapRefusesOverlappingKeyAndOutputBeforeWriting() {
+    let wrappingKey = [UInt8](0..<32)
+    var buffer = [UInt8](0..<80)
+    let original = buffer
+    let accepted = wrappingKey.withUnsafeBytes { wrappingKey in
+      buffer.withUnsafeMutableBytes { bytes in
+        aesKeyWrap(
+          wrappingKey: wrappingKey,
+          key: UnsafeRawBufferPointer(rebasing: bytes[0..<32]),
+          into: UnsafeMutableRawBufferPointer(rebasing: bytes[8..<48]))
+      }
+    }
+    XCTAssertEqual(accepted ? nil : buffer, original)
+  }
+
+  func testKeyUnwrapRefusesOverlappingWrappedInputAndOutputBeforeWriting() {
+    let wrappingKey = [UInt8](0..<32)
+    let key = [UInt8](100..<132)
+    var wrapped = [UInt8](repeating: 0, count: 40)
+    _ = wrappingKey.withUnsafeBytes { wrappingKey in
+      key.withUnsafeBytes { key in
+        wrapped.withUnsafeMutableBytes { aesKeyWrap(wrappingKey: wrappingKey, key: key, into: $0) }
+      }
+    }
+    var buffer = [UInt8](repeating: 0, count: 80)
+    buffer.replaceSubrange(0..<40, with: wrapped)
+    let original = buffer
+    let accepted = wrappingKey.withUnsafeBytes { wrappingKey in
+      buffer.withUnsafeMutableBytes { bytes in
+        aesKeyUnwrap(
+          wrappingKey: wrappingKey,
+          wrapped: UnsafeRawBufferPointer(rebasing: bytes[0..<40]),
+          into: UnsafeMutableRawBufferPointer(rebasing: bytes[16..<48]))
+      }
+    }
+    XCTAssertEqual(accepted ? nil : buffer, original)
+  }
+
+  func testDerivationRefusesOverlappingContextAndOutputBeforeWriting() {
+    let inputKey = [UInt8](0..<32)
+    var buffer = [UInt8](0..<128)
+    let original = buffer
+    let accepted = inputKey.withUnsafeBytes { inputKey in
+      buffer.withUnsafeMutableBytes { bytes in
+        hkdfSHA256(
+          salt: inputKey,
+          inputKey: inputKey,
+          label: UnsafeRawBufferPointer(start: nil, count: 0),
+          context: UnsafeRawBufferPointer(rebasing: bytes[0..<32]),
+          into: UnsafeMutableRawBufferPointer(rebasing: bytes[16..<80]))
+      }
+    }
+    XCTAssertEqual(accepted ? nil : buffer, original)
+  }
+
   /// RFC 4231 test case 2, and a key longer than one hash block (case 6).
   func testMessageAuthenticationMatchesTheStandardExamples() {
     func tag(_ key: [UInt8], _ message: [UInt8]) -> [UInt8] {

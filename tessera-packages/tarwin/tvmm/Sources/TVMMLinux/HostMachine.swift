@@ -447,11 +447,18 @@ enum HostMachine {
     // Devices. Every machine has the precise-time clock (§24.3 "PTP
     // clock"): UTC and monotonic physical time, each with host-generated
     // alarms. Where the host's clocksource is the machine's invariant x86
-    // counter, KVM can sample physical time and that counter at one
-    // instant. Both clocks then offer that exact cross-timestamp; monotonic
+    // counter, KVM can sample physical time and the host counter at one
+    // instant, and tvmm translates that counter into the first vCPU's.
+    // Both clocks then offer the cross-timestamp virtio permits; monotonic
     // readings are the same machine clock the pair carries, so a guest can
-    // compare them without a hidden epoch change. An exact realtime field
-    // is part of the same simultaneous KVM sample.
+    // compare them without a hidden epoch change. A realtime field read at
+    // the same instant is part of the same KVM sample when KVM has one.
+    // The machine's monotonic clock is needed even when the host cannot
+    // pair it with a counter: snapshot restore puts an origin in KVM's clock.
+    let machineClock: (() -> TvmmHostTimeSample?)? =
+      gate.machineClockSample(machine: machineHandle) == nil
+      ? nil
+      : { gate.machineClockSample(machine: machineHandle) }
     let counterClock: (() -> TvmmHostClockSample?)? =
       gate.offersCounterClockSamples ? { gate.counterClockSample(machine: machineHandle) } : nil
     guard
@@ -463,7 +470,8 @@ enum HostMachine {
         crossCounters: counterClock == nil ? [] : [.x86Tsc])
     else { return .failure(.host) }
     let clock = PrecisionClock(
-      memory: ram, lane: lane, deliver: deliver(slot: clockSlot), counterClock: counterClock)
+      memory: ram, lane: lane, deliver: deliver(slot: clockSlot),
+      machineClock: machineClock, counterClock: counterClock)
     guard
       let clockDevice = VirtioRTC(
         queueSize: queueSize, vectors: 3, clocks: [utc, monotonic], host: clock),

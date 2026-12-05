@@ -38,7 +38,7 @@ let package = Package(
       dependencies: ["KwiftLog", .product(name: "Logging", package: "swift-log")]
     ),
     .target(name: "KwiftLogShipping", dependencies: ["KwiftLog"]),
-    .testTarget(name: "KwiftLogTests", dependencies: ["KwiftLog"]),
+    .testTarget(name: "KwiftLogTests", dependencies: ["KwiftLog", "KwiftLogShipping"]),
   ],
   swiftLanguageModes: [.v6]
 )

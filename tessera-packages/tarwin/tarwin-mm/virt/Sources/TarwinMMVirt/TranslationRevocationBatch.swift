@@ -3,11 +3,11 @@
 // would mutate the chain being walked, while collecting consumers in ordinary
 // memory would allocate under the memory lock. This executor splits the two
 // phases exactly: first it copies at most 32 exact target records into fixed
-// inline storage without mutating the index, then the translation owner
-// invalidates those snapshots and each successful invalidation is completed
-// against the ledger. Repeated bounded batches drain large sharing fan-out
-// without rescanning completed consumers or making one revocation quantum
-// proportional to all backing history.
+// inline storage while scanning at most 128 chain nodes, without mutating the
+// index, then the translation owner invalidates those snapshots and each
+// successful invalidation is completed against the ledger. Repeated bounded
+// batches drain large sharing fan-out without rescanning completed consumers
+// or making one revocation quantum proportional to all backing history.
 
 /// The most translations one revocation batch attempts. Thirty-two is the
 /// same fixed memory-owner quantum as compression, compaction and swap: one
@@ -15,6 +15,15 @@
 /// drained by repeated serialized batches rather than one unbounded critical
 /// section.
 public func translationRevocationBatchLimit() -> UInt32 { 32 }
+
+/// The most exact-chain nodes one revocation collection examines. A chain node
+/// is fixed-record indexed work rather than a CPU or device invalidation, so
+/// the scan quantum is four target quanta; even so, a sparse write or execute
+/// revocation cannot hold the serialized memory owner through unbounded
+/// read-only sharing fan-out before finding its first target. The cursor
+/// commits the first unexamined node, making the next quantum exactly as
+/// bounded rather than restarting the prefix.
+public func translationRevocationScanLimit() -> UInt32 { 128 }
 
 /// Opaque resume state for repeated bounded revocation batches of one backing
 /// transfer. The cursor names the first exact chain node a previous collection
@@ -63,7 +72,8 @@ public struct VirtTranslationRevocationBatchReport {
   /// remaining live translation of this identity can match the scope at that
   /// serialized instant. This is true even for a batch exactly at the fixed
   /// limit when its final target was also the end of the chain; it remains
-  /// false when the limit stopped the walk before unchecked chain nodes.
+  /// false when the target or scan limit stopped the walk before unchecked
+  /// chain nodes.
   public var exhaustedTargets = false
   /// The translation owner refused the failed target. It remains indexed and
   /// still counts as a backing consumer.
@@ -113,7 +123,8 @@ extension VirtFaultDirector {
   /// Collection and mutation are strictly ordered:
   ///
   /// 1. at most `translationRevocationBatchLimit` exact target snapshots are
-  ///    copied while the reverse index is not mutated;
+  ///    copied from at most `translationRevocationScanLimit` chain nodes while
+  ///    the reverse index is not mutated;
   /// 2. `invalidate` is called for each snapshot outside that index walk;
   /// 3. only an acknowledged invalidation is completed, removing its share
   ///    relation and exactly one backing consumer count in the same serialized
@@ -127,10 +138,11 @@ extension VirtFaultDirector {
   /// A completely successful batch commits the collection cursor to the first
   /// unexamined chain node. Because completed targets are removed after that
   /// position was captured, later quanta do not rewalk non-target sharing
-  /// fan-out already proved outside the scope. This is what keeps draining a
-  /// sparse write or execute fan-out proportional to the scoped targets plus
-  /// one exact-chain pass, rather than quadratic in unrelated read-only
-  /// translations.
+  /// fan-out already proved outside the scope. Because the scan itself is
+  /// bounded, draining sparse write or execute fan-out stays proportional to
+  /// the scoped targets plus a fixed number of bounded chain-scan quanta,
+  /// never quadratic in unrelated read-only translations and never one
+  /// unbounded critical section.
   ///
   /// `invalidate` must perform the CPU or device invalidation named by its
   /// entry and must not mutate this director. It runs under the caller's
@@ -150,7 +162,8 @@ extension VirtFaultDirector {
     var report = VirtTranslationRevocationBatchReport()
     let limit = Int(translationRevocationBatchLimit())
     let collection = shares.collectRevocationTargetBatch(
-      identity, scope: scope, maximum: limit, cursor: cursor
+      identity, scope: scope, maximum: limit,
+      probeMaximum: Int(translationRevocationScanLimit()), cursor: cursor
     ) { target in
       report.noteTarget(target)
     }

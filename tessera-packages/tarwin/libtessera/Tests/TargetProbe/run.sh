@@ -34,6 +34,7 @@ tarwin-syscall/providers/Sources/TarwinObjectCalls
 tarwin-syscall/providers/Sources/TarwinSyncCalls
 tarwin-syscall/providers/Sources/TarwinKernelCalls
 tarwin-syscall/providers/Sources/TarwinCallKernel
+tarwin-time/deep/Sources/TarwinTimeDeep
 tarwin-sched/Sources/TarwinSched
 tarwin-sched/sched-kernel/Sources/TarwinSchedKernel
 tarwin-security/random/Sources/TarwinRandomCalls
@@ -41,6 +42,8 @@ tarwin-ipc/Sources/TarwinIPCChannels
 tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
 tarwin-ipc/Sources/TarwinIPCObservers
 tarwin-ipc/kernel/Sources/TarwinIPCKernel
+tarwin-mm/Sources/TarwinMM
+tarwin-mm/calls/Sources/TarwinMMCalls
 "
 
 "${HOST_SWIFTC:-$swiftc}" -parse-as-library "$native/variants/GateVariants.swift" \

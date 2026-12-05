@@ -22,7 +22,7 @@ Corresponding **Tarwin.md section 34.1** suites:
 | Scheduling-class mapping tests in the composition package | Scheduling (mapping only, not fairness/admission evidence) |
 | TRFS write/shutdown/remount/read, damaged disk refusal, verified read-only system mount and measurement refusal | File systems |
 | Shared-folder A.5 ring lookup/read, read-only refusal, descriptor ownership and unshare revocation | File systems |
-| Loopback TCP connect/echo, event queue completing a blocked Object.wait, endpoint close | Networking; Objects and IPC |
+| Loopback TCP connect/echo, event queue completing a blocked Object.wait, endpoint close; scoped first-match network policy rules, duplicate-grant refusal, entitlement fallback denials and the exact ordered per-process decision journal with socket-creation evidence | Networking; Objects and IPC |
 | Registered host-provider slot open and a usable Mach send right | Devices (hosted transport only) |
 
 The injection test exercises the crash transition; the composition package also

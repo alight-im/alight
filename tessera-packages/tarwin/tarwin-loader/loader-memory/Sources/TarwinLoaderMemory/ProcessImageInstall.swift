@@ -482,6 +482,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
         // The process record and instance hold consumed above are gone with
         // the load; nothing may end them a second time when the refused
         // image is closed.
+        open.bound = nil
         open.launched = nil
         slots[image].open = open
         provider.unplace(placement)

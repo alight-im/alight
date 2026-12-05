@@ -87,6 +87,8 @@ public final class SimulatedPort {
     self.number = number
     space[0] = 0x15ec << 16 | 0x8086
     space[3] = UInt32(number) << 20
+    // ADP_CS_5: input and output HopIDs through 31.
+    space[5] = 31 | 31 << 11
   }
 
   /// Writes the adapter type into dword 2 where the hardware has it.
