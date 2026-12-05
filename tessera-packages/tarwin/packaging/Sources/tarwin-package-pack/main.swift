@@ -55,6 +55,18 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack bootdisk --package <archive> --output <disk-image>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack bootdiskcheck --package <archive> --image <disk-image>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack release --package <archive> --output <release-directory>
            --recovery-boot-set <archive> --recovery-signature <signature>
            (--release-root <der> | --platform-root <der>)...
@@ -123,8 +135,8 @@ var arguments = Array(CommandLine.arguments.dropFirst())
 guard let mode = arguments.first,
   [
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
-    "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck", "release",
-    "releasecheck", "mirrorcheck",
+    "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
+    "bootdisk", "bootdiskcheck", "release", "releasecheck", "mirrorcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -304,6 +316,22 @@ do {
     else { usage() }
     printBootableReport(
       try validateBootableRecoveryVolumeImage(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, image: imagePath,
+        options: validationOptions()))
+  case "bootdisk":
+    guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printBootableReport(
+      try stageBootableRecoveryDiskImage(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, output: output,
+        options: validationOptions()))
+  case "bootdiskcheck":
+    guard let package, let imagePath, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printBootableReport(
+      try validateBootableRecoveryDiskImage(
         package: package, recoveryBootSet: recoveryBootSetPath,
         recoverySignature: recoverySignaturePath, image: imagePath,
         options: validationOptions()))

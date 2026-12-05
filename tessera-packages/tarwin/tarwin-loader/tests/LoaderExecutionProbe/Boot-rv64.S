@@ -25,6 +25,9 @@ _start:
     la a4, probe_root
     la a5, probe_root_bytes
     ld a5, 0(a5)
+    la a6, probe_library
+    la a7, probe_library_bytes
+    ld a7, 0(a7)
     call probe_main
     bnez a0, fail
     la a0, pass_message

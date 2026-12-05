@@ -278,14 +278,15 @@ struct AdmissionBench {
     features: UnsafeRawBufferPointer? = nil, revocations: UnsafeRawBufferPointer? = nil,
     root: UnsafeRawBufferPointer? = nil,
     year: UInt8 = 26, month: UInt8 = 11, week: UInt8 = 1, at: Int64 = 1_795_243_200,
-    signer: LoaderSignerClass = .tesseraRelease
+    signer: LoaderSignerClass = .tesseraRelease, requiresEntry: Bool = true
   ) -> LoaderAdmissionRefusal? {
     guard let train = LoaderTrainVersion(year: year, month: month, week: week),
       let list = RevocationWireList(revocations ?? noRevocations)
     else { return .invalid }
     let pinned = root ?? self.root
     let admission = nativeImageExecutionAdmission(
-      image, machine: machine, addressLimit: UInt64.max, finalized: false, requiresEntry: true,
+      image, machine: machine, addressLimit: UInt64.max, finalized: false,
+      requiresEntry: requiresEntry,
       architectureBaselineSupported: true, trustedFeatures: features ?? self.features,
       processVScale: ownVScale, authorizedEntitlements: entitlements, currentTrain: train,
       revocations: list, at: at,
@@ -381,15 +382,147 @@ struct Probe {
   }
 }
 
+func probeBytesEqual(_ left: UnsafeRawBufferPointer, _ right: UnsafeRawBufferPointer) -> Bool {
+  guard left.count == right.count else { return false }
+  for index in 0..<left.count where left[index] != right[index] { return false }
+  return true
+}
+
+/// The page-rounded reservation span of an image, read from its authenticated
+/// program headers with the same rule the process map uses.
+func probeReservationBytes(
+  of image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16
+) -> UInt64? {
+  let page = imagePage(machine)
+  guard page != 0 else { return nil }
+  var reservation: UInt64 = 0
+  var header = image.programHeaders.lowerBound
+  while header + 56 <= image.programHeaders.upperBound {
+    if word(file, header, 4) == 1 {
+      let end = word(file, header + 16, 8) + word(file, header + 40, 8)
+      let rounded = end + ((page - end % page) % page)
+      if rounded > reservation { reservation = rounded }
+    }
+    header += 56
+  }
+  return reservation == 0 ? nil : reservation
+}
+
+/// The probe process's kernel side: opening the signed ProbeLib framework,
+/// admitting it against the pinned root, supplying import-address storage,
+/// and making the registrations a real process image set consumes. The
+/// installer records install/remove/close events so the guest can prove
+/// dependency order and exact newest-first rollback ownership.
+struct ProbeClosureInstaller: ProcessImageInstaller {
+  typealias Image = Int
+
+  let bench: AdmissionBench
+  let executableFile: UnsafeRawBufferPointer
+  let executableInspected: InspectedImage
+  let executableSpan: UInt64
+  let libraryFile: UnsafeRawBufferPointer
+  let libraryInspected: InspectedImage
+  let libraryRecords: ProcessImageRecords
+  let libraryExports: ImageExportIndex
+  let librarySpan: UInt64
+  let machine: UInt16
+  let exceptionScratch: UnsafeMutableRawBufferPointer
+  let importWords: UnsafeMutableBufferPointer<UInt64>
+  let events: UnsafeMutableBufferPointer<Int>
+  let occupied: UnsafeMutableBufferPointer<Range<UInt64>>
+  var libraryAvailable = true
+  var eventCount = 0
+  var occupiedCount = 0
+  var executableImport: UInt64 = 0
+  var executableBase: UInt64 = 0
+  var libraryBase: UInt64 = 0
+  var finished = false
+
+  mutating func event(_ value: Int) {
+    guard eventCount < events.count else { return }
+    events[eventCount] = value
+    eventCount += 1
+  }
+
+  mutating func open(module: UnsafeRawBufferPointer) -> ProcessImageOpen<Int> {
+    guard libraryAvailable, probeBytesEqual(module, libraryRecords.name) else { return .missing }
+    if let refusal = bench.admit(libraryFile, requiresEntry: false) {
+      return .refused(refusal)
+    }
+    return .opened(1, libraryRecords)
+  }
+
+  mutating func importAddresses(of image: Int) -> UnsafeMutableBufferPointer<UInt64>? {
+    image == 0
+      ? importWords
+      : UnsafeMutableBufferPointer(start: nil, count: 0)
+  }
+
+  mutating func install(_ image: Int, imports: UnsafeBufferPointer<UInt64>)
+    -> ProcessImageInstalled?
+  {
+    let file = image == 0 ? executableFile : libraryFile
+    let inspected = image == 0 ? executableInspected : libraryInspected
+    let span = image == 0 ? executableSpan : librarySpan
+    guard span != 0, span % imagePage(machine) == 0 else { return nil }
+    let alreadyOccupied = UnsafeBufferPointer(start: occupied.baseAddress, count: occupiedCount)
+    guard
+      let space = ImagePlacementSpace(
+        machine: machine, span: span, alignment: imagePage(machine), occupied: alreadyOccupied),
+      let placement = space.reservation(randomWord: UInt64.max &- UInt64(image)),
+      occupiedCount < occupied.count,
+      let tables = inspectImageExceptionTables(
+        inspected, file: file, machine: machine, scratch: exceptionScratch),
+      let initializers = inspectImageInitializers(
+        inspected, file: file, machine: machine, context: .processMainThread),
+      let records = inspected.loaderRecords,
+      let directory = inspectLoaderRecords(
+        UnsafeRawBufferPointer(rebasing: file[records]), addressLimit: span)
+    else { return nil }
+    let section = UnsafeRawBufferPointer(rebasing: file[records])
+    let gpu = directory[.gpu]
+    guard gpu.count == 1, gpu.bytes.count == 4, gpu.bytes.upperBound <= section.count,
+      word(section, gpu.bytes.lowerBound, 4) == 0
+    else { return nil }
+
+    occupied[occupiedCount] = placement.range
+    occupiedCount += 1
+    if image == 0 {
+      guard imports.count == 1 else { return nil }
+      executableImport = imports[0]
+      executableBase = placement.range.lowerBound
+    } else {
+      guard imports.count == 0 else { return nil }
+      libraryBase = placement.range.lowerBound
+    }
+    event(1 + image)
+    return ProcessImageInstalled(
+      placement: placement, exports: image == 1 ? libraryExports : nil,
+      registration: ImageLoadRegistration(
+        exceptionTables: tables, initializers: initializers, systemCallRange: nil,
+        gpuEntryCount: 0))
+  }
+
+  mutating func finishLoad(context: ImageInitializerContext) -> Bool {
+    finished = context == .processMainThread
+    return finished
+  }
+
+  mutating func remove(_ image: Int) { event(11 + image) }
+  mutating func close(_ image: Int) { event(21 + image) }
+}
+
 @_cdecl("probe_main")
 public func probeMain(
   _ imageStart: UnsafeRawPointer, _ imageBytes: Int,
   _ arenaStart: UnsafeMutableRawPointer, _ arenaBytes: Int,
-  _ rootStart: UnsafeRawPointer, _ rootBytes: Int
+  _ rootStart: UnsafeRawPointer, _ rootBytes: Int,
+  _ libraryStart: UnsafeRawPointer, _ libraryBytes: Int
 ) -> Int {
   var arena = Arena(next: arenaStart, remaining: arenaBytes)
   let pristine = UnsafeRawBufferPointer(start: imageStart, count: imageBytes)
   let root = UnsafeRawBufferPointer(start: rootStart, count: rootBytes)
+  let library = UnsafeRawBufferPointer(start: libraryStart, count: libraryBytes)
   guard let lineStorage = arena.values(UInt8.self, 256)?.baseAddress else { return 1 }
   var probe = Probe(line: Line(lineStorage))
 
@@ -913,6 +1046,128 @@ public func probeMain(
   probe.record(
     "loader-initializers", "signed-image-plan", "sealed-then-canonical-order",
     initializersSealedInOrder)
+
+  // --- A signed dependency closure and process-start handoff (7.2 steps 3
+  // to 5). ProbeLib is a real signed framework image: the process loader
+  // admits it when the executable's import names it, resolves the import
+  // through its dynamic export index, installs the dependency first and gives
+  // the main thread every initializer in closure load order. -------------
+  var closureMissingRefused = false
+  var closureHandoff = false
+  var closureUnloadNewestFirst = false
+  if libraryBytes != 0,
+    let libraryInspected = inspectELF(
+      library, target: ownMachine, addressLimit: UInt64.max, finalized: false,
+      requiresEntry: false, requiresLoaderRecords: true),
+    let executableRecordBytes = inspected.loaderRecords,
+    let libraryRecordBytes = libraryInspected.loaderRecords,
+    let executableSpan = probeReservationBytes(of: inspected, file: pristine, machine: ownMachine),
+    let librarySpan = probeReservationBytes(of: libraryInspected, file: library, machine: ownMachine)
+  {
+    let executableSection = UnsafeRawBufferPointer(rebasing: pristine[executableRecordBytes])
+    let librarySection = UnsafeRawBufferPointer(rebasing: library[libraryRecordBytes])
+    if let executableDirectory = inspectLoaderRecords(executableSection, addressLimit: executableSpan),
+      let libraryDirectory = inspectLoaderRecords(librarySection, addressLimit: librarySpan),
+      let exportNeed = imageExportRequirement(libraryInspected, file: library),
+      let exportRecords = arena.values(ImageExportRecord.self, exportNeed.exports),
+      let exportNames = arena.bytes(exportNeed.nameBytes),
+      let exportMetadata = arena.bytes(exportNeed.metadataBytes),
+      let exportIndex = ImageExportIndex(
+        libraryInspected, file: library, machine: ownMachine,
+        storage: ImageExportStorage(
+          records: exportRecords, names: exportNames, metadata: exportMetadata)),
+      let moduleBytes = arena.bytes(8),
+      let entries = arena.values(ProcessImageEntry<Int>?.self, 2),
+      let frames = arena.values(ProcessImageFrame<Int>?.self, 2),
+      let modules = arena.values(ImageModuleRecord.self, 2),
+      let registrations = arena.values(ProcessImageRecord.self, 2),
+      let importWords = arena.values(UInt64.self, 1),
+      let events = arena.values(Int.self, 7),
+      let occupied = arena.values(Range<UInt64>.self, 2),
+      let exceptionScratch = arena.bytes(16)
+    {
+      let moduleName: StaticString = "ProbeLib"
+      for index in 0..<moduleName.utf8CodeUnitCount {
+        moduleBytes[index] = moduleName.utf8Start[index]
+      }
+      for index in 0..<modules.count { modules[index] = ImageModuleRecord() }
+      for index in 0..<registrations.count { registrations[index] = ProcessImageRecord() }
+      let executableRecords = ProcessImageRecords(
+        directory: executableDirectory, section: executableSection,
+        name: UnsafeRawBufferPointer(start: nil, count: 0))
+      let libraryRecords = ProcessImageRecords(
+        directory: libraryDirectory, section: librarySection,
+        name: UnsafeRawBufferPointer(moduleBytes))
+      var installer = ProbeClosureInstaller(
+        bench: bench, executableFile: pristine, executableInspected: inspected,
+        executableSpan: executableSpan, libraryFile: library,
+        libraryInspected: libraryInspected, libraryRecords: libraryRecords,
+        libraryExports: exportIndex, librarySpan: librarySpan, machine: ownMachine,
+        exceptionScratch: exceptionScratch, importWords: importWords, events: events,
+        occupied: occupied)
+      var process = ProcessImageSet<ProbeClosureInstaller>(
+        entries: entries, frames: frames, modules: modules, registrations: registrations)
+
+      installer.libraryAvailable = false
+      let missing = process.load(
+        0, records: executableRecords, context: .processMainThread, installer: &installer)
+      if case .refused(.moduleMissing) = missing {
+        closureMissingRefused = process.count == 0 && installer.eventCount == 1
+          && events[0] == 21 && !installer.finished
+          && ProcessImageSetRefusal.moduleMissing.runtimeReport
+            == LoaderRuntimeReport(family: .tir, number: 200)
+      }
+
+      installer.libraryAvailable = true
+      let loaded = process.load(
+        0, records: executableRecords, context: .processMainThread, installer: &installer)
+      var loadedClosure = false
+      if case .loaded(first: 0, count: 2) = loaded {
+        loadedClosure = process.count == 2 && installer.finished
+          && installer.libraryBase != 0 && installer.executableBase != 0
+          && installer.executableImport == installer.libraryBase + 0x4010
+      }
+
+      let firstStep = process.nextInitializer(on: .processMainThread)
+      let secondStep = process.nextInitializer(on: .processMainThread)
+      let thirdStep = process.nextInitializer(on: .processMainThread)
+      let fourthStep = process.nextInitializer(on: .processMainThread)
+      var firstRun: ProcessImageInitializer?
+      var secondRun: ProcessImageInitializer?
+      var thirdRun: ProcessImageInitializer?
+      if case .run(let value) = firstStep { firstRun = value }
+      if case .run(let value) = secondStep { secondRun = value }
+      if case .run(let value) = thirdStep { thirdRun = value }
+      if let firstRun, let secondRun, let thirdRun {
+        closureHandoff = loadedClosure
+          && firstRun.image == 0 && firstRun.address == installer.libraryBase + 0x4010
+          && firstRun.typeTag == 0xd441_5060 && firstRun.priority == 3
+          && secondRun.image == 1
+          && secondRun.address == installer.executableBase + inspected.entry + 0x30
+          && secondRun.typeTag == 0xd441_5060 && secondRun.priority == 4
+          && thirdRun.image == 1
+          && thirdRun.address == installer.executableBase + inspected.entry + 0x10
+          && thirdRun.typeTag == 0xd441_5060 && thirdRun.priority == 4
+          && fourthStep == .done
+      }
+
+      process.unloadAll(installer: &installer)
+      closureUnloadNewestFirst = process.count == 0 && installer.eventCount == 7
+        && events[1] == 2 && events[2] == 1
+        && events[3] == 11 && events[4] == 21
+        && events[5] == 12 && events[6] == 22
+    }
+  }
+  probe.record(
+    "loader-process", "missing-framework", "refused-module-missing-nothing-installed",
+    closureMissingRefused)
+  probe.record(
+    "loader-process", "signed-dependency-closure",
+    "dependency-first-export-resolved-main-thread-initializers-in-load-order",
+    closureHandoff)
+  probe.record(
+    "loader-process", "process-unload", "images-removed-and-closed-newest-first",
+    closureUnloadNewestFirst)
   #endif
 
   // --- Every relocation kind (section 7.3). --------------------------------

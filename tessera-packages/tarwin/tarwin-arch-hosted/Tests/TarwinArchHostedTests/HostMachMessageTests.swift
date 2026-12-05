@@ -23,21 +23,25 @@ final class HostMachMessageTests: XCTestCase {
     XCTAssertNotNil(message.sequenceNumber)
   }
 
-  func testSimpleMessagesPreserveByteExactPayloads() throws {
+  func testSimpleMessagesUseMachSizeGranularityExactly() throws {
     let receive = try HostPort.receive()
     let send = try receive.makeSend()
-    for count in 0..<8 {
+    for count in [1, 2, 3, 5] {
+      let bytes = Array(repeating: UInt8(count), count: count)
+      XCTAssertThrowsError(try bytes.withUnsafeBytes {
+        try HostMachTransport.sendSimple(payload: $0, id: 59, to: send)
+      })
+    }
+    for count in [0, 4, 8] {
       let bytes = (0..<count).map { UInt8($0 + 1) }
       try bytes.withUnsafeBytes {
         try HostMachTransport.sendSimple(payload: $0, id: Int32(60 + count), to: send)
       }
-    }
-    for count in 0..<8 {
       let message = try HostMachTransport.receiveSimple(
-        on: receive, maximumPayloadBytes: 8, timeoutMilliseconds: 1_000, auditSender: count == 3)
+        on: receive, maximumPayloadBytes: 8, timeoutMilliseconds: 1_000, auditSender: count == 4)
       XCTAssertEqual(message.id, Int32(60 + count))
-      XCTAssertEqual(message.payload, (0..<count).map { UInt8($0 + 1) })
-      XCTAssertEqual(message.senderPID, count == 3 ? getpid() : nil)
+      XCTAssertEqual(message.payload, bytes)
+      XCTAssertEqual(message.senderPID, count == 4 ? getpid() : nil)
     }
   }
 
@@ -103,7 +107,7 @@ final class HostMachMessageTests: XCTestCase {
     worker.waitUntilFinished()
   }
 
-  func testComplexMessageTransfersMemoryAndSendRightWithByteExactPayload() throws {
+  func testComplexMessageTransfersMemoryAndSendRightWithPayload() throws {
     let page = UInt64(sysconf(Int32(_SC_PAGESIZE)))
     let memory = try HostMemory.anonymous(bytes: page)
     let writable = try memory.map()
@@ -111,7 +115,7 @@ final class HostMachMessageTests: XCTestCase {
     let service = try HostPort.receive()
     let receive = try HostPort.receive()
     let send = try receive.makeSend()
-    let payload: [UInt8] = [1, 2, 3]
+    let payload: [UInt8] = [1, 2, 3, 4]
     let descriptors = [
       HostMachPortDescriptor.copyingSend(memory: memory),
       try HostMachPortDescriptor.makingSend(service),
@@ -133,14 +137,16 @@ final class HostMachMessageTests: XCTestCase {
     let transferredMemory = try message.ports[0].adoptMemoryEntry(
       bytes: page, maximumAccess: [.read, .write])
     XCTAssertTrue(message.ports[0].isSpent)
-    XCTAssertThrowsError(try message.ports[0].adoptMemoryEntry(
-      bytes: page, maximumAccess: [.read, .write]))
+    do {
+      _ = try message.ports[0].adoptMemoryEntry(bytes: page, maximumAccess: [.read, .write])
+      XCTFail("adopting one received memory entry twice must fail")
+    } catch {}
     let remote = try transferredMemory.map(access: [.read])
     XCTAssertEqual(remote.buffer[0], 88)
 
     let transferredSend = try message.ports[1].adoptPort()
     XCTAssertEqual(transferredSend.kind, .send)
-    let answer: [UInt8] = [9, 8, 7]
+    let answer: [UInt8] = [9, 8, 7, 6]
     try answer.withUnsafeBytes {
       try HostMachTransport.sendSimple(payload: $0, id: 92, to: transferredSend)
     }
@@ -156,9 +162,9 @@ final class HostMachMessageTests: XCTestCase {
     let destinationSend = try destination.makeSend()
     var before: mach_port_urefs_t = 0
     XCTAssertEqual(mach_port_get_refs(
-      mach_task_self_, service.rawName, MACH_PORT_RIGHT_SEND, &before), KERN_SUCCESS)
+      mach_task_self_, serviceSend.rawName, MACH_PORT_RIGHT_SEND, &before), KERN_SUCCESS)
     let descriptor = try HostMachPortDescriptor.copyingSend(serviceSend)
-    try [UInt8(1)].withUnsafeBytes {
+    try [UInt8]([1, 2, 3, 4]).withUnsafeBytes {
       try HostMachTransport.sendComplex(
         payload: $0, id: 93, to: destinationSend, portDescriptors: [descriptor])
     }
@@ -167,13 +173,13 @@ final class HostMachMessageTests: XCTestCase {
       timeoutMilliseconds: 1_000)
     var during: mach_port_urefs_t = 0
     XCTAssertEqual(mach_port_get_refs(
-      mach_task_self_, service.rawName, MACH_PORT_RIGHT_SEND, &during), KERN_SUCCESS)
+      mach_task_self_, serviceSend.rawName, MACH_PORT_RIGHT_SEND, &during), KERN_SUCCESS)
     XCTAssertEqual(during, before + 1)
     message.ports[0].close()
     message.ports[0].close()
     var after: mach_port_urefs_t = 0
     XCTAssertEqual(mach_port_get_refs(
-      mach_task_self_, service.rawName, MACH_PORT_RIGHT_SEND, &after), KERN_SUCCESS)
+      mach_task_self_, serviceSend.rawName, MACH_PORT_RIGHT_SEND, &after), KERN_SUCCESS)
     XCTAssertEqual(after, before)
   }
 
