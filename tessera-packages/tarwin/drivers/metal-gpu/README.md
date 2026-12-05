@@ -19,12 +19,17 @@ with device loss. The raw Metal event is not a capability handed to clients.
 
 `pollRenders()` returns driver receipts. `collect(output:)` only returns
 compositor release receipts after GPU copy completion; a returned frame owns
-private output storage, not producer memory. Send it over the trusted display
-transport with its output/generation/serial identity. Keep the last latched
-hit map until a valid presented acknowledgement arrives, or retire it on a
-mode change. The transport must discard or acknowledge each offered frame;
-on a lost connection it must drain host access before discarding it. Hit-test
-results still require the seat router to check live input grants.
+private output storage, not producer memory. Each output generation keeps at
+most two private backings: one may be latched for scanout while the other is
+copied or offered. A backing is reused only after the state that retained it
+drains: presentation discard, replacement by the next successful latch, or
+generation retirement. Queueing alone is never drain evidence. Send the
+frame over the trusted display transport with its output/generation/serial
+identity. Keep the last latched hit map until a valid presented
+acknowledgement arrives, or retire it on a mode change. The transport must
+discard or acknowledge each offered frame; on a lost connection it must
+drain host access before discarding it. Hit-test results still require the
+seat router to check live input grants.
 
 For a CPU-rendered preview or boot console, trusted host code can use
 `importSurface(_:client:context:compositor:epoch:surface:)` to retain a nonplanar BGRA8

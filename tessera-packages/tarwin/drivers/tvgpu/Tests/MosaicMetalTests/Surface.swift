@@ -32,6 +32,8 @@ final class SurfaceTests: XCTestCase {
         bytesPerRow: 256)
     }
     let driver = try XCTUnwrap(MetalSurfaceDevice(grant: grant, queue: q, target: target))
+    let sourceProof = try XCTUnwrap(
+      MosaicMetalSourceGrant(image: 73, client: 5, context: 44, epoch: 7, texture: source))
     var lane = MetalPresentationLane(grant)
     for (op, vector) in [(MetalSurfaceOp.clear(0xff80_4020), clearHex), (.blit(73), blitHex)] {
       let c = try XCTUnwrap(
@@ -40,7 +42,7 @@ final class SurfaceTests: XCTestCase {
           operation: op, canRead: { $0 == 73 }
         ) { b in
           XCTAssertEqual(hex(b), vector)
-          return driver.submit(bytes: b, by: 5) { $0 == 73 ? source : nil }
+          return driver.submit(bytes: b, by: 5) { $0 == 73 ? sourceProof : nil }
         })
       XCTAssertFalse(lane.reusable)
       XCTAssertFalse(lane.complete(MosaicReceipt(.released, command: c).bytes))
@@ -72,7 +74,7 @@ final class SurfaceTests: XCTestCase {
       let released = try XCTUnwrap(driver.release(by: 9, epoch: 7, serial: c.serial))
       XCTAssertTrue(lane.complete(released.bytes))
       XCTAssertTrue(lane.reusable)
-      XCTAssertEqual(driver.submit(bytes: c.bytes, by: 5) { _ in source }, .notSubmitted)
+      XCTAssertEqual(driver.submit(bytes: c.bytes, by: 5) { _ in sourceProof }, .notSubmitted)
     }
   }
 
