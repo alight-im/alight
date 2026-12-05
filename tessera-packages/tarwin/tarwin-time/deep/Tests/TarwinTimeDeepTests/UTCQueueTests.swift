@@ -455,6 +455,188 @@ final class DeepUTCQueueTests: XCTestCase {
     }
   }
 
+  /// A remote UTC arm publishes its Boot projection and returns the exact
+  /// owner-kick evidence from the same serialized center state.
+  func testUTCRemoteArmPublishesProjectedKickEvidence() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        XCTAssertNotNil(
+          lane.arm(on: .boot, deadline: 1_000, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 90))
+        var hardware = UTCFakeHardware()
+        XCTAssertEqual(
+          lane.replanComparator(clock: clock, hardware: &hardware),
+          .armed(counter: 1_000, changed: true, uncertain: false))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 40, domain: .boot))
+
+        let result = queue.armAndRemoteNeed(
+          into: &lane, key: source, deadlineUTC: 10_500, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 41)
+
+        XCTAssertNotNil(result.mutation)
+        XCTAssertEqual(
+          result.need,
+          DeepRemoteComparatorNeed(
+            action: .reprogramEarlier(counter: 500, programmed: 1_000), uncertain: false))
+        let now = try XCTUnwrap(clock.read(counter: 0))
+        XCTAssertEqual(
+          lane.nextDeadline(at: now),
+          DeepNextDeadline(
+            source: source, domain: .boot, windowEnd: 500, boot: 500, due: false))
+      }
+    }
+  }
+
+  /// Every remote UTC mutation shape carries the same serialized evidence;
+  /// refusal after key reuse mutates nothing and has no evidence.
+  func testUTCRemoteMutationFormsAndRefusalEvidence() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 41, domain: .boot))
+        let armed = queue.armAndRemoteNeed(
+          into: &lane, key: source, deadlineUTC: 11_000, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 42)
+        let timer = try XCTUnwrap(armed.mutation)
+        XCTAssertEqual(
+          armed.need,
+          DeepRemoteComparatorNeed(action: .program(counter: 1_000), uncertain: false))
+        var hardware = UTCFakeHardware()
+        XCTAssertEqual(
+          lane.replanComparator(clock: clock, hardware: &hardware),
+          .armed(counter: 1_000, changed: true, uncertain: false))
+
+        let rearmed = queue.rearmAndRemoteNeed(
+          into: &lane, key: source, timer, deadlineUTC: 10_700,
+          clock: clock, counter: 0, tolerance: .strict)
+        XCTAssertTrue(rearmed.mutation)
+        XCTAssertEqual(
+          rearmed.need,
+          DeepRemoteComparatorNeed(
+            action: .reprogramEarlier(counter: 700, programmed: 1_000), uncertain: false))
+        _ = lane.replanComparator(clock: clock, hardware: &hardware)
+
+        let periodic = queue.rearmPeriodicAndRemoteNeed(
+          into: &lane, key: source, timer, firstUTC: 10_900, period: 100,
+          clock: clock, counter: 0, tolerance: .strict)
+        XCTAssertTrue(periodic.mutation)
+        XCTAssertEqual(periodic.need?.action, DeepRemoteComparatorAction.none)
+
+        let marked = queue.setWakeSourceAndRemoteNeed(
+          into: &lane, key: source, timer, true, clock: clock, counter: 0)
+        XCTAssertTrue(marked.mutation)
+        XCTAssertEqual(marked.need?.action, DeepRemoteComparatorAction.none)
+
+        let periodicArm = queue.armPeriodicAndRemoteNeed(
+          into: &lane, key: source, firstUTC: 10_600, period: 200,
+          clock: clock, counter: 0, tolerance: .strict, cookie: 43)
+        XCTAssertNotNil(periodicArm.mutation)
+        XCTAssertEqual(
+          periodicArm.need,
+          DeepRemoteComparatorNeed(
+            action: .reprogramEarlier(counter: 600, programmed: 700), uncertain: false))
+        XCTAssertEqual(
+          lane.replanComparator(clock: clock, hardware: &hardware),
+          .armed(counter: 600, changed: true, uncertain: false))
+
+        let cancelled = queue.cancelAndRemoteNeed(
+          into: &lane, key: source, timer, clock: clock, counter: 0)
+        XCTAssertTrue(cancelled.mutation)
+        XCTAssertEqual(cancelled.need?.action, DeepRemoteComparatorAction.none)
+        let stale = queue.cancelAndRemoteNeed(
+          into: &lane, key: source, timer, clock: clock, counter: 0)
+        XCTAssertFalse(stale.mutation)
+        XCTAssertNil(stale.need)
+      }
+    }
+  }
+
+  /// Registration validation happens before a remote queue mutation. A
+  /// wrong-domain key leaves the UTC queue empty and produces no kick.
+  func testUTCRemoteMutationRejectsWrongRegistrationBeforeMutation() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let wrong = try XCTUnwrap(lane.registerDeadlineSource(token: 42, domain: .monotonic))
+        let result = queue.armAndRemoteNeed(
+          into: &lane, key: wrong, deadlineUTC: 10_500, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 44)
+        XCTAssertNil(result.mutation)
+        XCTAssertNil(result.need)
+        XCTAssertEqual(queue.count, 0)
+      }
+    }
+  }
+
+  /// A clock that cannot be sampled after a successful remote cancellation
+  /// is fail-closed owner evidence, never silent completion.
+  func testUTCRemoteCancellationPublishesUnreadableClockUncertainty() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        var clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 43, domain: .boot))
+        let timer = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_500, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 45))
+        XCTAssertNotNil(
+          queue.arm(deadlineUTC: 10_600, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 46))
+        XCTAssertTrue(clock.suspend(counter: 0))
+
+        let result = queue.cancelAndRemoteNeed(
+          into: &lane, key: source, timer, clock: clock, counter: 0)
+
+        XCTAssertTrue(result.mutation)
+        XCTAssertEqual(
+          result.need,
+          DeepRemoteComparatorNeed(action: .clockUnreadable, uncertain: true))
+      }
+    }
+  }
+
+  /// Remote mutation evidence remains a root-window projection plus a center
+  /// root and compare-word check at a full UTC queue; it never scans the
+  /// timer slots behind the already-coalesced root.
+  func testUTCRemoteMutationEvidenceBenchmark() throws {
+    try withQueue(capacity: 1_024) { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        var markedTimer: TimerKey?
+        for i in 0..<1_024 {
+          let key = try XCTUnwrap(
+            queue.arm(deadlineUTC: 20_000 + UInt64(i) * 17, clock: clock, counter: 0,
+              tolerance: .strict, cookie: UInt64(i + 1)))
+          if i == 0 { markedTimer = key }
+        }
+        let timer = try XCTUnwrap(markedTimer)
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 44, domain: .boot))
+        var marked = false
+        var failed = false
+        let expected = DeepRemoteComparatorAction.program(counter: 10_000)
+        withUnsafeMutablePointer(to: &queue) { queuePointer in
+          withUnsafeMutablePointer(to: &lane) { lanePointer in
+            measure {
+              for _ in 0..<512 {
+                marked.toggle()
+                let result = queuePointer.pointee.setWakeSourceAndRemoteNeed(
+                  into: &lanePointer.pointee, key: source, timer, marked,
+                  clock: clock, counter: 0)
+                if !result.mutation || result.need?.action != expected { failed = true }
+              }
+            }
+          }
+        }
+        XCTAssertFalse(failed)
+      }
+    }
+  }
+
   /// Projection is one root-window conversion. It is constant in the number
   /// of armed UTC timers because the indexed queue has already coalesced
   /// them; interrupt and idle paths never scan the timer objects.

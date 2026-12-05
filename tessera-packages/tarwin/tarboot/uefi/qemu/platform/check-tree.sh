@@ -6,9 +6,10 @@
 # with check-tree.py. Usage: sh check-tree.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../../../swiftq.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-swiftc -O -o "$work/check-tree" "$here/DeviceTree.swift" "$here/Main.swift" "$here/check-tree-main.swift"
+tarboot_swiftq swiftc -O -o "$work/check-tree" "$here/DeviceTree.swift" "$here/Main.swift" "$here/check-tree-main.swift"
 "$work/check-tree" "$work/machine.dtb"
 python3 "$here/check-tree.py" "$work/machine.dtb" > "$work/machine.nodes"
 

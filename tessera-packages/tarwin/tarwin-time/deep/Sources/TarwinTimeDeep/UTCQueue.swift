@@ -472,6 +472,150 @@ public struct DeepUTCTimerQueue: ~Copyable {
     return DeepTimerReplanResult(mutation: true, comparator: replanned.comparator)
   }
 
+  // MARK: Remote-mutation kick evidence
+  //
+  // A mutation made while serializing the lane from another CPU cannot use
+  // that CPU's interrupt mask as ownership of the lane, and must not write
+  // the lane owner's architectural comparator. It still needs the same
+  // atomic mutation/projection/evidence edge as a local mutation: dropping
+  // the serialization before sampling `deepRemoteComparatorNeed` can make
+  // the kick describe a center another mutation has already replaced. These
+  // forms validate the Boot registration before touching the queue, publish
+  // the exact post-mutation UTC projection and return the owner-kick
+  // evidence from that same serialized lane state. The caller must already
+  // serialize this queue together with the lane: the lane lock alone does
+  // not exclude a drain, rearm or migration of the separate UTC queue. The
+  // caller sends the owner's timer kick only when `need.requiresKick` is
+  // true.
+
+  @_semantics("tarwin.context.any")
+  private mutating func remoteMutationResult<Mutation>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    mutation: Mutation, accepted: Bool, clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Mutation> {
+    guard accepted else { return DeepTimerRemoteResult(mutation: mutation, need: nil) }
+    let published = lane.publishDeadlineSourceAndRemoteNeed(
+      key, publication: publication(clock: clock, counter: counter),
+      clock: clock, counter: counter)
+    return DeepTimerRemoteResult(mutation: mutation, need: published.need)
+  }
+
+  /// Arm a one-shot UTC timer from a CPU other than the lane owner and
+  /// produce exact post-mutation kick evidence. `need` is nil only when the
+  /// registration or arming is refused before queue state changes.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64,
+    wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .boot else {
+      return DeepTimerRemoteResult(mutation: nil, need: nil)
+    }
+    let armed = arm(
+      deadlineUTC: deadlineUTC, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    return remoteMutationResult(
+      into: &lane, key: key, mutation: armed, accepted: armed != nil,
+      clock: clock, counter: counter)
+  }
+
+  /// Arm a periodic UTC timer from a foreign CPU with its projection and
+  /// owner-kick evidence serialized with the mutation.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    firstUTC: UInt64, period: UInt64, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64,
+    wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .boot else {
+      return DeepTimerRemoteResult(mutation: nil, need: nil)
+    }
+    let armed = armPeriodic(
+      firstUTC: firstUTC, period: period, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    return remoteMutationResult(
+      into: &lane, key: key, mutation: armed, accepted: armed != nil,
+      clock: clock, counter: counter)
+  }
+
+  /// Rearm a one-shot UTC timer from a foreign CPU. A refused rearm leaves
+  /// the old timer and projection untouched and carries no evidence.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .boot else {
+      return DeepTimerRemoteResult(mutation: false, need: nil)
+    }
+    let changed = rearm(
+      timer, deadlineUTC: deadlineUTC, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    return remoteMutationResult(
+      into: &lane, key: key, mutation: changed, accepted: changed,
+      clock: clock, counter: counter)
+  }
+
+  /// Replace a live UTC arming with a periodic phase from a foreign CPU and
+  /// keep the projected center root and comparator belief inside the same
+  /// serialized mutation.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, firstUTC: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, tolerance: TimerTolerance,
+    slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .boot else {
+      return DeepTimerRemoteResult(mutation: false, need: nil)
+    }
+    let changed = rearmPeriodic(
+      timer, firstUTC: firstUTC, period: period, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    return remoteMutationResult(
+      into: &lane, key: key, mutation: changed, accepted: changed,
+      clock: clock, counter: counter)
+  }
+
+  /// Cancel a UTC timer from a foreign CPU and produce exact post-cancel
+  /// evidence. Removing a timer ordinarily does not kick when the owner's
+  /// existing program is already earlier; that spare wake replans then.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .boot else {
+      return DeepTimerRemoteResult(mutation: false, need: nil)
+    }
+    let changed = cancel(timer)
+    return remoteMutationResult(
+      into: &lane, key: key, mutation: changed, accepted: changed,
+      clock: clock, counter: counter)
+  }
+
+  /// Change a UTC timer's wake-source mark from a foreign CPU. The mark is
+  /// sleep policy rather than an awake comparator window, but the composite
+  /// still republishes and samples evidence atomically so clock conversion
+  /// uncertainty or an unprogrammed owner is never hidden.
+  @_semantics("tarwin.context.any")
+  public mutating func setWakeSourceAndRemoteNeed(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .boot else {
+      return DeepTimerRemoteResult(mutation: false, need: nil)
+    }
+    let changed = setWakeSource(timer, marked)
+    return remoteMutationResult(
+      into: &lane, key: key, mutation: changed, accepted: changed,
+      clock: clock, counter: counter)
+  }
+
   // MARK: Interrupt-safe forms
   //
   // The queue, its lane registration and the lane's comparator are one

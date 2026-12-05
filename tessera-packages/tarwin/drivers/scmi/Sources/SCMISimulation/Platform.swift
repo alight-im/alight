@@ -101,6 +101,47 @@ public struct SimulatedSCMIPinFunction: Equatable, Sendable {
   }
 }
 
+public struct SimulatedSCMIPerformanceLevel: Equatable, Sendable {
+  /// The performance level's own value.
+  public var level: UInt32
+  public var powerCost: UInt32
+  public var transitionLatencyMicroseconds: UInt32
+  /// What version 4 reports the pace as, and the table position the
+  /// indexed wire carries it by.
+  public var indicativeFrequencyKilohertz: UInt32 = 0
+  public var index: UInt32 = 0
+  public init(level: UInt32, powerCost: UInt32, transitionLatencyMicroseconds: UInt32) {
+    self.level = level
+    self.powerCost = powerCost
+    self.transitionLatencyMicroseconds = transitionLatencyMicroseconds
+  }
+}
+
+public struct SimulatedSCMIPerformanceDomain: Equatable, Sendable {
+  public var name: String
+  public var levels: [SimulatedSCMIPerformanceLevel]
+  public var canSetLevel = true
+  public var canSetLimits = true
+  /// Whether the domain crosses the wire by table position; honored only
+  /// when the platform's performance protocol is version 4.
+  public var indexing = false
+  public var rateLimitMicroseconds: UInt32 = 0
+  public var sustainedFrequencyKilohertz: UInt32 = 0
+  public var sustainedPerformanceLevel: UInt32 = 0
+  /// The pace the domain runs at, as the platform knows it: the level
+  /// itself, never the wire position.
+  public var currentLevel: UInt32
+  /// The limits in force, as levels; zero is no limit on that side.
+  public var upperLimit: UInt32 = 0
+  public var lowerLimit: UInt32 = 0
+  public var history: [String] = []
+  public init(name: String, levels: [SimulatedSCMIPerformanceLevel], currentLevel: UInt32) {
+    self.name = name
+    self.levels = levels
+    self.currentLevel = currentLevel
+  }
+}
+
 public struct SimulatedSCMIConfiguration: Sendable {
   public var areaBytes: UInt64 = 128
   public var vendor = "Tessera"
@@ -112,6 +153,12 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var resetVersion: UInt32 = 0x3_0001
   public var powerVersion: UInt32 = 0x3_0001
   public var pinControlVersion: UInt32 = 0x1_0000
+  public var performanceVersion: UInt32 = 0x3_0000
+  /// The scale the protocol attributes report the domains' power costs
+  /// in; both clear is the platform's own unitless scale.
+  public var powerScaleMilliwatts = true
+  public var powerScaleMicrowatts = false
+  public var performanceDomains: [SimulatedSCMIPerformanceDomain] = []
   public var clocks: [SimulatedSCMIClock] = []
   public var regulators: [SimulatedSCMIRegulator] = []
   public var resets: [SimulatedSCMIReset] = []
@@ -216,6 +263,9 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public var pinFunctions: [SimulatedSCMIPinFunction] {
     state.withLock { $0.configuration.pinFunctions }
   }
+  public var performanceDomains: [SimulatedSCMIPerformanceDomain] {
+    state.withLock { $0.configuration.performanceDomains }
+  }
 
   /// The platform is gone: the area and the doorbell fail.
   public func remove() { state.withLock { $0.removed = true } }
@@ -297,7 +347,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         let isList =
           (message == 0x4
             && (id == SCMIProtocolID.clock || id == SCMIProtocolID.voltage
-              || id == SCMIProtocolID.pinControl))
+              || id == SCMIProtocolID.pinControl || id == SCMIProtocolID.performance))
           || (message == 0x5 && id == SCMIProtocolID.pinControl)
         if state.faults[0] != .endlessList || isList {
           fault = state.faults.removeFirst()
@@ -382,6 +432,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     if !configuration.resets.isEmpty { protocols.append(SCMIProtocolID.reset) }
     if !configuration.regulators.isEmpty { protocols.append(SCMIProtocolID.voltage) }
     if !configuration.pins.isEmpty { protocols.append(SCMIProtocolID.pinControl) }
+    if !configuration.performanceDomains.isEmpty { protocols.append(SCMIProtocolID.performance) }
     return protocols
   }
 
@@ -835,6 +886,114 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       configuration.domains[index].state = parameters[2]
       configuration.domains[index].history.append(parameters[2] == 0 ? "on" : "off")
       return [0]
+
+    case (SCMIProtocolID.performance, 0x0):
+      return expects(0) ? [0, configuration.performanceVersion] : [status(-10)]
+    case (SCMIProtocolID.performance, 0x1):
+      guard expects(0) else { return [status(-10)] }
+      let major = configuration.performanceVersion >> 16
+      var flags = UInt32(configuration.performanceDomains.count)
+      if configuration.powerScaleMilliwatts { flags |= 1 << 16 }
+      if configuration.powerScaleMicrowatts, major >= 3 { flags |= 2 << 16 }
+      // No statistics region: address and size zero.
+      return [0, flags, 0, 0, 0]
+    case (SCMIProtocolID.performance, 0x3), (SCMIProtocolID.performance, 0xc):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let domain = configuration.performanceDomains[Int(parameters[0])]
+      let major = configuration.performanceVersion >> 16
+      if message == 0xc {
+        guard major >= 3 else { return [status(-1)] }
+        return [0, 0] + words(domain.name, count: 16)
+      }
+      var flags: UInt32 = 0
+      if domain.canSetLimits { flags |= 1 << 31 }
+      if domain.canSetLevel { flags |= 1 << 30 }
+      if domain.name.utf8.count > 15, major >= 3 { flags |= 1 << 26 }
+      let indexing = domain.indexing && major >= 4
+      if indexing { flags |= 1 << 25 }
+      return [0, flags, domain.rateLimitMicroseconds & 0x000f_ffff,
+        domain.sustainedFrequencyKilohertz, domain.sustainedPerformanceLevel]
+        + shortName(domain.name)
+    case (SCMIProtocolID.performance, 0x4):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let domain = configuration.performanceDomains[Int(parameters[0])]
+      let major = configuration.performanceVersion >> 16
+      let entries: [[UInt32]] = domain.levels.map { level in
+        var entry: [UInt32] = [
+          level.level, level.powerCost, level.transitionLatencyMicroseconds & 0xffff,
+        ]
+        if major >= 4 {
+          entry.append(level.indicativeFrequencyKilohertz)
+          entry.append(level.index)
+        }
+        return entry
+      }
+      return piece(
+        room: room, perAnswer: perAnswer, entries, isRange: false,
+        skip: Int(parameters[1]), endless: endless)
+    case (SCMIProtocolID.performance, 0x5):
+      guard expects(3) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.performanceDomains[index]
+      guard domain.canSetLimits else { return [status(-1)] }
+      let major = configuration.performanceVersion >> 16
+      let indexing = domain.indexing && major >= 4
+      func wireToLevel(_ wire: UInt32) -> UInt32? {
+        if wire == 0 { return 0 }
+        if indexing {
+          return domain.levels.first { $0.index == wire }?.level
+        }
+        return domain.levels.contains { $0.level == wire } ? wire : nil
+      }
+      guard let upper = wireToLevel(parameters[1]), let lower = wireToLevel(parameters[2])
+      else { return [status(-2)] }
+      guard upper == 0 || lower == 0 || upper >= lower else { return [status(-2)] }
+      configuration.performanceDomains[index].upperLimit = upper
+      configuration.performanceDomains[index].lowerLimit = lower
+      configuration.performanceDomains[index].history.append("limits \(lower)...\(upper)")
+      return [0]
+    case (SCMIProtocolID.performance, 0x6):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let domain = configuration.performanceDomains[Int(parameters[0])]
+      let major = configuration.performanceVersion >> 16
+      let indexing = domain.indexing && major >= 4
+      func levelToWire(_ level: UInt32) -> UInt32 {
+        guard level != 0, indexing else { return level }
+        return domain.levels.first { $0.level == level }?.index ?? level
+      }
+      return [0, levelToWire(domain.upperLimit), levelToWire(domain.lowerLimit)]
+    case (SCMIProtocolID.performance, 0x7):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.performanceDomains[index]
+      guard domain.canSetLevel else { return [status(-1)] }
+      let major = configuration.performanceVersion >> 16
+      let indexing = domain.indexing && major >= 4
+      let wire = parameters[1]
+      let level =
+        indexing ? domain.levels.first { $0.index == wire }?.level : wire
+      guard let chosen = level, domain.levels.contains(where: { $0.level == chosen }) else {
+        return [status(-2)]
+      }
+      configuration.performanceDomains[index].currentLevel = chosen
+      configuration.performanceDomains[index].history.append("level \(chosen)")
+      return [0]
+    case (SCMIProtocolID.performance, 0x8):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let domain = configuration.performanceDomains[Int(parameters[0])]
+      let major = configuration.performanceVersion >> 16
+      let indexing = domain.indexing && major >= 4
+      var wire = domain.currentLevel
+      if indexing {
+        wire = domain.levels.first { $0.level == domain.currentLevel }?.index ?? wire
+      }
+      return [0, wire]
     default:
       return [status(-1)]
     }

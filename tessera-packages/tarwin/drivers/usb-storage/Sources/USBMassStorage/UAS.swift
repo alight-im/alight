@@ -228,13 +228,13 @@ public final class XHCIUASTransport: SCSICommandTransport {
   private func big16(_ value: UInt16) -> [UInt8] {
     [UInt8(value >> 8), UInt8(value & 0xff)]
   }
-  private var lunBytes: [UInt8] {
+  private func lunBytes(_ lun: UInt8) -> [UInt8] {
     [0, lun, 0, 0, 0, 0, 0, 0]
   }
-  private func commandBytes(_ cdb: [UInt8], tag: UInt16) -> [UInt8] {
+  private func commandBytes(_ cdb: [UInt8], tag: UInt16, lun: UInt8) -> [UInt8] {
     // A command IU's CDB field is sixteen bytes here; every command USBDisk
     // issues is at most sixteen bytes, so the extension length is zero.
-    [1, 0] + big16(tag) + [0, 0, 0, 0] + lunBytes + cdb
+    [1, 0] + big16(tag) + [0, 0, 0, 0] + lunBytes(lun) + cdb
       + [UInt8](repeating: 0, count: 16 - cdb.count)
   }
   private func takeTag() -> UInt16 {
@@ -378,6 +378,13 @@ public final class XHCIUASTransport: SCSICommandTransport {
   }
 
   func run(_ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8] {
+    try run(lun: lun, cdb, transfer)
+  }
+
+  /// Run one serialized command addressed to `lun`. Logical-unit channels
+  /// share this transport's endpoint state, tags and recovery; the synchronous
+  /// boot composition serializes their callers just as it does for LUN zero.
+  func run(lun: UInt8, _ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8] {
     guard !stopped else { throw StorageError.detached }
     let expectedBytes: Int
     switch transfer {
@@ -410,7 +417,9 @@ public final class XHCIUASTransport: SCSICommandTransport {
           break
         }
       }
-      try submit(interface.command, .output(commandBytes(cdb, tag: tag)), tag: tag, kind: Self.commandWire)
+      try submit(
+        interface.command, .output(commandBytes(cdb, tag: tag, lun: lun)), tag: tag,
+        kind: Self.commandWire)
       var waited: UInt64 = 0
       while true {
         switch controller.service() {
@@ -436,7 +445,7 @@ public final class XHCIUASTransport: SCSICommandTransport {
     } catch StorageError.shortTransfer {
       throw StorageError.shortTransfer
     } catch {
-      guard recoverAfterFailure() else { throw StorageError.detached }
+      guard recoverAfterFailure(lun: lun) else { throw StorageError.detached }
       throw error
     }
   }
@@ -444,7 +453,7 @@ public final class XHCIUASTransport: SCSICommandTransport {
   /// Ends every wire phase that might still name the failed command, then asks
   /// the target for a logical-unit reset. A write whose outcome is unknown is
   /// never sent again; recovery exists only to make later commands well defined.
-  private func recoverAfterFailure() -> Bool {
+  private func recoverAfterFailure(lun: UInt8) -> Bool {
     for endpoint in [interface.status, interface.input, interface.output, interface.command] {
       cancel(endpoint)
     }
@@ -459,7 +468,7 @@ public final class XHCIUASTransport: SCSICommandTransport {
         }
       }
       haltedEndpoints.removeAll()
-      try logicalUnitReset()
+      try logicalUnitReset(lun: lun)
       return true
     } catch {
       stopped = true
@@ -467,10 +476,10 @@ public final class XHCIUASTransport: SCSICommandTransport {
     }
   }
 
-  private func logicalUnitReset() throws {
+  private func logicalUnitReset(lun: UInt8) throws {
     beginOperation()
     let tag = takeTag()
-    let task = [5, 0] + big16(tag) + [0x08, 0, 0, 0] + lunBytes
+    let task = [5, 0] + big16(tag) + [0x08, 0, 0, 0] + lunBytes(lun)
     try submitStatus(tag)
     try submit(interface.command, .output(task), tag: tag, kind: Self.commandWire)
     var response: UInt8?
@@ -497,5 +506,33 @@ public final class XHCIUASTransport: SCSICommandTransport {
     }
     // A logical-unit reset has completed only when the target says it succeeded.
     guard response == 8 else { throw StorageError.transport }
+  }
+
+  /// A logical-unit view of this transport. All such views share the xHCI
+  /// endpoint state, stream inventory, tags and recovery of the one boot
+  /// transport; the channel supplies only the unit number every command and
+  /// logical-unit reset carries.
+  func logicalUnit(_ lun: UInt8) -> XHCIUASLogicalUnit {
+    XHCIUASLogicalUnit(transport: self, lun: lun)
+  }
+}
+
+/// One logical unit addressed over a shared in-process UAS boot transport.
+/// The channel owns no wire state of its own: the synchronous transport below
+/// remains the single serialized SCSI command contract for the interface.
+final class XHCIUASLogicalUnit: SCSICommandTransport {
+  private let transport: XHCIUASTransport
+  let lun: UInt8
+
+  init(transport: XHCIUASTransport, lun: UInt8) {
+    self.transport = transport
+    self.lun = lun
+  }
+
+  var transferLimit: Int { transport.transferLimit }
+  var automaticSense: [UInt8]? { transport.automaticSense }
+
+  func run(_ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8] {
+    try transport.run(lun: lun, cdb, transfer)
   }
 }

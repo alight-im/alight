@@ -14,7 +14,10 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   on that controller. The manager is the only client.
   `PinControl` (`PinController`) is here too: pin states selected,
   replaced and released, and pins configured. This driver provides it when
-  the platform has SCMI's pin-control protocol.
+  the platform has SCMI's pin-control protocol. `Performance`
+  (`PerformanceController`) is the pace of the platform's performance
+  domains: the levels each can run at with what they cost, the level it
+  runs at and the limits it is kept inside.
 - `SCMIChannel` is one channel to the platform over the shared memory
   transport: a command is written into the area, the area is handed over,
   the doorbell is rung, and the answer is read when the platform hands the
@@ -26,8 +29,9 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   back, so a late answer is never taken for another command's and a
   command is never written over one the platform still holds.
 - `SCMIPlatform` is the protocols: base (what the platform is and which
-  protocols it has), clock, voltage domain, reset domain, power domain and
-  pin control, in the versions of SCMI 1.0 to 3.2. Operations are small,
+  protocols it has), clock, voltage domain, reset domain, power domain,
+  pin control and performance, in the versions of SCMI 1.0 to 4.0.
+  Operations are small,
   bounded command sequences rather than scans of every resource. What a
   resource is (its name, long names included, its rates, levels or pin
   associations, which may come in several answers) is asked when first
@@ -41,12 +45,20 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   made of groups, so replacing a state can carry a pin across the boundary
   between one state that names a group and another that names the pin
   directly without dropping it.
+  Performance levels cross the channel as the level itself, or (from
+  protocol version 4, on a domain the platform marks) as the level's
+  position in its own table; the family never sees the positions, both
+  directions of translation are indexed when the table is read, and zero
+  on the limits wire is no limit on that side, never a level. A level
+  the domain's table does not hold is refused before the platform is
+  asked; a repeated table entry is a benign firmware quirk only while
+  both copies agree.
   Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
 - `SCMIDriver` is the DeviceKit `Driver`: it matches `arm,scmi` and
   `arm,scmi-smc`, asks the platform what it is, registers a family for
-  each of the five protocols the platform has, refuses commands while
+  each of the six protocols the platform has, refuses commands while
   suspended (the platform keeps what it was asked) and ends the families
   on stop and removal. `SCMIEnvironment` is what it needs from the
   driver's process: the area, the doorbell (`SCMIDoorbell`: a mailbox, or
@@ -66,7 +78,7 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
 
 ## Evidence
 
-`tests/SCMITests` runs the driver on the model: `FamilyTests` the five
+`tests/SCMITests` runs the driver on the model: `FamilyTests` the six
 families, with a seeded run of every operation checked against what the
 test keeps; `DescriptionTests` the flattened-device-tree pin states;
 `DriverTests` the lifecycle and the channel against a platform that
@@ -84,9 +96,11 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 - Delayed responses and notifications, which need the platform's own
   channel to the agent: commands are the synchronous ones, and a power
   domain the platform only changes after answering is `unsupported`.
-- The other protocols (performance, sensors, system power and powercap),
-  other transports (virtio, OP-TEE, ACPI PCC), per-protocol channels, and a
-  clock's parents and duty cycle.
+- The other protocols (sensors, system power and powercap), other
+  transports (virtio, OP-TEE, ACPI PCC), per-protocol channels, and a
+  clock's parents and duty cycle. The performance protocol's fastchannels,
+  its statistics region and its change notifications: levels and limits
+  cross the channel as commands.
 - A conformer of `SCMIEnvironment`, and the manager code that maps a
   device's `clocks`, `resets`, `power-domains`, `pinctrl-N` and supply
   properties onto these families: the driver runtime does not exist yet.

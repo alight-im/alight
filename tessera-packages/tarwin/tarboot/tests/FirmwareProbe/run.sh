@@ -3,6 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
+. "$here/../../swiftq.sh"
 bin=$(dirname "${EMBEDDED_SWIFTC:?set EMBEDDED_SWIFTC to the swift.org toolchain swiftc}")
 fw=${QEMU_FIRMWARE:?set QEMU_FIRMWARE to the QEMU firmware data directory}
 out=$(mktemp -d)
@@ -13,9 +14,9 @@ else
 fi
 composition="$root/../tessera/build/tarwin"
 if [[ ${TARBOOT_ENTER_W1_INTAKE:-0} != 1 ]]; then
-    swiftc "$composition/Tests/TarbootPreflightTests/Fixture.swift" "$here/HostSHA256.swift" "$here/WriteFixture.swift" -o "$out/write-fixture"
+    tarboot_swiftq swiftc "$composition/Tests/TarbootPreflightTests/Fixture.swift" "$here/HostSHA256.swift" "$here/WriteFixture.swift" -o "$out/write-fixture"
 fi
-swiftc "$here/HostSHA256.swift" "$here/RunFirmware.swift" -o "$out/run-firmware"
+tarboot_swiftq swiftc "$here/HostSHA256.swift" "$here/RunFirmware.swift" -o "$out/run-firmware"
 for isa in "${@:-all}"; do
     if [[ $isa == all ]]; then targets=(aarch64 x86_64 riscv64); else targets=("$isa"); fi
     for arch in "${targets[@]}"; do
@@ -34,10 +35,10 @@ for isa in "${@:-all}"; do
         extra=()
         pe_flags=()
         if [[ $arch == aarch64 ]]; then
-            "$bin/clang" -target aarch64-unknown-windows-msvc -c "$here/ChkstkAArch64.S" -o "$d/chkstk.obj"
+            tarboot_swiftq "$bin/clang" -target aarch64-unknown-windows-msvc -c "$here/ChkstkAArch64.S" -o "$d/chkstk.obj"
             extra+=("$d/chkstk.obj")
         elif [[ $arch == x86_64 ]]; then
-            "$bin/clang" -target x86_64-unknown-windows-msvc -c "$here/ChkstkX64.S" -o "$d/chkstk.obj"
+            tarboot_swiftq "$bin/clang" -target x86_64-unknown-windows-msvc -c "$here/ChkstkX64.S" -o "$d/chkstk.obj"
             extra+=("$d/chkstk.obj")
         fi
         if [[ ${TARBOOT_TEST_CPU:-0} != 0 ]]; then
@@ -46,16 +47,16 @@ for isa in "${@:-all}"; do
                 [[ $arch == aarch64 ]] || exit 2
                 flags+=(-D TARBOOT_TEST_CPU_REFUSAL)
             fi
-            swift "$composition-stage0/ProcessorVariants.swift" "$arch" > "$d/processor.ll"
+            tarboot_swiftq swift "$composition-stage0/ProcessorVariants.swift" "$arch" > "$d/processor.ll"
             if [[ $arch == riscv64 ]]; then machine="$triple"; else machine="$arch-unknown-windows-msvc"; fi
-            "$bin/clang" -target "$machine" -O2 -Wno-override-module -c "$d/processor.ll" -o "$d/processor.o"
+            tarboot_swiftq "$bin/clang" -target "$machine" -O2 -Wno-override-module -c "$d/processor.ll" -o "$d/processor.o"
             extra+=("$d/processor.o")
         fi
         if [[ ${TARBOOT_TEST_TSC_REFUSAL:-0} == 1 ]]; then
             [[ $arch == x86_64 && ${TARBOOT_TEST_CPU:-0} == 1 ]] || exit 2
             flags+=(-D TARBOOT_TEST_TSC_REFUSAL)
-            swift "$root/tarwin-time/tools/X64Timer.swift" > "$d/tsc.ll"
-            "$bin/clang" -target x86_64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/tsc.ll" -o "$d/tsc.obj"
+            tarboot_swiftq swift "$root/tarwin-time/tools/X64Timer.swift" > "$d/tsc.ll"
+            tarboot_swiftq "$bin/clang" -target x86_64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/tsc.ll" -o "$d/tsc.obj"
             extra+=("$d/tsc.obj")
         fi
         if [[ -n ${TARBOOT_TEST_STAGE0_ARCHIVE:-} ]]; then
@@ -67,8 +68,8 @@ for isa in "${@:-all}"; do
             [[ $arch == riscv64 && ${TARBOOT_TEST_SMP_TABLES:-0} == 1 ]] || exit 2
             flags+=(-D TARBOOT_TEST_BOOT_HART -enable-experimental-feature Extern)
             modules+=("$root/tarwin-arch-rv64/Sources/TarwinArchRv64")
-            swift "$root/tarwin-arch-rv64/tools/HSM.swift" > "$d/hsm.S"
-            "$bin/clang" -target "$triple" -mno-relax -c "$d/hsm.S" -o "$d/hsm.o"
+            tarboot_swiftq swift "$root/tarwin-arch-rv64/tools/HSM.swift" > "$d/hsm.S"
+            tarboot_swiftq "$bin/clang" -target "$triple" -mno-relax -c "$d/hsm.S" -o "$d/hsm.o"
             extra+=("$d/hsm.o")
         fi
         entry_source=("$here/CompressedPages.swift")
@@ -79,12 +80,12 @@ for isa in "${@:-all}"; do
             export TARBOOT_FIXED_BINARY
             TARBOOT_FIXED_BINARY=$(command -v qemu-system-aarch64)
             [[ $TARBOOT_FIXED_BINARY == /* ]] || exit 2
-            swift "$here/NoMigrationCheck.swift" "$TARBOOT_FIXED_BINARY" "$d"
+            tarboot_swiftq swift "$here/NoMigrationCheck.swift" "$TARBOOT_FIXED_BINARY" "$d"
             flags+=(-D TARBOOT_TEST_FIXED_GENID -enable-experimental-feature Extern)
             entry_source+=("$here/FixedProbe.swift")
             if [[ ${TARBOOT_TEST_FIXED_RNG:-0} == 0 ]]; then
-                swift "$composition-stage0/ArmFIFOAccess.swift" > "$d/fixed.ll"
-                "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/fixed.ll" -o "$d/fixed.obj"
+                tarboot_swiftq swift "$composition-stage0/ArmFIFOAccess.swift" > "$d/fixed.ll"
+                tarboot_swiftq "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/fixed.ll" -o "$d/fixed.obj"
                 extra+=("$d/fixed.obj")
             fi
         fi
@@ -98,8 +99,8 @@ for isa in "${@:-all}"; do
             [[ $arch == x86_64 && ${TARBOOT_TEST_MCA:-0} == 0 ]] || exit 2
             flags+=(-D TARBOOT_TEST_Q35_GENID -enable-experimental-feature Extern)
             entry_source+=("$here/Q35Generation.swift")
-            swift "$here/Q35Access.swift" > "$d/q35.ll"
-            "$bin/clang" -target x86_64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/q35.ll" -o "$d/q35.obj"
+            tarboot_swiftq swift "$here/Q35Access.swift" > "$d/q35.ll"
+            tarboot_swiftq "$bin/clang" -target x86_64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/q35.ll" -o "$d/q35.obj"
             extra+=("$d/q35.obj")
         fi
         if [[ ${TARBOOT_TEST_MCA:-0} != 0 ]]; then
@@ -107,8 +108,8 @@ for isa in "${@:-all}"; do
             flags+=(-D TARBOOT_TEST_MCA -enable-experimental-feature Extern)
             if [[ $TARBOOT_TEST_MCA == wide ]]; then flags+=(-D TARBOOT_TEST_MCA_WIDE); fi
             entry_source+=("$here/MCAPages.swift")
-            swift "$here/MCAInstructions.swift" > "$d/mca.ll"
-            "$bin/clang" -target x86_64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/mca.ll" -o "$d/mca.obj"
+            tarboot_swiftq swift "$here/MCAInstructions.swift" > "$d/mca.ll"
+            tarboot_swiftq "$bin/clang" -target x86_64-unknown-windows-msvc -Wno-override-module -O2 -c "$d/mca.ll" -o "$d/mca.obj"
             extra+=("$d/mca.obj")
         fi
         if [[ ${TARBOOT_TEST_RO_GENID:-0} == 1 ]]; then
@@ -119,8 +120,8 @@ for isa in "${@:-all}"; do
             [[ $arch == aarch64 && ${TARBOOT_TEST_TPM:-0} == 1 && ${TARBOOT_TEST_SMP_TABLES:-0} == 0 && -z ${TARBOOT_TEST_SIGNATURE:-} ]] || exit 2
             flags+=(-D TARBOOT_TEST_FIFO -enable-experimental-feature Extern)
             entry_source+=("$here/FIFOProbe.swift")
-            swift "$composition-stage0/ArmFIFOAccess.swift" > "$d/fifo.ll"
-            "$bin/clang" -target aarch64-unknown-windows-msvc -O2 -Wno-override-module -c "$d/fifo.ll" -o "$d/fifo.obj"
+            tarboot_swiftq swift "$composition-stage0/ArmFIFOAccess.swift" > "$d/fifo.ll"
+            tarboot_swiftq "$bin/clang" -target aarch64-unknown-windows-msvc -O2 -Wno-override-module -c "$d/fifo.ll" -o "$d/fifo.obj"
             extra+=("$d/fifo.obj")
         fi
         if [[ ${TARBOOT_TEST_GENERATION:-0} == 1 ]]; then
@@ -155,7 +156,7 @@ for isa in "${@:-all}"; do
             flags+=(-D TARBOOT_TEST_COLD_FENCE)
             if [[ ${TARBOOT_TEST_HIGH_PCI:-0} != 0 ]]; then flags+=(-D TARBOOT_TEST_HIGH_PCI); fi
             device="$root/tarwin-device/Sources/TarwinDevice"
-            "$bin/swiftc" "${flags[@]}" -module-name TarwinDevice -emit-module -emit-module-path "$d/TarwinDevice.swiftmodule" \
+            tarboot_swiftq "$bin/swiftc" "${flags[@]}" -module-name TarwinDevice -emit-module -emit-module-path "$d/TarwinDevice.swiftmodule" \
                 "$device"/{Range,ColdVirtPCI,VirtBootFence}.swift
             entry_source+=("$composition/Sources/TarwinW1Bootstrap/ColdReverification.swift" "$composition/Sources/TarwinW1Bootstrap/ColdBus.swift" "$here/FenceRegisters.swift")
         fi
@@ -187,35 +188,35 @@ for isa in "${@:-all}"; do
                 flags+=(-D TARBOOT_TEST_W1_CHANGED_ENVELOPE)
             fi
             entry_source+=("$composition-stage0/QEMUEntry.swift" "$composition-stage0/Kernel/W1Authority.swift" "$here/W1IntakeTransfer.swift")
-            swift "$composition-stage0/W1PublicInstallation.swift" "${TARBOOT_W1_INSTALL:?}" \
+            tarboot_swiftq swift "$composition-stage0/W1PublicInstallation.swift" "${TARBOOT_W1_INSTALL:?}" \
                 "${TARBOOT_W1_BOOT_SHA256:?}" "${TARBOOT_W1_SYSTEM_SHA256:?}" > "$d/install.ll"
-            swift "$composition-stage0/ArmHandoffVariants.swift" > "$d/transfer.ll"
+            tarboot_swiftq swift "$composition-stage0/ArmHandoffVariants.swift" > "$d/transfer.ll"
             for part in install transfer; do
-                "$bin/clang" -target aarch64-unknown-windows-msvc -O2 -Wno-override-module -c "$d/$part.ll" -o "$d/$part.obj"
+                tarboot_swiftq "$bin/clang" -target aarch64-unknown-windows-msvc -O2 -Wno-override-module -c "$d/$part.ll" -o "$d/$part.obj"
                 extra+=("$d/$part.obj")
             done
         fi
         if [[ ${TARBOOT_TEST_PSCI:-0} == 1 ]]; then
             [[ $arch == aarch64 && ${TARBOOT_TEST_CPU:-0} == 1 && ${TARBOOT_TEST_SMP_TABLES:-0} == 1 ]] || exit 2
             flags+=(-D TARBOOT_TEST_PSCI)
-            swift "$composition-stage0/ArmAffinityProbe.swift" > "$d/affinity.ll"
-            "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -c "$d/affinity.ll" -o "$d/affinity.obj"
+            tarboot_swiftq swift "$composition-stage0/ArmAffinityProbe.swift" > "$d/affinity.ll"
+            tarboot_swiftq "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -c "$d/affinity.ll" -o "$d/affinity.obj"
             extra+=("$d/affinity.obj")
         fi
         if [[ ${TARBOOT_TEST_TRANSLATION:-0} == 1 ]]; then
             [[ $arch == aarch64 && ${TARBOOT_TEST_CPU:-0} == 1 && ${TARBOOT_TEST_SMP_TABLES:-0} == 0 && -z ${TARBOOT_TEST_SIGNATURE:-} ]] || exit 2
             flags+=(-D TARBOOT_TEST_TRANSLATION)
             entry_source+=("$here/TranslationProbe.swift")
-            swift "$composition-stage0/ArmTranslationProbe.swift" > "$d/translation.ll"
-            "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -c "$d/translation.ll" -o "$d/translation.obj"
+            tarboot_swiftq swift "$composition-stage0/ArmTranslationProbe.swift" > "$d/translation.ll"
+            tarboot_swiftq "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -c "$d/translation.ll" -o "$d/translation.obj"
             extra+=("$d/translation.obj")
         fi
         if [[ ${TARBOOT_ENTER_W0:-0} == 1 ]]; then
             [[ $arch == aarch64 && -n ${TARBOOT_TEST_SIGNATURE:-} && ${TARBOOT_TEST_RNG:-0} == 1 && ${TARBOOT_TEST_DISPLAY:-0} == 1 && ${TARBOOT_TEST_SMP_TABLES:-0} == 0 && ${TARBOOT_BAD_SIGNATURE:-0} == 0 ]] || exit 2
             flags+=(-D TARBOOT_ENTER_W0)
             entry_source+=("$composition-stage0/QEMUEntry.swift")
-            swift "$composition-stage0/ArmHandoffVariants.swift" > "$d/entry.ll"
-            "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -c "$d/entry.ll" -o "$d/entry.obj"
+            tarboot_swiftq swift "$composition-stage0/ArmHandoffVariants.swift" > "$d/entry.ll"
+            tarboot_swiftq "$bin/clang" -target aarch64-unknown-windows-msvc -Wno-override-module -c "$d/entry.ll" -o "$d/entry.obj"
             extra+=("$d/entry.obj")
         fi
         if [[ -n ${TARBOOT_TEST_SIGNATURE:-} ]]; then
@@ -235,11 +236,11 @@ static unsigned char verifier_heap[1048576] __attribute__((aligned(64)));
 uintptr_t tarboot_verifier_heap_base(void) { return (uintptr_t)verifier_heap; }
 uintptr_t tarboot_verifier_heap_size(void) { return (uintptr_t)sizeof verifier_heap; }
 EOF
-            "$bin/clang" -target "$arch-unknown-windows-msvc" -Wno-override-module -O2 -c "$d/verifier-heap.c" -o "$d/verifier-heap.obj"
+            tarboot_swiftq "$bin/clang" -target "$arch-unknown-windows-msvc" -Wno-override-module -O2 -c "$d/verifier-heap.c" -o "$d/verifier-heap.obj"
             extra+=("$d/verifier-heap.obj")
             if [[ ${TARBOOT_BAD_SIGNATURE:-0} == 1 ]]; then
                 flags+=(-D TARBOOT_BAD_SIGNATURE)
-                swift -e 'import Foundation; let u=URL(fileURLWithPath:CommandLine.arguments[1]); var b=try Data(contentsOf:u); guard !b.isEmpty else { exit(2) }; b[b.count-1] ^= 1; try b.write(to:u)' "$d/esp/BOOT.SIG"
+                tarboot_swiftq swift -e 'import Foundation; let u=URL(fileURLWithPath:CommandLine.arguments[1]); var b=try Data(contentsOf:u); guard !b.isEmpty else { exit(2) }; b[b.count-1] ^= 1; try b.write(to:u)' "$d/esp/BOOT.SIG"
             fi
         fi
         if [[ ${TARBOOT_TEST_TPM:-0} == 1 ]]; then flags+=(-D TARBOOT_TEST_TPM); fi
@@ -331,14 +332,14 @@ EOF
                     done
                 fi
                 echo "tarboot firmware compile: $arch $mod" >&2
-                "$bin/swiftc" "${module_flags[@]}" -module-name "$mod" -emit-module -emit-module-path "$d/$mod.swiftmodule" "${sources[@]}"
+                tarboot_swiftq "$bin/swiftc" "${module_flags[@]}" -module-name "$mod" -emit-module -emit-module-path "$d/$mod.swiftmodule" "${sources[@]}"
         done
         heap_flags=()
         for flag in "${flags[@]}"; do
             [[ $flag == -no-allocations ]] || heap_flags+=("$flag")
         done
         echo "tarboot firmware compile: $arch TarbootHeapProbe" >&2
-        "$bin/swiftc" "${heap_flags[@]}" -module-name TarbootHeapProbe -emit-module -emit-module-path "$d/TarbootHeapProbe.swiftmodule" -emit-ir -o "$d/heapprobe.ll" "$here/HeapProbe.swift"
+        tarboot_swiftq "$bin/swiftc" "${heap_flags[@]}" -module-name TarbootHeapProbe -emit-module -emit-module-path "$d/TarbootHeapProbe.swiftmodule" -emit-ir -o "$d/heapprobe.ll" "$here/HeapProbe.swift"
         probe_flags=("${flags[@]}")
         if [[ -n ${TARBOOT_TEST_SIGNATURE:-} ]]; then
             # Signed QEMU verification currently exercises the hosted parser
@@ -347,21 +348,21 @@ EOF
             # composition boundary relaxes the check.
             probe_flags=("${heap_flags[@]}")
         fi
-        "$bin/swiftc" "${probe_flags[@]}" -module-name Probe -emit-ir -o "$d/probe.ll" "$here/Probe.swift" "$here/Memory.swift" "$here/BootFileProbe.swift" "$here/MeasurementProbe.swift" "$here/ProcessorProbe.swift" "$here/SignedArchive.swift" ${entry_source[@]+"${entry_source[@]}"}
+        tarboot_swiftq "$bin/swiftc" "${probe_flags[@]}" -module-name Probe -emit-ir -o "$d/probe.ll" "$here/Probe.swift" "$here/Memory.swift" "$here/BootFileProbe.swift" "$here/MeasurementProbe.swift" "$here/ProcessorProbe.swift" "$here/SignedArchive.swift" ${entry_source[@]+"${entry_source[@]}"}
         if [[ $arch == riscv64 ]]; then
             edk=${EDK_BASETOOLS:?set EDK_BASETOOLS to built edk2 BaseTools for riscv64}
-            "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -flto -O2 -c "$d/probe.ll" -o "$d/main.o"
-            "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -flto -O2 -c "$d/heapprobe.ll" -o "$d/heapprobe.o"
-            "$bin/ld.lld" -m elf64lriscv -pie --no-dynamic-linker --emit-relocs --no-relax --gc-sections -e efi_main \
+            tarboot_swiftq "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -flto -O2 -c "$d/probe.ll" -o "$d/main.o"
+            tarboot_swiftq "$bin/clang" -target "$triple" -mcmodel=medany -msmall-data-limit=0 -mno-relax -flto -O2 -c "$d/heapprobe.ll" -o "$d/heapprobe.o"
+            tarboot_swiftq "$bin/ld.lld" -m elf64lriscv -pie --no-dynamic-linker --emit-relocs --no-relax --gc-sections -e efi_main \
                 -T "$edk/Scripts/GccBase.lds" --defsym=PECOFF_HEADER_SIZE=0x240 "$d/main.o" "$d/heapprobe.o" ${extra[@]+"${extra[@]}"} -o "$d/probe.elf"
             "$edk/Source/C/bin/GenFw" -e UEFI_APPLICATION -o "$image" "$d/probe.elf"
             code=riscv
         else
             # Use the PE target ABI for all foreign calls; the Swift frontend uses a
             # bare-metal triple because this distribution has no embedded UEFI stdlib.
-            "$bin/clang" -target "$arch-unknown-windows-msvc" -flto -Wno-override-module -O2 -c "$d/probe.ll" -o "$d/main.obj"
-            "$bin/clang" -target "$arch-unknown-windows-msvc" -flto -Wno-override-module -O2 -c "$d/heapprobe.ll" -o "$d/heapprobe.obj"
-            "$bin/lld-link" /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref ${pe_flags[@]+"${pe_flags[@]}"} "/out:$image" "$d/main.obj" "$d/heapprobe.obj" ${extra[@]+"${extra[@]}"}
+            tarboot_swiftq "$bin/clang" -target "$arch-unknown-windows-msvc" -flto -Wno-override-module -O2 -c "$d/probe.ll" -o "$d/main.obj"
+            tarboot_swiftq "$bin/clang" -target "$arch-unknown-windows-msvc" -flto -Wno-override-module -O2 -c "$d/heapprobe.ll" -o "$d/heapprobe.obj"
+            tarboot_swiftq "$bin/lld-link" /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref ${pe_flags[@]+"${pe_flags[@]}"} "/out:$image" "$d/main.obj" "$d/heapprobe.obj" ${extra[@]+"${extra[@]}"}
             code=$arch
         fi
         if [[ ${TARBOOT_TEST_SECURE_FIRMWARE:-0} == 1 ]]; then

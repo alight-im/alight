@@ -22,6 +22,7 @@ usage='usage: regen-signed-boot-set.sh <work directory>'
 work=${1:?$usage}
 here=$(cd "$(dirname "$0")" && pwd)
 tarwin=$(cd "$here/../../.." && pwd)
+. "$here/../swiftq.sh"
 openssl=$(command -v "${OPENSSL:-openssl}") || {
   echo "regen-signed-boot-set.sh: no openssl on PATH (set OPENSSL)" >&2; exit 2; }
 "$openssl" list -signature-algorithms 2>/dev/null | grep -q 'ML-DSA-65' || {
@@ -31,9 +32,9 @@ work=$(cd "$work" && pwd)
 umask 077
 
 tool() { # package directory, product -> path of the built executable
-  swift build -j 2 -c release --package-path "$1" --scratch-path "$work/tools/$2" \
+  tarboot_swiftq swift build -j 2 -c release --package-path "$1" --scratch-path "$work/tools/$2" \
     --product "$2" >&2
-  echo "$(swift build -c release --package-path "$1" --scratch-path "$work/tools/$2" \
+  echo "$(tarboot_swiftq swift build -c release --package-path "$1" --scratch-path "$work/tools/$2" \
     --show-bin-path)/$2"
 }
 link=$(tool "$tarwin/tarwin-image" tarwin-image-link)
@@ -95,11 +96,11 @@ SECTIONS
   /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame .eh_frame_hdr) *(.interp) *(.ARM.attributes) *(.riscv.attributes) *(.swift_modhash) }
 }
 SRC
-clang -target aarch64-unknown-elf -c kernel.S -o kernel.o
-clang -target aarch64-unknown-elf -c member.S -o member.o
-ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T link.ld \
+tarboot_swiftq clang -target aarch64-unknown-elf -c kernel.S -o kernel.o
+tarboot_swiftq clang -target aarch64-unknown-elf -c member.S -o member.o
+tarboot_swiftq ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T link.ld \
   -o kernel.pie kernel.o
-ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T link.ld \
+tarboot_swiftq ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T link.ld \
   -o member.pie member.o
 
 # A disposable identity; its chain document signs every member and the set.

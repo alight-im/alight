@@ -340,6 +340,7 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
   private let streamed: Bool
   private var unitAttention: Bool
   var corruptNextStatus = false
+  private(set) var logicalUnitResets: [UInt8] = []
   private var informationUnits: [UInt16: [[UInt8]]] = [:]
   private var phase: Phase = .idle
   private enum Phase {
@@ -552,10 +553,14 @@ final class SimulatedUASStorage: SimulatedUsbDevice {
         }
         return .ack
       case 5:
-        guard data.count == 16, data[4] == 0x08 else {
+        guard data.count == 16, data[4] == 0x08, data[8] == 0,
+          data[9] <= max(maximumLUN, servedLUNs.max() ?? 0),
+          data[10...15].elementsEqual([0, 0, 0, 0, 0, 0])
+        else {
           noteProtocolError("an unsupported task-management IU")
           return .stall
         }
+        logicalUnitResets.append(data[9])
         informationUnits[self.stream(for: tag), default: []].append(
           [4, 0, data[2], data[3], 0, 0, 0, 8])
         phase = .idle
@@ -710,12 +715,16 @@ final class XHCIStorageTests: XCTestCase {
     XCTAssertEqual(device.protocolErrors, [])
   }
 
-  private func uasMachine(speed: UsbSpeed, unitAttention: Bool = false) throws -> (
+  private func uasMachine(
+    speed: UsbSpeed, unitAttention: Bool = false, servedLUNs: [UInt8] = [0]
+  ) throws -> (
     model: SimulatedXHCI, controller: XHCIController, device: SimulatedUASStorage,
     info: UsbDeviceInfo
   ) {
     let model = SimulatedXHCI()
-    let device = SimulatedUASStorage(speed: speed, unitAttention: unitAttention)
+    let device = SimulatedUASStorage(
+      speed: speed, unitAttention: unitAttention, maximumLUN: servedLUNs.max() ?? 0,
+      servedLUNs: servedLUNs)
     model.attach(device, port: speed.usesSuperSpeedEndpointCompanions ? 3 : 1)
     let controller = try XHCIController(registers: model, memory: model, delay: model)
     var found: UsbDeviceInfo?
@@ -763,6 +772,32 @@ final class XHCIStorageTests: XCTestCase {
     try exerciseUAS(speed: .high)
   }
 
+  func testUASLogicalUnitsShareOneBootTransport() throws {
+    let (model, controller, device, info) = try uasMachine(
+      speed: .superSpeed, servedLUNs: [0, 2])
+    let transport = try XHCIUASTransport(
+      controller: controller, device: info, interfaceNumber: 0, delay: model)
+    let scan = try USBMassStorageUnits(xhciUAS: transport)
+    XCTAssertEqual(scan.diskLUNs, [0, 2])
+
+    var disk0 = try USBDisk(uas: transport, logicalUnit: 0)
+    var disk2 = try USBDisk(uas: transport, logicalUnit: 2)
+    let first = (0..<SimulatedUASStorage.blockBytes).map {
+      UInt8(truncatingIfNeeded: $0 * 13 + 7)
+    }
+    let second = (0..<SimulatedUASStorage.blockBytes).map {
+      UInt8(truncatingIfNeeded: $0 * 29 + 3)
+    }
+    try disk0.write(lba: 1, blocks: 1, data: first)
+    XCTAssertEqual(
+      try disk2.read(lba: 1, blocks: 1),
+      [UInt8](repeating: 0, count: SimulatedUASStorage.blockBytes))
+    try disk2.write(lba: 1, blocks: 1, data: second)
+    XCTAssertEqual(try disk0.read(lba: 1, blocks: 1), first)
+    XCTAssertEqual(try disk2.read(lba: 1, blocks: 1), second)
+    XCTAssertEqual(model.findings, [])
+    XCTAssertEqual(device.protocolErrors, [])
+  }
 
   func testUASCheckConditionDoesNotResetTheTransport() throws {
     let (model, controller, device, info) = try uasMachine(speed: .superSpeed)
@@ -793,6 +828,24 @@ final class XHCIStorageTests: XCTestCase {
     _ = try transport.run([0, 0, 0, 0, 0, 0], .none)
     let inquiry = try transport.run([0x12, 0, 0, 0, 36, 0], .input(36))
     XCTAssertEqual(inquiry.count, 36)
+    XCTAssertEqual(device.logicalUnitResets, [0])
+    XCTAssertEqual(model.findings, [])
+    XCTAssertEqual(device.protocolErrors, [])
+  }
+
+  func testUASLogicalUnitRecoveryResetsThatUnit() throws {
+    let (model, controller, device, info) = try uasMachine(
+      speed: .superSpeed, servedLUNs: [0, 2])
+    let transport = try XHCIUASTransport(
+      controller: controller, device: info, interfaceNumber: 0, delay: model)
+    let unit = transport.logicalUnit(2)
+    device.corruptNextStatus = true
+    XCTAssertThrowsError(try unit.run([0, 0, 0, 0, 0, 0], .none)) {
+      XCTAssertEqual($0 as? StorageError, .invalidStatus)
+    }
+    let inquiry = try unit.run([0x12, 0, 0, 0, 36, 0], .input(36))
+    XCTAssertEqual(inquiry.count, 36)
+    XCTAssertEqual(device.logicalUnitResets, [2])
     XCTAssertEqual(model.findings, [])
     XCTAssertEqual(device.protocolErrors, [])
   }

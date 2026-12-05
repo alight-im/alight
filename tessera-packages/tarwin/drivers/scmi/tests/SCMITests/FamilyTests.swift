@@ -139,7 +139,8 @@ final class FamilyTests: XCTestCase {
     bench.environment.pinDescription = SCMIPinControlDescription(states: [
       SCMIPinControlStateDescription(name: "bad", firmwareHandle: 0xa1, pins: ["missing-pin"])
     ])
-    XCTAssertTrue(isInvalid(await bench.start()))
+    let started = await bench.start()
+    XCTAssertTrue(isInvalid(started))
   }
 
   func testDuplicatePlatformPinNamesAreHardwareEvidence() async throws {
@@ -149,7 +150,8 @@ final class FamilyTests: XCTestCase {
     bench.environment.pinDescription = SCMIPinControlDescription(states: [
       SCMIPinControlStateDescription(name: "uart", firmwareHandle: 0xa2, pins: ["uart-rx"])
     ])
-    XCTAssertTrue(isHardware(await bench.start()))
+    let started = await bench.start()
+    XCTAssertTrue(isHardware(started))
   }
 
   func testClocksAreDescribedWithTheirNamesAndRates() async throws {
@@ -409,5 +411,183 @@ final class FamilyTests: XCTestCase {
       bench.driver.interruptDelivered()
       XCTAssertFalse(bench.model.interruptAsserted)
     }
+  }
+
+  // MARK: Performance domains
+
+  func testPerformanceDomainsAreDescribedWithLevelsNamesAndScale() async throws {
+    let bench = try await Bench.started()
+    let performance = try bench.performance
+    XCTAssertEqual(performance.domainCount, 2)
+    XCTAssertEqual(performance.powerScale, .milliwatts)
+    XCTAssertEqual(
+      try performance.describe(domain: 0).get(),
+      PerformanceDomainDescription(
+        name: "cpu-cluster",
+        levels: [
+          PerformanceLevel(level: 100, powerCost: 10, transitionLatencyMicroseconds: 20),
+          PerformanceLevel(level: 200, powerCost: 25, transitionLatencyMicroseconds: 30),
+          PerformanceLevel(level: 400, powerCost: 60, transitionLatencyMicroseconds: 45),
+        ], sustainedPerformanceLevel: 200, sustainedFrequencyKilohertz: 1_200_000))
+    // A name longer than the attributes hold comes from the extended
+    // command of version 3.
+    XCTAssertEqual(
+      try performance.describe(domain: 1).get().name, "the-graphics-processor-cluster")
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testPerformanceLevelsArriveWholeHoweverLongTheAnswerIsCut() async throws {
+    var configuration = board()
+    configuration.entriesPerAnswer = 1
+    var levels: [SimulatedSCMIPerformanceLevel] = []
+    for index in 0..<40 {
+      levels.append(
+        SimulatedSCMIPerformanceLevel(
+          level: UInt32(100 + index * 7), powerCost: UInt32(index),
+          transitionLatencyMicroseconds: UInt32(10 + index)))
+    }
+    configuration.performanceDomains[0].levels = levels
+    let bench = try await Bench.started(configuration)
+    let described = try bench.performance.describe(domain: 0).get()
+    XCTAssertEqual(described.levels.count, 40)
+    XCTAssertEqual(described.levels.last?.level, 100 + 39 * 7)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAPerformanceLevelIsReadAndSet() async throws {
+    let bench = try await Bench.started()
+    let performance = try bench.performance
+    XCTAssertEqual(try performance.level(domain: 0).get(), 100)
+    try performance.setLevel(domain: 0, level: 400).get()
+    XCTAssertEqual(try performance.level(domain: 0).get(), 400)
+    XCTAssertEqual(bench.model.performanceDomains[0].currentLevel, 400)
+
+    // A level the domain does not have is refused before the platform is
+    // asked, and one the domain cannot be given is unsupported.
+    let (_, cost) = try bench.commands {
+      XCTAssertTrue(isInvalid(performance.setLevel(domain: 0, level: 300)))
+    }
+    XCTAssertEqual(cost, 0)
+    XCTAssertEqual(try performance.level(domain: 0).get(), 400)
+    var configuration = board()
+    configuration.performanceDomains[0].canSetLevel = false
+    let fixed = try await Bench.started(configuration)
+    XCTAssertTrue(isUnsupported(try fixed.performance.setLevel(domain: 0, level: 200)))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testPerformanceLimitsAreReadAndSet() async throws {
+    let bench = try await Bench.started()
+    let performance = try bench.performance
+    XCTAssertEqual(try performance.limits(domain: 0).get(), PerformanceLimits(lower: nil, upper: nil))
+    try performance.setLimits(domain: 0, PerformanceLimits(lower: 100, upper: 200)).get()
+    XCTAssertEqual(
+      try performance.limits(domain: 0).get(), PerformanceLimits(lower: 100, upper: 200))
+    XCTAssertEqual(bench.model.performanceDomains[0].lowerLimit, 100)
+    XCTAssertEqual(bench.model.performanceDomains[0].upperLimit, 200)
+    // Taking a side away is zero on the wire, never a level.
+    try performance.setLimits(domain: 0, PerformanceLimits(lower: nil, upper: 400)).get()
+    XCTAssertEqual(
+      try performance.limits(domain: 0).get(), PerformanceLimits(lower: nil, upper: 400))
+    // A level the domain does not have is refused before the platform is
+    // asked; a ceiling below the floor is the platform's refusal.
+    let (_, cost) = try bench.commands {
+      XCTAssertTrue(isInvalid(performance.setLimits(domain: 0, PerformanceLimits(lower: 300, upper: nil))))
+    }
+    XCTAssertEqual(cost, 0)
+    XCTAssertTrue(
+      isInvalid(performance.setLimits(domain: 0, PerformanceLimits(lower: 400, upper: 100))))
+    XCTAssertEqual(bench.model.performanceDomains[0].upperLimit, 400)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testTheIndexedWireTranslatesPerformanceLevelsBothWays() async throws {
+    var configuration = board()
+    configuration.performanceVersion = 0x4_0000
+    var domain = configuration.performanceDomains[0]
+    domain.indexing = true
+    // Positions need not resemble the levels they select.
+    domain.levels[0].index = 7
+    domain.levels[1].index = 3
+    domain.levels[2].index = 9
+    domain.levels[0].indicativeFrequencyKilohertz = 600_000
+    domain.levels[1].indicativeFrequencyKilohertz = 1_200_000
+    domain.levels[2].indicativeFrequencyKilohertz = 2_000_000
+    configuration.performanceDomains[0] = domain
+    let bench = try await Bench.started(configuration)
+    let performance = try bench.performance
+    let described = try performance.describe(domain: 0).get()
+    XCTAssertEqual(described.levels[1].indicativeFrequencyKilohertz, 1_200_000)
+
+    XCTAssertEqual(try performance.level(domain: 0).get(), 100)
+    try performance.setLevel(domain: 0, level: 400).get()
+    XCTAssertEqual(bench.model.performanceDomains[0].currentLevel, 400)
+    try performance.setLimits(domain: 0, PerformanceLimits(lower: 100, upper: 200)).get()
+    XCTAssertEqual(bench.model.performanceDomains[0].lowerLimit, 100)
+    XCTAssertEqual(bench.model.performanceDomains[0].upperLimit, 200)
+    XCTAssertEqual(
+      try performance.limits(domain: 0).get(), PerformanceLimits(lower: 100, upper: 200))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAPreVersion4PlatformHasNoIndexedWireOrFrequencies() async throws {
+    var configuration = board()
+    configuration.performanceDomains[0].indexing = true
+    configuration.performanceDomains[0].levels[0].indicativeFrequencyKilohertz = 600_000
+    let bench = try await Bench.started(configuration)
+    let performance = try bench.performance
+    let described = try performance.describe(domain: 0).get()
+    XCTAssertNil(described.levels[0].indicativeFrequencyKilohertz)
+    try performance.setLevel(domain: 0, level: 200).get()
+    XCTAssertEqual(bench.model.performanceDomains[0].currentLevel, 200)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testThePerformancePowerScaleFollowsTheProtocolAttributes() async throws {
+    var micro = board()
+    micro.powerScaleMilliwatts = false
+    micro.powerScaleMicrowatts = true
+    let microBench = try await Bench.started(micro)
+    XCTAssertEqual(try microBench.performance.powerScale, .microwatts)
+    // The microwatt bit does not exist before version 3.
+    var old = micro
+    old.performanceVersion = 0x2_0000
+    let oldBench = try await Bench.started(old)
+    XCTAssertEqual(try oldBench.performance.powerScale, .unitless)
+    var abstract = board()
+    abstract.powerScaleMilliwatts = false
+    let abstractBench = try await Bench.started(abstract)
+    XCTAssertEqual(try abstractBench.performance.powerScale, .unitless)
+  }
+
+  func testConflictingDuplicatePerformanceLevelsAreHardwareEvidence() async throws {
+    var configuration = board()
+    configuration.performanceDomains[0].levels.append(
+      SimulatedSCMIPerformanceLevel(level: 100, powerCost: 99, transitionLatencyMicroseconds: 20))
+    let bench = try await Bench.started(configuration)
+    XCTAssertTrue(isHardware(try bench.performance.describe(domain: 0)))
+    // An exact copy of a level the list repeats is the benign firmware
+    // quirk: the first table entry stands.
+    var repeated = board()
+    repeated.performanceDomains[0].levels.append(
+      SimulatedSCMIPerformanceLevel(level: 100, powerCost: 10, transitionLatencyMicroseconds: 20))
+    let repeatedBench = try await Bench.started(repeated)
+    XCTAssertEqual(try repeatedBench.performance.describe(domain: 0).get().levels.count, 3)
+  }
+
+  func testWhatPerformanceDomainsDoNotHaveIsRefused() async throws {
+    let bench = try await Bench.started()
+    let performance = try bench.performance
+    let (_, cost) = try bench.commands {
+      XCTAssertTrue(isInvalid(performance.describe(domain: 2)))
+      XCTAssertTrue(isInvalid(performance.level(domain: -1)))
+      XCTAssertTrue(isInvalid(performance.setLevel(domain: 9, level: 100)))
+    }
+    XCTAssertEqual(cost, 0)
+    var configuration = board()
+    configuration.performanceDomains = []
+    let without = try await Bench.started(configuration)
+    XCTAssertNil(without.manager.registered[PerformanceFamily.familyName])
+    XCTAssertEqual(bench.model.findings, [])
   }
 }

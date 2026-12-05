@@ -11,11 +11,12 @@ final class DriverTests: XCTestCase {
     let bench = try await Bench.started()
     XCTAssertEqual(
       Set(bench.manager.registered.keys),
-      ["Clock", "Regulator", "Reset", "PowerDomain", "PinControl"])
+      ["Clock", "Regulator", "Reset", "PowerDomain", "PinControl", "Performance"])
     XCTAssertEqual(bench.manager.properties["scmi.vendor"], .string("Tessera"))
     XCTAssertEqual(
       bench.manager.properties["scmi.protocols"],
-      .array([.u64(0x11), .u64(0x14), .u64(0x16), .u64(0x17), .u64(0x19)]))
+      .array([.u64(0x11), .u64(0x13), .u64(0x14), .u64(0x16), .u64(0x17), .u64(0x19)]))
+    XCTAssertEqual(bench.manager.properties["performance-domain.count"], .u64(2))
     XCTAssertEqual(bench.manager.properties["clock.count"], .u64(3))
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("Tessera/Model"))
     XCTAssertEqual(bench.model.findings, [])
@@ -44,12 +45,13 @@ final class DriverTests: XCTestCase {
     configuration.domains = []
     // One the driver does not know, one listed twice, and one answer
     // listing few at a time.
-    configuration.otherProtocols = [0x13, 0x80, 0x13]
+    configuration.otherProtocols = [0x12, 0x80, 0x12]
     configuration.protocolsPerAnswer = 1
     configuration.subVendor = nil
     configuration.implementationVersion = nil
     let bench = try await Bench.started(configuration)
-    XCTAssertEqual(Set(bench.manager.registered.keys), ["Clock", "Reset", "PinControl"])
+    XCTAssertEqual(
+      Set(bench.manager.registered.keys), ["Clock", "Reset", "PinControl", "Performance"])
     XCTAssertEqual(try bench.clocks.rate(clock: 0).get(), 1_843_200)
     XCTAssertEqual(bench.model.findings, [])
   }
@@ -59,7 +61,8 @@ final class DriverTests: XCTestCase {
     configuration.brokenProtocols = [SCMIProtocolID.voltage]
     let bench = try await Bench.started(configuration)
     XCTAssertEqual(
-      Set(bench.manager.registered.keys), ["Clock", "Reset", "PowerDomain", "PinControl"])
+      Set(bench.manager.registered.keys),
+      ["Clock", "Reset", "PowerDomain", "PinControl", "Performance"])
     XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("unusable"))
     try bench.resets.pulse(reset: 0).get()
   }

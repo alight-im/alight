@@ -34,6 +34,7 @@ code=${EDK2_CODE:?set EDK2_CODE to the EDK II code image for x64 q35}
 vars=${EDK2_VARS:?set EDK2_VARS to an EDK II variable store template}
 here=$(cd "$(dirname "$0")" && pwd)
 tarboot=$(cd "$here/../.." && pwd)
+. "$tarboot/swiftq.sh"
 qemu=${QEMU:-qemu-system-x86_64}
 accel=${TARBOOT_X64_ACCEL:-}
 if [ -z "$accel" ]; then
@@ -57,16 +58,16 @@ five=
 depth=4
 if [ "${PROBE_FIVE_LEVEL:-}" = 1 ]; then five="-D PROBE_FIVE_LEVEL" depth=5; fi
 # shellcheck disable=SC2086
-nice -n 10 "$swiftc" -target x86_64-unknown-none-elf -enable-experimental-feature Embedded \
+tarboot_swiftq nice -n 10 "$swiftc" -target x86_64-unknown-none-elf -enable-experimental-feature Embedded \
   -enable-experimental-feature RawLayout -enable-experimental-feature Extern \
   -enable-builtin-module -wmo -O -Xfrontend -disable-stack-protector -parse-as-library \
   -I "$out" -D TARBOOT_EFI_PE_COFF $five -no-allocations -module-name TransferProbe -emit-ir \
   -o "$out/probe.ll" "$tarboot/uefi/Support.swift" "$tarboot/uefi/x64/Machine.swift" \
   "$here/Main.swift"
-nice -n 10 clang -target $pe -mno-stack-arg-probe -flto -O2 -Wno-override-module \
+tarboot_swiftq nice -n 10 clang -target $pe -mno-stack-arg-probe -flto -O2 -Wno-override-module \
   -c "$out/probe.ll" -o "$out/probe.obj"
-clang -target $pe -c "$here/Stub.S" -o "$out/stub.obj"
-lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
+tarboot_swiftq clang -target $pe -c "$here/Stub.S" -o "$out/stub.obj"
+tarboot_swiftq lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
   "/out:$out/probe.efi" "$out/probe.obj" "$out/runtime.obj" "$out/entry.obj" "$out/stub.obj"
 
 image=$out/probe.efi
