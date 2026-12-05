@@ -358,6 +358,33 @@ final class Stage1Tests: XCTestCase {
     }
   }
 
+  func testInitMeasurementBindsEvidenceAndPublishesExactlyOnce() {
+    func inline(_ byte: UInt8) -> InlineArray<32, UInt8> {
+      InlineArray<32, UInt8>(repeating: byte)
+    }
+    func bytes(_ value: borrowing InlineArray<32, UInt8>) -> [UInt8] {
+      withUnsafeBytes(of: value) { Array($0) }
+    }
+    let archiveDigest = inline(1)
+    let configurationDigest = inline(2)
+    let log = w1MeasurementLog(
+      archiveDigest: bytes(archiveDigest), configurationDigest: bytes(configurationDigest))
+    let verified = log.withUnsafeBytes { bytes in
+      verifyW1FirmwareMeasurements(
+        log: bytes, archiveSHA256: archiveDigest, configurationSHA256: configurationDigest,
+        readPCR: w1LivePCRReader(for: log))
+    }
+    guard case .success(let evidence) = verified else {
+      XCTFail("the firmware measurement evidence verifies")
+      return
+    }
+    let image = (0..<1031).map { UInt8(truncatingIfNeeded: $0 * 37 + $0 >> 1) }
+    let imageSHA256 = image.withUnsafeBytes { measurementDigest($0) }
+    XCTAssertTrue(
+      checkInitMeasurement(
+        image: image, imageSHA256: imageSHA256, evidence: evidence, log: log))
+  }
+
 }
 
 private func w1LE32(_ value: UInt32) -> [UInt8] {
@@ -727,4 +754,184 @@ private func checkUserInstall(_ set: W1BootSet, plan: W1AddressPlan) {
   }
   XCTAssertFalse(overlapRefused)
   XCTAssertEqual(overlap, [UInt8](repeating: 0x5a, count: overlap.count))
+}
+
+private func w1InlineBytes(_ value: borrowing InlineArray<32, UInt8>) -> [UInt8] {
+  withUnsafeBytes(of: value) { Array($0) }
+}
+
+/// A small TPM 2.0 event-sequence emulation for the exact commands
+/// `measureEarlyProcess` makes. It keeps one PCR 10 value and hashes the
+/// bytes the command stream actually carries.
+private struct W1EmulatedTPM: TpmPort {
+  var bytes = [UInt8](repeating: 0, count: 300)
+  var commands: [Int] = []
+  var consumed: [UInt8] = []
+  var pcr10: InlineArray<32, UInt8>
+  private var sequenceActive = false
+  private var sequenceBytes: [UInt8] = []
+
+  init(pcr10: InlineArray<32, UInt8>) { self.pcr10 = pcr10 }
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+
+  mutating func submit(_ n: UInt64) -> UInt64 {
+    guard n <= UInt64(bytes.count) else { return 0 }
+    func big(_ at: Int, _ count: Int) -> Int {
+      bytes[at..<at + count].reduce(0) { $0 << 8 | Int($1) }
+    }
+    let count = Int(n)
+    let code = big(6, 4)
+    commands.append(code)
+    let response: [UInt8]
+    switch code {
+    case 0x17e:
+      guard count == 20, big(0, 2) == 0x8001 else { return 0 }
+      response = [
+        0x80, 1, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 2,
+        0, 0, 0, 1, 0, 11, 3, 0, 4, 0, 0, 0, 0, 1, 0, 32,
+      ] + w1InlineBytes(pcr10)
+
+    case 0x186:
+      guard count == 14, big(0, 2) == 0x8001, big(10, 4) == 0x10 else { return 0 }
+      sequenceActive = true
+      sequenceBytes = []
+      response = [0x80, 1, 0, 0, 0, 14, 0, 0, 0, 0, 0x80, 0, 0, 2]
+
+    case 0x15c, 0x185:
+      let final = code == 0x185
+      let session = final ? 14 : 10
+      let data = final ? 42 : 29
+      let password: [UInt8] = [0x40, 0, 0, 9, 0, 0, 0, 0, 0]
+      guard sequenceActive, count >= data, big(0, 2) == 0x8002,
+        big(session, 4) == 0x8000_0002,
+        big(session + 4, 4) == (final ? 18 : 9),
+        Array(bytes[session + 8..<session + 17]) == password,
+        !final || (big(10, 4) == 10 && Array(bytes[session + 17..<session + 26]) == password),
+        big(data - 2, 2) == count - data
+      else { return 0 }
+      consumed.append(contentsOf: bytes[data..<count])
+      sequenceBytes.append(contentsOf: bytes[data..<count])
+      if !final {
+        response = [0x80, 2, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+      } else {
+        sequenceActive = false
+        let digest = sequenceBytes.withUnsafeBytes { measurementDigest($0) }
+        pcr10 = extendSHA256PCR(previous: pcr10, event: digest)
+        let authorization: [UInt8] = [0, 0, 1, 0, 0]
+        response = [
+          0x80, 2, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 38, 0, 0, 0, 1, 0, 11,
+        ] + w1InlineBytes(digest) + authorization + authorization
+      }
+
+    default:
+      return 0
+    }
+    bytes.replaceSubrange(..<response.count, with: response)
+    return UInt64(response.count)
+  }
+}
+
+private func checkInitMeasurement(
+  image: [UInt8], imageSHA256: InlineArray<32, UInt8>,
+  evidence: W1FirmwareMeasurementEvidence, log: [UInt8]
+) -> Bool {
+  var measuredLog = log + [UInt8](repeating: 0, count: 128)
+  let originalPrefix = measuredLog
+  var state = MeasurementLog(used: UInt64(log.count), stopped: false)
+  var port = W1EmulatedTPM(pcr10: evidence.pcr10BeforeInit)
+  let measured = image.withUnsafeBytes { imageBytes in
+    measuredLog.withUnsafeMutableBytes { buffer in
+      w1MeasureInitForEntry(
+        image: imageBytes, imageSHA256: imageSHA256, evidence: evidence,
+        port: &port, state: &state, log: buffer)
+    }
+  }
+  guard measured else {
+    XCTFail("the authorized init measurement completes before entry")
+    return false
+  }
+  XCTAssertFalse(state.stopped)
+  XCTAssertEqual(port.consumed, image)
+  XCTAssertEqual(Array(measuredLog[..<log.count]), log)
+  let expectedPCR = extendSHA256PCR(previous: evidence.pcr10BeforeInit, event: imageSHA256)
+  XCTAssertEqual(w1InlineBytes(port.pcr10), w1InlineBytes(expectedPCR))
+  XCTAssertEqual(
+    port.commands.first, 0x17e, "the live PCR is proved before the measurement begins")
+  XCTAssertEqual(port.commands.last, 0x17e, "the extended PCR is proved before publication")
+
+  let used = Int(state.used)
+  var eventValid = false
+  measuredLog.withUnsafeBytes { bytes in
+    let prefix = UnsafeRawBufferPointer(rebasing: bytes[..<used])
+    guard let format = EventLogFormat(prefix), let event = format.event(prefix, at: log.count)
+    else { return }
+    let label = Array("tessera.init".utf8)
+    eventValid = event.pcr == 10 && event.type == 13 && event.payload.count == label.count
+      && event.payload.allSatisfy { prefix[$0] == label[$0 - event.payload.lowerBound] }
+      && (0..<32).allSatisfy { prefix[event.sha256 + $0] == imageSHA256[$0] }
+  }
+  XCTAssertTrue(eventValid)
+  XCTAssertGreaterThan(used, log.count)
+  XCTAssertEqual(Array(measuredLog[..<log.count]), Array(originalPrefix[..<log.count]))
+
+  // Publication changes the prefix digest, so the same pre-entry evidence
+  // cannot measure init a second time.
+  let measuredOnce = measuredLog
+  let commandsAfterFirst = port.commands.count
+  var againState = state
+  var againPort = port
+  let again = image.withUnsafeBytes { imageBytes in
+    measuredLog.withUnsafeMutableBytes { buffer in
+      w1MeasureInitForEntry(
+        image: imageBytes, imageSHA256: imageSHA256, evidence: evidence,
+        port: &againPort, state: &againState, log: buffer)
+    }
+  }
+  XCTAssertFalse(again)
+  XCTAssertEqual(againState.used, state.used)
+  XCTAssertFalse(againState.stopped)
+  XCTAssertEqual(againPort.commands.count, commandsAfterFirst)
+  XCTAssertEqual(measuredLog, measuredOnce)
+
+  // Evidence of another log is refused before a TPM command, without stopping
+  // or mutating the measurement log.
+  var digestOffset: Int?
+  log.withUnsafeBytes { bytes in
+    guard let format = EventLogFormat(bytes) else { return }
+    var position = format.firstEvent
+    while position < bytes.count {
+      guard let event = format.event(bytes, at: position) else { return }
+      if event.pcr == 8 {
+        digestOffset = event.sha256
+        return
+      }
+      position = event.payload.upperBound
+    }
+  }
+  guard let digestOffset else {
+    XCTFail("the fixture log has a PCR 8 measurement")
+    return false
+  }
+  var mismatchedPrefix = log
+  mismatchedPrefix[digestOffset] ^= 1
+  var mismatched = mismatchedPrefix + [UInt8](repeating: 0, count: 128)
+  let mismatchedBefore = mismatched
+  var refusedState = MeasurementLog(used: UInt64(mismatchedPrefix.count), stopped: false)
+  var refusedPort = W1EmulatedTPM(pcr10: evidence.pcr10BeforeInit)
+  let refused = image.withUnsafeBytes { imageBytes in
+    mismatched.withUnsafeMutableBytes { buffer in
+      w1MeasureInitForEntry(
+        image: imageBytes, imageSHA256: imageSHA256, evidence: evidence,
+        port: &refusedPort, state: &refusedState, log: buffer)
+    }
+  }
+  XCTAssertFalse(refused)
+  XCTAssertFalse(refusedState.stopped)
+  XCTAssertEqual(refusedState.used, UInt64(mismatchedPrefix.count))
+  XCTAssertTrue(refusedPort.commands.isEmpty)
+  XCTAssertEqual(mismatched, mismatchedBefore)
+  return true
 }

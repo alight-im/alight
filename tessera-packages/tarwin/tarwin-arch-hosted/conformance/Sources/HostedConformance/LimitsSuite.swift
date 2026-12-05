@@ -7,12 +7,14 @@ import TarwinObject
 // The section 32 limits cases of section 34.1 that hosted execution can
 // drive through production IPC admission paths: the ring geometry range and
 // power-of-two rule of Appendix A.4 through the production ring endpoint's
-// attach validation, and the message byte and handle maxima through the
-// production channel pair's write admission. Each capture states the exact
-// accepted boundary, the exact rejected step beyond it, that rejection was
-// whole (no partial success, cleanup complete) and that simultaneous actors
-// on separate virtual CPUs exercised the boundary without overcommit, in
-// the outcome vocabulary the acceptance limit evidence uses.
+// attach validation, the message byte and handle maxima through the
+// production channel pair's write admission, channel queue depths through
+// the production queue's own storage admission and FIFO, and port packet
+// depth through the production credit accounting. Each capture states the
+// exact accepted boundary, the exact rejected step beyond it, that rejection
+// was whole (no partial success, cleanup complete) and that simultaneous
+// actors on separate virtual CPUs exercised the boundary without overcommit,
+// in the outcome vocabulary the acceptance limit evidence uses.
 
 /// One production channel pair harness sized for a limits case: enough
 /// handle cells for the batch under test and byte storage at the exact
@@ -533,6 +535,294 @@ func makeChannelHandleLimitCase() -> HostedCase {
     if passed {
       return .passed(
         "the 64-handle channel message maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// Runs `body` with one production channel queue over storage for exactly
+/// `messages` queue entries and one handle table. The grant storage is the
+/// production shape even when the case carries no handles; it remains
+/// uninitialized because grants exist only while messages are queued. The
+/// queue is closed and every byte of initialized storage is torn down before
+/// the answer returns, so cleanup is exercised rather than asserted.
+private func withHostedLimitChannelQueue<T>(
+  messages: Int, byteCapacity: Int,
+  _ body: (inout ChannelQueue, inout HandleTable) -> T
+) -> T? {
+  guard messages > 0, byteCapacity > 0 else { return nil }
+  let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: messages)
+  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCapacity, alignment: 8)
+  let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: messages * 64)
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+  lengths.initialize(repeating: ChannelSize())
+  payload.initializeMemory(as: UInt8.self, repeating: 0)
+  guard var table = HandleTable(storage: cells, salt: 33) else {
+    cells.deallocate()
+    grants.deallocate()
+    payload.deallocate()
+    lengths.deinitialize()
+    lengths.deallocate()
+    return nil
+  }
+  guard var queue = ChannelQueue(lengths: lengths, bytes: payload, grants: grants) else {
+    cells.deinitialize()
+    cells.deallocate()
+    grants.deallocate()
+    payload.deallocate()
+    lengths.deinitialize()
+    lengths.deallocate()
+    return nil
+  }
+  let result = body(&queue, &table)
+  queue.closeReceiver(retire: { _ in })
+  table.drain { _ in }
+  cells.deinitialize()
+  cells.deallocate()
+  grants.deallocate()
+  payload.deallocate()
+  lengths.deinitialize()
+  lengths.deallocate()
+  return result
+}
+
+private func writeOneQueueByte(
+  _ queue: inout ChannelQueue, table: inout HandleTable, _ byte: UInt8
+) -> ChannelStatus {
+  var byte = byte
+  let names = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+  return withUnsafeBytes(of: &byte) { bytes in
+    queue.write(
+      bytes, names: names, from: &table, invalidate: { _ in }, retire: { _ in })
+  }
+}
+
+private func readOneQueueByte(
+  _ queue: inout ChannelQueue, table: inout HandleTable
+) -> (ChannelStatus, UInt8?) {
+  var output: UInt8 = 0
+  var size = ChannelSize()
+  let names = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
+  let status = withUnsafeMutableBytes(of: &output) { bytes in
+    queue.read(into: bytes, names: names, to: &table, size: &size)
+  }
+  return (status, status == .ok && size.bytes == 1 ? output : nil)
+}
+
+/// Sequential queue-depth evidence: exactly `depth` one-byte messages enter
+/// in FIFO order, the next write waits without entering, and draining every
+/// admitted message leaves the production queue empty.
+private func channelQueueDepthEvidence(depth: Int) -> (Bool, Bool, Bool) {
+  // One spare payload byte keeps the byte quota open when the message-count
+  // boundary is reached, so the refusal measured here is the depth itself.
+  withHostedLimitChannelQueue(messages: depth, byteCapacity: depth + 1) { queue, table in
+    var filled = true
+    for index in 0..<depth {
+      if writeOneQueueByte(&queue, table: &table, UInt8(index & 0xff)) != .ok {
+        filled = false
+        break
+      }
+    }
+    guard filled else { return (false, false, false) }
+    guard writeOneQueueByte(&queue, table: &table, 0xee) == .shouldWait else {
+      return (true, false, false)
+    }
+    var exactOrder = true
+    for index in 0..<depth {
+      let read = readOneQueueByte(&queue, table: &table)
+      if read.0 != .ok || read.1 != UInt8(index & 0xff) {
+        exactOrder = false
+        break
+      }
+    }
+    let cleaned = exactOrder && queue.count == 0 && queue.usedBytes == 0
+    return (true, true, cleaned)
+  } ?? (false, false, false)
+}
+
+/// Fills one independent queue to the boundary on a virtual CPU. Leaving
+/// scope closes the receiver, so the concurrent cleanup row is the helper's
+/// completed teardown rather than a separate constant.
+private func fillChannelQueueAtBoundary(depth: Int, byte: UInt8) -> Bool {
+  withHostedLimitChannelQueue(messages: depth, byteCapacity: depth + 1) { queue, table in
+    for _ in 0..<depth {
+      guard writeOneQueueByte(&queue, table: &table, byte) == .ok else { return false }
+    }
+    return queue.count == depth
+      && writeOneQueueByte(&queue, table: &table, byte ^ 0xff) == .shouldWait
+  } ?? false
+}
+
+private func channelQueueConstructionAccepted(messages: Int) -> Bool {
+  withHostedLimitChannelQueue(messages: messages, byteCapacity: 1) { _, _ in true } ?? false
+}
+
+/// One queue-depth limit case. The default and the creator-selected option
+/// are the same production mechanism at different section 32 widths; the
+/// option additionally proves that storage one entry deeper is refused.
+private func makeChannelQueueLimitCase(option: Bool) -> HostedCase {
+  let depth = option ? ChannelQueue.maxMessages : ChannelQueue.defaultMessages
+  let suffix = option ? "option" : "default"
+  return HostedCase(
+    key: "limits.queue-\(suffix)", suite: HostedSuiteName.limits,
+    title: "\(suffix) channel queue depth admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, { channelQueueDepthEvidence(depth: depth) })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, fullRefusal, rejectionWhole) = sequential
+    var beyondRejected = fullRefusal
+    if option {
+      beyondRejected = beyondRejected
+        && !channelQueueConstructionAccepted(messages: ChannelQueue.maxMessages + 1)
+    }
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: { fillChannelQueueAtBoundary(depth: depth, byte: 1) },
+        second: { fillChannelQueueAtBoundary(depth: depth, byte: 2) })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tmessages-per-channel")
+    rows.append("boundary-accepted\t\(depth)")
+    rows.append("beyond-rejected\t\(depth + 1)")
+    rows.append("override\t\(option ? "exercised" : "not-applicable")")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\tcomplete")
+    rows.append(
+      "limit-behavior\tqueue-\(suffix)\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the \(depth)-message \(suffix) channel queue depth held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+func makeChannelQueueDefaultLimitCase() -> HostedCase {
+  makeChannelQueueLimitCase(option: false)
+}
+
+func makeChannelQueueOptionLimitCase() -> HostedCase {
+  makeChannelQueueLimitCase(option: true)
+}
+
+/// Sequential port-depth evidence through the production credit accounting:
+/// exactly 65,536 user packets occupy the port, one more user post and one
+/// more kernel reservation are both refused without consumption, and every
+/// admitted packet is taken before teardown.
+private func portPacketLimitEvidence() -> (Bool, Bool, Bool) {
+  var credits = PortCredits(capacity: 65_536, pending: 0, available: 0)
+  guard credits.free() == 65_536 else { return (false, false, false) }
+  for _ in 0..<65_536 {
+    guard credits.postUser() else { return (false, false, false) }
+  }
+  guard credits.available == 65_536 else { return (false, false, false) }
+  let userBeyondRefused = !credits.postUser()
+  let reservationBeyondRefused = !credits.reserve()
+  guard userBeyondRefused, reservationBeyondRefused, credits.available == 65_536,
+    credits.pending == 0
+  else { return (true, false, false) }
+  var drained = true
+  for _ in 0..<65_536 {
+    if !credits.take() {
+      drained = false
+      break
+    }
+  }
+  let cleaned = drained && credits.available == 0 && credits.pending == 0
+  return (true, true, cleaned)
+}
+
+/// A capacity one packet deeper is no port at all: the production free-count
+/// calculation refuses both user posts and kernel reservations before either
+/// pending or available state moves.
+private func portCapacityBeyondLimitRefused() -> Bool {
+  var beyond = PortCredits(capacity: 65_537, pending: 0, available: 0)
+  return !beyond.postUser() && !beyond.reserve() && beyond.pending == 0 && beyond.available == 0
+}
+
+private func fillPortCreditsAtBoundary() -> Bool {
+  var credits = PortCredits(capacity: 65_536, pending: 0, available: 0)
+  for _ in 0..<65_536 {
+    guard credits.postUser() else { return false }
+  }
+  return credits.available == 65_536 && !credits.postUser() && !credits.reserve()
+}
+
+/// `limits.port-packets`: the 65,536 pending-user-packet port maximum
+/// through the production port credit accounting. The boundary fills exactly,
+/// the next user packet and kernel reservation are both refused whole, a
+/// capacity one deeper accepts nothing, and simultaneous independent ports
+/// on separate virtual CPUs exercise the same boundary.
+func makePortPacketLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.port-packets", suite: HostedSuiteName.limits,
+    title: "port pending user packet maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, portPacketLimitEvidence)
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, fullRefusal, rejectionWhole) = sequential
+    let beyondRejected = fullRefusal && portCapacityBeyondLimitRefused()
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: fillPortCreditsAtBoundary,
+        second: fillPortCreditsAtBoundary)
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tpending-user-packets-per-port")
+    rows.append("boundary-accepted\t65536")
+    rows.append("beyond-rejected\t65537")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\tcomplete")
+    rows.append(
+      "limit-behavior\tport-packets\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 65536-packet port depth held exactly for simultaneous actors",
         rows: rows)
     }
     if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }

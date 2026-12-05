@@ -416,6 +416,8 @@ public func validateLinkImage(
   guard linkSlotPlacementsValid(
     image, file: file, directory: directory, section: section,
     reservationBytes: reservationBytes),
+    linkGPUEntryCountValid(
+      image: image, file: file, directory: directory, section: section),
     authenticatedRelocationTargetsValid(
     image, file: file, directory: directory, section: section, machine: machine),
     tlsRelocationSymbolsValid(

@@ -25,12 +25,14 @@ public enum W1FirmwareMeasurementFailure: Error, Equatable {
   case pcrMismatch(index: UInt8)
 }
 
-/// Measured-boot evidence admitted for a W1 user boot set. PCR 8 and 9 are
-/// the complete-log replay values after equality with the live registers;
-/// `pcr10BeforeInit` is the replayed value the kernel must extend with the
-/// authorized init image's digest before entry.
+/// Measured-boot evidence admitted for a W1 user boot set. `logSHA256` binds
+/// the exact verified prefix bytes. PCR 8 and 9 are the complete-log replay
+/// values after equality with the live registers; `pcr10BeforeInit` is the
+/// replayed value the kernel must extend with the authorized init image's
+/// digest before entry.
 public struct W1FirmwareMeasurementEvidence {
   public let developerMode: Bool
+  public let logSHA256: InlineArray<32, UInt8>
   public let pcr8, pcr9, pcr10BeforeInit: InlineArray<32, UInt8>
 }
 
@@ -126,7 +128,8 @@ func verifyW1FirmwareMeasurements(
   }
   return .success(
     W1FirmwareMeasurementEvidence(
-      developerMode: developerMode, pcr8: pcr8, pcr9: pcr9, pcr10BeforeInit: pcr10))
+      developerMode: developerMode, logSHA256: measurementDigest(log),
+      pcr8: pcr8, pcr9: pcr9, pcr10BeforeInit: pcr10))
 }
 
 extension W1BootSet {
@@ -142,8 +145,9 @@ extension W1BootSet {
   /// are then replayed over the complete log and compared with the live
   /// values the caller reads through `readPCR`: replay alone is never
   /// authentication. PCR 10 is replayed but not compared, because the kernel
-  /// has not yet extended it with this set's init image. This neither
-  /// measures init nor publishes the log.
+  /// has not yet extended it with this set's init image. The evidence carries
+  /// the verified log's digest so the pre-entry measurement can bind the same
+  /// exact prefix, but this neither measures init nor publishes the log.
   public func verifyFirmwareMeasurements(
     log: UnsafeRawBufferPointer,
     readPCR: (UInt8) -> InlineArray<32, UInt8>?

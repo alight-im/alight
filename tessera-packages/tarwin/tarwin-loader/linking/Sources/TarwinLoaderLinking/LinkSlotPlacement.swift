@@ -127,6 +127,99 @@ private func linkPlacedSection(
   return loaded && sealed ? .found(result) : .invalid
 }
 
+/// Find one non-loaded metadata PROGBITS section exactly. `.tirgpu` is
+/// signed image evidence but never loadable memory: it must not overlap any
+/// PT_LOAD or PT_NOTE byte extent, however the rest of the image lays those
+/// extents out.
+private func linkMetadataSection(
+  _ name: StaticString, image: InspectedImage, file: UnsafeRawBufferPointer
+) -> LinkPlacedSectionLookup {
+  let programs = image.programHeaders
+  let offset = placement64(file, 40)
+  let count = Int(placement32(file, 60) & 0xffff)
+  let strings = Int(placement32(file, 62) & 0xffff)
+  if offset == 0 { return count == 0 && strings == 0 ? .absent : .invalid }
+  guard (1..<0xff00).contains(count), placement32(file, 58) & 0xffff == 64,
+    offset >= 64, offset & 7 == 0,
+    imageContains(UInt64(file.count), offset, UInt64(count) * 64),
+    strings > 0, strings < count
+  else { return .invalid }
+  let tableStart = Int(offset)
+  let table = tableStart..<(tableStart + count * 64)
+  guard !table.overlaps(programs), placement32(file, table.lowerBound + 4) == 0
+  else { return .invalid }
+  let stringHeader = table.lowerBound + strings * 64
+  guard placement32(file, stringHeader + 4) == 3,
+    placement64(file, stringHeader + 8) & 0x800 == 0,
+    let names = sectionFileExtent(file, at: stringHeader + 24),
+    !names.isEmpty, file[names.lowerBound] == 0, file[names.upperBound - 1] == 0
+  else { return .invalid }
+
+  var found: LinkPlacedSection?
+  for at in stride(from: table.lowerBound + 64, to: table.upperBound, by: 64) {
+    let nameOffset = Int(placement32(file, at))
+    guard nameOffset < names.count else { return .invalid }
+    let start = names.lowerBound + nameOffset
+    let length = name.utf8CodeUnitCount
+    guard names.count - nameOffset > length else { continue }
+    guard file[start + length] == 0,
+      sectionNameEquals(file, start..<(start + length), name)
+    else { continue }
+    guard found == nil, placement32(file, at + 4) == 1,
+      placement64(file, at + 8) == 0, placement64(file, at + 16) == 0,
+      let data = sectionFileExtent(file, at: at + 24),
+      !data.isEmpty, data.lowerBound >= 64,
+      !data.overlaps(table), !data.overlaps(names), !data.overlaps(programs)
+    else { return .invalid }
+    found = LinkPlacedSection(file: data, address: 0, flags: 0)
+  }
+  guard let result = found else { return .absent }
+
+  for at in stride(from: programs.lowerBound, to: programs.upperBound, by: 56) {
+    let kind = placement32(file, at)
+    guard kind == 1 || kind == 4 else { continue }
+    let segmentFile = placement64(file, at + 8)
+    let segmentBytes = placement64(file, at + 32)
+    guard imageContains(UInt64(file.count), segmentFile, segmentBytes) else { return .invalid }
+    if segmentBytes != 0 {
+      let first = Int(segmentFile)
+      if result.file.overlaps(first..<(first + Int(segmentBytes))) { return .invalid }
+    }
+  }
+  return .found(result)
+}
+
+/// Whether the one TLD1 GPU scalar is exactly the entry count of the signed
+/// `.tirgpu` container. TVISA defines the empty container completely: zero
+/// entries means zero binaries and no trailing bytes. The nonempty binary
+/// table remains its own consumer proof, so this check binds only the count
+/// and encoding revision the loader is specified to know.
+func linkGPUEntryCountValid(
+  image: InspectedImage, file: UnsafeRawBufferPointer, directory: LoaderDirectory,
+  section: UnsafeRawBufferPointer
+) -> Bool {
+  let table = directory[.gpu]
+  guard table.count == 1, table.bytes.count == 4,
+    table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count
+  else { return false }
+  let count = placement32(section, table.bytes.lowerBound)
+  switch linkMetadataSection(".tirgpu", image: image, file: file) {
+  case .invalid:
+    return false
+  case .absent:
+    return count == 0
+  case .found(let gpu):
+    let start = gpu.file.lowerBound
+    guard gpu.file.count >= 16, placement32(file, start) == 0x5550_4754,
+      file[start + 7] == 0, placement32(file, start + 8) == count
+    else { return false }
+    if count == 0 {
+      guard placement32(file, start + 12) == 0, gpu.file.count == 16 else { return false }
+    }
+    return true
+  }
+}
+
 private func placedTextEnd(
   _ section: UnsafeRawBufferPointer, at position: Int, end: Int
 ) -> Int? {

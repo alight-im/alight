@@ -154,7 +154,8 @@ Files at the top:
   incremental object tree, every chunk reusing the package's shared cache
   namespace, while upload still publishes one `<product>-linux-<arch>`
   artifact per product; an incremental run does not carry artifacts for packages it did
-  not build. A validation range touching `.github` uses the first available
+  not build. A validation range touching `.github` or
+  `GITHUB_MIRROR_ALLOW_LIST.txt` uses the first available
   smoke package among `tarwin-image`, Tarwin packaging, MeshScale and Cairn.
   Tarwin's host tools come first because their local dependency closure stays
   inside the fully mirrored `tessera-packages` tree. The injected smoke
