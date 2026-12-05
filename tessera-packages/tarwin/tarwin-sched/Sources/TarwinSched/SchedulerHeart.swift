@@ -105,9 +105,21 @@ public protocol SchedulerMachine: ~Copyable {
   /// not re-enter the scheduler. The default measures nothing.
   @_semantics("tarwin.context.any")
   mutating func schedulerMeasure(_ measure: SchedulerMeasure)
+  /// Settle the currently open process-energy interval at a serialized
+  /// scheduler observation point. Machines without process-energy
+  /// accounting do nothing; a machine that composes section 26.5 accounts
+  /// time up to its own clock's present instant.
+  @_semantics("tarwin.context.any")
+  mutating func settleEnergy()
+  /// The executing CPU crossed a frequency boundary used by process-energy
+  /// accounting. Called on that CPU under run-queue serialization, after
+  /// the frequency evidence the composition trusts has changed; machines
+  /// without energy accounting do nothing.
+  @_semantics("tarwin.context.any")
+  mutating func frequencyChanged()
 }
 
-extension SchedulerMachine {
+extension SchedulerMachine where Self: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func saveExtendedVectors(thread: UInt64, mask: UInt8) {}
 
@@ -127,6 +139,12 @@ extension SchedulerMachine {
 
   @_semantics("tarwin.context.any")
   public mutating func schedulerMeasure(_ measure: SchedulerMeasure) {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func settleEnergy() {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyChanged() {}
 
   @_semantics("tarwin.context.any")
   public mutating func enterIdle(state: Int?) {
@@ -215,6 +233,22 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   /// Resident-thread capacity of this heart's run queue.
   @_semantics("tarwin.context.any")
   public var capacity: Int { cpu.capacity }
+
+  /// Settle this CPU's process-energy interval at the machine's present
+  /// time. The caller holds the same run-queue serialization as a switch;
+  /// this changes no scheduling state.
+  @_semantics("tarwin.context.any")
+  public mutating func settleEnergy() {
+    machine.settleEnergy()
+  }
+
+  /// Tell this CPU's machine that its frequency boundary for process-energy
+  /// accounting was crossed. The caller holds the same run-queue
+  /// serialization as a switch and invokes this on the CPU itself.
+  @_semantics("tarwin.context.any")
+  public mutating func frequencyChanged() {
+    machine.frequencyChanged()
+  }
 
   @_semantics("tarwin.context.any")
   public var running: UInt64 {
