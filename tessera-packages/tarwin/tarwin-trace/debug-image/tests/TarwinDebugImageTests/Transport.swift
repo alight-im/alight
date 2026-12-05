@@ -266,6 +266,54 @@ private func feed(
   #expect(machine.registerReads == 2)
 }
 
+private func putTransportRegister64(_ value: UInt64, at offset: Int, into registers: inout [UInt8]) {
+  for byte in 0..<8 {
+    registers[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
+  }
+}
+
+@Test func synchronousStopPublishesExpeditedRegistersFromTheStoppedThread() {
+  var transport = DebugTransport()
+  let architecture = DebugTargetArchitecture.x64
+  var machine = TransportMachine(
+    registers: .init(repeating: 0, count: Int(architecture.registerBytes)),
+    memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+  for (number, value) in [
+    (UInt64(6), UInt64(0x1122_3344_5566_7788)),
+    (UInt64(7), UInt64(0x2122_3344_5566_7788)),
+    (UInt64(16), UInt64(0x3122_3344_5566_7788)),
+  ] {
+    if let span = architecture.registerSpan(number) {
+      putTransportRegister64(value, at: Int(span.offset), into: &machine.registers)
+    }
+  }
+
+  let result = feed(rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .resumed)
+  let start = output.count
+  let published = transport.machineStopped(
+    thread: 2,
+    cause: .softwareBreakpoint,
+    targetArchitecture: architecture,
+    registerBytes: architecture.registerBytes,
+    getRegisterByte: { machine.registers[Int($0)] },
+    registerSpan: { architecture.registerSpan($0) },
+    send: { output.append($0) })
+  #expect(published)
+  let packet = Array(output[start...])
+  #expect(packet.first == 36)
+  let payload = String(decoding: packet[1..<(packet.count - 3)], as: UTF8.self)
+  #expect(payload.hasPrefix("T05swbreak:;"))
+  #expect(payload.contains("6:8877665544332211;"))
+  #expect(payload.contains("7:8877665544332221;"))
+  #expect(payload.contains("10:8877665544332231;"))
+  #expect(payload.hasSuffix("thread:2;"))
+}
+
 @Test func transportPublishesInterruptAndExactWatchpointStopCauses() {
   var transport = DebugTransport()
   var machine = TransportMachine(registers: [0xab], memory: .init(repeating: 0, count: 16))

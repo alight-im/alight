@@ -44,6 +44,40 @@ public enum DebugTargetArchitecture: UInt8, Sendable {
     }
   }
 
+  /// Registers a stop reply carries before the first whole-register-set
+  /// request: frame pointer, stack pointer and program counter in that order.
+  /// These are the evidence a debugger needs to place the interrupted boot
+  /// instruction and begin a backtrace before any other packet exchange.
+  public var expeditedRegisterCount: UInt64 { 3 }
+
+  /// The register number of expedited register `ordinal`, or nil outside the
+  /// fixed set. Numbers are the target description's register numbers.
+  public func expeditedRegister(_ ordinal: UInt64) -> UInt64? {
+    switch self {
+    case .aarch64:
+      switch ordinal {
+      case 0: return 29  // x29, the frame pointer
+      case 1: return 31  // sp
+      case 2: return 32  // pc
+      default: return nil
+      }
+    case .x64:
+      switch ordinal {
+      case 0: return 6  // rbp
+      case 1: return 7  // rsp
+      case 2: return 16  // rip
+      default: return nil
+      }
+    case .rv64:
+      switch ordinal {
+      case 0: return 8  // fp
+      case 1: return 2  // sp
+      case 2: return 32  // pc
+      default: return nil
+      }
+    }
+  }
+
   /// The target description served for `qXfer:features:read:target.xml`.
   public var targetXml: StaticString {
     switch self {

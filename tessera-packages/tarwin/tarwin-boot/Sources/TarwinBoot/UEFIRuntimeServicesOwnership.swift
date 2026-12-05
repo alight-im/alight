@@ -34,7 +34,7 @@ public enum UEFIRuntimeServicesOwnershipFailure: Error, Equatable {
   case runtimeServiceEntryOutsideRuntimeCode(service: UEFIRuntimeService, entryPoint: UInt64)
 }
 
-private func runtimeOwnershipOverlap(
+func bootOwnershipOverlap(
   _ aBase: UInt64, _ aLength: UInt64, _ bBase: UInt64, _ bLength: UInt64
 ) -> UInt64 {
   if aLength == 0 || bLength == 0 { return 0 }
@@ -49,7 +49,7 @@ private func runtimeOwnershipOverlap(
   return min(bLength - distance, aLength)
 }
 
-private func runtimeOwnershipCoverage(current: UInt64, overlap: UInt64, needed: UInt64) -> UInt64 {
+func bootOwnershipCoverage(current: UInt64, overlap: UInt64, needed: UInt64) -> UInt64 {
   guard current < needed else { return needed }
   return current + min(overlap, needed - current)
 }
@@ -60,7 +60,7 @@ private func runtimeOwnershipCoverage(current: UInt64, overlap: UInt64, needed: 
 // for the tables because admission copies every callable entry point before
 // the memory inventory exists; it is not sufficient for the entry points
 // themselves, which must remain firmware code for the machine's life.
-private func runtimeTableBackingKind(_ kind: UInt32, attributes: UInt32) -> Bool {
+func bootFirmwareTableBackingKind(_ kind: UInt32, attributes: UInt32) -> Bool {
   attributes & 0x2000 == 0 && (kind == 1 || kind == 3 || kind == 4 || kind == 5 || kind == 6)
 }
 
@@ -104,21 +104,21 @@ private func runtimeCallableService(_ service: UEFIRuntimeService) -> Bool {
 
     let kind = UInt32(truncatingIfNeeded: flags)
     let attributes = UInt32(truncatingIfNeeded: flags >> 32)
-    let systemOverlap = runtimeOwnershipOverlap(
+    let systemOverlap = bootOwnershipOverlap(
       table.systemTableAddress, table.systemTableBytes, base, length)
     if systemOverlap != 0 {
       if kind == 0 { systemInUsable = true }
-      if runtimeTableBackingKind(kind, attributes: attributes) {
-        systemCovered = runtimeOwnershipCoverage(
+      if bootFirmwareTableBackingKind(kind, attributes: attributes) {
+        systemCovered = bootOwnershipCoverage(
           current: systemCovered, overlap: systemOverlap, needed: table.systemTableBytes)
       }
     }
-    let runtimeOverlap = runtimeOwnershipOverlap(
+    let runtimeOverlap = bootOwnershipOverlap(
       table.runtimeTableAddress, table.runtimeTableBytes, base, length)
     if runtimeOverlap != 0 {
       if kind == 0 { runtimeInUsable = true }
-      if runtimeTableBackingKind(kind, attributes: attributes) {
-        runtimeCovered = runtimeOwnershipCoverage(
+      if bootFirmwareTableBackingKind(kind, attributes: attributes) {
+        runtimeCovered = bootOwnershipCoverage(
           current: runtimeCovered, overlap: runtimeOverlap, needed: table.runtimeTableBytes)
       }
     }
@@ -126,7 +126,7 @@ private func runtimeCallableService(_ service: UEFIRuntimeService) -> Bool {
     for raw in UInt8(0)..<UInt8(14) {
       guard let service = UEFIRuntimeService(rawValue: raw), runtimeCallableService(service),
         let entryPoint = table.entryPoint(service),
-        runtimeOwnershipOverlap(entryPoint, 1, base, length) != 0
+        bootOwnershipOverlap(entryPoint, 1, base, length) != 0
       else { continue }
       if kind == 0 { entryInUsable[Int(raw)] = true }
       if kind == 2 && attributes & 0x2000 == 0 { entryInRuntimeCode[Int(raw)] = true }

@@ -2256,6 +2256,23 @@ tarwin_rv64_cbo_inval_blocks:
 2:  fence iorw, iorw
     ret
 
+/* Zicboz cache-block zeroing. The shape is deliberately the same validated
+ * whole-block span loop as Zicbom maintenance above: rs1=a0, one 64-byte
+ * ascending step per iteration and full fences around the loop. cbo.zero is
+ * a write of zeros to the complete block, not a discard of dirty contents,
+ * so the caller's ordinary memory ownership rules apply. The encoding is
+ * explicit because the baseline cross assembler need not know Zicboz. */
+.globl tarwin_rv64_cbo_zero_blocks
+tarwin_rv64_cbo_zero_blocks:
+    fence iorw, iorw
+    beqz a1, 2f
+1:  .word 0x0045200f              /* cbo.zero (a0) */
+    addi a0, a0, 64
+    addi a1, a1, -1
+    bnez a1, 1b
+2:  fence iorw, iorw
+    ret
+
 /* Guest entry and exit (Tarwin section 23).
  *
  * void tarwin_rv64_guest_run(uint64_t *state)

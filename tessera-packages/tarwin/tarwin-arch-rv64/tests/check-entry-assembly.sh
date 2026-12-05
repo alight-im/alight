@@ -98,7 +98,8 @@ for symbol in \
   tarwin_rv64_mmio_order \
   tarwin_rv64_cbo_clean_blocks \
   tarwin_rv64_cbo_flush_blocks \
-  tarwin_rv64_cbo_inval_blocks; do
+  tarwin_rv64_cbo_inval_blocks \
+  tarwin_rv64_cbo_zero_blocks; do
   grep -q " $symbol\$" "$defined"
 done
 
@@ -194,11 +195,11 @@ if not extension < selector < call or remote.count('ecall') != 1 or remote[-1] !
 if any(line.startswith(('li a0,', 'li a1,', 'mv a0,', 'mv a1,')) for line in remote):
     raise SystemExit('remote instruction fence replaces the caller hart-list arguments')
 PY
-# Zicbom span loops are exact architectural encodings with rs1=a0, one 64-byte
-# ascending step per iteration and full fences around the loop. The operation
-# words are explicit because the baseline cross assembler need not know the
-# extension mnemonic; a substituted immediate, stride or missing completion
-# fence is a link-boundary failure.
+# Zicbom/Zicboz span loops are exact architectural encodings with rs1=a0, one
+# 64-byte ascending step per iteration and full fences around the loop. The
+# operation words are explicit because the baseline cross assembler need not
+# know the extension mnemonic; a substituted immediate, stride or missing
+# completion fence is a link-boundary failure.
 python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
@@ -206,6 +207,7 @@ expect = {
     'tarwin_rv64_cbo_clean_blocks': '.word 0x0015200f',
     'tarwin_rv64_cbo_flush_blocks': '.word 0x0025200f',
     'tarwin_rv64_cbo_inval_blocks': '.word 0x0005200f',
+    'tarwin_rv64_cbo_zero_blocks': '.word 0x0045200f',
 }
 for symbol, word in expect.items():
     lines = text[text.index(symbol + ':') + len(symbol) + 1:].splitlines()
@@ -229,7 +231,7 @@ for symbol, word in expect.items():
         'ret',
     ]
     if body != wanted:
-        raise SystemExit(symbol + ' does not have the exact Zicbom span loop: ' + repr(body))
+        raise SystemExit(symbol + ' does not have the exact cache-block span loop: ' + repr(body))
 PY
 # Kernel per-CPU installation publishes tp and clears sscratch as one
 # transition; no standalone write-ssscratch primitive may remain.

@@ -703,6 +703,12 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/Firmware
 # shape as the architecture probes beside them, but enter idle through the
 # production power ports the kernel composition uses.
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/Tests/Aarch64IdleProbe/run.sh" aarch64-none-none-elf
+# The terminal power transitions are boot-chain integration evidence of the
+# same machine boundary: PSCI SYSTEM_RESET, and SYSTEM_RESET2 where the
+# firmware plane implements it, re-enter the real aarch64 entry object with
+# RAM preserved, then SYSTEM_OFF ends the virtual machine. The probe is
+# assembly-only, so its execution does not depend on Embedded Swift.
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SystemResetProbe/run.sh"
 # The aarch64 hard-lockup watchdog source is the PMUv3 analogue of the x64
 # and rv64 counter probes below: discovery, exact programming, overflow
 # delivery through the real vector entry, claim restart, priority-band
@@ -822,6 +828,11 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv64IdleProbe/run.sh" riscv64-none-none-eabi
+# The rv64 performance port boots against machine-mode firmware implementing
+# SBI CPPC: register-width probing, maximum-before-desired writes, width and
+# firmware refusals, and the surviving target request all execute through the
+# production power-port code at the firmware boundary.
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv64PerformanceProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ProcessorAdmissionProbe/run.sh" riscv64-none-none-eabi

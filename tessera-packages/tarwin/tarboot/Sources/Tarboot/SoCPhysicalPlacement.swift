@@ -146,13 +146,15 @@ private func placementCount(
 ///
 /// `bytes` need not be aligned. A candidate start must be aligned to
 /// `alignment` and the complete half-open extent must fit before the next
-/// exclusion or usable-bank end. Bank edges are rounded inward to
-/// `pageSize` first, exactly as `writeSoCMemoryMap` publishes them: bytes
-/// in a partial outer page are not placement candidates, and two adjacent
-/// memory nodes join only when their shared edge is itself page-aligned.
-/// All suitable starts in all banks have equal weight; there is no per-bank
-/// or per-descriptor bias. `cuts` is caller-owned scratch whose contents are
-/// not meaningful on return. Its capacity must be at least
+/// exclusion or usable-bank end. `alignment` must be at least `pageSize`, so
+/// every candidate is independently page-owned. Adjacent memory nodes are one
+/// contiguous physical extent before their outer edges are rounded inward to
+/// `pageSize`, exactly as `writeSoCMemoryMap` publishes them: bytes in a
+/// partial page at the outside of a contiguous run are not placement
+/// candidates, but an unaligned edge shared by two adjacent nodes is interior
+/// memory. All suitable starts in all banks have equal weight; there is no
+/// per-bank or per-descriptor bias. `cuts` is caller-owned scratch whose
+/// contents are not meaningful on return. Its capacity must be at least
 /// `2 * (reservations.count + pinned.count + 1)`.
 ///
 /// The function inspects memory evidence only. It neither writes memory nor
@@ -170,7 +172,7 @@ public func chooseSoCPhysicalPlacement(
 ) -> SoCPhysicalPlacement? {
   let maxExclusions = Int.max / 2 - 1
   guard !memoryBanks.isEmpty, bytes > 0, isPowerOfTwo(pageSize), pageSize >= 4096,
-    isPowerOfTwo(alignment), alignment >= 4096,
+    isPowerOfTwo(alignment), alignment >= pageSize,
     normalizedSoCSpans(memoryBanks), normalizedSoCSpans(reservations),
     normalizedSoCSpans(pinned),
     pinned.count <= maxExclusions,
@@ -182,25 +184,19 @@ public func chooseSoCPhysicalPlacement(
     var total: UInt64 = 0
     var bankIndex = 0
     while bankIndex < memoryBanks.count {
-      guard let firstStart = alignSoCUp(memoryBanks[bankIndex].base, alignment: pageSize)
-      else { return nil }
-      let firstEnd = endOfSoCSpan(memoryBanks[bankIndex]) & ~(pageSize - 1)
+      let rawStart = memoryBanks[bankIndex].base
+      var rawEnd = endOfSoCSpan(memoryBanks[bankIndex])
       bankIndex += 1
-      if firstStart >= firstEnd { continue }
-      let bankStart = firstStart
-      var bankEnd = firstEnd
-      // Adjacent memory nodes are one physical extent only when inward
-      // rounding leaves no partial-page hole at their shared edge. An
-      // unaligned edge is a hole in the publishable map, never memory the
-      // kernel may receive simply because the hardware rows touch there.
-      while bankIndex < memoryBanks.count {
-        guard let nextStart = alignSoCUp(memoryBanks[bankIndex].base, alignment: pageSize)
-        else { return nil }
-        let nextEnd = endOfSoCSpan(memoryBanks[bankIndex]) & ~(pageSize - 1)
-        guard nextStart < nextEnd, nextStart == bankEnd else { break }
-        bankEnd = nextEnd
+      // Adjacent device-tree memory nodes are one contiguous physical extent.
+      // Join them before page rounding so their shared edge, aligned or not,
+      // is never mistaken for the outer edge of usable memory.
+      while bankIndex < memoryBanks.count && memoryBanks[bankIndex].base == rawEnd {
+        rawEnd = endOfSoCSpan(memoryBanks[bankIndex])
         bankIndex += 1
       }
+      guard let bankStart = alignSoCUp(rawStart, alignment: pageSize) else { return nil }
+      let bankEnd = rawEnd & ~(pageSize - 1)
+      if bankStart >= bankEnd { continue }
       var cutCount = 0
       guard addPlacementCut(cuts, count: &cutCount, value: bankStart),
         addPlacementCut(cuts, count: &cutCount, value: bankEnd),

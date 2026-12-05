@@ -71,7 +71,8 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
     case .denied: return timerError(4)
     case .notEntitled: return timerError(5)
     // A system call arms under locks it may wait for, so it is never busy.
-    case .limit, .busy: return timerError(33)
+    // Fixed completion-reservation storage is kernel memory.
+    case .limit, .busy: return timerError(30)
     }
   }
 

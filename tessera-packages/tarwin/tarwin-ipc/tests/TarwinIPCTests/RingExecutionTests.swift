@@ -189,6 +189,15 @@ final class RingExecutionTests: XCTestCase {
     }
   }
 
+  func testTimerCapacityRefusalCompletesOutOfMemory() {
+    let record = submissionRecord(3, object: 45, key: 89, 1000, 7, 50, 1)
+    ringCapture(record) { work, queue, table in
+      work.backend.timerResult = .limit
+      _ = work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue)
+      XCTAssertEqual(queue.take()?.error, 30)
+    }
+  }
+
   func testMalformedAndUnknownRecordsFailClosedWithCompletions() {
     var malformed = submissionRecord(1, object: 4, key: 93, 1, 0)
     malformed.words[3] = 1

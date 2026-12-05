@@ -23,8 +23,10 @@ final class GpuMediatedQueueScaleBenchmarkTests: XCTestCase {
       XCTFail("render entitlement bit missing")
       return
     }
-    accounting(entitlements: render, executableEntitlements: render) {
-      client, driver, tree, _, _, _ in
+    accounting(
+      entitlements: render | TarwinEntitlement.schedulingRealtime,
+      executableEntitlements: render | TarwinEntitlement.schedulingRealtime
+    ) { client, driver, tree, _, _, _ in
       let capacity = 8
       let slotBytes = 64
       let storage = UnsafeMutableRawPointer.allocate(
@@ -71,7 +73,8 @@ final class GpuMediatedQueueScaleBenchmarkTests: XCTestCase {
             slotBytes: slotBytes,
             slots: UnsafeMutableRawBufferPointer(
               start: storage, count: capacity * slotBytes),
-            lengths: UnsafeMutableBufferPointer(start: lengthPointer, count: capacity))
+            lengths: UnsafeMutableBufferPointer(start: lengthPointer, count: capacity),
+            priority: .realtime)
         else {
           XCTFail("valid mediated queue rejected")
           return

@@ -36,3 +36,14 @@ import Testing
   #expect(!rvCacheMaintenanceSpanValid(base: 0x1000, byteCount: 0, operation: .invalidate))
   #expect(!rvCacheMaintenanceSpanValid(base: UInt64.max - 63, byteCount: 128, operation: .invalidate))
 }
+
+@Test func cacheBlockZeroRequiresWholeBlockOwnership() {
+  #expect(rvCacheBlockZeroSpanValid(base: 0x1000, byteCount: 64))
+  #expect(rvCacheBlockZeroSpanValid(base: 0x1000, byteCount: 4096))
+  #expect(rvCacheBlockZeroSpanValid(base: UInt64.max - 63, byteCount: 64))
+  #expect(!rvCacheBlockZeroSpanValid(base: 0x1001, byteCount: 64))
+  #expect(!rvCacheBlockZeroSpanValid(base: 0x1000, byteCount: 63))
+  #expect(!rvCacheBlockZeroSpanValid(base: 0x1000, byteCount: 65))
+  #expect(!rvCacheBlockZeroSpanValid(base: 0x1000, byteCount: 0))
+  #expect(!rvCacheBlockZeroSpanValid(base: UInt64.max - 63, byteCount: 128))
+}

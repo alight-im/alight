@@ -39,33 +39,26 @@ private func soCInwardRoundedUsableContains(
   banks: UnsafeBufferPointer<SoCMemorySpan>,
   pageSize: UInt64
 ) -> Bool {
-  var inRun = false
-  var runStart: UInt64 = 0
-  var runEnd: UInt64 = 0
   let mask = pageSize - 1
-  for bank in banks {
-    guard bank.base <= UInt64.max - mask else { return false }
-    let start = (bank.base + mask) & ~mask
-    let end = soCSpanEnd(bank) & ~mask
-    guard start < end else {
-      if inRun, soCSpanContains(SoCMemorySpan(base: runStart, length: runEnd - runStart), object) {
-        return true
-      }
-      inRun = false
-      continue
+  var index = 0
+  while index < banks.count {
+    let rawStart = banks[index].base
+    var rawEnd = soCSpanEnd(banks[index])
+    index += 1
+    // Adjacent memory nodes are one physical extent. Only the outer edges of
+    // that extent are rounded inward; a shared unaligned edge is interior RAM.
+    while index < banks.count && banks[index].base == rawEnd {
+      rawEnd = soCSpanEnd(banks[index])
+      index += 1
     }
-    if inRun && start == runEnd {
-      runEnd = end
-    } else {
-      if inRun, soCSpanContains(SoCMemorySpan(base: runStart, length: runEnd - runStart), object) {
-        return true
-      }
-      runStart = start
-      runEnd = end
-      inRun = true
+    guard rawStart <= UInt64.max - mask else { return false }
+    let start = (rawStart + mask) & ~mask
+    let end = rawEnd & ~mask
+    if start < end, soCSpanContains(SoCMemorySpan(base: start, length: end - start), object) {
+      return true
     }
   }
-  return inRun && soCSpanContains(SoCMemorySpan(base: runStart, length: runEnd - runStart), object)
+  return false
 }
 
 private func soCReservationsCover(

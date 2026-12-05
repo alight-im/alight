@@ -7,6 +7,7 @@ private struct RendezvousTransitionHardware: DeepDeadlineTimerHardware {
   var programmed: UInt64? = nil
   var counterReads = 0
   var readHook: (() -> Void)?
+  var programHook: ((UInt64) -> Void)?
 
   mutating func readCounter() -> UInt64 {
     counterReads += 1
@@ -15,6 +16,7 @@ private struct RendezvousTransitionHardware: DeepDeadlineTimerHardware {
   }
 
   mutating func programDeadline(_ counter: UInt64) -> Bool {
+    programHook?(counter)
     programmed = counter
     return true
   }
@@ -676,6 +678,237 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
             XCTAssertEqual(rendezvousPointer.pointee.completion(), .pending(ticket))
           }
         }
+      }
+    }
+  }
+
+  /// Resume repair must not be skipped when the new epoch needs exactly the
+  /// compare value the lane believed was programmed before power was lost.
+  /// Here both lanes believed compare 2000 was armed before the sleep, the
+  /// hardware lost it, and the post-sleep epoch also needs compare 2000.
+  func testMachineResumeDiscardsPreSleepComparatorBeliefOnEveryTarget() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          lane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 71))
+        _ = try XCTUnwrap(
+          remoteLane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 72))
+        XCTAssertEqual(
+          lane.replanComparator(clock: clocks, hardware: &hardware),
+          .armed(counter: 2_000, changed: true, uncertain: false))
+        XCTAssertEqual(
+          remoteLane.replanComparator(clock: clocks, hardware: &remoteHardware),
+          .armed(counter: 2_000, changed: true, uncertain: false))
+        XCTAssertTrue(clock.suspend(counter: 0, authorizedBy: 9))
+
+        // Power loss removed the architectural programs but not the lanes'
+        // bookkeeping. The resumed epoch begins at counter 1000 with Boot at
+        // 1000 ns, so the 2000 ns Boot deadline needs compare 2000 again.
+        hardware.programmed = nil
+        remoteHardware.programmed = nil
+        hardware.counter = 1_000
+        remoteHardware.counter = 1_000
+        var events: [String] = []
+        hardware.programHook = { counter in events.append("localProgram(\(counter))") }
+        remoteHardware.programHook = { counter in events.append("remoteProgram(\(counter))") }
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepResumeClockAndRefreshMachine(
+            sleptNS: 1_000, clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 9, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in true },
+            republishExternal: { _, _, _ in
+              events.append("projection")
+              return true
+            })
+        }
+        guard case .pending(let ticket, let local) = started else {
+          XCTFail("machine resume did not leave exact remote evidence pending: \(started)")
+          return
+        }
+        XCTAssertEqual(
+          local,
+          DeepLaneClockRefresh(
+            publicationsCurrent: true,
+            comparator: .armed(counter: 2_000, changed: true, uncertain: false)))
+        XCTAssertEqual(hardware.programmed, 2_000)
+
+        let outcome = deepServeClockResumeRefresh(
+          on: 2, clock: clock, lane: &remoteLane, hardware: &remoteHardware,
+          rendezvous: rendezvous,
+          republishExternal: { _, _, _ in
+            events.append("projection")
+            return true
+          })
+        XCTAssertEqual(
+          outcome,
+          .acknowledged(
+            ticket: ticket,
+            refresh: DeepLaneClockRefresh(
+              publicationsCurrent: true,
+              comparator: .armed(counter: 2_000, changed: true, uncertain: false))))
+        XCTAssertEqual(remoteHardware.programmed, 2_000)
+        XCTAssertEqual(
+          events,
+          ["projection", "localProgram(2000)", "projection", "remoteProgram(2000)"])
+        XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+        let time = try XCTUnwrap(clock.read(counter: { 1_000 }))
+        XCTAssertEqual(time.monotonic, 0)
+        XCTAssertEqual(time.boot, 1_000)
+      }
+    }
+  }
+
+  func testMachineResumeWithWrongPowerResourcePublishesNothingAndRequestsNoCpu() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      XCTAssertTrue(clock.suspend(counter: 0, authorizedBy: 9))
+      hardware.counter = 1_000
+      let targets = [0, 2]
+      var kicked = false
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepResumeClockAndRefreshMachine(
+          sleptNS: 1_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 7, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { _, _ in
+            kicked = true
+            return true
+          })
+      }
+      XCTAssertEqual(result, .rejected)
+      XCTAssertFalse(kicked)
+      XCTAssertNil(clock.read(counter: { 1_000 }))
+      XCTAssertNil(rendezvous.requestedRefresh(on: 2))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testMachineResumeRequiresTheInitiatorInTheTargetSetBeforePublishing() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      XCTAssertTrue(clock.suspend(counter: 0, authorizedBy: 9))
+      let targets = [2]
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepResumeClockAndRefreshMachine(
+          sleptNS: 1_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 9, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { _, _ in true })
+      }
+      XCTAssertEqual(result, .invalid)
+      XCTAssertNil(clock.read(counter: { 0 }))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+    }
+  }
+
+  func testMachineResumeInterruptFormKeepsPublicationProgramAndKicksInsideTheMask() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+      let clocks = try XCTUnwrap(snapshot)
+      _ = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+          tolerance: .strict, cookie: 73))
+      XCTAssertTrue(clock.suspend(counter: 0, authorizedBy: 9))
+      hardware.counter = 1_000
+      var events: [String] = []
+      hardware.readHook = { events.append("read") }
+      hardware.programHook = { counter in events.append("program(\(counter))") }
+      let targets = [0, 2]
+      let result = targets.withUnsafeBufferPointer { targetBuffer in
+        deepResumeClockAndRefreshMachineInterrupts(
+          sleptNS: 1_000, clock: &clock, lane: &lane, hardware: &hardware,
+          authorizedBy: 9, rendezvous: rendezvous,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { cpu, ticket in
+            events.append("kick(\(cpu),\(ticket))")
+            return true
+          },
+          mask: {
+            events.append("mask")
+            return 91
+          },
+          restore: { ticket in
+            events.append("restore(\(ticket))")
+          })
+      }
+      guard case .pending = result else {
+        XCTFail("machine resume did not start pending: \(result)")
+        return
+      }
+      XCTAssertEqual(events.first, "mask")
+      XCTAssertEqual(events.last, "restore(91)")
+      guard let kickIndex = events.firstIndex(of: "kick(2,1)"),
+        let programIndex = events.firstIndex(of: "program(2000)"),
+        let maskIndex = events.firstIndex(of: "mask"),
+        let restoreIndex = events.firstIndex(of: "restore(91)")
+      else {
+        XCTFail("missing interrupt ordering evidence in \(events)")
+        return
+      }
+      XCTAssertLessThan(maskIndex, programIndex)
+      XCTAssertLessThan(programIndex, kickIndex)
+      XCTAssertLessThan(kickIndex, restoreIndex)
+    }
+  }
+
+  func testResumeTargetServiceInterruptsProgramsAndAcknowledgesBeforeRestoring() throws {
+    try withClockLaneAndRendezvous { clock, lane, hardware, rendezvous in
+      try withRemoteClockLane { remoteLane in
+        var remoteHardware = RendezvousTransitionHardware()
+        let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
+        let clocks = try XCTUnwrap(snapshot)
+        _ = try XCTUnwrap(
+          remoteLane.arm(on: .boot, deadline: 2_000, clock: clocks, counter: 0,
+            tolerance: .strict, cookie: 74))
+        XCTAssertTrue(clock.suspend(counter: 0, authorizedBy: 9))
+        hardware.counter = 1_000
+        remoteHardware.counter = 1_000
+        let targets = [0, 2]
+        let started = targets.withUnsafeBufferPointer { targetBuffer in
+          deepResumeClockAndRefreshMachine(
+            sleptNS: 1_000, clock: &clock, lane: &lane, hardware: &hardware,
+            authorizedBy: 9, rendezvous: rendezvous,
+            initiatingCpu: 0, targets: targetBuffer,
+            kick: { _, _ in true })
+        }
+        guard case .pending(let ticket, _) = started else {
+          XCTFail("machine resume did not leave the remote target pending: \(started)")
+          return
+        }
+        var events: [String] = []
+        remoteHardware.programHook = { counter in events.append("program(\(counter))") }
+        let outcome = deepServeClockResumeRefreshInterrupts(
+          on: 2, clock: clock, lane: &remoteLane, hardware: &remoteHardware,
+          rendezvous: rendezvous,
+          mask: {
+            events.append("mask")
+            return 91
+          },
+          restore: { interruptTicket in
+            events.append("restore(\(interruptTicket))")
+            XCTAssertEqual(rendezvous.completion(), .complete(ticket))
+          })
+        guard case .acknowledged(let acknowledgedTicket, _) = outcome else {
+          XCTFail("resume target service did not acknowledge: \(outcome)")
+          return
+        }
+        XCTAssertEqual(acknowledgedTicket, ticket)
+        XCTAssertEqual(events.first, "mask")
+        XCTAssertEqual(events.last, "restore(91)")
+        guard let programIndex = events.firstIndex(of: "program(2000)"),
+          let maskIndex = events.firstIndex(of: "mask"),
+          let restoreIndex = events.firstIndex(of: "restore(91)")
+        else {
+          XCTFail("missing target interrupt ordering evidence in \(events)")
+          return
+        }
+        XCTAssertLessThan(maskIndex, programIndex)
+        XCTAssertLessThan(programIndex, restoreIndex)
       }
     }
   }

@@ -60,6 +60,7 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
   clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
   targetXmlBytes: UInt64 = 0,
   targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+  targetArchitecture: DebugTargetArchitecture? = nil,
   threadCount: UInt64 = 1,
   currentThread: UInt64 = 1,
   selectThread: (UInt64) -> Bool = { $0 == 1 },
@@ -99,6 +100,7 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
     clearBreakpoint: clearBreakpoint,
     targetXmlBytes: targetXmlBytes,
     targetXmlByte: targetXmlByte,
+    targetArchitecture: targetArchitecture,
     threadCount: threadCount,
     currentThread: currentThread,
     selectThread: selectThread,
@@ -135,6 +137,38 @@ public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
   resumeAll: () -> Void
 ) -> Bool {
   let published = transport.machineStopped(thread: thread, cause: cause) { output.write($0) }
+  if output.overflowed {
+    transport.disconnect(resumeAll: resumeAll)
+    output.removeAll()
+    return published
+  }
+  drainDebugSerialOutput(line: line, output: &output)
+  return published
+}
+
+/// Publish a synchronous all-CPU stop whose reply carries the stopped
+/// thread's expedited frame-pointer, stack-pointer and program-counter
+/// evidence. The register accessors must denote exactly the captured set of
+/// `thread`; otherwise the composition uses the cause-only form above.
+@discardableResult
+public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
+  thread: UInt64,
+  cause: DebugStopCause? = nil,
+  targetArchitecture: DebugTargetArchitecture,
+  registerBytes: UInt64,
+  getRegisterByte: (UInt64) -> UInt8,
+  registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+  line: PolledSerial16550<Registers>,
+  transport: inout DebugTransport,
+  output: inout DebugOutputBuffer,
+  resumeAll: () -> Void
+) -> Bool {
+  let published = transport.machineStopped(
+    thread: thread, cause: cause,
+    targetArchitecture: targetArchitecture,
+    registerBytes: registerBytes,
+    getRegisterByte: getRegisterByte,
+    registerSpan: registerSpan) { output.write($0) }
   if output.overflowed {
     transport.disconnect(resumeAll: resumeAll)
     output.removeAll()

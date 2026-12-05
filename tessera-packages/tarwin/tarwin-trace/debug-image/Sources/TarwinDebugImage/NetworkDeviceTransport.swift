@@ -67,6 +67,7 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
   clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
   targetXmlBytes: UInt64 = 0,
   targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+  targetArchitecture: DebugTargetArchitecture? = nil,
   threadCount: UInt64 = 1,
   currentThread: UInt64 = 1,
   selectThread: (UInt64) -> Bool = { $0 == 1 },
@@ -117,6 +118,7 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
         clearBreakpoint: clearBreakpoint,
         targetXmlBytes: targetXmlBytes,
         targetXmlByte: targetXmlByte,
+        targetArchitecture: targetArchitecture,
         threadCount: threadCount,
         currentThread: currentThread,
         selectThread: selectThread,
@@ -177,6 +179,49 @@ public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevic
   let published = machineStoppedDebugNetworkTransport(
     thread: thread,
     cause: cause,
+    now: now,
+    endpoint: &endpoint,
+    transport: &transport,
+    stream: &stream,
+    resumeAll: resumeAll,
+    emitFrame: { length, byte in
+      if !device.transmitFrame(length: length, byte: byte) {
+        transmissionFailed = true
+      }
+    })
+  if transmissionFailed || device.failed {
+    abandonDebugNetworkDeviceTransport(
+      endpoint: &endpoint, transport: &transport, stream: &stream, resumeAll: resumeAll)
+  }
+  return published
+}
+
+/// Publish the synchronous all-CPU stop through a polled device with the
+/// stopped thread's expedited register evidence in the reply. The accessors
+/// must denote exactly that thread's captured register set.
+@discardableResult
+public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copyable>(
+  thread: UInt64,
+  cause: DebugStopCause? = nil,
+  targetArchitecture: DebugTargetArchitecture,
+  registerBytes: UInt64,
+  getRegisterByte: (UInt64) -> UInt8,
+  registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+  now: UInt64,
+  device: inout Device,
+  endpoint: inout DebugNetworkEndpoint,
+  transport: inout DebugTransport,
+  stream: inout DebugOutputBuffer,
+  resumeAll: () -> Void
+) -> Bool {
+  var transmissionFailed = false
+  let published = machineStoppedDebugNetworkTransport(
+    thread: thread,
+    cause: cause,
+    targetArchitecture: targetArchitecture,
+    registerBytes: registerBytes,
+    getRegisterByte: getRegisterByte,
+    registerSpan: registerSpan,
     now: now,
     endpoint: &endpoint,
     transport: &transport,

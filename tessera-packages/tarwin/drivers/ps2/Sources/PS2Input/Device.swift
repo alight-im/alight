@@ -22,6 +22,7 @@ public struct PS2HIDTransport: HIDTransport {
     case .synapticsTouchpad(let info): return PS2TouchpadFormat.descriptor(info)
     case .elantechTouchpad(let info): return PS2ElantechFormat.descriptor(info)
     case .cypressTouchpad(let info): return PS2CypressFormat.descriptor(info)
+    case .alpsTouchpad(let info): return PS2ALPSFormat.descriptor(info)
     }
   }
   public var reportDescriptorLength: Int { descriptor.count }
@@ -78,6 +79,7 @@ public struct PS2HIDDriver: ~Copyable {
   private var touchpad: PS2SynapticsDecoder?
   private var elantech: PS2ElantechDecoder?
   private var cypress: PS2CypressDecoder?
+  private var alps: PS2ALPSDecoder?
 
   /// The ACPI identities of the controller's two device nodes.
   public static let keyboardHardwareIDs = ["PNP0303", "PNP030B"]
@@ -110,6 +112,9 @@ public struct PS2HIDDriver: ~Copyable {
     if case .cypressTouchpad(let info) = kind {
       cypress = PS2CypressDecoder(info: info)
     }
+    if case .alpsTouchpad(let info) = kind {
+      alps = PS2ALPSDecoder(info: info)
+    }
     self.device = device
   }
 
@@ -124,10 +129,26 @@ public struct PS2HIDDriver: ~Copyable {
     case .synapticsTouchpad: event = touchpad?.accept(byte)
     case .elantechTouchpad: event = elantech?.accept(byte)
     case .cypressTouchpad: event = cypress?.accept(byte)
+    case .alpsTouchpad: event = alps?.accept(byte)
     }
     switch event {
     case nil: return .success(.absorbed)
-    case .report(let bytes): return .success(deliver(bytes, timestampNanoseconds))
+    case .report(let bytes):
+      var outcome = deliver(bytes, timestampNanoseconds)
+      // The ALPS tap-and-drag transition is two input frames of one
+      // hardware packet. Deliver the queued second frame in the same
+      // interrupt rather than wait for motion that may never come.
+      while case .report(let extra)? = alps?.drain() {
+        let next = deliver(extra, timestampNanoseconds)
+        if case .delivered(let notify) = next {
+          if case .delivered(let existing) = outcome {
+            outcome = .delivered(notifyPeer: existing || notify)
+          } else {
+            outcome = next
+          }
+        }
+      }
+      return .success(outcome)
     case .announced:
       // A keyboard forgets what was held when it resets.
       var outcome = PS2ByteOutcome.absorbed
@@ -141,6 +162,9 @@ public struct PS2HIDDriver: ~Copyable {
         outcome = deliver(bytes, timestampNanoseconds)
       }
       if case .cypressTouchpad = kind, case .report(let bytes)? = cypress?.releaseAll() {
+        outcome = deliver(bytes, timestampNanoseconds)
+      }
+      if case .alpsTouchpad = kind, case .report(let bytes)? = alps?.releaseAll() {
         outcome = deliver(bytes, timestampNanoseconds)
       }
       switch controller.replugged(port) {
@@ -166,6 +190,10 @@ public struct PS2HIDDriver: ~Copyable {
       return deliver(bytes, timestampNanoseconds)
     }
     cypress?.resynchronize()
+    if case .report(let bytes)? = alps?.releaseAll() {
+      return deliver(bytes, timestampNanoseconds)
+    }
+    alps?.resynchronize()
     guard case .report(let bytes)? = keyboard.releaseAll() else { return .absorbed }
     return deliver(bytes, timestampNanoseconds)
   }

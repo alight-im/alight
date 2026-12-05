@@ -56,6 +56,7 @@ public func receiveDebugNetworkTransportFrame(
   clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
   targetXmlBytes: UInt64 = 0,
   targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+  targetArchitecture: DebugTargetArchitecture? = nil,
   threadCount: UInt64 = 1,
   currentThread: UInt64 = 1,
   selectThread: (UInt64) -> Bool = { $0 == 1 },
@@ -92,6 +93,7 @@ public func receiveDebugNetworkTransportFrame(
         clearBreakpoint: clearBreakpoint,
         targetXmlBytes: targetXmlBytes,
         targetXmlByte: targetXmlByte,
+        targetArchitecture: targetArchitecture,
         threadCount: threadCount,
         currentThread: currentThread,
         selectThread: selectThread,
@@ -145,6 +147,37 @@ public func machineStoppedDebugNetworkTransport(
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
 ) -> Bool {
   let published = transport.machineStopped(thread: thread, cause: cause) { stream.write($0) }
+  endpoint.poll(
+    now: now, stream: &stream,
+    disconnect: { transport.disconnect(resumeAll: resumeAll) },
+    emitFrame: emitFrame)
+  return published
+}
+
+/// Publish the synchronous all-CPU stop with the stopped thread's captured
+/// expedited register evidence in the protocol reply. The accessors must
+/// denote exactly the captured set of `thread`; otherwise the composition
+/// uses the cause-only form above.
+public func machineStoppedDebugNetworkTransport(
+  thread: UInt64,
+  cause: DebugStopCause? = nil,
+  targetArchitecture: DebugTargetArchitecture,
+  registerBytes: UInt64,
+  getRegisterByte: (UInt64) -> UInt8,
+  registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+  now: UInt64,
+  endpoint: inout DebugNetworkEndpoint,
+  transport: inout DebugTransport,
+  stream: inout DebugOutputBuffer,
+  resumeAll: () -> Void,
+  emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+) -> Bool {
+  let published = transport.machineStopped(
+    thread: thread, cause: cause,
+    targetArchitecture: targetArchitecture,
+    registerBytes: registerBytes,
+    getRegisterByte: getRegisterByte,
+    registerSpan: registerSpan) { stream.write($0) }
   endpoint.poll(
     now: now, stream: &stream,
     disconnect: { transport.disconnect(resumeAll: resumeAll) },

@@ -423,13 +423,13 @@ final class TimerTests: XCTestCase {
     let third = f.create(&calls)
     let port = f.installPort()
     // Fill the slab: four user packets plus two repeating reservations of two
-    // slots each. The next arming must fail with a limit error and leave no
-    // partial state behind.
+    // slots each. The next arming must report kernel-memory exhaustion and
+    // leave no partial state behind.
     let user = PortPacket()
     for _ in 0..<4 { XCTAssertTrue(f.queue.post(user)) }
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSetPeriodic, [timer, 1100, 10, 0, 0, port, 1]).status, 0)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSetPeriodic, [second, 1100, 10, 0, 0, port, 2]).status, 0)
-    XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSet, [third, 1100, 0, 0, port, 3]).code, 33)
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSet, [third, 1100, 0, 0, port, 3]).code, 30)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerCancel, [third]).first, 0)
     _ = user
   }

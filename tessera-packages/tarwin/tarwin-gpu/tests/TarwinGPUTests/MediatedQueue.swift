@@ -24,6 +24,7 @@ final class MediatedQueueTests: XCTestCase {
     capacity: Int = 4,
     slotBytes: Int = 128,
     operation: UInt64 = GpuOperationClass.render,
+    priority: GpuQueuePriority = .default,
     body: (
       inout GpuMediatedQueue, inout GpuContextRegistry,
       UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt16>,
@@ -31,8 +32,9 @@ final class MediatedQueueTests: XCTestCase {
     ) -> ContextBody
   ) -> ContextBody? {
     guard let render = TarwinEntitlement.kmetal(0) else { return nil }
+    let realtime = priority == .realtime ? TarwinEntitlement.schedulingRealtime : 0
     var result: ContextBody?
-    accounting(entitlements: render, executableEntitlements: render) {
+    accounting(entitlements: render | realtime, executableEntitlements: render | realtime) {
       client, driver, tree, _, _, _ in
       let storage = allocation(capacity * slotBytes)
       let lengthPointer = UnsafeMutablePointer<UInt16>.allocate(capacity: capacity)
@@ -71,7 +73,8 @@ final class MediatedQueueTests: XCTestCase {
           nonGpu: 0, tree: tree, retire: retire),
           var queue = GpuMediatedQueue(
             queue: 71, context: proof, allocation: allocation, operation: operation,
-            slotBytes: slotBytes, slots: storageBuffer, lengths: lengths)
+            slotBytes: slotBytes, slots: storageBuffer, lengths: lengths,
+            priority: priority)
         else {
           XCTFail("charged mediated queue rejected")
           return
@@ -173,12 +176,19 @@ final class MediatedQueueTests: XCTestCase {
           slotBytes: 64, slots: validStorage, lengths: validLengths) {
           XCTFail("uncharged private queue storage accepted")
         }
+        if case .some = GpuMediatedQueue(
+          queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
+          slotBytes: 64, slots: validStorage, lengths: validLengths,
+          priority: .realtime) {
+          XCTFail("realtime queue created without realtime admission evidence")
+        }
       }
     }
   }
 
   func testSubmissionCopiesBeforeValidationAndRetiresInExactOrder() {
-    withQueue(capacity: 2) { queue, registry, _, _, client, tree in
+    withQueue(capacity: 2, priority: .realtime) {
+      queue, registry, _, _, client, tree in
       let source = allocation(64)
       defer { source.deallocate() }
       write(0x5a, at: 0, into: source)
@@ -199,6 +209,8 @@ final class MediatedQueueTests: XCTestCase {
       }
       XCTAssertEqual(first.sequence, 1)
       XCTAssertEqual(first.bytes, 64)
+      XCTAssertEqual(queue.priority, .realtime)
+      XCTAssertEqual(first.priority, .realtime)
       XCTAssertEqual(observedFirst, 0x5a, "validation did not use the private copy")
       XCTAssertEqual(observedLast, 0xaa)
 
@@ -272,8 +284,10 @@ final class MediatedQueueTests: XCTestCase {
       XCTFail("render entitlement bit missing")
       return
     }
-    accounting(entitlements: render, executableEntitlements: render) {
-      client, driver, tree, child, _, _ in
+    accounting(
+      entitlements: render | TarwinEntitlement.schedulingRealtime,
+      executableEntitlements: render | TarwinEntitlement.schedulingRealtime
+    ) { client, driver, tree, child, _, _ in
       let storage = allocation(2 * 64)
       let lengthPointer = UnsafeMutablePointer<UInt16>.allocate(capacity: 2)
       lengthPointer.initialize(repeating: 0, count: 2)
@@ -310,7 +324,8 @@ final class MediatedQueueTests: XCTestCase {
             queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
             slotBytes: 64,
             slots: UnsafeMutableRawBufferPointer(start: storage, count: 2 * 64),
-            lengths: UnsafeMutableBufferPointer(start: lengthPointer, count: 2))
+            lengths: UnsafeMutableBufferPointer(start: lengthPointer, count: 2),
+            priority: .realtime)
         else {
           XCTFail("valid mediated queue rejected")
           return
@@ -327,6 +342,13 @@ final class MediatedQueueTests: XCTestCase {
           XCTFail("job policy missing")
           return
         }
+        narrowed.entitlements = render
+        XCTAssertTrue(tree.tighten(child, to: narrowed))
+        XCTAssertNil(
+          queue.submit(
+            client: client, tree: tree, contexts: registry, slotEpoch: 9,
+            bytes: bytes, validate: validate),
+          "realtime mediated submission kept creation-time realtime authority")
         narrowed.entitlements = 0
         XCTAssertTrue(tree.tighten(child, to: narrowed))
         XCTAssertNil(

@@ -47,8 +47,9 @@ final class UserQueueTests: XCTestCase {
 
   func testSystemSubmissionAndCompletionBindingsValidateExactComposition() {
     accounting(
-      entitlements: TarwinEntitlement.kmetal(0)!,
-      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, child, sibling, _ in
+      entitlements: TarwinEntitlement.kmetal(0)! | TarwinEntitlement.schedulingRealtime,
+      executableEntitlements: TarwinEntitlement.kmetal(0)! | TarwinEntitlement.schedulingRealtime
+    ) { client, driver, tree, child, sibling, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -105,12 +106,19 @@ final class UserQueueTests: XCTestCase {
         XCTAssertEqual(submission.use, .submission)
         XCTAssertEqual(submission.queueOffset, 0)
         XCTAssertEqual(completion.queueOffset, 4224)
-        XCTAssertNotNil(
+        guard let pair = GpuUserQueue.validatePair(
+          submission: submission, completion: completion,
+          context: contextProof, operations: GpuOperationClass.render,
+          client: client, tree: tree)
+        else { return XCTFail("disjoint validated rings did not compose as a pair") }
+        XCTAssertEqual(pair.priority, .default)
+        XCTAssertEqual(
           GpuUserQueue.validatePair(
             submission: submission, completion: completion,
             context: contextProof, operations: GpuOperationClass.render,
-            client: client, tree: tree),
-          "disjoint validated rings did not compose as a pair")
+            priority: .realtime, client: client, tree: tree)?.priority,
+          .realtime,
+          "an entitled realtime queue did not carry its exact frozen priority")
         guard let overlappingCompletion = GpuUserQueue.validateSystemCompletion(
           geometry: geometry, allocation: allocation, memory: headers.memory,
           memoryBytes: 12_288, buffer: headers.buffer, domain: headers.domain,
@@ -147,6 +155,20 @@ final class UserQueueTests: XCTestCase {
             client: client, tree: tree),
           "queue publication bypassed the context's operation authority")
         guard var narrowed = tree.policy(child) else { return XCTFail("job policy missing") }
+        narrowed.entitlements = TarwinEntitlement.kmetal(0)!
+        XCTAssertTrue(tree.tighten(child, to: narrowed))
+        XCTAssertNotNil(
+          GpuUserQueue.validatePair(
+            submission: submission, completion: completion,
+            context: contextProof, operations: GpuOperationClass.render,
+            client: client, tree: tree),
+          "a non-realtime queue required the realtime entitlement")
+        XCTAssertNil(
+          GpuUserQueue.validatePair(
+            submission: submission, completion: completion,
+            context: contextProof, operations: GpuOperationClass.render,
+            priority: .realtime, client: client, tree: tree),
+          "a realtime queue published after the job ceiling lost realtime authority")
         narrowed.entitlements = 0
         XCTAssertTrue(tree.tighten(child, to: narrowed))
         XCTAssertNil(

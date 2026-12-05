@@ -15,6 +15,7 @@ func big<S: ByteSource>(_ s: S, p: UInt64, n: UInt64) -> UInt64 {
 public struct FdtCursor {
   public internal(set) var next: UInt64
   public internal(set) var limit: UInt64
+  public internal(set) var total: UInt64
   public internal(set) var names: UInt64
   public internal(set) var namesEnd: UInt64
   public internal(set) var reserve: UInt64
@@ -28,8 +29,8 @@ public struct FdtCursor {
 
 public func openTree<S: ByteSource>(_ s: S) -> FdtCursor {
   var c = FdtCursor(
-    next: 0, limit: 0, names: 0, namesEnd: 0, reserve: 0, reserveEnd: 0, depth: 0, began: false,
-    properties: false, ended: false, failed: true)
+    next: 0, limit: 0, total: 0, names: 0, namesEnd: 0, reserve: 0, reserveEnd: 0, depth: 0,
+    began: false, properties: false, ended: false, failed: true)
   if s.byteCount() < 40 || big(s, p: 0, n: 4) != 0xd00d_feed || big(s, p: 20, n: 4) != 17
     || big(s, p: 24, n: 4) != 16
   {
@@ -54,6 +55,7 @@ public func openTree<S: ByteSource>(_ s: S) -> FdtCursor {
       c.reserve = reserve
       c.reserveEnd = p
       c.next = start
+      c.total = total
       c.limit = start + structSize
       c.names = names
       c.namesEnd = names + nameSize

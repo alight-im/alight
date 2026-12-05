@@ -292,7 +292,7 @@ public struct VirtHandoffLedger: ~Copyable {
     case .protectToRead:
       return records[slot].writeConsumers + records[slot].executeConsumers
     case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
-      .objectDestruction, .purge, .cachePolicyChange, .protectToNone, nil:
+      .objectDestruction, .purge, .cachePolicyChange, .protectToNone, .fileEviction, nil:
       return records[slot].consumers
     }
   }
