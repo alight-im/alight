@@ -1085,14 +1085,19 @@ private final class CompositionDeviceTreeInventoryScratch {
 }
 
 private func admitCompositionDeviceTreeInventory(
+  fixture: CompositionFixture,
   into composition: inout EarlyBootComposition,
   scratch: CompositionDeviceTreeInventoryScratch,
   memory: HostBytes? = nil
 ) -> EarlyBootCompositionFailure? {
-  if case .failure(let failure) = composition.admitDeviceTreeProcessorInventory(
-    memory ?? compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage)
-  { return failure }
-  return nil
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      memory ?? compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
+      map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  return failure
 }
 
 private func admitCompositionPSCI(
@@ -1138,7 +1143,7 @@ private func publishARMCompositionPopulation(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   #expect(composition.admittedDeviceTreeProcessorCount == 2)
   try #require(admitCompositionPSCI(into: &composition) == nil)
   #expect(composition.aarch64PSCIDiscovery == .deviceTree)
@@ -1193,7 +1198,7 @@ private func publishARMCompositionPopulation(
   let scratch = CompositionDeviceTreeInventoryScratch()
   #expect(
     admitCompositionDeviceTreeInventory(
-      into: &composition, scratch: scratch,
+      fixture: fixture, into: &composition, scratch: scratch,
       memory: compositionDeviceTreeMemory(tree: duplicateTree))
       == .deviceTreeInventoryAdmission(.duplicateProcessorHardwareID(hardwareID: 0)))
 }
@@ -1203,10 +1208,66 @@ private func publishARMCompositionPopulation(
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   #expect(
-    admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch)
+    admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch)
       == .processorInventoryAlreadyAdmitted)
+}
+
+@Test func deviceTreeInventoryInUsableMemoryIsRefusedBeforeAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var map = fixture.map
+  map[6 * 32 + 16] = 0
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  var failure: EarlyBootCompositionFailure?
+  map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
+      map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .deviceTreeInventoryOwnership(.deviceTreeInUsableMemory))
+  #expect(composition.admittedDeviceTreeProcessorCount == nil)
+  try #require(
+    admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
+}
+
+@Test func uncoveredDeviceTreeInventoryMemoryIsRefusedBeforeAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var map = fixture.map
+  map[6 * 32 + 16] = 2
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  var failure: EarlyBootCompositionFailure?
+  map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
+      map: bytes, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  #expect(failure == .deviceTreeInventoryOwnership(.uncoveredDeviceTree))
+  #expect(composition.admittedDeviceTreeProcessorCount == nil)
+}
+
+@Test func deviceTreeInventoryRejectsASubstitutedMemoryMapBeforeParsing() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { bytes in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
+      map: bytes, at: fixture.mapAddress + 32)
+    { failure = exact }
+  }
+  #expect(
+    failure == .memoryMapAddressMismatch(
+      admitted: fixture.mapAddress, presented: fixture.mapAddress + 32))
+  #expect(composition.admittedDeviceTreeProcessorCount == nil)
 }
 
 @Test func publicationRejectsAnInventoryParsedForAnotherProcessorFamily() throws {
@@ -1215,9 +1276,14 @@ private func publishARMCompositionPopulation(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  if case .failure = composition.admitDeviceTreeProcessorInventory(
-    compositionDeviceTreeMemory(), family: .rv64, into: scratch.storage)
-  {
+  var admissionFailure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitDeviceTreeProcessorInventory(
+      compositionDeviceTreeMemory(), family: .rv64, into: scratch.storage,
+      map: map, at: fixture.mapAddress)
+    { admissionFailure = failure }
+  }
+  if admissionFailure != nil {
     Issue.record("valid rv64 device-tree inventory refused")
     return
   }
@@ -1630,7 +1696,7 @@ private func compositionDrive(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   #expect(
     publishARMCompositionPopulation(
       inventory: compositionDeviceTreeInventory(), composition: &composition)
@@ -1643,7 +1709,7 @@ private func compositionDrive(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionDeviceTreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var doorbells = 0
@@ -1675,14 +1741,19 @@ private func admitCompositionHSM(
 }
 
 private func admitCompositionRV64TreeInventory(
+  fixture: CompositionFixture,
   into composition: inout EarlyBootComposition,
   scratch: CompositionDeviceTreeInventoryScratch,
   memory: HostBytes? = nil
 ) -> EarlyBootCompositionFailure? {
-  if case .failure(let failure) = composition.admitDeviceTreeProcessorInventory(
-    memory ?? compositionDeviceTreeMemory(), family: .rv64, into: scratch.storage)
-  { return failure }
-  return nil
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      memory ?? compositionDeviceTreeMemory(), family: .rv64, into: scratch.storage,
+      map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  return failure
 }
 
 private func publishRV64CompositionPopulation(
@@ -1760,7 +1831,7 @@ private func publishRV64CompositionPopulation(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionRV64TreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   #expect(
     publishRV64CompositionPopulation(
       inventory: compositionDeviceTreeInventory(), composition: &composition)
@@ -1773,7 +1844,7 @@ private func publishRV64CompositionPopulation(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionRV64TreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   try #require(admitCompositionHSM(into: &composition) == nil)
   let failure = publishRV64CompositionPopulation(
     inventory: compositionDeviceTreeInventory(), composition: &composition)
@@ -1786,7 +1857,7 @@ private func publishRV64CompositionPopulation(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionRV64TreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
   var doorbells = 0
@@ -1813,7 +1884,7 @@ private func publishRV64CompositionPopulation(
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
   let scratch = CompositionDeviceTreeInventoryScratch()
-  try #require(admitCompositionRV64TreeInventory(into: &composition, scratch: scratch) == nil)
+  try #require(admitCompositionRV64TreeInventory(fixture: fixture, into: &composition, scratch: scratch) == nil)
   try #require(admitCompositionHSM(into: &composition) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)

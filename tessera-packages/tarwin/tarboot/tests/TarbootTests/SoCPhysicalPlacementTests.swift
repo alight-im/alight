@@ -141,18 +141,16 @@ private func rejectionThreshold(_ count: UInt64) -> UInt64 {
   #expect(choose(banks: banks, bytes: 3 * p, word: 7) == .placement(base + 3 * p))
 }
 
-@Test func soCPlacementKeepsUnalignedAdjacentBankEdgesOutOfTheDraw() {
+@Test func soCPlacementTreatsAnUnalignedSharedBankEdgeAsInteriorMemory() {
   let p: UInt64 = 4096
   let base: UInt64 = 0x4000_0000
   let banks = [
     SoCMemorySpan(base: base, length: p + p / 2),
     SoCMemorySpan(base: base + p + p / 2, length: 2 * p + p / 2),
   ]
-  // The two nodes touch at base + 1.5 pages, so inward rounding leaves the
-  // whole second page outside the publishable memory map. The usable positions
-  // are base, base + 2 pages and base + 3 pages; with three positions, words
-  // 3...5 are outside the rejection tail and select those positions in order.
-  #expect(choose(banks: banks, bytes: p, word: 3) == .placement(base))
-  #expect(choose(banks: banks, bytes: p, word: 4) == .placement(base + 2 * p))
-  #expect(choose(banks: banks, bytes: p, word: 5) == .placement(base + 3 * p))
+  // The nodes touch at base + 1.5 pages. Their contiguous physical extent is
+  // four whole pages, so a two-page allocation may start on the page straddling
+  // that unaligned node boundary. Three positions reject word 0; word 4 has
+  // rank 1 among the accepted residue cycle.
+  #expect(choose(banks: banks, bytes: 2 * p, word: 4) == .placement(base + p))
 }

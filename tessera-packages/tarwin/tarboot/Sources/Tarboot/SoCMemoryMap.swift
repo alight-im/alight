@@ -239,20 +239,24 @@ private func addClippedCuts(
 /// Compose the Appendix A.1 physical memory map for a raw SoC payload.
 ///
 /// `memoryBanks` is the authoritative device-tree memory inventory, sorted by
-/// base and free of overlaps. `reservations` is the normalized static reserved
-/// inventory, sorted, disjoint and already expanded outward to `pageSize`.
-/// The boot-set and boot-information extents are whole pinned pages: their
-/// bases and lengths are `pageSize` multiples even when the archive payload is
-/// shorter. The device-tree, boot-set and boot-information extents must be
-/// pairwise disjoint and wholly contained in usable memory after the bank
-/// edges are rounded inward to `pageSize`. The pinned boot-set and boot-
+/// base and free of overlaps. Adjacent memory nodes form one contiguous
+/// physical extent before page rounding. `reservations` is the normalized
+/// static reserved inventory, sorted, disjoint and already expanded outward to
+/// `pageSize`. The boot-set and boot-information extents are whole pinned
+/// pages: their bases and lengths are `pageSize` multiples even when the
+/// archive payload is shorter. The device-tree, boot-set and boot-information
+/// extents must be pairwise disjoint and wholly contained in usable memory
+/// after the outer edges of each contiguous bank run are rounded inward to
+/// `pageSize`. The pinned boot-set and boot-
 /// information extents must also be disjoint from every static reservation.
 /// When `kernel` is present it is the exact whole-page randomized kernel
 /// extent returned by `placeMeasuredKernelOnSoC`; it is disjoint from every
 /// other reservation and is published as reserved memory, never usable RAM.
 ///
 /// Usable fragments are rounded inward; reservations are rounded outward.
-/// Bytes in a partial page at a bank edge are omitted rather than released.
+/// Bytes in a partial page at the outside of a contiguous bank run are omitted
+/// rather than released, while an unaligned edge shared by adjacent nodes is
+/// interior memory and remains owned.
 /// `panicRecord`, when present, is the panic record region (decision
 /// BO-081): whole pages inside the static reservations and disjoint from
 /// every extent above, published with the type "panic record".
@@ -319,46 +323,42 @@ public func writeSoCMemoryMap(
   if let kernel, spansIntersect(kernel, treeReservation) { return nil }
   if let panicRecord, spansIntersect(panicRecord, treeReservation) { return nil }
 
-  // Validate containment against inward-rounded usable memory. The loop also
-  // rejects a bank whose own rounding wraps or becomes empty in its entirety;
-  // an empty tail fragment is simply omitted when another bank remains usable.
+  // Validate containment against inward-rounded contiguous memory runs. The
+  // loop also rejects a run whose own rounding wraps; an empty outer fragment
+  // is simply omitted when another run remains usable.
   var anyUsable = false
-  for bank in memoryBanks {
-    guard let start = alignUp(bank.base, alignment: pageSize) else { return nil }
-    let end = alignDown(spanEnd(bank), alignment: pageSize)
+  var usableIndex = 0
+  while usableIndex < memoryBanks.count {
+    let rawStart = memoryBanks[usableIndex].base
+    var rawEnd = spanEnd(memoryBanks[usableIndex])
+    usableIndex += 1
+    while usableIndex < memoryBanks.count && memoryBanks[usableIndex].base == rawEnd {
+      rawEnd = spanEnd(memoryBanks[usableIndex])
+      usableIndex += 1
+    }
+    guard let start = alignUp(rawStart, alignment: pageSize) else { return nil }
+    let end = alignDown(rawEnd, alignment: pageSize)
     if start < end { anyUsable = true }
   }
   guard anyUsable else { return nil }
 
   func usableBankContaining(_ span: SoCMemorySpan) -> Bool {
-    // Adjacent memory nodes are one physical extent. Inward rounding can still
-    // separate them when their shared edge is not page-aligned; only an exact
-    // whole-page edge joins the usable runs.
-    var inRun = false
-    var runStart: UInt64 = 0
-    var runEnd: UInt64 = 0
-    for bank in memoryBanks {
-      guard let start = alignUp(bank.base, alignment: pageSize) else { return false }
-      let end = alignDown(spanEnd(bank), alignment: pageSize)
-      guard start < end else {
-        if inRun && spanContains(SoCMemorySpan(base: runStart, length: runEnd - runStart), span) {
-          return true
-        }
-        inRun = false
-        continue
+    var index = 0
+    while index < memoryBanks.count {
+      let rawStart = memoryBanks[index].base
+      var rawEnd = spanEnd(memoryBanks[index])
+      index += 1
+      while index < memoryBanks.count && memoryBanks[index].base == rawEnd {
+        rawEnd = spanEnd(memoryBanks[index])
+        index += 1
       }
-      if inRun && start == runEnd {
-        runEnd = end
-      } else {
-        if inRun && spanContains(SoCMemorySpan(base: runStart, length: runEnd - runStart), span) {
-          return true
-        }
-        runStart = start
-        runEnd = end
-        inRun = true
+      guard let start = alignUp(rawStart, alignment: pageSize) else { return false }
+      let end = alignDown(rawEnd, alignment: pageSize)
+      if start < end && spanContains(SoCMemorySpan(base: start, length: end - start), span) {
+        return true
       }
     }
-    return inRun && spanContains(SoCMemorySpan(base: runStart, length: runEnd - runStart), span)
+    return false
   }
   guard usableBankContaining(deviceTree), usableBankContaining(bootSet),
     usableBankContaining(bootInformation),
@@ -368,9 +368,20 @@ public func writeSoCMemoryMap(
 
   func pass(write: Bool) -> Int? {
     var emitted = 0
-    for bank in memoryBanks {
-      guard let bankStart = alignUp(bank.base, alignment: pageSize) else { return nil }
-      let bankEnd = alignDown(spanEnd(bank), alignment: pageSize)
+    var bankIndex = 0
+    while bankIndex < memoryBanks.count {
+      let rawStart = memoryBanks[bankIndex].base
+      var rawEnd = spanEnd(memoryBanks[bankIndex])
+      bankIndex += 1
+      // Contiguous nodes are rounded as one extent. Rounding each node first
+      // would drop the complementary halves of the page containing their
+      // shared unaligned edge even though no hole exists there.
+      while bankIndex < memoryBanks.count && memoryBanks[bankIndex].base == rawEnd {
+        rawEnd = spanEnd(memoryBanks[bankIndex])
+        bankIndex += 1
+      }
+      guard let bankStart = alignUp(rawStart, alignment: pageSize) else { return nil }
+      let bankEnd = alignDown(rawEnd, alignment: pageSize)
       if bankStart >= bankEnd { continue }
       var cutCount = 0
       guard addCut(cuts, count: &cutCount, value: bankStart),

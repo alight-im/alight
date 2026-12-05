@@ -121,7 +121,9 @@ private func timerError(_ result: TimerArmResult) -> UInt32 {
   case .wrongType: return 3
   case .denied: return 4
   case .notEntitled: return 5
-  case .limit, .busy: return 33
+  // Fixed completion-reservation storage is kernel memory. A busy ring
+  // backend is retried before this mapping is reached.
+  case .limit, .busy: return 30
   }
 }
 

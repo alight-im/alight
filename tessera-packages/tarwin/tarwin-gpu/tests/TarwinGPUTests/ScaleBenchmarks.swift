@@ -367,8 +367,9 @@ final class GpuScaleBenchmarkTests: XCTestCase {
 
   func testUserQueueValidationCostDoesNotGrowAtScale() {
     accounting(
-      entitlements: TarwinEntitlement.kmetal(0)!,
-      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
+      entitlements: TarwinEntitlement.kmetal(0)! | TarwinEntitlement.schedulingRealtime,
+      executableEntitlements: TarwinEntitlement.kmetal(0)! | TarwinEntitlement.schedulingRealtime
+    ) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -445,7 +446,7 @@ final class GpuScaleBenchmarkTests: XCTestCase {
               GpuUserQueue.validatePair(
                 submission: submission, completion: completion,
                 context: proof, operations: GpuOperationClass.render,
-                client: client, tree: tree) != nil,
+                priority: .realtime, client: client, tree: tree) != nil,
               let sharedSubmission = GpuUserQueue.validateSharedVirtualSubmission(
                 geometry: geometry, allocation: allocation, memory: memory,
                 memoryBytes: 12_288, mapping: processMapping, queueOffset: 0,
@@ -459,7 +460,7 @@ final class GpuScaleBenchmarkTests: XCTestCase {
               GpuUserQueue.validatePair(
                 submission: sharedSubmission, completion: sharedCompletion,
                 context: proof, operations: GpuOperationClass.render,
-                client: client, tree: tree) != nil
+                priority: .realtime, client: client, tree: tree) != nil
             { accepted &+= 1 }
             if (iteration + 1) % batch == 0 {
               let end = Self.nanoseconds()

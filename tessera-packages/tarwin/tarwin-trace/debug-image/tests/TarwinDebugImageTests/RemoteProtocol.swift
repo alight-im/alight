@@ -33,7 +33,8 @@ private func runBytes(
   readMemoryOverride: ((UInt64) -> UInt8?)? = nil,
   textOffset: UInt64? = nil,
   dataOffset: UInt64? = nil,
-  reliableTransport: Bool = false
+  reliableTransport: Bool = false,
+  targetArchitecture: DebugTargetArchitecture? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
   var session = session
@@ -80,6 +81,10 @@ private func runBytes(
     targetXmlByte: { index in
       if let xmlByte { return xmlByte(index) }
       return index < xml.count ? xml[Int(index)] : nil
+    },
+    targetArchitecture: targetArchitecture,
+    registerSpan: { number in
+      targetArchitecture?.registerSpan(number)
     },
     textOffset: textOffset,
     dataOffset: dataOffset,
@@ -483,6 +488,90 @@ private struct ThreadedMachine {
   #expect(unpack(runBytes(packetBytes("qC"), &machine, session: session).1) == "QC1")
   #expect(unpack(runBytes(packetBytes("Hg1"), &machine, session: session).1) == "OK")
   #expect(unpack(runBytes(packetBytes("p0"), &machine, session: session).1) == "")
+}
+
+private func putRegister64(_ value: UInt64, at offset: Int, into registers: inout [UInt8]) {
+  for byte in 0..<8 {
+    registers[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
+  }
+}
+
+@Test func stopRepliesCarryTheArchitectureExpeditedRegisterEvidence() {
+  let cases: [(DebugTargetArchitecture, [UInt64], [UInt64])] = [
+    (.aarch64, [29, 31, 32], [0x1122_3344_5566_7788, 0x2122_3344_5566_7788, 0x3122_3344_5566_7788]),
+    (.x64, [6, 7, 16], [0x4122_3344_5566_7788, 0x5122_3344_5566_7788, 0x6122_3344_5566_7788]),
+    (.rv64, [8, 2, 32], [0x7122_3344_5566_7788, 0x8122_3344_5566_7788, 0x9122_3344_5566_7788]),
+  ]
+  for (architecture, numbers, values) in cases {
+    var machine = Machine(
+      registers: .init(repeating: 0, count: Int(architecture.registerBytes)), memory: [])
+    for index in 0..<3 {
+      let span = architecture.registerSpan(numbers[index])
+      #expect(span?.bytes == 8)
+      if let span {
+        putRegister64(values[index], at: Int(span.offset), into: &machine.registers)
+      }
+    }
+    let result = runBytes(
+      packetBytes("?"), &machine, session: stoppedSession(),
+      targetArchitecture: architecture)
+    #expect(result.0 == .replied)
+    let payload = unpack(result.1) ?? ""
+    #expect(payload.hasPrefix("T05"))
+    for index in 0..<3 {
+      if let span = architecture.registerSpan(numbers[index]) {
+        let number = String(numbers[index], radix: 16)
+        let bytes = machine.registers[Int(span.offset)..<Int(span.offset + span.bytes)]
+        let wire = bytes.map { String(format: "%02x", $0) }.joined()
+        #expect(payload.contains("\(number):\(wire);"))
+      }
+    }
+  }
+}
+
+@Test func aThreadStopInfoAnswerDoesNotAttributeTheSelectedRegistersToAnotherThread() {
+  let architecture = DebugTargetArchitecture.x64
+  var selectedRegisters = [UInt8](repeating: 0, count: Int(architecture.registerBytes))
+  if let span = architecture.registerSpan(16) {
+    putRegister64(0x1122_3344_5566_7788, at: Int(span.offset), into: &selectedRegisters)
+  }
+  var session = RemoteStop()
+  #expect(session.connect(true, true) { true })
+
+  func runThreadPacket(_ text: String, threadCount: UInt64) -> String? {
+    let bytes = packetBytes(text)
+    var output: [UInt8] = []
+    _ = handleDebugPacket(
+      &session, UInt64(bytes.count), { bytes[Int($0)] },
+      registerBytes: architecture.registerBytes,
+      getRegisterByte: { selectedRegisters[Int($0)] },
+      setRegisterByte: { _, _ in false },
+      readMemory: { _ in nil }, writeMemory: { _, _ in false },
+      continueAll: { true }, stepAll: { true },
+      targetArchitecture: architecture,
+      threadCount: threadCount, currentThread: 1,
+      selectThread: { _ in true },
+      registerSpan: { architecture.registerSpan($0) },
+      send: { output.append($0) })
+    return unpack(output)
+  }
+
+  #expect(runThreadPacket("?", threadCount: 2)?.contains("10:") == true)
+  let other = runThreadPacket("qThreadStopInfo2", threadCount: 2)
+  #expect(other == "T05thread:2;")
+  #expect(other?.contains("10:") == false)
+}
+
+@Test func anUndescribedExpeditedRegisterIsOmittedRatherThanInvented() {
+  var output: [UInt8] = []
+  replyStop(
+    thread: 0, targetArchitecture: .x64,
+    registerBytes: 8,
+    getRegisterByte: { _ in 0xaa },
+    registerSpan: { number in
+      number == 6 ? (offset: 0, bytes: 8) : nil
+    }) { output.append($0) }
+  #expect(unpack(output) == "T056:aaaaaaaaaaaaaaaa;")
 }
 
 @Test func stopReplyEncodesEveryExactCauseField() {

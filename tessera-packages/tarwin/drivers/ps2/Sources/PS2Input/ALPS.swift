@@ -1,0 +1,400 @@
+// ALPS PS/2 touchpads in protocol versions 1 and 2, in their native
+// absolute mode: the model facts needed to bring one up, and the six-byte
+// absolute packets turned into precision-touchpad HID reports.
+
+/// Which form a model's extra front and back buttons use.
+public enum PS2ALPSFrontBackButtons: Equatable, Sendable {
+  case none
+  /// Back is byte 0 bit 4 and forward byte 2 bit 2.
+  case firstForm
+  /// Back is byte 3 bit 2 and forward byte 2 bit 2; both together are the
+  /// middle button instead.
+  case secondForm
+}
+
+/// Everything a protocol version 1 or 2 ALPS touchpad answers about
+/// itself. The device and firmware values are the E7 and EC report bytes
+/// joined high byte first; distances are in the sensor's units.
+public struct PS2ALPSTouchpadInfo: Equatable, Sendable {
+  public let protocolVersion: Int
+  public let deviceID: UInt32
+  public let firmwareVersion: UInt32
+  public let byte0: UInt8
+  public let mask0: UInt8
+  public let hasPassThrough: Bool
+  public let hasDualPoint: Bool
+  public let hasWheel: Bool
+  public let frontBackButtons: PS2ALPSFrontBackButtons
+  public let hasFourButtons: Bool
+  /// Whether the model can insert a bare PS/2 packet into the middle of an
+  /// absolute packet. Such models are not selected by this driver yet.
+  public let usesInterleavedPackets: Bool
+
+  public init(
+    protocolVersion: Int, deviceID: UInt32, firmwareVersion: UInt32,
+    byte0: UInt8, mask0: UInt8, hasPassThrough: Bool = false,
+    hasDualPoint: Bool = false, hasWheel: Bool = false,
+    frontBackButtons: PS2ALPSFrontBackButtons = .none,
+    hasFourButtons: Bool = false, usesInterleavedPackets: Bool = false
+  ) {
+    self.protocolVersion = protocolVersion
+    self.deviceID = deviceID
+    self.firmwareVersion = firmwareVersion
+    self.byte0 = byte0
+    self.mask0 = mask0
+    self.hasPassThrough = hasPassThrough
+    self.hasDualPoint = hasDualPoint
+    self.hasWheel = hasWheel
+    self.frontBackButtons = frontBackButtons
+    self.hasFourButtons = hasFourButtons
+    self.usesInterleavedPackets = usesInterleavedPackets
+  }
+
+  public let xMaximum = 1023
+  public let yMaximum = 767
+
+  /// A product identity the pass-through PS/2 identity cannot carry: the
+  /// model signature's low two bytes.
+  var product: UInt16 { UInt16(truncatingIfNeeded: deviceID) }
+
+  var packetBytes: Int { 6 }
+  var contactCount: Int { 1 }
+  var firmwareContactCount: Int { 1 }
+
+  /// The HID report's generic buttons are left, right and middle, then
+  /// forward and back. A four-direction model has left and right followed
+  /// by its four direction buttons and no middle.
+  var buttonCount: Int {
+    if hasFourButtons { return 6 }
+    if frontBackButtons != .none { return 5 }
+    return 3
+  }
+}
+
+enum PS2ALPSFormat {
+  private static func append16(_ bytes: inout [UInt8], _ item: UInt8, _ value: Int) {
+    bytes += [item, UInt8(truncatingIfNeeded: value), UInt8(truncatingIfNeeded: value >> 8)]
+  }
+
+  private static func logicalRange(_ bytes: inout [UInt8], maximum: Int) {
+    bytes += [0x15, 0x00]
+    append16(&bytes, 0x26, maximum)
+  }
+
+  /// The descriptor of the single-contact HID precision touchpad the
+  /// driver translates to: confidence and tip flags, contact identifier,
+  /// X and Y, pressure, the firmware contact count, the optional wheel and
+  /// wired buttons.
+  static func descriptor(_ info: PS2ALPSTouchpadInfo) -> [UInt8] {
+    var bytes: [UInt8] = [
+      0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01,
+      0x09, 0x22, 0xa1, 0x02,
+      0x15, 0x00, 0x25, 0x01, 0x09, 0x47, 0x09, 0x42,
+      0x95, 0x02, 0x75, 0x01, 0x81, 0x02,
+      0x95, 0x01, 0x75, 0x03, 0x25, 0x00, 0x09, 0x51, 0x81, 0x02,
+      0x75, 0x01, 0x95, 0x03, 0x81, 0x03,
+      0x05, 0x01,
+    ]
+    logicalRange(&bytes, maximum: info.xMaximum)
+    bytes += [0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02]
+    logicalRange(&bytes, maximum: info.yMaximum)
+    bytes += [
+      0x09, 0x31, 0x81, 0x02,
+      0x05, 0x0d, 0x15, 0x00, 0x25, 0x7f, 0x75, 0x08,
+      0x09, 0x30, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x54, 0x15, 0x00, 0x25, 0x01,
+      0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    ]
+    if info.hasWheel {
+      // The wheel bits encode one relative detent count per packet, from
+      // -7 through 8. It is a generic-desktop wheel inside the same report.
+      bytes += [
+        0x05, 0x01, 0x09, 0x38, 0x15, 0xf9, 0x25, 0x08,
+        0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+      ]
+    }
+    bytes += [
+      0x05, 0x09, 0x19, 0x01, 0x29, UInt8(info.buttonCount),
+      0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+      0x95, UInt8(info.buttonCount), 0x81, 0x02,
+    ]
+    let padding = 8 - info.buttonCount
+    if padding > 0 { bytes += [0x75, UInt8(padding), 0x95, 0x01, 0x81, 0x03] }
+    bytes.append(0xc0)
+    return bytes
+  }
+
+  static let contactBytes = 6
+
+  static func reportBytes(_ info: PS2ALPSTouchpadInfo) -> Int {
+    // Identifier, contact, contact count, the optional wheel and the
+    // one-byte button field.
+    1 + contactBytes + 1 + (info.hasWheel ? 1 : 0) + 1
+  }
+}
+
+private struct PS2ALPSContact: Equatable {
+  var active = false
+  var confident = false
+  var x = 0
+  var y = 0
+  var pressure = 0
+}
+
+/// The stateful decoder of one touchpad's absolute packet stream. Bare
+/// three-byte PS/2 packets from a pass-through pointing device are dropped
+/// whole so they cannot desynchronize the absolute stream; trackstick
+/// movement packets inside the absolute stream update the shared buttons
+/// but are not touches.
+struct PS2ALPSDecoder {
+  let info: PS2ALPSTouchpadInfo
+  private var packet: [UInt8] = []
+  private var barePacketBytes = 0
+  private var contact = PS2ALPSContact()
+  private var buttonState: UInt8 = 0
+  private var reportedContactCount = 0
+  private var wheelDelta = 0
+  private var previousFinger = false
+  private var queued: [PS2DecoderEvent] = []
+
+  init(info: PS2ALPSTouchpadInfo) {
+    self.info = info
+    packet.reserveCapacity(info.packetBytes)
+  }
+
+  mutating func resynchronize() {
+    packet.removeAll(keepingCapacity: true)
+    barePacketBytes = 0
+    queued.removeAll(keepingCapacity: true)
+  }
+
+  /// A report with the contact and buttons up, used when the device may
+  /// have forgotten what was held over sleep. Nil when nothing was down.
+  mutating func releaseAll() -> PS2DecoderEvent? {
+    let needed = contact.active || contact.confident || buttonState != 0
+    resynchronize()
+    contact = PS2ALPSContact()
+    reportedContactCount = 0
+    wheelDelta = 0
+    buttonState = 0
+    previousFinger = false
+    guard needed else { return nil }
+    return .report(report())
+  }
+
+  /// A second report generated by one packet, used for the hardware's
+  /// tap-and-drag break. The driver drains it immediately after the first.
+  mutating func drain() -> PS2DecoderEvent? {
+    guard !queued.isEmpty else { return nil }
+    return queued.removeFirst()
+  }
+
+  private func validFirst(_ byte: UInt8) -> Bool {
+    byte & info.mask0 == info.byte0
+  }
+
+  private func clampedX(_ value: Int) -> Int {
+    min(info.xMaximum, max(0, value))
+  }
+
+  private func clampedY(_ value: Int) -> Int {
+    min(info.yMaximum, max(0, value))
+  }
+
+  private func report() -> [UInt8] {
+    var flags: UInt8 = contact.active ? 2 : 0
+    if contact.confident { flags |= 1 }
+    var bytes: [UInt8] = [
+      1,
+      flags,
+      UInt8(truncatingIfNeeded: contact.x), UInt8(truncatingIfNeeded: contact.x >> 8),
+      UInt8(truncatingIfNeeded: contact.y), UInt8(truncatingIfNeeded: contact.y >> 8),
+      UInt8(truncatingIfNeeded: contact.pressure),
+      UInt8(truncatingIfNeeded: reportedContactCount),
+    ]
+    if info.hasWheel {
+      bytes.append(UInt8(bitPattern: Int8(truncatingIfNeeded: wheelDelta)))
+    }
+    bytes.append(buttonState)
+    return bytes
+  }
+
+  private func buttons(for bytes: [UInt8], versionOne: Bool) -> UInt8 {
+    var left = false
+    var right = false
+    var middle = false
+    if versionOne {
+      left = bytes[2] & 0x10 != 0
+      right = bytes[2] & 0x08 != 0
+    } else {
+      left = bytes[3] & 0x01 != 0
+      right = bytes[3] & 0x02 != 0
+      middle = bytes[3] & 0x04 != 0
+    }
+
+    var forward = false
+    var back = false
+    switch info.frontBackButtons {
+    case .none:
+      break
+    case .firstForm:
+      back = bytes[0] & 0x10 != 0
+      forward = bytes[2] & 0x04 != 0
+    case .secondForm:
+      back = bytes[3] & 0x04 != 0
+      forward = bytes[2] & 0x04 != 0
+      if forward, back {
+        middle = true
+        forward = false
+        back = false
+      }
+    }
+
+    var value: UInt8 = (left ? 1 : 0) | (right ? 2 : 0)
+    if info.hasFourButtons {
+      if bytes[2] & 0x04 != 0 { value |= 4 }
+      if bytes[0] & 0x10 != 0 { value |= 8 }
+      if bytes[3] & 0x04 != 0 { value |= 16 }
+      if bytes[0] & 0x20 != 0 { value |= 32 }
+    } else {
+      if middle { value |= 4 }
+      if info.frontBackButtons != .none {
+        if forward { value |= 8 }
+        if back { value |= 16 }
+      }
+    }
+    return value
+  }
+
+  /// Turns one whole absolute packet into the next contact state. A
+  /// DualPoint stick packet has pressure 127: its movement is not served as
+  /// a touch, while its shared button bits still reach the touchpad.
+  private mutating func process(_ bytes: [UInt8]) -> PS2DecoderEvent? {
+    let versionOne = info.protocolVersion == 1
+    var x: Int
+    var y: Int
+    var z: Int
+    if versionOne {
+      x = Int(bytes[1]) | Int(bytes[0] & 0x07) << 7
+      y = Int(bytes[4]) | Int(bytes[3] & 0x07) << 7
+      z = Int(bytes[5])
+    } else {
+      x = Int(bytes[1]) | Int(bytes[2] & 0x78) << 4
+      y = Int(bytes[4]) | Int(bytes[3] & 0x70) << 3
+      z = Int(bytes[5])
+    }
+
+    let nowButtons = buttons(for: bytes, versionOne: versionOne)
+    if info.hasDualPoint, z == 127 {
+      guard nowButtons != buttonState else { return nil }
+      buttonState = nowButtons
+      wheelDelta = 0
+      return .report(report())
+    }
+
+    let gesture = bytes[2] & 0x01 != 0
+    let finger = bytes[2] & 0x02 != 0
+    if gesture, !finger { z = 40 }
+
+    x = clampedX(x)
+    y = clampedY(y)
+    z = min(127, max(0, z))
+
+    // The hardware reports a tap becoming a drag as (!finger && gesture)
+    // followed by (finger && gesture) without a pressure-zero packet. Insert
+    // that break as one lifted report and queue the touching report that
+    // belongs to this same packet after it.
+    let insertingTapBreak = gesture && finger && !previousFinger
+    previousFinger = finger
+
+    // The pressure hysteresis is the touch switch. Pressure above zero is
+    // the finger-present fact, carried as confidence; that keeps a light
+    // first touch present without making it a tip before the hardware's
+    // touch threshold is crossed.
+    var touching = contact.active
+    if z > 30 { touching = true }
+    if z < 25 { touching = false }
+    let present = z > 0
+
+    if insertingTapBreak {
+      // This one zero-pressure frame does carry the packet's position: the
+      // hardware transition means a lift and immediate press at this point.
+      contact = PS2ALPSContact(active: false, confident: false, x: x, y: y, pressure: 0)
+      reportedContactCount = 0
+      wheelDelta = 0
+      buttonState = nowButtons
+      let first = report()
+      contact = PS2ALPSContact(
+        active: touching, confident: present, x: x, y: y, pressure: z)
+      reportedContactCount = present ? 1 : 0
+      wheelDelta = wheel(for: bytes)
+      queued.append(.report(report()))
+      return .report(first)
+    }
+
+    // A release packet does not replace the last position. Only the manual
+    // tap-and-drag break above is an exception because the hardware means
+    // that zero-pressure frame as part of a drag transition.
+    if !present {
+      x = contact.x
+      y = contact.y
+    }
+    contact = PS2ALPSContact(
+      active: touching, confident: present, x: x, y: y, pressure: z)
+    reportedContactCount = present ? 1 : 0
+    wheelDelta = wheel(for: bytes)
+    buttonState = nowButtons
+    return .report(report())
+  }
+
+  private func wheel(for bytes: [UInt8]) -> Int {
+    guard info.hasWheel else { return 0 }
+    return ((Int(bytes[2]) << 1) & 0x08) - (Int(bytes[0]) >> 4 & 0x07)
+  }
+
+  mutating func accept(_ byte: UInt8) -> PS2DecoderEvent? {
+    if barePacketBytes != 0 {
+      barePacketBytes -= 1
+      return nil
+    }
+
+    packet.append(byte)
+    if packet.count == 2, packet[0] == 0xaa, packet[1] == 0x00 {
+      resynchronize()
+      return .announced
+    }
+
+    if packet.count == 1 {
+      // A bare PS/2 packet is identifiable only at its first byte. It is
+      // three bytes long and carries no absolute touch data here.
+      if byte & 0xc8 == 0x08 {
+        packet.removeAll(keepingCapacity: true)
+        barePacketBytes = 2
+        return nil
+      }
+      guard validFirst(byte) else {
+        packet.removeAll(keepingCapacity: true)
+        return nil
+      }
+      return nil
+    }
+
+    // Bytes after the first of an absolute packet have their top bit clear.
+    // A set bit is the start of another packet, not a valid continuation.
+    if byte & 0x80 != 0 {
+      packet.removeAll(keepingCapacity: true)
+      if byte & 0xc8 == 0x08 {
+        barePacketBytes = 2
+      } else if validFirst(byte) {
+        packet.append(byte)
+      }
+      return nil
+    }
+
+    guard packet.count == info.packetBytes else { return nil }
+    let whole = packet
+    packet.removeAll(keepingCapacity: true)
+    return process(whole)
+  }
+}

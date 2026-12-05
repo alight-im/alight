@@ -194,6 +194,9 @@ final class LinuxHostedTests: XCTestCase {
     XCTAssertThrowsError(try queue.registerMachPort(port)) {
       XCTAssertEqual(($0 as? HostError)?.code, ENOSYS)
     }
+    XCTAssertThrowsError(try HostAuditIdentity(task: port)) {
+      XCTAssertEqual(($0 as? HostError)?.code, ENOSYS)
+    }
     final class Device: HostDeviceProvider {
       let kind = "test-device"
       func open(slot: UInt32) throws -> HostPort {

@@ -20,6 +20,18 @@ final class HostMachMessageTests: XCTestCase {
     XCTAssertEqual(message.destination, receive.rawName)
     XCTAssertNil(message.reply)
     XCTAssertEqual(message.senderPID, getpid())
+    let added = mach_port_mod_refs(mach_task_self_, mach_task_self_, MACH_PORT_RIGHT_SEND, 1)
+    guard added == KERN_SUCCESS else { throw HostError("task send reference", code: added) }
+    let task = HostPort(adopting: mach_task_self_, kind: .send)
+    let expected = try HostAuditIdentity(task: task)
+    XCTAssertEqual(expected.processID, getpid())
+    XCTAssertEqual(expected.effectiveUserID, geteuid())
+    XCTAssertEqual(expected.effectiveGroupID, getegid())
+    XCTAssertEqual(expected.realUserID, getuid())
+    XCTAssertEqual(expected.realGroupID, getgid())
+    XCTAssertEqual(message.senderAuditIdentity, expected)
+    XCTAssertEqual(message.senderPID, expected.processID)
+    XCTAssertThrowsError(try HostAuditIdentity(task: receive))
     XCTAssertNotNil(message.sequenceNumber)
   }
 

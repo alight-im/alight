@@ -383,7 +383,11 @@ limit is refused with QuotaExceeded before it consumes an object slot.
 Exhaustion of the fixed object pool is OutOfMemory, as it is for the object
 space's other boot-storage pools; it is never TooManyHandles, which names
 handle-namespace capacity. Charging and release are one indexed update under
-the space's gate, independent of the number of timers or processes.
+the space's gate, independent of the number of timers or processes. Arming a
+timer reserves its completion in the destination port; exhaustion of that
+fixed kernel storage also refuses `Timer.set` or `Timer.setPeriodic` with
+OutOfMemory, synchronously or in the completion of a ring submission, and is
+never TooManyHandles.
 
 Each CPU programs its architectural timer for `nextDeadline(shard:)` of its
 own shard, which is one atomic load, and calls `fire(shard:)` when it is

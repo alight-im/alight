@@ -101,12 +101,13 @@ public struct MachineIommuAttachmentSet {
     inventory: MachineInventory,
     decodeDirectSpecifier: (UInt64, [UInt32]) -> UInt32? = { _, _ in nil }
   ) {
-    var members: [UInt64: [HardwareDevice]] = [:]
+    var members: [UInt64: [DeviceLocation]] = [:]
+    members.reserveCapacity(inventory.devices.count)
     var groupOrder: [UInt64] = []
     for device in inventory.devices {
       guard let group = device.group else { continue }
       if members[group] == nil { groupOrder.append(group) }
-      members[group, default: []].append(device)
+      members[group, default: []].append(device.location)
     }
 
     var decodedSpecifiers: [MachineIommuSpecifierKey: UInt32?] = [:]
@@ -118,16 +119,17 @@ public struct MachineIommuAttachmentSet {
       var missing: [DeviceLocation] = []
       var opaque: [MachineIommuOpaqueSpecifier] = []
       var units: [MachineIommuUnit] = []
+      var unitSet = Set<MachineIommuUnit>()
       var requesters = Set<UInt32>()
 
       func admit(_ unit: MachineIommuUnit, requester: UInt32) {
-        if !units.contains(unit) { units.append(unit) }
+        if unitSet.insert(unit).inserted { units.append(unit) }
         requesters.insert(requester)
       }
 
-      for device in groupMembers {
-        guard let translation = inventory.iommuTranslations[device.location] else {
-          missing.append(device.location)
+      for member in groupMembers {
+        guard let translation = inventory.iommuTranslations[member] else {
+          missing.append(member)
           continue
         }
         switch translation {
@@ -140,7 +142,7 @@ public struct MachineIommuAttachmentSet {
         case .ivrsDeviceIndex(let unit, let deviceIndex):
           admit(.ivrs(unit: unit), requester: UInt32(deviceIndex))
         case .deviceTreeSpecifiers(let specifiers):
-          if specifiers.isEmpty { missing.append(device.location) }
+          if specifiers.isEmpty { missing.append(member) }
           for specifier in specifiers {
             let key = MachineIommuSpecifierKey(
               controllerNode: specifier.controllerNode, cells: specifier.cells)
@@ -149,12 +151,12 @@ public struct MachineIommuAttachmentSet {
               scalar = cached
             } else {
               scalar = decodeDirectSpecifier(specifier.controllerNode, specifier.cells)
-              decodedSpecifiers[key] = scalar
+              decodedSpecifiers[key] = .some(scalar)
             }
             guard let requester = scalar else {
               opaque.append(
                 MachineIommuOpaqueSpecifier(
-                  member: device.location, controllerNode: specifier.controllerNode,
+                  member: member, controllerNode: specifier.controllerNode,
                   cells: specifier.cells))
               continue
             }
@@ -169,7 +171,7 @@ public struct MachineIommuAttachmentSet {
         composed[group] = .attach(
           MachineIommuAttachmentPlan(
             group: group, unit: unit, requesters: requesters.sorted(),
-            members: groupMembers.map(\.location)))
+            members: groupMembers))
       } else {
         composed[group] = .refuse(
           MachineIommuAttachmentRefusal(

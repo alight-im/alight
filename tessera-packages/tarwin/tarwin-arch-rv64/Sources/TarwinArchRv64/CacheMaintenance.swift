@@ -70,6 +70,16 @@ public func rvCacheMaintenanceSpanValid(
   RvCacheBlockMaintenance.spanValid(base: base, byteCount: byteCount, operation: operation)
 }
 
+/// Validate a Zicboz block-zeroing span. Unlike clean and flush, `cbo.zero`
+/// writes every byte of each operand block, so partial first or last blocks
+/// would overwrite memory the caller did not ask to zero. Whole-block
+/// ownership is therefore mandatory even though zeroing is not a data-loss
+/// invalidation.
+@_semantics("tarwin.context.any")
+public func rvCacheBlockZeroSpanValid(base: UInt64, byteCount: UInt64) -> Bool {
+  RvCacheBlockMaintenance.wholeBlockSpanValid(base: base, byteCount: byteCount)
+}
+
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_rv64_cbo_clean_blocks")
@@ -80,6 +90,9 @@ public func rvCacheMaintenanceSpanValid(
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_rv64_cbo_inval_blocks")
   private func cacheBlockInvalidateBlocks(_ firstBlock: UInt64, _ count: UInt64)
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_rv64_cbo_zero_blocks")
+  private func cacheBlockZeroBlocks(_ firstBlock: UInt64, _ count: UInt64)
 
   /// Write back every cache block the byte span touches. The initial fence
   /// orders the CPU writes being published ahead of the maintenance loop and
@@ -120,6 +133,23 @@ public func rvCacheMaintenanceSpanValid(
       let count = RvCacheBlockMaintenance.touchedBlockCount(base: base, byteCount: byteCount)
     else { return false }
     cacheBlockInvalidateBlocks(base & ~(RvCacheBlockMaintenance.blockBytes - 1), count)
+    return true
+  }
+
+  /// Zero whole cache blocks with Zicboz, in ascending address order. The
+  /// primitive is offered separately from `memset` because the memory
+  /// routines are base-ISA code that must run before feature admission,
+  /// while this operation may be selected only after the composition has
+  /// admitted and enabled Zicboz. The initial fence orders prior ownership
+  /// changes ahead of the writes and the final fence orders the zero writes
+  /// ahead of subsequent publication. True means every requested whole block
+  /// received `cbo.zero` and the completion fence retired.
+  @_semantics("tarwin.context.any")
+  public func rv64ZeroCacheBlocks(base: UInt64, byteCount: UInt64) -> Bool {
+    guard rvCacheBlockZeroSpanValid(base: base, byteCount: byteCount),
+      let count = RvCacheBlockMaintenance.touchedBlockCount(base: base, byteCount: byteCount)
+    else { return false }
+    cacheBlockZeroBlocks(base, count)
     return true
   }
 #endif

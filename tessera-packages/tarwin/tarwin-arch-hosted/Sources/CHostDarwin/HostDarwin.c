@@ -3,6 +3,7 @@
 #include <mach/arm/thread_status.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <bsm/libbsm.h>
 #include <errno.h>
 #include <signal.h>
 #include <string.h>
@@ -45,6 +46,28 @@ uint8_t th_mach_descriptor_type(const void *bytes) {
 
 int th_mach_receive_guarded_option(void) {
   return MACH_RCV_GUARDED_DESC;
+}
+
+void th_mach_audit_identity(const audit_token_t *token, th_audit_identity *identity) {
+  identity->audit_user_id = audit_token_to_auid(*token);
+  identity->effective_user_id = audit_token_to_euid(*token);
+  identity->effective_group_id = audit_token_to_egid(*token);
+  identity->real_user_id = audit_token_to_ruid(*token);
+  identity->real_group_id = audit_token_to_rgid(*token);
+  identity->process_id = audit_token_to_pid(*token);
+  identity->process_version = audit_token_to_pidversion(*token);
+  identity->audit_session_id = audit_token_to_asid(*token);
+}
+
+kern_return_t th_task_audit_identity(mach_port_t task, th_audit_identity *identity) {
+  audit_token_t token;
+  mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+  kern_return_t result = task_info(task, TASK_AUDIT_TOKEN,
+      (task_info_t)&token, &count);
+  if (result != KERN_SUCCESS) return result;
+  if (count != TASK_AUDIT_TOKEN_COUNT) return KERN_INVALID_ARGUMENT;
+  th_mach_audit_identity(&token, identity);
+  return KERN_SUCCESS;
 }
 
 void th_mach_write_ool_descriptor(void *bytes, const th_mach_ool_descriptor *source) {

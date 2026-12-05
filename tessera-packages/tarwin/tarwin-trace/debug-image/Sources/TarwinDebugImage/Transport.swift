@@ -58,10 +58,53 @@ public struct DebugTransport: ~Copyable {
   public mutating func machineStopped(
     thread: UInt64 = 0, cause: DebugStopCause? = nil, send: (UInt8) -> Void
   ) -> Bool {
+    publishMachineStopped(
+      thread: thread, cause: cause,
+      includeExpeditedRegisters: false,
+      targetArchitecture: nil, registerBytes: 0,
+      getRegisterByte: { _ in 0 }, registerSpan: { _ in nil }, send: send)
+  }
+
+  /// Report the synchronous stop with the stopped thread's captured register
+  /// set available for the reply's expedited fields. The register byte and
+  /// span accessors must denote exactly the captured set of `thread`, in the
+  /// same layout the `g` and `p` packets use. A composition that cannot name
+  /// that set uses the cause-only form rather than attributing another CPU's
+  /// registers to the stop.
+  public mutating func machineStopped(
+    thread: UInt64 = 0,
+    cause: DebugStopCause? = nil,
+    targetArchitecture: DebugTargetArchitecture,
+    registerBytes: UInt64,
+    getRegisterByte: (UInt64) -> UInt8,
+    registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+    send: (UInt8) -> Void
+  ) -> Bool {
+    publishMachineStopped(
+      thread: thread, cause: cause,
+      includeExpeditedRegisters: true,
+      targetArchitecture: targetArchitecture, registerBytes: registerBytes,
+      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send: send)
+  }
+
+  private mutating func publishMachineStopped(
+    thread: UInt64,
+    cause: DebugStopCause?,
+    includeExpeditedRegisters: Bool,
+    targetArchitecture: DebugTargetArchitecture?,
+    registerBytes: UInt64,
+    getRegisterByte: (UInt64) -> UInt8,
+    registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+    send: (UInt8) -> Void
+  ) -> Bool {
     let exactCause = cause ?? (interruptRequested ? DebugStopCause.interrupt : .trap)
     guard connected, stop.stopEvent(cause: exactCause) else { return false }
     interruptRequested = false
-    replyStop(thread: thread, cause: exactCause, send)
+    replyStop(
+      thread: thread, cause: exactCause,
+      targetArchitecture: includeExpeditedRegisters ? targetArchitecture : nil,
+      registerBytes: registerBytes,
+      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
     return true
   }
 
@@ -88,6 +131,7 @@ public struct DebugTransport: ~Copyable {
     clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
     targetXmlBytes: UInt64 = 0,
     targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+    targetArchitecture: DebugTargetArchitecture? = nil,
     threadCount: UInt64 = 1,
     currentThread: UInt64 = 1,
     selectThread: (UInt64) -> Bool = { $0 == 1 },
@@ -127,6 +171,7 @@ public struct DebugTransport: ~Copyable {
         clearBreakpoint: clearBreakpoint,
         targetXmlBytes: targetXmlBytes,
         targetXmlByte: targetXmlByte,
+        targetArchitecture: targetArchitecture,
         threadCount: threadCount,
         currentThread: currentThread,
         selectThread: selectThread,

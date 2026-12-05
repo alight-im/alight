@@ -306,6 +306,20 @@ private func stageDeviceTreeProcessor(
   return nil
 }
 
+/// The processor inventory and exact flattened-tree byte extent proven in
+/// one pass over the immutable handed-off tree. The byte count is physical
+/// ownership evidence: re-reading the header after mutation would be a
+/// second opinion, not the extent the parser just consumed.
+public struct DeviceTreeProcessorInventory: Equatable, Sendable {
+  public let processorCount: Int
+  public let treeBytes: UInt64
+
+  init(processorCount: Int, treeBytes: UInt64) {
+    self.processorCount = processorCount
+    self.treeBytes = treeBytes
+  }
+}
+
 /// Checked DTSpec `/cpus` inventory parser. One complete `reg` tuple produces
 /// each enabled CPU; non-CPU children (`cpu-map`, idle states and caches) and
 /// subnodes of a CPU never create one. The whole flattened tree is consumed
@@ -314,7 +328,7 @@ private func stageDeviceTreeProcessor(
 public func admitTreeProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
-) -> Result<Int, DeviceTreeProcessorInventoryFailure> {
+) -> Result<DeviceTreeProcessorInventory, DeviceTreeProcessorInventoryFailure> {
   guard storage.count <= FirmwareProcessor.maximumCount else {
     return .failure(.processorScratchExceedsMaximumCount(
       provided: storage.count, maximum: FirmwareProcessor.maximumCount))
@@ -469,7 +483,7 @@ public func admitTreeProcessors<S: ByteSource>(
   }
   guard found else { return .failure(.missingCPUsNode) }
   guard cpus.count != 0 else { return .failure(.emptyInventory) }
-  return .success(cpus.count)
+  return .success(DeviceTreeProcessorInventory(processorCount: cpus.count, treeBytes: c.total))
 }
 
 /// DTSpec /cpus compatibility form for callers already on the terminal
@@ -479,7 +493,7 @@ public func treeProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
 ) -> Int? {
-  guard case .success(let count) = admitTreeProcessors(s, family: family, into: storage)
+  guard case .success(let inventory) = admitTreeProcessors(s, family: family, into: storage)
   else { return nil }
-  return count
+  return inventory.processorCount
 }

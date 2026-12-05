@@ -62,6 +62,23 @@ size_t th_mach_ool_descriptor_bytes(void);
 size_t th_mach_guarded_port_descriptor_bytes(void);
 uint8_t th_mach_descriptor_type(const void *);
 int th_mach_receive_guarded_option(void);
+
+/// The public subject identity extracted through the audit-system routines.
+/// The token itself remains opaque; the process number and version together
+/// identify one execution even after a process number is recycled.
+typedef struct {
+  uint32_t audit_user_id;
+  uint32_t effective_user_id;
+  uint32_t effective_group_id;
+  uint32_t real_user_id;
+  uint32_t real_group_id;
+  int32_t process_id;
+  int32_t process_version;
+  int32_t audit_session_id;
+} th_audit_identity;
+
+void th_mach_audit_identity(const audit_token_t *, th_audit_identity *);
+kern_return_t th_task_audit_identity(mach_port_t, th_audit_identity *);
 void th_mach_write_ool_descriptor(void *, const th_mach_ool_descriptor *);
 void th_mach_read_ool_descriptor(const void *, th_mach_ool_descriptor *);
 void th_mach_write_guarded_port_descriptor(void *, const th_mach_guarded_port_descriptor *);

@@ -34,6 +34,31 @@ public enum GpuUserQueueUse: Equatable {
   case completion
 }
 
+/// The scheduling class one GPU queue carries. The values are Tarwin's exact
+/// LibTessera QoS ordering; `realtime` is the Deadline class and therefore
+/// needs the realtime scheduling entitlement in addition to every GPU
+/// operation entitlement. Queue priority is fixed for a queue generation: a
+/// driver changes it by draining and publishing a replacement queue, so a
+/// priority change can never reorder work already consumed by the device.
+public enum GpuQueuePriority: UInt8, Equatable, Sendable {
+  case background = 0
+  case utility = 1
+  case `default` = 2
+  case userInitiated = 3
+  case userInteractive = 4
+  case realtime = 5
+
+  /// Whether the client's current executable/job entitlement intersection
+  /// admits this queue priority. Non-realtime classes need no entitlement
+  /// beyond the queue's GPU operation classes.
+  public static func currentlyPermitted(
+    _ priority: GpuQueuePriority, client: borrowing ProcessExecution, tree: borrowing JobTree
+  ) -> Bool {
+    priority != .realtime
+      || client.permitsEntitlement(TarwinEntitlement.schedulingRealtime, tree: tree)
+  }
+}
+
 /// Trusted memory backing for one user-mode queue. The system-memory case
 /// carries the exact charged Memory/DmaBuffer/IOMMU composition proof. The
 /// device-local case carries a registered CPU-visible aperture record.
@@ -87,13 +112,17 @@ public struct GpuUserQueuePair: Equatable {
   /// presentation is an additional class bit when the family negotiates it;
   /// it is not implied by render.
   public let operations: UInt64
+  /// The frozen scheduling class of this queue generation.
+  public let priority: GpuQueuePriority
 
   fileprivate init(
-    submission: GpuUserQueueBinding, completion: GpuUserQueueBinding, operations: UInt64
+    submission: GpuUserQueueBinding, completion: GpuUserQueueBinding, operations: UInt64,
+    priority: GpuQueuePriority
   ) {
     self.submission = submission
     self.completion = completion
     self.operations = operations
+    self.priority = priority
   }
 }
 
@@ -135,11 +164,13 @@ public enum GpuUserQueue {
   public static func validatePair(
     submission: GpuUserQueueBinding, completion: GpuUserQueueBinding,
     context proof: GpuContextProof, operations: UInt64,
+    priority: GpuQueuePriority = .default,
     client: borrowing ProcessExecution, tree: borrowing JobTree
   ) -> GpuUserQueuePair? {
     guard submission.use == .submission, completion.use == .completion,
       proof.permits(operations), proof.process == client.member,
       GpuOperationClass.liveAndPermitted(operations, client: client, tree: tree),
+      GpuQueuePriority.currentlyPermitted(priority, client: client, tree: tree),
       submission.process == completion.process,
       submission.context == completion.context,
       submission.device == completion.device,
@@ -158,7 +189,8 @@ public enum GpuUserQueue {
       return nil
     }
     return GpuUserQueuePair(
-      submission: submission, completion: completion, operations: operations)
+      submission: submission, completion: completion, operations: operations,
+      priority: priority)
   }
 
   /// Establish the initial ring image before either endpoint is published.
