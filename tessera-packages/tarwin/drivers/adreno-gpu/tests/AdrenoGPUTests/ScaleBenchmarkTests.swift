@@ -20,15 +20,14 @@ final class AdrenoScaleBenchmarkTests: XCTestCase {
     return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
   }
 
-  private func measureCompletedJobs(
-    _ provider: AdrenoGPUProvider, job: AdrenoGPUJob, iterations: Int
+  private func measureCompletedWaits(
+    _ provider: AdrenoGPUProvider, value: UInt64, iterations: Int
   ) throws -> Double {
     var best = UInt64.max
     for _ in 0..<7 {
       var completed = 0
       let start = Self.nanoseconds()
       for _ in 0..<iterations {
-        let value = try provider.submit(job)
         if try provider.waitTimeline(reaching: value, timeoutNanoseconds: 0) {
           completed += 1
         }
@@ -40,11 +39,13 @@ final class AdrenoScaleBenchmarkTests: XCTestCase {
     return Double(best) / Double(iterations)
   }
 
-  /// The same two-buffer job is submitted and retired while the number of
+  /// The same completed timeline answer is polled while the number of
   /// unrelated open buffers rises by a factor of sixteen. Constant-time
   /// completion accounting keeps the measurement flat; scanning the buffer
-  /// table from the timeline path makes it rise with idle history.
-  func testCompletedJobLifecycleCostDoesNotScanIdleBuffers() throws {
+  /// table from the timeline path makes it rise with idle history. Submitting
+  /// one job per measurement round keeps the ring and memstore live, while the
+  /// repeated poll isolates the completion path from fixed packet-encoding cost.
+  func testCompletedTimelinePollCostDoesNotScanIdleBuffers() throws {
     let platform = FakeAdreno()
     guard let candidate = AdrenoDiscovery.match(s23PlusNode()) else {
       throw XCTSkip("node does not match")
@@ -71,18 +72,20 @@ final class AdrenoScaleBenchmarkTests: XCTestCase {
       while idle.count < count {
         idle.append(try provider.createBuffer(length: 4096, cache: .cached, gpuReadOnly: false))
       }
-      measurements[count] = try measureCompletedJobs(provider, job: job, iterations: 1_000)
+      let value = try provider.submit(job)
+      XCTAssertTrue(try provider.waitTimeline(reaching: value, timeoutNanoseconds: 0))
+      measurements[count] = try measureCompletedWaits(provider, value: value, iterations: 5_000)
     }
 
     let small = try XCTUnwrap(measurements[8])
     let middle = try XCTUnwrap(measurements[32])
     let large = try XCTUnwrap(measurements[128])
     print(
-      "adreno completed job lifecycle: \(small) ns with 8 idle buffers, "
+      "adreno completed timeline poll: \(small) ns with 8 idle buffers, "
         + "\(middle) ns with 32, \(large) ns with 128")
     XCTAssertLessThanOrEqual(
       large, small * 3,
-      "completed job lifecycle cost grew from \(small) to \(large) ns as idle buffers increased")
-    XCTAssertLessThan(large, 20_000)
+      "completed timeline poll cost grew from \(small) to \(large) ns as idle buffers increased")
+    XCTAssertLessThan(large, 2_000)
   }
 }

@@ -154,6 +154,43 @@ final class PartitionMapTests: XCTestCase {
     return media
   }
 
+  private func get32(_ bytes: [UInt8], _ at: Int) -> UInt32 {
+    UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16
+      | UInt32(bytes[at + 3]) << 24
+  }
+
+  private func get64(_ bytes: [UInt8], _ at: Int) -> UInt64 {
+    var value: UInt64 = 0
+    for index in 0..<8 { value |= UInt64(bytes[at + index]) << UInt64(index * 8) }
+    return value
+  }
+
+  /// Give a primary-table fixture its redundant copy at the medium's end.
+  /// The copy is made after any primary-header geometry change, so its own
+  /// current/alternate LBAs and entry-array position are the backup forms.
+  private func writeBackupGPT(_ media: PartitionBytes, sectorBytes: Int = 512) {
+    let totalSectors = media.bytes.count / sectorBytes
+    let primaryAt = sectorBytes
+    let entryCount = Int(get32(media.bytes, primaryAt + 80))
+    let entryBytes = Int(get32(media.bytes, primaryAt + 84))
+    let arrayBytes = entryCount * entryBytes
+    let arraySectors = arrayBytes / sectorBytes + (arrayBytes % sectorBytes == 0 ? 0 : 1)
+    let backupHeader = totalSectors - 1
+    let backupArray = backupHeader - arraySectors
+    let primaryArray = Int(get64(media.bytes, primaryAt + 72)) * sectorBytes
+    media.bytes.replaceSubrange(
+      (backupArray * sectorBytes)..<(backupArray * sectorBytes + arrayBytes),
+      with: media.bytes[primaryArray..<(primaryArray + arrayBytes)])
+
+    let backupAt = backupHeader * sectorBytes
+    media.bytes.replaceSubrange(
+      backupAt..<(backupAt + 92), with: media.bytes[primaryAt..<(primaryAt + 92)])
+    put64(&media.bytes, backupAt + 24, UInt64(backupHeader))
+    put64(&media.bytes, backupAt + 32, 1)
+    put64(&media.bytes, backupAt + 72, UInt64(backupArray))
+    sealGPTHeader(&media.bytes, at: backupAt)
+  }
+
   func testGPTVolumesAreAuthenticatedBoundedAndReturnedInDiskOrder() {
     let media = gptMedia()
     let map = RemovableVolumeMap.scan(media: media, sectorBytes: 512)
@@ -288,6 +325,75 @@ final class PartitionMapTests: XCTestCase {
     put64(&backupOverlap.bytes, 512 + 48, 95)
     sealGPTHeader(&backupOverlap.bytes, at: 512)
     XCTAssertNil(RemovableVolumeMap.scan(media: backupOverlap, sectorBytes: 512))
+  }
+
+  func testGPTRecoversVolumesFromItsBackupHeader() {
+    let media = gptMedia()
+    writeBackupGPT(media)
+    media.bytes[512 + 32] ^= 1
+
+    XCTAssertEqual(
+      RemovableVolumeMap.scan(media: media, sectorBytes: 512)?.volumes.map(\.firstSector),
+      [34, 41])
+  }
+
+  func testGPTRecoversVolumesFromItsBackupEntryArray() {
+    let media = gptMedia()
+    writeBackupGPT(media)
+    media.bytes[2 * 512 + 32] ^= 1
+
+    XCTAssertEqual(
+      RemovableVolumeMap.scan(media: media, sectorBytes: 512)?.volumes.map(\.firstSector),
+      [34, 41])
+  }
+
+  func testGPTDoesNotRecoverThroughATamperedBackupCopy() {
+    let media = gptMedia()
+    writeBackupGPT(media)
+    media.bytes[512 + 32] ^= 1
+    media.bytes[95 * 512 + 32] ^= 1
+
+    XCTAssertNil(RemovableVolumeMap.scan(media: media, sectorBytes: 512))
+  }
+
+  func testGPTBackupEntryArrayMustImmediatelyPrecedeItsHeader() {
+    let media = gptMedia()
+    writeBackupGPT(media)
+    let entries = Array(media.bytes[(95 * 512)..<(95 * 512 + 128 * 128)])
+    media.bytes.replaceSubrange((94 * 512)..<(94 * 512 + 128 * 128), with: entries)
+    put64(&media.bytes, 127 * 512 + 72, 94)
+    sealGPTHeader(&media.bytes, at: 127 * 512)
+    media.bytes[512 + 32] ^= 1
+
+    XCTAssertNil(RemovableVolumeMap.scan(media: media, sectorBytes: 512))
+  }
+
+  func testAValidPrimaryGPTDoesNotFallThroughToItsDamagedBackup() {
+    let media = gptMedia()
+    writeBackupGPT(media)
+    media.bytes[127 * 512] ^= 1
+
+    XCTAssertNotNil(RemovableVolumeMap.scan(media: media, sectorBytes: 512))
+  }
+
+  func testGPTBackupRecoveryCostDoesNotGrowWithMediaSize() {
+    let smallImage = gptMedia()
+    writeBackupGPT(smallImage)
+    smallImage.bytes[512 + 32] ^= 1
+    let small = CountingPartitionBytes(smallImage)
+    XCTAssertNotNil(RemovableVolumeMap.scan(media: small, sectorBytes: 512))
+
+    let largerImage = gptMedia()
+    largerImage.bytes.append(contentsOf: [UInt8](repeating: 0, count: 512 * 512))
+    put32(&largerImage.bytes, 446 + 12, 639)
+    put64(&largerImage.bytes, 512 + 32, 639)
+    sealGPTHeader(&largerImage.bytes, at: 512)
+    writeBackupGPT(largerImage)
+    largerImage.bytes[512 + 32] ^= 1
+    let large = CountingPartitionBytes(largerImage)
+    XCTAssertNotNil(RemovableVolumeMap.scan(media: large, sectorBytes: 512))
+
+    XCTAssertTrue(large.reads == small.reads && large.bytesRead == small.bytesRead)
   }
 
   func testOverlappingGPTVolumesAndATamperedHeaderAreNotScanned() {

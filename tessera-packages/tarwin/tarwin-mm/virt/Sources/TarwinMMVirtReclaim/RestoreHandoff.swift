@@ -10,7 +10,9 @@ import TarwinMMVirt
 // fault admitted is still the backing the memory owner holds, invokes the
 // memory owner's complete fault restoration path, and then answers the exact
 // replacement identity evidence the director's honest-completion contract
-// requires.
+// requires. The director opens a restoration transfer when the fault begins,
+// so neither swap-out, recompression nor a second restoration can consume or
+// reuse the source backing while this operation's data path is outstanding.
 
 /// Execute the backing half of one `.decompress` or `.swapIn` fault through
 /// the memory composition and form its director completion.
@@ -115,7 +117,9 @@ public func executeVirtRestoreCompletion(
 /// Integrations whose swap input leaves the memory-owner serialization use
 /// `executeVirtRestoreCompletion` at the re-entry edge instead: validation of
 /// the admitted backing generation belongs there, after the operation's data
-/// path has returned to the owner.
+/// path has returned to the owner. That asynchronous shape is correct only
+/// because the director's restoration transfer keeps the source backing epoch
+/// owned for the whole data path.
 public func performVirtBackingRestoration(
   director: borrowing VirtFaultDirector,
   transaction: VirtFaultTransactionHandle,

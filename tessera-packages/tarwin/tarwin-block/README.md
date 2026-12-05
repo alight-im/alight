@@ -88,6 +88,15 @@ UserInteractive read waits for at most one lower-class request (ST-071).
 
 Each 64-byte request is little endian. Word 0 holds version 1 (low 16), opcode and QoS (8 each); word 1 is zero. Request id, epoch, LBA, block count and vector-list IOVA are consecutive u64s at byte 8. List count, queue, zone action and zero occupy the final four u32s. An element is a u64 IOVA, u32 length and zero u32. A device must check total length, direction and current-domain grants, including the vector list. Completion word 0 holds version and status, word 1 the queue, followed by the request id and epoch. Unused words, including the tail on a 128-byte ring, are zero. The wire enums are train-private and distinct from syscall numbers.
 
+`BlockDeviceRegistration` is the control-plane device shape: a validated
+snapshot of `BlockLimits`, hardware queue count and per-queue depth, encoded
+in a record kind outside the data-ring operation range so it cannot decode as
+a request. Its scheduler constructors reuse exactly that shape and refuse a
+caller-pinned slab too narrow for the registered queue count, so composition
+cannot accidentally narrow features or fan out after registration. Decode is
+strict: unknown feature bits, nonzero reserved words, impossible geometry and
+zero queue shape are all rejected rather than silently downgraded.
+
 Geometry and feature limits gate flush, FUA, discard, zero, atomic-unit and whole-zone operations. Zone open/close/finish/reset actions are scheduler-owned command state and are replayed byte-exactly after driver restart; payload resolution supplies only DMA vector-list pins. Zone operations order against overlapping data or zone commands but do not act as device-wide barriers across disjoint zones. There is no downgrade from FUA/atomic to an ordinary write. The baseline virtio service currently registers scatter/gather reads and writes plus negotiated flush, single-range discard and write-zeroes. The package-local QTest in the guest driver drives this scheduler/driver exchange against a QEMU disk; it is not a Tarwin boot or a performance gate.
 
 ## Client completion ports

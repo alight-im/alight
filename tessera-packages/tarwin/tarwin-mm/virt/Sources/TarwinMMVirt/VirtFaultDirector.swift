@@ -237,9 +237,11 @@ public struct VirtFaultDirector: ~Copyable {
   /// begins: their publication target exists before the backing operation
   /// runs, so a storage handoff of that backing can complete while their I/O
   /// is in flight. Replacement-producing operations publish storage that did
-  /// not exist in the object before their own completion, which no transfer
-  /// can have targeted, and take their admission when the replacement is
-  /// known.
+  /// not exist in the object before their own completion, so publication of
+  /// the replacement takes its admission when the replacement is known. The
+  /// compressed or swap backing they consume still receives a transfer: that
+  /// is what keeps swap-out, recompression or slot reuse from taking the old
+  /// storage while restoration I/O is in flight.
   private func operationPublishesClassifiedBacking(_ operation: VirtBackingOperation) -> Bool {
     switch operation {
     case .none, .pagerRead, .pagerWriteUpgrade: return true
@@ -252,7 +254,9 @@ public struct VirtFaultDirector: ~Copyable {
     case .copyOnWrite: return .copyOnWrite
     case .copyPrivateFile: return .privateFileCopy
     case .pagerWriteUpgrade: return .fileWriteUpgrade
-    case .none, .zeroFill, .pagerRead, .decompress, .swapIn: return nil
+    case .decompress: return .decompressionRestore
+    case .swapIn: return .swapInRestore
+    case .none, .zeroFill, .pagerRead: return nil
     }
   }
 

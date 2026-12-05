@@ -265,7 +265,7 @@ private func developerModeStatement() -> (label: String, digest: [UInt8]) {
   }
   #expect(mode(firmware + archive + configuration) == false)
   #expect(mode(archive + configuration + statement) == true)
-  #expect(mode(archive + configuration + firmware + statement + firmware) == true)
+  #expect(mode(archive + configuration + firmware + statement + firmware) == nil)
   // Twice, ahead of the configuration, on another register, not extended,
   // with another digest, or in a log that does not walk to its end.
   #expect(mode(archive + configuration + statement + statement) == nil)
@@ -305,6 +305,8 @@ private func developerModeStatement() -> (label: String, digest: [UInt8]) {
   #expect(replay(archive + configuration + statement + statement + exit) == nil)
   #expect(replay(archive + statement + configuration + exit) == nil)
   #expect(replay(archive + configuration + exit + statement) == nil)
+  #expect(
+    replay(archive + configuration + logEvent(4, "firmware", 7) + statement + exit) == nil)
   #expect(replay(archive + configuration + logEvent(9, label, 5) + exit) == nil)
   #expect(replay(archive + configuration + logEvent(8, label, digest: digest) + exit) == nil)
 }

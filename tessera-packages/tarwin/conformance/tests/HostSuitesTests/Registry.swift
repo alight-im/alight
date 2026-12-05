@@ -176,6 +176,37 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   #expect(present.isSubset(of: wired), Comment(rawValue: present.subtracting(wired).sorted().joined(separator: ",")))
 }
 
+// Package probe scripts are evidence only when the registry can select them.
+// `StageTwoHarness/run.sh` is the one deliberate exception: its first argument
+// is an architecture/profile selector for the wrapper probes, not a work
+// directory, so registering it directly would run the harness incorrectly.
+// Classifying that helper here keeps every future probe script wired by default.
+@Test func registryCoversEveryPackageProbeRunScriptOrClassifiesItAsHarness() throws {
+  let root = tarwinRoot()
+  let wired = Set(
+    hostSuiteEntries.compactMap { entry -> String? in
+      guard case .script(let path) = entry.execution else { return nil }
+      return path.lowercased()
+    })
+  let harnessOnly: Set<String> = ["tarwin-hv/tests/stagetwoharness/run.sh"]
+  guard
+    let enumerator = FileManager.default.enumerator(
+      at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+  else {
+    Issue.record("cannot enumerate tarwin probe scripts")
+    return
+  }
+  var missing: [String] = []
+  for case let script as URL in enumerator where script.lastPathComponent == "run.sh" {
+    let relative = script.path.replacingOccurrences(of: root.path + "/", with: "")
+    let components = relative.split(separator: "/")
+    guard components.dropLast().contains(where: { $0.lowercased() == "tests" }) else { continue }
+    let key = relative.lowercased()
+    if !wired.contains(key) && !harnessOnly.contains(key) { missing.append(relative) }
+  }
+  #expect(missing.isEmpty, Comment(rawValue: missing.sorted().joined(separator: ",")))
+}
+
 // Host-capability requirements are part of every script's contract: without
 // them a missing debugger or timeout utility is misreported as a kernel
 // failure instead of missing harness evidence.
@@ -542,6 +573,25 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     entry.suite == "platform" && entry.packagePath == "tarwin-arch-rv64/tests/SyscallEntryProbe"
       && entry.filter == "run.sh" && entry.relatedCases == ["train.kernel-profile"]
       && entry.additionalSuites.isEmpty && entry.requirements == [.qemu, .timeout])
+}
+
+@Test func counterProbesForAllThreeArchitecturesAreWiredWithEmulatorRequirements() throws {
+  let ids = [
+    "probe.trace.aarch64-counters", "probe.trace.rv64-counters", "probe.trace.x64-counters",
+  ]
+  let actual = try ids.map { id -> [String] in
+    let entry = try #require(hostSuiteEntry(id: id))
+    return [
+      entry.suite, entry.packagePath, entry.filter, entry.relatedCases.joined(separator: ","),
+      entry.additionalSuites.joined(separator: ","), entry.requirements.map(\.rawValue).joined(separator: ","),
+    ]
+  }
+  let cases = "trace.counters-ownership,trace.counter-callchains"
+  #expect(actual == [
+    ["probes", "tarwin-trace/counters/tests/Aarch64CounterProbe", "run.sh", cases, "", "qemu,timeout"],
+    ["probes", "tarwin-trace/counters/tests/Rv64CounterProbe", "run.sh", cases, "", "qemu,timeout"],
+    ["probes", "tarwin-trace/counters/tests/X64CounterProbe", "run.sh", cases, "", "qemu,timeout"],
+  ])
 }
 
 @Test func allSelectionIncludesEveryRegisteredEntry() {

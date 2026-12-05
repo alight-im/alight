@@ -276,6 +276,16 @@ public enum VirtBackingMutation: UInt8, Equatable, Sendable {
   /// admission invalidation of the storage epoch rather than proof that the
   /// block itself has no remaining memory-owner reference.
   case recompression = 15
+  /// Fault-driven decompression consumes the compressed backing it read.
+  /// The transfer exists even though compressed storage has no publishable
+  /// translations: it blocks swap, recompression or reuse while restoration
+  /// I/O is outside the memory owner's serialization.
+  case decompressionRestore = 16
+  /// Fault-driven swap-in consumes the swapped backing generation it read.
+  /// Holding the old epoch closed is what prevents slot reuse or a repeated
+  /// restoration from consuming the same ciphertext while the first read is
+  /// still in flight.
+  case swapInRestore = 17
 }
 
 /// The backing mutation exactly corresponding to a memory protection. The
@@ -299,10 +309,27 @@ public func virtProtectionMutation(_ protection: MemoryProtection) -> VirtBackin
 public func virtBackingMutationHandsOffStorage(_ mutation: VirtBackingMutation) -> Bool {
   switch mutation {
   case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
-    .objectDestruction, .purge, .fileEviction, .recompression:
+    .objectDestruction, .purge, .fileEviction, .recompression, .decompressionRestore,
+    .swapInRestore:
     return true
   case .fileWriteUpgrade, .cachePolicyChange, .protectToNone, .protectToRead,
     .protectToReadWrite, .protectToReadExecute:
+    return false
+  }
+}
+
+/// Whether the mutation is one fault restoration consuming its source backing.
+/// Unlike idempotent pressure-work transfer requests, two independent faults may
+/// not share one restoration transfer: the first completion retires the source
+/// storage while the second reader could still be using it.
+func virtBackingMutationIsFaultRestoration(_ mutation: VirtBackingMutation) -> Bool {
+  switch mutation {
+  case .decompressionRestore, .swapInRestore:
+    return true
+  case .copyOnWrite, .privateFileCopy, .fileWriteUpgrade, .compression, .swapOut,
+    .decommit, .objectDestruction, .purge, .cachePolicyChange, .protectToNone,
+    .protectToRead, .protectToReadWrite, .protectToReadExecute, .fileEviction,
+    .recompression:
     return false
   }
 }
@@ -320,7 +347,7 @@ public func virtBackingMutationRevocationScope(
   switch mutation {
   case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
     .objectDestruction, .purge, .cachePolicyChange, .protectToNone, .fileEviction,
-    .recompression:
+    .recompression, .decompressionRestore, .swapInRestore:
     return .allConsumers
   case .fileWriteUpgrade, .protectToReadExecute:
     return .writableConsumers
