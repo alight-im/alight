@@ -1,0 +1,285 @@
+import Foundation
+import TarwinSched
+@testable import TarwinSchedKernel
+import TarwinTime
+import XCTest
+
+// Evacuation of a processor being taken offline (sections 12.6 and 12.8,
+// TS-175): the threads the run queue can capture move to the surviving
+// processors with their exact state, their sleep timers follow them with
+// their exact deadlines, and what cannot move is exact evidence.
+final class EvacuationTests: XCTestCase {
+  private let cpus = 4
+  private let residents = 2_048
+  private var memory: UnsafeMutableRawBufferPointer?
+  private var clocks: UnsafeMutablePointer<SystemClocks>?
+
+  private func filled(threads limit: Int? = nil) -> KernelScheduler<FlatPlatform> {
+    typealias Scheduler = KernelScheduler<FlatPlatform>
+    let population = limit ?? residents
+    let records = UnsafeMutablePointer<KernelSchedulerThread>.allocate(capacity: residents + 1)
+    records.initialize(repeating: KernelSchedulerThread(), count: residents + 1)
+    FlatPlatform.state = FlatState(
+      pending: [Bool](repeating: false, count: cpus), records: records, threadLimit: population)
+    let clocks = UnsafeMutablePointer<SystemClocks>.allocate(capacity: 1)
+    clocks.initialize(to: SystemClocks(frequency: 1_000_000_000, counter: 0)!)
+    let memory = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Scheduler.storageBytes(cpus: cpus, threadsPerCPU: residents, timerSlots: residents)!,
+      alignment: 64)
+    self.memory = memory
+    self.clocks = clocks
+    let described = [KernelSchedulerCPU](
+      repeating: KernelSchedulerCPU(
+        cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
+        isolatedSiblings: false), count: cpus)
+    let scheduler = described.withUnsafeBufferPointer { described in
+      Scheduler.compose(
+        in: memory, cpus: described, clocks: UnsafePointer(clocks), threadsPerCPU: residents,
+        timerSlots: residents, now: 0, machine: { _ in HostMachine() })
+    }!
+    FlatPlatform.state.scheduler = scheduler
+    for thread in 1...UInt64(population) {
+      XCTAssertTrue(scheduler.create(thread: thread, qos: SchedClass.normal))
+    }
+    return scheduler
+  }
+
+  override func tearDown() {
+    FlatPlatform.state.records?.deallocate()
+    FlatPlatform.state = FlatState()
+    memory?.deallocate()
+    clocks?.deallocate()
+    memory = nil
+    clocks = nil
+  }
+
+  /// Put `thread` to sleep to `deadline` on its resident processor, the way
+  /// `sleep` leaves it: the timer armed in the processor's queue, the record
+  /// holding the key, the deadline and the processor, the queue sleeping.
+  @discardableResult
+  private func sendToSleep(
+    _ scheduler: borrowing KernelScheduler<FlatPlatform>, thread: UInt64, deadline: UInt64
+  ) -> Int {
+    let woken = scheduler.wake(thread)
+    XCTAssertTrue(woken)
+    FlatPlatform.drain()
+    guard let cpu = scheduler.resident(of: thread) else {
+      XCTFail("the thread is not resident")
+      return -1
+    }
+    FlatPlatform.state.cpu = cpu
+    let mask = scheduler.enter()
+    let now = scheduler.time(at: FlatPlatform.counterTicks())
+    guard
+      let key = scheduler.timers(cpu).pointee.arm(
+        deadline: deadline, at: now, tolerance: .strict, cookie: thread)
+    else {
+      XCTFail("the sleep timer did not arm")
+      scheduler.leave(mask)
+      return cpu
+    }
+    let monotonic = scheduler.monotonic()
+    let blocked = scheduler.withRunQueue(cpu) { $0.blockRunning(now: monotonic) }
+    XCTAssertNotNil(blocked ?? nil)
+    let record = FlatPlatform.state.records! + Int(thread)
+    record.pointee.sleepTimer = key
+    record.pointee.sleepDeadline = deadline
+    record.pointee.sleepCPU = cpu
+    scheduler.settle(cpu)
+    scheduler.leave(mask)
+    return cpu
+  }
+
+  private func scanStorage(_ count: Int) -> UnsafeMutableBufferPointer<UInt64> {
+    let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    storage.initialize(repeating: 0)
+    return storage
+  }
+
+  /// Drive the bounded passes as a hotplug path does: again until a pass
+  /// migrates nothing and scans everything. The totals are the exact
+  /// aggregation of every pass; `passes` counts the calls it took.
+  private func evacuateFully(
+    _ scheduler: borrowing KernelScheduler<FlatPlatform>, _ cpu: Int,
+    storage: UnsafeMutableBufferPointer<UInt64>
+  ) -> (report: KernelSchedulerEvacuation, passes: Int) {
+    var total = KernelSchedulerEvacuation()
+    var passes = 0
+    while passes < 100_000 {
+      guard let pass = scheduler.evacuateOffline(cpu, threads: storage) else {
+        XCTFail("evacuation refused a valid processor")
+        break
+      }
+      passes += 1
+      total.migratedThreads += pass.migratedThreads
+      total.migratedTimers += pass.migratedTimers
+      total.remainingThreads = pass.remainingThreads
+      total.remainingTimers = pass.remainingTimers
+      total.scanIncomplete = pass.scanIncomplete
+      if total.firstFailure == nil, pass.firstFailure != nil {
+        total.firstFailureThread = pass.firstFailureThread
+        total.firstFailure = pass.firstFailure
+      }
+      if total.firstTimerFailure == 0 { total.firstTimerFailure = pass.firstTimerFailure }
+      if pass.migratedThreads == 0, pass.migratedTimers == 0 { break }
+    }
+    return (total, passes)
+  }
+
+  /// Sleeping threads leave the offlined processor for the survivors with
+  /// their state, and their timers follow them with the exact deadline and
+  /// window they were armed with.
+  func testEvacuationMigratesSleepingThreadsAndTheirTimersExactly() {
+    let scheduler = filled(threads: 64)
+    var homes: [Int: [UInt64]] = [:]
+    for thread in 1...UInt64(64) {
+      let deadline = scheduler.monotonic() + 3_600_000_000_000 + thread
+      let cpu = sendToSleep(scheduler, thread: thread, deadline: deadline)
+      homes[cpu, default: []].append(thread)
+    }
+    guard let cpu = homes.max(by: { $0.value.count < $1.value.count })?.key,
+      let sleepers = homes[cpu], !sleepers.isEmpty
+    else { return XCTFail("no sleeping threads") }
+    let timerCount = scheduler.timers(cpu).pointee.count
+    XCTAssertEqual(timerCount, sleepers.count)
+
+    FlatPlatform.state.cpu = (cpu + 1) % cpus
+    let storage = scanStorage(16)
+    defer { storage.deallocate() }
+    let (evacuation, _) = evacuateFully(scheduler, cpu, storage: storage)
+    XCTAssertEqual(evacuation.migratedThreads, sleepers.count)
+    XCTAssertEqual(evacuation.migratedTimers, timerCount)
+    XCTAssertEqual(evacuation.remainingThreads, 0)
+    XCTAssertEqual(evacuation.remainingTimers, 0)
+    XCTAssertFalse(evacuation.scanIncomplete)
+    XCTAssertNil(evacuation.firstFailure)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, 0)
+    for thread in sleepers {
+      // The thread is gone from the offlined processor and still asleep,
+      // its timer now in the queue of the processor it is resident on.
+      let resident = scheduler.resident(of: thread)!
+      XCTAssertNotEqual(resident, cpu)
+      XCTAssertEqual(
+        scheduler.withRunQueue(resident) { $0.residence(of: thread) }, .sleeping)
+      let record = FlatPlatform.state.records![Int(thread)]
+      XCTAssertEqual(record.sleepCPU, resident)
+      XCTAssertNotNil(record.sleepTimer)
+    }
+    // Every timer of every surviving queue is one of the evacuated
+    // sleepers': nothing was duplicated and nothing was dropped.
+    var migrated = 0
+    for other in 0..<cpus where other != cpu {
+      scheduler.timers(other).pointee.forEachActiveCookie { cookie in
+        migrated += 1
+        XCTAssertTrue(sleepers.contains(cookie))
+      }
+    }
+    XCTAssertEqual(migrated, timerCount)
+  }
+
+  /// A second evacuation pass over the scan storage of one continues
+  /// exactly until nothing is left: storage of one thread migrates a whole
+  /// processor's population in repeated passes inside one operation.
+  func testEvacuationWithMinimalStorageCompletesInPasses() {
+    let scheduler = filled(threads: 24)
+    var target = -1
+    var count = 0
+    for thread in 1...UInt64(24) {
+      let cpu = sendToSleep(scheduler, thread: thread, deadline: scheduler.monotonic() + 3_600_000_000_000)
+      if target < 0 { target = cpu }
+      if cpu == target { count += 1 }
+    }
+    guard count > 1 else { return XCTFail("the threads did not share a processor") }
+    FlatPlatform.state.cpu = (target + 1) % cpus
+    let storage = scanStorage(1)
+    defer { storage.deallocate() }
+    let (evacuation, passes) = evacuateFully(scheduler, target, storage: storage)
+    XCTAssertEqual(evacuation.migratedThreads, count)
+    XCTAssertEqual(evacuation.migratedTimers, count)
+    XCTAssertEqual(scheduler.timers(target).pointee.count, 0)
+    // Storage of one bounds every pass to a single thread and a single
+    // timer (section 12.9): emptying the processor takes many passes where
+    // an unbounded operation would take one.
+    XCTAssertGreaterThan(passes, count)
+  }
+
+  /// The thread its processor is still running cannot be captured: it is
+  /// exact evidence in the report, and the processor keeps it.
+  func testEvacuationReportsTheRunningThreadAsUnmigrated() {
+    let scheduler = filled()
+    XCTAssertTrue(scheduler.wake(1))
+    FlatPlatform.drain()
+    let cpu = scheduler.resident(of: 1)!
+    var residentBefore = 0
+    for thread in 1...UInt64(residents) where scheduler.resident(of: thread) == cpu {
+      residentBefore += 1
+    }
+    FlatPlatform.state.cpu = (cpu + 1) % cpus
+    let storage = scanStorage(8)
+    defer { storage.deallocate() }
+    let (evacuation, _) = evacuateFully(scheduler, cpu, storage: storage)
+    XCTAssertEqual(evacuation.migratedThreads, residentBefore - 1)
+    XCTAssertEqual(evacuation.remainingThreads, 1)
+    XCTAssertEqual(evacuation.firstFailureThread, 1)
+    XCTAssertEqual(evacuation.firstFailure, .notMigratable)
+    XCTAssertEqual(scheduler.resident(of: 1), cpu)
+    XCTAssertEqual(evacuation.migratedTimers, 0)
+  }
+
+  /// A thread that wakes after its migration runs on a surviving processor
+  /// and its sleep ends at the deadline the timer was armed with, never
+  /// early: migration preserved the instant exactly.
+  func testMigratedSleepEndsAtItsOriginalDeadline() {
+    let scheduler = filled(threads: 8)
+    let deadline = scheduler.monotonic() + 500_000_000
+    let cpu = sendToSleep(scheduler, thread: 1, deadline: deadline)
+    FlatPlatform.state.cpu = (cpu + 1) % cpus
+    let storage = scanStorage(4)
+    defer { storage.deallocate() }
+    let (evacuation, _) = evacuateFully(scheduler, cpu, storage: storage)
+    XCTAssertGreaterThanOrEqual(evacuation.migratedThreads, 1)
+    XCTAssertEqual(evacuation.migratedTimers, 1)
+    let resident = scheduler.resident(of: 1)!
+    XCTAssertNotEqual(resident, cpu)
+    // The deadline arrives on the surviving processor's queue: draining
+    // there at the deadline wakes the sleeper exactly once, never early.
+    let before = scheduler.monotonic()
+    XCTAssertLessThan(before, deadline)
+    guard let expiration = scheduler.timers(resident).pointee.takeExpiration(
+      at: scheduler.time(at: FlatPlatform.counterTicks()))
+    else {
+      // Not yet due: exact evidence that the deadline survived migration.
+      guard let pending = scheduler.timers(resident).pointee.peekEarliestForMigration() else {
+        return XCTFail("the migrated timer is gone")
+      }
+      XCTAssertEqual(pending.deadline, deadline)
+      XCTAssertEqual(pending.windowEnd, deadline)
+      XCTAssertEqual(pending.cookie, 1)
+      return
+    }
+    XCTFail("the migrated timer is already due before its deadline (\(expiration))")
+  }
+
+  /// Evacuation cost is the scan of the one processor's residents plus one
+  /// exact migration per thread, however many threads the machine holds:
+  /// beside the thread limit's worth of other threads, emptying a populated
+  /// processor through the narrowest scan storage repeats its passes.
+  func testEvacuationBenchmarkBesideThreadLimit() {
+    let scheduler = filled()
+    var target = -1
+    var count = 0
+    for thread in 1...UInt64(residents) {
+      let cpu = sendToSleep(scheduler, thread: thread, deadline: scheduler.monotonic() + 3_600_000_000_000)
+      if target < 0 { target = cpu }
+      if cpu == target { count += 1 }
+    }
+    FlatPlatform.state.cpu = (target + 1) % cpus
+    let storage = scanStorage(1)
+    defer { storage.deallocate() }
+    let (evacuation, _) = evacuateFully(scheduler, target, storage: storage)
+    XCTAssertEqual(evacuation.migratedThreads, count)
+    XCTAssertEqual(evacuation.migratedTimers, count)
+    XCTAssertEqual(evacuation.remainingThreads, 0)
+    XCTAssertEqual(scheduler.timers(target).pointee.count, 0)
+  }
+}

@@ -50,10 +50,14 @@ private func checkArchiveHeader(
 /// Validate one verified archive by extracting it into a private temporary
 /// directory and authenticating the extraction. The directory is removed on
 /// every path, and the archive header is cross-checked against the report
-/// the signed manifests produce.
-private func validateExtractedArchive(
-  path: String, validate: (URL) throws -> TrainPublicationReport
-) throws -> TrainPublicationReport {
+/// the signed manifests produce. The authenticated extraction stays alive
+/// for `body`, so operations over the artifact consume exactly the bytes the
+/// archive carried rather than trusting a second copy.
+private func withValidatedExtractedArchive<R>(
+  path: String,
+  validate: (URL) throws -> TrainPublicationReport,
+  body: (URL, TrainPublicationReport) throws -> R
+) throws -> R {
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
@@ -63,7 +67,24 @@ private func validateExtractedArchive(
   let contents = try extractTrainPackage(path: path, directory: extraction.path)
   let report = try validate(extraction)
   try checkArchiveHeader(contents: contents, report: report)
-  return report
+  return try body(extraction, report)
+}
+
+/// Validate a train package end to end with an already composed train
+/// authority, then hand its authenticated extraction to `body`. This is the
+/// artifact contract independent of how the cryptographic authority is
+/// constructed.
+func withValidatedTrainPackage<R>(
+  path: String, authority: TrainPackageAuthority, securityFloor: UInt64 = 0,
+  body: (URL, TrainPublicationReport) throws -> R
+) throws -> R {
+  try withValidatedExtractedArchive(
+    path: path,
+    validate: { extraction in
+      try validateTrainPublication(
+        directory: extraction, authority: authority, securityFloor: securityFloor)
+    },
+    body: body)
 }
 
 /// Validate a train package end to end with an already composed train
@@ -72,10 +93,32 @@ private func validateExtractedArchive(
 func validateTrainPackage(
   path: String, authority: TrainPackageAuthority, securityFloor: UInt64 = 0
 ) throws -> TrainPublicationReport {
-  try validateExtractedArchive(path: path) { extraction in
-    try validateTrainPublication(
-      directory: extraction, authority: authority, securityFloor: securityFloor)
-  }
+  try withValidatedTrainPackage(
+    path: path, authority: authority, securityFloor: securityFloor
+  ) { _, report in report }
+}
+
+/// Validate a train package archive end to end under explicit installation
+/// trust, then hand its authenticated extraction to `body`.
+func withValidatedTrainPackage<R>(
+  path: String, options: TrainPublicationValidationOptions,
+  body: (URL, TrainPublicationReport) throws -> R
+) throws -> R {
+  try validatedOptions(options)
+  return try withValidatedExtractedArchive(
+    path: path,
+    validate: { extraction in
+      guard let train = preliminaryTrain(extraction) else {
+        throw TrainPublicationValidationError.malformedManifest("TRAIN-A.MAN")
+      }
+      return try withPlatformAuthority(
+        options: options, train: train, signatureBytes: maximumSignatureBytes(extraction)
+      ) { authority in
+        try validateTrainPublication(
+          directory: extraction, authority: authority, securityFloor: options.securityFloor)
+      }
+    },
+    body: body)
 }
 
 /// Validate a train package archive end to end under explicit installation
@@ -87,16 +130,5 @@ func validateTrainPackage(
 public func validateTrainPackage(
   path: String, options: TrainPublicationValidationOptions
 ) throws -> TrainPublicationReport {
-  try validatedOptions(options)
-  return try validateExtractedArchive(path: path) { extraction in
-    guard let train = preliminaryTrain(extraction) else {
-      throw TrainPublicationValidationError.malformedManifest("TRAIN-A.MAN")
-    }
-    return try withPlatformAuthority(
-      options: options, train: train, signatureBytes: maximumSignatureBytes(extraction)
-    ) { authority in
-      try validateTrainPublication(
-        directory: extraction, authority: authority, securityFloor: options.securityFloor)
-    }
-  }
+  try withValidatedTrainPackage(path: path, options: options) { _, report in report }
 }

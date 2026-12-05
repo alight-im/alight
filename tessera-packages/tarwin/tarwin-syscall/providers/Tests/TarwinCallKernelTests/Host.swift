@@ -365,10 +365,18 @@ final class Host: @unchecked Sendable {
   }
 
   private func mapped(_ stack: Range<UInt64>, _ guardStart: UInt64, _ launch: ThreadLaunch) -> Bool {
+    guard launch.threadControlBlock & 63 == 0,
+      launch.threadControlBlock <= UInt64.max - 64
+    else { return false }
+    let control = launch.threadControlBlock..<(launch.threadControlBlock + 64)
+    let guardRegion = guardStart..<launch.stackBase
     guard writable.contains(where: { $0.contains(stack.lowerBound) && $0.upperBound >= stack.upperBound }),
       launch.stackBase >= ThreadLaunch.minimumGuardBytes,
-      !writable.contains(where: { $0.overlaps(guardStart..<launch.stackBase) }),
-      writable.contains(where: { $0.contains(launch.threadControlBlock) })
+      !writable.contains(where: { $0.overlaps(guardRegion) }),
+      !control.overlaps(guardRegion), !control.overlaps(stack),
+      writable.contains(where: {
+        $0.contains(control.lowerBound) && $0.upperBound >= control.upperBound
+      })
     else { return false }
     return true
   }

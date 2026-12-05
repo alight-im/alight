@@ -26,14 +26,16 @@
 # genuinely open-source Swift libraries are listed; the design system, the
 # account packages and the other subscription clients stay private.
 
-# The front door: the README, the public maps enumerated below and the
-# top-level agent rules. Maps are explicit rather than a glob so a MAP.md
-# accidentally added in a private folder cannot bypass this list; private
-# folders keep theirs in MAP-INTERNAL.md. This list itself goes out as well,
-# so the mirror carries the exact record of what it may publish; the `since`
-# gate keeps its earlier revisions, whose comments named private projects,
-# out of the backported history.
+# The front door: the README, the release policy, the public maps enumerated
+# below and the top-level agent rules. Maps are explicit rather than a glob so
+# a MAP.md accidentally added in a private folder cannot bypass this list;
+# private folders keep theirs in MAP-INTERNAL.md. This list itself goes out as
+# well, so the mirror carries the exact record of what it may publish; the
+# `since` gate keeps its earlier revisions, whose comments named private
+# projects, out of the backported history. The release policy's gate starts at
+# the revision that first removed project-specific internal release details.
 README.md since 1654
+RELEASES.md since 16416
 MAP.md since 1700
 apps/MAP.md since 1700
 infrastructure/MAP.md since 1700

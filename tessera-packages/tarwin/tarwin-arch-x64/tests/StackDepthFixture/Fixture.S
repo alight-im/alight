@@ -49,3 +49,37 @@ deep:                             /* 8 + 8 + DEEP_FRAME, with a frame pointer */
 #endif
     leave
     ret
+
+#ifdef JUMPTABLE
+/* The compiler's position-independent table sequence, with one instruction
+ * before the compare so the sequence is not entered at its guard. The table
+ * entries are signed offsets from the table base, as LLVM emits them.
+ */
+.type tablejump, @function
+tablejump:
+    nop
+#ifndef JUMPTABLE_UNGUARDED
+    cmp $2, %rdi
+    ja .Ltable_default
+#endif
+    lea .Ltable(%rip), %rax
+    movslq (%rax,%rdi,4), %rcx
+    add %rax, %rcx
+    jmp *%rcx
+.Ltable_zero:
+    ret
+.Ltable_one:
+    ret
+.Ltable_two:
+    ret
+.Ltable_default:
+    ret
+
+.section .rodata
+.align 4
+.Ltable:
+    .long .Ltable_zero-.Ltable
+    .long .Ltable_one-.Ltable
+    .long .Ltable_two-.Ltable
+.text
+#endif

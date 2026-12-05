@@ -1,4 +1,5 @@
 #if canImport(Metal)
+import Darwin
 import IOSurface
 import Metal
 import MosaicMetal
@@ -79,6 +80,7 @@ public final class HostedMetalGPU {
   public let device: any MTLDevice
   private let queue: any MTLCommandQueue
   private let accounting: any HostedGPUAccounting
+  private let executionClock: () -> UInt64
   private var allocationID: UInt64 = 0
   private var surfaces: [SurfaceKey: Surface] = [:]
   private var imports: [SurfaceKey: HostImport] = [:]
@@ -87,11 +89,15 @@ public final class HostedMetalGPU {
   private var rendering: Set<SurfaceKey> = []
   private var readSourceUses: [SurfaceKey: Int] = [:]
 
-  public init?(device: any MTLDevice, accounting: any HostedGPUAccounting) {
+  public init?(
+    device: any MTLDevice, accounting: any HostedGPUAccounting,
+    executionClock: @escaping () -> UInt64 = mach_absolute_time
+  ) {
     guard let queue = device.makeCommandQueue() else { return nil }
     self.device = device
     self.queue = queue
     self.accounting = accounting
+    self.executionClock = executionClock
   }
 
   public func register(
@@ -165,6 +171,7 @@ public final class HostedMetalGPU {
       command.deadline == deadline
     else { return .notSubmitted }
 
+    guard executionClock() < deadline else { return .notSubmitted }
     var readSource: SurfaceKey?
     let result = entry.gpu?.submit(bytes: bytes, by: client) { id in
       let sourceKey = SurfaceKey(client: client, context: context, surface: id)

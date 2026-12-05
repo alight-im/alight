@@ -1,5 +1,12 @@
 # Weekly release notes
 
+This file is published in the open-source mirror. It documents the public
+release contract and the monorepo's release-note rotation without naming
+unpublished projects; keep that boundary when editing it. The rotation
+commands near the end require the full monorepo and are maintenance
+instructions, not something a mirror user needs in order to consume or
+validate a mirror release.
+
 Alight is a monorepo. Its Tessera OS package directories under
 `tessera-packages/` (including the `tessera` system integration directory)
 each own a `RELEASE.md`, but share a single
@@ -63,12 +70,17 @@ packages, malformed or conflicting tags, missing executable products and any
 local dependency absent from the mirror checkout. Registered Tarwin packages
 run their release validation suites before the build matrix starts.
 
-Every release product is built twice from scratch in the same checkout and the
-two hashes must match before the binary is staged. The release job validates
-object format and machine architecture, requires exactly the planned artifact
-set, publishes `checksums.txt`, reconciles the uploaded asset set and downloads
-it back for a byte-for-byte comparison. A tag already pointing at the same
-commit resumes publication; the same tag at any other commit is a conflict.
+Before the first build the workflow removes any pre-existing build directory.
+Every release product is then built twice from scratch in the same checkout
+and the two hashes must match before the binary is staged. The release job
+aggregates the explicit result of every dependency: planning and validation
+must succeed, a platform matrix may skip only when it planned no binaries, and
+publication never runs after a failed, cancelled or unexpectedly skipped leg.
+It validates object format and machine architecture, requires exactly the
+planned artifact set, publishes `checksums.txt`, reconciles the uploaded asset
+set and downloads it back for a byte-for-byte comparison. A tag already
+pointing at the same commit resumes publication; the same tag at any other
+commit is a conflict.
 
 Tarwin packages carry no manifest version: the numeric version in their tag
 must have a nonempty train section in

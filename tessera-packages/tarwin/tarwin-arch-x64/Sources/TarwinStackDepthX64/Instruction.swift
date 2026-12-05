@@ -446,26 +446,28 @@ public func stackInstruction(
   }
 }
 
-/// Decode a run of instructions starting at `address`. Decoding stops at the
-/// first bytes that are not an instruction. Zero bytes after an instruction
-/// that never continues are fill (`.space`, section padding), not `add`.
-public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffect] {
-  var effects: [StackEffect] = []
-  effects.reserveCapacity(code.count / 3)
+/// Decode a run of instructions starting at `address`, keeping the address
+/// and length of each beside its effect. The image reader needs the positions
+/// to prove compiler jump tables; callers of `stackEffects` do not.
+func stackInstructionTrace(
+  code: ArraySlice<UInt8>, address: UInt64
+) -> [(effect: StackEffect, address: UInt64, length: Int)] {
+  var instructions: [(effect: StackEffect, address: UInt64, length: Int)] = []
+  instructions.reserveCapacity(code.count / 3)
   var index = code.startIndex
   var ended = false
   while index < code.endIndex {
+    let pc = address &+ UInt64(index - code.startIndex)
     if ended, code[index] == 0 {
-      effects.append(.padding)
+      instructions.append((.padding, pc, 1))
       index += 1
       continue
     }
-    let pc = address &+ UInt64(index - code.startIndex)
     guard let instruction = stackInstruction(code: code, at: index, address: pc) else {
-      effects.append(.undecodable)
+      instructions.append((.undecodable, pc, 1))
       break
     }
-    effects.append(instruction.effect)
+    instructions.append((instruction.effect, pc, instruction.length))
     index += instruction.length
     switch instruction.effect {
     case .leave, .jump, .indirectJump, .stop: ended = true
@@ -473,5 +475,12 @@ public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffe
     default: ended = false
     }
   }
-  return effects
+  return instructions
+}
+
+/// Decode a run of instructions starting at `address`. Decoding stops at the
+/// first bytes that are not an instruction. Zero bytes after an instruction
+/// that never continues are fill (`.space`, section padding), not `add`.
+public func stackEffects(code: ArraySlice<UInt8>, address: UInt64) -> [StackEffect] {
+  stackInstructionTrace(code: code, address: address).map(\.effect)
 }

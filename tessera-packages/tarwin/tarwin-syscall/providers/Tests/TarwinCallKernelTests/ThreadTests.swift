@@ -91,6 +91,20 @@ final class ThreadTests: XCTestCase {
     XCTAssertEqual(host.threadSpace.pointee.threadCount, 1)
   }
 
+  /// TVISA §19: the machine's memory proof covers the whole 64-byte control
+  /// block, while exact adjacency to the stack remains valid input.
+  func testControlBlockMemoryProofCoversItsWholeSpan() {
+    let host = Host(events: 4)
+    let process = host.process(handles: 16)
+    var kernel = threadCalls(host, process)
+
+    let adjacent = kernel.call(TarwinCall.threadCreate, launchWords(block: 0x7410_0000))
+    let exactEnd = kernel.call(TarwinCall.threadCreate, launchWords(block: 0x6000_ffc0))
+    host.writable.append(0x6100_0000..<0x6100_0020)
+    let partial = kernel.call(TarwinCall.threadCreate, launchWords(block: 0x6100_0000))
+    XCTAssertEqual([adjacent.status, exactEnd.status, code(partial)], [0, 0, 1])
+  }
+
   /// Tarwin §11.1: the job's thread limit and the process's handle limit
   /// bound Thread.create, and a thread refused after its stacks were made
   /// gives them back.

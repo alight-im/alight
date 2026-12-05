@@ -1,0 +1,154 @@
+import TarwinSched
+
+// Evacuation of a processor taken out of placement, as a kernel runs it
+// (Tarwin.md sections 12.6 and 12.8). The hotplug path first takes the
+// processor offline, so no wake lands behind the threads leaving it, then
+// evacuates: every resident thread the run queue can capture moves to the
+// CPU section 12.6 chooses among the survivors with its exact state, and
+// every sleep timer armed on the processor follows its thread with its
+// exact deadline, window and wake mark (TS-175: ownership transfer, never
+// cancel-and-rearm). What cannot move — the thread the processor is still
+// running, a thread inside a synchronous-IPC donation, a timer whose owner
+// stayed — is exact evidence in the report, and the processor must not be
+// powered down while any of it remains.
+//
+// For every `unsafe` in this file: the storage is what `compose` laid out
+// for `cpuCount` processors; a processor index comes from the platform, a
+// run queue or a thread's record and is below `cpuCount`; a thread's record
+// is the one the platform keeps in the thread, in place while the run
+// queues hold the thread, and it is read and written under the scheduler
+// lock, which the caller holds for the whole operation.
+
+/// What one `evacuateOffline` operation did. Zero `remainingThreads` and
+/// zero `remainingTimers` together are the exact evidence that the
+/// processor holds nothing of the scheduler's any more and may be powered
+/// down. Anything else is the hotplug path's evidence for leaving it
+/// powered and retrying when the named state ends.
+public struct KernelSchedulerEvacuation: Equatable, Sendable {
+  public var migratedThreads = 0
+  public var remainingThreads = 0
+  public var migratedTimers = 0
+  public var remainingTimers = 0
+  public var scanIncomplete = false
+  /// Thread identity of the first resident that did not move; zero when
+  /// every scanned resident moved.
+  public var firstFailureThread: UInt64 = 0
+  public var firstFailure: SchedulerEvacuationFailure?
+  /// Cookie of the first sleep timer that could not follow its thread;
+  /// zero when every timer of the processor moved or none was armed.
+  public var firstTimerFailure: UInt64 = 0
+
+  public init() {}
+}
+
+extension KernelScheduler {
+  /// Move migratable threads and sleep timers off a processor being taken
+  /// offline, one bounded pass at a time. Placement is closed first, so no
+  /// wake lands behind the leaving threads; then at most `storage.count`
+  /// residents migrate, each to the CPU section 12.6 chooses among the
+  /// survivors with its exact state, and at most as many of the processor's
+  /// armed sleep timers follow their threads with their exact deadline,
+  /// window and wake mark. The pass is bounded so that the interrupt-masked
+  /// window stays inside section 12.9's discipline on a populated
+  /// processor: the hotplug path calls again until the report's remaining
+  /// counts are zero or name the state it waits for, each call continuing
+  /// exactly where the last one stopped because every migrated thread and
+  /// timer is gone from the processor's queues.
+  ///
+  /// `storage` is the caller's pinned scan memory: its width is the pass
+  /// budget. The scan costs one pass over the resident prefix of the one
+  /// queue and each migration costs what a wake migration costs, however
+  /// large the machine is. The thread the processor is running cannot
+  /// migrate while it runs: the hotplug path evacuates after that thread
+  /// has switched away for the last time, or accepts it in the report as
+  /// the evidence that the processor is not yet empty. Nil only when `cpu`
+  /// is not a processor of the machine.
+  // Invariant: as this file's header states.
+  @_semantics("tarwin.context.any")
+  public func evacuateOffline(
+    _ cpu: Int, threads storage: UnsafeMutableBufferPointer<UInt64>
+  ) -> KernelSchedulerEvacuation? {
+    guard cpu >= 0, cpu < cpuCount, storage.count > 0 else { return nil }
+    let mask = enter()
+    let here = Platform.currentCPU()
+    var result = KernelSchedulerEvacuation()
+
+    // Close placement first, so no wake lands behind the leaving threads.
+    if unsafe environments[cpu].online {
+      let old = unsafe environments[cpu]
+      unsafe environments[cpu] = SchedulerCPUEnvironment(
+        online: false, thermalHeadroom: old.thermalHeadroom,
+        runningSiblingJob: old.runningSiblingJob)
+      unsafe coordinator.pointee.setOnline(cpu: cpu, false)
+    }
+
+    let outcome = unsafe coordinator.pointee.evacuateOfflineCPU(
+      cpu, now: monotonic(), environments: environmentBuffer, ledger: &ledger.pointee,
+      threads: storage,
+      placement: { thread, _ in Platform.placement(of: thread) },
+      migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) },
+      didMigrate: { thread, _, to in
+        setResident(thread, to)
+        notify(to, from: here)
+      })
+    if case .report(let report) = outcome {
+      result.migratedThreads = report.migrated
+      result.remainingThreads = report.remaining
+      result.scanIncomplete = report.scanIncomplete
+      if let failure = report.firstFailure {
+        result.firstFailureThread = report.firstFailureThread
+        result.firstFailure = failure
+      }
+    }
+
+    // The sleep timers armed on this processor follow their threads. The
+    // queue holds nothing else: kernel timer objects are the platform's
+    // own lanes. Earliest-first draining is exact ownership transfer; a
+    // timer whose thread is still resident here cannot follow it, and is
+    // the evidence that ends the drain.
+    var timerBudget = storage.count
+    while timerBudget > 0, let pending = unsafe timers(cpu).pointee.peekEarliestForMigration() {
+      let thread = pending.cookie
+      guard let record = unsafe Platform.record(of: thread),
+        unsafe record.pointee.sleepTimer == pending.key
+      else {
+        result.firstTimerFailure = pending.cookie
+        break
+      }
+      let resident = unsafe record.pointee.resident
+      guard resident >= 0, resident < cpuCount, resident != cpu else {
+        if result.firstTimerFailure == 0 { result.firstTimerFailure = pending.cookie }
+        break
+      }
+      // Under the scheduler lock a successful preflight makes the export
+      // and the import exact; `exported` is the record just peeked.
+      let acceptable = unsafe timers(resident).pointee.canAcceptMigration(
+        pending, from: timers(cpu).pointee)
+      guard acceptable,
+        let exported = unsafe timers(cpu).pointee.takeEarliestForMigration(),
+        exported == pending
+      else {
+        if result.firstTimerFailure == 0 { result.firstTimerFailure = pending.cookie }
+        break
+      }
+      let key = unsafe timers(resident).pointee.armMigrated(
+        exported, from: timers(cpu).pointee)
+      guard let key else {
+        if result.firstTimerFailure == 0 { result.firstTimerFailure = pending.cookie }
+        break
+      }
+      unsafe record.pointee.sleepTimer = key
+      unsafe record.pointee.sleepCPU = resident
+      result.migratedTimers += 1
+      timerBudget -= 1
+      notify(resident, from: here)
+    }
+    var left = 0
+    unsafe timers(cpu).pointee.forEachActiveCookie { _ in left += 1 }
+    result.remainingTimers = left
+
+    settle(here)
+    leave(mask)
+    return result
+  }
+}
