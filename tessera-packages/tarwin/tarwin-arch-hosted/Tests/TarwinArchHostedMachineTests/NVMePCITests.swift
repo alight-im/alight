@@ -120,7 +120,6 @@ private final class NVMePCIRig {
 
   func settle() {
     _ = machine.advanceCounter(by: 2_000)
-    _ = load(0x1C)
   }
 
   func createIOQueues(interrupts: Bool = true, vector: UInt32 = 1) {

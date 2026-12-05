@@ -412,6 +412,11 @@ the code it would run on hardware in its host tests:
   single accesses of 1, 2, 4 or 8 bytes that reach the model once, in
   order, or are refused; `mmioOrder` is the barrier that drains
   write-combined stores; `unmapDeviceMemory` ends the mapping for good.
+  A model with work due in machine time (`HostedClockedDeviceRegisters`)
+  is advanced at interrupt delivery points when its deadline passes, so
+  completions and their interrupts do not wait for a later register poll;
+  their deadlines share one machine heap whose cost does not follow the
+  number of devices.
 - Device memory in a user address space (sections 19.3 and 22.3,
   `UserDeviceMemory.swift`): `HostedAddressSpace.mapDevice` maps pages of
   a device model's registers into a process, from a device offset, with
@@ -749,7 +754,8 @@ the code it would run on hardware in its host tests:
   ready transitions, doorbells 4 bytes apart after offset 0x1000,
   completions with the lap's phase bit, the command identifier, the
   submission head and NVMe's status field, in submission order,
-  `executionTicks` after the doorbell and never before the data has moved.
+  `executionTicks` after the doorbell and never before the data has moved;
+  machine time writes them even while no driver register access intervenes.
   Read, write (forced unit access is the same write), flush, write zeroes
   and dataset management deallocate run against sparse backing stores of
   4 KiB blocks — an unwritten or deallocated block reads as zeros and

@@ -187,6 +187,18 @@ extension ProcessImageMemoryInstaller {
       else { return .invalid }
     }
 
+    // The closure array itself is part of the input contract. Resolution
+    // reproves its strict module-name order, but by then a placement-first
+    // batch would already have consumed address-space reservations. Reject
+    // descending input as malformed before any scratch or placement is
+    // touched. A duplicate cannot be strictly ascending either, so it is the
+    // same malformed-input refusal here; resolution's duplicate result remains
+    // for a collision with a module the process already holds.
+    for index in 1..<count {
+      let ordering = compareLinkClosureModuleNames(images[index - 1].name, images[index].name)
+      guard ordering < 0 else { return .invalid }
+    }
+
     // Placements are drawn before resolution, so the order must be proved
     // to be a permutation here rather than by resolution after a malformed
     // duplicate has already consumed a placement. `orderMarks` is scratch;

@@ -34,7 +34,11 @@ public struct LinkClosureImage {
   }
 }
 
-private func compareClosureModuleNames(
+/// Lexicographic ordering of two pinned module names: negative, zero or
+/// positive as `left` sorts before, with or after `right`. Empty names sort
+/// before every nonempty name; closure validation uses that to admit at most
+/// the root executable first.
+public func compareLinkClosureModuleNames(
   _ left: UnsafeRawBufferPointer, _ right: UnsafeRawBufferPointer
 ) -> Int {
   let count = min(left.count, right.count)
@@ -277,7 +281,7 @@ public func resolveLinkClosure(
   // and duplicate module identity must be refused before any reservation is
   // taken. The scan is linear in the closure.
   for index in 1..<count {
-    let ordering = compareClosureModuleNames(images[index - 1].name, images[index].name)
+    let ordering = compareLinkClosureModuleNames(images[index - 1].name, images[index].name)
     if ordering == 0 { return .duplicateModule(image: UInt32(index)) }
     guard ordering < 0 else { return .invalid }
   }

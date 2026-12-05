@@ -328,6 +328,16 @@ public struct TvmmSnapshotStore {
     runs: inout MigrationDirtyRunIterator?, checkpoint: inout Checkpoint,
     source: TvmmSnapshotSource, cancellation: () -> Bool
   ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
+    // Every required device must have a stopped-state record at all,
+    // before one byte of the machine is written: the machine is stopped
+    // for the whole capture, so a device that has none now (a session or
+    // operation of it is live state no record carries) would still have
+    // none at emission, and finding out here keeps a refused capture
+    // from writing and abandoning the memory image first. The records
+    // are read again at emission; stopped, they are the same.
+    for slot in 0..<64 where shape.requiredDevices & UInt64(1) << UInt64(slot) != 0 {
+      guard source.deviceState(slot) != nil else { return .failure(.machine) }
+    }
     let memory = Self.memoryName(identifier)
     let page = UInt64(shape.pageShift)
     if runs != nil {

@@ -435,4 +435,155 @@ func machineRefusesFoldersItCannotServe() throws {
     return
   }
 }
+
+/// A console for the snapshot test: the guest's output collected as it
+/// prints, input typed into the machine, and a host thread playing the
+/// capture's part beside the machine's run.
+private final class SnapConsole: @unchecked Sendable {
+  let toGuest: [Int32]
+  let fromGuest: [Int32]
+  private var collected = ""
+  private let lock = NSLock()
+  private var reader: HostThread?
+  private var host: HostThread?
+
+  init() throws {
+    var to: [Int32] = [0, 0]
+    var from: [Int32] = [0, 0]
+    guard pipe(&to) == 0, pipe(&from) == 0 else { throw LinuxGuestError.host }
+    toGuest = to
+    fromGuest = from
+    let output = from[0]
+    let thread = HostThread { [self] in
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      while true {
+        let count = read(output, &buffer, buffer.count)
+        guard count > 0 else { return }
+        lock.lock()
+        collected += String(decoding: buffer[..<count], as: UTF8.self)
+        lock.unlock()
+      }
+    }
+    guard let thread else { throw LinuxGuestError.host }
+    reader = thread
+  }
+
+  var text: String {
+    lock.lock()
+    defer { lock.unlock() }
+    return collected
+  }
+
+  func type(_ line: String) {
+    let bytes = Array((line + "\n").utf8)
+    _ = write(toGuest[1], bytes, bytes.count)
+  }
+
+  func wait(_ condition: () -> Bool) -> Bool {
+    for _ in 0..<900 {
+      if condition() { return true }
+      usleep(100_000)
+    }
+    return condition()
+  }
+
+  func play(_ part: @escaping @Sendable () -> Void) throws {
+    guard let thread = HostThread(part) else { throw LinuxGuestError.host }
+    host = thread
+  }
+
+  func finish() {
+    host?.join()
+    close(fromGuest[1])
+    reader?.join()
+    for descriptor in [fromGuest[0], toGuest[0], toGuest[1]] { close(descriptor) }
+  }
+}
+
+/// §24.4 with virtio-fs end to end: a machine whose guest has not mounted
+/// its folder is snapshotted — the device's record is exact while no
+/// session is live — and the machine restored from the snapshot is the
+/// same waiting guest, which mounts the folder then and writes to it. A
+/// capture attempted while the session is live is refused and changes
+/// nothing: the running guest carries on, and no snapshot is published.
+/// Needs the kernel image and initramfs of `tests/linux-guest`.
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestFolderIsSnapshottedIdleAndRestoredBeforeMount() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+  let scratch = try Scratch()
+  try Data("host says hello\n".utf8).write(to: URL(fileURLWithPath: scratch.path("from-host")))
+  let snapshots = scratch.base.appendingPathComponent("snapshots")
+  try FileManager.default.createDirectory(at: snapshots, withIntermediateDirectories: true)
+  let volume = try #require(LinuxSnapshotDirectory(path: snapshots.path))
+
+  final class Outcome: @unchecked Sendable {
+    var first: Result<TvmmSnapshotManifest, TvmmSnapshotError>?
+    var live: Result<TvmmSnapshotManifest, TvmmSnapshotError>?
+    var booted = false
+  }
+  let outcome = Outcome()
+  let control = HostMachineControl()
+  let first = try SnapConsole()
+  try first.play {
+    guard first.wait({ first.text.contains("tvmm-guest-unmounted") }) else { return }
+    outcome.first = control.snapshot(identifier: 1, to: volume)
+    first.type("first")
+    guard first.wait({ first.text.contains("tvmm-guest-wrote:first:") }) else { return }
+    // The session is live now: the device's state is the host service's
+    // as much as the machine's, so the capture is refused.
+    outcome.live = control.snapshot(identifier: 2, to: volume)
+    first.type("done")
+    outcome.booted = true
+  }
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 256 << 20)
+  configuration.cpus = 2
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1 tvmm.fsn"
+  configuration.folders = [HostMachineFolder(tag: "shared", path: scratch.folder.path)]
+  configuration.consoleOutput = first.fromGuest[1]
+  configuration.consoleInput = first.toGuest[0]
+  configuration.control = control
+  let firstEnd = LinuxGuest.run(configuration)
+  first.finish()
+  #expect(firstEnd == .success(.shutdown))
+  #expect(outcome.booted)
+  // The idle capture committed; the live one was refused and published
+  // nothing.
+  let taken = try #require(outcome.first)
+  let committed = try taken.get()
+  #expect(committed.identifier == 1)
+  #expect(outcome.live != nil)
+  if case .success = outcome.live {
+    Issue.record("a snapshot of a machine whose folder session is live committed")
+  }
+  if case .success = TvmmSnapshotStore(volume: volume).manifest(2) {
+    Issue.record("a manifest exists for the refused capture")
+  }
+  // The capture changed nothing of the running guest: it carried on with
+  // its folder.
+  #expect(first.text.contains("tvmm-guest-mounted:first:"))
+  #expect(first.text.contains("tvmm-guest-read:host says hello"))
+  #expect(scratch.text("written-first") == "first\n")
+
+  // The second machine starts from the snapshot: the same waiting guest,
+  // which mounts the folder now — the device it finds is exactly the one
+  // the first machine's snapshot left.
+  let second = try SnapConsole()
+  configuration.consoleOutput = second.fromGuest[1]
+  configuration.consoleInput = second.toGuest[0]
+  configuration.control = nil
+  configuration.restore = HostMachineRestore(volume: volume, identifier: 1)
+  second.type("restored")
+  second.type("done")
+  let secondEnd = LinuxGuest.run(configuration)
+  second.finish()
+  #expect(secondEnd == .success(.shutdown))
+  #expect(second.text.contains("tvmm-guest-mounted:restored:"), "\(second.text)")
+  #expect(second.text.contains("tvmm-guest-read:host says hello"))
+  #expect(second.text.contains("tvmm-guest-wrote:restored:"))
+  // It did not boot again: nothing before the snapshot repeats.
+  #expect(!second.text.contains("tvmm-guest-unmounted\n"))
+  #expect(scratch.text("written-restored") == "restored\n")
+}
 #endif
