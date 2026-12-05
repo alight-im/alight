@@ -216,6 +216,7 @@ final class HostThreadHandle: @unchecked Sendable {
   }
   private var thread: pthread_t
   private let monitor = HostMonitor()
+  private var joining = false
   private var joined = false
 
   /// `stack` is caller-owned memory the thread runs on; nil uses the host's
@@ -255,13 +256,23 @@ final class HostThreadHandle: @unchecked Sendable {
 
   var isCallingThread: Bool { pthread_equal(pthread_self(), thread) != 0 }
 
-  /// Waits for the thread to finish; later calls return immediately.
+  /// Waits for the thread to finish. One caller performs the host join;
+  /// concurrent callers wait for it to complete rather than reporting early.
   func join() {
     monitor.lock()
-    let first = !joined
-    joined = true
+    while joining && !joined { monitor.wait() }
+    guard !joined else {
+      monitor.unlock()
+      return
+    }
+    joining = true
     monitor.unlock()
-    if first { pthread_join(thread, nil) }
+    pthread_join(thread, nil)
+    monitor.lock()
+    joined = true
+    joining = false
+    monitor.broadcast()
+    monitor.unlock()
   }
 
   deinit { if !joined { pthread_detach(thread) } }

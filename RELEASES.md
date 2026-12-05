@@ -431,7 +431,8 @@ retried before an everything-dirty fallback is accepted. A genuine
 resolution or compile failure either matches no outage signature or fails
 the retry exactly as before.
 
-`.github` is not package source. The workflow removes those paths from the
+`.github` and `GITHUB_MIRROR_ALLOW_LIST.txt` are not package source. The
+workflow removes those paths from the
 package input and, whenever a validation range includes them, adds the first
 available smoke package in this order: `tessera-packages/tarwin/tarwin-image`,
 `tessera-packages/tarwin/packaging`, `infrastructure/meshscale` or
@@ -444,7 +445,8 @@ package proves the infrastructure path only when it survives mirror-closure
 filtering into both the Linux build/test matrix and the release-binary
 matrix, so filtering that leaves it out fails detection and names the missing
 matrices rather than passing green as no work. Package changes outside
-`.github` keep their normal dirty closure alongside a smoke package.
+`.github` keep their normal dirty closure alongside a smoke package, so a
+range carrying both infrastructure and source validates both.
 
 The open-source mirror publishes binary releases only through the manual
 `.github/workflows/release.yml` workflow. The person running it supplies a
@@ -452,7 +454,16 @@ package path registered in `.github/scripts/detect_dirty.swift`'s
 `releaseProducts` and a tag of the form
 `<package>-<major>.<minor>[.patch]`. The plan refuses unknown or unmirrored
 packages, malformed or conflicting tags, missing executable products and any
-local dependency absent from the mirror checkout. Release-product
+local dependency absent from the mirror checkout. The released commit itself
+must be reachable from the mirror's mainline: a manual dispatch can run on
+any ref, so without that check a tag could pin binaries built from code that
+never landed on main, or that later vanishes with its branch, breaking the
+rebuild-from-tag promise every release makes. Reachability is answered
+through GitHub's comparison API rather than a deepened local checkout, a
+commit carrying commits the mainline does not or one diverged from it is
+refused, an answer the API cannot give fails closed, and the verdict is
+re-checked after the build matrix because a rewritten mainline can unmoor a
+commit that was reachable when the plan ran. Release-product
 classification is total and fail-closed: every executable product a
 registered package declares must either be registered for publication or
 explicitly excluded as internal tooling, so a newly added user-facing tool

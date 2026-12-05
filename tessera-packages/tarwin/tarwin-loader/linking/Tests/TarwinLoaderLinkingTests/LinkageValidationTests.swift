@@ -26,6 +26,7 @@ struct LinkRecords {
   var dispatchSets:
     [(slot: UInt64, tag: UInt32, candidates: [(entry: UInt64, features: [String])])] = []
   var dispatchFields: [(field: UInt64, slot: UInt64)] = []
+  var gpuEntryCount: UInt32 = 0
 
   func serialized() -> [UInt8] {
     var relative: [UInt8] = []
@@ -56,6 +57,7 @@ struct LinkRecords {
       UInt32(relativeSlots.count), UInt32(authenticatedSlots.count),
       UInt32(self.imports.count), 0, UInt32(dispatchSets.count), UInt32(tlsSymbols.count), 1, 0,
     ]
+    tables[6] = le(UInt64(gpuEntryCount), 4)
     if !fields.isEmpty {
       tables.append(fields)
       counts.append(UInt32(dispatchFields.count))
@@ -104,6 +106,7 @@ struct LinkFixtureImage {
   static let relroBytes = 512
   static let tlsBytes = 16
   static let tlsAt = rwAt + rwBytes - tlsBytes
+  static let gpuAt = 10240
   static let notesAt = 12288
 
   let bytes: [UInt8]
@@ -138,8 +141,15 @@ struct LinkFixtureImage {
   /// The virtual address of the `.tirimport` header.
   static var importHeaderAddress: UInt64 { base + UInt64(importAt) }
 
+  static func gpuSection(
+    entryCount: UInt32, binaryCount: UInt32 = 0, revision: UInt8 = 0, trailingBytes: Int = 0
+  ) -> [UInt8] {
+    le(0x5550_4754, 4) + [0, 0, 0, revision] + le(UInt64(entryCount), 4)
+      + le(UInt64(binaryCount), 4) + [UInt8](repeating: 0, count: trailingBytes)
+  }
+
   init(
-    records: LinkRecords, includeTLS: Bool = false,
+    records: LinkRecords, includeTLS: Bool = false, gpuSection: [UInt8]? = nil,
     mutateHeader: ((inout [UInt8]) -> Void)? = nil
   ) {
     let section = records.serialized()
@@ -209,8 +219,12 @@ struct LinkFixtureImage {
       put(UInt64(Self.tlsBytes), at + 40, 8)
       put(16, at + 48, 8)
     }
-    // `.tirload` is the whole RO segment, at its start.
+    // `.tirload` is the whole RO segment, at its start. `.tirgpu`, when
+    // present, is non-loaded signed metadata before the notes.
     for (index, byte) in section.enumerated() { file[Self.roAt + index] = byte }
+    if let gpuSection {
+      for (index, byte) in gpuSection.enumerated() { file[Self.gpuAt + index] = byte }
+    }
 
     func note(_ type: UInt64, _ desc: [UInt8]) {
       file += le(8, 4) + le(UInt64(desc.count), 4) + le(type, 4) + Array("Tessera\0".utf8)
@@ -223,7 +237,9 @@ struct LinkFixtureImage {
 
     func aligned() { file += [UInt8](repeating: 0, count: (8 - file.count % 8) % 8) }
     aligned()
-    let orderedNames = [".shstrtab", ".text", ".data.rel.ro", ".tirimport", ".data", ".tirload"]
+    let orderedNames = [
+      ".shstrtab", ".text", ".data.rel.ro", ".tirimport", ".data", ".tirgpu", ".tirload",
+    ]
     var names: [UInt8] = [0]
     var nameOffsets: [String: Int] = [:]
     for name in orderedNames {
@@ -234,7 +250,7 @@ struct LinkFixtureImage {
     file += names
     aligned()
     let tableAt = file.count
-    let sectionCount = 7
+    let sectionCount = gpuSection == nil ? 7 : 8
     file += [UInt8](repeating: 0, count: 64 * sectionCount)
     put(UInt64(tableAt), 40, 8)
     put(64, 58, 2)
@@ -265,6 +281,9 @@ struct LinkFixtureImage {
     // load itself covers the RELRO sections and the TLS template as well.
     writeSection(5, ".data", 3, Self.base + UInt64(Self.rwAt), Self.rwAt, 256)
     writeSection(6, ".tirload", 2, Self.base + UInt64(Self.roAt), Self.roAt, section.count)
+    if let gpuSection {
+      writeSection(7, ".tirgpu", 0, 0, Self.gpuAt, gpuSection.count)
+    }
     mutateHeader?(&file)
     bytes = file
   }
@@ -671,6 +690,68 @@ final class LinkageValidationTests: XCTestCase {
     }
     if case .some(.some) = validate(image) {
       XCTFail("a dispatch field outside .data.rel.ro validated")
+    }
+  }
+
+  func testGPUEntryCountMatchingSectionValidates() {
+    var records = LinkRecords()
+    records.gpuEntryCount = 3
+    let image = LinkFixtureImage(
+      records: records,
+      gpuSection: LinkFixtureImage.gpuSection(entryCount: 3, binaryCount: 1, trailingBytes: 8))
+    guard case .some(.some) = validate(image) else {
+      XCTFail("a matching .tirgpu entry count was refused")
+      return
+    }
+  }
+
+  func testGPUScalarMustMatchSectionEntryCount() {
+    var records = LinkRecords()
+    records.gpuEntryCount = 2
+    let image = LinkFixtureImage(
+      records: records,
+      gpuSection: LinkFixtureImage.gpuSection(entryCount: 3, binaryCount: 1, trailingBytes: 8))
+    if case .some(.some) = validate(image) {
+      XCTFail("a TLD1 GPU scalar different from the .tirgpu entry count validated")
+    }
+  }
+
+  func testNonzeroGPUScalarRequiresSection() {
+    var records = LinkRecords()
+    records.gpuEntryCount = 1
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a nonzero TLD1 GPU scalar without .tirgpu validated")
+    }
+  }
+
+  func testEmptyGPUContainerIsExact() {
+    let valid = LinkFixtureImage(
+      records: LinkRecords(), gpuSection: LinkFixtureImage.gpuSection(entryCount: 0))
+    guard case .some(.some) = validate(valid) else {
+      XCTFail("the exact empty .tirgpu container was refused")
+      return
+    }
+    let trailing = LinkFixtureImage(
+      records: LinkRecords(),
+      gpuSection: LinkFixtureImage.gpuSection(entryCount: 0, trailingBytes: 1))
+    if case .some(.some) = validate(trailing) {
+      XCTFail("an empty .tirgpu container with trailing bytes validated")
+    }
+    let binaries = LinkFixtureImage(
+      records: LinkRecords(),
+      gpuSection: LinkFixtureImage.gpuSection(entryCount: 0, binaryCount: 1))
+    if case .some(.some) = validate(binaries) {
+      XCTFail("an empty .tirgpu container carrying a binary count validated")
+    }
+  }
+
+  func testGPURevisionMustBeZero() {
+    let image = LinkFixtureImage(
+      records: LinkRecords(),
+      gpuSection: LinkFixtureImage.gpuSection(entryCount: 0, revision: 1))
+    if case .some(.some) = validate(image) {
+      XCTFail("a nonzero .tirgpu encoding revision validated")
     }
   }
 

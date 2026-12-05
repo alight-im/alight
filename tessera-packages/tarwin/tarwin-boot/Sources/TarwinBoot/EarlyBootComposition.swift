@@ -12,6 +12,17 @@ private func compositionBufferExtent(_ base: UnsafeRawPointer?, byteCount: Int) 
   return start..<end
 }
 
+/// The virtual-memory extent of `count` contiguous elements, or nothing when
+/// their byte arithmetic itself is not representable.
+private func compositionElementExtent(
+  _ base: UnsafeRawPointer?, count: Int, stride: Int
+) -> Range<UInt>? {
+  guard count >= 0, stride >= 0 else { return nil }
+  let (bytes, overflow) = count.multipliedReportingOverflow(by: stride)
+  guard !overflow else { return nil }
+  return compositionBufferExtent(base, byteCount: bytes)
+}
+
 /// The exact reason one early-boot composition transition cannot occur.
 /// Ordering refusals come from the heap establishment ordering evidence and
 /// are never renumbered here; every other case is a consistency or admission
@@ -46,6 +57,20 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The inventory scratch overlaps the map bytes it is validated from.
   case memoryInventoryScratchOverlapsMap
   case processorPublication(CPUPublicationFailure)
+  /// The publication output overlaps the immutable boot-information block.
+  /// CPU publication is all-or-nothing, so this is exact pre-write evidence:
+  /// accepting it would destroy the handoff authority while publishing the
+  /// processors that handoff described.
+  case processorPublicationScratchOverlapsBootBlock
+  /// The publication output overlaps the immutable memory-map bytes.
+  case processorPublicationScratchOverlapsMap
+  /// The publication output overlaps the admitted usable-memory inventory
+  /// artifact. The startup controller can only prove disjointness from its
+  /// own inventory and state; this composition artifact is separate evidence.
+  case processorPublicationScratchOverlapsMemoryInventory
+  /// The publication output overlaps the admitted ACPI or device-tree
+  /// processor-inventory artifact selected by the handoff.
+  case processorPublicationScratchOverlapsProcessorInventory
   /// The capability reduction's population is not the published processor
   /// population. Machine security cannot activate over a different machine
   /// than the one whose processors were published.
@@ -332,6 +357,9 @@ public struct EarlyBootComposition {
   /// The admitted boot-information block's virtual-memory extent, retained
   /// only so later output scratch cannot overwrite the immutable evidence.
   private var bootBlockMemory: Range<UInt>?
+  /// The admitted memory-map bytes' virtual-memory extent, retained for the
+  /// same immutable-evidence overlap proof after handoff admission.
+  private var bootMapMemory: Range<UInt>?
   /// The number of processors ACPI discovery wrote in immutable firmware
   /// order. The buffer below is the caller-pinned artifact those entries
   /// occupy; publication compares the startup controller against exactly
@@ -428,6 +456,8 @@ public struct EarlyBootComposition {
       }
       bootInfo = info
       bootBlockMemory = compositionBufferExtent(block.baseAddress, byteCount: 4096)
+      bootMapMemory = compositionBufferExtent(
+        map.baseAddress, byteCount: Int(info.mapCount) * 32)
       return .success(())
     }
   }
@@ -897,10 +927,58 @@ public struct EarlyBootComposition {
     return .success(usable)
   }
 
+  /// Validate the publication output's written extent against every boot
+  /// artifact only the composition knows. The startup controller proves
+  /// disjointness from its own inventory and state, but it cannot know the
+  /// immutable handoff block, memory map, usable-memory inventory or the
+  /// composition's admitted firmware inventory artifact. A nil answer either
+  /// proves disjointness or leaves a locally invalid/short buffer to the
+  /// controller's own exact publication evidence; no overlap refusal here
+  /// ever follows a write.
+  private func publicationScratchOverlapFailure(
+    _ publication: UnsafeMutableBufferPointer<PublishedCPU>, processorCount: Int
+  ) -> EarlyBootCompositionFailure? {
+    guard publication.count >= processorCount,
+      let publicationBase = publication.baseAddress,
+      UInt(bitPattern: publicationBase) % UInt(MemoryLayout<PublishedCPU>.alignment) == 0,
+      let publicationMemory = compositionElementExtent(
+        UnsafeRawPointer(publicationBase), count: processorCount,
+        stride: MemoryLayout<PublishedCPU>.stride)
+    else { return nil }
+    if let bootBlockMemory, publicationMemory.overlaps(bootBlockMemory) {
+      return .processorPublicationScratchOverlapsBootBlock
+    }
+    if let bootMapMemory, publicationMemory.overlaps(bootMapMemory) {
+      return .processorPublicationScratchOverlapsMap
+    }
+    if let regions = usableMemoryRegions,
+      let inventoryMemory = compositionElementExtent(
+        UnsafeRawPointer(regions.baseAddress), count: regions.count,
+        stride: MemoryLayout<PhysicalRegion>.stride),
+      publicationMemory.overlaps(inventoryMemory)
+    {
+      return .processorPublicationScratchOverlapsMemoryInventory
+    }
+    for inventory in [acpiProcessorInventory, deviceTreeProcessorInventory] {
+      guard let inventory,
+        let inventoryMemory = compositionElementExtent(
+          UnsafeRawPointer(inventory.baseAddress), count: inventory.count,
+          stride: MemoryLayout<FirmwareProcessor>.stride),
+        publicationMemory.overlaps(inventoryMemory)
+      else { continue }
+      return .processorPublicationScratchOverlapsProcessorInventory
+    }
+    return nil
+  }
+
   /// Publish the machine's processor population through the startup
   /// controller's all-or-nothing publication. On x64 the controller is first
   /// compared against the composition's admitted ACPI inventory: publication
   /// writes nothing for an absent, unadmitted or substituted inventory. The
+  /// output is then bound against the immutable handoff and composition
+  /// artifact memory before the controller's own pre-write validation, so a
+  /// publication scratch that would destroy the evidence being published is
+  /// exact refusal evidence rather than a partially overwritten boot. The
   /// count the composition records remains the controller's own publication
   /// evidence, so a partially entered machine cannot reach machine-security
   /// activation through this composition at all.
@@ -916,6 +994,11 @@ public struct EarlyBootComposition {
       return .failure(.ordering(.processorPopulationAlreadyPublished))
     }
     if let refusal = validateStartupControllerAgainstInventory(controller) {
+      return .failure(refusal)
+    }
+    if let refusal = publicationScratchOverlapFailure(
+      publication, processorCount: controller.processorCount)
+    {
       return .failure(refusal)
     }
     switch controller.publishKernelEnteredCPUs(into: publication) {

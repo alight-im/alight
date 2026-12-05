@@ -1094,6 +1094,37 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SMPScheduling
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SchedulingProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh" riscv64-none-none-eabi
 
+# NativeDriverKit and LibTesseraTarwin must carry the macOS 26 floor of
+# the Tarwin packages they compile against. While either manifest lags,
+# their dependent host suites cannot compile on macOS; that Apple
+# deployment-floor conflict does not exist on the other hosts this gate
+# runs on. Detect the manifests instead of hard-coding the exclusion: the
+# suites enter automatically as soon as the dependency floor is fixed.
+native_driverkit_host_ready=yes
+if [ "$(uname -s)" = Darwin ]; then
+    native_driverkit_host_ready=
+    native_driverkit_floors=yes
+    for native_driverkit_manifest in \
+        "$root/../devicekit/Package.swift" \
+        "$root/../libtessera/app/Backend/Tarwin/Package.swift"
+    do
+        if [ ! -f "$native_driverkit_manifest" ] ||
+            ! grep -Eq 'macOS\((\.v26|"26(\.0)?")\)' "$native_driverkit_manifest"; then
+            native_driverkit_floors=
+        fi
+    done
+    native_driverkit_host_ready=$native_driverkit_floors
+fi
+
+native_driverkit_suite_blocked() {
+    case $1 in
+        drivers/rtc|drivers/usb|tarwin-gpu/kmetal-driver/tarwin-address|tarwin-gpu/kmetal-driver/tarwin-fence)
+            [ -z "$native_driverkit_host_ready" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 if have_swiftq; then
     # The hosted architecture is host-only support rather than a kernel
     # package; the kernel sweep below runs each kernel package exactly once.
@@ -1168,11 +1199,10 @@ if have_swiftq; then
     # paravirtual drivers stand in this portable loop as well: tvgpu's
     # MosaicMetal cases are behind canImport(Metal), so non-macOS hosts still
     # exercise its portable guest-driver integration while macOS additionally
-    # reads back through the real queue. drivers/rtc and
-    # drivers/usb are absent: their test graphs pull the NativeDriverKit and
-    # LibTesseraTarwin packages, whose macOS v15 floor conflicts with the
-    # train's macOS v26 products, so their suites cannot compile until those
-    # packages' platforms are raised.
+    # reads back through the real queue. drivers/rtc and drivers/usb depend
+    # on NativeDriverKit; the deployment-floor probe above admits them on
+    # macOS once its manifests are raised, while other hosts exercise them
+    # now because the Apple floor is not part of their build there.
     for driver_package in \
         drivers/acpi-ec \
         drivers/acpi-power \
@@ -1187,9 +1217,11 @@ if have_swiftq; then
         drivers/pinctrl \
         drivers/platform \
         drivers/ps2 \
+        drivers/rtc \
         drivers/scmi \
         drivers/tvgpu \
         drivers/ufs \
+        drivers/usb \
         drivers/usb-audio \
         drivers/usb-bluetooth \
         drivers/usb-ccid \
@@ -1203,6 +1235,10 @@ if have_swiftq; then
         drivers/usb4 \
         drivers/virtio
     do
+        if native_driverkit_suite_blocked "$driver_package"; then
+            echo "$driver_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+            continue
+        fi
         driver_scratch=$(echo "$driver_package" | tr / -)
         run_swiftq swift test --package-path "$root/$driver_package" \
             --scratch-path "$out/host-driver-$driver_scratch"
@@ -1302,8 +1338,8 @@ if have_swiftq; then
     # portable host suites over their production implementations. The
     # aggregate package tests above do not reach these targets: their own
     # suites are the host component evidence for the paths the boots
-    # exercise. The kmetal-driver address and fence packages are absent for
-    # the same NativeDriverKit platform-floor conflict as drivers/rtc above.
+    # exercise. The kmetal-driver address and fence packages stand behind
+    # the same NativeDriverKit deployment-floor probe as drivers/rtc above.
     # The TRFS external reference stands below the loop rather than in it:
     # its suite skips every reference comparison unless TRFS_XREF_PYTHON
     # names a Python carrying the pinned cryptography package, so a plain
@@ -1311,6 +1347,8 @@ if have_swiftq; then
     # at all.
     for unit_package in \
         tarwin-gpu/kmetal-driver \
+        tarwin-gpu/kmetal-driver/tarwin-address \
+        tarwin-gpu/kmetal-driver/tarwin-fence \
         tarwin-ipc/large \
         tarwin-mm/reclaim \
         tarwin-mm/virt \
@@ -1328,6 +1366,10 @@ if have_swiftq; then
         tvmm \
         tvmm/devices
     do
+        if native_driverkit_suite_blocked "$unit_package"; then
+            echo "$unit_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)" >&2
+            continue
+        fi
         unit_scratch=$(echo "$unit_package" | tr / -)
         run_swiftq swift test --package-path "$root/$unit_package" \
             --scratch-path "$out/host-unit-$unit_scratch"

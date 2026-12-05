@@ -1,3 +1,4 @@
+import Foundation
 import KCore
 import XCTest
 
@@ -44,6 +45,40 @@ final class MachineTests: XCTestCase {
     let thread = try XCTUnwrap(machine.start(cpu: 1) { seen.append(machine.currentCPU) })
     thread.join()
     XCTAssertEqual(seen.values, [1])
+  }
+
+  func testConcurrentJoinsBothWaitForTheCPUBody() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2))
+    let release = Flag()
+    let firstStarted = Flag()
+    let secondStarted = Flag()
+    let firstReturned = Flag()
+    let secondReturned = Flag()
+    let thread = try XCTUnwrap(machine.start(cpu: 1) {
+      while !release.isSet { usleep(100) }
+    })
+    Thread.detachNewThread {
+      firstStarted.set()
+      thread.join()
+      firstReturned.set()
+    }
+    while !firstStarted.isSet { usleep(100) }
+    usleep(10_000)
+    Thread.detachNewThread {
+      secondStarted.set()
+      thread.join()
+      secondReturned.set()
+    }
+    while !secondStarted.isSet { usleep(100) }
+    usleep(10_000)
+    XCTAssertFalse(firstReturned.isSet)
+    XCTAssertFalse(secondReturned.isSet)
+    release.set()
+    let deadline = hostMonotonicNanos() + 2_000_000_000
+    while (!firstReturned.isSet || !secondReturned.isSet) && hostMonotonicNanos() < deadline {
+      usleep(100)
+    }
+    XCTAssertTrue(firstReturned.isSet && secondReturned.isSet)
   }
 
   func testPerCPUBaseIsPerCPUAndValidated() throws {
