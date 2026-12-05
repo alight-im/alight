@@ -13,6 +13,37 @@ private final class NoShares: ReadOnlyShares {
   func store(request: UInt64, share: UInt64, capacity: UInt32, bytes: [UInt8]) -> Bool { false }
 }
 
+private enum HotplugEvent: Equatable {
+  case start(epoch: UInt64, incarnation: UInt64, ordinal: UInt64)
+  case stop(epoch: UInt64, reason: HostedRemovableHotplugStopReason)
+}
+
+private final class HotplugEvents {
+  var values: [HotplugEvent] = []
+}
+
+private final class HotplugRingMemory {
+  private var raws: [UnsafeMutableRawBufferPointer] = []
+
+  func endpoints() -> HostedRemovableRingEndpoints? {
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    guard let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64),
+      let requests = mapping.endpoint(completion: false, producer: false),
+      let replies = mapping.endpoint(completion: true, producer: true)
+    else {
+      raw.deallocate()
+      return nil
+    }
+    raws.append(raw)
+    return HostedRemovableRingEndpoints(requests: requests, replies: replies)
+  }
+
+  func releaseAll() {
+    for raw in raws { raw.deallocate() }
+    raws.removeAll()
+  }
+}
+
 final class HostedSectorMediaTests: XCTestCase {
   var dir = ""
   override func setUp() { dir = tempDir() }
@@ -399,5 +430,155 @@ final class HostedSectorMediaTests: XCTestCase {
     {
       XCTFail("a blank image mounted as exFAT")
     }
+  }
+
+  private func twoPartitionDevice(_ path: String) throws -> HostedBlockDevice {
+    let device = try HostedBlockDevice.create(path: path, blocks: 32)
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media, at: 4096, totalSectors: 100)
+    writeEmptyFat12(to: &media, at: 15 * 4096, totalSectors: 80)
+    writeMBR(to: &media, entries: [(0x0b, 1, 13), (0x0c, 15, 13)])
+    return device
+  }
+
+  private func hotplug(
+    memory: HotplugRingMemory,
+    events: HotplugEvents
+  ) -> HostedRemovableHotplug {
+    var nextEpoch: UInt64 = 100
+    return HostedRemovableHotplug(
+      epoch: { _ in
+        nextEpoch += 1
+        return nextEpoch
+      },
+      endpoints: { _ in memory.endpoints() },
+      start: { launch, _ in
+        events.values.append(
+          .start(epoch: launch.epoch, incarnation: launch.incarnation, ordinal: launch.ordinal))
+        return true
+      },
+      stop: { launch, reason in
+        events.values.append(.stop(epoch: launch.epoch, reason: reason))
+      })
+  }
+
+  func testHotplugAttachStartsEveryPartitionOnce() throws {
+    let device = try twoPartitionDevice(dir + "/hotplug.img")
+    let memory = HotplugRingMemory()
+    defer { memory.releaseAll() }
+    let events = HotplugEvents()
+    let supervisor = hotplug(memory: memory, events: events)
+
+    let cycle = try XCTUnwrap(supervisor.attach(device: device))
+    XCTAssertEqual(cycle.launch, HostedRemovableLaunchReport(candidates: 2, started: 2, failures: []))
+    XCTAssertEqual(supervisor.activeLaunches.map(\.epoch), [101, 102])
+    XCTAssertEqual(
+      events.values,
+      [
+        .start(epoch: 101, incarnation: 1, ordinal: 1),
+        .start(epoch: 102, incarnation: 1, ordinal: 2),
+      ])
+    XCTAssertNil(supervisor.attach(device: device))
+    XCTAssertEqual(supervisor.activeLaunches.count, 2)
+  }
+
+  func testHotplugDetachStopsReverseOrderExactlyOnce() throws {
+    let device = try twoPartitionDevice(dir + "/hotplug-detach.img")
+    let memory = HotplugRingMemory()
+    defer { memory.releaseAll() }
+    let events = HotplugEvents()
+    let supervisor = hotplug(memory: memory, events: events)
+    _ = try XCTUnwrap(supervisor.attach(device: device))
+    events.values.removeAll()
+
+    let stopped = try XCTUnwrap(supervisor.detach())
+
+    XCTAssertEqual(stopped.map(\.epoch), [102, 101])
+    XCTAssertEqual(
+      events.values,
+      [
+        .stop(epoch: 102, reason: .mediumRemoved),
+        .stop(epoch: 101, reason: .mediumRemoved),
+      ])
+    XCTAssertTrue(supervisor.activeLaunches.isEmpty)
+    XCTAssertNil(supervisor.detach())
+    XCTAssertEqual(events.values.count, 2)
+  }
+
+  func testHotplugChangeStopsBeforeRescanningEvenIdenticalBytes() throws {
+    let device = try twoPartitionDevice(dir + "/hotplug-change.img")
+    let memory = HotplugRingMemory()
+    defer { memory.releaseAll() }
+    let events = HotplugEvents()
+    let supervisor = hotplug(memory: memory, events: events)
+    _ = try XCTUnwrap(supervisor.attach(device: device))
+    events.values.removeAll()
+
+    let cycle = try XCTUnwrap(supervisor.change(device: device))
+
+    XCTAssertEqual(cycle.incarnation, 2)
+    XCTAssertEqual(cycle.stopped.map(\.epoch), [102, 101])
+    XCTAssertEqual(cycle.stopReason, .mediumChanged)
+    XCTAssertEqual(cycle.launch?.started, 2)
+    XCTAssertEqual(
+      events.values,
+      [
+        .stop(epoch: 102, reason: .mediumChanged),
+        .stop(epoch: 101, reason: .mediumChanged),
+        .start(epoch: 103, incarnation: 2, ordinal: 3),
+        .start(epoch: 104, incarnation: 2, ordinal: 4),
+      ])
+  }
+
+  func testHotplugRefusesRepeatedEpochsBeforeConsumingTheirRing() throws {
+    let device = try twoPartitionDevice(dir + "/hotplug-epochs.img")
+    let memory = HotplugRingMemory()
+    defer { memory.releaseAll() }
+    let events = HotplugEvents()
+    var endpointCalls = 0
+    let supervisor = HostedRemovableHotplug(
+      epoch: { _ in 77 },
+      endpoints: { _ in
+        endpointCalls += 1
+        return memory.endpoints()
+      },
+      start: { launch, _ in
+        events.values.append(
+          .start(epoch: launch.epoch, incarnation: launch.incarnation, ordinal: launch.ordinal))
+        return true
+      },
+      stop: { launch, reason in
+        events.values.append(.stop(epoch: launch.epoch, reason: reason))
+      })
+
+    let cycle = try XCTUnwrap(supervisor.attach(device: device))
+
+    XCTAssertEqual(cycle.launch?.started, 1)
+    XCTAssertEqual(cycle.launch?.failures.map(\.reason), [.invalidEpoch])
+    XCTAssertEqual(endpointCalls, 1)
+    XCTAssertEqual(supervisor.activeLaunches.map(\.epoch), [77])
+  }
+
+  func testHotplugMalformedScanHoldsTheMediumUntilAChange() throws {
+    let path = dir + "/hotplug malformed.img"
+    let device = try HostedBlockDevice.create(path: path, blocks: 16)
+    let memory = HotplugRingMemory()
+    defer { memory.releaseAll() }
+    let events = HotplugEvents()
+    let supervisor = hotplug(memory: memory, events: events)
+
+    let malformed = try XCTUnwrap(supervisor.attach(device: device))
+    XCTAssertNil(malformed.launch)
+    XCTAssertTrue(supervisor.mediumPresent)
+    XCTAssertNil(supervisor.attach(device: device))
+
+    var media = SectorVolumeMedia(medium: HostedBlockSectorMedia(device: device))!
+    writeEmptyFat12(to: &media, at: 4096)
+    writeMBR(to: &media, entries: [(0x0b, 1, 13)])
+    let recovered = try XCTUnwrap(supervisor.change(device: device))
+
+    XCTAssertEqual(recovered.incarnation, 2)
+    XCTAssertEqual(recovered.launch?.candidates, 1)
+    XCTAssertEqual(supervisor.activeLaunches.count, 1)
   }
 }

@@ -12,6 +12,16 @@ import Testing
   #expect(!ArmControlFlowSCTLR.kernelControlFlowEnabled(in: 0))
 }
 
+@Test func userBranchTargetControlPreservesAllOtherSystemControlState() {
+  let baseline: UInt64 = 0x30c5_0835 | ArmControlFlowSCTLR.kernelBits
+  let written = ArmUserBranchTargetControl.controlWrite(current: baseline)
+  #expect(written == baseline | ArmUserBranchTargetControl.bt0Bit)
+  #expect(written & baseline == baseline)
+  #expect(ArmUserBranchTargetControl.enabled(in: written))
+  #expect(!ArmUserBranchTargetControl.enabled(in: baseline))
+  #expect(ArmUserBranchTargetControl.controlWrite(current: written) == written)
+}
+
 @Test func epanControlIsExactAndConditionalEvidence() {
   let baseline: UInt64 = 0x30c5_0835
   let written = ArmEnhancedPrivilegedAccessControl.controlWrite(current: baseline)

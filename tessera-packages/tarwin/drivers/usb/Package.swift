@@ -10,6 +10,8 @@ let package = Package(
     .library(name: "UsbHostDriver", targets: ["UsbHostDriver"]),
     .library(name: "UsbSimulation", targets: ["UsbSimulation"]),
     .library(name: "NativeUsbHost", targets: ["NativeUsbHost"]),
+    .library(name: "UsbDebug", targets: ["UsbDebug"]),
+    .library(name: "UsbDebugSimulation", targets: ["UsbDebugSimulation"]),
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
@@ -61,6 +63,11 @@ let package = Package(
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
         .product(name: "NativeDriverKit", package: "NativeDriverKit"),
       ]),
+    .target(name: "UsbDebug", dependencies: []),
+    .target(name: "UsbDebugSimulation", dependencies: ["UsbDebug"]),
+    .testTarget(
+      name: "UsbDebugTests",
+      dependencies: ["UsbDebug", "UsbDebugSimulation"], path: "tests/UsbDebugTests"),
     .testTarget(
       name: "UsbHostTests",
       dependencies: [

@@ -48,6 +48,16 @@ public API.
   ring allocation or the start handoff. One failure does not suppress later
   partitions, and a declined start consumes the server rather than leaving a
   half-launched endpoint outside composition ownership.
+  `HostedRemovableHotplug` is the serialized medium-incarnation supervisor
+  above that batch boundary. Attach starts every volume with a fresh nonzero
+  epoch the supervisor has never used; a repeated or zero epoch refuses that
+  volume before ring allocation. A medium-change event stops every accepted
+  server in reverse start order before the first read of the new scan, even
+  when the bytes appear unchanged, and removal cannot stop one twice. A
+  malformed scan still owns the medium until change or removal, so a second
+  attach cannot double-mount it. The composition's start hook takes ownership
+  of each fully constructed server and its stop hook synchronously withdraws
+  the mount before the bytes are scanned or another device object is admitted.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the

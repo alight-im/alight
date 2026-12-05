@@ -295,3 +295,54 @@ sessions on two devices; no completion may reach another session, nothing
 may be written outside a transfer region, devices without a session and
 what only the device's own session may do stay untouched, and every
 request a sound ring took is answered.
+
+## UsbDebug
+
+`UsbDebug` is the xHCI debug capability (xHCI section 7.6) as a polled
+byte pump, dependency-free and allocation-free so the kernel debug image
+can compose it as a transport the way it composes the 16550: nothing
+takes an interrupt, waits on a thread, or touches memory outside the one
+fixed block the composition hands it. The capability is independent of
+the host controller driver — the xHC enumerates the debug device and
+runs endpoint zero in hardware — so the engine outlives the rest of the
+USB stack and works with every processor stopped.
+
+- `UsbDebugRegisters` is the byte-offset access to the controller's
+  register space, and `UsbDebugCapability.offset` finds the capability
+  in the extended capability list (identification 0x0a). The register
+  block, control and port bits, doorbell targets (out 0, in 1) and
+  endpoint identifiers (out 2, in 3) are the specification's.
+- `UsbDebugMemory` is the one fixed carve: the debug capability context
+  (info context with the string descriptor pointers, then the bulk out
+  and in endpoint contexts in their own 64-byte slots), the single-entry
+  event ring segment table, a 64-entry event ring, two 64-entry transfer
+  rings whose last entry links to the start, the four string descriptors,
+  four 1024-byte receive slots and a 4 KiB transmit run — 12,608 bytes,
+  64-byte aligned, physically contiguous, device addresses the composition
+  knows.
+- `PolledUsbDebug` programs the context, identity (the vendor, product,
+  revision and protocol the debug host enumerates) and rings, enables the
+  capability, and then runs one bounded turn per `poll`: the cable state
+  machine (waiting for a connect, enumerating until the hardware raises
+  its own run bit at configuration, ready), the event ring, and the
+  transmit offer. Receive offers stay posted so a host write always has
+  a buffer; completions come back in ring order, which is the wire's
+  byte order, and consumption follows completion order across the slots.
+  At most one transmit transfer is in flight; bytes are the composition's
+  until their transfer completes. A cable pull or port reset restarts
+  the rings and loses what was in flight — the debug wire protocol above
+  already proves and retransmits what matters — and the enable bit going
+  away underneath the engine (a controller reset) fails it, because
+  nothing written to the port since is reliable.
+
+`UsbDebugSimulation` is the register-level model of the capability and
+of the debug host on the cable: enumeration takes a few turns of bus
+time, transfer TRBs complete in ring order as transfer events, a chunk
+of host bytes ending short of its buffer completes as a short packet,
+and connect, disconnect and port reset report through the port status
+and control register and port status events. `UsbDebugTests` covers
+discovery, enumeration, byte order in both directions past every slot
+and ring wrap, cable pull with reconnection, port reset re-enumeration,
+and enable loss; every test ends with the model asked what the engine
+did that the specification does not allow. These tests need no QEMU and
+no host controller driver.
