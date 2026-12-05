@@ -579,6 +579,23 @@ a live increase beyond it is refused when the option is set rather than
 stored for admission to misreport. The checker compiles `RawEndpoint`
 allocation-free for all three targets.
 
+NET-120 converts the UDP mailbox mechanism. `UdpMailboxCore` formats one
+`MessageRing`, one `DirectReceiveList`, one `DatagramEgressRing` and the
+endpoint's fixed multicast membership in owner-supplied words, with
+receive payload, complete egress packet and cork bytes in fixed owner
+memory. The direct-fill ring carries only tokens and outcomes; the owner
+supplies the memory write when input selects a token, so no closure or
+process-memory object enters the kernel mechanism. Buffer options are
+memory geometry as in the raw mailbox: configured pre-bind values size
+the hosted mailbox before binding, later mutation may move inside that
+memory, and a live increase beyond it is refused when set. Cork memory is
+explicit because accepted MSG_MORE fragments are endpoint state even
+before route resolution; zero cork memory honestly makes corking
+unavailable. `UdpMailboxHosted.swift` keeps the endpoint object, array
+binding facade, direct-write closures and hosted packet copies outside
+the profile. The checker compiles `UdpMailbox` allocation-free for all
+three targets.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

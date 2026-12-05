@@ -734,8 +734,11 @@ private func writeExecutable(_ text: String, at url: URL) throws {
   try "#!/bin/sh\n".write(to: script, atomically: false, encoding: .utf8)
 
   #expect(hostExactCaseFileExists(atPath: script.path))
+  #expect(hostExactCaseFileExists(atPath: nested.path + "/../ProbeDir/run.sh"))
+  #expect(hostExactCaseFileExists(atPath: nested.path + "/./run.sh"))
   #expect(!hostExactCaseFileExists(atPath: nested.appendingPathComponent("Run.sh").path))
   #expect(!hostExactCaseFileExists(atPath: root.appendingPathComponent("probedir/run.sh").path))
+  #expect(!hostExactCaseFileExists(atPath: nested.path + "/../probedir/run.sh"))
   #expect(!hostExactCaseFileExists(atPath: nested.appendingPathComponent("absent.sh").path))
   #expect(!hostExactCaseFileExists(atPath: root.appendingPathComponent("absent-dir/run.sh").path))
 }

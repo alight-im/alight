@@ -45,6 +45,14 @@ func platformSetDeadline(_ deadline: UInt64?) -> Bool {
   unsafe setRvSstcDeadline(deadline, clock: clocks.pointee, hartHz: hartHz)
 }
 
+func platformProgramCompare(_ word: UInt64) -> Bool {
+  unsafe setRvSstcCompare(word, hartHz: hartHz)
+}
+
+func platformDisarmCompare() {
+  guard unsafe setRvSstcCompare(nil, hartHz: hartHz) else { fail(0x1e) }
+}
+
 /// The shadow stack a processor idles on, and the one it takes traps from
 /// user mode on.
 func idleShadowStack(_ cpu: Int) -> UInt64 { shadowStackPointer(threadLimit + UInt64(cpu)) }

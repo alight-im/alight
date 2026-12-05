@@ -117,9 +117,21 @@ func executableInHostPath(_ name: String, path: String) -> String? {
 func hostExactCaseFileExists(atPath path: String) -> Bool {
   let fileManager = FileManager.default
   guard fileManager.fileExists(atPath: path) else { return false }
-  let components = path.split(separator: "/").map(String.init)
+  // Registry paths may name sibling packages through `..`. Exactness is a
+  // property of the real components after lexical normalization, not
+  // permission for a case variant to pass.
+  let absolute = path.hasPrefix("/") ? path : fileManager.currentDirectoryPath + "/" + path
+  var components: [String] = []
+  for component in absolute.split(separator: "/") {
+    if component == "." { continue }
+    if component == ".." {
+      if !components.isEmpty { components.removeLast() }
+    } else {
+      components.append(String(component))
+    }
+  }
   guard !components.isEmpty else { return true }
-  var directory = path.hasPrefix("/") ? "/" : "."
+  var directory = "/"
   for component in components.dropLast() {
     guard let names = try? fileManager.contentsOfDirectory(atPath: directory),
       names.contains(component)

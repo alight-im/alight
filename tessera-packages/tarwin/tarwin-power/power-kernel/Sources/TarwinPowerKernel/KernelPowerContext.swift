@@ -221,6 +221,7 @@ struct KernelPowerHost<M: PowerCallMachine>: PowerCallHost {
   // slab, whose slot cannot be reused while the power lock is held; a
   // reference is taken for the publication and given back after it.
   mutating func wakeLockEnded(_ holder: WakeHolder, state: WakeLockState) {
+    machine.powerWakeLockEnded(holder, state: state)
     guard let header = unsafe space.pointee.object(of: holder.id),
       unsafe header.pointee.retainIfLive()
     else { return }

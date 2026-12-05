@@ -85,6 +85,7 @@ import KCore
 import TarwinSched
 import TarwinSchedKernel
 import TarwinTime
+import TarwinTimeDeep
 
 @_extern(c, "probe_fail") func reportFailure(_ code: UInt64)
 func fail(_ code: UInt64) -> Never {
@@ -346,6 +347,14 @@ nonisolated(unsafe) var schedulerAddress: UInt = 0
 nonisolated(unsafe) var recordsAddress: UInt = 0
 nonisolated(unsafe) var readyAddress: UInt = 0
 nonisolated(unsafe) var targetMetersAddress: UInt = 0
+nonisolated(unsafe) var deepLanesAddress: UInt = 0
+nonisolated(unsafe) var deepSchedulerSourcesAddress: UInt = 0
+
+/// Fixed lane geometry of the probe's deep deadline centers. Four timer
+/// slots a queue and four center sources are enough for the lane's two own
+/// queues, the scheduler source and one external owner.
+let deepLaneTimerSlots = 4
+let deepLaneCenterSlots = 4
 
 // Invariant: `runProbe` reserves and initializes exactly three idle states
 // at `idleStatesAddress` before the scheduler exists, and nothing frees or
@@ -392,6 +401,30 @@ func targetMeterAt(_ cpu: Int) -> UnsafeMutablePointer<SchedulerTargetMeter> {
   unsafe UnsafeMutablePointer<SchedulerTargetMeter>(bitPattern: targetMetersAddress)! + cpu
 }
 
+// Invariant: `runProbe` reserves and initializes one deep lane and one
+// scheduler registration for every processor before the scheduler exists,
+// and nothing frees or moves them. `cpu` is checked against that count.
+func probeDeepLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
+  guard cpu >= 0, cpu < cpuCount, deepLanesAddress != 0 else { return nil }
+  return unsafe UnsafeMutablePointer<DeepTimerLane>(bitPattern: deepLanesAddress)! + cpu
+}
+
+// Invariant: as `probeDeepLane`; the keys were initialized beside the lanes.
+func probeDeepSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
+  guard cpu >= 0, cpu < cpuCount, deepSchedulerSourcesAddress != 0 else { return nil }
+  return unsafe (UnsafeMutablePointer<DeepDeadlineKey>(bitPattern: deepSchedulerSourcesAddress)! + cpu).pointee
+}
+
+/// The probe architecture's counter/compare pair as deep-timer hardware.
+/// The deep planner hands this adapter absolute counter values; the
+/// architecture-owned compare operation beneath it keeps the architecture's
+/// exact arming rule.
+struct ProbeDeepHardware: DeepDeadlineTimerHardware {
+  mutating func readCounter() -> UInt64 { platformCounterTicks() }
+  mutating func programDeadline(_ counter: UInt64) -> Bool { platformProgramCompare(counter) }
+  mutating func cancelDeadline() { platformDisarmCompare() }
+}
+
 // Invariant: `runProbe` reserves and initializes exactly one work interval
 // and one member word before the scheduler exists, and nothing frees or moves
 // them.
@@ -411,6 +444,23 @@ enum ProbePlatform: KernelSchedulerPlatform {
   static func enableInterrupts() { platformEnableInterrupts() }
   static func currentCPU() -> Int { platformCurrentCPU() }
   static func setDeadline(_ monotonic: UInt64?) -> Bool { platformSetDeadline(monotonic) }
+
+  /// Program the processor's architectural comparator through its deep
+  /// deadline center. The scheduler publishes only its own coalesced source;
+  /// the lane-owned timer queues and any other subsystem source keep their
+  /// independent registrations in the same center. This is the composition
+  /// production kernels use, rather than folding every wake into one source
+  /// behind the scheduler's back.
+  static func programWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu)
+    else { fault(.machineCompositionInvalid) }
+    var hardware = ProbeDeepHardware()
+    return unsafe programKernelSchedulerWake(
+      lane: &lane.pointee, source: source, schedulerWake: schedulerWake,
+      clock: clocks.pointee, hardware: &hardware)
+  }
   static func sendReschedule(to cpu: Int) -> Bool { platformSendReschedule(to: cpu) }
   static func spinHint() { platformSpinHint() }
   static func waitForInterrupt() { platformWaitForInterrupt() }
@@ -542,7 +592,14 @@ func monotonic() -> UInt64 { scheduler.monotonic() }
 /// The timer interrupt, on the per-CPU exception stack. Threads may not be
 /// switched there: the architecture's entry silences the timer, calls this
 /// and asks for thread work.
-func timerInterrupt() { scheduler.timerInterrupt() }
+func timerInterrupt() {
+  // The architecture's entry already consumed the one-shot compare. Tell
+  // the lane before the scheduler replans it, or the center could believe
+  // the fired program is still armed and skip a required rewrite.
+  let cpu = platformCurrentCPU()
+  if let lane = probeDeepLane(on: cpu) { unsafe lane.pointee.noteComparatorFired() }
+  scheduler.timerInterrupt()
+}
 
 /// The reschedule interrupt, on the per-CPU exception stack; the
 /// architecture's entry asks for thread work.
@@ -1476,6 +1533,42 @@ func runProbe() -> UInt64 {
   else { return 0x94 }
   unsafe workIntervalStorage.initialize(to: consume workInterval)
   workIntervalAddress = UInt(bitPattern: workIntervalStorage)
+
+  // One deep deadline center per processor. The lane-owned Monotonic and
+  // Boot queues are present even though this probe's timers are the
+  // scheduler's own sleeps: their registrations make the center the same
+  // shape a production kernel composes, and the scheduler source is only
+  // one source among them.
+  let deepMonotonicSlots = reserve(TimerSlot.self, cpuCount * deepLaneTimerSlots)
+  unsafe deepMonotonicSlots.initialize(repeating: TimerSlot(), count: cpuCount * deepLaneTimerSlots)
+  let deepBootSlots = reserve(TimerSlot.self, cpuCount * deepLaneTimerSlots)
+  unsafe deepBootSlots.initialize(repeating: TimerSlot(), count: cpuCount * deepLaneTimerSlots)
+  let deepCenterSlots = reserve(DeepDeadlineSlot.self, cpuCount * deepLaneCenterSlots)
+  unsafe deepCenterSlots.initialize(repeating: DeepDeadlineSlot(), count: cpuCount * deepLaneCenterSlots)
+  let deepLanes = reserve(DeepTimerLane.self, cpuCount)
+  let deepSources = reserve(DeepDeadlineKey.self, cpuCount)
+  for cpu in 0..<cpuCount {
+    let monotonicStorage = unsafe UnsafeMutableBufferPointer(
+      start: deepMonotonicSlots + cpu * deepLaneTimerSlots, count: deepLaneTimerSlots)
+    let bootStorage = unsafe UnsafeMutableBufferPointer(
+      start: deepBootSlots + cpu * deepLaneTimerSlots, count: deepLaneTimerSlots)
+    let centerStorage = unsafe UnsafeMutableBufferPointer(
+      start: deepCenterSlots + cpu * deepLaneCenterSlots, count: deepLaneCenterSlots)
+    let identityBase = UInt64(cpu + 1) * 4
+    guard
+      let identities = DeepTimerLaneIdentities(
+        monotonicQueue: identityBase, bootQueue: identityBase &+ 1,
+        center: identityBase &+ 2),
+      var lane = unsafe DeepTimerLane(
+        monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+        centerStorage: centerStorage, identities: identities, wakesSystem: false),
+      let source = registerKernelSchedulerDeadlineSource(lane: &lane, token: 3)
+    else { return 0x95 }
+    unsafe (deepLanes + cpu).initialize(to: consume lane)
+    unsafe (deepSources + cpu).initialize(to: source)
+  }
+  deepLanesAddress = UInt(bitPattern: deepLanes)
+  deepSchedulerSourcesAddress = UInt(bitPattern: deepSources)
 
   // One cluster of equally capable processors, paired as two vulnerable
   // physical cores of two hardware threads each.

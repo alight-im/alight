@@ -129,6 +129,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of ACPI root-chain and MADT
   /// multiprocessor-wakeup record validation.
   case wakeupMailboxDiscovery(ACPIX64WakeupMailboxDiscoveryFailure)
+  /// The complete checksum-covered ACPI root chain whose mailbox record was
+  /// discovered is not owned the way the immutable handoff memory map
+  /// requires. Without this binding, allocator-owned or unbacked table bytes
+  /// could become startup-mechanism authority merely because their checksums
+  /// were valid in one reading.
+  case wakeupMailboxACPIOwnership(ACPIInventoryOwnershipFailure)
   /// The unchanged failure evidence of mailbox binding against the
   /// immutable handoff memory map and caller-pinned physical memory.
   case wakeupMailboxBinding(X64WakeupMailboxBindingFailure)
@@ -568,14 +574,28 @@ public struct EarlyBootComposition {
       return .failure(
         .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
     }
-    let mailbox: ACPIMultiprocessorWakeupMailbox
-    switch TarwinBoot.admitACPIX64WakeupMailbox(source, rsdp: info.rsdp) {
+    let discovery: ACPIX64WakeupMailboxDiscoveryEvidence
+    switch locateACPIX64WakeupMailbox(source, rsdp: info.rsdp) {
     case .failure(let failure):
       return .failure(.wakeupMailboxDiscovery(failure))
-    case .success(.none):
+    case .success(let admitted):
+      discovery = admitted
+    }
+    // A checksum-valid table is not yet machine authority: the complete
+    // chain must be backed the way the immutable handoff map requires before
+    // even its absent-mechanism answer can be trusted. Validation remains
+    // inert either way, but the ordering of the public evidence never treats
+    // allocator-owned or unbacked bytes as a firmware fact.
+    switch bindACPIInventoryOwnership(
+      location: discovery.madt, map: map, mapCount: info.mapCount)
+    {
+    case .failure(let failure):
+      return .failure(.wakeupMailboxACPIOwnership(failure))
+    case .success:
+      break
+    }
+    guard let mailbox = discovery.mailbox else {
       return .failure(.wakeupMailboxAbsentInFirmware)
-    case .success(.some(let admitted)):
-      mailbox = admitted
     }
     switch X64WakeupMailboxBinding.admit(
       mailbox: mailbox, map: map, mapCount: info.mapCount, source: source)

@@ -1,4 +1,100 @@
 # Tarwin specification audit
+Round 157, first increment, at 17879: fold the Tarwin-affecting landed
+changes of 17865 to 17879. They are 17865 (incomplete volatile-purge
+backing transfers no longer strand live users behind an object discard that
+did not run: when a page or object cannot become mutation-ready inside the
+opportunistic quantum, every transfer already prepared for that object is
+cancelled before return, completed revocations remain real translation
+progress, earlier prepared pages are reopened as well because discard is
+object-granular, and a cancellation refusal is coordination-invariant
+evidence rather than permission to discard; section 13),
+17867 (x64 processor admission has live QEMU execution evidence: the
+production privileged CPUID and MSR readers capture the discovery snapshot
+on the executing processor, covered rows agree word for word with an
+independent harness CPUID witness while rows outside the CPU-reported
+maximum remain zero, VMX capability MSRs agree with an independent MSR
+witness wherever VMX is enumerated, the production target decoder and
+machine-wide accumulator are compared with an independent architectural
+model over live evidence, the processor identity reader is cross-checked,
+and truncated, below-floor or tampered evidence is refused exactly; the QEMU
+probe runs TCG's maximal model and a KVM host processor where available,
+reporting the machine's correct complete or incomplete closure without
+treating absent virtualization evidence as a failure of exact refusal;
+sections 5 and 34),
+17869 (USB CCID readers with keypads support secure PIN verification and
+modification: the smart-card family surface carries digit format, block
+position and justification, length insertion, digit limits, validation
+endings, display messages and language, insertion offsets and confirmation
+shape, the driver serializes the CCID PIN data structure and waits on the
+PIN-entry timescale rather than a command deadline, cancellation, keypad
+cancellation and reader timeout have distinct terminal evidence, extended
+readers carry the structure in chain pieces, only VERIFY and
+CHANGE/UNBLOCK instructions may carry a PIN, and the entered digits are
+formatted inside the reader rather than reaching the host; section 19),
+17870 (KMetal presentation enforces connector protection end to end:
+`KMetalOutputProtection` is disconnected, unprotected, authenticating or a
+nonzero ordered protected level, a protected texture requires a live
+context with the protected operation class and a backend state completing
+the content's required level at admission, a nonzero level for unprotected
+content is invalid rather than silently carried, a frame waiting behind
+timeline operations is rechecked immediately before publication, weakening
+protection means the device never sees its source while exactly that frame
+fails and its texture returns to the client with the serial queue still
+usable, post-publication downgrade must be reported as frame failure rather
+than plaintext presentation, and exported presentation forwards source
+requirements and output protection without widening either; section 22),
+17872 (rv64 wired MSI now implements exact APLIC edge and level semantics:
+delegated and non-delegated sourcecfg encodings keep child indices and
+source modes distinct, only active edge or level modes can form a wired
+route, cold installation writes source configuration before target and
+readbacks before domain delivery enable, unmasking a level source uses the
+architecture's setipnum resampling so a continuously asserted line is not
+lost while a masked edge's pending latch is preserved, service can inspect
+the pending, rectified-input and enable bits, level completion reopens a
+still-asserted cause without fabricating an edge, edge pending bits can be
+cleared deliberately, retargeting is admitted only while masked, and genmsi
+carries exact hart, identity and Busy encoding as the ordering evidence;
+the QEMU wired-interrupt probe now proves genmsi synchronization and the
+real-time-clock level route asserted before unmask; sections 5 and 34),
+17874 (nested virtualization can run around a hardware outer CPU: the outer
+port executes an admitted outer vCPU whose nested register-window accesses
+hardware redirects, a `.nestedEntry` exit invokes the same exact nested
+engine, outer-intercepted inner exits leave the composition before the
+nested-entry instruction is completed, reflected inner exits complete that
+instruction and re-enter behind it, outer counter scaling and offset compose
+under inner scaling so the inner guest cannot observe time the outer guest
+never had, outer instructions, the nested-entry reservation and inner
+instructions share the caller's exact budget, and malformed control,
+writeback failure, cancellation and ordinary outer exits keep their
+established precedence; the hosted-machine adapter exercises the same
+composition at the machine boundary; section 23),
+17875 (the remembered UEFI panic-record variable's provenance is validated
+against tarboot's own placement rule: exactly the non-volatile
+boot-services eight-byte variable remains required, but its page-aligned
+extent must now begin at or above the first MiB because fresh placement
+never chooses the first MiB, so a lower address cannot masquerade as a
+region a previous tarboot handed to a kernel; sections 6 and 30), and
+17879 (virtio-fs host backpressure retains the exact pre-effect input frame:
+the first waiting transfer snapshots the gathered FUSE bytes for its queue,
+retries use that snapshot rather than rereading or reinterpreting driver
+memory and descriptor chains that remain owned by the uncompleted guest,
+completing or otherwise leaving the wait clears the retention, and device
+reset is the cancellation point that drops the snapshots with the queue
+pumps; section 24).
+
+Sequences 17866, 17868, 17871, 17873 and 17876 are KiOS implementation work
+with no Tarwin implementation change in their landed paths. Sequence 17877
+is public-mirror audit documentation. Sequence 17878 is the previous Tarwin
+documentation audit fold itself. Sequences after 17879 remain unaudited.
+Run here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the coverage evidence update is
+recorded in its own file.
+
+Decision-log integrity in this increment: no landed Tarwin path of 17865 to
+17879 changed a package decision ledger, so no new central decision
+identifier is copied here. The pre-existing duplicate identifiers AR-045,
+RC-014 and SY-001 still require implementer renumbering.
+
 Round 156, first increment, at 17864: fold the Tarwin-affecting landed
 changes of 17837 to 17864. They are 17837 (static image conversion now
 carries native binding loader records exactly: `.rela.dyn` remains the single

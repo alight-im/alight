@@ -1449,6 +1449,23 @@ private func wakeupCompositionFixture(mailboxKind: UInt32 = 5) -> CompositionFix
     ])
 }
 
+private func shortenCompositionMapEntry(
+  _ fixture: inout CompositionFixture, base: UInt64, length: UInt64
+) {
+  for index in 0..<(fixture.map.count / 32) {
+    let offset = index * 32
+    var entryBase: UInt64 = 0
+    for byte in 0..<8 {
+      entryBase |= UInt64(fixture.map[offset + byte]) << UInt64(8 * byte)
+    }
+    guard entryBase == base else { continue }
+    for byte in 0..<8 {
+      fixture.map[offset + 8 + byte] = UInt8(truncatingIfNeeded: length >> UInt64(8 * byte))
+    }
+    return
+  }
+}
+
 private func admitCompositionWakeupMailbox(
   into composition: inout EarlyBootComposition,
   fixture: CompositionFixture,
@@ -1558,6 +1575,22 @@ private func admitCompositionWakeupMailbox(
       mapAddress: fixture.mapAddress + 0x1000)
       == .memoryMapAddressMismatch(
         admitted: fixture.mapAddress, presented: fixture.mapAddress + 0x1000))
+}
+
+@Test func mailboxDiscoveryRequiresBackedACPIChainBytes() throws {
+  var fixture = wakeupCompositionFixture()
+  // The RSDP prefix and XSDT remain non-allocator backed, so structural
+  // handoff admission succeeds, but the entry now ends exactly where the
+  // MADT begins. Discovery can checksum the table yet cannot make it
+  // startup-mechanism authority because the immutable map backs none of it.
+  shortenCompositionMapEntry(&fixture, base: 0x50000, length: 0x880)
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionWakeupMailbox(
+      into: &composition, fixture: fixture, memory: compositionWakeupMemory())
+      == .wakeupMailboxACPIOwnership(.uncoveredMADT))
+  #expect(composition.x64WakeupMailbox == nil)
 }
 
 @Test func mailboxCoverageOfTheWrongKindIsBindingEvidence() throws {

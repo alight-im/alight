@@ -111,6 +111,7 @@ final class Host: @unchecked Sendable {
   private(set) var pollingGranted: [(process: UInt64, cpu: UInt32)] = []
   private(set) var pollingRevoked: [(process: UInt64, cpu: UInt32)] = []
   private(set) var audits: [WakeHolder] = []
+  private(set) var wakeLockEnds: [(holder: WakeHolder, state: WakeLockState)] = []
   private(set) var resumed: [(process: UInt64, deadline: UInt64)] = []
   private(set) var announced: [UInt64] = []
   private(set) var thermalPollDeadlines: [UInt64] = []
@@ -689,6 +690,9 @@ final class Host: @unchecked Sendable {
     func hasAudioOutput(process: UInt64) -> Bool { host.read { $0.audio.contains(process) } }
     func auditWakeLock(_ holder: WakeHolder) {
       host.record { if $0.recording { $0.audits.append(holder) } }
+    }
+    func powerWakeLockEnded(_ holder: WakeHolder, state: WakeLockState) {
+      host.record { if $0.recording { $0.wakeLockEnds.append((holder, state)) } }
     }
     func resumeForWake(process: UInt64, deadline: UInt64) {
       host.record { if $0.recording { $0.resumed.append((process, deadline)) } }
