@@ -44,6 +44,22 @@ public struct ArmPerCPUControl {
     self.threadStackTop = threadStackTop
     exceptionShadowStack = 0
   }
+
+  /// The optional-state word after user GCS publication, or nil when the
+  /// machine evidence or CPU state cannot admit it. Publication preserves
+  /// every existing bit: kernel GCS may already be live on this CPU and user
+  /// permission-overlay state may already have been published. An active
+  /// exception is refused because its frame was captured before the gate and
+  /// does not hold resumable GCSPR_EL0 state. Re-publication before the first
+  /// exception is idempotent and returns the same word.
+  @_semantics("tarwin.context.any")
+  public static func userGCSPublicationWord(
+    current: UInt64, machineWideFeatures: ArmOptionalProcessorFeatures,
+    exceptionNesting: UInt64
+  ) -> UInt64? {
+    guard machineWideFeatures.contains(.gcs), exceptionNesting == 0 else { return nil }
+    return current | ArmPerCPUExceptionLayout.userGCSActive
+  }
 }
 
 /// The aarch64 kernel's per-CPU block (Tarwin §8.4): a kcore per-CPU section

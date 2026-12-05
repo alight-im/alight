@@ -2553,13 +2553,16 @@ public final class NetWorker {
     } else {
       guard port == 0 else { return .invalidTuple }
     }
+    // A pre-bind ReceiveBuffer option is part of the endpoint's creation
+    // geometry: the fixed mailbox memory is sized to the budget that will
+    // actually govern it, rather than allocated small and silently grown.
+    let mailboxBytes = rawReceiveBuffers[koid].map(Int.init) ?? bytes
     guard
       let mailbox = RawMailbox(
         koid: koid, process: process, kind: kind, family: family, local: local,
         protocolNumber: UInt8(port), interface: interface, epoch: epoch,
-        packets: packets, bytes: bytes)
+        packets: packets, bytes: mailboxBytes)
     else { return .invalidTuple }
-    if let configured = rawReceiveBuffers[koid] { mailbox.setReceiveBufferBytes(Int(configured)) }
     pump.addRawMailbox(mailbox)
     boundTuples[koid] = (local, port)
     endpoints[koid] = .raw
@@ -2980,8 +2983,10 @@ public final class NetWorker {
     guard endpoints[koid] != nil, let proto = endpointProtocol(koid), proto == 2 || proto == 3,
       bytes <= 16 * 1024 * 1024
     else { return false }
+    if let mailbox = rawMailbox(koid), !mailbox.setReceiveBufferBytes(Int(bytes)) {
+      return false
+    }
     rawReceiveBuffers[koid] = bytes
-    rawMailbox(koid)?.setReceiveBufferBytes(Int(bytes))
     return true
   }
 

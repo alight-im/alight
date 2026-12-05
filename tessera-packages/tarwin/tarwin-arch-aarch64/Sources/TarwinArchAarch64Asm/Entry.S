@@ -3463,6 +3463,21 @@ tarwin_aarch64_write_gcscr:
     ret
 
 .balign 16
+.globl tarwin_aarch64_read_gcscre0
+tarwin_aarch64_read_gcscre0:
+    bti c
+    mrs x0, s3_0_c2_c5_2           /* GCSCRE0_EL1 */
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_gcscre0
+tarwin_aarch64_write_gcscre0:
+    bti c
+    msr s3_0_c2_c5_2, x0           /* GCSCRE0_EL1 */
+    isb
+    ret
+
+.balign 16
 .globl tarwin_aarch64_read_gcspr
 tarwin_aarch64_read_gcspr:
     bti c

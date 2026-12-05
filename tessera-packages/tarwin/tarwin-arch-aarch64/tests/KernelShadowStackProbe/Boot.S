@@ -160,16 +160,6 @@ probe_call_depth:
     ldp x29, x30, [sp], #16
     ret
 
-/* void probe_write_user_gcs_control(uint64_t control): GCSCRE0_EL1.  The
- * probe reaches this only after machine-wide FEAT_GCS evidence. */
-.balign 16
-.globl probe_write_user_gcs_control
-probe_write_user_gcs_control:
-    bti c
-    msr s3_0_c2_c5_2, x0          /* GCSCRE0_EL1 */
-    isb
-    ret
-
 /* void probe_kernel_trap(void): a synchronous exception from kernel code
  * with interrupts masked. */
 .balign 16

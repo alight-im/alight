@@ -600,12 +600,19 @@ its vector memory is in scope rather than returning a pointer whose
 lifetime the type system cannot express. The array-based worker
 surface remains a hosted adapter over the same mechanism. The malformed
 scatter offload fixture was corrected with it: a nonzero segment size is
-valid only with a segmentation offload bit.
+valid only with a segmentation offload bit. NET-119 converts the raw/ICMP
+mailbox mechanism: `RawMailboxCore` formats its `MessageRing` in owner-
+supplied word and byte memory fixed before the mailbox exists, while the
+array endpoint object and its allocation move to `RawEndpointHosted.swift`.
+ReceiveBuffer is memory geometry as well as admission policy: a pre-bind
+value sizes the mailbox before binding, later mutation can shrink and grow
+inside that fixed memory, and a live increase beyond it is refused when
+the option is set rather than stored for admission to misreport.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the MPTCP pipe, the Ethernet
-link and the endpoint mailboxes (they hold received messages and packets
-to send through the converted rings; the mailbox classes themselves,
-which own and grow the rings' storage, are not converted). They reach
-converted code through `LegacyArrayForms.swift`.
+link and the UDP endpoint mailbox (it holds received messages and packets
+to send through the converted rings; the mailbox class itself, which owns
+and grows the rings' storage, is not converted). They reach converted code
+through `LegacyArrayForms.swift`.
