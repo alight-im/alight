@@ -97,6 +97,15 @@ public struct ObjectMappingRecord {
   public init() {}
 }
 
+/// One device-fault service attempt under the memory lock. `waitForMemory`
+/// is the same backing-frame exhaustion classification a processor fault
+/// uses; the resolution remains the permission or exception the device layer
+/// may act on when no wait is needed.
+struct DeviceFaultServiceAttempt {
+  let resolution: ObjectFaultResolution
+  let waitForMemory: Bool
+}
+
 /// The kernel's Memory objects and user address spaces (Tarwin sections 12.2
 /// and 13), over the native call context: the `ObjectHeader` of every Memory
 /// object, the `MemoryComposition` that binds each to its pages, the address
@@ -1149,6 +1158,70 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     } ?? false
   }
 
+  /// One device-fault service attempt. The attempt is nil only when the
+  /// caller is not a thread that may sleep. `waitForMemory` distinguishes
+  /// backing-frame exhaustion from a permission, binding or backing failure
+  /// using the same fault-policy predicate as the processor fault entry.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  func serviceDeviceFaultAttempt<T: KernelAddressTranslations>(
+    _ request: DevicePageRequest, translations: T,
+    fileReadAhead: FileReadAheadContext? = nil,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> DeviceFaultServiceAttempt? {
+    serialized {
+      guard let slot = slot(ofAddressSpace: request.process),
+        let providers = unsafe composition.pointee.backingProviders
+      else { return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false) }
+      let size = UInt64(unsafe composition.pointee.objects.pageSize)
+      var needsFrame = false
+      var page = 0
+      var object: MemoryObjectHandle?
+      if let info = spaces[slot].lookup(
+        request.address, write: request.write, execute: request.execute)
+      {
+        page = Int(info.objectOffset / size)
+        object = info.object
+        needsFrame = unsafe faultNeedsMemoryFrame(
+          composition.pointee.objects.faultBacking(info.object, page: page), write: request.write)
+      }
+      // A device write that copies a shared frame gives the object page a
+      // new frame exactly as a processor's write fault does, so every other
+      // translation of the page — a processor's or a device's, in this
+      // address space and the others — still names the old one and goes
+      // first. The permission-validated lookup above is what makes this a
+      // write fault's copy; a request the mapping rejects never revokes the
+      // old frame. Refusal publishes nothing.
+      if request.write, !request.execute, let object,
+        unsafe composition.pointee.objects.faultBacking(object, page: page) == .copyOnWrite,
+        !revokeTranslations(
+          .all, of: object, pageRange: page..<page + 1, translations: translations,
+          invalidateDevice: invalidateDevice)
+      {
+        return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false)
+      }
+      let table = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      let authenticated = request.pageTableEpoch != 0
+        && table.pageTableEpoch(device: request.device, pasid: request.pasid, process: request.process)
+          == request.pageTableEpoch
+      let resolution = unsafe table.serviceFault(
+        request, userSpace: spaces[slot], space: composition.pointee.objects,
+        frameScratch: providers.frameScratch,
+        compressedPool: &providers.compressedPool.pointee,
+        ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+        swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+        nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+        unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+        fileReadAhead: fileReadAhead)
+      return DeviceFaultServiceAttempt(
+        resolution: resolution,
+        waitForMemory: resolution.permission == .exception && authenticated && needsFrame
+          && unsafe composition.pointee.objects.freeOrdinaryPages() == 0)
+    }
+  }
+
   /// Service a device page request (PRI or ATS) exactly as a CPU fault of
   /// the bound process: the backing is restored — decompressed, swapped
   /// in, copied on write — and the answer is the translation permission
@@ -1163,41 +1236,12 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   @_semantics("tarwin.context.sleepable")
   public func serviceDeviceFault<T: KernelAddressTranslations>(
     _ request: DevicePageRequest, translations: T,
+    fileReadAhead: FileReadAheadContext? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ObjectFaultResolution? {
-    serialized {
-      guard let slot = slot(ofAddressSpace: request.process),
-        let providers = unsafe composition.pointee.backingProviders
-      else { return ObjectFaultResolution.exception }
-      // A device write that copies a shared frame gives the object page a
-      // new frame exactly as a processor's write fault does, so every other
-      // translation of the page — a processor's or a device's, in this
-      // address space and the others — still names the old one and goes
-      // first. Refusal publishes nothing.
-      if request.write, !request.execute,
-        let info = spaces[slot].queryMapping(request.address)
-      {
-        let size = UInt64(unsafe composition.pointee.objects.pageSize)
-        let page = Int((request.address - info.base + info.objectOffset) / size)
-        if unsafe composition.pointee.objects.faultBacking(info.object, page: page) == .copyOnWrite,
-          !revokeTranslations(
-            .all, of: info.object, pageRange: page..<page + 1, translations: translations,
-            invalidateDevice: invalidateDevice)
-        {
-          return ObjectFaultResolution.exception
-        }
-      }
-      let table = unsafe SharedVirtualAddressingTable(
-        continuing: deviceBindingStorage, index: deviceBindingIndex)
-      return unsafe table.serviceFault(
-        request, userSpace: spaces[slot], space: composition.pointee.objects,
-        frameScratch: providers.frameScratch,
-        compressedPool: &providers.compressedPool.pointee,
-        ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
-        swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
-        nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-        unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
-    }
+    serviceDeviceFaultAttempt(
+      request, translations: translations, fileReadAhead: fileReadAhead,
+      invalidateDevice: invalidateDevice)?.resolution
   }
 
   // MARK: Teardown

@@ -1399,4 +1399,94 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     installer.close(opened.slots[0])
     installer.close(opened.slots[1])
   }
+
+  // TVISA.md section 19.2's completion rule cuts both ways: a finish that
+  // cannot publish the late-load surplus is a refusal of the whole closure,
+  // and it is decided only after every image of the batch is bound and
+  // sealed. Rolling it back owns live installed memory, not only placements
+  // and bindings: both installs come out newest first, the resolution's
+  // bindings are withdrawn, every image is closed exactly once and no
+  // surplus is published — and the same process then accepts the same
+  // closure once the layout has room again.
+  func testAFinishRefusalRollsBackTheWholeInstalledClosure() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    // Fill the layout so the 64 KiB surplus no longer fits. This batch's
+    // images have no TLS of their own, so nothing in their installs reads
+    // the layout's room: every image installs, and only the process-wide
+    // finish can refuse.
+    let fill = ImageTLSTemplate(
+      fileRange: 0..<0, imageAddress: 0,
+      memoryBytes: (UInt64(1) << 63) - 65536 + 64, alignment: 64)
+    XCTAssertNotNil(harness.layout.pointee.appendInitial(fill))
+    XCTAssertFalse(harness.layout.pointee.hasSurplus)
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, installed, _, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+
+    XCTAssertEqual(result, .finishRefused)
+    // No install was refused: every image bound and sealed before the
+    // process-wide finish could not publish.
+    XCTAssertNil(installer.lastRefusal)
+    for evidence in installed { XCTAssertNil(evidence) }
+    // Both images were really installed: rollback withdrew both placements,
+    // the newer image's before the dependency it was bound against.
+    let places = harness.provider.events.compactMap { event -> UInt64? in
+      if case .place(let base) = event { return base }
+      return nil
+    }
+    let unplaces = harness.provider.events.compactMap { event -> UInt64? in
+      if case .unplace(let base) = event { return base }
+      return nil
+    }
+    XCTAssertEqual(places.count, 2)
+    XCTAssertEqual(unplaces, Array(places.reversed()))
+    let giveBacks = harness.provider.events.compactMap { event -> UInt64? in
+      if case .giveBack(let token) = event { return token }
+      return nil
+    }
+    XCTAssertEqual(giveBacks.sorted(), [1, 2])
+    XCTAssertEqual(installer.openCount, 0)
+    for name in ["aaa", "bbb"] {
+      XCTAssertEqual(Array(name.utf8).withUnsafeBytes { modules.state(of: $0) }, .absent)
+    }
+    // Nothing of the finish is published: the surplus stays unreserved and
+    // the layout is exactly the fill the process had before the batch.
+    XCTAssertFalse(harness.layout.pointee.hasSurplus)
+
+    // The rollback leaves the process reusable: with a layout that has room
+    // the same closure installs and finishes.
+    guard let fresh = StaticTLSLayout(machine: UInt16(ElfMachine.x64), threadPointerAlignment: 64)
+    else { throw XCTSkip("layout does not build") }
+    harness.layout.pointee = fresh
+    guard
+      let retried = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not rebuild") }
+    var retryClosure = retried.closure
+    let (retryResult, _, _, handles) = runBatch(
+      installer: &installer, closure: &retryClosure, slots: retried.slots, order: retried.order,
+      starts: retried.starts, modules: &modules)
+    XCTAssertEqual(retryResult, .installed)
+    XCTAssertTrue(harness.layout.pointee.hasSurplus)
+
+    var boundHandles = handles
+    retried.order.withUnsafeBufferPointer { orderBuffer in
+      boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
+        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+      }
+    }
+    for step in retried.order.reversed() {
+      let slot = retried.slots[Int(step.image)]
+      installer.remove(slot)
+      installer.close(slot)
+    }
+  }
 }

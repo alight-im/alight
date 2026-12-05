@@ -110,11 +110,15 @@ neither is left out of the model, so time at its frequency is unmodelled
 (PW-073). Malformed tables refuse the read with a
 `DeviceTreeOperatingPointFailure` (PW-074). For the scheduler,
 `firmwareCapacity` gives each CPU's capacity evidence and
-`deviceTreeSchedulerPowerStates` its firmware power states (PW-075). Run
-`swift test --filter DeviceTreeOperatingPointTests` (encoded trees checked
-against `CPUEnergyModelSet`, tarwin-sched's dynamic-power formula and its
-capacity and frequency model builders, and the read measured on 16 and 4,096
-CPUs) and `SWIFTC=swiftc sh check-firmware-profile.sh`.
+`deviceTreeSchedulerPowerStates` its firmware power states (PW-075). A point
+that also states `opp-level` carries that firmware performance level, and
+`deviceTreeFrequencyControlPoints` turns one CPU's ascending points into the
+actuator's `FrequencyControlPoint` table without inventing a control value
+(PW-158). Run `swift test --filter DeviceTreeOperatingPointTests` (encoded
+trees checked against `CPUEnergyModelSet`, tarwin-sched's dynamic-power
+formula and its capacity and frequency model builders, control conversion
+measured at 256 and 4,096 points, and the read measured on 16 and 4,096 CPUs)
+and `SWIFTC=swiftc sh check-firmware-profile.sh`.
 
 ### CPU idle states (§26.1, §12.7)
 

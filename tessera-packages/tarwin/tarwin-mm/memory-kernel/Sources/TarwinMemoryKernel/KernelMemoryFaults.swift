@@ -37,4 +37,37 @@ extension KernelMemorySpace {
       }
     }
   }
+
+  /// Service a device page request with the same reclamation wait a
+  /// processor fault uses (Tarwin sections 13.5, 13.12 and 14.5). The
+  /// device context publishes nothing while backing restoration needs a
+  /// frame and none is free: the servicing thread waits outside the memory
+  /// lock, the pressure thread reclaims, and the request is retried as a
+  /// fresh fault against current backing state. When reclamation is
+  /// exhausted the answer is the same exception the unwaiting service
+  /// returns; nil still means the caller is not a thread that may sleep.
+  @_semantics("tarwin.context.sleepable")
+  public func serviceDeviceFaultWaitingForMemory<T: KernelAddressTranslations, Host: MemoryPressureHost>(
+    _ request: DevicePageRequest, translations: T,
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>, host: Host,
+    fileReadAhead: FileReadAheadContext? = nil,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> ObjectFaultResolution? where Host.MemoryLock == Lock {
+    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)
+    while true {
+      let mark = waiting.reclamationMark()
+      guard let attempt = serviceDeviceFaultAttempt(
+        request, translations: translations, fileReadAhead: fileReadAhead,
+        invalidateDevice: invalidateDevice)
+      else { return nil }
+      guard attempt.waitForMemory else { return attempt.resolution }
+      let ticket = waiting.requestReclamation(since: mark)
+      switch waiting.waitForReclamation(ticket) {
+      case .freed:
+        continue
+      case .nothingToFree, .interrupted:
+        return .exception
+      }
+    }
+  }
 }
