@@ -42,6 +42,7 @@ final class MockMemoryContext: MemoryCallContext {
   var resizeAction: ((MemoryObjectHandle, Int) -> Bool)?
   var decommitAction: ((MemoryObjectHandle, Range<Int>) -> Bool)?
   var revokedTranslationRanges: [(base: UInt64, size: UInt64)] = []
+  var revokedTranslationScopes: [(base: UInt64, size: UInt64, revocation: TranslationRevocation)] = []
   var translationRevocationSucceeds = true
   var revokedWritableRanges: [(object: MemoryObjectHandle, offset: UInt64, length: UInt64)] = []
   var writableRevocationSucceeds = true
@@ -207,6 +208,17 @@ final class MockMemoryContext: MemoryCallContext {
 
   func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
     revokedTranslationRanges.append((base, size))
+    revokedTranslationScopes.append((base, size, .all))
+    if let translationRevocationAction { return translationRevocationAction(base, size) }
+    return translationRevocationSucceeds
+  }
+
+  func revokeCallerTranslations(
+    base: UInt64, size: UInt64, revocation: TranslationRevocation
+  ) -> Bool {
+    if revocation == .all { return revokeCallerTranslations(base: base, size: size) }
+    revokedTranslationRanges.append((base, size))
+    revokedTranslationScopes.append((base, size, revocation))
     if let translationRevocationAction { return translationRevocationAction(base, size) }
     return translationRevocationSucceeds
   }
@@ -2398,13 +2410,25 @@ final class MemoryCallTests: XCTestCase {
       return true
     }
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [floor, 8192, 3]).status, 0)
-    XCTAssertEqual(protectionsDuringRevocation, [.readWrite])
+    XCTAssertEqual(protectionsDuringRevocation, [])
     XCTAssertEqual(context.withCallerSpace { $0.queryMapping(floor)?.protection }, .readWrite)
 
     protectionsDuringRevocation.removeAll()
+    let revocationCount = context.revokedTranslationScopes.count
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [floor, 8192, 1]).status, 0)
     XCTAssertEqual(protectionsDuringRevocation, [.readWrite])
+    XCTAssertEqual(context.revokedTranslationScopes.count, revocationCount + 1)
+    XCTAssertEqual(context.revokedTranslationScopes.last?.revocation, .write)
     XCTAssertEqual(context.withCallerSpace { $0.queryMapping(floor)?.protection }, .read)
+
+    let beforeNoneRevocation = context.revokedTranslationScopes.count
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [floor, 8192, 0]).status, 0)
+    XCTAssertEqual(context.revokedTranslationScopes.count, beforeNoneRevocation + 1)
+    XCTAssertEqual(context.revokedTranslationScopes.last?.revocation, .all)
+    XCTAssertEqual(context.withCallerSpace { $0.queryMapping(floor)?.protection }, .none)
+    let afterNoneRevocation = context.revokedTranslationScopes.count
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [floor, 8192, 0]).status, 0)
+    XCTAssertEqual(context.revokedTranslationScopes.count, afterNoneRevocation)
 
     var committedDuringRevocation: UInt64?
     context.translationRevocationAction = { base, size in

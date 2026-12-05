@@ -874,9 +874,12 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> Bool {
     let cpu =
-      revocation == .all
-      ? translations.remove(slot: slot, base: base, size: size)
-      : translations.revokeWrite(slot: slot, base: base, size: size)
+      switch revocation {
+      case .all: translations.remove(slot: slot, base: base, size: size)
+      case .write: translations.revokeWrite(slot: slot, base: base, size: size)
+      case .execute: translations.revokeExecute(slot: slot, base: base, size: size)
+      case .writeOrExecute: translations.revokeWriteOrExecute(slot: slot, base: base, size: size)
+      }
     // A removal can merge translations and return now-empty tables; even a
     // refused partial edit can have released some. Republish the exact
     // table-memory term before any device or backing decision consumes it.

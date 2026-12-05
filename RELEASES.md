@@ -35,21 +35,27 @@ actually performed, the same standard as the weekly notes.
 Release automation ships a train as the self-contained layout produced by
 `tarwin-package-pack release`: the reproducible `TPK1` package archive
 `train.tpk`, its canonical `TRM1` metadata `train.trm`, the deterministic
-bootable recovery image `recovery.img`, the exact authenticated recovery
-boot-set pair (`recovery.tir` with `recovery.sig`) and the canonical `TRL1`
-inventory `release.trl`. The inventory binds the train and security versions
-plus the size and whole-object SHA-256 of those five artifacts, so a mirror
-can detect a missing, truncated or substituted artifact before validating the
-large image. Staging the same authenticated input twice produces the same
+bootable recovery volume image `recovery.img`, the deterministic
+GPT-partitioned physical recovery disk image `recovery-disk.img` carrying
+that same volume as its sole EFI System Partition, the exact authenticated
+recovery boot-set pair (`recovery.tir` with `recovery.sig`) and the canonical
+`TRL1` format-version-2 inventory `release.trl`. The physical disk image
+uses a protective MBR and GPT, with disk and partition identifiers derived
+from the authenticated target system root rather than host or random state.
+The inventory binds the train and security versions plus the size and
+whole-object SHA-256 of the six artifacts it inventories, so a mirror can
+detect a missing, truncated or substituted artifact before validating the
+large images. Staging the same authenticated input twice produces the same
 bytes for every artifact and the inventory on every host.
 
 `tarwin-package-pack releasecheck` authenticates the train and recovery pair
-from the layout, validates the recovery image byte for byte against the
-authenticated pair, requires every deterministic artifact to reproduce from
-the authenticated extraction and rejects foreign objects other than the
-`.DS_Store` and `._*` metadata names macOS adds to browsed or copied
-directories. The fixed namespace means a stale or unrelated file beside the
-train fails release validation instead of being published unnoticed.
+from the layout, validates the recovery volume and physical disk images byte
+for byte against the authenticated pair and train, requires every
+deterministic artifact to reproduce from the authenticated extraction and
+rejects foreign objects other than the `.DS_Store` and `._*` metadata names
+macOS adds to browsed or copied directories. The fixed namespace means a
+stale or unrelated file beside the train fails release validation instead of
+being published unnoticed.
 
 `tarwin-package-pack metadata` writes the canonical `TRM1` format-version-2
 release metadata record: the train and security versions, target system root,
