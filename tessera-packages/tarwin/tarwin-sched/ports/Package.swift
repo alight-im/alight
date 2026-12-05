@@ -13,7 +13,7 @@ import PackageDescription
 // it to the kernel profile.
 let package = Package(
   name: "TarwinSchedPorts",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinSchedPorts", targets: ["TarwinSchedPorts"])],
   dependencies: [
     .package(path: ".."),

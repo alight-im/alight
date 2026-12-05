@@ -252,7 +252,7 @@ final class X64LazyTileTests: XCTestCase {
     }
     let before = areas.lookups
     var switches = 0
-    measure {
+    measureOperations {
       for _ in 0..<64 {
         now += 1_000
         _ = heart.dispatch(now: now, yield: true)

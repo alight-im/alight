@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 import PackageDescription
 
 /// Klist's release version. CI releases it when it names the current
@@ -10,7 +10,7 @@ let version: String = "26.10.4"
 /// values or as `Decodable` types. Foundation only: FoundationXML on Linux.
 let package = Package(
   name: "Klist",
-  platforms: [.iOS(.v16), .macOS(.v13)],
+  platforms: [.iOS(.v16), .macOS(.v26)],
   products: [.library(name: "Klist", targets: ["Klist"])],
   targets: [
     .target(name: "Klist"),

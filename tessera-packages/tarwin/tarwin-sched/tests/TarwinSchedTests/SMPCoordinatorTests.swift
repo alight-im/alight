@@ -214,6 +214,44 @@ final class SMPCoordinatorTests: XCTestCase {
     XCTAssertEqual(samples[1], before1)
   }
 
+  func testMeasuredClusterUtilizationWeightsHeterogeneousCapacity() throws {
+    // Section 12.7 rule 1 on a heterogeneous frequency domain: utilization
+    // is the exact fraction of the cluster's machine-reference capacity
+    // consumed, so a busy little CPU raises frequency less than a busy big
+    // one. Cluster 0 is one big CPU of capacity 1000 and one little CPU of
+    // capacity 250: the little one busy alone consumes 250 of 1250, the big
+    // one busy alone 1000 of 1250.
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, capacity: 1_000, energy: 10),
+      SMPTopology(cluster: 0, capacity: 250, energy: 4),
+    ])
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(1, now: 0), .leftIdle(to: 1))
+
+    var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+    samples.withUnsafeMutableBufferPointer { storage in
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 100, samples: storage),
+          200_000_000)
+
+        XCTAssertEqual(fixture.heart(1).pointee.blockRunning(now: 100), .enteredIdle(from: 1))
+        XCTAssertEqual(fixture.heart(0).pointee.wake(2, now: 100), .leftIdle(to: 2))
+        XCTAssertEqual(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 200, samples: storage),
+          800_000_000)
+
+        // Both busy together consume the whole cluster whatever the weights;
+        // both idle consume nothing.
+        XCTAssertEqual(fixture.heart(1).pointee.wake(1, now: 200), .leftIdle(to: 1))
+        XCTAssertEqual(
+          coordinator.measureClusterUtilizationPpb(cluster: 0, now: 300, samples: storage),
+          1_000_000_000)
+      }
+    }
+  }
+
   func testFrequencyBoostPolicyRejectsOvercommittingEntries() throws {
     XCTAssertNil(FrequencyBoostPolicy(
       background: 0, utility: 0, normal: 0, initiated: 0,

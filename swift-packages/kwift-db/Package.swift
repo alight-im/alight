@@ -23,9 +23,9 @@ let quicSettings: [SwiftSetting] = languageSettings + [
 
 let package = Package(
   name: "KwiftDB",
-  // The database runs on older systems. SwiftNIO QUIC needs the 27 releases on
-  // Apple platforms, so every KwiftDBQUIC type is `@available(anyAppleOS 27, *)`.
-  platforms: [.iOS(.v16), .macOS(.v13)],
+  // SwiftNIO QUIC needs the 27 releases on Apple platforms, so every
+  // KwiftDBQUIC type is `@available(anyAppleOS 27, *)`.
+  platforms: [.iOS(.v16), .macOS(.v26)],
   products: [
     .library(name: "KwiftDB", targets: ["KwiftDB"]),
     .library(name: "KwiftDBQUIC", targets: ["KwiftDBQUIC"]),

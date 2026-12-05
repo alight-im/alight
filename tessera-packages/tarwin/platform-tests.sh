@@ -223,6 +223,28 @@ run_guest_script "$root/conformance/check-boot-guest.sh"
 run_guest_script "$root/conformance/check-objects-ipc-guest.sh"
 run_guest_script "$root/conformance/check-scheduling-guest.sh"
 
+# The remaining pure-boot conformance guest plans: the same machine shape and
+# scoring path as the Objects/IPC and Scheduling boots above, so they gate
+# here with them. The §32 limit cases measure each boundary alone and under
+# concurrent use on every processor; the Allocator cases drive the kernel's
+# small-object arena; the Memory cases drive the memory-object space,
+# compressor, swap ledger, pressure policy and shared-virtual-addressing
+# table; the Probes cases enter verified probes through the kernel's
+# dispatcher, helper entries and real maps; the Power cases run the kernel's
+# suspend path through thousands of real idle-state entries and wakes on each
+# machine's own processors, wake timer, alarm device and interrupt
+# controller. The System calls suite enters every call of the generated table
+# through the kernel's dispatcher; calls no provider of the image serves are
+# reported not-composed by design, so its captures are scored against the
+# recorded syscall boundary instead of a pass verdict, and a regression, a
+# misbehaving composed call or an out-of-date record fails the gate.
+run_guest_script "$root/conformance/check-limits-guest.sh"
+run_guest_script "$root/conformance/check-allocator-guest.sh"
+run_guest_script "$root/conformance/check-memory-guest.sh"
+run_guest_script "$root/conformance/check-probes-guest.sh"
+run_guest_script "$root/conformance/check-power-guest.sh"
+run_guest_script "$root/conformance/check-syscalls-guest.sh"
+
 # Boot-chain integration: run the whole section 6 validation matrix on one
 # tree snapshot. Composition is host artifact evidence for every accepted
 # architecture; the boot-chain, boot-configuration admission, firmware

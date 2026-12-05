@@ -29,6 +29,15 @@ name: CI
 #   (`swift:` image tags are mutable) and split per purpose, so a debug
 #   build never restores release objects or vice versa and a container
 #   image update can never hand a stale object tree to a new compiler.
+# - Environmental failures are isolated from verdicts: the push's base
+#   commit is fetched with retries and its absence is verified before the
+#   everything-dirty fallback is accepted, so a transient network failure
+#   can never turn one push into hours of pointless full-matrix building;
+#   and a compile whose errors carry the signatures of a corrupted
+#   restored incremental cache is retried once from a clean tree, so a
+#   poisoned cache entry can never red-mark a sound push. Genuinely broken
+#   code matches no corruption signature, fails once and stays red — the
+#   retry never masks a real verdict.
 
 on:
   push:
@@ -55,9 +64,36 @@ jobs:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
         run: |
           case "$BEFORE" in \
-            ''|0000000000000000000000000000000000000000) exit 0 ;; \
+            ''|0000000000000000000000000000000000000000)
+              echo "no base commit in the event;" \
+                "detection treats every package as dirty"
+              exit 0 ;;
           esac
-          git fetch --depth 1 origin "$BEFORE" || true
+          # Retry the fetch: a transient network failure here must not
+          # silently turn into the everything-dirty fallback, which costs
+          # a full matrix of pointless building on every leg. A base that
+          # stays unfetchable — mirror history rewritten by a force push,
+          # so the commit genuinely no longer exists — falls through to
+          # that same fallback deliberately, and says so in the log.
+          fetched=0
+          for attempt in 1 2 3; do
+            if git fetch --depth 1 origin "$BEFORE"; then
+              fetched=1
+              break
+            fi
+            echo "base fetch attempt $attempt failed" >&2
+            sleep $((attempt * 5))
+          done
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "base $BEFORE present; detection diffs against it"
+          elif [ "$fetched" -eq 1 ]; then
+            echo "warning: base fetch reported success but $BEFORE is not" \
+              "a commit here; detection falls back to every package dirty" >&2
+          else
+            echo "base $BEFORE is unfetchable after retries (rewritten or" \
+              "force-pushed mirror history, or a network outage);" \
+              "detection falls back to every package dirty" >&2
+          fi
       - id: dirty
         env:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
@@ -248,11 +284,45 @@ jobs:
           restore-keys: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build
         working-directory: ${{ matrix.pkg.path }}
-        run: swift build
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/swift-build.log"
+          if swift build 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          # A restored incremental cache can hand the compiler a corrupted
+          # or dependency-skewed module tree (the restore-keys prefix
+          # match deliberately trades exactness for speed). Compile
+          # failures carrying those signatures are retried once from a
+          # clean tree; a genuine compile error matches none of them,
+          # fails once and stays red.
+          if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
+            echo "failure matches a corrupted incremental cache;" \
+              "rebuilding once from a clean tree" >&2
+            rm -rf .build
+            swift build
+          else
+            exit 1
+          fi
       - name: Test
         if: matrix.pkg.tests
         working-directory: ${{ matrix.pkg.path }}
-        run: swift test
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/swift-test.log"
+          if swift test 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          # Same corrupted-cache isolation as the build step: test target
+          # compilation restores the same incremental tree.
+          if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
+            echo "failure matches a corrupted incremental cache;" \
+              "retesting once from a clean tree" >&2
+            rm -rf .build
+            swift test
+          else
+            exit 1
+          fi
 
   binaries-linux:
     name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
@@ -278,7 +348,23 @@ jobs:
           restore-keys: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build ${{ matrix.bin.product }}
         working-directory: ${{ matrix.bin.path }}
-        run: swift build -c release --product "${{ matrix.bin.product }}"
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/swift-build-release.log"
+          if swift build -c release --product "${{ matrix.bin.product }}" 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          # Same corrupted-cache isolation as the debug legs: a poisoned
+          # release cache must not red-mark a sound push, while a genuine
+          # compile error matches no corruption signature and stays red.
+          if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
+            echo "failure matches a corrupted incremental cache;" \
+              "rebuilding once from a clean tree" >&2
+            rm -rf .build
+            swift build -c release --product "${{ matrix.bin.product }}"
+          else
+            exit 1
+          fi
       - name: Stage the binary
         working-directory: ${{ matrix.bin.path }}
         run: |

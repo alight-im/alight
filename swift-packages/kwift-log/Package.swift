@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 import CompilerPluginSupport
 import PackageDescription
 
@@ -10,7 +10,7 @@ let version: String = "26.10.4"
 /// per-subsystem runtime filtering and pluggable backends.
 let package = Package(
   name: "KwiftLog",
-  platforms: [.macOS(.v13), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
+  platforms: [.macOS(.v26), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
   products: [
     .library(name: "KwiftLog", targets: ["KwiftLog"]),
     // swift-log `Logger` calls routed into KwiftLog's backends.

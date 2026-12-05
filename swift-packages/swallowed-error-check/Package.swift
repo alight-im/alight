@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 import PackageDescription
 
 /// SwallowedErrorCheck's release version. CI releases it when it names the current
@@ -10,7 +10,7 @@ let version: String = "26.10.4"
 /// targets. It stands alone so open-source packages need nothing from an app.
 let package = Package(
   name: "swallowed-error-check",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [
     .plugin(name: "SwallowedErrorCheck", targets: ["SwallowedErrorCheck"])
   ],

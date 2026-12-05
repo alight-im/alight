@@ -2,6 +2,7 @@ import Foundation
 import Tarboot
 import TarwinBoot
 import TarwinImage
+import TarwinImageLink
 
 // tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image>
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
@@ -55,7 +56,11 @@ import TarwinImage
 // It exists so that a linked kernel can be booted under an emulator without
 // firmware. Everything the kernel validates is produced by the code tarboot
 // uses: the image is inspected and relocated by Tarboot, the block is encoded
-// by TarwinBoot.
+// by TarwinBoot. A signed image is admitted only after its own hybrid proof
+// verifies against the leaf keys of the chain it carries; chain enrollment
+// remains the platform boot chain's separate decision, exactly as it is on
+// hardware. An unsigned image remains admissible for kernel bring-up because
+// this tool is that bring-up's firmware stand-in, not a production verifier.
 
 func fail(_ message: String) -> Never {
   FileHandle.standardError.write(Data("tarwin-image-stage: \(message)\n".utf8))
@@ -217,11 +222,20 @@ let handoffPages: UInt64 = (architecture == .x64 ? 10 : 4) + deviceTreePages
 var scratch = BootBlake3Scratch()
 let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: UInt64) =
   fileBytes.withUnsafeBytes { raw in
-    guard
-      let inspected = Tarboot.inspectUnsignedELF(
-        raw, target: architecture.machine, addressLimit: kernelImageByteLimit, finalized: false,
-        requiresEntry: true, requiresLoaderRecords: true, scratch: &scratch)
-    else { fail("tarboot refuses \(positional[1])") }
+    var inspected = Tarboot.inspectUnsignedELF(
+      raw, target: architecture.machine, addressLimit: kernelImageByteLimit, finalized: false,
+      requiresEntry: true, requiresLoaderRecords: true, scratch: &scratch)
+    if inspected == nil, imageSignatureProofIsValid(fileBytes, architecture: architecture) {
+      // A signed image is the artifact a real boot chain installs after
+      // authentication. Its notes stay outside the loaded pages, so the same
+      // installer produces the handoff bytes once the proof has been verified.
+      inspected = Tarboot.inspectELF(
+        raw, target: architecture.machine, addressLimit: kernelImageByteLimit,
+        finalized: false, requiresEntry: true, requiresLoaderRecords: true)
+    }
+    guard let inspected else {
+      fail("\(positional[1]) is neither an unsigned kernel image nor a verifiably signed one")
+    }
     // The image's extent in memory: the end of its last loadable segment.
     var imageBytes: UInt64 = 0
     for at in stride(from: inspected.programHeaders.lowerBound, to: inspected.programHeaders.upperBound, by: 56)

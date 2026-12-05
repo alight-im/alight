@@ -557,13 +557,18 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   /// Measure aggregate utilization of every CPU in one cluster from their
   /// cumulative scheduler execution counters. `samples` is caller-owned
   /// storage indexed exactly like `cpus`; a nil entry starts at that queue's
-  /// zero-execution initialization sample. Each CPU contributes its own
-  /// elapsed window, so idle CPUs widen the denominator just as busy CPUs
-  /// widen the numerator. The sums are accumulated and divided in 128-bit
-  /// arithmetic: thousands of CPUs and full-resolution nanosecond windows
-  /// cannot overflow or be clamped into a false frequency decision. Every
-  /// input is validated before the first caller sample is replaced; failure
-  /// leaves the complete window intact for a later retry.
+  /// zero-execution initialization sample. Each CPU's windows are weighted by
+  /// its machine-reference capacity: the aggregate is the exact fraction of
+  /// the cluster's capacity the windows consumed, so a little CPU fully busy
+  /// raises the frequency less than a big CPU fully busy on a heterogeneous
+  /// frequency domain, idle capacity widening the denominator in proportion
+  /// to what it could have done. Equal capacities cancel exactly, leaving the
+  /// homogeneous measure unchanged. The sums are accumulated and divided in
+  /// 192-bit arithmetic: thousands of CPUs, full-resolution nanosecond
+  /// windows and full-range capacities cannot overflow or be clamped into a
+  /// false frequency decision. Every input is validated before the first
+  /// caller sample is replaced; failure leaves the complete window intact
+  /// for a later retry.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `samples.count
@@ -576,24 +581,22 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   ) -> UInt32? {
     guard unsafe samples.count == cpus.count, var cpuIndex = firstCPU(inCluster: cluster)
     else { return nil }
-    var numeratorHigh = UInt64(0), numeratorLow = UInt64(0)
-    var denominatorHigh = UInt64(0), denominatorLow = UInt64(0)
+    var numerator = Wide192()
+    var denominator = Wide192()
     while true {
       guard let current = unsafe cpus[cpuIndex].heart.pointee.utilizationSample(now: now)
       else { return nil }
       let earlier = unsafe samples[cpuIndex] ?? cpus[cpuIndex].heart.pointee.initialUtilizationSample()
+      let capacity = unsafe cpus[cpuIndex].capacity
       guard let window = current.windowSince(earlier), window.busyNS <= window.elapsedNS,
-        addUInt64ToFullWidth(
-          high: &numeratorHigh, low: &numeratorLow, value: window.busyNS),
-        addUInt64ToFullWidth(
-          high: &denominatorHigh, low: &denominatorLow, value: window.elapsedNS)
+        numerator.addProduct(value: window.busyNS, factor: capacity),
+        denominator.addProduct(value: window.elapsedNS, factor: capacity)
       else { return nil }
       guard let next = cpuAfterInCluster(cpuIndex) else { break }
       cpuIndex = next
     }
-    guard let ppb = utilizationPpbFullWidth(
-      numeratorHigh: numeratorHigh, numeratorLow: numeratorLow,
-      denominatorHigh: denominatorHigh, denominatorLow: denominatorLow),
+    guard let ppb = weightedUtilizationPpbWide192(
+      numerator: numerator, denominator: denominator),
       let first = firstCPU(inCluster: cluster)
     else { return nil }
     cpuIndex = first

@@ -34,9 +34,14 @@ without one is asked again every `pollMilliseconds`.
 voltage itself is given the lowest it has first and the next when the card
 stays mute. The answer to reset says which protocol the card speaks. A
 reader that sets itself to the card is asked what it chose
-(GetParameters); any other is set to the protocol in force after the
-reset (SetParameters), and a T=1 card is told how large a block the reader
-takes.
+(GetParameters). Any other is negotiated with first where the card is in
+negotiable mode (ISO/IEC 7816-3 section 9): it is offered T=1 when it
+offers it, at the fastest speed its TA1 names, when either improves on
+what the reset left in force. The card that takes the offer echoes it;
+one that answers nothing or answers wrong keeps what the reset left. It
+is then set to the protocol and speed in force (SetParameters), and a
+T=1 card is told how large a block the reader takes. A card in specific
+mode is never negotiated with, as the mode forbids it.
 
 `transmit` carries a command APDU at the level the reader works at:
 
@@ -70,8 +75,6 @@ with nothing to do cost an exchange nothing.
 
 - Readers that leave the card's single characters to the host (exchange
   level "character").
-- Negotiating protocol and speed with the card (PPS): the card is spoken
-  to in the protocol and at the speed in force after its reset.
 - PIN entry on the reader (Secure), Escape, Mechanical, the clock and data
   rate commands, and memory cards that speak no ISO/IEC 7816-3 protocol.
 - APDUs of the extended lengths over T=0 (the card's ENVELOPE command is

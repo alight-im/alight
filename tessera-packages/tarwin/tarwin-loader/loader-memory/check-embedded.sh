@@ -31,6 +31,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinSecurity tarwin-security/Sources/TarwinSecurity
     compile_module TarwinSecurityKernel tarwin-security/security-kernel/Sources/TarwinSecurityKernel
     compile_module TarwinLoader tarwin-loader/Sources/TarwinLoader
+    compile_module TarwinLoaderLinking tarwin-loader/linking/Sources/TarwinLoaderLinking
     compile_module TarwinLoaderKernel tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel
     compile_module TarwinMM tarwin-mm/Sources/TarwinMM
     compile_module TarwinLoaderMemory tarwin-loader/loader-memory/Sources/TarwinLoaderMemory

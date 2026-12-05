@@ -17,7 +17,7 @@ let errorCheck: [Target.PluginUsage] = [.plugin(name: "SwallowedErrorCheck", pac
 
 let package = Package(
   name: "AIOpenRouter",
-  platforms: [.macOS(.v13), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
+  platforms: [.macOS(.v26), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
   products: [.library(name: "AIOpenRouter", targets: ["AIOpenRouter"])],
   dependencies: [.package(path: "../ai-core"), .package(path: "../../model-board"), .package(path: "../openai"), .package(path: "../../swallowed-error-check")],
   targets: [

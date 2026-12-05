@@ -1,5 +1,9 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 import PackageDescription
+
+/// Release version. CI releases the package when it names the current
+/// release week (RELEASES.md).
+let version: String = "26.10.4"
 
 let languageSettings: [SwiftSetting] = [
   .enableUpcomingFeature("ExistentialAny"),
@@ -8,7 +12,7 @@ let languageSettings: [SwiftSetting] = [
 
 let package = Package(
   name: "AlightKeys",
-  platforms: [.macOS(.v15), .iOS(.v18), .tvOS(.v18), .watchOS(.v11)],
+  platforms: [.macOS(.v26), .iOS(.v18), .tvOS(.v18), .watchOS(.v11)],
   products: [
     .library(name: "AlightKeys", targets: ["AlightKeys"]),
     .library(name: "AlightKeysClient", targets: ["AlightKeysClient"]),

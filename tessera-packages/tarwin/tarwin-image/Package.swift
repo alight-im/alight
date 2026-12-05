@@ -34,7 +34,7 @@ let package = Package(
     .executableTarget(
       name: "tarwin-image-stage",
       dependencies: [
-        "TarwinImage",
+        "TarwinImage", "TarwinImageLink",
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),

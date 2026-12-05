@@ -25,7 +25,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.running, 1)
 
     var now = UInt64(1_000)
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         now += 1_000
         _ = heart.dispatch(now: now, yield: true)
@@ -53,7 +53,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.running, 1)
 
     var now = UInt64(1_000)
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         now += 100
         _ = heart.dispatch(now: now)
@@ -74,7 +74,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.running, 1)
 
     var now = UInt64(1)
-    measure {
+    measureOperations {
       for step in 0..<2_048 {
         let priority = step % 2 == 0 ? 15 : -16
         let slice: UInt64 = step % 2 == 0 ? 1_000_000 : 20_000_000
@@ -99,7 +99,7 @@ final class SchedulerPerformanceTests: XCTestCase {
 
     var now = UInt64(1)
     var observed = UInt64(0)
-    measure {
+    measureOperations {
       for _ in 0..<2_048 {
         observed = heart.utilizationSample(now: now)?.executionNS ?? 0
         now += 1
@@ -120,7 +120,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.running, 1)
 
     var observed: UInt64?
-    measure {
+    measureOperations {
       for _ in 0..<2_048 {
         observed = heart.nextSliceEnd(now: 1_000)
       }
@@ -143,7 +143,7 @@ final class SchedulerPerformanceTests: XCTestCase {
 
     var now = UInt64(1)
     var observedMask = UInt8(0)
-    measure {
+    measureOperations {
       for _ in 0..<2_048 {
         _ = heart.noteExtendedVectorFirstUse(.sme, thread: 1, now: now)
         observedMask = heart.extendedVectorSaveMask(of: 1) ?? 0
@@ -192,7 +192,7 @@ final class SchedulerPerformanceTests: XCTestCase {
       _ = heart.dispatch(now: now, yield: true)
     }
     let before = machine.saved
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         now += 1_000
         _ = heart.dispatch(now: now, yield: true)
@@ -208,7 +208,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
     let depth = SchedulerHeart<BenchmarkMachine>.maximumKernelFloatingPointDepth
     var observed = 0
-    measure {
+    measureOperations {
       for iteration in 0..<256 {
         for _ in 0..<depth {
           if !heart.enterKernelFloatingPoint() { observed = -1 }
@@ -241,7 +241,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
     XCTAssertEqual(heart.wake(1, now: 0), .unchanged(thread: 2))
     var now: UInt64 = 0
-    measure {
+    measureOperations {
       for _ in 0..<256 {
         now += 1_000_000_000_007
         XCTAssertEqual(heart.serviceTime(2, now: now), now)
@@ -266,7 +266,7 @@ final class SchedulerPerformanceTests: XCTestCase {
       operands.append((next() % denominator, denominator))
     }
     var observed: UInt64 = 0
-    measure {
+    measureOperations {
       for _ in 0..<512 {
         for (numerator, denominator) in operands {
           observed &+= fractionPpb(
@@ -289,7 +289,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.running, 1)
 
     var observed: BootstrapCPU.Migration?
-    measure {
+    measureOperations {
       for _ in 0..<2_048 {
         observed = heart.migrationSnapshot(7, now: 1_000)
       }
@@ -324,7 +324,7 @@ final class SchedulerPerformanceTests: XCTestCase {
         _ = selectOperatingPoint(
           pointBuffer, required: 3, job: 7, qos: SchedClass.interactive,
           demand: 80, haveEfficiency: true)
-        measure {
+        measureOperations {
           for _ in 0..<64 {
             observedWake = selectWakeCPU(
               cpuBuffer, required: 3, job: 7, qos: SchedClass.interactive,
@@ -366,7 +366,7 @@ final class SchedulerPerformanceTests: XCTestCase {
           coordinator.workIntervalPlacementDemand(
             thread: UInt64(memberCount), baseDemand: 0, interval: interval, now: 150),
           expected)
-        measure {
+        measureOperations {
           for _ in 0..<4_096 {
             observed = coordinator.workIntervalPlacementDemand(
               thread: UInt64(memberCount), baseDemand: 0, interval: interval, now: 150) ?? 0
@@ -425,7 +425,7 @@ final class SchedulerPerformanceTests: XCTestCase {
         XCTAssertEqual(
           coordinator.workIntervalFrequencyDemand(cluster: 1, interval: interval, now: 150),
           1_000_000_000)
-        measure {
+        measureOperations {
           for _ in 0..<128 {
             observed = coordinator.workIntervalFrequencyDemand(
               cluster: 1, interval: interval, now: 150) ?? 0
@@ -458,7 +458,7 @@ final class SchedulerPerformanceTests: XCTestCase {
 
     var now = UInt64(100)
     var allMutated = true
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         now += 1
         if !cpu.sleep(2, now: now) { allMutated = false }
@@ -482,7 +482,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertTrue(cpu.wake(64, now: 0))
 
     var observed = UInt64(0)
-    measure {
+    measureOperations {
       for _ in 0..<2_048 {
         observed = cpu.readyMigrationCandidate(now: 1_000) ?? 0
       }
@@ -507,7 +507,7 @@ final class SchedulerPerformanceTests: XCTestCase {
           waiterClass: edgeClass, ownerClass: SchedClass.background))
       }
       var observed = SchedClass.background
-      measure {
+      measureOperations {
         for _ in 0..<128 {
           observed = propagation.propagatedClass(
             for: UInt64(depth + 1), baseClass: SchedClass.background)
@@ -539,7 +539,7 @@ final class SchedulerPerformanceTests: XCTestCase {
 
       var visited = 0
       var observed = SchedClass.background
-      measure {
+      measureOperations {
         for _ in 0..<32 {
           visited = 0
           XCTAssertTrue(propagation.forEachPropagationUpdate(
@@ -567,7 +567,7 @@ final class SchedulerPerformanceTests: XCTestCase {
       XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
     }
     var observed = 0
-    measure {
+    measureOperations {
       for round in UInt64(0)..<128 {
         for id in UInt64(1)...64 {
           if cpu.residence(of: id) != .absent { observed += 1 }
@@ -593,7 +593,7 @@ final class SchedulerPerformanceTests: XCTestCase {
       let target = UInt64(4_096)
       let targetOwner = target + UInt64(edgeCount)
       var allMutated = true
-      measure {
+      measureOperations {
         for _ in 0..<256 {
           if !propagation.end(.mutex, waiter: target, owner: targetOwner)
             || propagation.begin(
@@ -619,7 +619,7 @@ final class SchedulerPerformanceTests: XCTestCase {
   func testDeviceTreeDynamicPowerBenchmarkAtPhysicalCPULimit() {
     var total = UInt64(0)
     var allConverted = true
-    measure {
+    measureOperations {
       total = 0
       allConverted = true
       for cpu in 0..<4_096 {
@@ -659,7 +659,7 @@ final class SchedulerPerformanceTests: XCTestCase {
     var models = [CPUCapacityModel](repeating: CPUCapacityModel(), count: capacities.count)
     var points = [FrequencyPoint](repeating: FrequencyPoint(hz: 0, capacity: 0, energy: 0), count: states.count)
     var built = false
-    measure {
+    measureOperations {
       for _ in 0..<4 {
         built = capacities.withUnsafeBufferPointer { input in
           models.withUnsafeMutableBufferPointer { modelOutput in
@@ -703,7 +703,7 @@ final class SchedulerPerformanceTests: XCTestCase {
           coordinator.measureClusterUtilizationPpb(cluster: 0, now: 1, samples: storage))
         var now = UInt64(2)
         var observed = UInt32(0)
-        measure {
+        measureOperations {
           for _ in 0..<64 {
             observed = coordinator.measureClusterUtilizationPpb(
               cluster: 0, now: now, samples: storage) ?? 0
@@ -738,7 +738,7 @@ final class SchedulerPerformanceTests: XCTestCase {
       fixture.withCoordinator { coordinator in
         environments.withUnsafeBufferPointer { environmentBuffer in
           var outcome = SchedulerBalanceOutcome.rejected(.noBalancingCandidate)
-          measure {
+          measureOperations {
             for _ in 0..<64 {
               outcome = coordinator.balanceCluster(
                 0, now: 100, environments: environmentBuffer, ledger: &ledger,
@@ -781,7 +781,7 @@ final class SchedulerPerformanceTests: XCTestCase {
           coordinator.measureClusterUtilizationPpb(cluster: 0, now: 1, samples: storage))
         var now = UInt64(2)
         var observed = UInt32(0)
-        measure {
+        measureOperations {
           for _ in 0..<256 {
             observed = coordinator.measureClusterUtilizationPpb(
               cluster: 0, now: now, samples: storage) ?? 0
@@ -812,7 +812,7 @@ final class SchedulerPerformanceTests: XCTestCase {
         1_000_000, into: 17, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
 
       var allMoved = true
-      measure {
+      measureOperations {
         for _ in 0..<1_024 {
           if !ledger.move(1_000_000, from: 17, to: 4_094)
             || !ledger.move(1_000_000, from: 4_094, to: 17)
@@ -863,7 +863,7 @@ final class SchedulerPerformanceTests: XCTestCase {
         let targetIndex = count / 2
         let target = UInt64(targetIndex) * 65_537 + 1
         var allMutated = true
-        measure {
+        measureOperations {
           for _ in 0..<256 {
             if !binding.unbind(thread: target)
               || !binding.bind(

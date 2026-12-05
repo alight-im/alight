@@ -152,4 +152,15 @@ cat "$here/KernelFloatingPointProbe/stack-depth.annotations" >>"$out/fp.annotati
 grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/kernel-floating-point-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
 
+# The AP-trampoline probe links the production secondary-CPU template, its
+# real/protected-mode entries excluded as foreign code, and the high-half
+# handoff into this probe's composition entry.
+sh "$here/APTrampolineProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/ap.annotations"
+cat "$here/APTrampolineProbe/stack-depth.annotations" >>"$out/ap.annotations"
+"$tool" "$out/ap-trampoline-probe.elf" --annotations "$out/ap.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/ap-trampoline-probe.elf" | grep -F 'tarwin_x64_ap_trampoline_start' >/dev/null
+llvm-nm "$out/ap-trampoline-probe.elf" | grep -F 'probe_secondary_entry' >/dev/null
+
 echo "x64 stack depth: exact fixture depth, 80% boundary and every refusal passed"
