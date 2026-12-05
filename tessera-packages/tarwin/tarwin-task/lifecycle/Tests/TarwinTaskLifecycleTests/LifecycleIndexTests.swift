@@ -97,6 +97,7 @@ final class LifecycleIndexTests: XCTestCase {
       registry.records[2].standingQueued = true
       registry.records[2].nextStanding = -1
       registry.standingHead = 2
+      registry.standingTail = 2
       XCTAssertTrue(registry.index.insert(2))
 
       registry.recycleLocked(2)
@@ -128,6 +129,7 @@ final class LifecycleIndexTests: XCTestCase {
       registry.records[2].footprintViolationGeneration = 7
       registry.records[2].nextFootprintViolation = -1
       registry.footprintViolationHead = 2
+      registry.footprintViolationTail = 2
 
       registry.recycleLocked(2)
       XCTAssertTrue(registry.records[2].footprintViolationQueued)
@@ -145,6 +147,7 @@ final class LifecycleIndexTests: XCTestCase {
       registry.records[2].footprintViolationGeneration = 7
       registry.records[2].nextFootprintViolation = -1
       registry.footprintViolationHead = 2
+      registry.footprintViolationTail = 2
       registry.records[2].state = LifecycleProcessRecord.live
       registry.records[2].generation = 8
       registry.records[2].process = 1
@@ -161,11 +164,58 @@ final class LifecycleIndexTests: XCTestCase {
       registry.records[2].footprintViolationQueued = true
       registry.records[2].footprintViolationGeneration = 8
       registry.footprintViolationHead = 2
+      registry.footprintViolationTail = 2
       let violation = registry.takeFootprintViolation()
       XCTAssertEqual(violation?.token.slot, 2)
       XCTAssertEqual(violation?.token.generation, 8)
       XCTAssertEqual(violation?.koid, 100)
       XCTAssertEqual(violation?.footprint, 600)
+    }
+  }
+
+  func testRearmedStandingWorkCannotPassAlreadyQueuedKicks() {
+    withRegistry(capacity: 4) { registry in
+      for (slot, koid) in [(1, UInt64(811)), (2, UInt64(812))] {
+        registry.records[slot].state = LifecycleProcessRecord.live
+        registry.records[slot].koid = koid
+        registry.records[slot].generation = UInt32(slot)
+        registry.records[slot].process = 1
+      }
+      registry.gate.lock()
+      registry.queueStandingLocked(slot: 1)
+      registry.queueStandingLocked(slot: 2)
+      registry.gate.unlock()
+
+      XCTAssertEqual(registry.takeStandingKick()?.token.slot, 1)
+
+      // A kick rearmed while the first process is being applied is newer level
+      // work. It belongs behind the second process that was already waiting,
+      // not at the head of the worker's bounded pass.
+      registry.gate.lock()
+      registry.queueStandingLocked(slot: 1)
+      registry.gate.unlock()
+      XCTAssertEqual(registry.takeStandingKick()?.token.slot, 2)
+      XCTAssertEqual(registry.takeStandingKick()?.token.slot, 1)
+      XCTAssertNil(registry.takeStandingKick())
+    }
+  }
+
+  func testRequeuedFootprintViolationCannotPassAlreadyQueuedWork() {
+    withRegistry(capacity: 4) { registry in
+      for (slot, generation) in [(1, UInt32(3)), (2, UInt32(5))] {
+        registry.records[slot].state = LifecycleProcessRecord.live
+        registry.records[slot].koid = UInt64(820 + slot)
+        registry.records[slot].generation = generation
+        registry.records[slot].process = 1
+      }
+      registry.queueFootprintViolation(slot: 1, generation: 3)
+      registry.queueFootprintViolation(slot: 2, generation: 5)
+
+      XCTAssertEqual(registry.takeFootprintViolation()?.token.slot, 1)
+      registry.queueFootprintViolation(slot: 1, generation: 3)
+      XCTAssertEqual(registry.takeFootprintViolation()?.token.slot, 2)
+      XCTAssertEqual(registry.takeFootprintViolation()?.token.slot, 1)
+      XCTAssertNil(registry.takeFootprintViolation())
     }
   }
 

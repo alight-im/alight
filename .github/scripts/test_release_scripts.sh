@@ -579,6 +579,7 @@ cat > "$reprobin/swift" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 
+original_args=$*
 show_path=0
 product=
 while [ "$#" -gt 0 ]; do
@@ -604,6 +605,9 @@ mkdir -p .build/release
 case "$product" in
     constant)
         printf 'reproducible fixture binary\n'
+        ;;
+    arguments)
+        printf 'args=%s\n' "$original_args"
         ;;
     home)
         printf 'home=%s\n' "$HOME"
@@ -631,13 +635,29 @@ case "$product" in
 esac > ".build/release/$product"
 EOF
 chmod +x "$reprobin/swift"
+# Platform selection in the script under test is a real observable behavior:
+# Linux artifacts must not carry the release container's private Swift
+# standard-library installation as a runtime dependency. A fake uname lets
+# the fixture exercise that Linux branch on every host the harness itself
+# runs on.
+cat > "$reprobin/uname" <<'EOF'
+#!/bin/bash
+if [ "${1:-}" = -s ] && [ -n "${FAKE_UNAME_LINUX:-}" ]; then
+    printf 'Linux\n'
+else
+    printf 'Darwin\n'
+fi
+EOF
+chmod +x "$reprobin/uname"
 
 run_repro() {
     mode=$1
     output=$2
     checkout=${3:-$repro}
+    fake_linux=${4:-}
     (cd "$checkout" && PATH="$reprobin:$PATH" \
-        UNCONTROLLED_CI_VALUE=runner-detail RELEASE_PATHS=some/pkg \
+        UNCONTROLLED_CI_VALUE=runner-detail FAKE_UNAME_LINUX="$fake_linux" \
+        RELEASE_PATHS=some/pkg \
         bash "$scripts/verify_reproducible_build.sh" \
         some/pkg "$mode" "$output")
 }
@@ -647,6 +667,11 @@ check "constant independent builds accepted" 0 \
 expect_in "accepted proof says reproducible" "is reproducible"
 check "verified binary copied to its output" 0 \
     test -f "$work/repro-constant"
+
+check "Linux-shaped reproducible build accepted" 0 \
+    run_repro arguments "$work/repro-arguments" "$repro" linux
+check "Linux release build statically links the Swift standard library" 0 \
+    grep -Fq -- '--static-swift-stdlib' "$work/repro-arguments"
 
 commit_time=$(git -C "$repro" show -s --format=%ct HEAD)
 check "timestamp-aware builds use the commit time" 0 \

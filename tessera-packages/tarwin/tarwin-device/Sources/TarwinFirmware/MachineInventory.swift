@@ -568,6 +568,18 @@ public enum MachineEnumerationError: Error, Equatable, Sendable {
   case groupCollision
 }
 
+/// The exact translation-unit identity firmware gives one covered PCI
+/// requester. The unit identifier is table-relative for ACPI evidence and
+/// the controller's device-tree node for device-tree evidence; it is scoped
+/// to its evidence kind and machine, never a cross-boot identity. The stream
+/// or device-table index is what the unit programs for the requester's DMA.
+public enum MachineIommuTranslation: Equatable, Sendable {
+  case deviceTreeStream(controllerNode: UInt64, streamId: UInt32)
+  case iortStream(unit: UInt64, streamId: UInt32)
+  case vtdRequester(unit: UInt64, requester: UInt16)
+  case ivrsDeviceIndex(unit: UInt64, deviceIndex: UInt16)
+}
+
 public struct MachineInventory: Equatable {
   /// Parents before children: what `HardwareRegistry.stage` takes.
   public let devices: [HardwareDevice]
@@ -580,6 +592,17 @@ public struct MachineInventory: Equatable {
   /// object accompanying a PCI function is carried under that function's PCI
   /// location because the object itself is not a separate hardware node.
   public let matchEvidence: [DeviceLocation: FirmwareMatchEvidence]
+  /// The translation-unit programming identity of every covered PCI
+  /// function, by the function's location. Aliased functions of one
+  /// inseparable group normally carry the same stream or device-table index;
+  /// uncovered and malformed functions have no entry.
+  public let iommuTranslations: [DeviceLocation: MachineIommuTranslation]
+  /// Every valid MMIO range enumeration knows the kernel owns: the caller's
+  /// reserved ranges, kernel-owned firmware devices and the register windows
+  /// of validated translation units carried by the PCI hosts. The memory-map
+  /// owner uses this as reservation evidence; enumeration has already used
+  /// it to withhold overlapping driver apertures.
+  public let kernelRanges: [DeviceRange]
   public let withheld: [MachineWithheld]
 }
 
@@ -611,11 +634,13 @@ private struct Draft {
   var wakeCapable: Bool
 }
 
-/// Compose the machine's inventory. `reserved` lists the register ranges the
-/// kernel keeps for itself (ECAM windows, interrupt controllers, IOMMU
-/// units, timers); `routing` gives, by the firmware device that owns a bus (a
-/// host bridge, or the object accompanying a PCI-to-PCI bridge), where that
-/// bus's interrupt pins are wired.
+/// Compose the machine's inventory. `reserved` lists additional register
+/// ranges the kernel keeps for itself (ECAM windows, interrupt controllers
+/// and timers); translation-unit windows of the hosts' validated firmware
+/// evidence are added by enumeration itself, so a caller cannot forget the
+/// units it is about to program. `routing` gives, by the firmware device
+/// that owns a bus (a host bridge, or the object accompanying a PCI-to-PCI
+/// bridge), where that bus's interrupt pins are wired.
 ///
 /// `stableIdentity` turns a device's canonical bus path into its stable
 /// identifier (DeviceKit.md section 5.1); the derivation and the device salt
@@ -624,7 +649,8 @@ private struct Draft {
 /// path starts with `\`, a device-tree path with `/`). A PCI function's is
 /// `pciBusPath`.
 ///
-/// The cost is linear in the devices, plus one sort of their apertures.
+/// The cost is linear in the devices, plus one sort of their apertures and
+/// one of the kernel-owned ranges.
 public func enumerateMachine<A: PciEnumerationAccess>(
   firmware: [MachineFirmwareDevice], hosts: [MachinePciHost],
   routing: [UInt64: MachinePciRouting] = [:], reserved: [DeviceRange] = [],
@@ -667,6 +693,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var functionGroup: [Int] = []
   var functionIommuCovered: [Bool] = []
   var functionAt: [UInt64: Int] = [:]
+  var iommuTranslations: [DeviceLocation: MachineIommuTranslation] = [:]
   func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
     -> UInt64
   {
@@ -714,6 +741,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       for (index, item) in evidence.enumerated() {
         switch nexus.translation(for: UInt32(item.requester)) {
         case .stream(_, let controllerNode, let streamId):
+          iommuTranslations[.pci(segment: host.segment, requester: item.requester)] =
+            .deviceTreeStream(controllerNode: controllerNode, streamId: streamId)
           let key = MachinePciStreamKey(controllerNode: controllerNode, streamId: streamId)
           if let first = firstStreamRequester[key] {
             aliasPairs.append((evidence[first].requester, item.requester))
@@ -729,6 +758,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       for (index, item) in evidence.enumerated() {
         switch table.translation(segment: host.segment, requester: UInt32(item.requester)) {
         case .stream(let unit, let streamId):
+          iommuTranslations[.pci(segment: host.segment, requester: item.requester)] =
+            .iortStream(unit: unit, streamId: streamId)
           let key = MachinePciStreamKey(controllerNode: unit, streamId: streamId)
           if let first = firstStreamRequester[key] {
             aliasPairs.append((evidence[first].requester, item.requester))
@@ -742,8 +773,9 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     } else if case .vtd(let table) = host.iommu {
       for (index, item) in evidence.enumerated() {
         switch table.translation(segment: host.segment, requester: item.requester) {
-        case .covered:
-          break
+        case .covered(let unit):
+          iommuTranslations[.pci(segment: host.segment, requester: item.requester)] =
+            .vtdRequester(unit: unit, requester: item.requester)
         case .untranslated, .malformed:
           directCoverage[index] = false
         }
@@ -753,6 +785,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       for (index, item) in evidence.enumerated() {
         switch table.translation(segment: host.segment, requester: item.requester) {
         case .translated(let unit, let deviceIndex):
+          iommuTranslations[.pci(segment: host.segment, requester: item.requester)] =
+            .ivrsDeviceIndex(unit: unit, deviceIndex: deviceIndex)
           let key = MachinePciStreamKey(controllerNode: unit, streamId: UInt32(deviceIndex))
           if let first = firstStreamRequester[key] {
             aliasPairs.append((evidence[first].requester, item.requester))
@@ -839,6 +873,18 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   // In device order within each reason, so the same machine reports the same list.
   var withheld: [MachineWithheld] = []
   var kernelRanges = reserved
+  for host in hosts {
+    switch host.iommu {
+    case .iort(let table):
+      for unit in table.units { kernelRanges.append(unit.registers) }
+    case .vtd(let table):
+      for unit in table.units { kernelRanges.append(unit.registers) }
+    case .ivrs(let table):
+      for unit in table.units { kernelRanges.append(unit.registers) }
+    case .unspecified, .none, .map:
+      break
+    }
+  }
   var firmwareGroups: Set<UInt64> = []
   var stables: Set<StableDeviceID> = []
   for index in firmwareOrder where !absent[index] && companionOf[index] == nil {
@@ -966,6 +1012,20 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   }
   guard drafts.count <= limit else { throw .tooManyDevices }
 
+  // Publish one canonical kernel-owned range list. Exact duplicates arise
+  // legitimately when several hosts carry the same table or when legacy and
+  // extended descriptions name one AMD unit; they are one reservation, not
+  // independent evidence. Invalid caller evidence was never a claim and is
+  // not published as one.
+  kernelRanges.sort {
+    $0.base != $1.base ? $0.base < $1.base : $0.length < $1.length
+  }
+  var uniqueKernelRanges: [DeviceRange] = []
+  for range in kernelRanges where range.valid() && range != uniqueKernelRanges.last {
+    uniqueKernelRanges.append(range)
+  }
+  kernelRanges = uniqueKernelRanges
+
   // An aperture more than one owner claims goes to none of them.
   var claims: [(base: UInt64, last: UInt64, draft: Int, aperture: Int)] = []
   for range in kernelRanges where range.valid() {
@@ -1057,5 +1117,6 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   }
   return MachineInventory(
     devices: devices, interrupts: interrupts, companions: companions,
-    matchEvidence: matchEvidence, withheld: withheld)
+    matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
+    kernelRanges: kernelRanges, withheld: withheld)
 }

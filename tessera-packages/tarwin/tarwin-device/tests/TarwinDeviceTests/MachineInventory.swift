@@ -475,6 +475,12 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNotEqual(first.group, distinct.group)
     XCTAssertNotNil(distinct.group)
     XCTAssertNil(uncovered.group)
+    guard case .map(let nexus) = host.iommu else { return XCTFail("host lost its iommu-map") }
+    let controller = try XCTUnwrap(nexus.rows.first?.controllerNode)
+    XCTAssertEqual(
+      inventory.iommuTranslations[pci(0, 0)],
+      .deviceTreeStream(controllerNode: controller, streamId: 0x8000))
+    XCTAssertNil(inventory.iommuTranslations[pci(0, 4)])
   }
 
   /// A stream number is scoped to its translation unit: identical numbers
@@ -538,6 +544,36 @@ final class MachineInventoryTests: XCTestCase {
     let (table, _) = iortAssemble(make)
     return MachinePciHost(
       segment: 0, firstBus: 0, lastBus: 255, iommu: .iort(FirmwareIortSet(table: table)))
+  }
+
+  /// Enumeration preserves the exact stream programming identity and treats
+  /// the translating unit's register window as kernel-owned MMIO, so a BAR
+  /// claiming it is withheld rather than granted beside the unit.
+  func testIortTranslationAndUnitWindowEnterInventory() throws {
+    var unit = UInt64(0)
+    let host = iortHost { starts in
+      unit = UInt64(starts[1])
+      return [
+        iortRootComplex(
+          segment: 0,
+          mappings: [iortMapping(0, 0x1_0000, 0, starts[1])]),
+        iortSmmuv3(),
+      ]
+    }
+    var sim = SimMachine()
+    sim.add(
+      endpoint().bar64(0, base: 0x0000_0002_b400_0000, size: 0x1000), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let location = pci(0, 0)
+    XCTAssertEqual(
+      inventory.iommuTranslations[location], .iortStream(unit: unit, streamId: 0))
+    XCTAssertTrue(
+      inventory.kernelRanges.contains(DeviceRange(base: 0x0000_0002_b400_0000, length: 0x2_0000)))
+    let device = try XCTUnwrap(inventory.device(location))
+    XCTAssertTrue(Array(device.mmio).isEmpty)
+    XCTAssertEqual(
+      inventory.withheld.filter { $0.reason == .overlap }.map(\.location), [location])
   }
 
   /// The ACPI form of the device-tree stream rules: two requesters firmware
@@ -674,6 +710,26 @@ final class MachineInventoryTests: XCTestCase {
       iommu: .vtd(FirmwareVtdSet(table: dmarTable(scopes: scopes, all: all, segment: 0))))
   }
 
+  /// Legacy VT-d translation preserves the requester as the unit programming
+  /// identity, while the unit's register page is kernel-owned evidence and
+  /// cannot become a driver aperture.
+  func testVtdTranslationAndUnitWindowEnterInventory() throws {
+    let host = vtdHost(scopes: [], all: true)
+    var sim = SimMachine()
+    sim.add(endpoint().bar32(0, base: 0xfed9_0000, size: 0x1000), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let location = pci(0, 0)
+    XCTAssertEqual(
+      inventory.iommuTranslations[location], .vtdRequester(unit: 48, requester: 0))
+    XCTAssertTrue(
+      inventory.kernelRanges.contains(DeviceRange(base: 0xfed9_0000, length: 0x1000)))
+    let device = try XCTUnwrap(inventory.device(location))
+    XCTAssertTrue(Array(device.mmio).isEmpty)
+    XCTAssertEqual(
+      inventory.withheld.filter { $0.reason == .overlap }.map(\.location), [location])
+  }
+
   /// INCLUDE_PCI_ALL covers ordinary endpoints without merging their
   /// requester identities: unlike device-tree or IORT streams, legacy VT-d
   /// translation names the requester itself and creates no firmware alias.
@@ -744,6 +800,25 @@ final class MachineInventoryTests: XCTestCase {
     MachinePciHost(
       segment: 0, firstBus: 0, lastBus: 255,
       iommu: .ivrs(FirmwareIvrsSet(table: ivrsTable([ivrsBlock(entries)]))))
+  }
+
+  /// AMD IVRS translation preserves the device-table index to program and
+  /// keeps the unit's 16 KiB register window out of driver apertures.
+  func testIvrsTranslationAndUnitWindowEnterInventory() throws {
+    let host = ivrsHost(ivrsSelect(0))
+    var sim = SimMachine()
+    sim.add(endpoint().bar32(0, base: 0xfeb8_0000, size: 0x1000), bus: 0, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    let location = pci(0, 0)
+    XCTAssertEqual(
+      inventory.iommuTranslations[location], .ivrsDeviceIndex(unit: 48, deviceIndex: 0))
+    XCTAssertTrue(
+      inventory.kernelRanges.contains(DeviceRange(base: 0xfeb8_0000, length: 0x4000)))
+    let device = try XCTUnwrap(inventory.device(location))
+    XCTAssertTrue(Array(device.mmio).isEmpty)
+    XCTAssertEqual(
+      inventory.withheld.filter { $0.reason == .overlap }.map(\.location), [location])
   }
 
   /// AMD IOMMU aliases are device-table identities: requesters firmware

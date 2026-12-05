@@ -17,6 +17,11 @@ let package = Package(
       name: "TRFSHosted",
       dependencies: [
         .product(name: "TRFS", package: "trfs"),
+        .product(name: "TarwinReadOnlyFS", package: "trfs"),
+        .product(name: "TarwinFAT", package: "trfs"),
+        .product(name: "TarwinExFAT", package: "trfs"),
+        .product(name: "TarwinFsWire", package: "trfs"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinBlockHosted", package: "tarwin-block-hosted"),
       ]),
     .target(

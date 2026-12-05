@@ -22,6 +22,7 @@ public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
   public static let translationControl2 = Self(rawValue: 1 << 12)
   public static let stage1PermissionIndirection = Self(rawValue: 1 << 13)
   public static let tlbiRange = Self(rawValue: 1 << 14)
+  public static let stage1PermissionOverlay = Self(rawValue: 1 << 15)
 
   /// FEAT_LPA2 usable by both Tarwin's stage-one tables and the hypervisor's
   /// stage-two tables. Section 5.1 makes the feature useful only as a pair.
@@ -137,9 +138,13 @@ public struct ArmProcessorFeatures {
     if field(2, 24) == 2 { optional.insert(.sme2) }
     // FEAT_TCR2 makes TCR2_EL2 architected; FEAT_S1PIE makes its PIE
     // control meaningful. Both machine-wide facts are required before a
-    /// guarded permission-indirection layout can be published.
+    // guarded permission-indirection layout can be published. FEAT_S1POE
+    // independently makes POR_EL2 and the leaf permission-overlay indices
+    // architected. Each MMFR3 field has encoding one for implementation;
+    // reserved encodings are not evidence the mechanism exists.
     if optionalField(15, 0) == 1 { optional.insert(.translationControl2) }
     if optionalField(15, 8) == 1 { optional.insert(.stage1PermissionIndirection) }
+    if optionalField(15, 16) == 1 { optional.insert(.stage1PermissionOverlay) }
     // ID_AA64ISAR0.TLB encoding 2 is FEAT_TLBIRANGE. Encoding 1 is only
     // FEAT_TLBIOS and does not make the range instructions architected.
     if field(3, 56) == 2 { optional.insert(.tlbiRange) }
