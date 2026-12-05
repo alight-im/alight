@@ -33,11 +33,13 @@ final class VirtTranslationRevocationBatchTests: XCTestCase {
     _ director: borrowing VirtFaultDirector,
     consumer: VirtConsumer? = nil,
     virtualAddress: UInt64,
-    write: Bool
+    write: Bool,
+    kind: VirtBackingKind = .copyOnWrite,
+    lease: VirtPagerLease? = nil
   ) -> VirtShareHandle {
     let admitted = consumer ?? VirtConsumer.cpu(addressSpace: 9)
     guard let handoff = director.handoffs.openForPublication(
-      backingID, kind: .copyOnWrite, lease: nil),
+      backingID, kind: kind, lease: lease),
       director.handoffs.publish(handoff, write: write),
       let share = director.shares.insert(
         backingID, consumer: admitted, virtualAddress: virtualAddress,
@@ -210,4 +212,52 @@ final class VirtTranslationRevocationBatchTests: XCTestCase {
       XCTAssertEqual(director.shares.activeCount(), 1)
     }
   }
+
+  func testScopedFaultCompletionProofDoesNotWalkRemainingSharingFanout() {
+    withDirector(shareCapacity: 40) { director in
+      let downgradedLease = VirtPagerLease(token: 91, physical: 9100)
+      let writableBeforeDowngrade = VirtPagerLease(token: 91, physical: 9100, write: true)
+      _ = admit(
+        director, virtualAddress: 0x2000, write: true, kind: .fileShared,
+        lease: writableBeforeDowngrade)
+      for index in 0..<32 {
+        _ = admit(
+          director, consumer: VirtConsumer.cpu(addressSpace: UInt64(20 + index)),
+          virtualAddress: UInt64(0x3000 + index * 0x1000), write: false,
+          kind: .fileShared, lease: writableBeforeDowngrade)
+      }
+      let request = VirtFaultRequest(
+        consumer: VirtConsumer.cpu(addressSpace: 30), address: 0x1000, access: .write,
+        origin: .user, cause: .translation, userBits: 47, pageSize: 4096,
+        architecture: .x64)
+      let lookup = VirtMappingLookup.mapping(
+        VirtMappingSnapshot(
+          base: 0x1000, size: 4096, readable: true, writable: true, executable: false,
+          backing: VirtBackingSnapshot(
+            identity: backingID, kind: .fileShared, exclusive: false,
+            lease: downgradedLease), mappingEpoch: 1))
+
+      let started = director.begin(request, lookup: lookup)
+      guard case .transaction(let transaction, .revokeTranslations(backingID, .writableConsumers)) = started
+      else { return XCTFail("shared-file write fault must begin with scoped revocation") }
+
+      let report = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, invalidate: { _ in true })
+      XCTAssertEqual(report.targetCount, 1)
+      XCTAssertEqual(report.completed, 1)
+      // The writer was inserted first and every read-only consumer after it,
+      // so scoped collection had to pass the whole exact backing chain before
+      // reaching it. Completion must not repeat that fan-out walk.
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 33)
+
+      guard case .restoreBacking(.pagerWriteUpgrade, backingID) = director.finishRevocation(
+        transaction, complete: true)
+      else { return XCTFail("scoped revocation drain must admit backing restore") }
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 33)
+      XCTAssertEqual(director.shares.activeCount(), 32)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 32)
+    }
+  }
+
 }

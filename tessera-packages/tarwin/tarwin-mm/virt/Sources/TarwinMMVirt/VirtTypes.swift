@@ -232,6 +232,25 @@ public func virtBackingMutationRevocationScope(
   }
 }
 
+/// Exact scoped consumer count of one handoff snapshot. The ledger maintains
+/// these counts in the same serialized operations that publish and revoke the
+/// reverse-index relation, so they are memory-owner evidence rather than a
+/// count trusted back from a translation owner. Write and execute consumers
+/// are disjoint under Tarwin's W^X rule, which makes their sum exact for the
+/// read-only protection scope.
+func virtRevocationConsumerCount(
+  _ snapshot: VirtHandoffSnapshot, scope: VirtRevocationScope
+) -> Int {
+  switch scope {
+  case .none: return 0
+  case .allConsumers: return snapshot.consumers
+  case .writableConsumers: return snapshot.writeConsumers
+  case .executeConsumers: return snapshot.executeConsumers
+  case .writableOrExecuteConsumers:
+    return snapshot.writeConsumers + snapshot.executeConsumers
+  }
+}
+
 /// The states of the backing-storage handoff ledger. `open` backing may gain
 /// translation consumers. Once a mutation asks for ownership no new consumer
 /// is admitted; when the consumers already published are all revoked the

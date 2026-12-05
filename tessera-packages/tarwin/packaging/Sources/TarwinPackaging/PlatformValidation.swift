@@ -300,8 +300,64 @@ func authenticateRecoveryBootSet(
           guard case .authenticated(let bootSet) = authentication,
             bootSet.configuration.slot == 2,
             bootSet.configuration.securityVersion >= options.securityFloor,
+            let bootSetSigner = signer,
+            let kernelBytes = bootSet.kernelBytes(in: archive),
             let kernel = kernelImageDigest(ofBootSet: archive)
           else { throw TrainRecoveryMediaError.invalidRecoveryBootSet("authentication") }
+
+          // Archive authentication proves the kernel member's bytes, but it
+          // does not prove the kernel image's own note-2 signature. tarboot
+          // makes that second check before installing the image; packaging
+          // must make the same check or it would stage media tarboot refuses.
+          guard kernelBytes.count >= 64 else {
+            throw TrainRecoveryMediaError.invalidRecoveryBootSet("kernel image")
+          }
+          let machine = UInt16(kernelBytes[18]) | UInt16(kernelBytes[19]) << 8
+          guard
+            let image = inspectELF(
+              kernelBytes, target: machine, addressLimit: UInt64.max, finalized: false,
+              requiresEntry: true, requiresLoaderRecords: true),
+            let kernelSizes = bootKernelAuthenticationBufferSizes(
+              kernel: kernelBytes, notes: image.notes),
+            let kernelTranscriptBytes = bootKernelSigningTranscriptBytes(
+              kernel: kernelBytes, notes: image.notes),
+            kernelTranscriptBytes <= configurationScratch.count,
+            let kernelEdCertificate = take(kernelSizes.ed25519LeafCertificateBytes),
+            let kernelMlCertificate = take(kernelSizes.mldsa65LeafCertificateBytes),
+            let kernelRootCertificate = take(kernelSizes.rootCertificateBytes),
+            let kernelEdSubject = take(kernelSizes.ed25519LeafSubjectBytes),
+            let kernelMlSubject = take(kernelSizes.mldsa65LeafSubjectBytes),
+            let kernelChainWorkA = take(kernelSizes.chainWorkBytes),
+            let kernelChainWorkB = take(kernelSizes.chainWorkBytes)
+          else { throw TrainRecoveryMediaError.invalidRecoveryBootSet("kernel image") }
+          let kernelWorkspace = BootSignatureAuthenticationWorkspace(
+            ed25519LeafCertificate: kernelEdCertificate,
+            mldsa65LeafCertificate: kernelMlCertificate,
+            rootCertificate: kernelRootCertificate,
+            ed25519LeafSubject: kernelEdSubject,
+            mldsa65LeafSubject: kernelMlSubject,
+            chainWorkA: kernelChainWorkA, chainWorkB: kernelChainWorkB,
+            mldsaWork: UnsafeMutableBufferPointer(
+              start: mldsaBase.assumingMemoryBound(to: Int32.self), count: 2048))
+          var kernelScratch = BootBlake3Scratch()
+          guard
+            let kernelSigner = authenticateBootKernelImage(
+              kernel: kernelBytes, notes: image.notes, revocations: revocationList,
+              at: options.now, transcriptScratch: configurationScratch,
+              digestScratch: &kernelScratch, workspace: kernelWorkspace,
+              trustStore: { roots.signerClass(ofRoot: $0) })
+          else { throw TrainRecoveryMediaError.invalidRecoveryBootSet("kernel image") }
+          let signerMatches: Bool
+          switch (bootSetSigner, kernelSigner) {
+          case (.tesseraRelease, .tesseraRelease), (.userPlatform, .userPlatform):
+            signerMatches = true
+          default:
+            signerMatches = false
+          }
+          guard signerMatches else {
+            throw TrainRecoveryMediaError.invalidRecoveryBootSet("kernel signer")
+          }
+
           var root = bootSet.inventory.systemImageRootHash
           let systemRoot = withUnsafeBytes(of: &root) { Digest256($0, at: 0) }
           return RecoveryBootSetReport(

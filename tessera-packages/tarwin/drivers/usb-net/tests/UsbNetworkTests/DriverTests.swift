@@ -396,6 +396,55 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testRemoteWakePutsTheInterfaceBackOnTheBus() throws {
+    var options = SimulatedNetworkAdapter.Options()
+    options.remoteWake = true
+    let rig = try readyRig(options)
+    XCTAssertTrue(try rig.run { rig.session.outstanding > 0 })
+    _ = rig.driver.suspend()
+    XCTAssertTrue(try rig.run { rig.session.outstanding == 0 })
+    // Every cancellation the suspend caused is accounted for.
+    XCTAssertTrue(try rig.run(turns: 20) { rig.session.outstanding == 0 })
+    XCTAssertTrue(try rig.controller.suspend(slot: rig.info.slot, remoteWakeup: true).get())
+    XCTAssertTrue(rig.adapter.suspended && rig.adapter.remoteWakeArmed)
+
+    // Frames the stack sends meanwhile wait. A frame arriving from the
+    // network wakes the adapter: its own resume, not a later host resume,
+    // puts the endpoints back and carries both directions.
+    let outgoing = frame(240, seed: 17)
+    let incoming = frame(360, seed: 18)
+    _ = try rig.send(outgoing)
+    _ = try rig.post()
+    for _ in 0..<20 { try rig.turn() }
+    XCTAssertEqual(rig.adapter.sent, [])
+    rig.adapter.receive(incoming)
+    XCTAssertTrue(
+      try rig.run {
+        rig.events.contains(.wokeUp) && rig.driver.state == .running
+          && rig.adapter.sent == [outgoing]
+      })
+    XCTAssertFalse(rig.adapter.remoteWakeArmed)
+    XCTAssertEqual(try take(rig, 1, buffers: 0), [incoming])
+    XCTAssertEqual(rig.driver.statistics.transmitErrors, 0)
+    rig.assertClean()
+  }
+
+  func testAnUnarmedAdapterDoesNotWakeTheBus() throws {
+    var options = SimulatedNetworkAdapter.Options()
+    options.remoteWake = true
+    let rig = try readyRig(options)
+    XCTAssertTrue(try rig.run { rig.session.outstanding > 0 })
+    _ = rig.driver.suspend()
+    XCTAssertTrue(try rig.run { rig.session.outstanding == 0 })
+    // Suspended without arming, network noise stays the device's own.
+    XCTAssertFalse(try rig.controller.suspend(slot: rig.info.slot, remoteWakeup: false).get())
+    XCTAssertTrue(rig.adapter.suspended && !rig.adapter.remoteWakeArmed)
+    rig.adapter.receive(frame(240, seed: 19))
+    for _ in 0..<20 { try rig.turn() }
+    XCTAssertFalse(rig.events.contains(.wokeUp))
+    XCTAssertEqual(rig.driver.state, .suspended)
+  }
+
   // MARK: Errors
 
   func testHaltedEndpointsAreRecovered() throws {

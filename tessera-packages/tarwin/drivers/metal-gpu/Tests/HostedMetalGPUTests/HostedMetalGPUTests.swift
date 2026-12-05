@@ -324,6 +324,44 @@ final class HostedMetalGPUTests: XCTestCase {
   }
 
   @MainActor
+  func testLatchedCompositionBlocksRetirementUntilGenerationInvalidation() async throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = Accounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
+    let sink = KernelFence()
+    defer { sink.close() }
+    let (grant, _) = try XCTUnwrap(gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 9, surface: 5, width: 8, height: 8, fence: sink))
+    func mode(_ generation: UInt64) throws -> HostedOutputMode {
+      try XCTUnwrap(
+        HostedOutputMode(output: 1, generation: generation, width: 16, height: 16, scale: 1, refreshHz: 60))
+    }
+    XCTAssertTrue(gpu.configure(try mode(1), compositor: 7))
+    var lane = MetalPresentationLane(grant)
+    let command = try XCTUnwrap(lane.present(
+      by: 3, epoch: 9, now: 1, deadline: 5, operation: .clear(0xff20_40a0),
+      canRead: { _ in false },
+      submit: { gpu.submit($0, client: 3, context: 4, surface: 5, now: 1, deadline: 5) }))
+    let render = try await poll { gpu.pollRenders().first }
+    XCTAssertEqual(render.phase, .rendered)
+    XCTAssertTrue(lane.complete(render.bytes))
+    XCTAssertTrue(gpu.compose(
+      output: 1, generation: 1, compositor: 7,
+      placements: [HostedPlacement(client: 3, command: command, x: 0, y: 0)]))
+    let copy = try await poll { gpu.collect(output: 1) }
+    XCTAssertTrue(lane.complete(try XCTUnwrap(copy.receipts.first).bytes))
+    let frame = try XCTUnwrap(copy.frame)
+    XCTAssertTrue(gpu.finishPresentation(.presented(frame.id, time: 1)))
+    XCTAssertEqual(gpu.hit(output: 1, generation: 1, x: 0, y: 0)?.surface, 5)
+
+    XCTAssertFalse(gpu.retireSurface(client: 3, context: 4, surface: 5, epoch: 9))
+    XCTAssertGreaterThan(accounting.charged, 0)
+    XCTAssertTrue(gpu.configure(try mode(2), compositor: 7))
+    XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: 5, epoch: 9))
+    XCTAssertEqual(accounting.charged, 0)
+  }
+
+  @MainActor
   func testOutputBackingRecyclesOnlyAfterReplacementLatch() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()

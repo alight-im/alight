@@ -26,11 +26,13 @@ private class Memory: NVMeAccess {
 }
 private final class IdentifyDisk: Memory {
   let oncs: UInt32, nvmStatus: UInt32, readOnly: Bool, wzsl: UInt32, diskBlocks: UInt64
-  let blockShift: UInt32
+  let blockShift: UInt32, namespaceFeatures: UInt32, nawupf: UInt32, nabspf: UInt32, nabo: UInt32
+  let controllerAWUPF: UInt32
   var nvmQueries = 0
   init(
     oncs: UInt32, nvmStatus: UInt32, readOnly: Bool, wzsl: UInt32 = 0,
-    diskBlocks: UInt64 = 4096, blockShift: UInt32 = 9
+    diskBlocks: UInt64 = 4096, blockShift: UInt32 = 9, namespaceFeatures: UInt32 = 0,
+    nawupf: UInt32 = 0, nabspf: UInt32 = 0, nabo: UInt32 = 0, controllerAWUPF: UInt32 = 0
   ) {
     self.oncs = oncs
     self.nvmStatus = nvmStatus
@@ -38,6 +40,11 @@ private final class IdentifyDisk: Memory {
     self.wzsl = wzsl
     self.diskBlocks = diskBlocks
     self.blockShift = blockShift
+    self.namespaceFeatures = namespaceFeatures
+    self.nawupf = nawupf
+    self.nabspf = nabspf
+    self.nabo = nabo
+    self.controllerAWUPF = controllerAWUPF
     super.init()
     registers = [0: 7, 4: 32, 8: 0x10400]
   }
@@ -56,6 +63,7 @@ private final class IdentifyDisk: Memory {
         store(0x5200, 0x4466)
         store(0x5204, 1)
         store(0x5208, oncs)
+        store(0x5210, controllerAWUPF)
       case 6:
         nvmQueries += 1
         status = nvmStatus
@@ -68,6 +76,10 @@ private final class IdentifyDisk: Memory {
         store(0x5004, UInt32(diskBlocks >> 32))
         store(0x5008, UInt32(truncatingIfNeeded: diskBlocks))
         store(0x500c, UInt32(diskBlocks >> 32))
+        store(0x5018, namespaceFeatures)
+        store(0x5024, nawupf)
+        store(0x5028, (nabo & 0xffff) << 16)
+        store(0x502c, nabspf)
         store(0x5080, blockShift << 16)
         store(0x5060, readOnly ? 1 << 24 : 0)
       default: XCTFail()
@@ -170,6 +182,63 @@ final class QueueTests: XCTestCase {
       XCTAssertEqual(m.load(0x3028), 0)
       XCTAssertEqual(m.load(0x302c), 0)
       XCTAssertEqual(m.load(0x3030), UInt32(accepted - 1))
+    }
+  }
+
+  func testAtomicWriteUnitDiscoveryAndSubmission() throws {
+    for (features, nawupf, controllerAWUPF, nabspf, nabo, diskBlocks, expected): (
+      UInt32, UInt32, UInt32, UInt32, UInt32, UInt64, UInt32
+    ) in [
+      (0, 7, 0, 0, 0, 4096, 1),
+      (0, 0, 7, 0, 0, 4096, 8),
+      (2, 0, 7, 0, 0, 4096, 8),
+      (2, 7, 1, 0, 0, 4096, 8),
+      (2, 7, 0, 15, 0, 4096, 8),
+      (2, 7, 0, 11, 0, 4096, 6),
+      (2, 7, 0, 3, 0, 4096, 1),
+      (2, 7, 0, 15, 1, 4096, 1),
+      (2, 7, 3, 15, 1, 4096, 4),
+      (2, 7, 0, 0, 0, 4, 4),
+      (2, 3, 7, 0, 0, 4096, 8),
+    ] {
+      let m = IdentifyDisk(
+        oncs: 0, nvmStatus: 0, readOnly: false, diskBlocks: diskBlocks,
+        namespaceFeatures: features, nawupf: nawupf, nabspf: nabspf, nabo: nabo,
+        controllerAWUPF: controllerAWUPF)
+      let pages = NVMePages(
+        adminSubmission: 0x1000, adminCompletion: 0x2000, submission: 0x3000,
+        completion: 0x4000, identify: 0x5000)!
+      var driver = try NVMeController.start(m, pages: pages, depth: 8, epoch: 1) { $0.first }
+      XCTAssertEqual(driver.limits.atomicUnit, expected)
+      let unit = UInt64(expected)
+      var vectorRead = false
+      func atomic(_ lba: UInt64, _ blocks: UInt64) throws {
+        let r = BlockRequest(
+          id: 1, epoch: 1, lba: lba, blocks: blocks, queue: 0, op: .atomic, qos: .standard,
+          payload: .init(list: 0x20000, vectors: 1))!
+        try driver.submit(
+          r.record(),
+          allows: { _, _, _ in true },
+          readVector: { _ in
+            vectorRead = true
+            return BlockDmaVector(address: 0x30000, bytes: UInt32(blocks * 512))
+          })
+      }
+      let wrongSize = unit == 1 ? UInt64(2) : unit - 1
+      let before = m.events.count
+      XCTAssertThrowsError(try atomic(0, wrongSize))
+      if unit > 1 { XCTAssertThrowsError(try atomic(1, unit)) }
+      XCTAssertFalse(vectorRead)
+      XCTAssertEqual(m.events.count, before)
+
+      try atomic(0, unit)
+      XCTAssertTrue(vectorRead)
+      XCTAssertEqual(m.load(0x3000), 1)
+      XCTAssertEqual(m.load(0x3004), 3)
+      XCTAssertEqual(m.load(0x3018), 0x30000)
+      XCTAssertEqual(m.load(0x3028), 0)
+      XCTAssertEqual(m.load(0x302c), 0)
+      XCTAssertEqual(m.load(0x3030), UInt32(unit - 1))
     }
   }
 
