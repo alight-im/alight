@@ -6,12 +6,12 @@ import TarwinUpdate
 // release automation produces from a validated publication directory. The
 // same publication bytes pack to the same archive bytes on every host and
 // every run: entries are ordered by path bytes, no timestamps, permissions,
-// host paths or enumeration order enter the output, and every object is
-// concatenated in record order with no padding.
+// host paths or enumeration order enter the output, and distinct objects are
+// concatenated in canonical extent order with no padding.
 //
 // | Offset | Field |
 // | --- | --- |
-// | 0 | magic `54 50 4B 31` ("TPK1"), `u32` format version 1 |
+// | 0 | magic `54 50 4B 31` ("TPK1"), `u32` format version 1 or 2 |
 // | 8 | `u64` entry count (1...4096) |
 // | 16 | `u8` year, month, week of the train; 5 zero bytes |
 // | 24 | `u64` security version |
@@ -20,16 +20,41 @@ import TarwinUpdate
 //
 // Each entry record is 256 bytes: `u64` object size, object SHA-256,
 // `u64` offset in the data section, `u16` path byte count, path bytes zero
-// padded to 206. The data section starts at 64 + count x 256; objects are
-// concatenated in record order so each offset is the cumulative size of the
-// objects before it. The archive ends with a 32-byte trailer: the SHA-256
-// of every byte before it.
+// padded to 206. The data section starts at 64 + count x 256. Format
+// version 1 concatenates one object per record in record order. Format
+// version 2 stores one extent for each distinct size/digest object identity:
+// the first record in path order that names an identity assigns the next
+// contiguous offset, and later records for the same object repeat that
+// offset. A train's A and B image objects are byte-identical by the
+// publication contract, so version 2 keeps the archive self-describing
+// without carrying the system image twice. Extraction still writes every
+// record's path independently. The archive ends with a 32-byte trailer: the
+// SHA-256 of every byte before it.
 
+public let trainPackageFormatVersion: UInt64 = 2
 public let trainPackageHeaderBytes = 64
 public let trainPackageRecordBytes = 256
 public let trainPackageTrailerBytes = 32
 public let trainPackageMaximumEntries = 4096
 let trainPackagePathCapacity = 206
+
+/// The content identity a format-version-2 archive stores once. The digest
+/// is the same whole-object SHA-256 every other packaging contract uses as
+/// object identity; size is included so the identity is the exact indexed
+/// extent rather than a digest field alone.
+private struct TrainPackageObjectKey: Hashable {
+  var size: UInt64
+  var digestBytes: [UInt8]
+
+  init(size: UInt64, digest: Digest256) {
+    self.size = size
+    digestBytes = (0..<32).map { digest.byte($0) }
+  }
+
+  init(entry: TrainPackageEntry) {
+    self.init(size: entry.size, digest: entry.digest)
+  }
+}
 
 /// The first way a train package archive or its input publication fails the
 /// packaging contract.
@@ -65,7 +90,9 @@ public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible 
   }
 }
 
-/// One object a train package carries.
+/// One object path a train package carries. In format version 2 several
+/// entries can name one shared data extent when their size and digest are
+/// the same object identity.
 public struct TrainPackageEntry: Equatable {
   public var path: String
   public var size: UInt64
@@ -249,16 +276,32 @@ func copyPublicationObject(
 }
 
 /// Pack a publication directory into one reproducible train package
-/// archive. The publication's objects are hashed once and copied once, each
-/// in a streaming pass; no image object is ever held whole. The copy pass
-/// proves the bytes written are still the indexed bytes, refusing a changed
-/// publication object rather than emitting an inconsistent artifact. The
+/// archive. Every publication object is hashed once; each distinct object
+/// identity is then copied once, in streaming passes, so no image object is
+/// ever held whole and a byte-identical slot image does not double the
+/// artifact. The copy pass proves the bytes written are still the indexed
+/// bytes, refusing a changed publication object rather than emitting an
+/// inconsistent artifact. The
 /// output must not exist; its bytes are synchronized below a temporary
 /// sibling and moved into place only when complete. The train metadata in
 /// the header comes from the root edition's decoded manifest, so the
 /// artifact is self-describing without trusting its filename.
 @discardableResult
 public func packTrainPublication(directory: String, output: String) throws -> TrainPackageContents {
+  return try packTrainPublication(
+    directory: directory, output: output, formatVersion: trainPackageFormatVersion)
+}
+
+/// Pack in one supported archive format. Version 2 is the current output
+/// contract; version 1 remains implementable so exact validation of a
+/// historical canonical release can reproduce the format that release used.
+@discardableResult
+func packTrainPublication(
+  directory: String, output: String, formatVersion: UInt64
+) throws -> TrainPackageContents {
+  guard formatVersion == 1 || formatVersion == 2 else {
+    throw TrainPackageArchiveError.notPublication("unsupported archive format version")
+  }
   let root = URL(fileURLWithPath: directory, isDirectory: true)
   let manifest = try publicationTrain(root)
   let paths = try publicationObjectPaths(root)
@@ -268,6 +311,7 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
 
   var entries: [TrainPackageEntry] = []
   entries.reserveCapacity(paths.count)
+  var extentOffsets: [TrainPackageObjectKey: UInt64] = [:]
   var dataOffset: UInt64 = 0
   for path in paths {
     let url = objectFileURL(root, path)
@@ -282,9 +326,21 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
       try? handle.close()
       throw TrainPackageArchiveError.unreadable(path)
     }
+    let key = TrainPackageObjectKey(size: hashed.1, digest: hashed.0)
+    let objectOffset: UInt64
+    if formatVersion == 2, let existing = extentOffsets[key] {
+      objectOffset = existing
+    } else {
+      objectOffset = dataOffset
+      extentOffsets[key] = objectOffset
+      let advanced = dataOffset.addingReportingOverflow(hashed.1)
+      guard !advanced.overflow else {
+        throw TrainPackageArchiveError.notPublication("objects exceed the archive's capacity")
+      }
+      dataOffset = advanced.partialValue
+    }
     entries.append(
-      TrainPackageEntry(path: path, size: hashed.1, digest: hashed.0, dataOffset: dataOffset))
-    dataOffset += hashed.1
+      TrainPackageEntry(path: path, size: hashed.1, digest: hashed.0, dataOffset: objectOffset))
   }
 
   var atomicOutput: AtomicFileOutput
@@ -302,7 +358,7 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
     header[1] = 0x50
     header[2] = 0x4B
     header[3] = 0x31
-    writeWord(&header, at: 4, value: 1, count: 4)
+    writeWord(&header, at: 4, value: formatVersion, count: 4)
     writeWord(&header, at: 8, value: UInt64(entries.count), count: 8)
     header[16] = manifest.train.year
     header[17] = manifest.train.month
@@ -324,7 +380,11 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
     try outputHandle.write(contentsOf: indexBytes)
     written += UInt64(indexBytes.count)
 
+    var copiedExtents = Set<TrainPackageObjectKey>()
     for entry in entries {
+      if formatVersion == 2,
+        !copiedExtents.insert(TrainPackageObjectKey(entry: entry)).inserted
+      { continue }
       let url = objectFileURL(root, entry.path)
       guard let source = try? FileHandle(forReadingFrom: url) else {
         throw TrainPackageArchiveError.unreadable(entry.path)
@@ -366,9 +426,27 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
   }
 }
 
+/// The archive format version of a readable TPK1 header, without trusting
+/// the rest of the file. Exact release validation uses this only to choose
+/// which already supported canonical spelling it must reproduce; the full
+/// parser still authenticates the archive before that choice is used.
+func trainPackageArchiveFormatVersion(path: String) -> UInt64? {
+  guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)),
+    let header = try? handle.read(upToCount: 8), header.count == 8
+  else { return nil }
+  defer { try? handle.close() }
+  return header.withUnsafeBytes { bytes in
+    guard bytes[0] == 0x54, bytes[1] == 0x50, bytes[2] == 0x4B, bytes[3] == 0x31
+    else { return nil }
+    let version = readWord(bytes, at: 4, count: 4)
+    return version == 1 || version == 2 ? version : nil
+  }
+}
+
 private struct ParsedArchive {
   var contents: TrainPackageContents
   var dataStart: UInt64
+  var formatVersion: UInt64
   var header: Data
   var records: Data
 }
@@ -386,12 +464,14 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
   guard let headerData = try? readChunk(handle, count: trainPackageHeaderBytes),
     headerData.count == trainPackageHeaderBytes
   else { throw TrainPackageArchiveError.malformedArchive("short header") }
-  let parsed = headerData.withUnsafeBytes { bytes -> (UInt64, UInt8, UInt8, UInt8, UInt64, Digest256) in
+  let parsed = headerData.withUnsafeBytes {
+    bytes -> (UInt64, UInt64, UInt8, UInt8, UInt8, UInt64, Digest256) in
+    let formatVersion = readWord(bytes, at: 4, count: 4)
     guard bytes[0] == 0x54, bytes[1] == 0x50, bytes[2] == 0x4B, bytes[3] == 0x31,
-      readWord(bytes, at: 4, count: 4) == 1
-    else { return (0, 0, 0, 0, 0, .zero) }
+      formatVersion == 1 || formatVersion == 2
+    else { return (0, 0, 0, 0, 0, 0, .zero) }
     return (
-      readWord(bytes, at: 8, count: 8), bytes[16], bytes[17], bytes[18],
+      readWord(bytes, at: 8, count: 8), formatVersion, bytes[16], bytes[17], bytes[18],
       readWord(bytes, at: 24, count: 8), Digest256(bytes, at: 32))
   }
   guard parsed.0 != 0, parsed.0 <= UInt64(trainPackageMaximumEntries) else {
@@ -439,25 +519,48 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
   guard entries.count == count else {
     throw TrainPackageArchiveError.malformedArchive("index")
   }
-  // Canonical archives order records by path bytes and pack objects back to
-  // back; anything else is not an output of this packaging and the reader
-  // must not guess at its layout.
+  // Canonical archives order records by path bytes. Version 1 packs one
+  // object per record back to back. Version 2 assigns one contiguous extent
+  // when an object identity first appears and requires every later record of
+  // that identity to repeat exactly that extent; anything else is not an
+  // output of this packaging and the reader must not guess at its layout.
+  var extentOffsets: [TrainPackageObjectKey: UInt64] = [:]
   for index in 0..<entries.count {
     let entry = entries[index]
-    guard entry.dataOffset == expectedOffset else {
-      throw TrainPackageArchiveError.malformedArchive("non-canonical data offsets")
-    }
-    let advanced = expectedOffset.addingReportingOverflow(entry.size)
-    guard !advanced.overflow else {
-      throw TrainPackageArchiveError.malformedArchive("size")
-    }
-    expectedOffset = advanced.partialValue
     if index != 0 {
       let before = Array(entries[index - 1].path.utf8)
       let after = Array(entry.path.utf8)
       guard before.lexicographicallyPrecedes(after) else {
         throw TrainPackageArchiveError.malformedArchive("non-canonical ordering")
       }
+    }
+    let allocatesExtent: Bool
+    if parsed.1 == 2 {
+      let key = TrainPackageObjectKey(entry: entry)
+      if let aliasedOffset = extentOffsets[key] {
+        guard entry.dataOffset == aliasedOffset else {
+          throw TrainPackageArchiveError.malformedArchive("non-canonical data offsets")
+        }
+        allocatesExtent = false
+      } else {
+        guard entry.dataOffset == expectedOffset else {
+          throw TrainPackageArchiveError.malformedArchive("non-canonical data offsets")
+        }
+        extentOffsets[key] = entry.dataOffset
+        allocatesExtent = true
+      }
+    } else {
+      guard entry.dataOffset == expectedOffset else {
+        throw TrainPackageArchiveError.malformedArchive("non-canonical data offsets")
+      }
+      allocatesExtent = true
+    }
+    if allocatesExtent {
+      let advanced = expectedOffset.addingReportingOverflow(entry.size)
+      guard !advanced.overflow else {
+        throw TrainPackageArchiveError.malformedArchive("size")
+      }
+      expectedOffset = advanced.partialValue
     }
   }
   let dataEnd = indexBytes.addingReportingOverflow(expectedOffset)
@@ -466,14 +569,14 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
   guard !dataEnd.overflow, !expectedTotal.overflow, totalBytes == expectedTotal.partialValue else {
     throw TrainPackageArchiveError.malformedArchive("size")
   }
-  guard let train = TarwinTrainVersion(year: parsed.1, month: parsed.2, week: parsed.3) else {
+  guard let train = TarwinTrainVersion(year: parsed.2, month: parsed.3, week: parsed.4) else {
     throw TrainPackageArchiveError.malformedArchive("train version")
   }
   return ParsedArchive(
     contents: TrainPackageContents(
-      train: train, securityVersion: parsed.4, systemRoot: parsed.5, entries: entries,
+      train: train, securityVersion: parsed.5, systemRoot: parsed.6, entries: entries,
       packageDigest: .zero, packageBytes: totalBytes),
-    dataStart: indexBytes, header: headerData, records: recordsData)
+    dataStart: indexBytes, formatVersion: parsed.1, header: headerData, records: recordsData)
 }
 
 /// Verify a train package archive in one streaming pass over its bytes: the
@@ -510,14 +613,25 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
   }
 
   // Parsing has read the header and index exactly once; they are part of the
-  // package digest but not of any object. Objects are canonical, contiguous
-  // and in index order, so object digests and the whole-package digest share
+  // package digest but not of any object. Stored extents are canonical and
+  // contiguous; in version 2 that means each object identity is verified at
+  // its first record while aliased records share the proof rather than
+  // rereading the extent. Object digests and the whole-package digest share
   // one sequential pass over the data. Remember a mismatch instead of
   // throwing it immediately: a package whose trailer does not reproduce is
   // a package-digest failure first, while an attacker who rewrote the trailer
   // is still held to every indexed object digest.
+  let verificationEntries: [TrainPackageEntry]
+  if parsed.formatVersion == 2 {
+    var seenExtents = Set<TrainPackageObjectKey>()
+    verificationEntries = parsed.contents.entries.filter {
+      seenExtents.insert(TrainPackageObjectKey(entry: $0)).inserted
+    }
+  } else {
+    verificationEntries = parsed.contents.entries
+  }
   var firstObjectMismatch: String?
-  for entry in parsed.contents.entries {
+  for entry in verificationEntries {
     var objectHash = SHA256()
     var remaining = entry.size
     while remaining != 0 {

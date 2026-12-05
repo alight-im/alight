@@ -4,7 +4,7 @@ import TarbootSet
 import TarwinBoot
 import TarwinKernelImageFixture
 import TarwinSecurity
-import TarwinTrainPublish
+@testable import TarwinTrainPublish
 import TarwinTrainSigning
 import TarwinUpdate
 import TarwinUpdateAuthority
@@ -629,5 +629,60 @@ final class ReleaseWorld {
     let published = try Data(contentsOf: final)
     #expect(published == Data(replacement))
     #expect(!FileManager.default.fileExists(atPath: partial.path))
+  }
+
+  @Test func aWithdrawalReachesItsDurabilityBarrierOnlyAfterTheStaleTrainIsGone() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = FileManager.default
+    let manifest = root.appendingPathComponent("TRAIN-A.MAN")
+    try Data([1, 2, 3]).write(to: manifest)
+    let edition = root.appendingPathComponent("FROM-" + String(repeating: "0", count: 64))
+    try manager.createDirectory(at: edition, withIntermediateDirectories: false)
+    try Data([4, 5, 6]).write(to: edition.appendingPathComponent("IMAGE-A.TDL"))
+
+    var rootBarrierSeen = false
+    var staleTrainGoneAtBarrier = false
+    var directory = TrainDirectory(path: root.path) { url in
+      if url.standardizedFileURL.path == root.standardizedFileURL.path {
+        rootBarrierSeen = true
+        staleTrainGoneAtBarrier =
+          !manager.fileExists(atPath: manifest.path) && !manager.fileExists(atPath: edition.path)
+      }
+      return true
+    }
+
+    #expect(directory.withdrawTrain())
+    #expect(rootBarrierSeen)
+    #expect(staleTrainGoneAtBarrier)
+    #expect(!manager.fileExists(atPath: manifest.path))
+    #expect(!manager.fileExists(atPath: edition.path))
+  }
+
+  @Test func aDirectoryAtAManifestNameIsForeignDamageNotARecursiveWithdrawal() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    let foreign = root.appendingPathComponent("TRAIN-A.MAN")
+    try FileManager.default.createDirectory(at: foreign, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let kept = foreign.appendingPathComponent("not-a-train-object")
+    try Data([9, 8, 7]).write(to: kept)
+
+    var directory = TrainDirectory(path: root.path)
+    #expect(!directory.withdrawTrain())
+    #expect(FileManager.default.fileExists(atPath: kept.path))
+  }
+
+  @Test func aWithdrawalWhoseDurabilityBarrierFailsDoesNotAnswerSuccess() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data([1, 2, 3]).write(to: root.appendingPathComponent("TRAIN-A.MAN"))
+
+    var directory = TrainDirectory(path: root.path) { _ in false }
+    #expect(!directory.withdrawTrain())
   }
 }

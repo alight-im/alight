@@ -82,6 +82,11 @@ public final class AdrenoGPUProvider: Sendable {
   private struct State {
     var buffers: [UInt64: Buffer] = [:]
     var fixed: [DmaRetirement] = []
+    /// Closed buffers whose DMA retirement has not released yet. Keeping this
+    /// work list separate means completion polling never scans unrelated live
+    /// buffers; entries leave it only when released or made unretirable by
+    /// device loss.
+    var retirementOrder: [UInt64] = []
     var nextHandle: UInt64 = 0
     var submitted: UInt64 = 0
     var completed: UInt64 = 0
@@ -238,15 +243,34 @@ public final class AdrenoGPUProvider: Sendable {
       guard var buffer = state.buffers[handle], !buffer.closed else { throw .unknownHandle }
       buffer.closed = true
       state.buffers[handle] = buffer
+      state.retirementOrder.append(handle)
       reap(&state)
     }
   }
 
   /// Retires closed buffers whose jobs are done. A step that fails leaves the
   /// buffer in place (phase kept, address reserved, charge held) for the next pass.
+  /// The walk covers only retirement work created by `closeBuffer`; live client
+  /// buffers are not retirement evidence and must not make every completed wait
+  /// cost proportional to how many allocations the session is keeping open.
   private func reap(_ state: inout State) {
-    for (handle, var buffer) in state.buffers
-    where buffer.closed && buffer.lastUse <= state.completed {
+    var index = 0
+    while index < state.retirementOrder.count {
+      let handle = state.retirementOrder[index]
+      guard var buffer = state.buffers[handle], buffer.closed else {
+        removeRetirementCandidate(&state, at: index)
+        continue
+      }
+      if buffer.lastUse == .max {
+        // Device loss made retirement indeterminate; the trusted slot drain
+        // owns the still-charged storage now, so this is no longer retry work.
+        removeRetirementCandidate(&state, at: index)
+        continue
+      }
+      guard buffer.lastUse <= state.completed else {
+        index += 1
+        continue
+      }
       let p = platform
       let released = buffer.retirement.retire(
         p.detach, p.invalidateIo, p.invalidateAtcs, p.drainWrites, p.releasePin)
@@ -254,10 +278,21 @@ public final class AdrenoGPUProvider: Sendable {
         state.buffers[handle] = nil
         p.closeMemory(buffer.memory.koid)
         p.refund(buffer.memory.koid, bytes: buffer.memory.bytes)
+        removeRetirementCandidate(&state, at: index)
       } else {
         state.buffers[handle] = buffer
+        index += 1
       }
     }
+  }
+
+  /// Retirement order is not semantic: independent DMA teardowns may finish in
+  /// any order, so removal swaps in the last pending candidate rather than
+  /// shifting the whole work list.
+  private func removeRetirementCandidate(_ state: inout State, at index: Int) {
+    let last = state.retirementOrder.count - 1
+    if index != last { state.retirementOrder.swapAt(index, last) }
+    state.retirementOrder.removeLast()
   }
 
   private func validate(_ job: AdrenoGPUJob, _ state: State) throws(AdrenoGPUStatus) {
@@ -349,6 +384,14 @@ public final class AdrenoGPUProvider: Sendable {
   private func quarantine(_ state: inout State) {
     for (handle, buffer) in state.buffers where buffer.lastUse > state.completed {
       state.buffers[handle]!.lastUse = .max
+    }
+    // Quarantined references can never become retirement evidence again. They
+    // remain in `buffers` as charged, pinned loss state for the trusted slot
+    // drain, but leave the retry work list so post-loss closes stay bounded.
+    let buffers = state.buffers
+    state.retirementOrder.removeAll { handle in
+      guard let buffer = buffers[handle] else { return true }
+      return buffer.lastUse == .max
     }
   }
 

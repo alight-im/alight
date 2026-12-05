@@ -324,12 +324,12 @@ private func releaseInventory(
 /// Write the complete release tree under a temporary sibling and move it
 /// into place only once every artifact and the inventory are complete. The
 /// package artifact is repacked from the authenticated extraction rather
-/// than copied by reopening the input path after validation; because TPK1 is
-/// canonical, those are the same bytes without a time-of-check/time-of-use
-/// gap.
+/// than copied by reopening the input path after validation; because each
+/// supported TPK1 format version is canonical, those are the same bytes
+/// without a time-of-check/time-of-use gap.
 private func stageReleaseTree(
   from extraction: URL, output: String, train: TarwinTrainVersion,
-  securityVersion: UInt64, systemRoot: Digest256,
+  securityVersion: UInt64, systemRoot: Digest256, packageFormat: UInt64,
   recoveryBootSet: (archive: [UInt8], signature: [UInt8])
 ) throws -> TrainReleaseInventory {
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
@@ -360,7 +360,8 @@ private func stageReleaseTree(
   // reported it, and a failed staging tree is removed before it can publish.
   let lanes: [Result<Void, Error>] = parallelSourceResults(count: 2) { index in
     if index == 0 {
-      _ = try packTrainPublication(directory: extraction.path, output: packageURL.path)
+      _ = try packTrainPublication(
+        directory: extraction.path, output: packageURL.path, formatVersion: packageFormat)
       _ = try emitTrainReleaseMetadata(package: packageURL.path, output: metadataURL.path)
     } else {
       try stageRecoveryVolumeAndDiskImages(
@@ -512,8 +513,13 @@ private func checkExactReleaseArtifacts(
   ) { index in
     if index == 0 {
       let package = releaseObjectURL(root, trainReleasePackageObjectName)
+      guard let packageFormat = trainPackageArchiveFormatVersion(path: package.path) else {
+        throw TrainReleaseLayoutError.artifactMismatch(trainReleasePackageObjectName)
+      }
       let reproducedPackage = work.appendingPathComponent(trainReleasePackageObjectName)
-      _ = try packTrainPublication(directory: extraction.path, output: reproducedPackage.path)
+      _ = try packTrainPublication(
+        directory: extraction.path, output: reproducedPackage.path,
+        formatVersion: packageFormat)
       guard exactReleaseFileBytes(reproducedPackage, package) else {
         throw TrainReleaseLayoutError.artifactMismatch(trainReleasePackageObjectName)
       }
@@ -578,6 +584,7 @@ public func stageTrainReleaseLayout(
   options: TrainPublicationValidationOptions
 ) throws -> TrainReleaseLayoutReport {
   let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
+  let packageFormat = trainPackageArchiveFormatVersion(path: path) ?? trainPackageFormatVersion
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
       archive: input.archive, signature: input.signature, options: options, train: report.train)
@@ -585,7 +592,7 @@ public func stageTrainReleaseLayout(
     let inventory = try stageReleaseTree(
       from: extraction, output: output, train: report.train,
       securityVersion: report.securityVersion, systemRoot: report.systemRoot,
-      recoveryBootSet: input)
+      packageFormat: packageFormat, recoveryBootSet: input)
     return TrainReleaseLayoutReport(train: report, bootSet: bootSet, inventory: inventory)
   }
 }
@@ -601,6 +608,7 @@ func stageTrainReleaseLayout(
   authenticateRecovery: RecoveryBootSetAuthentication
 ) throws -> TrainReleaseLayoutReport {
   let input = try recoveryInputBytes(archivePath: archivePath, signaturePath: signaturePath)
+  let packageFormat = trainPackageArchiveFormatVersion(path: path) ?? trainPackageFormatVersion
   return try withValidatedTrainPackage(
     path: path, authority: authority, securityFloor: securityFloor
   ) { extraction, report in
@@ -608,7 +616,7 @@ func stageTrainReleaseLayout(
     let inventory = try stageReleaseTree(
       from: extraction, output: output, train: report.train,
       securityVersion: report.securityVersion, systemRoot: report.systemRoot,
-      recoveryBootSet: input)
+      packageFormat: packageFormat, recoveryBootSet: input)
     return TrainReleaseLayoutReport(train: report, bootSet: bootSet, inventory: inventory)
   }
 }

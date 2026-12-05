@@ -154,6 +154,14 @@ struct KernelState {
   var memoryObjectsMinted: UInt64 = 0
   var memoryObjectsDestroyed: UInt64 = 0
   var memoryBindingsRetired: UInt64 = 0
+  /// The composition-internal objects of private mappings: clones made
+  /// against clones destroyed. They have no user handle, so their exact
+  /// teardown is what keeps a private mapping from leaking memory.
+  var memoryInternalCreated: UInt64 = 0
+  var memoryInternalDestroyed: UInt64 = 0
+  /// Draws the placement of mappings and reservations has taken of this
+  /// machine's deterministic generator (Tarwin section 13.9).
+  var memoryPlacementDraws: UInt64 = 0
   /// The one ring pin a port of this probe can hold at a time (Tarwin
   /// section 10.5): the koid of the memory object whose frames back the
   /// rings, its first pinned object page and the pinned page count. Zero
@@ -998,12 +1006,34 @@ struct ProbeMemoryContext: MemoryCallContext {
   func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
   func releaseFileBacking(_ backing: MemoryFileBacking) {}
   func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
-    memory.cloneObject(object)
+    guard let clone = memory.cloneObject(object) else { return nil }
+    state.pointee.memoryInternalCreated += 1
+    return clone
   }
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool {
+    // A clone is counted from the moment `cloneMemoryObject` answers it,
+    // whether or not the composition has since registered it as an internal
+    // object: a private-mapping clone that never reaches a mapping is still
+    // exactly one object destroyed against one created. Every other object
+    // of this machine is a koid-owning one the process's handles name; the
+    // probe has no file objects.
+    let internalClone = memory.objects.info(object)?.kind == .clone
     let destroyed = memory.destroyObject(object)
-    if destroyed { state.pointee.memoryObjectsDestroyed += 1 }
+    if destroyed, internalClone { state.pointee.memoryInternalDestroyed += 1 }
+    if destroyed, !internalClone { state.pointee.memoryObjectsDestroyed += 1 }
     return destroyed
+  }
+
+  /// The kernel's placement entropy for a mapping or reservation the caller
+  /// gave no address for (section 13.9, MM-191): a block of the machine's
+  /// deterministic generator. Without it such a call would fail closed, and
+  /// no mapping the process does not place itself could exist.
+  func drawPlacementEntropy() -> UInt64? {
+    state.pointee.memoryPlacementDraws &+= 1
+    var mixed = state.pointee.memoryPlacementDraws &+ 0x9e37_79b9_7f4a_7c15
+    mixed = (mixed ^ (mixed >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    mixed = (mixed ^ (mixed >> 27)) &* 0x94d0_49bb_1331_11eb
+    return mixed ^ (mixed >> 31)
   }
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
   func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
@@ -1768,7 +1798,8 @@ func processTerminatedForOrigin() -> Never {
   // free again: nothing the process opened outlives it.
   guard state.pointee.memoryObjectsMinted == state.pointee.memoryObjectsDestroyed,
     state.pointee.memoryBindingsRetired == state.pointee.memoryObjectsMinted,
-    state.pointee.memoryObjectsMinted > 0, state.pointee.memoryHeaderUsed == 0
+    state.pointee.memoryObjectsMinted > 0, state.pointee.memoryHeaderUsed == 0,
+    state.pointee.memoryInternalCreated == state.pointee.memoryInternalDestroyed
   else { fail("LIBTESSERA-PROBE-FAILED memory objects\n") }
   guard verdict >= userPassVerdict else {
     let line: StaticString = "LIBTESSERA-PROBE-FAILED process check ??\n"

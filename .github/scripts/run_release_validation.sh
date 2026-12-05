@@ -1,8 +1,12 @@
 #!/bin/bash
-# Run one release-validation filter and prove it executed tests. SwiftPM can
-# exit zero for a filter that matched nothing, so compilation plus a zero exit
-# is not release evidence. This understands both Swift Testing's run summary
-# and XCTest's aggregate summary, and rejects skipped or cancelled tests —
+# Run one release-validation filter in release configuration and prove it
+# executed tests. Debug-only evidence cannot speak for the optimized artifact
+# the release builders publish: conditional compilation, assertions and
+# optimizer-visible behavior all change with the build configuration. SwiftPM
+# can exit zero for a filter that matched nothing, so compilation plus a zero
+# exit is not release evidence either. This understands both Swift Testing's
+# run summary and XCTest's aggregate summary, and rejects skipped or
+# cancelled tests —
 # including a disabled suite, whose skip event does not name an individual
 # test — known issues, or warning-severity issues that Swift Testing does
 # not make a failing exit status: a release validation is green only when
@@ -37,7 +41,7 @@ set +e
 # console recorder stays off even if a runner image enables it globally.
 (cd "$package" && env NO_COLOR=1 TERM=dumb \
     SWT_SF_SYMBOLS_ENABLED=0 SWT_ENABLE_EXPERIMENTAL_CONSOLE_OUTPUT=0 \
-    swift test --filter "$filter") >"$log" 2>&1
+    swift test -c release --filter "$filter") >"$log" 2>&1
 status=$?
 set -e
 cat "$log"

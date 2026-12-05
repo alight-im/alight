@@ -354,7 +354,27 @@ manager, reads and writes it across pages, resizes it, takes shared and
 copy-on-write slices, locks and unlocks it, narrows a duplicate's rights,
 reads exact `MemoryInfo` records for the parent and slice through generic
 `Object.info`, and sees contiguous memory and cache-policy changes refused
-without the driver entitlement. It reads the handle to its own job that it
+without the driver entitlement. It then maps the objects into its own
+address space (Tarwin section 13): a fixed mapping lands exactly at its
+address, `Memory.query` answers the mapping's base, length, protection,
+object identity, offset and committed count (the same count the object's
+own `MemoryInfo` reports), a mid-mapping address answers the mapping's base
+and the first byte past it is a hole, protection moves between read-write
+and read and a writable-executable request is the kernel's policy refusal
+in both `Memory.protect` and `Memory.map` with the mapping unchanged, a
+second fixed mapping over the first is already occupied, unmapping one page
+splits the mapping so the tail keeps its base with the object offset moved,
+a mapping and a reservation the process gives no address for are the
+kernel's drawn placement inside the ordinary region of Appendix A.2 (the
+probe machine's deterministic generator answers `drawPlacementEntropy`;
+MM-191), a private fixed mapping queries as the original object rather than
+the copy-on-write clone the kernel owns, a reservation's query record is
+base and length with no object and no protection until its unmap releases
+it, and commit and decommit move the query record's committed count exactly
+(nothing of a fresh object, 8192 after two pages commit, 4096 after one
+decommits, a commit into a hole refused as not found). The clone's
+creation and destruction are counted against each other in the kernel
+half's final account, as the user objects' are. It reads the handle to its own job that it
 was started with, makes a job beneath it, sees a looser policy refused at
 creation and afterwards, a tighter one taken once, a job call refused
 without `Manage` or on a process, `Process.current` name the process the

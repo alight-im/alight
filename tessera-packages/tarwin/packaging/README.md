@@ -72,28 +72,39 @@ tarwin-package-pack extract --package <archive> --directory <directory>
 
 The format (`TPK1`, documented at the top of `TrainPackageArchive.swift`) is
 reproducible: the same publication bytes pack to the same archive bytes on
-every host and every run. Entries are ordered by path bytes, objects are
-concatenated in record order with no padding, and no timestamps, permissions
-or host paths enter the output. The header carries the train version,
-security version and target system root decoded from the publication's root
-manifest, so the artifact is self-describing without trusting its filename.
-A 32-byte SHA-256 trailer over every preceding byte is the artifact's digest;
-release metadata names the artifact by it and reproduction is checked
-against it. Object paths are portable relative names with no dot components
-or host separators, so extraction can never write outside its target
-directory; extraction refuses a directory that already exists. Publication
-and mirror trees are enumerated component by component rather than through a
-host path spelling: a nested directory always receives the archive's `/`
-separator on every host, while a literal backslash in a POSIX filename remains
-part of that one filename and is rejected or reported foreign instead of
-becoming a false directory boundary.
+every host and every run. Entries are ordered by path bytes and no
+timestamps, permissions or host paths enter the output. New archives use
+format version 2: each distinct object size/SHA-256 identity is stored once
+in the order its first record appears, and later records of byte-identical
+objects alias that extent. A train's `IMAGE-A.TDL` and `IMAGE-B.TDL` are
+byte-identical by the publication contract, as are their delta-edition
+counterparts, so the transport archive does not carry every system image
+twice; extraction still writes both slot objects independently. Archives
+produced before this contract, format version 1 with one concatenated object
+per record, remain readable and are checked by the same digest rules. The
+header carries the train version, security version and target system root
+decoded from the publication's root manifest, so the artifact is
+self-describing without trusting its filename. A 32-byte SHA-256 trailer
+over every preceding byte is the artifact's digest; release metadata names
+the artifact by it and reproduction is checked against it. Object paths are
+portable relative names with no dot components or host separators, so
+extraction can never write outside its target directory; extraction refuses
+a directory that already exists. Publication and mirror trees are enumerated
+component by component rather than through a host path spelling: a nested
+directory always receives the archive's `/` separator on every host, while a
+literal backslash in a POSIX filename remains part of that one filename and
+is rejected or reported foreign instead of becoming a false directory
+boundary.
 
-Packing hashes each object once and copies it once in streaming passes. The
-copy pass independently hashes the bytes reaching the artifact and abandons
-it when a publication object changes between those passes, so the index never
-names bytes other than the ones the package carries. Verification checks the
-trailer and every object digest in one sequential pass over the archive's
-bytes without holding an image in memory. `pack` refuses incomplete
+Packing hashes each publication object once and copies each distinct object
+identity once in streaming passes. The copy pass independently hashes the
+bytes reaching the artifact and abandons it when a stored publication object
+changes between those passes, so the index never names bytes other than the
+ones the package carries. Verification checks the trailer and every stored
+object extent's digest in one sequential pass over the archive's bytes
+without holding an image in memory; aliased records share that digest proof
+because the index binds them to the same size and SHA-256 identity. `pack`
+refuses incomplete
 `*.partial` objects, non-regular publication entries and directories whose
 `TRAIN-A.MAN` is not one decodable train manifest. Archive, metadata and
 extraction outputs must not already exist: output bytes are written under a
@@ -318,8 +329,13 @@ tarwin-package-pack releasecheck --release <release-directory> \
 ```
 
 The package artifact is repacked from the authenticated extraction rather than
-reopening the input path after validation; because TPK1 is canonical those are
-the same bytes without a time-of-check/time-of-use gap. The recovery boot-set
+reopening the input path after validation; because each supported TPK1 format
+version is canonical those are the same bytes without a
+time-of-check/time-of-use gap. Packages newly packed by this tooling use
+format version 2; release staging preserves whichever supported canonical
+version its input carries, and exact validation reproduces that same version
+so a historical format-version-1 release remains checkable rather than being
+rejected merely for predating shared extents. The recovery boot-set
 pair is copied from the bytes that authenticated, not reread from their input
 paths. All output is written below a temporary sibling and moved into place
 only after every artifact and the inventory are complete. A TRL1 inventory

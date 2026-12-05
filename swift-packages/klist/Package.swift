@@ -3,7 +3,7 @@ import PackageDescription
 
 /// Klist's release version. CI releases it when it names the current
 /// release week (RELEASES.md).
-let version: String = "26.10.4"
+let version: String = "26.12.1"
 
 /// Klist: reads and writes `.klist` files, our typed settings format
 /// (languages/klf-kira/languages/kira/docs/klist.md), as property-list-shaped
