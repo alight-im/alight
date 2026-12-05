@@ -251,7 +251,7 @@ check-embedded.sh` compiles each port for its target as non-allocating
 Embedded Swift. HLT and port reads themselves are the architecture package's
 `x64HaltWait` and `x64PortWait` (PW-124), so the exception entry recognizes
 the waits the governor uses; `sh
-tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
+Tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
 port reads through `X64HaltIdlePort` and the idle entry path, emulated and
 under hardware virtualization. QEMU has no processor-control port that stops
 its CPU, so the probe shows everything around such a read and not the stop

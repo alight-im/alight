@@ -324,8 +324,8 @@ __wrap_\routine:
 9:  mov $0x3f, %edi
     jmp probe_fail
 .endm
-preserving tarwin_power_x64_halt
-preserving tarwin_power_x64_port_idle
+preserving tarwin_x64_halt_wait
+preserving tarwin_x64_port_wait
 
 .section .rodata,"a",@progbits
 pass_message: .asciz "X64-HALT-IDLE\n"

@@ -43,8 +43,12 @@ import TarwinPowerPorts
 /// instructions between starting the timer and waiting.
 let period: UInt64 = 20_000
 /// A port whose read does nothing on a PC (the diagnostic port), standing
-/// in for a processor-control port and for a settle port.
+/// in for a processor-control port, and an adjacent legacy DMA page port
+/// whose read likewise has no effect, standing in for a settle port. The
+/// architecture's validated state does not let the four-byte settle read
+/// overlap the one-byte state read.
 let quietPort: UInt16 = 0x80
+let quietSettlePort: UInt16 = 0x81
 
 func spinUntil(_ limit: UInt64, _ done: () -> Bool) -> Bool {
   var spins: UInt64 = 0
@@ -147,6 +151,15 @@ func probeMain() -> UInt64 {
     plain.admits(.architectural)
   else { return 0x28 }
 
+  // A settle read that overlaps the state read is not a validated
+  // port-read state: the port neither advertises nor enters it.
+  guard let overlapping = X64PortReadIdle(settlePort: quietPort) else { return 0x29 }
+  let overlap = X64HaltIdlePort(
+    wake: wake, expected: wake.load(), clearBuffers: false, portReads: overlapping)
+  guard !overlap.admits(.portRead(quietPort)),
+    overlap.enter(.portRead(quietPort)) == .rejected
+  else { return 0x2a }
+
   // HLT that the timer ends.
   var result = timedHalt(wake, clearBuffers: false)
   guard result == 0 else { return 0x30 + result }
@@ -164,9 +177,9 @@ func probeMain() -> UInt64 {
   // Port reads.
   result = portRead(wake, settle: nil, clearBuffers: false)
   guard result == 0 else { return 0x50 + result }
-  result = portRead(wake, settle: quietPort, clearBuffers: false)
+  result = portRead(wake, settle: quietSettlePort, clearBuffers: false)
   guard result == 0 else { return 0x58 + result }
-  result = portRead(wake, settle: quietPort, clearBuffers: true)
+  result = portRead(wake, settle: quietSettlePort, clearBuffers: true)
   guard result == 0 else { return 0x60 + result }
 
   return entryPath(wake, policy)
