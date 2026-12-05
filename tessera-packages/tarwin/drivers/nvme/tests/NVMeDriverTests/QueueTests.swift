@@ -26,16 +26,18 @@ private class Memory: NVMeAccess {
 }
 private final class IdentifyDisk: Memory {
   let oncs: UInt32, nvmStatus: UInt32, readOnly: Bool, wzsl: UInt32, diskBlocks: UInt64
+  let blockShift: UInt32
   var nvmQueries = 0
   init(
     oncs: UInt32, nvmStatus: UInt32, readOnly: Bool, wzsl: UInt32 = 0,
-    diskBlocks: UInt64 = 4096
+    diskBlocks: UInt64 = 4096, blockShift: UInt32 = 9
   ) {
     self.oncs = oncs
     self.nvmStatus = nvmStatus
     self.readOnly = readOnly
     self.wzsl = wzsl
     self.diskBlocks = diskBlocks
+    self.blockShift = blockShift
     super.init()
     registers = [0: 7, 4: 32, 8: 0x10400]
   }
@@ -66,7 +68,7 @@ private final class IdentifyDisk: Memory {
         store(0x5004, UInt32(diskBlocks >> 32))
         store(0x5008, UInt32(truncatingIfNeeded: diskBlocks))
         store(0x500c, UInt32(diskBlocks >> 32))
-        store(0x5080, 9 << 16)
+        store(0x5080, blockShift << 16)
         store(0x5060, readOnly ? 1 << 24 : 0)
       default: XCTFail()
       }
@@ -86,7 +88,7 @@ final class QueueTests: XCTestCase {
         adminSubmission: 0x1000, adminCompletion: 0x2000, submission: 0x3000,
         completion: 0x4000, identify: 0x5000, prpLists: list ? [0x6000] : [])!
       var driver = try NVMeController.start(m, pages: pages, depth: 8, epoch: 1) { $0.first }
-      XCTAssertEqual(m.nvmQueries, (cap == 8 || (cap == 4 && list)) ? 1 : 0)
+      XCTAssertEqual(m.nvmQueries, 1)
       XCTAssertEqual(driver.maxDiscardBlocks, limit)
       XCTAssertEqual(driver.limits.discard, limit != 0)
       func submit(_ lba: UInt64, _ blocks: UInt64) throws {
@@ -124,12 +126,15 @@ final class QueueTests: XCTestCase {
   }
 
   func testWriteZeroLimitDiscoveryAndNoPublicationOnRefusal() throws {
-    for (wzsl, diskBlocks, expected): (UInt32, UInt64, UInt32) in [
-      (0, 4096, 8), (1, 4096, 16), (3, 4096, 64), (13, 70_000, 65_536),
-      (255, 70_000, 65_536),
+    for (oncs, wzsl, diskBlocks, blockShift, expected): (UInt32, UInt32, UInt64, UInt32, UInt32) in [
+      (8, 0, 4096, 9, 8), (8, 1, 4096, 9, 16), (8, 3, 4096, 9, 64),
+      (8, 13, 70_000, 9, 65_536), (8, 255, 70_000, 9, 65_536),
+      (8, 14, 70_000, 12, 16_384), (8, 16, 70_000, 12, 65_536),
+      (0, 1, 4096, 9, 16),
     ] {
       let m = IdentifyDisk(
-        oncs: 8, nvmStatus: 0, readOnly: false, wzsl: wzsl, diskBlocks: diskBlocks)
+        oncs: oncs, nvmStatus: 0, readOnly: false, wzsl: wzsl, diskBlocks: diskBlocks,
+        blockShift: blockShift)
       let pages = NVMePages(
         adminSubmission: 0x1000, adminCompletion: 0x2000, submission: 0x3000,
         completion: 0x4000, identify: 0x5000)!

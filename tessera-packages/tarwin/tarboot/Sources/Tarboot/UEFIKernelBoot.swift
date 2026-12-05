@@ -4,9 +4,10 @@ import TarwinBoot
 /// Number of whole UEFI pages needed for a TBIB page plus the largest memory
 /// map that can result from a firmware-map snapshot bounded by
 /// `regionCapacity` descriptors. The four pinned extents (boot set, boot
-/// information, kernel and panic record) can each split one input descriptor,
-/// adding at most two emitted descriptors per extent. Overflow or a
-/// zero-capacity snapshot is not a bootable handoff geometry.
+/// information, kernel and panic record) each add at most their start and end
+/// as output boundaries, however many input descriptors they cross: at most
+/// two emitted descriptors per extent. Overflow or a zero-capacity snapshot is
+/// not a bootable handoff geometry.
 func uefiHandoffPageCount(regionCapacity: Int) -> UInt? {
   guard regionCapacity > 0, regionCapacity <= (Int.max - 4096) / 32 - 8 else { return nil }
   let mapBytes = 32 * (regionCapacity + 8)

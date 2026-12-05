@@ -121,7 +121,7 @@ public final class HostMachineControl: Sendable {
 
   public init() {}
 
-  typealias Snapshot = (UInt64, UInt64, Bool, any TvmmSnapshotVolume) -> Result<
+  typealias Snapshot = (UInt64, UInt64, Bool, any TvmmSnapshotVolume, () -> Bool) -> Result<
     TvmmSnapshotManifest, TvmmSnapshotError
   >
 
@@ -189,12 +189,18 @@ public final class HostMachineControl: Sendable {
   /// taken ends there as stopped, so that the snapshot is its last state.
   /// What each disk the guest can write holds at that instant is part of
   /// the snapshot.
+  ///
+  /// `cancellation` is consulted at bounded memory, state and file boundaries
+  /// until the manifest rename commits the snapshot. It may be the answer of
+  /// a thread-safe cancellation token owned by the caller. `.cancelled` means
+  /// the machine runs on with no snapshot published; once the atomic commit
+  /// has happened the answer is the committed snapshot.
   public func snapshot(
     identifier: UInt64, parent: UInt64 = 0, stopping: Bool = false,
-    to volume: any TvmmSnapshotVolume
+    to volume: any TvmmSnapshotVolume, cancellation: () -> Bool = { false }
   ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
     guard let take = attached.withLock({ $0.snapshot }) else { return .failure(.machine) }
-    return take(identifier, parent, stopping, volume)
+    return take(identifier, parent, stopping, volume, cancellation)
   }
   func detach() { attached.withLock { $0 = Attached() } }
 
@@ -914,7 +920,7 @@ enum HostMachine {
           return true
         }
       }
-      control.attach(machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu) { identifier, parent, stopping, volume in
+      control.attach(machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu) { identifier, parent, stopping, volume, cancellation in
         guard parent == 0 || parent == last else { return .failure(.mismatch) }
         var states = [[UInt8]?](repeating: nil, count: limit)
         let result = hold.machine.withStoppedCpus(
@@ -985,7 +991,8 @@ enum HostMachine {
             })
           let taken = TvmmSnapshotStore(volume: volume).capture(
             identifier: identifier, shape: shape, parent: parent,
-            dirty: parent == 0 ? nil : dirty, checkpoint: &checkpoint, source: source)
+            dirty: parent == 0 ? nil : dirty, checkpoint: &checkpoint, source: source,
+            cancellation: cancellation)
           if case .success = taken { last = identifier }
           return taken
         }

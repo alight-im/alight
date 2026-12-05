@@ -210,12 +210,13 @@ private final class ModelMachine {
   }
 
   func capture(
-    _ store: TvmmSnapshotStore, _ identifier: UInt64, parent: UInt64 = 0
+    _ store: TvmmSnapshotStore, _ identifier: UInt64, parent: UInt64 = 0,
+    cancellation: () -> Bool = { false }
   ) -> Result<TvmmSnapshotManifest, TvmmSnapshotError> {
     var checkpoint = stoppedCheckpoint(identifier)
     let result = store.capture(
       identifier: identifier, shape: shape, parent: parent, dirty: parent == 0 ? nil : dirty,
-      checkpoint: &checkpoint, source: source)
+      checkpoint: &checkpoint, source: source, cancellation: cancellation)
     if case .success = result {
       #expect(checkpoint.phase == .captured)
       dirty = [UInt64](repeating: 0, count: dirty.count)
@@ -247,6 +248,34 @@ private func succeeded<T>(_ result: Result<T, TvmmSnapshotError>) -> Bool {
 private func failure<T>(_ result: Result<T, TvmmSnapshotError>) -> TvmmSnapshotError? {
   if case .failure(let error) = result { return error }
   return nil
+}
+
+
+@Test func snapshotCancellationBeforeCommitPublishesNothingAndCaptureCanBeRetried() {
+  let volume = ModelVolume()
+  let store = TvmmSnapshotStore(volume: volume)
+  let machine = ModelMachine(pages: 80, cpus: 2, devices: 0b101, disks: 0b1)
+  machine.volume = volume
+  machine.touch(page: 0, 10)
+  machine.touch(page: 79, 20)
+
+  let cancelled = machine.capture(store, 9) { machine.memoryReads != 0 }
+  let noFiles = volume.files.isEmpty
+  let retried = machine.capture(store, 9)
+  #expect(failure(cancelled) == .cancelled && noFiles && succeeded(retried))
+}
+
+@Test func snapshotCancellationAtTheCommitBoundaryPreventsPublication() {
+  let volume = ModelVolume()
+  let store = TvmmSnapshotStore(volume: volume)
+  let machine = ModelMachine(pages: 8, cpus: 1, devices: 0)
+  machine.volume = volume
+  machine.touch(page: 3, 30)
+
+  let result = machine.capture(store, 4) {
+    volume.files.keys.contains { $0.hasSuffix(".pending") }
+  }
+  #expect(failure(result) == .cancelled && volume.files.isEmpty)
 }
 
 @Test func snapshotRestoresTheWholeMachineIntoAFreshOne() {

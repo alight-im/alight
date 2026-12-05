@@ -403,7 +403,7 @@ extension UsbSerialFunction {
     let directRates: [UInt32] = [
       75, 150, 300, 600, 1200, 1800, 2400, 3600, 4800, 7200, 9600, 14_400, 19_200,
       28_800, 38_400, 57_600, 115_200, 230_400, 460_800, 614_400, 921_600, 1_228_800,
-      2_457_600, 3_000_000, 6_000_000,
+      2_457_600, 3_000_000, 6_000_000, 12_000_000,
     ]
     if directRates.contains(rate) { return direct(rate) }
     let baseline: UInt64 = 384_000_000
@@ -413,7 +413,7 @@ extension UsbSerialFunction {
     var actual: UInt64
     if variant == .tb {
       // TB: rate = baseline / (mantissa * 2^exponent), with eleven
-      // mantissa bits and a five-bit exponent split over bytes 1 and 2.
+      // mantissa bits and a four-bit exponent split over bytes 1 and 2.
       while mantissa >= 2048, exponent < 15 {
         mantissa >>= 1
         exponent += 1

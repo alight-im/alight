@@ -5,7 +5,7 @@ import PackageDescription
 // sections 10 and 11). The kernel library is strict-memory-safe Swift; the
 // tests are hosted conformance tests.
 let package = Package(
-  name: "TarwinSyscallEdge", platforms: [.macOS(.v15)],
+  name: "TarwinSyscallEdge", platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinSyscallEdge", targets: ["TarwinSyscallEdge"])
   ],

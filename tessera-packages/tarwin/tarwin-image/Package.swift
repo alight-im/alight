@@ -48,7 +48,8 @@ let package = Package(
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
-      path: "tests/TarwinImageLinkTests"),
+      path: "tests/TarwinImageLinkTests",
+      resources: [.copy("TestSigningChain.json")]),
   ],
   swiftLanguageModes: [.v6]
 )

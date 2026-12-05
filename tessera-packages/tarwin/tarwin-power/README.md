@@ -316,9 +316,21 @@ on their own threads converging on the last request, and request and pass
 cost on 16 and 4,096 CPUs), `AcpiFrequencyControlTests`, and in `power-ports`
 `X64PerformancePortTests` and `RvPerformancePortTests`. `sh
 power-ports/check-embedded.sh` compiles both ports for their targets and
-assembles the SBI calls. No kernel composition builds an actuator yet, and
-neither port has written a register on a machine: QEMU's CPUs have none of
-the x64 registers and its firmware has no SBI CPPC extension.
+assembles the SBI calls.
+
+`HostedFrequencyActuator` in `TarwinPowerHosted` is the hosted kernel
+composition's actuator (PW-130). Once the hosted machine's clusters and
+performance request registers have been described, it owns the pinned control
+tables and actuator memory, adapts the machine's register write to
+`PerformanceRequestPort`, and uses the machine's reschedule interrupt for the
+other CPUs' `applyPending` passes. A cluster with no request register keeps
+its cluster number but is not driven. `HostedFrequencyActuatorTests` runs the
+actuator against the real hosted machine: shared and per-CPU registers,
+remote convergence, register loss and invalidation, refusal and retry, and an
+undriven cluster. No kernel composition builds an x64 or rv64 actuator yet,
+and neither architecture port has written a register on a machine: QEMU's
+CPUs have none of the x64 registers and its firmware has no SBI CPPC
+extension.
 
 ### The kind of machine (§26.1, §26.4 rule 3)
 

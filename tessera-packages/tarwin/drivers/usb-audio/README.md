@@ -19,8 +19,10 @@ Audio 1.0 and 2.0) and the `Audio` family it offers.
   ranges, then for each stream selects the setting, sets the rate (the
   clock source in revision 2, the endpoint in revision 1) and moves frames
   between the shared buffer and isochronous transfers. Playback packets
-  carry the rate's frames with the fraction carried over, or what an
-  asynchronous device asks for on its feedback endpoint. The position is
+  carry the rate's frames with the fraction carried over, what an
+  asynchronous device asks for on its feedback endpoint, or the frame
+  counts the device sends on an implicit-feedback input endpoint, in the
+  order they arrive. The position is
   the count of frames in completed transfers, stamped from the
   controller's frame counter carried to the monotonic clock, at least once
   a period. Changes the device reports on its status endpoint (a volume
@@ -38,8 +40,9 @@ Audio 1.0 and 2.0) and the `Audio` family it offers.
   answer with an error; stop closes the session and gives everything back.
 - `UsbAudioSimulation` is a headset for tests, written from the class
   specifications: stereo playback and mono capture in either revision,
-  adaptive or on its own clock with a feedback endpoint. It checks packet
-  sizes, rates and requests against the class rules.
+  adaptive or on its own clock with an explicit or implicit feedback
+  endpoint. It checks packet sizes, rates and requests against the class
+  rules.
 
 ## Tests
 
@@ -56,6 +59,5 @@ period however long the streams have run.
 
 - A conformer of `UsbAudioEnvironment` over the driver runtime, which does
   not exist yet.
-- Implicit feedback (an asynchronous playback endpoint that takes its rate
-  from the capture stream), revision 3, compressed and 8-bit formats,
-  selector and mixer controls, clock selectors, DSP offload (13.1 item 3).
+- Revision 3, compressed and 8-bit formats, selector and mixer controls,
+  clock selectors, DSP offload (13.1 item 3).

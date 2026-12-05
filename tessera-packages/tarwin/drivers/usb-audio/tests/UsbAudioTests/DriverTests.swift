@@ -154,6 +154,34 @@ final class DriverTests: XCTestCase {
     }
   }
 
+  /// A device that carries its pacing as input data on the playback
+  /// setting (implicit feedback) is followed exactly: each input packet's
+  /// frame count becomes an output packet's frame count.
+  func testImplicitFeedbackPlaybackFollowsTheDevicesClock() throws {
+    for (two, interval, offset) in [(false, UInt8(4), 900), (true, 4, -900), (true, 1, 900)] {
+      let rig = try Rig(
+        options {
+          $0.revisionTwo = two
+          $0.implicitFeedback = true
+          $0.clockOffset = offset
+          $0.interval = interval
+        })
+      try rig.start()
+      let setting = rig.function.streams[0].settings[0]
+      XCTAssertNil(setting.feedback)
+      XCTAssertEqual(setting.implicitFeedback?.address, 0x84)
+      let bytes = pattern(4 * 48000 * 2, seed: 11)
+      try play(rig, bytes, rate: 48000)
+      XCTAssertEqual(heard(rig), bytes)
+      let intervals = rig.headset.packetFrames.count
+      let nominal = intervals * 48000 * rig.headset.servicePeriod / 1_000_000
+      let expected = nominal + nominal * offset / 1_000_000
+      XCTAssertLessThanOrEqual(abs(rig.headset.playedFrames - expected), 8, "\(two) \(interval)")
+      XCTAssertGreaterThan(abs(rig.headset.playedFrames - nominal), 40)
+      rig.assertClean()
+    }
+  }
+
   /// A client that writes nothing is played silence, counted, and what it
   /// writes later is played whole.
   func testUnderrunPlaysSilenceAndCountsIt() throws {

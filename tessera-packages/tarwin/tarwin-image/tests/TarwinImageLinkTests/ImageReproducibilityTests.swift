@@ -3,20 +3,6 @@ import TarwinImage
 import TarwinImageLink
 import Testing
 
-/// The certificate chain of tarboot's recorded signed boot set, as verifiers
-/// read it.
-private func recordedChain() throws -> [UInt8] {
-  let signature = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    .deletingLastPathComponent()
-    .appendingPathComponent("tarboot/tests/TarbootTests/SignedBootSet/BOOT.SIG")
-  let bytes = [UInt8](try Data(contentsOf: signature))
-  try #require(bytes.count > 8)
-  let count = (0..<4).reduce(0) { $0 | Int(bytes[4 + $1]) << ($1 * 8) }
-  try #require(bytes.count >= 8 + count)
-  return Array(bytes[8..<(8 + count)])
-}
-
 // Reproducibility of artifact construction beyond what the link and signing
 // suites pin: the order the metadata's feature names are listed in cannot
 // change the image (note 5 sorts them), and completing a signature touches
@@ -51,11 +37,10 @@ private func unsigned(_ architecture: KernelImageArchitecture) throws -> [UInt8]
 
 @Test func completingASignatureTouchesOnlyTheSignatureBytes() throws {
   let prepared = try prepareImageSignature(
-    unsigned(.aarch64), architecture: .aarch64, chain: recordedChain())
+    unsigned(.aarch64), architecture: .aarch64, chain: testChain().chain)
+  let proof = testSignatures(prepared.message)
   let completed = try completeImageSignature(
-    prepared,
-    ed25519: [UInt8](repeating: 0x11, count: ed25519SignatureBytes),
-    mldsa65: [UInt8](repeating: 0x22, count: mldsa65SignatureBytes))
+    prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
   let signatures = prepared.signatures
   #expect(
     completed.count == prepared.bytes.count

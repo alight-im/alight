@@ -174,6 +174,10 @@ public struct HostMemory: ~Copyable, Sendable {
       flags = VM_FLAGS_FIXED | (overwrite ? VM_FLAGS_OVERWRITE : 0)
     }
     let protection = access.vmProtection
+    // `mach_vm_map` over a memory entry rejects the call unless the maximum
+    // protection carries `VM_PROT_IS_MASK`, marking the value as a mask of
+    // the protections the mapping may later take rather than a fixed
+    // maximum; the memory entry itself still clips the access.
     let result = mach_vm_map(mach_task_self_, &address, mach_vm_size_t(length), 0, flags,
       rawName, offset, copy ? 1 : 0, protection,
       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_IS_MASK, VM_INHERIT_NONE)

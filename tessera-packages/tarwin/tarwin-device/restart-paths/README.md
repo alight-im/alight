@@ -21,7 +21,9 @@ separate from `tarwin-device/kernel` because the queue packages depend on
    under that queue's serialization, says whether the replacement driver
    has attached its rings, takes retired packets and reclaimed receive
    buffers, signals the stream gap, ends stream service objects, and
-   receives the diagnostics and the restart report.
+   receives the diagnostics and the restart report. Ending a stream service
+   is a required conscious implementation even in a machine that attaches
+   none; there is no accidental no-op default.
 4. Pass `DeviceDataPathHardware(paths:machine:)` wherever
    `KernelDeviceRestarts` and `RestartTeardown` take a
    `DeviceRestartHardware`, and admit leases with

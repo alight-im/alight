@@ -70,6 +70,35 @@ bytes, the refusals and the drain, plus flat encode/commit/finish cost over
 thousands of retired batches. Run `nice -n 10 swift test -j 2 --filter
 KMetalCommandBuffer`.
 
+## Performance counters
+
+`KMetalCounterTable` is the performance counters of one adapter (Tarwin.md
+section 22.10 rule 3). A counter is a device resource: the driver registers
+each hardware counter once with its scope and the exact hardware fact of
+per-context attribution isolation (`KMetalCounterDevice` is the family's
+read and reset access), and at most one context holds it at a time. Opening
+validates the driver's proofs, never the client's request: any open needs a
+live context carrying the `performance` operation class, which it has only
+when the kernel's entitlement query admitted `tessera.kmetal.performance`;
+a context-scoped counter opens only when the hardware isolates attribution,
+since an unisolated one would report other clients' work; an adapter-wide
+counter opens only with the driver's proof of the broader profiling
+authority (the system-wide profiling authority of section 28), because it
+can reveal every client's activity. The table keeps no values — the device
+is the counter — and when a context's epoch ends every counter it held is
+reset through the device and the hold dies with the epoch, so no client
+reads counter state another client's work produced; a counter the device
+does not reset is unregistered rather than reused with uncertain state.
+`open`, `read` and `close` are a direct index plus a generation; ending a
+context walks the table once, bounded by the hardware counters that exist.
+
+The package decision the rule leaves open: the broader profiling authority
+reaches the table as the `adapterWideAuthority` proof bit of `open`, which
+the driver answers from its own kernel query, because the seven GPU
+operation entitlements of section 25.4 name no adapter-wide class and the
+operation word a context carries is exactly those seven. Tests:
+`KMetalCounterTests`.
+
 ## Exported shared events
 
 A queue's shared event can be exported as a Tarwin fence (Tarwin.md section 22.9, decision GP-061). Wrap the family backend in `KMetalExportedPresentation(base:fence:value:)` and make the queue with `KMetalPresentationQueue(context:exporting:)`: the event starts at the value the fence holds, and each time it advances, for the completion or the failure of exactly the work that was given that point, the queue calls the backend's `eventAdvanced(to:)` and the wrapper signals the fence. Submitting, a full ring, an empty poll and the compositor's release do not. A fence that refuses a signal is not signaled again (`fenceLost`).

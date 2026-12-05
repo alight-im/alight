@@ -142,4 +142,14 @@ cat "$here/MachineCheckProbe/stack-depth.annotations" >>"$out/check.annotations"
 "$tool" "$out/machine-check-probe.elf" --annotations "$out/check.annotations" | tee "$out/log"
 grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 
+# The kernel floating-point probe links the vector bracket's save and restore
+# with the kernel's whole exception path; the bracket entry is in what was
+# measured.
+sh "$here/KernelFloatingPointProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/fp.annotations"
+cat "$here/KernelFloatingPointProbe/stack-depth.annotations" >>"$out/fp.annotations"
+"$tool" "$out/kernel-floating-point-probe.elf" --annotations "$out/fp.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/kernel-floating-point-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
+
 echo "x64 stack depth: exact fixture depth, 80% boundary and every refusal passed"

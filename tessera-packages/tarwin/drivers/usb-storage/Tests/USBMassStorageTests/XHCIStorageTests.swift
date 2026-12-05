@@ -239,10 +239,11 @@ private final class SimulatedMassStorage: SimulatedUsbDevice {
 
 
 /// A USB Attached SCSI disk behind the simulated xHCI controller. It uses the
-/// four pipe identities rather than endpoint order, requires a readiness IU
-/// before either data direction, and returns SCSI status in a status IU. In
-/// SuperSpeed mode its status and data pipes are keyed by the command-tag
-/// stream; in high-speed mode every transfer uses stream zero.
+/// four pipe identities rather than endpoint order and returns SCSI status in
+/// a status IU. In SuperSpeed mode its status and data pipes are keyed by the
+/// command-tag stream and data transfers are posted before the command; in
+/// high-speed mode every transfer uses stream zero and a readiness IU comes
+/// before either data direction.
 private final class SimulatedUASStorage: SimulatedUsbDevice {
   static let blockBytes = 512
   private var medium: [UInt8]
@@ -423,10 +424,10 @@ private final class SimulatedUASStorage: SimulatedUsbDevice {
           }
         case .input(let bytes):
           phase = .inputData(tag: tag, cdb: cdb, transferBytes: bytes)
-          queue(ready(6, tag: tag), tag: tag)
+          if !streamed { queue(ready(6, tag: tag), tag: tag) }
         case .output(let bytes):
           phase = .outputData(tag: tag, cdb: cdb, bytes: [], transferBytes: bytes)
-          queue(ready(7, tag: tag), tag: tag)
+          if !streamed { queue(ready(7, tag: tag), tag: tag) }
         }
         return .ack
       case 5:
@@ -493,6 +494,10 @@ private final class SimulatedUASStorage: SimulatedUsbDevice {
       finish(status, tag: tag)
       return .ack
     default:
+      // A posted SuperSpeed stream can arrive before the command IU reaches
+      // the target; the endpoint NAKs it and the host asks again. Without
+      // streams, data before WRITE_READY is a protocol error.
+      if streamed { return .nak }
       noteProtocolError("data-out without WRITE_READY")
       return .stall
     }
@@ -521,6 +526,7 @@ private final class SimulatedUASStorage: SimulatedUsbDevice {
       finish(answer.status, tag: tag)
       return .data(answer.bytes)
     default:
+      if streamed { return .nak }
       noteProtocolError("data-in without READ_READY")
       return .stall
     }

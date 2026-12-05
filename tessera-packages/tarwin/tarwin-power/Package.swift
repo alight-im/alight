@@ -66,6 +66,7 @@ let package = Package(
       name: "TarwinPowerHosted",
       dependencies: [
         "TarwinPower",
+        .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
       ]),
