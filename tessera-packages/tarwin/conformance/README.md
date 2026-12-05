@@ -131,15 +131,18 @@ That is direct user-mode kernel evidence distinct from
 `integration.hosted-kernel-conformance` is the end-to-end evidence path for
 the sibling `tarwin-arch-hosted/conformance` driver. It builds the real
 `tarwin-hosted-conformance` executable through the compile queue, boots
-twenty-seven fresh hosted kernel compositions across objects/IPC, syscall
-dispatch and user-copy isolation, scheduling, the time cases, memory, loader
-integrity, security admission, the whole boot-and-update behavior set and
-exact limits, then validates the strict `tarwin-hosted-conformance` index and
-one `tarwin-hosted-case` capture per key. The host-suite runner publishes that
+fifty-six fresh hosted kernel compositions across objects/IPC, syscall
+dispatch and user-copy isolation, the implemented scheduling cases, the time
+cases, the complete memory, allocator, loader and security behavior
+populations, the whole boot-and-update behavior set and the exact CPU limit,
+then validates the strict `tarwin-hosted-conformance` index and one
+`tarwin-hosted-case` capture per key. The host-suite runner publishes that
 index and every capture from the entry work directory. The supplemental
-`hosted.syscall.*` case is deliberately absent from acceptance traceability;
+`hosted.syscall.*` cases are deliberately absent from acceptance traceability;
 all of these rows are hosted development evidence and can never satisfy the
-three-ISA acceptance requirement.
+three-ISA acceptance requirement. Device, power, probe, trace and deep-limit
+hosted cases remain outside this recurring core gate even when the driver
+implements them.
 
 The hosted user-mode ABI lane is part of the same registry rather than only
 the platform gate: `syscall.libtessera-native-backend`,
