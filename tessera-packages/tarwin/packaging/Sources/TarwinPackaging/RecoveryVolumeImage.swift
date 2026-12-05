@@ -57,10 +57,10 @@ private func clustersNeeded(for fileSizes: [UInt64], clusterBytes: Int, director
   return clusters
 }
 
-private func fat16Geometry(fileSizes: [UInt64]) -> RecoveryVolumeImageGeometry? {
+private func fat16Geometry(fileSizes: [UInt64], directories: Int = 3) -> RecoveryVolumeImageGeometry? {
   for sectorsPerCluster in [1, 2, 4, 8, 16, 32, 64] {
     let clusterBytes = sectorsPerCluster * recoveryVolumeSectorBytes
-    let needed = clustersNeeded(for: fileSizes, clusterBytes: clusterBytes, directories: 3)
+    let needed = clustersNeeded(for: fileSizes, clusterBytes: clusterBytes, directories: directories)
     // The whole-structure reader admits the conservative FAT16 bound it
     // validates everywhere else; staying inside it keeps every image readable
     // by both Tarwin FAT implementations.
@@ -79,10 +79,10 @@ private func fat16Geometry(fileSizes: [UInt64]) -> RecoveryVolumeImageGeometry? 
   return nil
 }
 
-private func fat32Geometry(fileSizes: [UInt64]) -> RecoveryVolumeImageGeometry? {
+private func fat32Geometry(fileSizes: [UInt64], directories: Int = 4) -> RecoveryVolumeImageGeometry? {
   for sectorsPerCluster in [8, 16, 32, 64] {
     let clusterBytes = sectorsPerCluster * recoveryVolumeSectorBytes
-    let needed = clustersNeeded(for: fileSizes, clusterBytes: clusterBytes, directories: 4)
+    let needed = clustersNeeded(for: fileSizes, clusterBytes: clusterBytes, directories: directories)
     let clusters = max(65_525, needed)
     // Keeping below this bound lets every Tarwin FAT reader scan the volume,
     // including the bounded whole-image reader, while still covering the two
@@ -105,6 +105,14 @@ private func fat32Geometry(fileSizes: [UInt64]) -> RecoveryVolumeImageGeometry? 
 /// FAT32 is required for larger recovery media.
 func recoveryVolumeImageGeometry(fileSizes: [UInt64]) -> RecoveryVolumeImageGeometry? {
   fat16Geometry(fileSizes: fileSizes) ?? fat32Geometry(fileSizes: fileSizes)
+}
+
+/// Geometry of a volume whose files live directly in its root directory.
+/// FAT16 has a fixed root directory area while FAT32 spends one cluster on
+/// its root, so only the FAT32 root itself is part of the allocation count.
+func rootFileVolumeImageGeometry(fileSizes: [UInt64]) -> RecoveryVolumeImageGeometry? {
+  fat16Geometry(fileSizes: fileSizes, directories: 0)
+    ?? fat32Geometry(fileSizes: fileSizes, directories: 1)
 }
 
 /// A raw volume image file as positional mutable media. Creation sizes the
@@ -134,7 +142,10 @@ final class RecoveryVolumeImageFile: MutableVolumeMedia {
   }
 
   init?(updatingAt path: String) {
-    guard let file = FileHandle(forUpdatingAtPath: path),
+    // Validation is positional reading even though the same type can back a
+    // mutable image; a read-only artifact must still validate. Writes through
+    // such a handle simply fail and remain fail-closed.
+    guard let file = FileHandle(forUpdatingAtPath: path) ?? FileHandle(forReadingAtPath: path),
       let byteCount = try? file.seekToEnd()
     else { return nil }
     self.file = file

@@ -35,6 +35,20 @@ public enum SyscallBlockingPrimitive: Equatable, Sendable {
   case serviceReceive
   case virtualCpuRun
   case fenceWait
+  /// `Channel.call` in its blocking form: the port word is zero, so the
+  /// caller parks for the reply, its deadline, cancellation or the peer's
+  /// close instead of completing on a port (IP-056).
+  case channelCall
+}
+
+/// `Channel.call` is one call number with two forms chosen by its port word
+/// (IP-056): a handle name is never zero, so a zero port word selects the
+/// blocking form and anything else the asynchronous one. The blocking
+/// primitive is therefore operand-selected and cannot come from the
+/// number-only table below; the asynchronous form has no blocking primitive
+/// because the call returns once the submission is taken on.
+public func syscallChannelCallPrimitive(port: UInt64) -> SyscallBlockingPrimitive? {
+  port == 0 ? .channelCall : nil
 }
 
 public func syscallBlockingPrimitive(of number: UInt64) -> SyscallBlockingPrimitive? {
@@ -107,7 +121,10 @@ public func syscallBlockingRestartDisposition(
     switch primitive {
     case .virtualCpuRun:
       return .finishCancelledRun
-    case .fenceWait:
+    case .fenceWait, .channelCall:
+      // A blocking Channel.call's own contract ends the wait on
+      // cancellation (IP-050, IP-056): the reply is still looked for first,
+      // so only a cancellation that finds no reply completes as Cancelled.
       return .finishCancelled
     default:
       return .notApplicable

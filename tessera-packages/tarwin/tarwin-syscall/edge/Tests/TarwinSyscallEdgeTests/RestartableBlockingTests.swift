@@ -115,4 +115,41 @@ final class RestartableBlockingTests: XCTestCase {
         primitive: .threadSleep, event: .explicitCancel, parkEnd: .pending),
       .notApplicable)
   }
+
+  func testBlockingChannelCallEndsOnReplyDeadlineAndCancellation() {
+    // The reply or the peer's close is the operation's own result.
+    XCTAssertEqual(
+      restartableBlockingEventEffect(
+        primitive: .channelCall, event: .objectCompletion, parkEnd: .pending,
+        conditionSatisfied: true),
+      .finishWithOperationResult)
+    // A passed deadline finishes the call as Timeout while no reply stands.
+    XCTAssertEqual(
+      restartableBlockingEventEffect(
+        primitive: .channelCall, event: .deadline, parkEnd: .pending),
+      .finishTimeout)
+    // Cancellation is part of this primitive's contract.
+    XCTAssertEqual(
+      restartableBlockingEventEffect(
+        primitive: .channelCall, event: .explicitCancel, parkEnd: .pending),
+      .finishCancelled)
+    // A wake without a reason re-collects: with a reply at the head the call
+    // completes, otherwise it stays parked.
+    XCTAssertEqual(
+      restartableBlockingEventEffect(
+        primitive: .channelCall, event: .spuriousSchedulerWake, parkEnd: .pending,
+        conditionSatisfied: true),
+      .finishWithOperationResult)
+    XCTAssertEqual(
+      restartableBlockingEventEffect(
+        primitive: .channelCall, event: .spuriousSchedulerWake, parkEnd: .pending,
+        conditionSatisfied: false),
+      .remainParked)
+    // A completion that already claimed the exactly-once token wins over
+    // every later event, cancellation included.
+    XCTAssertEqual(
+      restartableBlockingEventEffect(
+        primitive: .channelCall, event: .explicitCancel, parkEnd: .completed),
+      .useExistingTerminal(.completed))
+  }
 }

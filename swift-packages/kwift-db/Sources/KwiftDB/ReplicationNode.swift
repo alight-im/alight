@@ -648,9 +648,12 @@ public actor ReplicationNode {
   }
 
   private func lastPosition() async throws -> (index: Number, term: Number) {
-    if let last = try await log.entries(after: snapshot?.index ?? .zero).last { return (last.index, last.term) }
-    if let snapshot { return (snapshot.index, snapshot.term) }
-    return (.zero, .zero)
+    // `lastIndex` is the node's newest log position on every path that writes
+    // one: recovery, append, truncation and snapshot installation keep it in
+    // step with the log. Elections and vote decisions must not reread the
+    // whole retained log to rediscover it; only the last entry's term is a
+    // point read away.
+    return (lastIndex, try await term(at: lastIndex))
   }
 
   private func term(at index: Number) async throws -> Number {

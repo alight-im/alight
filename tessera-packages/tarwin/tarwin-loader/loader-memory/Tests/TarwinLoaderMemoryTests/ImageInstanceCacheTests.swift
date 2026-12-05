@@ -314,4 +314,49 @@ final class ImageInstanceCacheTests: XCTestCase {
     XCTAssertEqual(cache.holds, 0)
     XCTAssertTrue(cache.validate())
   }
+
+  // The cache's pinned backing storage is one ownership contract whether it
+  // is independently allocated or carved out of one pinned block. Overlap of
+  // any two typed extents is refused before the cache writes either one.
+  func testOverlappingPinnedCacheStorageIsRefused() {
+    func align(_ value: Int, _ alignment: Int) -> Int {
+      (value + alignment - 1) & ~(alignment - 1)
+    }
+    func buffer<T>(
+      _ type: T.Type, in raw: UnsafeMutableRawBufferPointer, at offset: Int, count: Int
+    ) -> UnsafeMutableBufferPointer<T> {
+      UnsafeMutableBufferPointer(
+        start: (raw.baseAddress! + offset).assumingMemoryBound(to: T.self), count: count)
+    }
+
+    let nodeBytes = MemoryLayout<ImageSharingCacheNode>.stride
+    let codeBytes = MemoryLayout<ImageCodeState>.stride
+    var end = max(nodeBytes, codeBytes)
+    let dataAt = align(end, MemoryLayout<ImageDataState>.alignment)
+    end = dataAt + MemoryLayout<ImageDataState>.stride
+    let recordAt = align(end, MemoryLayout<ImageInstanceRecord>.alignment)
+    end = recordAt + MemoryLayout<ImageInstanceRecord>.stride
+    let attachmentAt = align(end, MemoryLayout<ImageAttachment>.alignment)
+    end = attachmentAt + MemoryLayout<ImageAttachment>.stride
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: end, alignment: 64)
+    defer { raw.deallocate() }
+    // Nodes and code deliberately start at the same byte; the remaining
+    // extents are disjoint, so only that overlap can be the refusal.
+    let nodes = buffer(ImageSharingCacheNode.self, in: raw, at: 0, count: 1)
+    let codes = buffer(ImageCodeState.self, in: raw, at: 0, count: 1)
+    let datas = buffer(ImageDataState.self, in: raw, at: dataAt, count: 1)
+    let records = buffer(ImageInstanceRecord.self, in: raw, at: recordAt, count: 1)
+    let attachments = buffer(ImageAttachment.self, in: raw, at: attachmentAt, count: 1)
+
+    XCTAssertFalse(imageCachePinnedMemoryOwnership(
+      nodes: nodes, codes: codes, datas: datas, records: records, attachments: attachments))
+    if let invalidCache = ImageInstanceCache(
+      nodes: nodes, codes: codes, datas: datas, records: records, attachments: attachments)
+    {
+      XCTFail("overlapping pinned cache storage made a cache")
+      _ = invalidCache.validate()
+    }
+  }
+
 }

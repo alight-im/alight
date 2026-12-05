@@ -389,6 +389,49 @@ comes from the signed train and recovery boot-set validation. Foreign or
 reordered entries, trailing bytes, a tampered member and noncanonical ZIP
 spelling all fail closed.
 
+## macOS release disk images
+
+`macosimage` is the macOS-native attachable form of the same complete release
+layout. It emits one read-only uncompressed UDIF image. The UDIF media bytes
+are a deterministic MBR-partitioned disk whose single FAT16 or FAT32 volume
+carries exactly the six release artifacts followed by `release.trl` at the
+volume root, in canonical order. The volume is formatted by this package with
+epoch timestamps; no host disk-image, partition or formatting tool is part of
+production, so one authenticated release produces one byte sequence on every
+host.
+
+```
+tarwin-package-pack macosimage --release <release-directory> --output <release.dmg> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack macosimagecheck --release-disk-image <release.dmg> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+The image uses one uncompressed UDIF block run over the whole MBR disk. Its
+CRC-32 data, block and master checksums make transport corruption detectable
+by macOS, but those checksums are not installation trust. Staging validates
+the release first and then re-checks every artifact digest in the same pass
+that copies it into the volume; `release.trl` is encoded from the validated
+inventory rather than reread. Output is written to a temporary sibling,
+synchronized and moved into place only when complete, never replacing an
+existing output.
+
+`macosimagecheck` fails closed on any noncanonical byte spelling: malformed
+or nonexact UDIF XML/trailer/checksums, nonzero pre-partition padding,
+foreign MBR partitions, malformed FAT structure, missing/duplicate/foreign
+root entries, or unexpected filesystem state. It extracts the exact root
+namespace into a private temporary directory and validates it exactly as
+`releasecheck` validates a release layout, then requires that the release
+inventory imply the same deterministic FAT geometry, partition table and disk
+length. Finder metadata or any other write cannot therefore be accepted as a
+Tarwin release image.
+
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
@@ -701,6 +744,8 @@ self-contained release layout carrying both recovery image forms and its
 canonical inventory codec,
 `stageMacOSTrainReleaseArchive` and `validateMacOSTrainReleaseArchive` for
 the macOS-native ZIP64 transport of that layout,
+`stageMacOSTrainReleaseDiskImage` and `validateMacOSTrainReleaseDiskImage`
+for the attachable read-only UDIF transport of that layout,
 plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact,
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,
