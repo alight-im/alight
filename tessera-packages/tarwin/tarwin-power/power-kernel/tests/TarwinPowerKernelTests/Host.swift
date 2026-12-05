@@ -119,6 +119,8 @@ final class Host: @unchecked Sendable {
   private(set) var resumed: [(process: UInt64, deadline: UInt64)] = []
   private(set) var announced: [UInt64] = []
   private(set) var thermalPollDeadlines: [UInt64] = []
+  var powerDeadlineHandler: ((UInt64) -> Void)?
+  var thermalPollDeadlineHandler: ((UInt64) -> Void)?
   private(set) var infoPublications = 0
   private(set) var signalChanges = 0
   private(set) var destroyedElsewhere = 0
@@ -703,6 +705,7 @@ final class Host: @unchecked Sendable {
     }
     func powerDeadlineChanged(_ deadline: UInt64) {
       host.record { if $0.recording { $0.announced.append(deadline) } }
+      host.powerDeadlineHandler?(deadline)
     }
     func powerInfoPublished() {
       host.record { if $0.recording { $0.infoPublications += 1 } }
@@ -798,6 +801,7 @@ final class Host: @unchecked Sendable {
     }
     func powerThermalPollDeadlineChanged(_ deadline: UInt64) {
       host.record { if $0.recording { $0.thermalPollDeadlines.append(deadline) } }
+      host.thermalPollDeadlineHandler?(deadline)
     }
 
     /// The test plane: device 0 depends on 1 depends on 2, so a shutdown

@@ -1602,6 +1602,24 @@ let package = Package(
 EOF
     refuse_kmir_input "unsafe build flags refused" "unsafe build flags"
 
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let injectedFlags = ["-I/opt/private"]
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(
+            name: "kmir",
+            cSettings: [.unsafeFlags(
+                /* "-enable-builtin-module", "-O" */
+                injectedFlags)])
+    ]
+)
+EOF
+    refuse_kmir_input "computed unsafe flags are not hidden by comment literals" \
+        "unsafe build flags"
+
     # Parent traversal that escapes the checkout must remain an escape. If it
     # were collapsed at the root, this dependency would be mistaken for the
     # root-relative `outside` fixture below and mirror/export the wrong tree.

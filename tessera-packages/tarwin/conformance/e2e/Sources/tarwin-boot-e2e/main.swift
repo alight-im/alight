@@ -8,8 +8,8 @@ import Foundation
 //   tarwin-boot-e2e tarboot <architecture> <configuration> <build outcome> <console capture|-> <kernel stage> [<ledger>] [--record]
 //   tarwin-boot-e2e tarboot-state <console capture>
 //   tarwin-boot-e2e ledger-check <ledger> <architecture>:<configuration>...
-//   tarwin-boot-e2e composition-check <ledger> <architecture>:<configuration>:<build outcome>...
-//   tarwin-boot-e2e w0-check <ledger> <architecture>:signed-w0:<builds|unbuildable>...
+//   tarwin-boot-e2e composition-check [--report <tsv>] <ledger> <architecture>:<configuration>:<build outcome>...
+//   tarwin-boot-e2e w0-check [--report <tsv>] <ledger> <architecture>:signed-w0:<builds|unbuildable>...
 //   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard|shootdown|lockup> <kernel stage> <previous panic word> <panic tails word> <panic code digits> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
@@ -122,53 +122,90 @@ func ledgerCheck(_ arguments: [String]) -> Never {
   exit(0)
 }
 
+/// Split a leading `--report <path>` option from a check's arguments. The
+/// report is the machine-readable evidence the host-suite runner preserves
+/// out of the checker's scratch work directory.
+func splitReport(_ arguments: [String]) -> (report: String?, rest: [String]) {
+  if arguments.count >= 2, arguments[0] == "--report" {
+    return (arguments[1], Array(arguments.dropFirst(2)))
+  }
+  return (nil, arguments)
+}
+
+/// Write the check's machine-readable rows when the run was given a report
+/// path. A report that cannot be written is missing evidence, so the check
+/// is unavailable rather than passed.
+func writeReport(_ report: BoundaryValidationReport, to path: String?) {
+  guard let path else { return }
+  do {
+    try Data(report.text.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+  } catch { fail("cannot write report " + path + ": \(error)") }
+}
+
 /// Check the composition outcomes a bootless artifact run established against
 /// the direct-kernel entries of the ledger. This never boots anything and
 /// therefore never advances a boundary itself: when a composition that was
 /// unbuildable now builds, the run fails until the QEMU boot is performed and
 /// the new boundary is recorded in the same change.
 func compositionCheck(_ arguments: [String]) -> Never {
-  guard arguments.count >= 2, let bytes = FileManager.default.contents(atPath: arguments[0])
-  else { fail("usage: composition-check <ledger> <architecture>:<configuration>:<build outcome>...") }
+  let (reportPath, positional) = splitReport(arguments)
+  guard positional.count >= 2, let bytes = FileManager.default.contents(atPath: positional[0])
+  else { fail("usage: composition-check [--report <tsv>] <ledger> <architecture>:<configuration>:<build outcome>...") }
   let ledger: BoundaryLedger
   do { ledger = try BoundaryLedger(text: String(decoding: bytes, as: UTF8.self)) } catch {
-    fail("malformed ledger " + arguments[0] + ": \(error)")
+    fail("malformed ledger " + positional[0] + ": \(error)")
   }
   var failures = 0
-  for argument in arguments.dropFirst() {
+  var report = BoundaryValidationReport()
+  for argument in positional.dropFirst() {
     let parts = argument.split(separator: ":", omittingEmptySubsequences: false)
     guard parts.count == 3, let architecture = Architecture(rawValue: String(parts[0])),
       let build = BuildOutcome(rawValue: String(parts[2]))
-    else { fail("usage: composition-check <ledger> <architecture>:<configuration>:<build outcome>...") }
+    else { fail("usage: composition-check [--report <tsv>] <ledger> <architecture>:<configuration>:<build outcome>...") }
     let key = BoundaryLedger.Key(architecture: architecture, configuration: String(parts[1]))
     let consistency: CompositionConsistency
     do { consistency = try ledger.compositionConsistency(for: key, build: build) } catch {
       fail("composition-check: \(key.configuration) is not a direct kernel configuration")
     }
     let name = key.architecture.rawValue + " " + key.configuration
+    var verdict: BoundaryValidationReport.Verdict = .agrees
+    var detail = "-"
     switch consistency {
     case .agrees:
       print(name + ": composition evidence agrees with the recorded boundary")
     case .unrecorded:
       print(name + ": UNRECORDED: the ledger has no entry for this boot")
+      verdict = .unrecorded
       failures += 1
     case .compositionRegressed(let recorded):
       print(name + ": REGRESSED: the composition no longer builds; the ledger records " + describe(recorded))
+      verdict = .regressed
+      detail = describe(recorded)
       failures += 1
     case .compositionBoundaryStale(let recorded, let build):
       print(
         name + ": STALE: the composition is " + build.rawValue
           + "; the ledger still records " + describe(recorded)
           + ". Boot it under QEMU and record the new boundary")
+      verdict = .stale
+      detail = describe(recorded)
       failures += 1
     case .partialMarkerMissing(let recorded):
       print(name + ": INCONSISTENT: a partial composition's partial marker is missing from " + describe(recorded))
+      verdict = .inconsistent
+      detail = describe(recorded)
       failures += 1
     case .partialMarkerStale(let recorded):
       print(name + ": INCONSISTENT: a complete composition is recorded with the partial marker in " + describe(recorded))
+      verdict = .inconsistent
+      detail = describe(recorded)
       failures += 1
     }
+    report.record(
+      architecture: key.architecture.rawValue, configuration: key.configuration,
+      verdict: verdict, detail: detail)
   }
+  writeReport(report, to: reportPath)
   exit(failures == 0 ? 0 : 1)
 }
 
@@ -176,18 +213,20 @@ func compositionCheck(_ arguments: [String]) -> Never {
 /// ledger. A newly assembling image makes only the exact unbuildable boundary
 /// stale; boundaries past it already imply that the image assembled.
 func w0Check(_ arguments: [String]) -> Never {
-  guard arguments.count >= 2, let bytes = FileManager.default.contents(atPath: arguments[0])
-  else { fail("usage: w0-check <ledger> <architecture>:signed-w0:<builds|unbuildable>...") }
+  let (reportPath, positional) = splitReport(arguments)
+  guard positional.count >= 2, let bytes = FileManager.default.contents(atPath: positional[0])
+  else { fail("usage: w0-check [--report <tsv>] <ledger> <architecture>:signed-w0:<builds|unbuildable>...") }
   let ledger: BoundaryLedger
   do { ledger = try BoundaryLedger(text: String(decoding: bytes, as: UTF8.self)) } catch {
-    fail("malformed ledger " + arguments[0] + ": \(error)")
+    fail("malformed ledger " + positional[0] + ": \(error)")
   }
   var failures = 0
-  for argument in arguments.dropFirst() {
+  var report = BoundaryValidationReport()
+  for argument in positional.dropFirst() {
     let parts = argument.split(separator: ":", omittingEmptySubsequences: false)
     guard parts.count == 3, let architecture = Architecture(rawValue: String(parts[0])),
       parts[2] == "builds" || parts[2] == "unbuildable"
-    else { fail("usage: w0-check <ledger> <architecture>:signed-w0:<builds|unbuildable>...") }
+    else { fail("usage: w0-check [--report <tsv>] <ledger> <architecture>:signed-w0:<builds|unbuildable>...") }
     let key = BoundaryLedger.Key(architecture: architecture, configuration: String(parts[1]))
     let consistency: W0Consistency
     do {
@@ -196,22 +235,33 @@ func w0Check(_ arguments: [String]) -> Never {
       fail("w0-check: \(key.configuration) is not the signed W0 configuration")
     }
     let name = key.architecture.rawValue + " " + key.configuration
+    var verdict: BoundaryValidationReport.Verdict = .agrees
+    var detail = "-"
     switch consistency {
     case .agrees:
       print(name + ": W0 artifact evidence agrees with the recorded boundary")
     case .unrecorded:
       print(name + ": UNRECORDED: the ledger has no entry for this boot")
+      verdict = .unrecorded
       failures += 1
     case .imageRegressed(let recorded):
       print(name + ": REGRESSED: the signed W0 artifact no longer assembles; the ledger records " + describe(recorded))
+      verdict = .regressed
+      detail = describe(recorded)
       failures += 1
     case .imageBoundaryStale(let recorded):
       print(
         name + ": STALE: the signed W0 artifact assembles; the ledger still records "
           + describe(recorded) + ". Boot it under QEMU and record the new boundary")
+      verdict = .stale
+      detail = describe(recorded)
       failures += 1
     }
+    report.record(
+      architecture: key.architecture.rawValue, configuration: key.configuration,
+      verdict: verdict, detail: detail)
   }
+  writeReport(report, to: reportPath)
   exit(failures == 0 ? 0 : 1)
 }
 

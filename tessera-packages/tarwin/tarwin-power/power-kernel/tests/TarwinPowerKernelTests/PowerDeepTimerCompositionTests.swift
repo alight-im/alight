@@ -1,3 +1,4 @@
+import TarwinPower
 import TarwinPowerKernel
 import TarwinTime
 import TarwinTimeDeep
@@ -22,6 +23,112 @@ private struct CompositionHardware: DeepDeadlineTimerHardware {
   mutating func cancelDeadline() {
     programmed = nil
     cancels += 1
+  }
+}
+
+
+/// Pinned lane, router, hardware and power/thermal spaces arranged exactly as
+/// a composition arranges them. The host machine's deadline hooks route
+/// through the router, so tests exercise the reentrant announcements made by
+/// the real spaces rather than a mock of them.
+private final class RoutedDeadlineRig: @unchecked Sendable {
+  private var monotonicSlots: UnsafeMutableBufferPointer<TimerSlot>
+  private var bootSlots: UnsafeMutableBufferPointer<TimerSlot>
+  private var centerSlots: UnsafeMutableBufferPointer<DeepDeadlineSlot>
+  let lane: UnsafeMutablePointer<DeepTimerLane>
+  let router: UnsafeMutablePointer<KernelPowerDeadlineRouter>
+  let hardware: UnsafeMutablePointer<CompositionHardware>
+  let clock: SystemClocks
+  let host: Host
+
+  init(centerSlots count: Int = 8) {
+    let monotonicStorage: UnsafeMutableBufferPointer<TimerSlot> = .allocate(capacity: 8)
+    let bootStorage: UnsafeMutableBufferPointer<TimerSlot> = .allocate(capacity: 8)
+    let centerStorage: UnsafeMutableBufferPointer<DeepDeadlineSlot> = .allocate(capacity: count)
+    for index in 0..<8 {
+      monotonicStorage.initializeElement(at: index, to: TimerSlot())
+      bootStorage.initializeElement(at: index, to: TimerSlot())
+    }
+    for index in 0..<count {
+      centerStorage.initializeElement(at: index, to: DeepDeadlineSlot())
+    }
+    let lanePointer: UnsafeMutablePointer<DeepTimerLane> = .allocate(capacity: 1)
+    let routerPointer: UnsafeMutablePointer<KernelPowerDeadlineRouter> = .allocate(capacity: 1)
+    let hardwarePointer: UnsafeMutablePointer<CompositionHardware> = .allocate(capacity: 1)
+    guard
+      let identities = DeepTimerLaneIdentities(monotonicQueue: 51, bootQueue: 52, center: 53),
+      let madeLane = DeepTimerLane(
+        monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+        centerStorage: centerStorage, identities: identities, wakesSystem: true),
+      let wiredClock = SystemClocks(frequency: 1_000_000_000, counter: 0)
+    else { preconditionFailure("valid deadline router test storage was refused") }
+    lanePointer.initialize(to: consume madeLane)
+    guard
+      let madeRouter = KernelPowerDeadlineRouter(
+        lane: &lanePointer.pointee, serviceToken: 91, thermalPollToken: 92)
+    else { preconditionFailure("valid power deadline tokens were refused") }
+    routerPointer.initialize(to: consume madeRouter)
+    hardwarePointer.initialize(to: CompositionHardware())
+
+    monotonicSlots = monotonicStorage
+    bootSlots = bootStorage
+    centerSlots = centerStorage
+    lane = lanePointer
+    router = routerPointer
+    hardware = hardwarePointer
+    clock = wiredClock
+    host = Host()
+
+    host.powerDeadlineHandler = { deadline in
+      _ = routerPointer.pointee.powerServiceDeadlineChanged(
+        lane: &lanePointer.pointee, deadline: deadline,
+        clock: wiredClock, hardware: &hardwarePointer.pointee)
+    }
+    host.thermalPollDeadlineHandler = { deadline in
+      _ = routerPointer.pointee.thermalPollDeadlineChanged(
+        lane: &lanePointer.pointee, deadline: deadline,
+        clock: wiredClock, hardware: &hardwarePointer.pointee)
+    }
+  }
+
+  deinit {
+    hardware.deinitialize(count: 1)
+    hardware.deallocate()
+    router.deinitialize(count: 1)
+    router.deallocate()
+    lane.deinitialize(count: 1)
+    lane.deallocate()
+    centerSlots.deallocate()
+    bootSlots.deallocate()
+    monotonicSlots.deallocate()
+  }
+
+  func beginInterrupt() -> DeepTimerInterruptBatch {
+    var output = Array(
+      repeating: DeepTimerExpiration(
+        domain: .boot,
+        expiration: TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)),
+      count: 1)
+    let batch = output.withUnsafeMutableBufferPointer { buffer in
+      unsafe lane.pointee.beginComparatorInterrupt(
+        clock: clock, hardware: &hardware.pointee, into: buffer)
+    }
+    // The architectural comparator is one-shot: taking its interrupt has
+    // already disarmed the last compare word even though the test double keeps
+    // that word as evidence of what was programmed.
+    hardware.pointee.programmed = nil
+    return batch
+  }
+
+  func drain(_ batch: DeepTimerInterruptBatch) -> KernelPowerDeadlineDrain? {
+    router.pointee.drainComparatorDeadline(
+      batch.deadline,
+      power: UnsafePointer(host.power), thermalPoll: UnsafePointer(host.thermal),
+      machine: host.machine)
+  }
+
+  func finish() -> DeepTicklessUpdate {
+    lane.pointee.finishComparatorInterrupt(clock: clock, hardware: &hardware.pointee)
   }
 }
 
@@ -213,4 +320,168 @@ final class PowerDeepTimerCompositionTests: XCTestCase {
       }
     }
   }
+
+  func testRouterRequiresDistinctNonzeroOwnerTokens() throws {
+    try withLane(centerSlots: 3) { lane in
+      if case .some = KernelPowerDeadlineRouter(lane: &lane, serviceToken: 91, thermalPollToken: 91)
+      {
+        XCTFail("equal owner tokens made a router")
+      }
+      if case .some = KernelPowerDeadlineRouter(lane: &lane, serviceToken: 0, thermalPollToken: 92)
+      {
+        XCTFail("a zero owner token made a router")
+      }
+      if case .some = KernelPowerDeadlineRouter(lane: &lane, serviceToken: 91, thermalPollToken: 92)
+      {
+        XCTFail("a full center made only half a router and kept it")
+      }
+      XCTAssertNotNil(
+        lane.registerDeadlineSource(token: 93, domain: .boot),
+        "the refused router rolled its first registration back")
+    }
+  }
+
+  func testRoutedPowerServiceDrainDeliversAWakeAndDefersTheComparatorWrite() throws {
+    let rig = RoutedDeadlineRig()
+    var client = Client(rig.host)
+    let port = rig.host.port(packets: 2)
+    let name = client.install(port)
+    let now = rig.host.read { $0.boot }
+    XCTAssertEqual(client.schedule(deadline: now + 500, port: name, key: 77), 0)
+    XCTAssertEqual(rig.hardware.pointee.programmed, now + 500)
+
+    rig.host.read { $0.boot = now + 500 }
+    rig.hardware.pointee.counter = now + 500
+    let batch = rig.beginInterrupt()
+    XCTAssertEqual(batch.deadline?.source, rig.router.pointee.serviceSource)
+    XCTAssertEqual(batch.deadline?.due, true)
+    let programs = rig.hardware.pointee.programs
+
+    guard case .powerService(more: false)? = rig.drain(batch) else {
+      return XCTFail("the power-service root did not drain the power space")
+    }
+    XCTAssertEqual(
+      rig.hardware.pointee.programs, programs,
+      "the deadline announced inside the split drain only republished")
+    _ = rig.finish()
+    XCTAssertNil(rig.hardware.pointee.programmed)
+    XCTAssertEqual(rig.host.take(port)?.key, 77)
+    XCTAssertEqual(rig.host.read { $0.resumed.first?.deadline }, now + 500)
+  }
+
+  func testRoutedThermalDrainReadsFirmwareAndDefersTheComparatorWrite() throws {
+    let rig = RoutedDeadlineRig()
+    let start = rig.host.read { $0.boot }
+    let firstDue = start + 200
+    let trips = [
+      ThermalTrip(kind: .passive, millidegrees: 60_000)!,
+      ThermalTrip(kind: .hot, millidegrees: 80_000)!,
+      ThermalTrip(kind: .critical, millidegrees: 95_000)!,
+    ]
+    let zone = trips.withUnsafeBufferPointer {
+      rig.host.thermal.pointee.registerFirmwareZone(
+        owner: UInt64.max, role: .platform, trips: $0,
+        margins: ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000)!,
+        pollingMilliseconds: 100, missedPolls: 2, firstDue: firstDue,
+        machine: rig.host.machine)
+    }
+    XCTAssertNotEqual(zone, 0)
+    XCTAssertEqual(rig.hardware.pointee.programmed, firstDue)
+    rig.host.firmwareTemperature = 30_000
+
+    rig.host.read { $0.boot = firstDue }
+    rig.hardware.pointee.counter = firstDue
+    let batch = rig.beginInterrupt()
+    XCTAssertEqual(batch.deadline?.source, rig.router.pointee.thermalPollSource)
+    XCTAssertEqual(batch.deadline?.due, true)
+    let programs = rig.hardware.pointee.programs
+
+    guard case .thermalPoll(let outcome)? = rig.drain(batch) else {
+      return XCTFail("the thermal-poll root did not drain the thermal space")
+    }
+    XCTAssertEqual(outcome.batch.expirations, 1)
+    XCTAssertEqual(rig.host.read { $0.firmwareSensorReads.map(\.zone) }, [zone])
+    XCTAssertEqual(
+      rig.hardware.pointee.programs, programs,
+      "the poll's moved deadline only republished inside the split drain")
+    _ = rig.finish()
+    XCTAssertEqual(rig.hardware.pointee.programmed, outcome.nextDue)
+  }
+
+
+  func testAWithdrawnRouterRegistrationRefusesWithoutTouchingHardware() throws {
+    let rig = RoutedDeadlineRig()
+    XCTAssertTrue(rig.lane.pointee.unregisterDeadlineSource(rig.router.pointee.serviceSource))
+    let programs = rig.hardware.pointee.programs
+
+    XCTAssertEqual(
+      rig.router.pointee.powerServiceDeadlineChanged(
+        lane: &rig.lane.pointee, deadline: 500,
+        clock: rig.clock, hardware: &rig.hardware.pointee),
+      .refused)
+    XCTAssertEqual(rig.hardware.pointee.programs, programs)
+    XCTAssertNil(rig.hardware.pointee.programmed)
+  }
+
+  func testAnUnrelatedComparatorRootDrainsNoPowerOwner() throws {
+    let rig = RoutedDeadlineRig()
+    let other = try XCTUnwrap(
+      rig.lane.pointee.registerDeadlineSource(token: 93, domain: .boot))
+    XCTAssertTrue(rig.lane.pointee.publishDeadlineSource(other, publication: .windowEnd(100)))
+    rig.hardware.pointee.counter = 200
+    let batch = rig.beginInterrupt()
+    XCTAssertEqual(batch.deadline?.source, other)
+
+    XCTAssertNil(rig.drain(batch))
+    XCTAssertTrue(rig.host.read { $0.resumed.isEmpty })
+    XCTAssertTrue(rig.host.read { $0.firmwareSensorReads.isEmpty })
+  }
+
+  /// Routing one thermal deadline drains the pinned poll table and republishes
+  /// through indexed center heaps beside a full 4,096-source center; it never
+  /// scans zone, lock or unrelated deadline capacity.
+  func testRoutedThermalDrainBenchmarkBesideAFullCenter() throws {
+    let rig = RoutedDeadlineRig(centerSlots: 4_096)
+    for token in UInt64(200)..<UInt64(200 + 4_092) {
+      let source = try XCTUnwrap(
+        rig.lane.pointee.registerDeadlineSource(token: token, domain: .boot))
+      XCTAssertTrue(
+        rig.lane.pointee.publishDeadlineSource(
+          source, publication: .windowEnd(1_000_000_000_000 + token)))
+    }
+    let start = rig.host.read { $0.boot }
+    let firstDue = start + 200
+    let trips = [
+      ThermalTrip(kind: .passive, millidegrees: 60_000)!,
+      ThermalTrip(kind: .hot, millidegrees: 80_000)!,
+      ThermalTrip(kind: .critical, millidegrees: 95_000)!,
+    ]
+    let zone = trips.withUnsafeBufferPointer {
+      rig.host.thermal.pointee.registerFirmwareZone(
+        owner: UInt64.max, role: .platform, trips: $0,
+        margins: ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000)!,
+        pollingMilliseconds: 100, missedPolls: 2, firstDue: firstDue,
+        machine: rig.host.machine)
+    }
+    XCTAssertNotEqual(zone, 0)
+    rig.host.firmwareTemperature = 30_000
+    rig.host.read { $0.boot = firstDue }
+    rig.hardware.pointee.counter = firstDue
+
+    measure {
+      for _ in 0..<32 {
+        let batch = rig.beginInterrupt()
+        guard case .thermalPoll(let outcome)? = rig.drain(batch), let nextDue = outcome.nextDue
+        else {
+          XCTFail("a full center stopped the routed thermal poll")
+          return
+        }
+        _ = rig.finish()
+        rig.host.read { $0.boot = nextDue }
+        rig.hardware.pointee.counter = nextDue
+      }
+    }
+  }
+
+
 }

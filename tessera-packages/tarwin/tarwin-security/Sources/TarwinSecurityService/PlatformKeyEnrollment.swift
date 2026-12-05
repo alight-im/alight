@@ -64,12 +64,14 @@ private func readLe32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32
 }
 
 private func intervalsDisjoint(_ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer) -> Bool {
-  guard let a = first.baseAddress, let b = second.baseAddress else {
-    return first.count == 0 || second.count == 0
-  }
-  let a0 = UInt(bitPattern: a)
-  let b0 = UInt(bitPattern: b)
-  return a0 + UInt(first.count) <= b0 || b0 + UInt(second.count) <= a0
+  guard first.count >= 0, second.count >= 0 else { return false }
+  if first.count == 0 || second.count == 0 { return true }
+  guard let a = first.baseAddress, let b = second.baseAddress else { return false }
+  let a0 = UInt64(UInt(bitPattern: a))
+  let b0 = UInt64(UInt(bitPattern: b))
+  guard a0 <= UInt64.max - UInt64(first.count), b0 <= UInt64.max - UInt64(second.count)
+  else { return false }
+  return a0 + UInt64(first.count) <= b0 || b0 + UInt64(second.count) <= a0
 }
 
 private func intervalsDisjoint(
@@ -98,11 +100,21 @@ public func platformKeyEnrollmentTranscriptByteCount(derBytes: Int) -> Int? {
 /// string and NUL, the sixteen header bytes, both public keys and the DER
 /// bytes. `output` is exactly `platformKeyEnrollmentTranscriptByteCount`
 /// of the DER length; the inputs are the same byte strings the enrollment
-/// record will carry, so what is proved is what is enrolled.
+/// record will carry, so what is proved is what is enrolled. False writes
+/// nothing: a wrong length or an input overlapping the output is refused
+/// before the first output byte.
+@discardableResult
 public func writePlatformKeyEnrollmentTranscript(
   rootDER: UnsafeRawBufferPointer, ed25519PublicKey: UnsafeRawBufferPointer,
   mldsaPublicKey: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer
-) {
+) -> Bool {
+  guard let needed = platformKeyEnrollmentTranscriptByteCount(derBytes: rootDER.count),
+    output.count == needed, ed25519PublicKey.count == 32,
+    mldsaPublicKey.count == mldsa65PublicKeyByteCount,
+    intervalsDisjoint(rootDER, into: output),
+    intervalsDisjoint(ed25519PublicKey, into: output),
+    intervalsDisjoint(mldsaPublicKey, into: output)
+  else { return false }
   let derCount = UInt32(rootDER.count)
   var position = 0
   platformKeyEnrollmentDomain.withUTF8Buffer { domain in
@@ -122,6 +134,7 @@ public func writePlatformKeyEnrollmentTranscript(
   for byte in 0..<mldsa65PublicKeyByteCount { output[position + byte] = mldsaPublicKey[byte] }
   position += mldsa65PublicKeyByteCount
   for byte in 0..<rootDER.count { output[position + byte] = rootDER[byte] }
+  return true
 }
 
 /// Verify both proof halves over the canonical transcript rebuilt from the
@@ -136,9 +149,10 @@ private func enrollmentProofValid(
   else { return false }
   var transcript = [UInt8](repeating: 0, count: transcriptCount)
   let valid: Bool = transcript.withUnsafeMutableBytes { transcriptBytes in
-    writePlatformKeyEnrollmentTranscript(
+    guard writePlatformKeyEnrollmentTranscript(
       rootDER: derBytes, ed25519PublicKey: ed25519PublicKey,
       mldsaPublicKey: mldsaPublicKey, into: transcriptBytes)
+    else { return false }
     return ed25519Verify(
       publicKey: ed25519PublicKey, signature: ed25519Signature,
       message: UnsafeRawBufferPointer(transcriptBytes))

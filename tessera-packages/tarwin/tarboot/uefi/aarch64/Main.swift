@@ -15,58 +15,9 @@ import TarwinSecurity
 // moves on to its next boot option; after it, the CPU stops. tarboot never
 // offers a shell and never reads a command.
 
-@_silgen_name("tarboot_processor_evidence")
-func readProcessorEvidence(_ words: UnsafeMutablePointer<UInt64>)
-@_silgen_name("tarboot_entry_state")
-func readEntryState(_ words: UnsafeMutablePointer<UInt64>)
-@_silgen_name("tarboot_current_el")
-func currentExceptionLevel() -> UInt64
-@_silgen_name("tarboot_smc")
-func secureMonitorCall(_ function: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64
-@_silgen_name("tarboot_clean_range")
-func cleanRange(_ base: UInt64, _ bytes: UInt64)
-@_silgen_name("tarboot_discard_cached")
-func discardCached(_ base: UInt64, _ bytes: UInt64)
-@_silgen_name("tarboot_leave_translation")
-func leaveTranslation()
-@_silgen_name("tarboot_enter_kernel")
-func enterKernel(_ entry: UInt64, _ tbib: UInt64) -> Never
-@_silgen_name("tarboot_stop")
-func stopProcessor() -> Never
-@_silgen_name("tarboot_secondary_entry")
-func secondaryProbeEntry() -> UInt64
-
 /// The positions section 7.6 draws the kernel's virtual base from: those of
 /// a Tarwin kernel for this architecture.
 let kernelPositions = KernelPositions(machine: ElfMachine.aarch64).unsafelyUnwrapped
-
-/// Probe one powered-off CPU: start it at the register probe, wait for its
-/// identification registers, and wait until PSCI reports it off again. The CPU writes with
-/// its caches off, so every read here first drops the boot CPU's cached copy.
-func probeSecondary(
-  _ hardwareID: UInt64, words: UnsafeMutablePointer<UInt64>
-) -> UnsafeBufferPointer<UInt64>? {
-  let address = UInt64(UInt(bitPattern: words))
-  for index in 0..<18 { words[index] = 0 }
-  discardCached(address, 18 * 8)
-  guard secureMonitorCall(0xc400_0004, hardwareID, 0, 0) == 1,
-    secureMonitorCall(0xc400_0003, hardwareID, secondaryProbeEntry(), address) == 0
-  else { return nil }
-  var spins = 0
-  while true {
-    discardCached(address, 18 * 8)
-    if words[17] == 1 { break }
-    spins += 1
-    guard spins < 50_000_000 else { return nil }
-  }
-  spins = 0
-  while secureMonitorCall(0xc400_0004, hardwareID, 0, 0) != 1 {
-    spins += 1
-    guard spins < 50_000_000 else { return nil }
-  }
-  discardCached(address, 18 * 8)
-  return UnsafeBufferPointer(start: words, count: 17)
-}
 
 @_cdecl("efi_main")
 public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
@@ -149,35 +100,24 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
     storageBytes: storage?.bytes ?? 0, nvme: storage?.nvme ?? true,
     storageMajor: storage?.major ?? 0, storageMinor: storage?.minor ?? 0)
 
-  // Section 5.1: every CPU is admitted from its own registers. Tarwin
-  // runs at EL2, so PSCI is reached by SMC and never by HVC.
-  guard currentExceptionLevel() == 8 else {
-    return refuseMachine(console, "not entered at EL2")
-  }
-  guard let conduit = armPSCIConduit(tables, in: snapshot), conduit == .smc else {
-    return refuseMachine(console, "PSCI is not reachable by SMC")
-  }
+  // Section 5.1: every CPU is admitted from its own registers.
   guard
     let processorCount = firmwareProcessors(
       tables, family: .arm64, in: snapshot, into: inventoryScratch), processorCount > 0
   else { return refuseMachine(console, "no processor inventory") }
   let inventory = UnsafeBufferPointer(rebasing: inventoryScratch[..<processorCount])
-  let psciVersion = UInt32(truncatingIfNeeded: secureMonitorCall(0x8400_0000, 0, 0, 0))
   var intersection = CpuIntersection(count: 0, common: 0, refused: false)
-  readProcessorEvidence(words)
-  let bootHardwareID = words[11] & 0xff_00ff_ffff
-  guard
-    let bootCPU = admitAArch64ProcessorEvidence(UnsafeBufferPointer(start: words, count: 17)),
-    addProcessor(&intersection, mandatory: bootCPU.mandatory, optional: bootCPU.optionalFeatures)
-  else { return refuseMachine(console, "the boot CPU lacks a mandatory feature") }
-  for processor in inventory where processor.hardwareID != bootHardwareID {
-    guard let evidence = probeSecondary(processor.hardwareID, words: words) else {
-      return refuseMachine(console, "a CPU did not report its features")
-    }
-    guard let secondary = admitAArch64ProcessorEvidence(evidence),
-      addProcessor(
-        &intersection, mandatory: secondary.mandatory, optional: secondary.optionalFeatures)
-    else { return refuseMachine(console, "a CPU lacks a mandatory feature") }
+  var bootHardwareID: UInt64 = 0
+  var psciVersion: UInt32 = 0
+  switch surveyProcessors(
+    tables: tables, regions: snapshot, inventory: inventory, words: words, observe: { _, _ in }
+  ) {
+  case let .admitted(admitted, bootID, version):
+    intersection = admitted
+    bootHardwareID = bootID
+    psciVersion = version
+  case let .refused(reason):
+    return refuseMachine(console, reason)
   }
   guard let platform = admitTarwinPlatform(facts: facts, processors: intersection),
     var store = opened, let storage

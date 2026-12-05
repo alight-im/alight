@@ -1,3 +1,7 @@
+import TarwinBlock
+import TarwinBlockQos
+import TarwinBlockWire
+import TarwinDevice
 import TarwinIoCompletion
 import TarwinIPC
 import TarwinIPCObservers
@@ -99,6 +103,31 @@ private struct KernelPortFakeSpace: BlockKernelPortSpace {
     return true
   }
 
+}
+
+private struct KernelPortExecutionContext: BlockQosExecutionContext {
+  let effectiveClass: UInt8
+  let process: UInt64
+
+  mutating func executionReport() -> BlockQosExecutionReport? {
+    BlockQosExecutionReport(effectiveClass: effectiveClass, process: process)
+  }
+}
+
+private func initializedBlockSlots(_ count: Int) -> UnsafeMutableBufferPointer<BlockSlot> {
+  let slots = UnsafeMutableBufferPointer<BlockSlot>.allocate(capacity: count)
+  for index in slots.indices { slots.baseAddress!.advanced(by: index).initialize(to: BlockSlot()) }
+  return slots
+}
+
+private func initializedCeilingStorage(
+  _ count: Int
+) -> (UnsafeMutableBufferPointer<BlockQosCeilingSlot>, UnsafeMutableBufferPointer<Int32>) {
+  let slots = UnsafeMutableBufferPointer<BlockQosCeilingSlot>.allocate(capacity: count)
+  slots.initialize(repeating: BlockQosCeilingSlot())
+  let buckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: count)
+  buckets.initialize(repeating: -1)
+  return (slots, buckets)
 }
 
 final class KernelPortsTests: XCTestCase {
@@ -263,6 +292,82 @@ final class KernelPortsTests: XCTestCase {
     XCTAssertFalse(resultRan)
     XCTAssertEqual(ports.count, 0)
     XCTAssertEqual(space.state.destroyed, [record.koid])
+  }
+
+  /// The production kernel port provider is the `IoPorts` half of the
+  /// completion-port QoS boundary: the authenticated class is stamped before
+  /// the reservation, reaches the driver wire unchanged, and the terminal
+  /// packet comes back through the exact retained port object.
+  func testQosStampedSubmissionPublishesAndCompletesThroughTheKernelPort() {
+    let spacePointer = fakeSpace()
+    defer { releaseFakeSpace(spacePointer) }
+    let space = spacePointer.pointee
+    let ids = KoidSource()
+    guard let record = space.makePort(koidSource: ids) else { return XCTFail("fake port rejected") }
+    let machine = KernelPortFakeMachine()
+    let (portSlots, portBuckets) = adapterStorage(2, 4)
+    let queueSlots = initializedBlockSlots(8)
+    let (ceilingSlots, ceilingBuckets) = initializedCeilingStorage(4)
+    let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096 + 8192, alignment: 4096)
+    defer {
+      portSlots.deallocate()
+      portBuckets.deallocate()
+      queueSlots.deinitialize()
+      queueSlots.deallocate()
+      ceilingSlots.deinitialize()
+      ceilingSlots.deallocate()
+      ceilingBuckets.deinitialize()
+      ceilingBuckets.deallocate()
+      ringMemory.deallocate()
+    }
+    guard var ports = BlockKernelPorts(
+      space: UnsafePointer(spacePointer), machine: machine, slots: portSlots, buckets: portBuckets)
+    else { return XCTFail("adapter storage rejected") }
+    guard let limits = BlockLimits(
+      capacity: 64, blockBytes: 512, maxVectors: 4, flush: true, fua: false,
+      discard: false, zero: false, readOnly: false),
+      var queue = PortBlockQueue(limits: limits, queueCount: 1, depth: 4, slots: queueSlots),
+      let ceilings = BlockQosProcessCeilings(slots: ceilingSlots, buckets: ceilingBuckets),
+      let mapping = IoRingMapping(initializing: ringMemory, count: 64, stride: 64),
+      var requestWriter = mapping.endpoint(completion: false, producer: true),
+      var requestReader = mapping.endpoint(completion: false, producer: false)
+    else { return XCTFail("fixture storage rejected") }
+    var threading = BlockQosProcessThreading(
+      context: KernelPortExecutionContext(
+        effectiveClass: BlockThreadClass.interactive, process: 44),
+      ceilings: ceilings)
+    XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.utility, process: 44))
+
+    let submitted = BlockQosSubmission.stamped(
+      &queue,
+      BlockCommand(op: .read, lba: 0, blocks: 1, qos: .background, queue: 0),
+      requested: .deadline, object: 9, key: 11, port: record.koid,
+      ports: &ports, threading: &threading)
+    guard let id = submitted, id != 0 else { return XCTFail("stamped submission rejected") }
+    XCTAssertEqual(ports.count, 1)
+
+    guard case .ring(.transferred) = queue.publish(
+      queue: 0,
+      payload: { _, _ in BlockPayload(list: 16, vectors: 1) },
+      ring: &requestWriter)
+    else { return XCTFail("stamped command did not publish") }
+    var wireRecord = RingRecord()
+    guard case .transferred = requestReader.pop(into: &wireRecord),
+      let wire = BlockRequest(record: wireRecord, epoch: queue.epoch, queue: 0)
+    else { return XCTFail("published request did not decode") }
+    XCTAssertEqual(wire.id, id)
+    XCTAssertEqual(wire.qos, .utility, "the client's deadline request may not raise the job ceiling")
+
+    let reply = BlockCompletion(id: id, epoch: queue.epoch, queue: 0, status: .ok).record()
+    XCTAssertEqual(queue.receive(queue: 0, record: reply), id)
+    XCTAssertEqual(
+      queue.release(id: id, at: 33, ports: &ports) { retiring in retiring == id }, true)
+    XCTAssertEqual(ports.count, 0)
+    let packet = record.port.pointee.take()
+    XCTAssertEqual(packet?.key, 11)
+    XCTAssertEqual(packet?.result0, 512)
+    XCTAssertEqual(machine.wakes.map(\.port), [record.koid])
+    XCTAssertEqual(record.close(), .destroy)
   }
 
 }
