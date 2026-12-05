@@ -9,15 +9,18 @@ import TarwinProbe
 import TarwinTime
 
 // The section 32 limits cases of section 34.1 that hosted execution can
-// drive through production IPC admission paths: the ring geometry range and
-// power-of-two rule of Appendix A.4 through the production ring endpoint's
-// attach validation, the message byte and handle maxima through the
-// production channel pair's write admission, channel queue depths through
-// the production queue's own storage admission and FIFO, process handle
-// widths through production job policy and process backing admission, port
-// packet depth through the production credit accounting, the per-process
-// timer width through tarwin-time's production fixed-slot queue, the
-// memory-object byte ceiling through tarwin-mm's production object-space
+// drive through production kernel admission paths: machine processor width
+// through tarwin-mm's kernel-stack admission, physical memory extent through
+// tarwin-mm's map validation, system process population and per-process
+// thread widths through tarwin-object's job-tree and process admission, the
+// ring geometry range and power-of-two rule of Appendix A.4 through the
+// production ring endpoint's attach validation, the message byte and handle
+// maxima through the production channel pair's write admission, channel queue
+// depths through the production queue's own storage admission and FIFO,
+// process handle widths through production job policy and process backing
+// admission, port packet depth through the production credit accounting, the
+// per-process timer width through tarwin-time's production fixed-slot queue,
+// the memory-object byte ceiling through tarwin-mm's production object-space
 // capacity admission and the probe instruction and map-entry maxima through
 // tarwin-probe's production cost algebra, hook-point publication and map
 // shape admission. Each capture
@@ -216,6 +219,689 @@ private func concurrentCPUPair(
   thread.join()
   guard let firstResult else { return nil }
   return (firstResult, secondResult.value.load(ordering: .acquiring))
+}
+
+/// Whether tarwin-mm admits one kernel-stack table for `cpuCount` processors.
+/// The table storage is deliberately one slot: processor-count admission is a
+/// machine-width decision, independent of how many stack extents are live.
+private func kernelStackTableAccepted(cpuCount: Int, architecture: MemoryArchitecture) -> Bool {
+  let slots = UnsafeMutableBufferPointer<KernelStackSlot>.allocate(capacity: 1)
+  slots.initialize(repeating: KernelStackSlot())
+  defer {
+    slots.deinitialize()
+    slots.deallocate()
+  }
+  guard let table = KernelStackTable(
+    slots: slots, architecture: architecture, cpuCount: cpuCount)
+  else { return false }
+  return table.cpuCount == cpuCount
+}
+
+/// Whether every supported memory architecture admits the processor count.
+/// The section 32 ceiling is architectural, so a hosted run checks the limit
+/// through all three production layout decisions rather than the host ISA.
+private func kernelStackCountAccepted(_ cpuCount: Int) -> Bool {
+  kernelStackTableAccepted(cpuCount: cpuCount, architecture: .aarch64)
+    && kernelStackTableAccepted(cpuCount: cpuCount, architecture: .x64)
+    && kernelStackTableAccepted(cpuCount: cpuCount, architecture: .rv64)
+}
+
+/// `limits.cpus`: the 4,096-processor system maximum through tarwin-mm's
+/// production kernel-stack machine-width admission. Boundary construction is
+/// exact for every supported memory architecture, 4,097 is refused before a
+/// table exists, and simultaneous actors on separate virtual CPUs construct
+/// boundary tables without overcommit.
+func makeCPULimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.cpus", suite: HostedSuiteName.limits,
+    title: "processor maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, {
+      (
+        kernelStackCountAccepted(4_096),
+        !kernelStackCountAccepted(4_097),
+        !kernelStackCountAccepted(0)
+      )
+    })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, zeroRejected) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: { kernelStackCountAccepted(4_096) },
+        second: { kernelStackCountAccepted(4_096) })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let rejectionWhole = beyondRejected && zeroRejected
+
+    let passed = boundaryAccepted && rejectionWhole && concurrentUse
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !zeroRejected { failures.append("zero-admitted") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tcpus")
+    rows.append("boundary-accepted\t4096")
+    rows.append("beyond-rejected\t4097")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentUse ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tcpus\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 4096-processor maximum held exactly for simultaneous actors", rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// Whether the production memory-map validator admits a usable run ending at
+/// `end`. The run is one whole page at the end for a page-aligned boundary;
+/// the one-byte tail form is what makes the first byte beyond the ceiling a
+/// strict overflow rather than a page-granule mistake.
+private func physicalMemoryMapAccepted(end: UInt64) -> Bool {
+  guard end != 0 else { return false }
+  let page: UInt64 = 4_096
+  let base = (end - 1) & ~(page - 1)
+  let entry = PhysicalMemoryMapEntry(base: base, length: end - base, kind: .usable)
+  return withUnsafePointer(to: entry) {
+    validPhysicalMemoryMap(UnsafeBufferPointer(start: $0, count: 1))
+  }
+}
+
+/// `limits.physical-memory`: the 2^52-byte physical-memory ceiling through
+/// tarwin-mm's production map validation. A usable range ending exactly at
+/// the ceiling is admitted, one ending one byte beyond is refused whole, and
+/// simultaneous actors on separate virtual CPUs evaluate the same boundary.
+func makePhysicalMemoryLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.physical-memory", suite: HostedSuiteName.limits,
+    title: "physical memory maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+    let boundary = physicalMemoryAddressLimit
+
+    guard let sequential = machine.run(cpu: 0, {
+      (
+        physicalMemoryMapAccepted(end: boundary),
+        !physicalMemoryMapAccepted(end: boundary + 1),
+        !physicalMemoryMapAccepted(end: 0)
+      )
+    })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, emptyRejected) = sequential
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: { physicalMemoryMapAccepted(end: boundary) },
+        second: { physicalMemoryMapAccepted(end: boundary) })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let rejectionWhole = beyondRejected && emptyRejected
+
+    let passed = boundaryAccepted && rejectionWhole && concurrentUse
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !emptyRejected { failures.append("empty-admitted") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tbytes")
+    rows.append("boundary-accepted\t4503599627370496")
+    rows.append("beyond-rejected\t4503599627370497")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentUse ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tphysical-memory\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 2^52-byte physical-memory maximum held exactly for simultaneous actors",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// Fill one production job tree with exactly `width` process objects, refuse
+/// the first process beyond that width without changing the population, then
+/// detach every admitted process through the same production member path.
+/// Member storage is one slot wider than the policy, so the beyond refusal is
+/// the section 32 policy ceiling rather than fixture capacity.
+private func processLimitBoundaryEvidence(
+  width: UInt32, atFull: () -> Void = {}
+) -> (Bool, Bool, Bool) {
+  let count = Int(width)
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: count + 1)
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: count + 2)
+  let keys = UnsafeMutableBufferPointer<ProcessKey>.allocate(capacity: count)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  var initializedHeaders = 0
+  var attached = 0
+  defer {
+    if let first = headers.baseAddress {
+      for index in 0..<initializedHeaders {
+        (first + index).deinitialize(count: 1)
+      }
+    }
+    headers.deallocate()
+    keys.deallocate()
+    members.deinitialize()
+    members.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+  }
+  guard let root = headers.baseAddress, let recordKeys = keys.baseAddress else {
+    atFull()
+    return (false, false, false)
+  }
+  let ids = KoidSource()
+  guard
+    let rootObject = ObjectHeader(
+      source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)
+  else {
+    atFull()
+    return (false, false, false)
+  }
+  root.initialize(to: rootObject)
+  initializedHeaders = 1
+  let limits = JobLimits(
+    processes: width, threadsPerProcess: 1, handlesPerProcess: 1,
+    footprint: .max, cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2,
+    entitlements: .max, denials: 0, killOnClose: false)
+  guard let tree = JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits)
+  else {
+    atFull()
+    return (false, false, false)
+  }
+
+  var headersComplete = true
+  for index in 0...count {
+    guard
+      let object = ObjectHeader(
+        source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process,
+        maximumRights: TarwinRights.genericMask)
+    else {
+      headersComplete = false
+      break
+    }
+    (root + 1 + index).initialize(to: object)
+    initializedHeaders += 1
+  }
+
+  var boundaryAccepted = headersComplete
+  if headersComplete {
+    for index in 0..<count {
+      guard let key = tree.attach((root + 1 + index).pointee, to: tree.root) else {
+        boundaryAccepted = false
+        break
+      }
+      (recordKeys + index).initialize(to: key)
+      attached += 1
+    }
+  }
+  boundaryAccepted = boundaryAccepted && attached == count
+    && tree.usage(tree.root)?.processes == width
+  atFull()
+
+  var beyondRejected = false
+  var refusalLeftPopulation = false
+  if boundaryAccepted {
+    let beyond = tree.attach((root + 1 + count).pointee, to: tree.root)
+    beyondRejected = beyond == nil
+    refusalLeftPopulation = beyondRejected && tree.usage(tree.root)?.processes == width
+  }
+
+  var detached = true
+  while attached > 0 {
+    attached -= 1
+    if !tree.detach((recordKeys + attached).pointee) { detached = false }
+    (recordKeys + attached).deinitialize(count: 1)
+  }
+  let empty = detached && tree.usage(tree.root)?.processes == 0
+  var readmitted = false
+  if empty, let key = tree.attach((root + 1).pointee, to: tree.root) {
+    readmitted = tree.detach(key)
+  }
+  let rejectionWhole = refusalLeftPopulation && empty && readmitted
+  return (boundaryAccepted, beyondRejected, rejectionWhole)
+}
+
+/// A job policy one process wider than section 32's system maximum is not a
+/// job tree at all: the production policy validator refuses impossible width
+/// before population accounting starts.
+private func processPolicyBeyondMaximumRefused() -> Bool {
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 1)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  var initialized = false
+  defer {
+    if initialized { headers.baseAddress?.deinitialize(count: 1) }
+    headers.deallocate()
+    members.deinitialize()
+    members.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+  }
+  guard let root = headers.baseAddress,
+    let rootObject = ObjectHeader(
+      source: KoidSource(), ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)
+  else { return false }
+  root.initialize(to: rootObject)
+  initialized = true
+  let limits = JobLimits(
+    processes: 1_048_577, threadsPerProcess: 1, handlesPerProcess: 1,
+    footprint: .max, cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2,
+    entitlements: .max, denials: 0, killOnClose: false)
+  return JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits) == nil
+}
+
+/// Both concurrent process-limit actors fill independent job trees together.
+/// The barrier is deliberately after exact boundary admission and before the
+/// beyond-boundary probe, so both production trees are simultaneously at the
+/// section 32 system width.
+private func processLimitConcurrentActor(state: HostedLimitConcurrencyState) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  let evidence = processLimitBoundaryEvidence(width: 1_048_576) {
+    state.finished.wrappingAdd(1, ordering: .releasing)
+    while state.finished.load(ordering: .acquiring) < 2 {}
+  }
+  return evidence.0 && evidence.1 && evidence.2
+}
+
+/// `limits.processes`: the 1,048,576-process system maximum through the
+/// production job tree's atomic population admission. The exact boundary is
+/// a live population of distinct process objects, the 1,048,577th attachment
+/// and a one-wider policy are refused whole, detach drains every member, and
+/// simultaneous owners on separate virtual CPUs exercise the boundary.
+func makeProcessLimitCase() -> HostedCase {
+  HostedCase(
+    key: "limits.processes", suite: HostedSuiteName.limits,
+    title: "system process maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+
+    guard let sequential = machine.run(cpu: 0, {
+      processLimitBoundaryEvidence(width: 1_048_576)
+    })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, fullRefusal, rejectionWhole) = sequential
+    let beyondRejected = fullRefusal && processPolicyBeyondMaximumRefused()
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: { processLimitConcurrentActor(state: state) },
+        second: { processLimitConcurrentActor(state: state) })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && concurrentCleanup && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tprocesses")
+    rows.append("boundary-accepted\t1048576")
+    rows.append("beyond-rejected\t1048577")
+    rows.append("override\tnot-applicable")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tprocesses\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 1048576-process maximum held exactly for simultaneous owners", rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// Fill one production process with exactly `width` created threads, refuse
+/// the first thread beyond its policy as `.quota` without consuming a slot,
+/// cancel every admission through the production rollback path and prove a
+/// later thread generation can be admitted before process-exit cleanup runs.
+private func threadLimitBoundaryEvidence(
+  width: UInt32, salt: UInt8, atFull: () -> Void = {}
+) -> (Bool, Bool, Bool) {
+  let count = Int(width)
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  let slots = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: count)
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: count + 3)
+  let records = UnsafeMutableBufferPointer<ThreadExecution>.allocate(capacity: count + 1)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  slots.initialize(repeating: ThreadSlot())
+  var initializedHeaders = 0
+  var initializedThreads = 0
+  defer {
+    if let first = records.baseAddress {
+      for index in 0..<initializedThreads {
+        (first + index).deinitialize(count: 1)
+      }
+    }
+    records.deallocate()
+    if let first = headers.baseAddress {
+      for index in 0..<initializedHeaders {
+        (first + index).deinitialize(count: 1)
+      }
+    }
+    headers.deallocate()
+    cells.deinitialize()
+    cells.deallocate()
+    slots.deinitialize()
+    slots.deallocate()
+    members.deinitialize()
+    members.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+  }
+  guard let root = headers.baseAddress, let threadRecords = records.baseAddress else {
+    atFull()
+    return (false, false, false)
+  }
+  let ids = KoidSource()
+  guard
+    let rootObject = ObjectHeader(
+      source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)
+  else {
+    atFull()
+    return (false, false, false)
+  }
+  root.initialize(to: rootObject)
+  initializedHeaders = 1
+  let limits = JobLimits(
+    processes: 1, threadsPerProcess: width, handlesPerProcess: 32,
+    footprint: .max, cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2,
+    entitlements: .max, denials: 0, killOnClose: false)
+  guard let tree = JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits)
+  else {
+    atFull()
+    return (false, false, false)
+  }
+  let processHeader = root + 1
+  guard
+    let processObject = ObjectHeader(
+      source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process,
+      maximumRights: TarwinRights.genericMask)
+  else {
+    atFull()
+    return (false, false, false)
+  }
+  processHeader.initialize(to: processObject)
+  initializedHeaders = 2
+  guard
+    var process = ProcessExecution(
+      header: .init(processHeader), job: tree.root, tree: tree,
+      slots: slots, cells: cells, salt: salt)
+  else {
+    atFull()
+    return (false, false, false)
+  }
+
+  var recordsComplete = true
+  for index in 0...count {
+    let header = root + 2 + index
+    guard
+      let object = ObjectHeader(
+        source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.thread,
+        maximumRights: TarwinRights.genericMask)
+    else {
+      recordsComplete = false
+      break
+    }
+    header.initialize(to: object)
+    initializedHeaders += 1
+    guard
+      let record = ThreadExecution(
+        header: .init(header), process: process.member, job: tree.root)
+    else {
+      recordsComplete = false
+      break
+    }
+    (threadRecords + index).initialize(to: record)
+    initializedThreads += 1
+  }
+
+  var joined = 0
+  var boundaryAccepted = recordsComplete && initializedThreads == count + 1
+  if boundaryAccepted {
+    for index in 0..<count {
+      let admission = process.join(
+        threadRecords + index, qos: 0, realtimeEntitled: false, tree: tree)
+      guard admission == .added else {
+        boundaryAccepted = false
+        break
+      }
+      joined += 1
+    }
+  }
+  boundaryAccepted = boundaryAccepted && joined == count && process.threadCount == width
+  atFull()
+
+  var beyondRejected = false
+  var refusalLeftPopulation = false
+  if boundaryAccepted {
+    let beyond = process.join(
+      threadRecords + count, qos: 0, realtimeEntitled: false, tree: tree)
+    beyondRejected = beyond == .quota
+    refusalLeftPopulation = beyondRejected && process.threadCount == width
+  }
+
+  var cancelled = true
+  var unexpectedRetire = false
+  while joined > 0 {
+    joined -= 1
+    let id = (threadRecords + joined).pointee.header.pointee.koid
+    if !process.cancelJoin(id, retire: { _ in unexpectedRetire = true }) {
+      cancelled = false
+    }
+  }
+  var readmitted = false
+  if cancelled && process.threadCount == 0 {
+    readmitted = process.join(
+      threadRecords, qos: 0, realtimeEntitled: false, tree: tree) == .added
+    if readmitted {
+      let id = threadRecords.pointee.header.pointee.koid
+      readmitted = process.cancelJoin(id, retire: { _ in unexpectedRetire = true })
+    }
+  }
+
+  let exitAccepted = process.requestExit(TaskExit(.exited, code: 0), tree: tree) { _ in }
+  let cleanupBegan = process.beginCleanup(
+    invalidate: { _ in }, retire: { _ in unexpectedRetire = true })
+  let memoryCommitted = process.commitCleanupMemory { true }
+  let finished = memoryCommitted
+    && process.finishCleanupAfterMemory(tree: tree, notify: { _ in })
+  let empty = tree.usage(tree.root)?.processes == 0
+  let rejectionWhole = refusalLeftPopulation && cancelled && readmitted && !unexpectedRetire
+    && exitAccepted && cleanupBegan && memoryCommitted && finished && empty
+  return (boundaryAccepted, beyondRejected, rejectionWhole)
+}
+
+/// Both concurrent thread-limit actors fill independent processes together.
+/// The barrier is deliberately after exact boundary admission and before the
+/// quota probe, so both owners are simultaneously at width.
+private func threadLimitConcurrentActor(
+  state: HostedLimitConcurrencyState, width: UInt32, salt: UInt8
+) -> Bool {
+  state.ready.wrappingAdd(1, ordering: .releasing)
+  while state.ready.load(ordering: .acquiring) < 2 {}
+  let evidence = threadLimitBoundaryEvidence(width: width, salt: salt) {
+    state.finished.wrappingAdd(1, ordering: .releasing)
+    while state.finished.load(ordering: .acquiring) < 2 {}
+  }
+  return evidence.0 && evidence.1 && evidence.2
+}
+
+/// Shared evidence rendering and scoring for the two per-process thread
+/// widths. `suffix` is the acceptance key suffix and `override` states whether
+/// the width came from an explicit creator-selected policy.
+private func makeThreadLimitCase(
+  suffix: String, width: UInt32, override exercised: Bool, title: String
+) -> HostedCase {
+  HostedCase(
+    key: "limits.threads-\(suffix)", suite: HostedSuiteName.limits,
+    title: title,
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+    let resolvedWidth = JobLimits.threadsPerProcess(
+      requested: exercised ? width : 0, ceiling: ThreadLayout.maximumPerProcess)
+
+    guard let sequential = machine.run(cpu: 0, {
+      threadLimitBoundaryEvidence(width: width, salt: exercised ? 113 : 107)
+    })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (boundaryAccepted, beyondRejected, rejectionWhole) = sequential
+    let widthIsExpected = resolvedWidth == width
+    let defaultRulesHold = exercised
+      || (JobLimits.threadsPerProcess(requested: 0, ceiling: width - 1) == width - 1
+        && JobLimits.threadsPerProcess(
+          requested: width + 1, ceiling: ThreadLayout.maximumPerProcess) == width + 1)
+    let policyRulesHold = !exercised || threadPolicyBeyondMaximumRefused()
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          threadLimitConcurrentActor(
+            state: state, width: width, salt: exercised ? 131 : 127)
+        },
+        second: {
+          threadLimitConcurrentActor(
+            state: state, width: width, salt: exercised ? 137 : 129)
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && widthIsExpected && defaultRulesHold && policyRulesHold
+      && beyondRejected && rejectionWhole && concurrentUse && concurrentCleanup
+      && machine.frameFaultCount == 0
+    if !boundaryAccepted || !widthIsExpected { failures.append("boundary") }
+    if !beyondRejected || !policyRulesHold { failures.append("beyond-admitted") }
+    if !defaultRulesHold { failures.append("default-resolution") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\tthreads-per-process")
+    rows.append("boundary-accepted\t\(width)")
+    rows.append("beyond-rejected\t\(width + 1)")
+    rows.append("override\t\(exercised ? "exercised" : "not-applicable")")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\tthreads-\(suffix)\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the \(width)-thread process maximum held exactly for simultaneous owners",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// A job policy one thread wider than the architectural per-process thread
+/// table is refused before any process can be published beneath it.
+private func threadPolicyBeyondMaximumRefused() -> Bool {
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 1)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  var initialized = false
+  defer {
+    if initialized { headers.baseAddress?.deinitialize(count: 1) }
+    headers.deallocate()
+    members.deinitialize()
+    members.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+  }
+  guard let root = headers.baseAddress,
+    let rootObject = ObjectHeader(
+      source: KoidSource(), ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)
+  else { return false }
+  root.initialize(to: rootObject)
+  initialized = true
+  let limits = JobLimits(
+    processes: 1, threadsPerProcess: ThreadLayout.maximumPerProcess + 1,
+    handlesPerProcess: 1, footprint: .max, cpuShare: 10, maxQos: 5,
+    jetsamBand: 3, ioRank: 2, entitlements: .max, denials: 0, killOnClose: false)
+  return JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits) == nil
+}
+
+/// `limits.threads-default`: the 8,192-thread per-process default through
+/// production job-width resolution, thread-object admission and rollback.
+func makeThreadDefaultLimitCase() -> HostedCase {
+  makeThreadLimitCase(
+    suffix: "default", width: ThreadLayout.defaultPerProcess, override: false,
+    title: "process default thread maximum admission boundary")
+}
+
+/// `limits.threads-policy`: the 65,536-thread creator-selected per-process
+/// maximum through the same production admission path, with a one-wider job
+/// policy refused before publication.
+func makeThreadPolicyLimitCase() -> HostedCase {
+  makeThreadLimitCase(
+    suffix: "policy", width: ThreadLayout.maximumPerProcess, override: true,
+    title: "process policy thread maximum admission boundary")
 }
 
 /// Attaches a fresh producer endpoint over memory whose header states

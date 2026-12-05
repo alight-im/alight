@@ -183,6 +183,25 @@ func board() -> SimulatedSCMIConfiguration {
     SimulatedSCMIPinFunction(name: "uart", groups: [0]),
     SimulatedSCMIPinFunction(name: "spare-signal-function", groups: [1]),
   ]
+  var cluster = SimulatedSCMIPerformanceDomain(
+    name: "cpu-cluster",
+    levels: [
+      SimulatedSCMIPerformanceLevel(level: 100, powerCost: 10, transitionLatencyMicroseconds: 20),
+      SimulatedSCMIPerformanceLevel(level: 200, powerCost: 25, transitionLatencyMicroseconds: 30),
+      SimulatedSCMIPerformanceLevel(level: 400, powerCost: 60, transitionLatencyMicroseconds: 45),
+    ], currentLevel: 100)
+  cluster.sustainedPerformanceLevel = 200
+  cluster.sustainedFrequencyKilohertz = 1_200_000
+  cluster.rateLimitMicroseconds = 500
+  configuration.performanceDomains = [
+    cluster,
+    SimulatedSCMIPerformanceDomain(
+      name: "the-graphics-processor-cluster",
+      levels: [
+        SimulatedSCMIPerformanceLevel(level: 50, powerCost: 5, transitionLatencyMicroseconds: 80),
+        SimulatedSCMIPerformanceLevel(level: 300, powerCost: 90, transitionLatencyMicroseconds: 80),
+      ], currentLevel: 50),
+  ]
   return configuration
 }
 
@@ -236,6 +255,11 @@ struct Bench {
   var pins: any PinController {
     get throws {
       try XCTUnwrap(manager.registered[PinControlFamily.familyName] as? any PinController)
+    }
+  }
+  var performance: any PerformanceController {
+    get throws {
+      try XCTUnwrap(manager.registered[PerformanceFamily.familyName] as? any PerformanceController)
     }
   }
   /// How many commands `body` costs the platform.

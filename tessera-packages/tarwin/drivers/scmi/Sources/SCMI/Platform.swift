@@ -18,6 +18,7 @@ public enum SCMIProtocolID {
   public static let reset: UInt8 = 0x16
   public static let voltage: UInt8 = 0x17
   public static let pinControl: UInt8 = 0x19
+  public static let performance: UInt8 = 0x13
 }
 
 /// What the platform says it is.
@@ -83,6 +84,19 @@ struct SCMIPlatform: Sendable {
     static let on: UInt32 = 0x7
     static let off: UInt32 = 0x0
   }
+  enum Performance {
+    static let domainAttributes: UInt8 = 0x3
+    static let describeLevels: UInt8 = 0x4
+    static let limitsSet: UInt8 = 0x5
+    static let limitsGet: UInt8 = 0x6
+    static let levelSet: UInt8 = 0x7
+    static let levelGet: UInt8 = 0x8
+    static let nameGet: UInt8 = 0xc
+    static let setLimits: UInt32 = 1 << 31
+    static let setLevel: UInt32 = 1 << 30
+    static let extendedName: UInt32 = 1 << 26
+    static let levelIndexing: UInt32 = 1 << 25
+  }
   enum PinWire {
     static let attributes: UInt8 = 0x3
     static let listAssociations: UInt8 = 0x4
@@ -141,6 +155,30 @@ struct SCMIPlatform: Sendable {
     var groups: [Int]
   }
 
+  /// One performance domain the platform implements. `indexing` is the
+  /// version-4 wire on which levels cross the channel as their index in
+  /// the domain's table rather than as the performance level itself.
+  struct PerformanceResources: Sendable {
+    let major: UInt16
+    let count: Int
+    let powerScale: PerformancePowerScale
+  }
+
+  struct PerformanceDomainWireDescription: Equatable, Sendable {
+    var indexing: Bool
+    var canSetLevel: Bool
+    var canSetLimits: Bool
+    var name: String
+    var sustainedLevel: UInt32?
+    var sustainedFrequencyKilohertz: UInt32?
+    var levels: [PerformanceLevel]
+    /// The indexed wire's translation in both directions: the table
+    /// position a level crosses the channel as, and the level a position
+    /// means. Both are empty when the wire carries the levels themselves.
+    var indicesByLevel: [UInt32: UInt32] = [:]
+    var levelsByIndex: [UInt32: UInt32] = [:]
+  }
+
   var channel: SCMIChannel
   let identity: SCMIIdentity
   let baseVersion: UInt32
@@ -149,6 +187,7 @@ struct SCMIPlatform: Sendable {
   let resets: Family?
   let domains: Family?
   let pinControl: PinResources?
+  let performance: PerformanceResources?
   /// The states firmware gives the pin controller, after the device-tree
   /// resource names have been resolved to the platform's numbers. The
   /// protocol itself does not know device-tree state nodes.
@@ -162,6 +201,7 @@ struct SCMIPlatform: Sendable {
   private var pinDescriptions: [Int: PinDescription] = [:]
   private var pinGroupDescriptions: [Int: PinGroupDescription] = [:]
   private var pinFunctionDescriptions: [Int: PinFunctionDescription] = [:]
+  private var performanceDescriptions: [Int: PerformanceDomainWireDescription] = [:]
   /// Reverse resource-name indexes. Device-tree states name resources by
   /// string while the protocol has no name lookup command, so the first state
   /// that uses a kind enumerates that kind once and later states use the
@@ -267,6 +307,40 @@ struct SCMIPlatform: Sendable {
       }
     } else {
       pinControl = nil
+    }
+    if protocols.contains(SCMIProtocolID.performance) {
+      do throws(DriverError) {
+        let version = try channel.call(
+          SCMIProtocolID.performance, Common.version, atLeast: 1, "a protocol's version")[0]
+        let attributes = try channel.call(
+          SCMIProtocolID.performance, Common.attributes, atLeast: 1,
+          "the performance protocol's attributes")
+        let count = Int(attributes[0] & 0xffff)
+        guard count > 0 else {
+          throw .hardware(attributes[0], "the platform describes no performance domains")
+        }
+        // The scale is milliwatts or microwatts only while the platform
+        // says so (the microwatt bit exists from version 3); otherwise the
+        // costs order the levels without measuring anything.
+        let flags = attributes[0] >> 16
+        let major = UInt16(version >> 16)
+        let powerScale: PerformancePowerScale
+        if flags & 1 != 0 {
+          powerScale = .milliwatts
+        } else if major >= 3, flags & 2 != 0 {
+          powerScale = .microwatts
+        } else {
+          powerScale = .unitless
+        }
+        performance = PerformanceResources(major: major, count: count, powerScale: powerScale)
+      } catch {
+        if error == .deviceRemoved || error == .deviceNotResponding { throw error }
+        if case .hardware = error { throw error }
+        unusable.append(SCMIProtocolID.performance)
+        performance = nil
+      }
+    } else {
+      performance = nil
     }
     self.unusable = unusable
     self.channel = channel
@@ -531,6 +605,177 @@ struct SCMIPlatform: Sendable {
     _ = try channel.call(
       SCMIProtocolID.powerDomain, Power.stateSet, [0, id, on ? 0 : Power.off],
       on ? "turning a power domain on" : "turning a power domain off")
+  }
+
+  // MARK: Performance domains
+
+  private func performanceResource(_ domain: Int) throws(DriverError) -> UInt32 {
+    guard let performance else {
+      throw .unsupported("the platform has no performance domains")
+    }
+    guard domain >= 0, domain < performance.count else {
+      throw .invalidRequest("the platform has no such performance domain")
+    }
+    return UInt32(domain)
+  }
+
+  /// The domain's immutable evidence: its levels as the platform numbers
+  /// them, with the indexed wire's translation tables when the protocol
+  /// carries positions rather than levels. Every level list the platform
+  /// gives is sorted lowest first and checked before it is kept: a level
+  /// the list repeats is a benign firmware quirk only while both copies
+  /// say the same thing.
+  private mutating func performanceWireDescription(
+    _ domain: Int
+  ) throws(DriverError) -> PerformanceDomainWireDescription {
+    if let known = performanceDescriptions[domain] { return known }
+    let id = try performanceResource(domain)
+    let protocolID = SCMIProtocolID.performance
+    guard let performance else { throw .unsupported("the platform has no performance domains") }
+    let answer = try channel.call(
+      protocolID, Performance.domainAttributes, [id], atLeast: 8, "a performance domain")
+    let indexing =
+      answer[0] & Performance.levelIndexing != 0 && performance.major >= 4
+    // From version 4 the levels' answer carries two more words an entry:
+    // the pace's indicative frequency and the table position the indexed
+    // wire knows it by.
+    let width = performance.major >= 4 ? 5 : 3
+    let (entries, isRange) = try pieces(
+      protocolID, Performance.describeLevels, id, width: width, "a performance domain's levels")
+    guard !isRange, !entries.isEmpty else {
+      throw .hardware(UInt32(entries.count), "the platform's performance levels are not a table")
+    }
+    var levels: [PerformanceLevel] = []
+    var indicesByLevel: [UInt32: UInt32] = [:]
+    var levelsByIndex: [UInt32: UInt32] = [:]
+    for entry in entries {
+      let base = entry.startIndex
+      let value = entry[base]
+      let power = entry[base + 1]
+      let latency = entry[base + 2] & 0xffff
+      let frequency = width == 5 ? entry[base + 3] : nil
+      let index = width == 5 ? entry[base + 4] : nil
+      if let earlier = levels.firstIndex(where: { $0.level == value }) {
+        let known = levels[earlier]
+        guard known.powerCost == power, known.transitionLatencyMicroseconds == latency else {
+          throw .hardware(value, "the platform's performance levels disagree about one level")
+        }
+        continue
+      }
+      levels.append(
+        PerformanceLevel(
+          level: value, powerCost: power, transitionLatencyMicroseconds: latency,
+          indicativeFrequencyKilohertz: frequency))
+      if indexing, let index {
+        guard levelsByIndex[index] == nil else {
+          throw .hardware(index, "the platform gives two performance levels one index")
+        }
+        indicesByLevel[value] = index
+        levelsByIndex[index] = value
+      }
+    }
+    levels.sort { $0.level < $1.level }
+    let name = try name(
+      protocolID, id, short: answer[4..<8],
+      extended: answer[0] & Performance.extendedName != 0 && performance.major >= 3,
+      command: Performance.nameGet)
+    // The sustained pace is evidence only when both of its halves are:
+    // the frequency of level zero is nothing, as is a level without one.
+    let description = PerformanceDomainWireDescription(
+      indexing: indexing, canSetLevel: answer[0] & Performance.setLevel != 0,
+      canSetLimits: answer[0] & Performance.setLimits != 0, name: name,
+      sustainedLevel: answer[3] == 0 ? nil : answer[3],
+      sustainedFrequencyKilohertz: answer[2] == 0 ? nil : answer[2], levels: levels,
+      indicesByLevel: indicesByLevel, levelsByIndex: levelsByIndex)
+    performanceDescriptions[domain] = description
+    return description
+  }
+
+  mutating func describePerformance(domain: Int) throws(DriverError)
+    -> PerformanceDomainDescription
+  {
+    _ = try performanceResource(domain)
+    let wire = try performanceWireDescription(domain)
+    return PerformanceDomainDescription(
+      name: wire.name, levels: wire.levels, sustainedPerformanceLevel: wire.sustainedLevel,
+      sustainedFrequencyKilohertz: wire.sustainedFrequencyKilohertz)
+  }
+
+  /// The wire selector of a level the domain's table holds: the level
+  /// itself, or its table position on the indexed wire. Anything else is
+  /// refused before the platform is asked.
+  private mutating func performanceWireSelector(
+    _ domain: Int, level: UInt32
+  ) throws(DriverError) -> UInt32 {
+    let description = try performanceWireDescription(domain)
+    guard description.levels.contains(where: { $0.level == level }) else {
+      throw .invalidRequest("the performance domain has no such level")
+    }
+    if description.indexing {
+      guard let index = description.indicesByLevel[level] else {
+        throw .hardware(level, "the platform's performance level has no index")
+      }
+      return index
+    }
+    return level
+  }
+
+  private func performanceLevel(wire selector: UInt32, in description: PerformanceDomainWireDescription)
+    throws(DriverError) -> UInt32
+  {
+    guard description.indexing else { return selector }
+    guard let level = description.levelsByIndex[selector] else {
+      throw .hardware(selector, "the platform answers with an unindexed performance level")
+    }
+    return level
+  }
+
+  mutating func performanceLevel(domain: Int) throws(DriverError) -> UInt32 {
+    let id = try performanceResource(domain)
+    let wire = try performanceWireDescription(domain)
+    let answer = try channel.call(
+      SCMIProtocolID.performance, Performance.levelGet, [id], atLeast: 1,
+      "a performance domain's level")
+    return try performanceLevel(wire: answer[0], in: wire)
+  }
+
+  mutating func setPerformanceLevel(domain: Int, level: UInt32) throws(DriverError) {
+    let id = try performanceResource(domain)
+    guard try performanceWireDescription(domain).canSetLevel else {
+      throw .unsupported("the performance domain's level cannot be set")
+    }
+    let selector = try performanceWireSelector(domain, level: level)
+    _ = try channel.call(
+      SCMIProtocolID.performance, Performance.levelSet, [id, selector],
+      "setting a performance domain's level")
+  }
+
+  /// Zero on the wire is no limit on that side, never a level or an index:
+  /// it passes through untranslated in both directions whatever the wire
+  /// carries for the levels themselves.
+  mutating func performanceLimits(domain: Int) throws(DriverError) -> PerformanceLimits {
+    let id = try performanceResource(domain)
+    let wire = try performanceWireDescription(domain)
+    let answer = try channel.call(
+      SCMIProtocolID.performance, Performance.limitsGet, [id], atLeast: 2,
+      "a performance domain's limits")
+    let upper = answer[0] == 0 ? nil : try performanceLevel(wire: answer[0], in: wire)
+    let lower = answer[1] == 0 ? nil : try performanceLevel(wire: answer[1], in: wire)
+    return PerformanceLimits(lower: lower, upper: upper)
+  }
+
+  mutating func setPerformanceLimits(domain: Int, limits: PerformanceLimits) throws(DriverError) {
+    let id = try performanceResource(domain)
+    guard try performanceWireDescription(domain).canSetLimits else {
+      throw .unsupported("the performance domain's limits cannot be set")
+    }
+    var upper: UInt32 = 0
+    if let ceiling = limits.upper { upper = try performanceWireSelector(domain, level: ceiling) }
+    var lower: UInt32 = 0
+    if let floor = limits.lower { lower = try performanceWireSelector(domain, level: floor) }
+    _ = try channel.call(
+      SCMIProtocolID.performance, Performance.limitsSet, [id, upper, lower],
+      "setting a performance domain's limits")
   }
 
   // MARK: Pin control

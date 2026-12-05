@@ -35,6 +35,7 @@ code=${EDK2_CODE:?set EDK2_CODE to the EDK II code image for RISC-V virt}
 vars=${EDK2_VARS:?set EDK2_VARS to an EDK II variable store template}
 here=$(cd "$(dirname "$0")" && pwd)
 tarboot=$(cd "$here/../.." && pwd)
+. "$tarboot/swiftq.sh"
 qemu=${QEMU:-qemu-system-riscv64}
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 mkdir -p "$work"
@@ -48,7 +49,7 @@ if [ "${TARBOOT_PREBUILT:-}" != 1 ]; then
   TARBOOT_RELEASE_ROOT=$work/root.der TARBOOT_REVOCATIONS=$work/revocations \
     sh "$tarboot/uefi/build.sh" rv64 "$out"
 fi
-nice -n 10 "$swiftc" -Xcc -mstrict-align -Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d \
+tarboot_swiftq nice -n 10 "$swiftc" -Xcc -mstrict-align -Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d \
   -Xcc -mcmodel=medany -Xcc -mno-relax -Xllvm -max-jump-table-size=0 \
   -target riscv64-none-none-eabi \
   -enable-experimental-feature Embedded -enable-experimental-feature RawLayout \
@@ -56,9 +57,9 @@ nice -n 10 "$swiftc" -Xcc -mstrict-align -Xcc -march=rv64gc_zicfilp1p0 -Xcc -men
   -Xfrontend -disable-stack-protector -parse-as-library -I "$out" -no-allocations \
   -module-name TransferProbe -c -o "$out/probe.o" "$tarboot/uefi/Support.swift" \
   "$tarboot/uefi/rv64/Machine.swift" "$here/Main.swift"
-clang -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mno-relax \
+tarboot_swiftq clang -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mno-relax \
   -c "$here/Stub.S" -o "$out/stub.o"
-ld.lld -pie -z norelro -z max-page-size=4096 --no-dynamic-linker --gc-sections \
+tarboot_swiftq ld.lld -pie -z norelro -z max-page-size=4096 --no-dynamic-linker --gc-sections \
   -T "$tarboot/uefi/rv64/application.ld" -o "$out/probe.elf" \
   "$out/entry.o" "$out/probe.o" "$out/runtime.o" "$out/stub.o"
 llvm-objcopy -O binary "$out/probe.elf" "$out/probe.efi"

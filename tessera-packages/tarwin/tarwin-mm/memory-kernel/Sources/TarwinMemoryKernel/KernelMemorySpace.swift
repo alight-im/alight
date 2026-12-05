@@ -1215,10 +1215,11 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
         fileReadAhead: fileReadAhead)
+      let noFreeFrames = unsafe composition.pointee.objects.freeOrdinaryPages() == 0
       return DeviceFaultServiceAttempt(
         resolution: resolution,
         waitForMemory: resolution.permission == .exception && authenticated && needsFrame
-          && unsafe composition.pointee.objects.freeOrdinaryPages() == 0)
+          && noFreeFrames)
     }
   }
 

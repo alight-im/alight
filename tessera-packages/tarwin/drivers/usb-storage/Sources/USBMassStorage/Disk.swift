@@ -18,6 +18,13 @@ public struct USBDisk: ~Copyable {
     try self.init(scsiTransport: transport)
   }
 
+  /// One logical unit's disk behind a shared xHCI UAS boot transport. The
+  /// channel shares the transport's endpoints, streams, tags and recovery;
+  /// commands remain serialized in the transport's synchronous caller.
+  public init(uas transport: XHCIUASTransport, logicalUnit lun: UInt8) throws {
+    try self.init(scsiTransport: transport.logicalUnit(lun))
+  }
+
   /// A disk behind UAS carried by a `UsbDevice` ring session. The transport
   /// has already selected the interface's UAS setting and streams it uses.
   public init(ringUAS transport: UsbRingUASTransport) throws {

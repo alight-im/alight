@@ -30,6 +30,7 @@ code=${EDK2_CODE:?set EDK2_CODE to the EDK II code image for aarch64 virt}
 vars=${EDK2_VARS:?set EDK2_VARS to an EDK II variable store template}
 here=$(cd "$(dirname "$0")" && pwd)
 tarboot=$(cd "$here/../.." && pwd)
+. "$tarboot/swiftq.sh"
 qemu=${QEMU:-qemu-system-aarch64}
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 mkdir -p "$work"
@@ -54,16 +55,16 @@ if [ "${TARBOOT_ADMISSION:-admitted}" = admitted ]; then
 fi
 # The optional define is two compiler arguments when present and empty when absent.
 # shellcheck disable=SC2086
-nice -n 10 "$swiftc" -Xcc -mstrict-align -target aarch64-none-none-elf \
+tarboot_swiftq nice -n 10 "$swiftc" -Xcc -mstrict-align -target aarch64-none-none-elf \
   -enable-experimental-feature Embedded -enable-experimental-feature RawLayout \
   -enable-experimental-feature Extern -enable-builtin-module -wmo -O \
   -Xfrontend -disable-stack-protector -parse-as-library -I "$out" \
   $admission_flags -no-allocations -module-name TransferProbe -emit-ir -o "$out/probe.ll" \
   "$tarboot/uefi/Support.swift" "$tarboot/uefi/aarch64/Machine.swift" "$here/Main.swift"
-nice -n 10 clang -target $pe -mstrict-align -mno-stack-arg-probe -flto -O2 \
+tarboot_swiftq nice -n 10 clang -target $pe -mstrict-align -mno-stack-arg-probe -flto -O2 \
   -Wno-override-module -c "$out/probe.ll" -o "$out/probe.obj"
-clang -target $pe -c "$here/Stub.S" -o "$out/stub.obj"
-lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
+tarboot_swiftq clang -target $pe -c "$here/Stub.S" -o "$out/stub.obj"
+tarboot_swiftq lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref \
   "/out:$out/probe.efi" "$out/probe.obj" "$out/runtime.obj" "$out/entry.obj" "$out/stub.obj"
 
 image=$out/probe.efi

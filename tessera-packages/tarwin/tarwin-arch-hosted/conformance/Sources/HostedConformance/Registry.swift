@@ -71,11 +71,13 @@ public func hostedSuites() -> [HostedSuite] {
     HostedSuite(
       name: HostedSuiteName.limits,
       cases: [
-        makeRingEntryLimitCase(), makeChannelByteLimitCase(), makeChannelHandleLimitCase(),
+        makeCPULimitCase(), makePhysicalMemoryLimitCase(), makeProcessLimitCase(),
+        makeThreadDefaultLimitCase(), makeThreadPolicyLimitCase(),
         makeHandleDefaultLimitCase(), makeHandlePolicyLimitCase(),
+        makeChannelByteLimitCase(), makeChannelHandleLimitCase(),
         makeChannelQueueDefaultLimitCase(), makeChannelQueueOptionLimitCase(),
-        makePortPacketLimitCase(), makeTimerLimitCase(),
-        makeMemoryObjectBytesLimitCase(), makeMappingsLimitCase(),
+        makePortPacketLimitCase(), makeRingEntryLimitCase(), makeMappingsLimitCase(),
+        makeMemoryObjectBytesLimitCase(), makeTimerLimitCase(),
         makeProbeInstructionsLimitCase(), makeProbeMapEntriesLimitCase(),
       ]),
     HostedSuite(

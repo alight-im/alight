@@ -66,24 +66,32 @@ serialized contract uses stream zero and honors READ_READY and WRITE_READY
 before moving data rather than assuming Bulk-Only's fixed phase order.
 Transport recovery cancels
 the active pipes, performs a UAS logical-unit reset and clears endpoint halts;
-failure of that recovery detaches the transport. Concurrent multi-LUN or
-multi-command queueing remains outside this boot transport.
+failure of that recovery detaches the transport. REPORT LUNS discovers the
+target's units once, and each served unit is addressed through a logical-unit
+channel sharing the one synchronous boot transport — endpoint state, stream
+inventory, tags and recovery included — so the SCSI contract stays serialized
+exactly as it does for LUN zero. Concurrent multi-command queueing remains
+outside this boot transport.
 
 `USBMassStorageUnits` scans the logical units of a multi-LUN interface —
 a card reader, a composite stick with a CD-ROM emulation unit — once when
-the interface is claimed. Every unit from zero to the maximum GET MAX LUN
-returns is asked for its INQUIRY answer and nothing more: a direct-access
+the interface is claimed. Bulk-Only discovery is GET MAX LUN: every unit
+from zero to the maximum is probed. UAS discovery is REPORT LUNS: every
+reported unit is probed and gaps below the highest report are absent. A
+probed unit is asked for its INQUIRY answer and nothing more: a direct-access
 block device, an optical drive, a device of another peripheral type, or
 nothing there (the no-device peripheral qualifier, or even INQUIRY refused
-with ILLEGAL REQUEST). A device that STALLs GET MAX LUN has unit zero only,
-and one reporting sixteen or more units is outside the transport's
+with ILLEGAL REQUEST). A Bulk-Only device that STALLs GET MAX LUN has unit
+zero only, and one reporting sixteen or more units is outside the transport's
 four-bit unit field and refused rather than truncated. The scan is
 transport-generic: Bulk-Only units are scanned through
-`USBMassStorageUnits(pipes:interface:)` directly, and a UAS composition
-scans through per-unit transports, since each UAS transport carries its
-unit in every information unit. Each direct-access and optical unit
-(`diskLUNs`) is then brought up as a `USBDisk` of its own; whether it has
-a medium and what its geometry is remains the disk's own bring-up.
+`USBMassStorageUnits(pipes:interface:)` directly, an in-process xHCI boot
+composition scans its target with `USBMassStorageUnits(xhciUAS:)`, and UAS
+disks are made with `USBDisk(uas:logicalUnit:)`; every logical-unit channel
+shares its transport and carries the unit in every information unit. Each
+direct-access and optical unit (`diskLUNs`) is then brought up as a `USBDisk`
+of its own; whether it has a medium and what its geometry is remains the
+disk's own bring-up.
 The SCSI command contract stays serialized across all of an interface's
 units: the one worker the interface's composition is built around owns
 every disk it makes, so two units never have a command on the wire at
@@ -153,8 +161,9 @@ stream-less operation, scans a five-unit Bulk-Only device (two direct-access
 units with media of their own, an empty unit, a unit of another device type
 and one that refuses even INQUIRY), brings an optical unit up as a
 read-only 2048-byte-block disk whose pressed bytes read back at its own
-geometry while writes never reach the bus, and a multi-unit UAS device, and drives
-the same disk through the ring session
+geometry while writes never reach the bus, scans sparse multi-unit UAS targets
+and keeps their media separate over shared boot and ring-session logical-unit
+channels, and drives the same disk through the ring session
 transport: probe, reads and writes, a removal that detaches the transport
 and a host that stops answering. UAS is driven through the ring host at
 SuperSpeed with streams and at high speed without them, including automatic

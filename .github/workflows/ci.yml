@@ -143,9 +143,14 @@ name: CI
 #   evidence is the `ci-validation-checkpoint` artifact a genuine green batch
 #   publishes from its aggregate job, never the bare run conclusion: the
 #   artifact is the explicit proof that the aggregate verdict validated this
-#   head rather than merely reporting a workflow conclusion. The scan
-#   walks the trusted checkpoint heads newest-first and uses the newest
-#   reachable one:
+#   head rather than merely reporting a workflow conclusion. The scan walks
+#   checkpoint artifacts newest-first and uses the newest reachable one whose
+#   owning run then proves its branch, workflow, event and green conclusion.
+#   The artifact list's embedded run branch and head order those queries —
+#   unreachable candidates are rejected before their detail lookup — but they
+#   are hints only and never evidence themselves, so a backlog of uncancelled
+#   push scans does not multiply provenance queries inside GitHub's hourly
+#   API budget:
 #   an uncancelled queue can finish a newer batch before an older queued run
 #   starts, and mirror history can be rewritten, so the newest green run alone
 #   is not always a usable base for this head. When the comparison instead
@@ -168,7 +173,10 @@ name: CI
 #   way: every API query inside carries its own timeout, and the whole scan is
 #   wrapped in a hard time budget so a degraded — rather than absent — API
 #   cannot stretch its retry and paging cascade across detection's entire job
-#   allowance. An overrun is environmental exactly as an outage is. A push
+#   allowance. Client-failure answers are not retried: absent objects and
+#   permission answers cannot change inside one scan, and quick retries of a
+#   rate-limit response would only multiply the pressure that caused it.
+#   An overrun is environmental exactly as an outage is. A push
 #   batch then falls back to the preceding head its event already carries, so
 #   the push still receives a verdict on its own range rather than amplifying
 #   the outage into one everything-dirty matrix for every overlapping
@@ -587,6 +595,7 @@ jobs:
           final class QueryResult: @unchecked Sendable {
               var data: Data?
               var failure = "no response"
+              var retryable = true
           }
 
           func queryAPI(url: URL, token: String) -> Data? {
@@ -612,6 +621,17 @@ jobs:
                               result.data = data
                           } else {
                               result.failure = "HTTP \(http.statusCode)"
+                              // Client failures are authoritative answers for
+                              // this scan's purposes: a missing object stays
+                              // missing, a permission failure does not change
+                              // inside the run, and retrying a rate-limit or
+                              // abuse-control response three times in quick
+                              // succession only spends more of the budget that
+                              // is already exhausted. Server failures and
+                              // transport errors remain retryable.
+                              if (400..<500).contains(http.statusCode) {
+                                  result.retryable = false
+                              }
                           }
                       }
                       semaphore.signal()
@@ -627,6 +647,9 @@ jobs:
                   FileHandle.standardError.write(Data(
                       ("validation-base query attempt \(attempt) failed: " +
                        result.failure + "\n").utf8))
+                  if !result.retryable {
+                      return nil
+                  }
                   if attempt < 3 {
                       Thread.sleep(forTimeInterval: TimeInterval(attempt * 5))
                   }
@@ -803,12 +826,15 @@ jobs:
           // explicit proof that the aggregate verdict validated a head rather
           // than merely reporting a workflow conclusion, and only batches
           // whose matrices ran green publish `ci-validation-checkpoint`.
-          // Returns the
-          // trusted checkpoint heads newest-first; an empty array means the
-          // query succeeded and no trusted checkpoint exists yet; nil means
-          // the query or schema was unreadable.
-          func validationCheckpointHeads(
-              repository: String, branch: String, token: String) -> [String]? {
+          // Return the artifact candidates newest-first without provenance-
+          // checking them here: the scan below can often reject a candidate
+          // through the embedded run branch and head before paying the detail
+          // query that proves it. Those embedded fields are only hints that
+          // order the queries; they never become evidence without artifactTrust.
+          // An empty array means the query succeeded and no candidate exists;
+          // nil means the query or schema was unreadable.
+          func validationCheckpointCandidates(
+              repository: String, token: String) -> [ArtifactCandidate]? {
               guard let url = artifactsURL(
                   repository: repository, name: "ci-validation-checkpoint"),
                     let data = queryAPI(url: url, token: token),
@@ -828,21 +854,7 @@ jobs:
                   candidates.append(ArtifactCandidate(
                       created: createdDate, artifact: artifact))
               }
-              let ordered = candidates.sorted { $0.created > $1.created }
-              var heads: [String] = []
-              for candidate in ordered.prefix(10) {
-                  switch artifactTrust(
-                      artifact: candidate.artifact, repository: repository,
-                      branch: branch, token: token, requireGreen: true) {
-                  case .trusted(let headSHA):
-                      heads.append(headSHA)
-                  case .untrusted:
-                      continue
-                  case .unknown:
-                      return nil
-                  }
-              }
-              return heads
+              return candidates.sorted { $0.created > $1.created }
           }
 
           // The full-matrix backstop must survive GitHub dropping or delaying
@@ -950,9 +962,10 @@ jobs:
           // invents changes the range never made, while skipping an unreachable
           // newer run and testing an older green checkpoint preserves the
           // incremental chain without weakening it. An unknown comparison is
-          // never a checkpoint: the everything-dirty fallback is the only
-          // verdict that still covers the tested tree when ancestry cannot be
-          // proved.
+          // never a checkpoint: it is scan evidence failure, so the caller's
+          // outage path decides between a push's event-local range and the
+          // everything-dirty fallback rather than silently widening every
+          // overlapping push into a full matrix.
           enum CheckpointReachability {
               case ancestor
               case notAncestor
@@ -1039,27 +1052,100 @@ jobs:
           // uses — artifact overwrite is scoped to the uploading run and
           // cannot do it — so a stale backlog cannot strand an older
           // reachable checkpoint behind evidence the scan will never walk.
-          guard let checkpointHeads = validationCheckpointHeads(
-              repository: repository, branch: branch, token: token)
+          guard let checkpointCandidates = validationCheckpointCandidates(
+              repository: repository, token: token)
           else {
               print("error")
               exit(0)
           }
-          if !checkpointHeads.isEmpty {
-              candidateLoop: for sha in checkpointHeads {
-                  switch reachesHead(
-                      repository: repository, base: sha, head: head,
-                      token: token) {
-                  case .ancestor:
-                      print("sha:" + sha)
-                      exit(0)
-                  case .notAncestor:
-                      continue
-                  case .unknown:
-                      // Once one comparison cannot be completed, later ones are
-                      // likely to hit the same outage. Stop rather than letting
-                      // retries multiply until detection itself times out.
-                      break candidateLoop
+          if !checkpointCandidates.isEmpty {
+              candidateLoop: for candidate in checkpointCandidates.prefix(10) {
+                  // The artifact list carries the owning run's branch and head
+                  // as convenience fields. They are not proof — a forged
+                  // artifact can carry inviting values — but they are safe as a
+                  // query-ordering hint: a wrong branch or an unreachable head
+                  // can never become a base after the later provenance check,
+                  // while a genuine newest checkpoint normally avoids one run
+                  // detail query for every older or unreachable artifact in
+                  // front of it. Keeping the common case to artifact-list,
+                  // comparison and owning-run detail queries matters because
+                  // every uncancelled mirror push performs this scan inside
+                  // the repository's hourly API budget.
+                  var hintedSHA: String?
+                  if let run = candidate.artifact["workflow_run"] as? [String: Any] {
+                      if let runBranch = run["head_branch"] as? String,
+                         runBranch != branch {
+                          continue candidateLoop
+                      }
+                      if let sha = run["head_sha"] as? String, isSHA(sha) {
+                          hintedSHA = sha
+                      }
+                  }
+
+                  if let sha = hintedSHA {
+                      switch reachesHead(
+                          repository: repository, base: sha, head: head,
+                          token: token) {
+                      case .ancestor:
+                          switch artifactTrust(
+                              artifact: candidate.artifact, repository: repository,
+                              branch: branch, token: token, requireGreen: true) {
+                          case .trusted(let trustedSHA):
+                              // The embedded hint and the owning run detail
+                              // describe the same workflow run. Treat a
+                              // mismatch as inconsistent evidence and keep
+                              // scanning rather than choosing which one to
+                              // believe.
+                              if trustedSHA == sha {
+                                  print("sha:" + trustedSHA)
+                                  exit(0)
+                              }
+                              continue candidateLoop
+                          case .untrusted:
+                              continue candidateLoop
+                          case .unknown:
+                              print("error")
+                              exit(0)
+                          }
+                      case .notAncestor:
+                          continue candidateLoop
+                      case .unknown:
+                          // Once one comparison cannot be completed, later ones
+                          // are likely to hit the same outage. This is scan
+                          // evidence failure, not proof that every candidate is
+                          // unreachable: the shell below can degrade a push to
+                          // its event-local range instead of multiplying the
+                          // outage into another everything-dirty matrix.
+                          print("error")
+                          exit(0)
+                      }
+                  } else {
+                      // A missing or malformed embedded hint is schema drift,
+                      // not evidence. Fall back to the older provenance-first
+                      // order for this candidate so one API shape change does
+                      // not silently discard the checkpoint chain.
+                      switch artifactTrust(
+                          artifact: candidate.artifact, repository: repository,
+                          branch: branch, token: token, requireGreen: true) {
+                      case .trusted(let sha):
+                          switch reachesHead(
+                              repository: repository, base: sha, head: head,
+                              token: token) {
+                          case .ancestor:
+                              print("sha:" + sha)
+                              exit(0)
+                          case .notAncestor:
+                              continue candidateLoop
+                          case .unknown:
+                              print("error")
+                              exit(0)
+                          }
+                      case .untrusted:
+                          continue candidateLoop
+                      case .unknown:
+                          print("error")
+                          exit(0)
+                      }
                   }
               }
               print("unrelated")

@@ -11,6 +11,7 @@ arch=${1:?usage: build.sh <aarch64|rv64> <output directory>}
 out=${2:?usage: build.sh <aarch64|rv64> <output directory>}
 here=$(cd "$(dirname "$0")" && pwd)
 tarwin=$(cd "$here/../.." && pwd)
+. "$here/../swiftq.sh"
 case $arch in
   aarch64) triple=aarch64-none-none-elf asmtriple=aarch64-none-none-elf; machine="-Xcc -mstrict-align"; assemble= ;;
   rv64)
@@ -37,7 +38,7 @@ module() { # name, extra flags, sources...
   name=$1 extra=$2
   shift 2
   # shellcheck disable=SC2086
-  nice -n 10 "$swiftc" $flags $extra -module-name "$name" -emit-module \
+  tarboot_swiftq nice -n 10 "$swiftc" $flags $extra -module-name "$name" -emit-module \
     -emit-module-path "$out/$name.swiftmodule" "$@"
 }
 module KCore -no-allocations "$tarwin"/kcore/Sources/KCore/*.swift
@@ -46,11 +47,11 @@ module TarwinSecurity "" "$tarwin"/tarwin-security/Sources/TarwinSecurity/*.swif
 module Tarboot -no-allocations "$here"/../Sources/Tarboot/*.swift \
   "$here"/../Sources/Tarboot/BootLoader/*.swift "$here"/../Sources/Tarboot/Signing/*.swift
 # shellcheck disable=SC2086
-nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootPayload -c \
+tarboot_swiftq nice -n 10 "$swiftc" $flags -no-allocations -module-name TarbootPayload -c \
   -o "$out/payload.o" "$here/Runtime.swift" "$here/Console.swift" "$here/RootOfTrust.swift" "$here/Boot.swift" "$here/$arch/Main.swift"
 # shellcheck disable=SC2086
-clang -target "$asmtriple" $assemble -c "$here/$arch/Entry.S" -o "$out/entry.o"
-ld.lld -pie -z norelro -z max-page-size=4096 --no-dynamic-linker -T "$here/$arch/payload.ld" \
+tarboot_swiftq clang -target "$asmtriple" $assemble -c "$here/$arch/Entry.S" -o "$out/entry.o"
+tarboot_swiftq ld.lld -pie -z norelro -z max-page-size=4096 --no-dynamic-linker -T "$here/$arch/payload.ld" \
   -o "$out/tarboot.elf" "$out/entry.o" "$out/payload.o"
 llvm-objcopy -O binary "$out/tarboot.elf" "$out/tarboot.img"
 [ "$arch" != rv64 ] || sh "$here/rv64/landing-pads.sh" "$out/tarboot.elf" "$out/tarboot.img"

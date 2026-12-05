@@ -403,6 +403,74 @@ expect_in "toolchain failure says xcodebuild failed" "xcodebuild -version failed
 check "toolchain validation rejects arguments" 2 \
     bash "$scripts/check_macos_toolchain.sh" unexpected
 
+echo "== check_linux_toolchain.sh =="
+
+# Linux release evidence has the same active-toolchain contract as macOS,
+# even though the workflow reaches it through a pinned container image rather
+# than xcodebuild. Fixture output exercises the acceptance and refusal paths
+# on every host the automation suite itself runs on.
+linux_toolchain_tools="$work/linux-toolchain-tools"
+mkdir -p "$linux_toolchain_tools"
+cat > "$linux_toolchain_tools/swift" <<'EOF'
+#!/bin/bash
+case "${SWIFT_LINUX_FIXTURE:-good}" in
+    good)
+        printf '%s\n' \
+            'Swift version 6.4.2 (swift-6.4.2-RELEASE)' \
+            'Target: x86_64-unknown-linux-gnu'
+        ;;
+    noisy)
+        printf '%s\n' \
+            'warning: host toolchain detail before the version report' \
+            'Swift version 6.4.2 (swift-6.4.2-RELEASE)' \
+            'Target: aarch64-unknown-linux-gnu'
+        ;;
+    wrong)
+        printf '%s\n' \
+            'Swift version 6.4.1 (swift-6.4.1-RELEASE)' \
+            'Target: x86_64-unknown-linux-gnu'
+        ;;
+    darwin)
+        printf '%s\n' \
+            'Swift version 6.4.2 (swift-6.4.2-RELEASE)' \
+            'Target: arm64-apple-macosx26.0'
+        ;;
+    malformed)
+        printf '%s\n' 'not a Swift version report'
+        ;;
+    broken)
+        printf '%s\n' 'swift: error: unable to load the toolchain' >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$linux_toolchain_tools/swift"
+
+linux_toolchain_validate() {
+    mode=$1
+    env PATH="$linux_toolchain_tools:$path_before_runtime_fixtures" \
+        SWIFT_LINUX_FIXTURE="$mode" \
+        bash "$scripts/check_linux_toolchain.sh"
+}
+
+check "Swift 6.4.2 Linux toolchain accepted" 0 \
+    linux_toolchain_validate good
+check "toolchain warning before version report accepted" 0 \
+    linux_toolchain_validate noisy
+check "Swift 6.4.1 toolchain refused" 1 \
+    linux_toolchain_validate wrong
+expect_in "wrong Linux toolchain refusal names Swift 6.4.2" "not Swift 6.4.2"
+check "Darwin-target toolchain refused for Linux evidence" 1 \
+    linux_toolchain_validate darwin
+expect_in "Darwin toolchain refusal names Linux" "does not target Linux"
+check "malformed Swift version report refused" 1 \
+    linux_toolchain_validate malformed
+check "unusable Swift toolchain refused" 1 \
+    linux_toolchain_validate broken
+expect_in "Swift toolchain failure says so" "swift --version failed"
+check "Linux toolchain validation rejects arguments" 2 \
+    bash "$scripts/check_linux_toolchain.sh" unexpected
+
 echo "== check_release_tag.sh =="
 
 # A local bare remote plus a client clone: ls-remote resolves `origin`
@@ -2923,6 +2991,24 @@ fi
 if [ "$(grep -Fc 'bash .github/scripts/check_macos_toolchain.sh' \
         "$release_workflow")" -ne 3 ]; then
     structural_error "macOS automation, validation and build legs do not all validate the active Xcode 27 toolchain"
+fi
+if [ "$(grep -Fc 'bash .github/scripts/check_linux_toolchain.sh' \
+        "$release_workflow")" -ne 4 ]; then
+    structural_error "Linux automation, planning, validation and build legs do not all validate the active Swift 6.4.2 toolchain"
+fi
+container_refs="$work/release-container-refs"
+awk '$1 == "container:" { print $2 }' "$release_workflow" > "$container_refs"
+if [ ! -s "$container_refs" ]; then
+    structural_error "release.yml declares no Linux container image"
+else
+    if [ "$(sort -u "$container_refs" | wc -l | tr -d ' ')" -ne 1 ]; then
+        structural_error "Linux release jobs do not use one identical container image"
+    fi
+    while IFS= read -r container_ref; do
+        if ! printf '%s\n' "$container_ref" | grep -Eq '^[^[:space:]]+@sha256:[0-9a-f]{64}$'; then
+            structural_error "Linux container image '$container_ref' is not pinned to an immutable sha256 digest"
+        fi
+    done < "$container_refs"
 fi
 if grep -Eq 'xcode-select[[:space:]]+(-s|--switch)([[:space:]]|$)' "$release_workflow"; then
     structural_error "release.yml discovers a toolchain through a machine-specific installation path"
