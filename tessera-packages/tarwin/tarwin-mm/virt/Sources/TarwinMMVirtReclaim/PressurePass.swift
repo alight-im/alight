@@ -82,7 +82,7 @@ public func virtReclaimAvailability(
 ///
 /// The pass runs entirely inside the caller's memory-owner serialization.
 /// No step sleeps, allocates or re-enters the pass.
-public func executeVirtPressurePass<H: MatchTable>(
+private func executeVirtPressurePassCore<H: MatchTable>(
   clock: inout AgingClock,
   freePages: UInt64,
   watermarks: ReclaimWatermarks,
@@ -104,6 +104,7 @@ public func executeVirtPressurePass<H: MatchTable>(
   withPoolSegment: PoolSegmentAccess,
   director: borrowing VirtFaultDirector,
   invalidate: (VirtShareEntry) -> Bool,
+  runAgingEpoch: () -> Void,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
   var revocationCursor = VirtTranslationRevocationCursor()
@@ -119,10 +120,7 @@ public func executeVirtPressurePass<H: MatchTable>(
               space: space, directory: directory, thresholds: thresholds,
               swapEnabled: swapEnabled)
           },
-          runAgingEpoch: {
-            _ = executePoolAgingEpoch(
-              space: space, directory: &directory, withPoolSegment: withPoolSegment)
-          },
+          runAgingEpoch: runAgingEpoch,
           measureFreePages: measureFreePages
         ) { rung, pages in
           switch rung {
@@ -167,4 +165,179 @@ public func executeVirtPressurePass<H: MatchTable>(
             return RungStepResult(produced: 0)
           }
         }
+}
+
+/// Execute one complete measured pressure pass over the real memory owner,
+/// with every rung of the ladder dispatched to its virt-joined mechanism.
+/// This entry point owns reclamation only; compositions that also run
+/// background LZ4-to-zstd maintenance use `executeVirtPressureMaintenancePass`
+/// so both consumers share one physical aging epoch.
+public func executeVirtPressurePass<H: MatchTable>(
+  clock: inout AgingClock,
+  freePages: UInt64,
+  watermarks: ReclaimWatermarks,
+  swapEnabled: Bool,
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  frameScratch: UnsafeMutableBufferPointer<UInt8>,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  table: inout H,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  swapOutput: SwapFrameSink,
+  purgePool: inout CompressedSegment,
+  purgePoolSegment: Int,
+  backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>,
+  unpinFilePage: FilePageUnpin?,
+  withPoolSegment: PoolSegmentAccess,
+  director: borrowing VirtFaultDirector,
+  invalidate: (VirtShareEntry) -> Bool,
+  measureFreePages: () -> UInt64
+) -> ReclaimPassReport {
+  executeVirtPressurePassCore(
+    clock: &clock, freePages: freePages, watermarks: watermarks,
+    swapEnabled: swapEnabled, space: space, directory: &directory,
+    thresholds: thresholds, frameScratch: frameScratch,
+    compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+    table: &table, ledger: &ledger, key: key, swapOutput: swapOutput,
+    purgePool: &purgePool, purgePoolSegment: purgePoolSegment,
+    backingScratch: backingScratch, unpinFilePage: unpinFilePage,
+    withPoolSegment: withPoolSegment, director: director,
+    invalidate: invalidate,
+    runAgingEpoch: {
+      _ = executePoolAgingEpoch(
+        space: space, directory: &directory, withPoolSegment: withPoolSegment)
+    },
+    measureFreePages: measureFreePages)
+}
+
+/// State of one unified pressure/recompression maintenance composition. The
+/// aging clock is readable but not externally advanceable, and the
+/// recompression scheduler is not public at all: no caller can inject an
+/// aging notice that would run after reclamation availability was already
+/// snapshotted. Aging epochs therefore have exactly one owner — this state's
+/// pressure-pass clock — while full conversion quanta still continue through
+/// the recompression scheduler's bounded continuation rule.
+public struct VirtPressureMaintenanceState {
+  var clockStorage = AgingClock()
+  var recompression = VirtRecompressionMaintenanceState()
+
+  /// A snapshot of the pressure aging clock. It is intentionally a
+  /// getter-only copy: callers may inspect epoch evidence but cannot advance
+  /// or reset the clock outside the serialized maintenance pass.
+  public var clock: AgingClock { clockStorage }
+
+  public init() {}
+
+  /// Whether the last recompression quantum spent its whole conversion budget
+  /// without proving the pool's victims exhausted. Aging notices are transient
+  /// inside the serialized pass and never visible as separate public state.
+  public var recompressionContinuationPending: Bool {
+    recompression.continuationPending
+  }
+}
+
+/// What one unified pressure-thread maintenance turn did. `reclaim` is the
+/// measured ladder pass. `recompression` is nil only when that turn neither
+/// opened an aging epoch nor owed continuation; when it is present its cause
+/// distinguishes first aging-caused maintenance from continuation that
+/// deliberately performs no second aging epoch.
+public struct VirtPressureMaintenanceReport {
+  public var reclaim: ReclaimPassReport
+  public var recompression: VirtRecompressionMaintenanceReport?
+
+  public init(
+    reclaim: ReclaimPassReport,
+    recompression: VirtRecompressionMaintenanceReport?
+  ) {
+    self.reclaim = reclaim
+    self.recompression = recompression
+  }
+}
+
+/// Execute one pressure-thread turn whose reclamation pass and background
+/// recompression share the same physical aging epoch.
+///
+/// This composition closes the ordering gap between the two virt-owned memory
+/// maintenance pieces. When the pass clock opens an epoch, the pool-wide
+/// resident+compressed aging join runs once inside the measured pass, before
+/// availability is snapshotted. That same aging report is then consumed by
+/// victim-ordered recompression after reclamation has had its bounded chance;
+/// recompression never halves ages a second time for the epoch it shares. A
+/// full clean conversion quantum still continues on a later turn, and that
+/// continuation performs victim work without aging because time did not
+/// advance merely because conversion budget was spent. The compression frame
+/// scratch is reused only after the measured pass has returned, so the two
+/// mechanisms never share live scratch storage.
+///
+/// The recompression quantum is intentionally after reclamation, matching the
+/// pressure ordering: purge/evict/compress/swap answer the current deficit
+/// first, while background codec improvement spends only the remaining
+/// serialized turn. Every quantum remains bounded and no step sleeps, allocates
+/// or re-enters the memory owner.
+public func executeVirtPressureMaintenancePass<H: MatchTable>(
+  state: inout VirtPressureMaintenanceState,
+  freePages: UInt64,
+  watermarks: ReclaimWatermarks,
+  swapEnabled: Bool,
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  frameScratch: UnsafeMutableBufferPointer<UInt8>,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  table: inout H,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  swapOutput: SwapFrameSink,
+  purgePool: inout CompressedSegment,
+  purgePoolSegment: Int,
+  backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>,
+  unpinFilePage: FilePageUnpin?,
+  withPoolSegment: PoolSegmentAccess,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool,
+  recompressionWorkspace: inout ZstdWorkspace,
+  recompressionBlocks: UInt32 = compactorPassBudget(),
+  measureFreePages: () -> UInt64
+) -> VirtPressureMaintenanceReport {
+  // Work on local copies of the state's two halves while their non-escaping
+  // closures are live. Swift's dynamic exclusivity enforcement cannot prove
+  // that a pass-long inout access to `state.clock` and the aging closure's
+  // mutation of `state.recompression` are disjoint through the outer inout,
+  // and the split also makes the exact serialization boundary explicit.
+  var clock = state.clockStorage
+  var recompressionState = state.recompression
+  var sharedAging: PoolCompressedAgingReport? = nil
+  let reclaim = executeVirtPressurePassCore(
+    clock: &clock, freePages: freePages, watermarks: watermarks,
+    swapEnabled: swapEnabled, space: space, directory: &directory,
+    thresholds: thresholds, frameScratch: frameScratch,
+    compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+    table: &table, ledger: &ledger, key: key, swapOutput: swapOutput,
+    purgePool: &purgePool, purgePoolSegment: purgePoolSegment,
+    backingScratch: backingScratch, unpinFilePage: unpinFilePage,
+    withPoolSegment: withPoolSegment, director: director,
+    invalidate: invalidate,
+    runAgingEpoch: {
+      recompressionState.noteAgingEpoch()
+      sharedAging = executePoolAgingEpoch(
+        space: space, directory: &directory, withPoolSegment: withPoolSegment)
+    },
+    measureFreePages: measureFreePages)
+
+  let recompression = executeVirtRecompressionMaintenanceWithAging(
+    state: &recompressionState, space: space, directory: &directory,
+    thresholds: thresholds, blocks: recompressionBlocks,
+    scratch: frameScratch, table: &table, workspace: &recompressionWorkspace,
+    withPoolSegment: withPoolSegment, director: director,
+    revocationCursor: &revocationCursor, invalidate: invalidate,
+    preaged: sharedAging)
+  state.clockStorage = clock
+  state.recompression = recompressionState
+  return VirtPressureMaintenanceReport(
+    reclaim: reclaim, recompression: recompression)
 }

@@ -131,6 +131,7 @@ func scanBootArchive<S: ByteSource>(_ src: S, visit: (BootArchiveEntry) -> Void)
   var pos = table
   var prev: UInt64 = 0
   var prevBytes: UInt64 = 0
+  var payloadEnd: UInt64 = 24
   var i: UInt64 = 0
   while i < count {
     let bytes = pathLength(src, pos: &pos)
@@ -154,6 +155,12 @@ func scanBootArchive<S: ByteSource>(_ src: S, visit: (BootArchiveEntry) -> Void)
     {
       return false
     }
+    // TIRA stores member payloads in the same bytewise order as the sorted
+    // directory. Holes are inert padding, but moving backwards is not the
+    // canonical independent-member layout even when the byte extents happen
+    // not to overlap.
+    guard offset >= payloadEnd else { return false }
+    payloadEnd = offset + stored
     visit(BootArchiveEntry(
       pathOffset: pathOffset, pathLength: bytes,
       member: BootMember(

@@ -160,18 +160,25 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   #expect(entry.requirements == [.apple])
   #expect(entry.takesWorkDirectory)
   let captures = [
-    "objects.handle-lifetime", "ipc.ring", "hosted.syscall.dispatch-origin-arguments",
-    "sched.precedence-starvation", "memory.cow", "loader.image-integrity",
-    "security.cpu-admission", "boot.ab-fallback", "limits.cpus",
+    "objects.handle-lifetime", "objects.types-rights-signals",
+    "ipc.ring", "ipc.channel", "ipc.port", "ipc.call", "ipc.cancel", "ipc.peer-death",
+    "hosted.syscall.dispatch-origin-arguments", "hosted.syscall.user-copy-fault-isolation",
+    "sched.precedence-starvation", "sched.fairness", "sched.inheritance-donation",
+    "time.clock-page", "time.timer-deadlines",
+    "memory.cow", "memory.file", "memory.tags",
+    "loader.image-integrity", "loader.page-integrity",
+    "security.cpu-admission",
+    "boot.ab-fallback", "boot.rollback", "boot.recovery", "boot.soft-reboot", "boot.live-update",
+    "limits.cpus",
   ]
   #expect(entry.workEvidenceFiles.count == captures.count + 1)
   #expect(entry.workEvidenceFiles.contains("evidence/hosted-conformance.tsv"))
   for key in captures {
     #expect(entry.workEvidenceFiles.contains("evidence/\(key).log"), Comment(rawValue: key))
   }
-  // The supplemental hosted syscall key is intentionally not acceptance
+  // The supplemental hosted syscall keys are intentionally not acceptance
   // traceability. The index must still trace the catalogued behavior the
-  // smoke run exercises.
+  // gate exercises.
   for key in captures where !key.hasPrefix("hosted.") {
     #expect(entry.relatedCases.contains(key), Comment(rawValue: key))
   }

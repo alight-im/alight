@@ -6,7 +6,7 @@
 /// - bits 8...15: physical-address bits
 /// - bit 16: hardware access-flag/accessed-and-dirty updates
 /// - bit 17: aarch64 dirty-bit management, x64 CR0.WP, rv64 SUM
-/// - bit 18: aarch64 WXN, x64 NXE, rv64 reserved-zero
+/// - bit 18: aarch64 WXN, x64 NXE, rv64 Zicfiss shadow-stack memory
 /// - bit 19: x64 SMEP, otherwise reserved-zero
 /// - bit 20: x64 SMAP, otherwise reserved-zero
 /// - bits 21...28: aarch64 translation-granule shift (12 or 14),
@@ -54,6 +54,7 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       var value = UInt64(configuration.levels) | UInt64(configuration.physicalBits) << 8
       if configuration.accessAndDirtyBits { value |= 1 << 16 }
       if configuration.supervisorUserMemoryAccess { value |= 1 << 17 }
+      if configuration.shadowStack { value |= 1 << 18 }
       return value
     }
   }
@@ -110,10 +111,14 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       guard configuration.valid else { return nil }
       self = .x64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     case 3:
-      guard packedConfiguration >> 18 == 0 else { return nil }
+      // Bit 18 is the rv64 shadow-stack exposure; every higher bit remains
+      // reserved so malformed control cannot smuggle a future encoding into
+      // a version-one register page.
+      guard packedConfiguration >> 19 == 0 else { return nil }
       let configuration = RVStageOneConfiguration(
         levels: first, physicalBits: physical,
-        supervisorUserMemoryAccess: flag(17), accessAndDirtyBits: flag(16))
+        supervisorUserMemoryAccess: flag(17), accessAndDirtyBits: flag(16),
+        shadowStack: flag(18))
       guard configuration.valid else { return nil }
       self = .rv64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     default:
