@@ -124,10 +124,23 @@ private final class ExceptionLoop: @unchecked Sendable {
   }
 }
 
+private struct HostExceptionInstallationKey: Hashable {
+  let target: UInt32
+  let task: Bool
+}
+
+private final class HostExceptionInstallation {
+  var state: th_exception_port_state
+  init(state: th_exception_port_state) { self.state = state }
+}
+
 /// Owns an EXCEPTION_DEFAULT/MACH_EXCEPTION_CODES receive loop with ARM_THREAD_STATE64 decoding.
-public final class HostExceptionPort: Sendable {
+/// Installations capture heterogeneous prior exception ports and restore them exactly once.
+public final class HostExceptionPort: @unchecked Sendable {
   private let loop: ExceptionLoop
   private let worker: HostThread
+  private let installationsLock = NSLock()
+  private var installations: [HostExceptionInstallationKey: HostExceptionInstallation] = [:]
   /// A borrowed receive name suitable for transfer as a send right to a cooperating task host.
   public var rawName: UInt32 { loop.port.rawName }
   /// Starts an exception worker; the sink must never synchronously wait for the faulting thread.
@@ -138,18 +151,55 @@ public final class HostExceptionPort: Sendable {
   }
   /// Creates an owned send right for installation by a cooperating task host.
   public func makeSend() throws -> HostPort { try loop.port.makeSend() }
-  /// Installs on a borrowed task port; the caller owns restoration before destroying this service.
+  /// Installs on a borrowed task port after capturing every prior handler this service replaces.
   public func install(task: UInt32) throws {
-    let send = try makeSend()
-    let result = withExtendedLifetime(send) { th_exception_install(task, send.rawName, 1) }
-    guard result == KERN_SUCCESS else { throw HostError("task exception port", code: result) }
+    try install(target: task, taskScope: true, operation: "task exception port")
   }
   /// Installs on a borrowed thread port, primarily for isolated runtime/probe threads.
   public func install(thread: UInt32) throws {
-    let send = try makeSend()
-    let result = withExtendedLifetime(send) { th_exception_install(thread, send.rawName, 0) }
-    guard result == KERN_SUCCESS else { throw HostError("thread exception port", code: result) }
+    try install(target: thread, taskScope: false, operation: "thread exception port")
   }
-  deinit { loop.stop() }
+  /// Restores the handlers captured by the task installation.
+  public func uninstall(task: UInt32) throws {
+    try uninstall(target: task, taskScope: true, operation: "task exception restore")
+  }
+  /// Restores the handlers captured by the thread installation.
+  public func uninstall(thread: UInt32) throws {
+    try uninstall(target: thread, taskScope: false, operation: "thread exception restore")
+  }
+
+  private func install(target: UInt32, taskScope: Bool, operation: String) throws {
+    installationsLock.lock()
+    defer { installationsLock.unlock() }
+    let key = HostExceptionInstallationKey(target: target, task: taskScope)
+    guard installations[key] == nil else { throw HostError(operation, code: EEXIST) }
+    var state = th_exception_port_state()
+    let send = try makeSend()
+    let result = withExtendedLifetime(send) {
+      th_exception_install_save(target, send.rawName, taskScope ? 1 : 0, &state)
+    }
+    guard result == KERN_SUCCESS else { throw HostError(operation, code: result) }
+    installations[key] = HostExceptionInstallation(state: state)
+  }
+
+  private func uninstall(target: UInt32, taskScope: Bool, operation: String) throws {
+    installationsLock.lock()
+    defer { installationsLock.unlock() }
+    let key = HostExceptionInstallationKey(target: target, task: taskScope)
+    guard let installation = installations.removeValue(forKey: key) else {
+      throw HostError(operation, code: ENOENT)
+    }
+    let result = th_exception_restore_saved(&installation.state)
+    guard result == KERN_SUCCESS else { throw HostError(operation, code: result) }
+  }
+
+  deinit {
+    loop.stop()
+    installationsLock.lock()
+    let pending = Array(installations.values)
+    installations.removeAll()
+    installationsLock.unlock()
+    for installation in pending { _ = th_exception_restore_saved(&installation.state) }
+  }
 }
 #endif

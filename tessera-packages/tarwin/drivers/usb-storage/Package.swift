@@ -7,6 +7,7 @@ let package = Package(
   dependencies: [
     .package(path: "../../tarwin-block"), .package(path: "../../tarwin-ipc"),
     .package(path: "../../tarwin-device"),
+    .package(path: "../usb"),
   ],
   targets: [
     .target(
@@ -14,6 +15,8 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        .product(name: "UsbHost", package: "usb"),
       ]),
     .testTarget(
       name: "USBMassStorageTests",
@@ -21,6 +24,8 @@ let package = Package(
         "USBMassStorage", .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinBlock", package: "tarwin-block"),
+        .product(name: "UsbHost", package: "usb"),
+        .product(name: "UsbSimulation", package: "usb"),
       ]),
   ]
 )

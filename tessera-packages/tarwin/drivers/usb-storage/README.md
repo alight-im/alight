@@ -18,8 +18,15 @@ controller error it stops submitting. Only the domain owner can retire pins
 after stopping DMA and draining the IOMMU. A failed halt is not a drain.
 Stopping before cold-controller acceptance never writes its registers; an
 absent function or controller fault is not accepted as a halt acknowledgement.
-Hubs, low/high/super speed controllers, UAS and multi-device enumeration are
-outside this driver.
+Hubs, low/high/super speed UHCI scheduling, UAS and multi-device enumeration are
+outside this legacy bus driver.
+
+`XHCIStoragePipes` carries the same Bulk-Only transport through the xHCI USB
+core (`../usb`) for boot and early storage. It uses the core's waited-for
+control and bulk transfers on one serialized caller, preserves stall prefixes
+and endpoint-halt recovery, and maps removal of the slot to a detached
+transport. It is not the asynchronous ring transport of the final user-space
+class driver.
 
 `USBDisk` probes a LUN and its geometry. It supports read/write (10 and 16),
 SYNCHRONIZE CACHE, and FUA only if reported. It never retries an ambiguous
@@ -48,8 +55,9 @@ swift run -c release --package-path ../virtio/Tools/BlockQTest BlockQTest "$(com
 ```
 
 The package test checks CBW/CSW framing, stalls, media changes and bad grants,
-then uses a QEMU UHCI controller and USB disk for scatter I/O through the
-block rings and completion port. The separate q35 check uses translated
+runs a Bulk-Only disk through the real xHCI core on the register-level
+simulated controller, then uses a QEMU UHCI controller and USB disk for scatter
+I/O through the block rings and completion port. The separate q35 check uses translated
 private pages, verifies with qemu-img that only the requested 4 KiB cluster
 was deallocated in a fully allocated qcow2 image, compares the complete
 virtual disk and drains the mappings.

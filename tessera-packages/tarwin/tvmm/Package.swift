@@ -1,9 +1,9 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
   name: "TVMM",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TVMM", targets: ["TVMM"]),
     .library(name: "AndroidAgent", targets: ["AndroidAgent"]),

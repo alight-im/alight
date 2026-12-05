@@ -16,7 +16,9 @@
 # part of this gate, so a new loader file cannot accidentally sit outside the
 # no-allocation proof. It is not a linked-kernel proof.
 # A generic type is only checked where it is specialized, so `embedded-probes`
-# holds one concrete use of each generic piece of the core; the probes are
+# holds one concrete use of each generic piece of the core: process-image
+# loading, image-trust judgement memory, complete plain/AArch64 binding
+# installation, and both protected code-signing page-in forms. The probes are
 # compiled with the module here and are part of no product.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

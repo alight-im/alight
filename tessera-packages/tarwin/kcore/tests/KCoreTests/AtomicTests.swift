@@ -110,3 +110,85 @@ import Testing
   #expect(slot.compareExchangeSeqCst(expected: first, desired: nil) == (true, first))
   #expect(slot.loadRelaxed() == nil)
 }
+
+@Test func kernelAtomicUInt32OrderingFormsProduceTheSameStateTransition() {
+  let value = KernelAtomicUInt32(0xf0f0_0000)
+  #expect(value.exchangeRelaxed(7) == 0xf0f0_0000)
+  #expect(value.exchangeAcquire(8) == 7)
+  #expect(value.exchangeAcqRel(9) == 8)
+  #expect(value.compareExchangeRelaxed(expected: 8, desired: 10) == (false, 9))
+  #expect(value.compareExchangeRelaxed(expected: 9, desired: 10) == (true, 9))
+  #expect(value.compareExchangeRelease(expected: 10, desired: 0xf0f0_ff00) == (true, 10))
+
+  #expect(value.wrappingAddRelaxed(0xff) == (0xf0f0_ff00, 0xf0f0_ffff))
+  #expect(value.wrappingAddAcqRel(2) == (0xf0f0_ffff, 0xf0f1_0001))
+  #expect(value.wrappingSubRelaxed(2) == (0xf0f1_0001, 0xf0f0_ffff))
+  #expect(value.wrappingSubAcquire(0xff) == (0xf0f0_ffff, 0xf0f0_ff00))
+  #expect(value.wrappingSubRelease(1) == (0xf0f0_ff00, 0xf0f0_feff))
+  #expect(value.wrappingSubSeqCst(0xff) == (0xf0f0_feff, 0xf0f0_fe00))
+
+  #expect(value.bitwiseAndRelaxed(0xffff_ff0f) == (0xf0f0_fe00, 0xf0f0_fe00))
+  #expect(value.bitwiseAndAcquire(0xffff_fff0) == (0xf0f0_fe00, 0xf0f0_fe00))
+  #expect(value.bitwiseAndRelease(0xffff_ff00) == (0xf0f0_fe00, 0xf0f0_fe00))
+  #expect(value.bitwiseAndSeqCst(0xffff_fe00) == (0xf0f0_fe00, 0xf0f0_fe00))
+  #expect(value.bitwiseOrRelaxed(0x0000_00ff) == (0xf0f0_fe00, 0xf0f0_feff))
+  #expect(value.bitwiseOrAcquire(0x0000_0100) == (0xf0f0_feff, 0xf0f0_ffff))
+  #expect(value.bitwiseOrRelease(0) == (0xf0f0_ffff, 0xf0f0_ffff))
+  #expect(value.bitwiseOrSeqCst(0) == (0xf0f0_ffff, 0xf0f0_ffff))
+  #expect(value.bitwiseXorRelaxed(0x0000_00ff) == (0xf0f0_ffff, 0xf0f0_ff00))
+  #expect(value.bitwiseXorAcquire(0x0000_ff00) == (0xf0f0_ff00, 0xf0f0_0000))
+  #expect(value.bitwiseXorRelease(0x00f0_0000) == (0xf0f0_0000, 0xf000_0000))
+  #expect(value.bitwiseXorSeqCst(0xf000_0000) == (0xf000_0000, 0))
+  #expect(value.loadRelaxed() == 0)
+}
+
+@Test func kernelAtomicUInt64OrderingFormsProduceTheSameStateTransition() {
+  let value = KernelAtomicUInt64(0xf0f0_0000_0000_0000)
+  #expect(value.exchangeRelaxed(7) == 0xf0f0_0000_0000_0000)
+  #expect(value.exchangeAcquire(8) == 7)
+  #expect(value.exchangeAcqRel(9) == 8)
+  #expect(value.compareExchangeRelaxed(expected: 8, desired: 10) == (false, 9))
+  #expect(value.compareExchangeRelaxed(expected: 9, desired: 10) == (true, 9))
+  #expect(value.compareExchangeRelease(expected: 10, desired: 0xf0f0_ff00_0000_0000) == (true, 10))
+
+  #expect(value.wrappingAddRelaxed(0xffff_ffff) == (0xf0f0_ff00_0000_0000, 0xf0f0_ff00_ffff_ffff))
+  #expect(value.wrappingAddAcqRel(2) == (0xf0f0_ff00_ffff_ffff, 0xf0f0_ff01_0000_0001))
+  #expect(value.wrappingSubRelaxed(2) == (0xf0f0_ff01_0000_0001, 0xf0f0_ff00_ffff_ffff))
+  #expect(value.wrappingSubAcquire(0xffff_ffff) == (0xf0f0_ff00_ffff_ffff, 0xf0f0_ff00_0000_0000))
+  #expect(value.wrappingSubRelease(1) == (0xf0f0_ff00_0000_0000, 0xf0f0_ff00_0000_0000 - 1))
+  #expect(value.wrappingSubSeqCst(0xffff_fffe) == (0xf0f0_ff00_0000_0000 - 1, 0xf0f0_feff_0000_0001))
+
+  value.storeRelaxed(1)
+  #expect(value.bitwiseAndRelaxed(0xffff_ffff_ffff_ff0f) == (1, 1))
+  #expect(value.bitwiseAndAcquire(0xffff_ffff_ffff_fff0) == (1, 0))
+  #expect(value.bitwiseAndRelease(0) == (0, 0))
+  #expect(value.bitwiseAndSeqCst(0) == (0, 0))
+  #expect(value.bitwiseOrRelaxed(0x0000_0000_0000_00ff) == (0, 0xff))
+  #expect(value.bitwiseOrAcquire(0x0000_0000_0000_0100) == (0xff, 0x1ff))
+  #expect(value.bitwiseOrRelease(0) == (0x1ff, 0x1ff))
+  #expect(value.bitwiseOrSeqCst(0) == (0x1ff, 0x1ff))
+  #expect(value.bitwiseXorRelaxed(0x0000_0000_0000_00ff) == (0x1ff, 0x100))
+  #expect(value.bitwiseXorAcquire(0x0000_0000_0000_ff00) == (0x100, 0xfe00))
+  #expect(value.bitwiseXorRelease(0x0000_0000_00ff_0000) == (0xfe00, 0xfffe00))
+  #expect(value.bitwiseXorSeqCst(0xfffe00) == (0xfffe00, 0))
+  #expect(value.loadRelaxed() == 0)
+}
+
+@Test func kernelAtomicRawPointerOrderingFormsPreserveExactPointerValues() {
+  var firstByte: UInt64 = 0
+  let first = withUnsafeMutablePointer(to: &firstByte) { UnsafeMutableRawPointer($0) }
+  var secondByte: UInt64 = 0
+  let second = withUnsafeMutablePointer(to: &secondByte) { UnsafeMutableRawPointer($0) }
+
+  let slot = KernelAtomicRawPointer()
+  #expect(slot.compareExchangeRelaxed(expected: second, desired: first) == (false, nil))
+  #expect(slot.compareExchangeRelaxed(expected: nil, desired: first) == (true, nil))
+  #expect(slot.compareExchangeRelease(expected: first, desired: second) == (true, first))
+  #expect(slot.loadSeqCst() == second)
+  slot.storeSeqCst(first)
+  #expect(slot.exchangeRelaxed(second) == first)
+  #expect(slot.exchangeAcquire(first) == second)
+  #expect(slot.exchangeSeqCst(nil) == first)
+  #expect(slot.loadRelaxed() == nil)
+}
+

@@ -17,9 +17,25 @@ typedef int (*th_exception_callback)(void *, th_exception *);
 typedef void (*th_exception_will_terminate_callback)(void *, const th_exception *);
 typedef void (*th_exception_termination_callback)(void *, const th_exception *, kern_return_t);
 typedef int64_t *hosted_exception_data_t;
+
+typedef struct {
+  mach_port_t target;
+  int task;
+  int active;
+  mach_msg_type_number_t count;
+  exception_mask_t masks[EXC_TYPES_COUNT];
+  exception_handler_t ports[EXC_TYPES_COUNT];
+  exception_behavior_t behaviors[EXC_TYPES_COUNT];
+  thread_state_flavor_t flavors[EXC_TYPES_COUNT];
+} th_exception_port_state;
+
 int th_exception_receive(mach_port_t, th_exception_callback, th_exception_will_terminate_callback,
     th_exception_termination_callback, void *);
 int th_exception_install(mach_port_t, mach_port_t, int);
+int th_exception_install_mask(mach_port_t, mach_port_t, int, exception_mask_t);
+int th_exception_install_save(mach_port_t, mach_port_t, int, th_exception_port_state *);
+int th_exception_restore_saved(th_exception_port_state *);
+int th_exception_copy_handler(mach_port_t, exception_mask_t, int, mach_port_t *);
 typedef struct { pthread_override_t override; int realtime; } th_scheduling_state;
 int th_initialize_worker(void);
 int th_apply_policy(pthread_t, th_scheduling_state *, int, uint64_t, uint64_t);

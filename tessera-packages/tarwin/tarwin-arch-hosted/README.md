@@ -33,9 +33,13 @@ Exceptions use `EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES`, retrieving
 depending on protected-identity exception APIs for this stage. Sinks run on
 the receive worker; they must not wait for the faulting thread. Resume edits
 PC, SP and x0–x28 and preserves the remaining register state. Termination
-kills the faulting task. The installer owns saving/restoring any previous
-exception ports and must uninstall before releasing the service. Installing
-on a task is intended for the cooperating task host's own task port.
+resolves the faulting task's process identity and sends SIGKILL; Mach task
+termination rejects ordinary user tasks. Installing captures the previous
+exception ports, including heterogeneous per-exception port, behavior and
+flavor triples, and holds the target right until restoration. `uninstall`
+restores them exactly once; releasing the service with an installation still
+active restores it as well. Installing on a task is intended for the
+cooperating task host's own task port.
 
 The C bridge supplies the MIG-checked exception server and pthread/Mach
 interfaces that are awkward to express through Swift's imported unions.
