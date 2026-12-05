@@ -19,14 +19,16 @@ private func availability(
   var plan = planReclaimPass(goal: 5, availability: availability(purge: 100))
   #expect(plan.count == 1)
   #expect(plan.assignment(0) == RungAssignment(rung: .purgeVolatile, pages: 5))
-  // Goal spread over rungs: strict order, each capped at its candidates.
+  // Productive rungs carry upper bounds in strict order. The goal is not
+  // pre-divided: every rung can repay underproduction left by the cheaper
+  // rungs, while the executor caps each invocation at the deficit still owed.
   plan = planReclaimPass(
     goal: 100, availability: availability(purge: 10, evict: 20, compress: 30, swap: 100))
   #expect(plan.count == 4)
   #expect(plan.assignment(0) == RungAssignment(rung: .purgeVolatile, pages: 10))
   #expect(plan.assignment(1) == RungAssignment(rung: .evictCleanFile, pages: 20))
   #expect(plan.assignment(2) == RungAssignment(rung: .compressAnonymous, pages: 30))
-  #expect(plan.assignment(3) == RungAssignment(rung: .swapCompressed, pages: 40))
+  #expect(plan.assignment(3) == RungAssignment(rung: .swapCompressed, pages: 100))
   // A zero goal is an empty plan: an idle machine pays nothing.
   plan = planReclaimPass(goal: 0, availability: availability(purge: 100))
   #expect(plan.count == 0)
