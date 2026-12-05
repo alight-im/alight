@@ -79,7 +79,7 @@ private func composedLayout(
 @Test func eagerLayoutCompositionBindsMachineEvidenceToExactRows() throws {
   // No optional eager unit: the baseline machine context is used instead.
   #expect(x64EagerExtendedStateLayout(evidence: optionalEvidence()) == .ordinary)
-  #expect(!x64EagerExtendedStateLayout(evidence: optionalEvidence()).malformedEvidence)
+  #expect(!x64EagerExtendedStateLayout(evidence: optionalEvidence()).isMalformedEvidence)
 
   let vectorOnly = try #require(composedLayout(
     evidence: optionalEvidence(avx512: true), avx512Rows: avx512Rows()))

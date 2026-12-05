@@ -138,7 +138,7 @@ public enum X64EagerExtendedStateLayoutDecision: Equatable, Sendable {
   }
 
   @_semantics("tarwin.context.any")
-  public var malformedEvidence: Bool {
+  public var isMalformedEvidence: Bool {
     guard case .malformedEvidence = self else { return false }
     return true
   }
