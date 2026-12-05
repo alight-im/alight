@@ -1,15 +1,42 @@
 import TarwinBlockWire
 import TarwinIPC
 
-func unitLimits(_ descriptor: [UInt8], _ lun: UInt8, mode: UInt8 = 0) throws -> BlockLimits {
+func unitLimits(_ descriptor: [UInt8], _ lun: UInt8, mode: UInt8 = 0, discard: Bool = false) throws
+  -> BlockLimits
+{
   guard descriptor.count >= 19, Int(descriptor[0]) == descriptor.count, descriptor[1] == 2,
     descriptor[2] == lun, descriptor[3] == 1, (9...12).contains(descriptor[10]), descriptor[5] <= 2,
     let limits = BlockLimits(
       capacity: descriptor.be(11, 8), blockBytes: 1 << descriptor[10], maxVectors: 32,
-      flush: true, fua: mode & 0x10 != 0, discard: false, zero: false,
+      flush: true, fua: mode & 0x10 != 0, discard: discard, zero: false,
       readOnly: descriptor[5] != 0 || mode & 0x80 != 0)
   else { throw UFSError.configuration }
   return limits
+}
+
+/// UNMAP(10) with one block descriptor. The parameter list lives in the
+/// private control slice of the command page; no client buffer is mapped.
+func unmapPayload(lba: UInt64, blocks: UInt32) -> (cdb: [UInt8], list: [UInt8]) {
+  var cdb = [UInt8](repeating: 0, count: 16)
+  cdb[0] = 0x42
+  cdb.field(7, 24, 2, big: true)
+  var list = [UInt8](repeating: 0, count: 24)
+  list.field(0, 22, 2, big: true)
+  list.field(2, 16, 2, big: true)
+  list.field(8, lba, 8, big: true)
+  list.field(16, UInt64(blocks), 4, big: true)
+  return (cdb, list)
+}
+
+/// Discard is advertised only when READ CAPACITY(16) reports LBPME and the
+/// Block Limits VPD page reports nonzero UNMAP maxima. A successful INQUIRY
+/// returning another page is device evidence that cannot be trusted.
+func provisioningLimit(_ data: [UInt8]) throws -> UInt32 {
+  guard data.count == 64, data[1] == 0xb0, data.be(2, 2) >= 20 else { throw UFSError.malformed }
+  let lbaCount = data.be(16, 4)
+  let descriptors = data.be(20, 4)
+  guard lbaCount != 0, descriptors != 0 else { return 0 }
+  return UInt32(lbaCount)
 }
 
 private func query(_ t: Transfer, op: UInt8, id: UInt8, index: UInt8 = 0) throws -> [UInt8] {
@@ -87,13 +114,19 @@ func validateCapacity(_ limits: BlockLimits, _ data: [UInt8]) throws {
 /// a matching completion or a positive controller and IOMMU drain.
 public final class UFSController {
   public let limits: BlockLimits, epoch: UInt64, lun: UInt8
+  /// Blocks per single-range UNMAP command, from the Block Limits VPD page.
+  /// Zero when provisioning is not advertised. Split larger requests above.
+  public let maxDiscardBlocks: UInt32
   private let transfer: Transfer
   private var token: UInt64?
-  private init(_ transfer: Transfer, _ limits: BlockLimits, _ epoch: UInt64, _ lun: UInt8) {
+  private init(
+    _ transfer: Transfer, _ limits: BlockLimits, _ epoch: UInt64, _ lun: UInt8, discard: UInt32
+  ) {
     self.transfer = transfer
     self.limits = limits
     self.epoch = epoch
     self.lun = lun
+    maxDiscardBlocks = discard
   }
   public static func start(
     _ io: any UFSAccess, pages: UFSPages, lun: UInt8, epoch: UInt64, timeoutNs: UInt64
@@ -175,7 +208,25 @@ public final class UFSController {
     } else {
       throw UFSError.command
     }
-    return UFSController(t, try unitLimits(unit, lun, mode: flags), epoch, lun)
+    var maxDiscard: UInt32 = 0
+    if capacity.data[14] & 0x80 != 0 {
+      // LBPME: logical block provisioning management is enabled. INQUIRY
+      // EVPD Block Limits bounds one descriptor's LBA count.
+      cdb = [UInt8](repeating: 0, count: 16)
+      cdb[0] = 0x12
+      cdb[1] = 1
+      cdb[2] = 0xb0
+      cdb.field(3, 64, 2, big: true)
+      let vpd = try t.readControl(lun: lun, cdb: cdb, bytes: 64)
+      if exactSCSISuccess(vpd.response) {
+        maxDiscard = try provisioningLimit(vpd.data)
+      } else if senseKey(vpd.response) != 5 {
+        throw UFSError.command
+      }
+    }
+    return UFSController(
+      t, try unitLimits(unit, lun, mode: flags, discard: maxDiscard != 0), epoch, lun,
+      discard: maxDiscard)
   }
   public func submit(
     _ record: borrowing RingRecord, allows: (UInt64, UInt64, Bool) -> Bool,
@@ -184,6 +235,16 @@ public final class UFSController {
     guard token == nil else { throw UFSError.busy }
     guard let r = BlockRequest(record: record, epoch: epoch, queue: 0), limits.supports(r) else {
       throw UFSError.configuration
+    }
+    if r.op == .discard {
+      // The UNMAP parameter list is private; a discard never maps client DMA.
+      guard r.blocks <= UInt64(maxDiscardBlocks), r.blocks <= UInt32.max else {
+        throw UFSError.configuration
+      }
+      let unmap = unmapPayload(lba: r.lba, blocks: UInt32(r.blocks))
+      try transfer.submitControl(lun: lun, cdb: unmap.cdb, dataOut: unmap.list)
+      token = r.id
+      return
     }
     let bytes = r.blocks.multipliedReportingOverflow(by: UInt64(limits.blockBytes))
     guard !bytes.overflow, bytes.partialValue <= 32 * 262144 else { throw UFSError.configuration }

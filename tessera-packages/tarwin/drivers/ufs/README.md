@@ -13,8 +13,17 @@ disagreeing capacities and block sizes outside 512–4096 bytes.
 One polled hardware slot serves one A.4 queue. READ/WRITE(10) or (16) is chosen
 by LBA and length. MODE SENSE(10) determines FUA support and augments the unit's
 write protection. FUA sets the SCSI write command's FUA bit; flush uses
-SYNCHRONIZE CACHE(10) with IMMED clear. Discard, write-zeroes, zoned and atomic
-commands are not advertised. Up to 32 nonoverlapping, dword-aligned segments
+SYNCHRONIZE CACHE(10) with IMMED clear. Discard is advertised only when READ
+CAPACITY(16) reports LBPME and the INQUIRY Block Limits VPD page (0xB0)
+reports nonzero UNMAP maxima; an INQUIRY the target does not implement
+(illegal request) means no provisioning, while a successful answer naming
+another page is malformed device evidence that quarantines startup. One
+UNMAP(10) command carries one block descriptor of at most
+`maxDiscardBlocks` (the reported maximum LBA count); its 24-byte parameter
+list is written into the private control slice of the command page before
+publication, never a client buffer, and the anchor bit stays clear. Split
+larger requests above this layer. Write-zeroes, zoned and atomic commands
+are not advertised. Up to 32 nonoverlapping, dword-aligned segments
 of up to 256 KiB fit in the private PRD table. Epoch, range, directional grants
 and exact byte count are checked before ringing the doorbell. A residual
 transfer cannot produce a successful block completion.

@@ -41,6 +41,52 @@ final class HostedDiskTests: XCTestCase {
     stat(path, &st)
     XCTAssertEqual(st.st_size, 1 << 28)
     XCTAssertLessThan(Int(st.st_blocks) * 512, 4 << 20, "disk stays sparse")
+    XCTAssertEqual(
+      access(HostedTrfsDisk.temporaryImagePath(for: path), F_OK), -1,
+      "publication leaves no staging image")
+  }
+
+  /// A creation image whose creator went away before publication is not a
+  /// volume and must never make the real volume fail closed forever.
+  func testStaleCreationImageIsReclaimedAndPublishedAgain() throws {
+    let path = dir + "/d.trfs"
+    let staging = HostedTrfsDisk.temporaryImagePath(for: path)
+    var stale: HostedBlockDevice? = try HostedBlockDevice.create(path: staging, blocks: 64)
+    stale = nil
+
+    let disk = try HostedTrfsDisk.openData(path: path, blocks: 64)
+    XCTAssertNotNil(disk.withVolume { $0.snapshot })
+    XCTAssertEqual(access(staging, F_OK), -1)
+  }
+
+  /// Publication is atomic no-replace: a loser of a first-start race joins
+  /// the winner's volume and never overwrites it with its own empty image.
+  func testImagePublicationNeverReplacesExistingVolume() throws {
+    let path = dir + "/d.trfs"
+    var file: UInt64 = 0
+    do {
+      let disk = try HostedTrfsDisk.openData(path: path, blocks: 64)
+      file = try XCTUnwrap(disk.withVolume { $0.create(1, name: Array("kept".utf8), kind: .file) })
+    }
+
+    let staging = HostedTrfsDisk.temporaryImagePath(for: path)
+    var loser: HostedBlockDevice? = try HostedBlockDevice.create(path: staging, blocks: 64)
+    loser = nil
+    switch HostedTrfsDisk.publishImageNoReplace(from: staging, to: path) {
+    case .exists: break
+    case .published: XCTFail("an existing volume was replaced")
+    case .failed(let error): XCTFail("publication failed with host error \(error)")
+    }
+    XCTAssertEqual(unlink(staging), 0)
+
+    let disk = try HostedTrfsDisk.openData(path: path, blocks: 64)
+    XCTAssertEqual(
+      disk.withVolume { v -> UInt64? in
+        guard let root = v.snapshot,
+          case .file(let id) = v.lookup(1, name: Array("kept".utf8), in: root)
+        else { return nil }
+        return id
+      }, file)
   }
 
   func testDamagedImageIsNeverReformatted() throws {

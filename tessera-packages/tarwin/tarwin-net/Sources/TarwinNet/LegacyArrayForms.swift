@@ -167,6 +167,56 @@ struct TcpStateMap {
   mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
 }
 
+/// The hosted owner of ping-tracker storage (decision NET-104): a
+/// `PingTracker` in words this owns, moved into storage twice the size when
+/// another outstanding request does not fit. A kernel composition sizes the
+/// tracker once and uses it directly.
+struct PingTrackerMap {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: PingTracker.storageWords(capacity: 16)!)
+    words.withUnsafeMutableBufferPointer { _ = PingTracker(formatting: $0, capacity: 16)! }
+  }
+
+  private mutating func withTracker<R>(_ body: (PingTracker) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(PingTracker(attaching: $0)!) }
+  }
+
+  private mutating func grow() {
+    let capacity = withTracker { $0.capacity * 2 }
+    var larger = [UInt64](repeating: 0, count: PingTracker.storageWords(capacity: capacity)!)
+    let moved = withTracker { tracker in
+      larger.withUnsafeMutableBufferPointer {
+        tracker.move(into: PingTracker(formatting: $0, capacity: capacity)!)
+      }
+    }
+    precondition(moved, "ping tracking did not fit its larger storage")
+    words = larger
+  }
+
+  mutating func nextSequence() -> UInt16 { withTracker { $0.nextSequence() } }
+
+  /// Record one emitted request, growing the hosted storage first when full.
+  mutating func record(sequence: UInt16, sentAt: UInt64, deadline: UInt64) {
+    while !withTracker({ $0.record(sequence: sequence, sentAt: sentAt, deadline: deadline) }) {
+      grow()
+    }
+  }
+
+  @discardableResult
+  mutating func reply(sequence: UInt16, at now: UInt64) -> Bool {
+    withTracker { $0.reply(sequence: sequence, at: now) }
+  }
+
+  mutating func sweep(at now: UInt64) { withTracker { $0.sweep(at: now) } }
+
+  mutating func firstOutcome() -> PingOutcome? { withTracker { $0.firstOutcome } }
+
+  @discardableResult
+  mutating func removeFirstOutcome() -> Bool { withTracker { $0.removeFirstOutcome() } }
+}
+
 /// Array form of the §15.2 peer record writer.
 func storePeer(
   _ address: [UInt8], port: UInt16, interface: UInt32, to b: UnsafeMutableRawBufferPointer

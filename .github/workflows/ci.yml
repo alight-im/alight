@@ -14,6 +14,21 @@ name: CI
 # also get their executable products built release-mode and uploaded as
 # Actions artifacts (`<product>-linux-<arch>`), so the latest binaries are
 # always on the newest main run — no tagged release is made.
+#
+# Reliability rules, deliberate for a mirror whose canonical history moves
+# in Cairn and lands here in bursts:
+# - Nothing cancels or skips an in-flight run: every push gets a complete,
+#   independent verdict. Bounded `timeout-minutes` on every job keeps one
+#   hung compile or test from occupying a runner for the six-hour default
+#   and starving the uncancelled queue behind it.
+# - The `ci` job aggregates every matrix into one stable check name — the
+#   matrix legs have dynamic names branch protection cannot require — and
+#   fails whenever any leg fails or is cancelled, so a red run can never
+#   read as green.
+# - SwiftPM caches are keyed with the toolchain's own version fingerprint
+#   (`swift:` image tags are mutable) and split per purpose, so a debug
+#   build never restores release objects or vice versa and a container
+#   image update can never hand a stale object tree to a new compiler.
 
 on:
   push:
@@ -29,6 +44,7 @@ jobs:
     name: What's dirty
     runs-on: ubuntu-24.04
     container: swift:6.4.2-noble
+    timeout-minutes: 15
     outputs:
       linux: ${{ steps.matrix.outputs.linux }}
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
@@ -166,17 +182,22 @@ jobs:
     if: needs.detect.outputs.linux != '[]'
     runs-on: ${{ matrix.pkg.runner }}
     container: swift:6.4.2-noble
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         pkg: ${{ fromJSON(needs.detect.outputs.linux) }}
     steps:
       - uses: actions/checkout@v4
+      - id: toolchain
+        run: |
+          fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: ${{ matrix.pkg.path }}/.build
-          key: v1-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
-          restore-keys: v1-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-
+          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
+          restore-keys: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build
         working-directory: ${{ matrix.pkg.path }}
         run: swift build
@@ -191,17 +212,22 @@ jobs:
     if: needs.detect.outputs.binaries-linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         bin: ${{ fromJSON(needs.detect.outputs.binaries-linux) }}
     steps:
       - uses: actions/checkout@v4
+      - id: toolchain
+        run: |
+          fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v1-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}
-          restore-keys: v1-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}
+          restore-keys: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build ${{ matrix.bin.product }}
         working-directory: ${{ matrix.bin.path }}
         run: swift build -c release --product "${{ matrix.bin.product }}"
@@ -218,3 +244,35 @@ jobs:
           name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
           path: out/
           retention-days: 30
+
+  # One stable check name over the whole dynamic matrix. Branch protection
+  # cannot require `Linux <pkg> (<arch>)` legs — their names change with
+  # every package — so this gate is what a required check points at. It
+  # runs even when legs fail or are skipped (an empty matrix skips its
+  # whole job, which must read as pass, not failure) and goes red on any
+  # failure or cancellation anywhere in the run.
+  ci:
+    name: ci
+    needs: [linux, binaries-linux]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Aggregate the matrix verdicts
+        env:
+          LINUX: ${{ needs.linux.result }}
+          BINARIES_LINUX: ${{ needs.binaries-linux.result }}
+        run: |
+          set -u
+          failed=0
+          for leg in linux:$LINUX binaries-linux:$BINARIES_LINUX; do
+            result=${leg##*:}
+            echo "$leg"
+            case "$result" in
+              failure|cancelled) failed=1 ;;
+            esac
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "a matrix leg failed or was cancelled" >&2
+            exit 1
+          fi

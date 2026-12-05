@@ -1,0 +1,253 @@
+import TarwinBlockWire
+import TarwinIPC
+import XCTest
+
+@testable import UFSDriver
+
+private enum Provisioning {
+  case absent, illegalInquiry, wrongPage, zeroLimits, supported(UInt32)
+}
+
+/// Emulates the full discovery exchange of a one-LU UFS device: NOP, device
+/// init flag set and clear, device and unit descriptors, REPORT LUNS, TEST
+/// UNIT READY, READ CAPACITY(16), MODE SENSE(10) and INQUIRY VPD 0xB0.
+private final class DiscoveryModel: UFSAccess {
+  var barBytes: UInt64 = 0xa0
+  var clock: UInt64 = 1
+  var regs: [UInt32: UInt32] = [Reg.cap: 1 << 24, Reg.host: 11, Reg.version: 0x410]
+  var mem = [UInt64: [UInt8]]()
+  let pages: UFSPages
+  let provisioning: Provisioning, readOnly: Bool
+  var inquiries = 0, bells = 0
+  init(_ provisioning: Provisioning, readOnly: Bool = false, pages: UFSPages) {
+    self.provisioning = provisioning
+    self.readOnly = readOnly
+    self.pages = pages
+  }
+  func register(_ at: UInt32) -> UInt32 { regs[at] ?? 0 }
+  func copyToDMA(_ a: UInt64, _ b: [UInt8]) -> Bool {
+    mem[a] = b
+    return true
+  }
+  func copyFromDMA(_ a: UInt64, count: Int) -> [UInt8]? { mem[a] }
+  func acquire() {}
+  func release() {}
+  func nowNs() -> UInt64 { clock }
+  func pause() { clock += 1 }
+  private func descriptor(id: UInt8, lun: UInt8) -> [UInt8] {
+    if id == 0 {
+      var d = [UInt8](repeating: 0, count: 32)
+      d[0] = 32
+      d[1] = 0
+      d[6] = 1  // one logical unit
+      d[16] = 4  // specification version 4.x
+      return d
+    }
+    var d = [UInt8](repeating: 0, count: 45)
+    d[0] = 45
+    d[1] = 2
+    d[2] = lun
+    d[3] = 1
+    d[5] = readOnly ? 2 : 0
+    d[10] = 12
+    d.field(11, 0x1_0000, 8, big: true)
+    return d
+  }
+  private func answerSCSI(_ reply: inout [UInt8], _ cdb: [UInt8], bytes: Int) {
+    reply[0] = 0x21
+    switch cdb[0] {
+    case 0x00: break  // TEST UNIT READY
+    case 0x9e:  // READ CAPACITY(16)
+      var data = [UInt8](repeating: 0, count: bytes)
+      data.field(0, 0x1_0000 - 1, 8, big: true)
+      data.field(8, 4096, 4, big: true)
+      if case .absent = provisioning {} else { data[14] = 0x80 }
+      mem[pages.command + 2048] = data
+    case 0x5a:  // MODE SENSE(10)
+      var data = [UInt8](repeating: 0, count: bytes)
+      data[1] = 6
+      mem[pages.command + 2048] = data
+    case 0xa0:  // REPORT LUNS, one unit at LUN 0; underflow is normal
+      var data = [UInt8](repeating: 0, count: bytes)
+      data.field(0, 8, 4, big: true)
+      data[9] = 0
+      mem[pages.command + 2048] = data
+      reply[1] = 0x20
+      reply.field(12, UInt64(bytes - 16), 4, big: true)
+    case 0x12:  // INQUIRY EVPD Block Limits
+      inquiries += 1
+      switch provisioning {
+      case .illegalInquiry:
+        sense(reply: &reply, key: 5)
+        return
+      case .wrongPage:
+        var data = [UInt8](repeating: 0, count: bytes)
+        data[1] = 0x80
+        data.field(2, 60, 2, big: true)
+        mem[pages.command + 2048] = data
+      case .absent, .zeroLimits, .supported:
+        var data = [UInt8](repeating: 0, count: bytes)
+        data[1] = 0xb0
+        data.field(2, 60, 2, big: true)
+        if case .supported(let limit) = provisioning {
+          data.field(16, UInt64(limit), 4, big: true)
+          data.field(20, 16, 4, big: true)
+        }
+        mem[pages.command + 2048] = data
+      }
+    default: break
+    }
+  }
+  private func sense(reply: inout [UInt8], key: UInt8) {
+    reply[7] = 2
+    reply.field(10, 20, 2, big: true)
+    reply.field(32, 18, 2, big: true)
+    reply[34] = 0x70
+    reply[36] = key
+  }
+  func setRegister(_ at: UInt32, _ value: UInt32) {
+    if at == Reg.status || at == Reg.completed {
+      regs[at] = register(at) & ~value
+      return
+    }
+    regs[at] = value
+    if at == Reg.uic { regs[Reg.status] = 1 << 10 }
+    guard at == Reg.bell else { return }
+    bells += 1
+    let req = mem[pages.command] ?? [UInt8](repeating: 0, count: 32)
+    var reply = [UInt8](repeating: 0, count: 512)
+    if req[0] == 0 {
+      reply[0] = 0x20
+    } else if req[0] == 0x16 {
+      reply[0] = 0x36
+      reply[5] = req[5]
+      reply.replaceSubrange(12..<16, with: req[12..<16])
+      if req[12] == 1 {
+        let d = descriptor(id: req[13], lun: 0)
+        reply.replaceSubrange(32..<32 + d.count, with: d)
+        reply.field(10, UInt64(d.count), 2, big: true)
+        reply.field(18, UInt64(d.count), 2, big: true)
+      }
+    } else if req[0] == 1 {
+      reply[2] = req[2]
+      answerSCSI(&reply, Array(req[16..<32]), bytes: Int(req.be(12, 4)))
+    }
+    mem[pages.list + 8] = [0, 0, 0, 0]
+    mem[pages.command + 512] = reply
+    regs[Reg.bell] = 0
+    regs[Reg.completed] = 1
+  }
+}
+
+final class DiscardTests: XCTestCase {
+  private let pages = UFSPages(transferList: 0x2000, command: 0x5000)!
+  private func start(
+    _ provisioning: Provisioning, readOnly: Bool = false
+  ) throws -> (UFSController, DiscoveryModel) {
+    let model = DiscoveryModel(provisioning, readOnly: readOnly, pages: pages)
+    let controller = try UFSController.start(model, pages: pages, lun: 0, epoch: 7, timeoutNs: 50)
+    return (controller, model)
+  }
+  func testDiscardAdvertisedOnlyWithProvisioningEvidence() throws {
+    XCTAssertFalse(try start(.absent).0.limits.discard)
+    XCTAssertEqual(try start(.absent).1.inquiries, 0)
+    XCTAssertFalse(try start(.illegalInquiry).0.limits.discard)
+    XCTAssertFalse(try start(.zeroLimits).0.limits.discard)
+    let (provisioned, model) = try start(.supported(8192))
+    XCTAssertTrue(provisioned.limits.discard)
+    XCTAssertEqual(provisioned.maxDiscardBlocks, 8192)
+    XCTAssertEqual(model.inquiries, 1)
+  }
+  func testWrongVPDPageQuarantinesStartup() {
+    let model = DiscoveryModel(.wrongPage, pages: pages)
+    XCTAssertThrowsError(
+      try UFSController.start(model, pages: pages, lun: 0, epoch: 7, timeoutNs: 50)
+    ) { error in
+      guard let quarantine = error as? UFSStartupQuarantine else {
+        return XCTFail("Expected quarantine")
+      }
+      XCTAssertEqual(quarantine.cause, .malformed)
+    }
+    XCTAssertEqual(model.register(Reg.run), 1)
+  }
+  func testUnmapWireEncoding() {
+    let unmap = unmapPayload(lba: 0x0102_0304_0506_0708, blocks: 0x0102_0304)
+    XCTAssertEqual(unmap.cdb[0], 0x42)
+    XCTAssertEqual(Array(unmap.cdb[7..<9]), [0, 24])
+    XCTAssertEqual(unmap.cdb[1], 0)
+    XCTAssertEqual(unmap.list.count, 24)
+    XCTAssertEqual(Array(unmap.list[0..<4]), [0, 22, 0, 16])
+    XCTAssertEqual(unmap.list.be(8, 8), 0x0102_0304_0506_0708)
+    XCTAssertEqual(unmap.list.be(16, 4), 0x0102_0304)
+    XCTAssertEqual(unmap.list.be(20, 4), 0)
+  }
+  private func discard(id: UInt64, lba: UInt64, blocks: UInt64) -> RingRecord {
+    BlockRequest(
+      id: id, epoch: 7, lba: lba, blocks: blocks, queue: 0, op: .discard, qos: .standard,
+      payload: BlockPayload())!.record()
+  }
+  func testDiscardSubmissionUsesPrivateParameterList() throws {
+    let (controller, model) = try start(.supported(8192))
+    let before = model.bells
+    try controller.submit(discard(id: 41, lba: 0x300, blocks: 128), allows: { _, _, _ in true }) {
+      _ in nil
+    }
+    XCTAssertEqual(model.bells, before + 1)
+    let request = model.mem[pages.command] ?? []
+    XCTAssertEqual(request[0], 1)
+    XCTAssertEqual(request[1], 0x20)  // host-to-device data direction
+    XCTAssertEqual(request[2], 0)  // LUN
+    XCTAssertEqual(request.be(12, 4), 24)
+    XCTAssertEqual(Array(request[16..<32])[0], 0x42)
+    XCTAssertEqual(model.mem[pages.list]?[3], 0x13)
+    let list = model.mem[pages.command + 2048] ?? []
+    XCTAssertEqual(list.count, 24)
+    XCTAssertEqual(list.be(8, 8), 0x300)
+    XCTAssertEqual(list.be(16, 4), 128)
+    let completion = try controller.poll()
+    XCTAssertEqual(completion?.id, 41)
+    XCTAssertEqual(completion?.status, .ok)
+    XCTAssertNil(try controller.poll())
+    try controller.stop()
+  }
+  func testDiscardBeyondReportedLimitNeverRingsDoorbell() throws {
+    let (controller, model) = try start(.supported(8192))
+    let before = model.bells
+    for blocks in [UInt64(8193), 0x1_0000] {
+      XCTAssertThrowsError(
+        try controller.submit(discard(id: 9, lba: 0, blocks: blocks), allows: { _, _, _ in true })
+          { _ in nil }
+      ) { XCTAssertEqual($0 as? UFSError, .configuration) }
+    }
+    // Out-of-media and unsupported shapes are refused before any hardware touch.
+    XCTAssertThrowsError(
+      try controller.submit(discard(id: 9, lba: 0x1_0000 - 4, blocks: 8), allows: { _, _, _ in true })
+        { _ in nil }
+    )
+    let (unsupported, unsupportedModel) = try start(.absent)
+    let unsupportedBells = unsupportedModel.bells
+    XCTAssertThrowsError(
+      try unsupported.submit(discard(id: 9, lba: 0, blocks: 1), allows: { _, _, _ in true }) {
+        _ in nil
+      })
+    XCTAssertEqual(unsupportedModel.bells, unsupportedBells)
+    XCTAssertEqual(model.bells, before)
+    // A within-limit discard still completes on the same controller.
+    try controller.submit(discard(id: 9, lba: 0, blocks: 8192), allows: { _, _, _ in true }) {
+      _ in nil
+    }
+    XCTAssertEqual(try controller.poll()?.status, .ok)
+    try controller.stop()
+  }
+  func testReadOnlyUnitRejectsDiscardAtValidation() throws {
+    let (controller, model) = try start(.supported(8192), readOnly: true)
+    XCTAssertTrue(controller.limits.readOnly)
+    XCTAssertTrue(controller.limits.discard)
+    let before = model.bells
+    XCTAssertThrowsError(
+      try controller.submit(discard(id: 9, lba: 0, blocks: 4), allows: { _, _, _ in true }) {
+        _ in nil
+      })
+    XCTAssertEqual(model.bells, before)
+  }
+}

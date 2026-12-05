@@ -3,10 +3,10 @@
  *
  * This file and Memory.S (the memory routines compiled code calls) are the
  * only aarch64 assembly implementation in the kernel.  It
- * is empty for non-aarch64 host tools; the freestanding aarch64 kernel build
- * defines __aarch64__ through the target assembler.
+ * is empty for host tools; the freestanding aarch64 kernel build defines
+ * __aarch64__ and uses the ELF object format this file is written in.
  */
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ELF__)
 
 #include "include/TarwinArchAarch64Layout.h"
 
@@ -3097,6 +3097,154 @@ TARWIN_DEBUG_INDEXED dbgbcr
 TARWIN_DEBUG_INDEXED dbgwvr
 TARWIN_DEBUG_INDEXED dbgwcr
 
+/* PMUv3 registers for the hard-lockup counter (Tarwin section 30.2).  The
+ * indexed counter and event-type accessors use the direct PMEVCNTRn and
+ * PMEVTYPERn encodings: PMSELR/PMXEVCNTR are profiling composition state and
+ * must not be disturbed by watchdog attribution.  An index of 31 or more is
+ * the cycle counter's architectural bit index, not a general counter, so it
+ * reads zero and writes nothing.  Control writes carry ISB where the enabled
+ * counting or interrupt state must be architectural before the handler or
+ * caller continues.
+ */
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmcr
+tarwin_aarch64_pmu_read_pmcr:
+    bti c
+    mrs x0, pmcr_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmcr
+tarwin_aarch64_pmu_write_pmcr:
+    bti c
+    msr pmcr_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmceid0
+tarwin_aarch64_pmu_read_pmceid0:
+    bti c
+    mrs x0, pmceid0_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmuserenr
+tarwin_aarch64_pmu_read_pmuserenr:
+    bti c
+    mrs x0, pmuserenr_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmuserenr
+tarwin_aarch64_pmu_write_pmuserenr:
+    bti c
+    msr pmuserenr_el0, x0
+    isb
+    ret
+
+.macro TARWIN_PMU_READ_CASE reg, index
+    cmp x9, #\index
+    b.ne 1f
+    mrs x0, \reg\index\()_el0
+    ret
+1:
+.endm
+.macro TARWIN_PMU_WRITE_CASE reg, index
+    cmp x0, #\index
+    b.ne 1f
+    msr \reg\index\()_el0, x1
+    b 2f
+1:
+.endm
+.macro TARWIN_PMU_INDEXED reg
+.balign 16
+tarwin_aarch64_pmu_read_\reg:
+    bti c
+    mov x9, x0
+    mov x0, xzr
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+    TARWIN_PMU_READ_CASE \reg, \n
+    .endr
+    ret
+
+.balign 16
+tarwin_aarch64_pmu_write_\reg:
+    bti c
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+    TARWIN_PMU_WRITE_CASE \reg, \n
+    .endr
+2:  isb
+    ret
+.endm
+.globl tarwin_aarch64_pmu_read_pmevcntr
+.globl tarwin_aarch64_pmu_write_pmevcntr
+.globl tarwin_aarch64_pmu_read_pmevtyper
+.globl tarwin_aarch64_pmu_write_pmevtyper
+TARWIN_PMU_INDEXED pmevcntr
+TARWIN_PMU_INDEXED pmevtyper
+
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmcntenset
+tarwin_aarch64_pmu_read_pmcntenset:
+    bti c
+    mrs x0, pmcntenset_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmcntenset
+tarwin_aarch64_pmu_write_pmcntenset:
+    bti c
+    msr pmcntenset_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmcntenclr
+tarwin_aarch64_pmu_write_pmcntenclr:
+    bti c
+    msr pmcntenclr_el0, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmintenset
+tarwin_aarch64_pmu_read_pmintenset:
+    bti c
+    mrs x0, pmintenset_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmintenset
+tarwin_aarch64_pmu_write_pmintenset:
+    bti c
+    msr pmintenset_el1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmintenclr
+tarwin_aarch64_pmu_write_pmintenclr:
+    bti c
+    msr pmintenclr_el1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_read_pmovsclr
+tarwin_aarch64_pmu_read_pmovsclr:
+    bti c
+    mrs x0, pmovsclr_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_pmu_write_pmovsclr
+tarwin_aarch64_pmu_write_pmovsclr:
+    bti c
+    msr pmovsclr_el0, x0
+    isb
+    ret
+
 /* Clean the cache line containing kernel virtual address x0 to the point of
  * coherency and wait for completion.  The leading DSB closes the window in
  * which the property-table store could otherwise pass the cache maintenance
@@ -3950,4 +4098,4 @@ tarwin_aarch64_suspend_resume_entry_address:
     ret
 
 
-#endif /* __aarch64__ */
+#endif /* __aarch64__ && __ELF__ */

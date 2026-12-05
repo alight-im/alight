@@ -1,0 +1,467 @@
+import Foundation
+import Tarboot
+import TarwinBoot
+import TarwinUpdate
+import TarwinUpdateAuthority
+
+/// The first way a published train directory fails the release packaging
+/// contract. Validation stops at the first violation: bytes after it are not
+/// packaging evidence either way.
+public enum TrainPublicationValidationError: Error, Equatable, CustomStringConvertible {
+  case unreadable(String)
+  case missingObject(String)
+  case incompleteObject(String)
+  case malformedEditionDirectory(String)
+  case malformedManifest(String)
+  case manifestSignature(String)
+  case bootSetAuthentication(BootSlot)
+  case kernelSignature(BootSlot)
+  case bootSetMismatch(String)
+  case manifestMismatch(String)
+  case invalidDelta(String)
+  case imageMismatch(String)
+  case invalidOptions(String)
+
+  public var description: String {
+    switch self {
+    case .unreadable(let path): return "cannot read \(path)"
+    case .missingObject(let path): return "missing publication object \(path)"
+    case .incompleteObject(let path): return "incomplete publication object \(path)"
+    case .malformedEditionDirectory(let path): return "malformed edition directory \(path)"
+    case .malformedManifest(let path): return "malformed train manifest \(path)"
+    case .manifestSignature(let path): return "train manifest signature does not verify: \(path)"
+    case .bootSetAuthentication(let slot):
+      return "boot set for slot \(slot == .a ? "A" : "B") does not authenticate"
+    case .kernelSignature(let slot):
+      return "kernel image for slot \(slot == .a ? "A" : "B") is not signed by the boot set signer"
+    case .bootSetMismatch(let detail): return "boot sets disagree: \(detail)"
+    case .manifestMismatch(let detail): return "manifest mismatch: \(detail)"
+    case .invalidDelta(let detail): return "invalid system image stream: \(detail)"
+    case .imageMismatch(let detail): return "slot image objects differ: \(detail)"
+    case .invalidOptions(let detail): return "invalid validation options: \(detail)"
+    }
+  }
+}
+
+/// What validating a publication established.
+public struct TrainPublicationReport: Equatable {
+  public var train: TarwinTrainVersion
+  public var systemRoot: Digest256
+  public var securityVersion: UInt64
+  public var kernelDigest: Digest256
+  public var wholeImageBytes: UInt64
+  /// The base roots of validated delta editions, in directory-name order.
+  public var deltaBases: [Digest256]
+
+  public init(
+    train: TarwinTrainVersion, systemRoot: Digest256, securityVersion: UInt64,
+    kernelDigest: Digest256, wholeImageBytes: UInt64, deltaBases: [Digest256]
+  ) {
+    self.train = train
+    self.systemRoot = systemRoot
+    self.securityVersion = securityVersion
+    self.kernelDigest = kernelDigest
+    self.wholeImageBytes = wholeImageBytes
+    self.deltaBases = deltaBases
+  }
+}
+
+/// The cryptographic boundary the production validator composes from the
+/// platform train authority. Tests substitute a fixture authority, keeping the
+/// packaging layout checks independent of fixture key generation.
+protocol TrainPackageAuthority {
+  func authenticateBootSet(
+    archive: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> BootSetClaims?
+  func manifestAuthentic(
+    manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> Bool
+  func kernelImageSigned(
+    kernel: UnsafeRawBufferPointer, archive: UnsafeRawBufferPointer,
+    signature: UnsafeRawBufferPointer
+  ) -> Bool
+}
+
+private func slotLetter(_ slot: BootSlot) -> String { slot == .a ? "A" : "B" }
+
+private func publicationError(_ error: TrainPublicationValidationError) -> TrainPublicationValidationError {
+  error
+}
+
+private func fileURL(_ root: URL, _ path: String) -> URL {
+  var url = root
+  for component in path.split(separator: "/") { url.appendPathComponent(String(component)) }
+  return url
+}
+
+private func requireObject(_ root: URL, _ path: String) throws {
+  let url = fileURL(root, path)
+  guard FileManager.default.fileExists(atPath: url.path) else {
+    throw publicationError(.missingObject(path))
+  }
+  guard objectSize(url.path) != nil else { throw publicationError(.unreadable(path)) }
+}
+
+private func readObject(_ root: URL, _ path: String) throws -> [UInt8] {
+  let url = fileURL(root, path)
+  try requireObject(root, path)
+  guard let data = FileManager.default.contents(atPath: url.path) else {
+    throw publicationError(.unreadable(path))
+  }
+  return [UInt8](data)
+}
+
+private func sha256(_ bytes: [UInt8]) -> Digest256 {
+  bytes.withUnsafeBytes { SHA256.hash($0) }
+}
+
+private func digestHex(_ digest: Digest256) -> String {
+  var text = ""
+  for index in 0..<32 {
+    let byte = digest.byte(index)
+    for nibble in [byte >> 4, byte & 15] {
+      text.unicodeScalars.append(Unicode.Scalar(nibble < 10 ? 0x30 + nibble : 0x57 + nibble))
+    }
+  }
+  return text
+}
+
+func digestFromHex(_ text: String) -> Digest256? {
+  let input = Array(text.utf8)
+  guard input.count == 64 else { return nil }
+  var bytes = [UInt8](repeating: 0, count: 32)
+  for index in 0..<32 {
+    func nibble(_ byte: UInt8) -> UInt8? {
+      if byte >= 0x30, byte <= 0x39 { return byte - 0x30 }
+      if byte >= 0x61, byte <= 0x66 { return byte - 0x57 }
+      return nil
+    }
+    guard let high = nibble(input[index * 2]), let low = nibble(input[index * 2 + 1]) else {
+      return nil
+    }
+    bytes[index] = high << 4 | low
+  }
+  return bytes.withUnsafeBytes { Digest256($0, at: 0) }
+}
+
+private func objectSize(_ path: String) -> UInt64? {
+  guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+    let size = attributes[.size] as? NSNumber
+  else { return nil }
+  return size.uint64Value
+}
+
+/// Read a full chunk unless the object ends first. `FileHandle` is allowed
+/// to answer a short read; callers compare equal byte positions, not however
+/// much one system call happened to return.
+private func readChunk(_ handle: FileHandle, count: Int) throws -> Data {
+  var result = Data()
+  while result.count < count {
+    guard let piece = try handle.read(upToCount: count - result.count), !piece.isEmpty else {
+      break
+    }
+    result.append(piece)
+  }
+  return result
+}
+
+/// Compare two objects in one pass over each, returning the first object's
+/// SHA-256 when they are byte-identical. Nil means unreadable or different.
+private func exactFilesDigest(_ firstURL: URL, _ secondURL: URL) -> Digest256? {
+  guard
+    let firstSize = objectSize(firstURL.path),
+    let secondSize = objectSize(secondURL.path),
+    firstSize == secondSize,
+    let first = try? FileHandle(forReadingFrom: firstURL),
+    let second = try? FileHandle(forReadingFrom: secondURL)
+  else { return nil }
+  defer {
+    try? first.close()
+    try? second.close()
+  }
+  var hash = SHA256()
+  while true {
+    let left: Data
+    let right: Data
+    do {
+      left = try readChunk(first, count: 1024 * 1024)
+      right = try readChunk(second, count: 1024 * 1024)
+    } catch { return nil }
+    guard left.count == right.count else { return nil }
+    if left.isEmpty { return hash.finish() }
+    if left != right { return nil }
+    left.withUnsafeBytes { hash.update($0) }
+  }
+}
+
+private func littleWord(_ bytes: [UInt8], at offset: Int, count: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<count { value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
+  return value
+}
+
+/// Validate one streamed TDL image against the exact size, digest, extent and
+/// roots its signed manifests state. The scan is linear and bounded by the
+/// object itself; the image is never held whole.
+private func validateDeltaFile(
+  _ url: URL, path: String, manifest: TrainManifest, scannedDigest: Digest256? = nil
+) throws {
+  guard
+    let size = objectSize(url.path),
+    size == manifest.deltaSize,
+    let handle = try? FileHandle(forReadingFrom: url)
+  else { throw publicationError(.invalidDelta(path)) }
+  defer { try? handle.close() }
+
+  guard let headerData = try? readChunk(handle, count: systemDeltaHeaderBytes),
+    headerData.count == systemDeltaHeaderBytes
+  else { throw publicationError(.invalidDelta(path + ": short header")) }
+  let header = [UInt8](headerData)
+  guard header[0] == 0x54, header[1] == 0x44, header[2] == 0x4c, header[3] == 0x54,
+    header[4] == 2, header[5] == 0, header[6] == 0, header[7] == 0
+  else { throw publicationError(.invalidDelta(path + ": header")) }
+  let extent = header.withUnsafeBytes { bytes in
+    SystemDeltaExtent(
+      baseRoot: Digest256(bytes, at: 16), baseTail: littleWord(header, at: 8, count: 8),
+      targetRoot: Digest256(bytes, at: 56), targetHead: littleWord(header, at: 48, count: 8),
+      targetTail: littleWord(header, at: 88, count: 8))
+  }
+  guard extent.valid, extent.baseRoot == manifest.baseRoot,
+    extent.targetRoot == manifest.targetRoot,
+    let streamBytes = extent.byteCount, UInt64(streamBytes) == manifest.deltaSize
+  else { throw publicationError(.invalidDelta(path + ": extent")) }
+
+  let digest: Digest256
+  if let scannedDigest {
+    digest = scannedDigest
+  } else {
+    do { try handle.seek(toOffset: 0) } catch { throw publicationError(.invalidDelta(path)) }
+    var hash = SHA256()
+    while true {
+      let piece: Data
+      do { piece = try readChunk(handle, count: 1024 * 1024) } catch {
+        throw publicationError(.invalidDelta(path))
+      }
+      if piece.isEmpty { break }
+      piece.withUnsafeBytes { hash.update($0) }
+    }
+    digest = hash.finish()
+  }
+  guard digest == manifest.deltaDigest else {
+    throw publicationError(.invalidDelta(path + ": digest"))
+  }
+
+  let headOffset = UInt64(systemDeltaHeaderBytes)
+    + (extent.targetHead - extent.baseTail) * UInt64(systemSectorBytes)
+  do { try handle.seek(toOffset: headOffset) } catch {
+    throw publicationError(.invalidDelta(path + ": target head"))
+  }
+  guard let sector = try? readChunk(handle, count: systemSectorBytes), sector.count == systemSectorBytes,
+    sector.withUnsafeBytes({ SHA256.hash($0) }) == extent.targetRoot
+  else { throw publicationError(.invalidDelta(path + ": target root")) }
+}
+
+private struct CheckedBootSet {
+  var claims: BootSetClaims
+  var archive: [UInt8]
+  var signature: [UInt8]
+}
+
+private struct BootSetPair {
+  var a: CheckedBootSet
+  var b: CheckedBootSet
+
+  func forSlot(_ slot: BootSlot) -> CheckedBootSet { slot == .a ? a : b }
+}
+
+private struct ManifestPair {
+  var a: TrainManifest?
+  var b: TrainManifest?
+
+  mutating func set(_ manifest: TrainManifest, slot: BootSlot) {
+    if slot == .a { a = manifest } else { b = manifest }
+  }
+}
+
+private func checkBootSet(
+  _ root: URL, slot: BootSlot, authority: TrainPackageAuthority
+) throws -> CheckedBootSet {
+  let letter = slotLetter(slot)
+  let archive = try readObject(root, "BOOT-\(letter).TIR")
+  let signature = try readObject(root, "BOOT-\(letter).SIG")
+  let authenticated = archive.withUnsafeBytes { archiveBytes in
+    signature.withUnsafeBytes { signatureBytes in
+      authority.authenticateBootSet(archive: archiveBytes, signature: signatureBytes)
+    }
+  }
+  guard let claims = authenticated, claims.slot == slot else {
+    throw publicationError(.bootSetAuthentication(slot))
+  }
+  let kernelSigned = archive.withUnsafeBytes { archiveBytes in
+    signature.withUnsafeBytes { signatureBytes in
+      guard let member = kernelImage(ofBootSet: archiveBytes) else { return false }
+      let kernel = UnsafeRawBufferPointer(
+        rebasing: archiveBytes[member.offset..<(member.offset + member.size)])
+      return authority.kernelImageSigned(
+        kernel: kernel, archive: archiveBytes, signature: signatureBytes)
+    }
+  }
+  guard kernelSigned else { throw publicationError(.kernelSignature(slot)) }
+  return CheckedBootSet(claims: claims, archive: archive, signature: signature)
+}
+
+private struct EditionOutcome {
+  var manifest: TrainManifest
+  var wholeImageBytes: UInt64
+}
+
+private func checkEdition(
+  _ root: URL, prefix: String, expectedBase: Digest256,
+  bootSets: BootSetPair, authority: TrainPackageAuthority
+) throws -> EditionOutcome {
+  var manifests = ManifestPair(a: nil, b: nil)
+  for slot in [BootSlot.a, BootSlot.b] {
+    let letter = slotLetter(slot)
+    let manifestPath = prefix + "TRAIN-\(letter).MAN"
+    let signaturePath = prefix + "TRAIN-\(letter).SIG"
+    guard let manifestSize = objectSize(fileURL(root, manifestPath).path) else {
+      throw publicationError(.missingObject(manifestPath))
+    }
+    guard manifestSize == UInt64(trainManifestBytes) else {
+      throw publicationError(.malformedManifest(manifestPath))
+    }
+    let manifestBytes = try readObject(root, manifestPath)
+    let signature = try readObject(root, signaturePath)
+    // Update transports bound the object they offer to a device. A signature
+    // past that capacity is not a publishable train object even when its
+    // bytes are otherwise a valid envelope.
+    guard !signature.isEmpty, signature.count <= trainSignatureCapacity else {
+      throw publicationError(.manifestSignature(signaturePath))
+    }
+    guard let manifest = manifestBytes.withUnsafeBytes({ TrainManifest(decoding: $0) })
+    else { throw publicationError(.malformedManifest(manifestPath)) }
+    let authentic = manifestBytes.withUnsafeBytes { manifestRaw in
+      signature.withUnsafeBytes { signatureRaw in
+        authority.manifestAuthentic(manifest: manifestRaw, signature: signatureRaw)
+      }
+    }
+    guard authentic else { throw publicationError(.manifestSignature(manifestPath)) }
+    let bootSet = bootSets.forSlot(slot)
+    guard bootSet.claims.describe(manifest, slot: slot) else {
+      throw publicationError(.manifestMismatch(manifestPath + ": boot set claims"))
+    }
+    guard UInt64(bootSet.archive.count) == manifest.bootSetSize,
+      sha256(bootSet.archive) == manifest.bootSetDigest,
+      UInt64(bootSet.signature.count) == manifest.bootSetSignatureSize,
+      sha256(bootSet.signature) == manifest.bootSetSignatureDigest
+    else { throw publicationError(.manifestMismatch(manifestPath + ": boot set objects")) }
+    guard manifest.baseRoot == expectedBase else {
+      throw publicationError(.manifestMismatch(manifestPath + ": base root"))
+    }
+    manifests.set(manifest, slot: slot)
+  }
+  guard let manifestA = manifests.a, let manifestB = manifests.b else {
+    throw publicationError(.manifestMismatch(prefix + "TRAIN: missing slot"))
+  }
+  guard manifestA.train == manifestB.train,
+    manifestA.window == manifestB.window,
+    manifestA.securityVersion == manifestB.securityVersion,
+    manifestA.kernelDigest == manifestB.kernelDigest,
+    manifestA.systemCallTable == manifestB.systemCallTable,
+    manifestA.baseRoot == manifestB.baseRoot,
+    manifestA.targetRoot == manifestB.targetRoot,
+    manifestA.deltaSize == manifestB.deltaSize,
+    manifestA.deltaDigest == manifestB.deltaDigest,
+    manifestA.kernelChanged == manifestB.kernelChanged,
+    manifestA.firmwareChanged == manifestB.firmwareChanged,
+    manifestA.tarbootChanged == manifestB.tarbootChanged
+  else { throw publicationError(.manifestMismatch(prefix + "TRAIN: slots differ")) }
+
+  let imageA = prefix + "IMAGE-A.TDL"
+  let imageB = prefix + "IMAGE-B.TDL"
+  try requireObject(root, imageA)
+  try requireObject(root, imageB)
+  guard let imageDigest = exactFilesDigest(fileURL(root, imageA), fileURL(root, imageB)) else {
+    throw publicationError(.imageMismatch(prefix + "IMAGE-A.TDL/IMAGE-B.TDL"))
+  }
+  try validateDeltaFile(
+    fileURL(root, imageA), path: imageA, manifest: manifestA, scannedDigest: imageDigest)
+  return EditionOutcome(manifest: manifestA, wholeImageBytes: manifestA.deltaSize)
+}
+
+private func rejectPartialObjects(_ root: URL) throws {
+  guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
+    throw publicationError(.unreadable(root.path))
+  }
+  for name in names where name.hasSuffix(".partial") {
+    throw publicationError(.incompleteObject(name))
+  }
+  for name in names where name.hasPrefix("FROM-") {
+    let url = root.appendingPathComponent(name, isDirectory: true)
+    var directory = ObjCBool(false)
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory),
+      directory.boolValue,
+      let editionNames = try? FileManager.default.contentsOfDirectory(atPath: url.path)
+    else { continue }
+    for editionName in editionNames where editionName.hasSuffix(".partial") {
+      throw publicationError(.incompleteObject(name + "/" + editionName))
+    }
+  }
+}
+
+/// Validate a complete publication directory with an already composed train
+/// authority. This is the layout and metadata contract independent of how the
+/// cryptographic authority is constructed.
+func validateTrainPublication(
+  directory root: URL, authority: TrainPackageAuthority, securityFloor: UInt64 = 0
+) throws -> TrainPublicationReport {
+  try rejectPartialObjects(root)
+  let bootA = try checkBootSet(root, slot: .a, authority: authority)
+  let bootB = try checkBootSet(root, slot: .b, authority: authority)
+  guard bootA.claims.securityVersion >= securityFloor else {
+    throw publicationError(.bootSetMismatch("security version is below the floor"))
+  }
+  guard bootA.claims.securityVersion == bootB.claims.securityVersion,
+    bootA.claims.systemRoot == bootB.claims.systemRoot,
+    bootA.claims.kernel == bootB.claims.kernel,
+    bootA.claims.kernel != nil
+  else { throw publicationError(.bootSetMismatch("A and B are not one train")) }
+  let bootSets = BootSetPair(a: bootA, b: bootB)
+
+  let whole = try checkEdition(
+    root, prefix: "", expectedBase: .zero, bootSets: bootSets, authority: authority)
+  guard whole.manifest.baseRoot.isZero else {
+    throw publicationError(.manifestMismatch("root edition is not a whole image"))
+  }
+  var deltaBases: [Digest256] = []
+  guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
+    throw publicationError(.unreadable(root.path))
+  }
+  for name in names.sorted() where name.hasPrefix("FROM-") {
+    let hex = String(name.dropFirst(5))
+    guard let base = digestFromHex(hex) else {
+      throw publicationError(.malformedEditionDirectory(name))
+    }
+    var isDirectory = ObjCBool(false)
+    guard FileManager.default.fileExists(
+      atPath: root.appendingPathComponent(name).path, isDirectory: &isDirectory),
+      isDirectory.boolValue
+    else { throw publicationError(.malformedEditionDirectory(name)) }
+    let edition = try checkEdition(
+      root, prefix: name + "/", expectedBase: base, bootSets: bootSets, authority: authority)
+    guard edition.manifest.train == whole.manifest.train,
+      edition.manifest.targetRoot == whole.manifest.targetRoot,
+      edition.manifest.securityVersion == whole.manifest.securityVersion,
+      edition.manifest.kernelDigest == whole.manifest.kernelDigest,
+      edition.manifest.systemCallTable == whole.manifest.systemCallTable
+    else { throw publicationError(.manifestMismatch(name + " is not the root train")) }
+    deltaBases.append(base)
+  }
+  guard let kernel = bootA.claims.kernel else {
+    throw publicationError(.bootSetMismatch("missing kernel digest"))
+  }
+  return TrainPublicationReport(
+    train: whole.manifest.train, systemRoot: whole.manifest.targetRoot,
+    securityVersion: whole.manifest.securityVersion, kernelDigest: kernel,
+    wholeImageBytes: whole.wholeImageBytes, deltaBases: deltaBases)
+}
