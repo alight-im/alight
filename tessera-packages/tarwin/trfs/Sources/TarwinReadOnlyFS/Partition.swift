@@ -28,8 +28,9 @@ public struct RemovableVolumeRange: Equatable {
 
 /// The partition fact of one removable medium. A scan never guesses through a
 /// malformed table: GPT is authoritative once its protective MBR entry is
-/// present, overlapping or out-of-medium ranges make the whole map unusable,
-/// and the whole medium is a volume only when no MBR partition type is present.
+/// present, an authenticated backup GPT recovers a damaged primary copy,
+/// overlapping or out-of-medium ranges make the whole map unusable, and the
+/// whole medium is a volume only when no MBR partition type is present.
 public struct RemovableVolumeMap: Equatable {
   public enum Scheme: Equatable {
     case whole, mbr, gpt
@@ -46,7 +47,9 @@ public struct RemovableVolumeMap: Equatable {
   /// Scan a byte-range medium whose underlying device has fixed logical
   /// sectors. MBR partition entries cover the ordinary directly usable types;
   /// GPT entries cover every nonzero type because the file system itself is
-  /// the authoritative format check. At most 1,024 GPT entries are admitted,
+  /// the authoritative format check. A valid primary GPT is authoritative;
+  /// when any part of that copy cannot be authenticated, the backup GPT is
+  /// authenticated and used instead. At most 1,024 GPT entries are admitted,
   /// which keeps a malformed or hostile table's scan bounded.
   public static func scan<M: VolumeMedia>(media: M, sectorBytes: Int) -> Self? {
     guard sectorBytes >= 512, sectorBytes.nonzeroBitCount == 1,
@@ -114,10 +117,35 @@ public struct RemovableVolumeMap: Equatable {
   private static func scanGPT<M: VolumeMedia>(
     media: M, sectorBytes: Int
   ) -> [RemovableVolumeRange]? {
+    let totalSectors = media.byteCount / UInt64(sectorBytes)
+    guard totalSectors >= 3 else { return nil }
+    // The backup table exists for exactly this recovery case: a damaged
+    // primary copy never makes otherwise authenticated volumes unreadable.
+    // A valid primary remains authoritative; the backup is read only after
+    // any part of the primary copy fails validation.
+    if let primary = scanGPTCopy(
+      media: media, sectorBytes: sectorBytes, current: 1, alternate: totalSectors - 1,
+      backupCopy: false)
+    { return primary }
+    return scanGPTCopy(
+      media: media, sectorBytes: sectorBytes, current: totalSectors - 1, alternate: 1,
+      backupCopy: true)
+  }
+
+  /// Scan one checksummed GPT header and entry-array copy. The primary copy
+  /// names the backup header as its alternate, the backup copy names the
+  /// primary header, and each copy's entry array is authenticated by its own
+  /// header. Geometry checks are in LBAs so a hostile size field cannot rely
+  /// on byte multiplication overflow.
+  private static func scanGPTCopy<M: VolumeMedia>(
+    media: M, sectorBytes: Int, current: UInt64, alternate: UInt64, backupCopy: Bool
+  ) -> [RemovableVolumeRange]? {
     let width = UInt64(sectorBytes)
     let totalSectors = media.byteCount / width
-    guard totalSectors >= 3,
-      let header = media.read(at: width, count: sectorBytes), header.count == sectorBytes,
+    guard totalSectors >= 3, current < totalSectors, alternate < totalSectors
+    else { return nil }
+    guard let header = media.read(at: current * width, count: sectorBytes),
+      header.count == sectorBytes,
       Array(header[0..<8]) == Array("EFI PART".utf8),
       little32(header, at: 8) == 0x0001_0000
     else { return nil }
@@ -134,43 +162,50 @@ public struct RemovableVolumeMap: Equatable {
     crcInput[18] = 0
     crcInput[19] = 0
     guard little32(header, at: 16) == removableCRC32(crcInput),
-      little64(header, at: 24) == 1
+      little64(header, at: 24) == current,
+      little64(header, at: 32) == alternate
     else { return nil }
-    let backup = little64(header, at: 32)
     let firstUsable = little64(header, at: 40)
     let lastUsable = little64(header, at: 48)
     let entriesLBA = little64(header, at: 72)
     let entryCount = little32(header, at: 80)
     let entryBytes = little32(header, at: 84)
     let entriesCRC = little32(header, at: 88)
-    guard backup > 1, backup == totalSectors - 1, firstUsable <= lastUsable,
-      lastUsable < backup, entryCount != 0, entryCount <= 1024, entryBytes >= 128,
+    let backupHeader = totalSectors - 1
+    guard firstUsable <= lastUsable, lastUsable < backupHeader,
+      entryCount != 0, entryCount <= 1024, entryBytes >= 128,
       entryBytes <= 1024, entryBytes.nonzeroBitCount == 1
     else { return nil }
     let (arrayBytes, byteOverflow) = UInt64(entryCount).multipliedReportingOverflow(
       by: UInt64(entryBytes))
-    let (arrayOffset, offsetOverflow) = entriesLBA.multipliedReportingOverflow(by: width)
-    guard !byteOverflow, !offsetOverflow, arrayBytes <= media.byteCount,
-      arrayOffset <= media.byteCount - arrayBytes
-    else { return nil }
-    // The primary entry array may not cover the MBR or header, the usable
-    // range may not cover either entry array, and the backup array occupies
-    // the matching whole-sector extent immediately before the backup header.
-    // These products cannot overflow: every LBA used here is below the
-    // medium's sector count, whose exact byte product is the medium size.
+    guard !byteOverflow, arrayBytes <= media.byteCount else { return nil }
     let arraySectors = arrayBytes / width + (arrayBytes % width == 0 ? 0 : 1)
     let (arrayFootprint, footprintOverflow) = arraySectors.multipliedReportingOverflow(by: width)
     guard !footprintOverflow, arrayFootprint >= 16 * 1024, arrayFootprint <= media.byteCount,
-      arrayOffset <= media.byteCount - arrayFootprint
+      arraySectors <= backupHeader - 2
     else { return nil }
-    let arrayEnd = arrayOffset + arrayFootprint
-    let backupHeaderByte = backup * width
-    guard arrayOffset >= 2 * width, arrayFootprint <= backupHeaderByte else { return nil }
-    let backupArrayByte = backupHeaderByte - arrayFootprint
-    guard firstUsable * width >= arrayEnd,
-      (lastUsable + 1) * width <= backupArrayByte
-    else { return nil }
-    guard let entries = media.read(at: arrayOffset, count: Int(arrayBytes)),
+    let backupArray = backupHeader - arraySectors
+    guard lastUsable < backupArray else { return nil }
+
+    if backupCopy {
+      // The backup entry array has exactly one legal position: the matching
+      // whole-sector extent immediately before the backup header. The same
+      // extent length after the primary header is the minimum the usable
+      // range must leave for the primary array.
+      guard entriesLBA == backupArray, firstUsable >= 2,
+        arraySectors <= firstUsable - 2
+      else { return nil }
+    } else {
+      // The primary entry array may not cover the MBR or header, and the
+      // usable range may not cover either entry array.
+      guard entriesLBA >= 2, entriesLBA < firstUsable,
+        arraySectors <= firstUsable - entriesLBA
+      else { return nil }
+    }
+
+    let (arrayOffset, offsetOverflow) = entriesLBA.multipliedReportingOverflow(by: width)
+    guard !offsetOverflow, arrayOffset <= media.byteCount - arrayBytes,
+      let entries = media.read(at: arrayOffset, count: Int(arrayBytes)),
       entries.count == Int(arrayBytes), removableCRC32(entries) == entriesCRC
     else { return nil }
 

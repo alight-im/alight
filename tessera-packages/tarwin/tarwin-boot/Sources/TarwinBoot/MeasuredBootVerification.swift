@@ -89,6 +89,7 @@ public struct MeasuredBootEvidence {
   var pos = format.firstEvent
   var nextPCR: UInt32 = 8
   var configurationSeen = false
+  var configurationImmediatelyPreceded = false
   var developerMode = false
   while pos < log.count {
     guard let event = format.event(log, at: pos) else { return .failure(.logMalformed) }
@@ -106,13 +107,15 @@ public struct MeasuredBootEvidence {
       nextPCR += 1
     }
     if matches(event, developerModeMeasurementLabel) {
-      guard event.type == 13, event.pcr == 9, configurationSeen, !developerMode
+      guard event.type == 13, event.pcr == 9, configurationSeen,
+        configurationImmediatelyPreceded, !developerMode
       else { return .failure(.developerModeMeasurementMalformed) }
       for i in 0..<32 where log[event.sha256 + i] != statement[i] {
         return .failure(.developerModeMeasurementMalformed)
       }
       developerMode = true
     }
+    configurationImmediatelyPreceded = isConfiguration
     pos = event.payload.upperBound
   }
   guard pos == log.count, nextPCR == 10 else {

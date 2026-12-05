@@ -178,6 +178,29 @@ private final class RestoreCompositionHarness {
   }
 }
 
+private func withRestoreDirector(
+  _ body: (borrowing VirtFaultDirector) -> Void
+) {
+  var shareRecords = [VirtShareRecord](repeating: VirtShareRecord(), count: 8)
+  var shareState = VirtShareIndexState()
+  var handoffRecords = [VirtHandoffRecord](repeating: VirtHandoffRecord(), count: 8)
+  var handoffState = VirtHandoffIndexState()
+  var transactions = [VirtFaultTransactionRecord](repeating: VirtFaultTransactionRecord(), count: 4)
+  var transactionState = VirtFaultTransactionIndexState()
+  shareRecords.withUnsafeMutableBufferPointer { shareBuffer in
+    handoffRecords.withUnsafeMutableBufferPointer { handoffBuffer in
+      transactions.withUnsafeMutableBufferPointer { transactionBuffer in
+        let shares = VirtShareIndex(records: shareBuffer, state: &shareState)
+        let handoffs = VirtHandoffLedger(records: handoffBuffer, state: &handoffState)
+        let director = VirtFaultDirector(
+          transactions: transactionBuffer, transactionState: &transactionState,
+          shares: shares, handoffs: handoffs)
+        body(director)
+      }
+    }
+  }
+}
+
 final class VirtRestoreHandoffTests: XCTestCase {
   private func assertRestoredByte(_ composition: borrowing MemoryComposition, object: MemoryObjectHandle) {
     XCTAssertEqual(composition.objects.faultBacking(object, page: 0), .resident)
@@ -208,6 +231,43 @@ final class VirtRestoreHandoffTests: XCTestCase {
     XCTAssertEqual(replacement.object, expected.object)
     XCTAssertEqual(replacement.page, expected.page)
     assertRestoredByte(fixture.memory, object: object)
+  }
+
+  func testDirectorRestorationCompletesTheCompressedBackingEpoch() {
+    guard let fixture = RestoreCompositionHarness(swapped: false) else {
+      return XCTFail("compressed restoration fixture")
+    }
+    guard let object = fixture.object else { return XCTFail("fixture object") }
+    let expected = fixture.expectedIdentity
+    withRestoreDirector { director in
+      let consumer = VirtConsumer.cpu(addressSpace: 91)
+      let lookup = VirtMappingLookup.mapping(
+        VirtMappingSnapshot(
+          base: 0x1000, size: 4096, readable: true, writable: true, executable: false,
+          backing: VirtBackingSnapshot(
+            identity: expected, kind: .compressed, exclusive: false), mappingEpoch: 1))
+      let request = VirtFaultRequest(
+        consumer: consumer, address: 0x1000, access: .read, origin: .user,
+        cause: .translation, userBits: 47, pageSize: 4096, architecture: .x64)
+      guard case .transaction(let transaction, .restoreBacking(.decompress, expected)) = director.begin(
+        request, lookup: lookup)
+      else { return XCTFail("compressed fault must offer decompression") }
+      XCTAssertEqual(director.handoffs.snapshot(of: expected)?.mutation, .decompressionRestore)
+
+      guard let advance = performVirtBackingRestoration(
+        director: director, transaction: transaction, composition: fixture.memory,
+        object: object, page: 0, expectedIdentity: expected, operation: .decompress,
+        mappingEpoch: 1)
+      else { return XCTFail("started restoration must finish through the director") }
+      XCTAssertEqual(advance.handoff?.identity, expected)
+      guard case .publish(let replacement, let publication) = advance.step else {
+        return XCTFail("completed decompression must offer resident publication")
+      }
+      XCTAssertEqual(replacement.backing.kind, .residentFrame)
+      XCTAssertEqual(publication.permission, .readOnly)
+      XCTAssertNil(director.handoffs.snapshot(of: expected))
+      assertRestoredByte(fixture.memory, object: object)
+    }
   }
 
   func testSwapRestorationConsumesExactGenerationAndReturnsResidentReplacement() {

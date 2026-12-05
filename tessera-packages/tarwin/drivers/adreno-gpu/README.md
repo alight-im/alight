@@ -58,9 +58,9 @@ Register offsets, bits and PM4 encodings come from Mesa (MIT,
 register file, executes the ring on a doorbell write and reports its own
 interrupts. The tests check the provider's logic (admission, ring encoding
 and wrap, validation, retirement order, quarantine, counters).
-`AdrenoScaleBenchmarkTests` repeats the two-buffer submit/completion
-lifecycle as unrelated live buffer history rises from 8 to 128 allocations
-and rejects cost growth: closed-buffer DMA retirement is tracked as its own
-work list rather than scanned out of the live buffer table on every timeline
-completion. The tests are not evidence about Adreno hardware, a native
-requester, a booted kernel or the hosted Metal driver; no S23+ was attached.
+`AdrenoScaleBenchmarkTests` polls completed timeline answers as unrelated
+live buffer history rises from 8 to 128 allocations and rejects cost growth:
+closed-buffer DMA retirement is tracked as its own work list rather than
+scanned out of the live buffer table on every timeline completion. The tests
+are not evidence about Adreno hardware, a native requester, a booted kernel
+or the hosted Metal driver; no S23+ was attached.

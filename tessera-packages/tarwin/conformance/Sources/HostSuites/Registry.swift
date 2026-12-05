@@ -1683,6 +1683,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.trace.x64-counters", suite: "probes",
+    path: "tarwin-trace/counters/tests/X64CounterProbe/run.sh",
+    relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.probes.native-hit", suite: "probes",
     path: "tarwin-probe/tests/NativeHitProbe/run.sh",
     relatedCases: ["probes.signed-native", "probes.helper-isolation", "probes.maps-and-rings"],

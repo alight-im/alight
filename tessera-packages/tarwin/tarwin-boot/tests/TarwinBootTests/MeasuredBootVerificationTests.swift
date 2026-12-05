@@ -153,6 +153,25 @@ private func verify(
   }
 }
 
+@Test func aSeparatedDeveloperStatementIsExactEvidence() {
+  var digest: [UInt8] = []
+  Array("Tarwin developer mode".utf8).withUnsafeBytes { bytes in
+    if let hashed = bootMeasurementSHA256(bytes) { digest = digestBytes(hashed) }
+  }
+  let statement = measurementEvent(9, "Tarwin developer mode", digest: digest)
+  let archive = measurementEvent(8, "Tarwin boot set", digest: bootSetDigest())
+  let configuration = measurementEvent(
+    9, "Tarwin boot configuration", digest: [UInt8](repeating: 2, count: 32))
+  let firmware = measurementEvent(5, "firmware", digest: [UInt8](repeating: 9, count: 32))
+  if case .failure(let failure) = verify(
+    specHeader() + archive + configuration + firmware + statement)
+  {
+    #expect(failure == .developerModeMeasurementMalformed)
+  } else {
+    Issue.record("a developer statement separated from the configuration must not verify")
+  }
+}
+
 @Test func unreadableAndDisagreeingLivePCRsAreMachineEvidence() {
   let log = verificationLog()
   if case .failure(let failure) = verify(log, readPCR: livePCRReader(for: log, unreadable: 8)) {

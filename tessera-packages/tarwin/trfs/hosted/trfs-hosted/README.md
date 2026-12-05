@@ -32,7 +32,9 @@ public API.
   `.exFat` mount such an image before constructing its A.5 ring server;
   malformed media constructs no server rather than answering a request from
   a partial mount. `HostedRemovableProbe` scans the image as a whole medium,
-  an MBR disk or an authenticated primary GPT, in disk order.
+  an MBR disk or an authenticated GPT, in disk order. A valid primary GPT is
+  authoritative; a damaged primary copy is recovered through the exactly
+  placed authenticated backup header and entry array.
   `HostedRemovableServer.mount` mounts either the first valid FAT or exFAT
   range or, through its `volume:` form, exactly one previously probed range.
   The exact form re-authenticates source entry, offset, length and format
