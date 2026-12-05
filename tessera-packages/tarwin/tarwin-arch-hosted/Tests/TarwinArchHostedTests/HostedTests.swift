@@ -164,6 +164,13 @@ final class HostedTests: XCTestCase {
     XCTAssertTrue(result.output.contains("remote task termination confirmed"), result.output)
   }
 
+  func testExceptionInstallationRestoresPreviousHandler() throws {
+    let result = try exceptionProbe(arguments: ["--restore"])
+    XCTAssertEqual(result.status, 0, result.output)
+    XCTAssertEqual(result.reason, .exit, result.output)
+    XCTAssertTrue(result.output.contains("exception port restoration confirmed"), result.output)
+  }
+
   private func exceptionProbe(arguments: [String]) throws -> (status: Int32, reason: Process.TerminationReason, output: String) {
     let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent().appendingPathComponent("HostedExceptionProbe")
     let process = Process()

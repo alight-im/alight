@@ -4,11 +4,21 @@
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #include <errno.h>
+#include <signal.h>
+#include <string.h>
 
 static _Thread_local th_exception_callback callback;
 static _Thread_local th_exception_will_terminate_callback will_terminate_callback;
 static _Thread_local th_exception_termination_callback termination_callback;
 static _Thread_local void *callback_context;
+
+static int th_terminate_task(mach_port_t task) {
+  pid_t pid = -1;
+  kern_return_t result = pid_for_task(task, &pid);
+  if (result != KERN_SUCCESS) return result;
+  if (pid <= 0) return KERN_FAILURE;
+  return kill(pid, SIGKILL) == 0 ? KERN_SUCCESS : errno;
+}
 
 int th_kevent(int fd, const struct kevent *changes, int nchanges,
     struct kevent *events, int nevents, const struct timespec *timeout) {
@@ -60,7 +70,7 @@ kern_return_t hcatch_hosted_exception_raise(mach_port_t port, mach_port_t thread
   }
   if (!resume || result != KERN_SUCCESS) {
     if (will_terminate_callback) will_terminate_callback(callback_context, &event);
-    result = task_terminate(task);
+    result = th_terminate_task(task);
     if (termination_callback) termination_callback(callback_context, &event, result);
   }
   mach_port_deallocate(mach_task_self(), thread);
@@ -95,12 +105,125 @@ int th_exception_receive(mach_port_t port, th_exception_callback handler,
   return result;
 }
 
-int th_exception_install(mach_port_t target, mach_port_t port, int task) {
-  exception_mask_t mask = EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION |
-      EXC_MASK_ARITHMETIC | EXC_MASK_BREAKPOINT | EXC_MASK_SOFTWARE | EXC_MASK_GUARD;
+static exception_mask_t th_hosted_exception_mask(void) {
+  return EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | EXC_MASK_ARITHMETIC |
+      EXC_MASK_BREAKPOINT | EXC_MASK_SOFTWARE | EXC_MASK_GUARD;
+}
+
+static kern_return_t th_get_exception_ports(mach_port_t target, int task,
+    exception_mask_t mask, exception_mask_t *masks, mach_msg_type_number_t *count,
+    exception_handler_t *ports, exception_behavior_t *behaviors,
+    thread_state_flavor_t *flavors) {
+  return task ? task_get_exception_ports(target, mask, masks, count, ports, behaviors, flavors)
+              : thread_get_exception_ports(target, mask, masks, count, ports, behaviors, flavors);
+}
+
+static kern_return_t th_set_exception_ports(mach_port_t target, int task,
+    exception_mask_t mask, mach_port_t port, exception_behavior_t behavior,
+    thread_state_flavor_t flavor) {
+  return task ? task_set_exception_ports(target, mask, port, behavior, flavor)
+              : thread_set_exception_ports(target, mask, port, behavior, flavor);
+}
+
+static void th_release_port_reference(mach_port_t port) {
+  if (port == MACH_PORT_NULL) return;
+  mach_port_type_t type = 0;
+  if (mach_port_type(mach_task_self(), port, &type) == KERN_SUCCESS &&
+      (type & MACH_PORT_TYPE_DEAD_NAME)) {
+    mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_DEAD_NAME, -1);
+  } else {
+    mach_port_deallocate(mach_task_self(), port);
+  }
+}
+
+static void th_release_saved_exception_ports(th_exception_port_state *state) {
+  mach_msg_type_number_t count = state->count;
+  if (count > EXC_TYPES_COUNT) count = EXC_TYPES_COUNT;
+  for (mach_msg_type_number_t i = 0; i < count; ++i) {
+    th_release_port_reference(state->ports[i]);
+    state->ports[i] = MACH_PORT_NULL;
+  }
+}
+
+int th_exception_install_mask(mach_port_t target, mach_port_t port, int task,
+    exception_mask_t mask) {
   exception_behavior_t behavior = EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES;
-  return task ? task_set_exception_ports(target, mask, port, behavior, ARM_THREAD_STATE64)
-              : thread_set_exception_ports(target, mask, port, behavior, ARM_THREAD_STATE64);
+  return th_set_exception_ports(target, task, mask, port, behavior, ARM_THREAD_STATE64);
+}
+
+int th_exception_install(mach_port_t target, mach_port_t port, int task) {
+  return th_exception_install_mask(target, port, task, th_hosted_exception_mask());
+}
+
+int th_exception_install_save(mach_port_t target, mach_port_t port, int task,
+    th_exception_port_state *state) {
+  memset(state, 0, sizeof(*state));
+  state->target = target;
+  state->task = task;
+  state->count = EXC_TYPES_COUNT;
+  exception_mask_t mask = th_hosted_exception_mask();
+  kern_return_t result = th_get_exception_ports(target, task, mask, state->masks,
+      &state->count, state->ports, state->behaviors, state->flavors);
+  if (result != KERN_SUCCESS) {
+    th_release_saved_exception_ports(state);
+    return result;
+  }
+
+  result = mach_port_mod_refs(mach_task_self(), target, MACH_PORT_RIGHT_SEND, 1);
+  if (result != KERN_SUCCESS) {
+    th_release_saved_exception_ports(state);
+    return result;
+  }
+  result = th_exception_install(target, port, task);
+  if (result != KERN_SUCCESS) {
+    mach_port_mod_refs(mach_task_self(), target, MACH_PORT_RIGHT_SEND, -1);
+    th_release_saved_exception_ports(state);
+    return result;
+  }
+  state->active = 1;
+  return KERN_SUCCESS;
+}
+
+int th_exception_restore_saved(th_exception_port_state *state) {
+  if (!state->active) return KERN_INVALID_ARGUMENT;
+  exception_mask_t mask = th_hosted_exception_mask();
+  exception_behavior_t behavior = EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES;
+  kern_return_t first = th_set_exception_ports(state->target, state->task, mask,
+      MACH_PORT_NULL, behavior, ARM_THREAD_STATE64);
+
+  mach_msg_type_number_t count = state->count;
+  if (count > EXC_TYPES_COUNT) count = EXC_TYPES_COUNT;
+  for (mach_msg_type_number_t i = 0; i < count; ++i) {
+    if (!state->masks[i]) continue;
+    kern_return_t result = th_set_exception_ports(state->target, state->task,
+        state->masks[i], state->ports[i], state->behaviors[i], state->flavors[i]);
+    if (first == KERN_SUCCESS) first = result;
+  }
+
+  th_release_saved_exception_ports(state);
+  th_release_port_reference(state->target);
+  state->active = 0;
+  state->target = MACH_PORT_NULL;
+  return first;
+}
+
+int th_exception_copy_handler(mach_port_t target, exception_mask_t mask, int task,
+    mach_port_t *port) {
+  exception_mask_t masks[EXC_TYPES_COUNT] = {0};
+  exception_handler_t ports[EXC_TYPES_COUNT] = {0};
+  exception_behavior_t behaviors[EXC_TYPES_COUNT] = {0};
+  thread_state_flavor_t flavors[EXC_TYPES_COUNT] = {0};
+  mach_msg_type_number_t count = EXC_TYPES_COUNT;
+  *port = MACH_PORT_NULL;
+  kern_return_t result = th_get_exception_ports(target, task, mask, masks,
+      &count, ports, behaviors, flavors);
+  if (result != KERN_SUCCESS) return result;
+  if (count == 0) return KERN_SUCCESS;
+  *port = ports[0];
+  for (mach_msg_type_number_t i = 1; i < count && i < EXC_TYPES_COUNT; ++i) {
+    th_release_port_reference(ports[i]);
+  }
+  return KERN_SUCCESS;
 }
 
 int th_initialize_worker(void) {

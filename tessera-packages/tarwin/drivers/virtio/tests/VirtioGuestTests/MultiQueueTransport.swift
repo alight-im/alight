@@ -70,6 +70,68 @@ private final class CommonConfig {
   }
 }
 
+/// A register-level model of a modern virtio MMIO transport's queue
+/// registers: selector, per-queue size ceiling, ready state and the device
+/// status gate. MMIO has no per-queue vector binding or doorbell window;
+/// notification is a later write of the queue number to the shared
+/// queue-notify register, outside establishment.
+private final class MmioQueueModel {
+  var status: UInt32 = 11
+  var select: UInt32 = 0
+  var sizes: [UInt32]
+  var enabled: [UInt32]
+  /// Every write as (register, value), for ordering evidence.
+  var log: [(UInt32, UInt32)] = []
+
+  init(numQueues: Int, queueSize: UInt32 = 8) {
+    sizes = [UInt32](repeating: queueSize, count: numQueues)
+    enabled = [UInt32](repeating: 0, count: numQueues)
+  }
+
+  func read(_ reg: UInt32) -> UInt32 {
+    let queue = Int(select)
+    switch reg {
+    case 0x34: return queue < sizes.count ? sizes[queue] : 0
+    case 0x38: return queue < sizes.count ? sizes[queue] : 0
+    case 0x44: return queue < enabled.count ? enabled[queue] : 0
+    case 0x70: return status
+    default: return 0
+    }
+  }
+
+  func write(_ reg: UInt32, _ value: UInt32) {
+    log.append((reg, value))
+    let queue = Int(select)
+    switch reg {
+    case 0x30: select = value
+    case 0x38: if queue < sizes.count { sizes[queue] = min(sizes[queue], value) }
+    case 0x44: if queue < enabled.count { enabled[queue] = value }
+    case 0x70: status = value
+    default: break
+    }
+  }
+
+  /// Whether all six queue-memory address writes of queue `queue` preceded
+  /// its ready write in everything the device observed.
+  func memoryPublishedBeforeEnable(queue: UInt32) -> Bool {
+    var selected: UInt32 = 0
+    var published: Set<UInt32> = []
+    for (reg, value) in log {
+      if reg == 0x30 {
+        selected = value
+        published = []
+      }
+      if selected == queue, [0x80, 0x84, 0x90, 0x94, 0xa0, 0xa4].contains(reg) {
+        published.insert(reg)
+      }
+      if reg == 0x44, selected == queue { return published.count == 6 }
+    }
+    return false
+  }
+
+  var selectors: [UInt32] { log.filter { $0.0 == 0x30 }.map { $0.1 } }
+}
+
 final class MultiQueueTransportTests: XCTestCase {
   private func memory(_ index: Int, count: UInt32 = 8) -> QueueMemory {
     let base = UInt64(0x1_0000 + index * 0x4000)
@@ -218,5 +280,99 @@ final class MultiQueueTransportTests: XCTestCase {
     XCTAssertTrue(plan.readyToEnable)
     XCTAssertEqual(device.vectors[0], 0xffff)
     XCTAssertFalse(device.log.contains { $0.0 == 26 })
+  }
+
+  func testMmioBlockEstablishmentPublishesMemoryBeforeReadyInQueueOrder() {
+    var plan = BlockMultiQueue(exposed: 4, chosen: 3)!
+    let device = MmioQueueModel(numQueues: 4)
+    XCTAssertTrue(
+      establishMmioBlockQueues(
+        plan: &plan, memories: [memory(0), memory(1), memory(2)],
+        read: device.read, write: device.write))
+    XCTAssertEqual(device.selectors, [0, 1, 2])
+    XCTAssertTrue(plan.readyToEnable)
+    for queue: UInt32 in 0...2 {
+      XCTAssertTrue(device.memoryPublishedBeforeEnable(queue: queue))
+      XCTAssertEqual(device.enabled[Int(queue)], 1)
+    }
+    XCTAssertEqual(device.enabled[3], 0)
+  }
+
+  func testMmioBlockEstablishmentFailureStopsBeforeLaterQueues() {
+    var plan = BlockMultiQueue(exposed: 4, chosen: 3)!
+    let device = MmioQueueModel(numQueues: 4)
+    device.sizes[1] = 4
+    XCTAssertFalse(
+      establishMmioBlockQueues(
+        plan: &plan, memories: [memory(0), memory(1), memory(2)],
+        read: device.read, write: device.write))
+    XCTAssertFalse(plan.readyToEnable)
+    XCTAssertFalse(plan.queueOpen(0))
+    XCTAssertEqual(device.enabled[0], 1)
+    XCTAssertEqual(device.enabled[1], 0)
+    XCTAssertFalse(device.log.contains { $0.0 == 0x30 && $0.1 == 2 })
+  }
+
+  func testMmioBlockEstablishmentRefusesMalformedCompositionsUntouched() {
+    var plan = BlockMultiQueue(exposed: 4, chosen: 2)!
+    let device = MmioQueueModel(numQueues: 4)
+    XCTAssertFalse(
+      establishMmioBlockQueues(
+        plan: &plan, memories: [memory(0)], read: device.read, write: device.write))
+    XCTAssertTrue(device.log.isEmpty)
+    var enabledPlan = BlockMultiQueue(exposed: 4, chosen: 2)!
+    _ = enabledPlan.established(queue: 0)
+    _ = enabledPlan.established(queue: 1)
+    _ = enabledPlan.enable()
+    XCTAssertFalse(
+      establishMmioBlockQueues(
+        plan: &enabledPlan, memories: [memory(0), memory(1)],
+        read: device.read, write: device.write))
+    XCTAssertTrue(device.log.isEmpty)
+  }
+
+  func testMmioNetworkEstablishmentFollowsTheExactVirtqueueInterleaving() {
+    var plan = NetMultiQueue(maximum: 4, chosen: 2, controlQueue: true)!
+    let device = MmioQueueModel(numQueues: 9)
+    XCTAssertTrue(
+      establishMmioNetQueues(
+        plan: &plan,
+        receive: [memory(0), memory(2)], transmit: [memory(1), memory(3)],
+        control: memory(4), read: device.read, write: device.write))
+    XCTAssertEqual(device.selectors, [0, 1, 2, 3, 8])
+    for queue: UInt32 in [0, 1, 2, 3, 8] {
+      XCTAssertTrue(device.memoryPublishedBeforeEnable(queue: queue))
+      XCTAssertEqual(device.enabled[Int(queue)], 1)
+    }
+    XCTAssertEqual(device.enabled[4], 0)
+    XCTAssertTrue(plan.readyToActivate)
+    XCTAssertEqual(plan.activation(), 2)
+  }
+
+  func testMmioNetworkEstablishmentFailureStopsBeforeLaterPairs() {
+    var plan = NetMultiQueue(maximum: 4, chosen: 2, controlQueue: true)!
+    let device = MmioQueueModel(numQueues: 9)
+    device.sizes[2] = 4
+    XCTAssertFalse(
+      establishMmioNetQueues(
+        plan: &plan,
+        receive: [memory(0), memory(2)], transmit: [memory(1), memory(3)],
+        control: memory(4), read: device.read, write: device.write))
+    XCTAssertEqual(device.enabled[0], 1)
+    XCTAssertEqual(device.enabled[1], 1)
+    XCTAssertEqual(device.enabled[2], 0)
+    XCTAssertFalse(plan.readyToActivate)
+    XCTAssertNil(plan.activation())
+    XCTAssertFalse(device.log.contains { $0.0 == 0x30 && $0.1 == 8 })
+  }
+
+  func testMmioNetworkEstablishmentRefusesAControlMemoryTheNegotiationLacks() {
+    var plan = NetMultiQueue(maximum: 1, chosen: 1, controlQueue: false)!
+    let device = MmioQueueModel(numQueues: 2)
+    XCTAssertFalse(
+      establishMmioNetQueues(
+        plan: &plan, receive: [memory(0)], transmit: [memory(1)],
+        control: memory(2), read: device.read, write: device.write))
+    XCTAssertTrue(device.log.isEmpty)
   }
 }

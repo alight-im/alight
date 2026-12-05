@@ -351,3 +351,163 @@ private func gpuScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64) -> Boo
   print("virtio-gpu resource batch times (ns per 500): \(times)")
   #expect(gpuScaleBatchesAreConstant(times, floor: 1_000_000))
 }
+
+private func scanoutCommand(resource: UInt8) -> [UInt8] {
+  var command = gpuCommand(0x103, 48)
+  command[32] = 8  // width
+  command[36] = 8  // height
+  command[40] = 0  // scanout slot
+  command[44] = resource
+  return command
+}
+
+private func destroyCommand(resource: UInt8) -> [UInt8] {
+  var command = gpuCommand(0x102, 32)
+  command[24] = resource
+  return command
+}
+
+/// Run one control or cursor command through a ring of the device on its
+/// bridge. Queue zero's rings sit at 1024/1088/1152, queue one's at
+/// 1280/1344/1408; commands go in at 512 and answers out at 1024+512.
+@discardableResult
+private func runGpuCommand(
+  _ host: GpuPort, _ put: (UInt64, Int, UInt64) -> Bool, queue: Int, ringIndex: Int,
+  command: [UInt8]
+) -> Bool {
+  let desc: UInt64 = queue == 0 ? 1024 : 1280
+  let avail = desc + 64
+  copyCommand(host, command, at: 512)
+  host.put(desc, 512, 8)
+  host.put(desc + 8, UInt64(command.count), 4)
+  host.put(desc + 12, 1, 2)
+  host.put(desc + 14, 1, 2)
+  host.put(desc + 16, 1664, 8)
+  host.put(desc + 24, 408, 4)
+  host.put(desc + 28, 2, 2)
+  host.put(desc + 30, 0, 2)
+  host.put(avail + 4 + UInt64(ringIndex) * 2, 0, 2)
+  host.put(avail + 2, UInt64(ringIndex + 1), 2)
+  return put(4096 + UInt64(queue) * 4, 2, UInt64(queue))
+}
+
+@Test func virtioGpuStoppedStateRestoresOnlyAHostResourceFreeDevice() throws {
+  let base: UInt64 = 0xc000_0000
+  func makeDevice(_ host: GpuPort) throws -> VirtioGPU {
+    try #require(
+      VirtioGPU(
+        queueSize: 4, vectors: 3, memoryLimit: 65536, maxImages: 4,
+        outputs: [Scanout(width: 64, height: 64, surface: 3)], host: host))
+  }
+  func enable(_ device: VirtioGPU) throws -> VirtioPCIBridge {
+    let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+    try #require(bridge.install(device.function, slot: 0))
+    func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+      bridge.write(address: base + at, width: width, value: value)
+    }
+    try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+    try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+    try #require(put(20, 1, 1) && put(20, 1, 3))
+    try #require(put(8, 4, 0) && put(12, 4, 0))
+    try #require(put(8, 4, 1) && put(12, 4, 1))
+    try #require(put(20, 1, 11))
+    try #require(put(22, 2, 0) && put(32, 8, 1024) && put(40, 8, 1088) && put(48, 8, 1152))
+    try #require(put(28, 2, 1))
+    try #require(put(22, 2, 1) && put(32, 8, 1280) && put(40, 8, 1344) && put(48, 8, 1408))
+    try #require(put(28, 2, 1) && put(20, 1, 15))
+    return bridge
+  }
+  func putter(_ bridge: VirtioPCIBridge) -> (UInt64, Int, UInt64) -> Bool {
+    { at, width, value in bridge.write(address: base + at, width: width, value: value) }
+  }
+
+  // A device whose display service can hold nothing snapshots whole: the
+  // record carries the queues and the pending display-information event,
+  // and a fresh device restores it exactly, events included.
+  let host = GpuPort()
+  let device = try makeDevice(host)
+  _ = try enable(device)
+  _ = device.displayInfoChanged()
+  let state = try #require(device.function.stoppedState())
+
+  let restoredHost = GpuPort()
+  let restored = try makeDevice(restoredHost)
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restored.function.stoppedState() == state)
+
+  let restoredBridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(restoredBridge.install(restored.function, slot: 0))
+  try #require(restoredBridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(restoredBridge.configWrite(offset: 4, width: 2, value: 2))
+  #expect(restoredBridge.read(address: base + 256, width: 4) == 1)
+
+  // A resource the host still holds is display state outside the record.
+  let busyHost = GpuPort()
+  let busy = try makeDevice(busyHost)
+  let busyBridge = try enable(busy)
+  #expect(
+    runGpuCommand(
+      busyHost, putter(busyBridge), queue: 0, ringIndex: 0,
+      command: createResourceCommand(width: 64, height: 64)))
+  #expect(busy.function.stoppedState() == nil)
+
+  // Creating and destroying every image returns the device to the boundary,
+  // but a scanout committed to the service in between does not.
+  let scanoutHost = GpuPort()
+  let scanoutDevice = try makeDevice(scanoutHost)
+  let scanoutBridge = try enable(scanoutDevice)
+  #expect(
+    runGpuCommand(
+      scanoutHost, putter(scanoutBridge), queue: 0, ringIndex: 0,
+      command: createResourceCommand(width: 64, height: 64)))
+  #expect(
+    runGpuCommand(scanoutHost, putter(scanoutBridge), queue: 0, ringIndex: 1, command: scanoutCommand(resource: 2)))
+  #expect(
+    runGpuCommand(scanoutHost, putter(scanoutBridge), queue: 0, ringIndex: 2, command: destroyCommand(resource: 2)))
+  #expect(scanoutHost.destroyed.count == 1)
+  #expect(scanoutDevice.function.stoppedState() == nil)
+
+  // Without any of that, a device that only ever created and destroyed
+  // images is exactly as it began and snapshots again.
+  let cycleHost = GpuPort()
+  let cycleDevice = try makeDevice(cycleHost)
+  let cycleBridge = try enable(cycleDevice)
+  #expect(
+    runGpuCommand(
+      cycleHost, putter(cycleBridge), queue: 0, ringIndex: 0,
+      command: createResourceCommand(width: 64, height: 64)))
+  #expect(
+    runGpuCommand(cycleHost, putter(cycleBridge), queue: 0, ringIndex: 1, command: destroyCommand(resource: 2)))
+  #expect(cycleDevice.function.stoppedState() != nil)
+}
+
+@Test func virtioGpuCursorCommandsCommitServiceStateOnlyWhenAccepted() {
+  let host = GpuPort()
+  var controller = DisplayController(
+    limit: 65536, maxImages: 2, outputs: [Scanout(width: 64, height: 64, surface: 3)])
+  let spans = [
+    Segment(address: 512, length: 56, writable: false),
+    Segment(address: 1024, length: 24, writable: true),
+  ]
+
+  // A move the scanout does not exist for is refused and commits nothing.
+  var rejected = cursorCommand(0x301)
+  rejected[24] = 9
+  copyCommand(host, rejected, at: 512)
+  #expect(
+    VirtioGPU.transfer(
+      queue: 1, segments: spans, controller: &controller, ram: host.ram, host: host)
+      == .complete(24))
+  #expect(vword(host.bytes, 1024, 4) == 0x1202)
+  #expect(!controller.hostDisplayStateCommitted)
+
+  // An accepted move is position state of the display service.
+  let move = cursorCommand(0x301)
+  copyCommand(host, move, at: 512)
+  #expect(
+    VirtioGPU.transfer(
+      queue: 1, segments: spans, controller: &controller, ram: host.ram, host: host)
+      == .complete(24))
+  #expect(vword(host.bytes, 1024, 4) == 0x1100)
+  #expect(controller.hostDisplayStateCommitted)
+}

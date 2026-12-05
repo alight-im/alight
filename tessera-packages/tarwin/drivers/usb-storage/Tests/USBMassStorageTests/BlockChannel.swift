@@ -77,9 +77,11 @@ final class BlockChannel {
     credits.initialize(repeating: PortSlot())
     slots.baseAddress!.initialize(to: BlockPortSlot())
     port = Ports(port: CompletionPort(storage: credits)!)
-    queue = PortBlockQueue(
-      capacity: disk.blocks, blockBytes: UInt32(disk.blockBytes),
-      queueCount: 1, depth: 1, slots: slots)!
+    let limits = BlockLimits(
+      capacity: disk.blocks, blockBytes: UInt32(disk.blockBytes), maxVectors: 32,
+      flush: true, fua: disk.forceUnitAccess && !disk.readOnly,
+      discard: disk.maxDiscardBlocks != 0, zero: false, readOnly: disk.readOnly)!
+    queue = PortBlockQueue(limits: limits, queueCount: 1, depth: 1, slots: slots)!
     service = try USBBlockService(consume disk, epoch: queue.epoch)
   }
 

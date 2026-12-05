@@ -72,6 +72,13 @@ public struct DisplayController {
   public let outputs: [Scanout]
   public internal(set) var charged: UInt64 = 0
   public internal(set) var images: [ImageResource] = []
+  /// Whether a scanout or cursor command has committed state in the host
+  /// display service. Only a successful scanout to an existing image or a
+  /// successful cursor update or move sets it: disabling a scanout is the
+  /// initial state and a refused command commits nothing. Once set it stays
+  /// set, because nothing the guest can later do proves the service's half
+  /// returned to exactly that state.
+  public internal(set) var hostDisplayStateCommitted = false
   private var imageIndex: [UInt64: Int] = [:]
 
   public init(limit: UInt64, maxImages: Int, outputs: [Scanout]) {
@@ -160,6 +167,7 @@ public struct DisplayController {
       }
       let handle = id == 0 ? UInt64(0) : images[found].image
       if !scanout(outputs[Int(slot)].surface, handle, rect) { return .some(gpuReply(0x1200, cmd)) }
+      if id != 0 { hostDisplayStateCommitted = true }
     } else {
       if found == images.count { return .some(gpuReply(0x1203, cmd)) }
       let image = images[found]
