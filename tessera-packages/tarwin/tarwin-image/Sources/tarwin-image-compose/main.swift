@@ -149,6 +149,9 @@ lines.append("composition=inventory-and-native-image-proofs-valid")
 lines.append("native-image-signatures=\(allowUnsigned ? "not-required" : "required-and-verified")")
 lines.append("archive-signature=detached-tsg1-external")
 lines.append("archive-bytes=\(composition.archive.count)")
+lines.append(
+  "archive-blake3-256="
+    + verification.archiveBLAKE3Digest.map { String(format: "%02x", $0) }.joined())
 lines.append("slot=\(verification.slot)")
 lines.append("security-version=\(verification.securityVersion)")
 lines.append("flags=0x\(String(verification.flags, radix: 16))")

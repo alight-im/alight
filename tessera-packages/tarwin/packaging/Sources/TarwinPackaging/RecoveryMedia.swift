@@ -92,6 +92,7 @@ public enum TrainRecoveryMediaError: Error, Equatable, CustomStringConvertible {
   case objectMismatch(String)
   case invalidRecoveryBootSet(String)
   case invalidVolumeImage(String)
+  case invalidDiskImage(String)
 
   public var description: String {
     switch self {
@@ -105,6 +106,7 @@ public enum TrainRecoveryMediaError: Error, Equatable, CustomStringConvertible {
     case .objectMismatch(let path): return "recovery media object differs from its authenticated input: \(path)"
     case .invalidRecoveryBootSet(let detail): return "recovery boot set does not authenticate: \(detail)"
     case .invalidVolumeImage(let detail): return "invalid recovery volume image: \(detail)"
+    case .invalidDiskImage(let detail): return "invalid recovery disk image: \(detail)"
     }
   }
 }

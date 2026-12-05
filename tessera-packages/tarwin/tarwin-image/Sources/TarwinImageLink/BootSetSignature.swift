@@ -54,6 +54,27 @@ private struct BootSetArchiveBytes: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
+/// The BLAKE3-256 digest of the complete immutable archive, streamed through
+/// exactly the digest composition the detached-signature consumer uses. This
+/// is the artifact identity reproduction compares and the digest the TSG1
+/// transcript carries.
+func bootSetArchiveBLAKE3Digest(_ archive: [UInt8]) -> [UInt8] {
+  archive.withUnsafeBytes { archiveBytes in
+    var scratch = BootBlake3Scratch()
+    // Streaming the whole in-memory buffer from offset zero is the exact
+    // extent the digest covers, so this composition cannot refuse it.
+    guard
+      let digest = bootBlake3(
+        BootSetArchiveBytes(bytes: archiveBytes), offset: 0,
+        length: UInt64(archiveBytes.count), scratch: &scratch)
+    else { preconditionFailure("the whole-buffer archive extent always digests") }
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(32)
+    for index in 0..<32 { bytes.append(digest[index]) }
+    return bytes
+  }
+}
+
 /// Stream the BLAKE3-256 of the complete archive, construct the
 /// domain-separated transcript and prove the chain carries two leaf
 /// certificates a verifier can read. The archive is streamed once through
@@ -65,19 +86,8 @@ public func prepareBootSetDetachedSignature(
 ) throws(BootSetSignatureError) -> PreparedBootSetSignature {
   guard !chain.isEmpty, chain.count <= 0xFFFF_FFFF else { throw .emptyChain }
   guard let keys = certificateChainLeafKeys(chain) else { throw .malformedChain }
-  let transcript: [UInt8] = archive.withUnsafeBytes { archiveBytes in
-    var scratch = BootBlake3Scratch()
-    // Streaming the whole in-memory buffer from offset zero is the exact
-    // extent the digest covers, so this composition cannot refuse it.
-    guard
-      let digest = bootBlake3(
-        BootSetArchiveBytes(bytes: archiveBytes), offset: 0,
-        length: UInt64(archiveBytes.count), scratch: &scratch)
-    else { preconditionFailure("the whole-buffer archive extent always digests") }
-    var message = Array("Tarwin boot set v1".utf8) + [0]
-    for index in 0..<32 { message.append(digest[index]) }
-    return message
-  }
+  var transcript = Array("Tarwin boot set v1".utf8) + [0]
+  transcript += bootSetArchiveBLAKE3Digest(archive)
   precondition(transcript.count == bootSetSigningTranscriptBytes)
   return PreparedBootSetSignature(
     message: transcript, chain: chain,

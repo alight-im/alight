@@ -40,6 +40,11 @@ _start:
     adrp x5, probe_root_bytes
     add x5, x5, :lo12:probe_root_bytes
     ldr x5, [x5]
+    adrp x6, probe_library
+    add x6, x6, :lo12:probe_library
+    adrp x7, probe_library_bytes
+    add x7, x7, :lo12:probe_library_bytes
+    ldr x7, [x7]
     bl probe_main
     cbnz x0, fail
     adr x1, pass_message

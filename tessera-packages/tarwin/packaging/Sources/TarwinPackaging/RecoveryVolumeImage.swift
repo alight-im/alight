@@ -185,7 +185,9 @@ final class RecoveryVolumeImageFile: MutableVolumeMedia {
   }
 }
 
-private func writeFat16Geometry(_ geometry: RecoveryVolumeImageGeometry, to medium: RecoveryVolumeImageFile) -> Bool {
+private func writeFat16Geometry<M: MutableVolumeMedia>(
+  _ geometry: RecoveryVolumeImageGeometry, to medium: inout M
+) -> Bool {
   var boot = [UInt8](repeating: 0, count: recoveryVolumeSectorBytes)
   boot[0] = 0xeb
   boot[1] = 0x3c
@@ -225,7 +227,9 @@ private func writeFat16Geometry(_ geometry: RecoveryVolumeImageGeometry, to medi
   return true
 }
 
-private func writeFat32Geometry(_ geometry: RecoveryVolumeImageGeometry, to medium: RecoveryVolumeImageFile) -> Bool {
+private func writeFat32Geometry<M: MutableVolumeMedia>(
+  _ geometry: RecoveryVolumeImageGeometry, to medium: inout M
+) -> Bool {
   var boot = [UInt8](repeating: 0, count: recoveryVolumeSectorBytes)
   boot[0] = 0xeb
   boot[1] = 0x58
@@ -277,12 +281,12 @@ private func writeFat32Geometry(_ geometry: RecoveryVolumeImageGeometry, to medi
   return true
 }
 
-private func formatRecoveryVolumeImage(
-  _ medium: RecoveryVolumeImageFile, geometry: RecoveryVolumeImageGeometry
+func formatRecoveryVolumeImage<M: MutableVolumeMedia>(
+  _ medium: inout M, geometry: RecoveryVolumeImageGeometry
 ) -> Bool {
   switch geometry.format {
-  case .fat16: return writeFat16Geometry(geometry, to: medium)
-  case .fat32: return writeFat32Geometry(geometry, to: medium)
+  case .fat16: return writeFat16Geometry(geometry, to: &medium)
+  case .fat32: return writeFat32Geometry(geometry, to: &medium)
   }
 }
 
@@ -295,9 +299,9 @@ private func readExactChunk(_ handle: FileHandle, count: Int) throws -> Data {
   return result
 }
 
-private func writeVolumeBytes(
+func writeVolumeBytes<M: MutableVolumeMedia>(
   _ bytes: [UInt8], to file: UInt64, mediaPath: String,
-  volume: FatFileSystem<RecoveryVolumeImageFile>
+  volume: FatFileSystem<M>
 ) throws {
   var offset = 0
   while offset < bytes.count {
@@ -311,9 +315,9 @@ private func writeVolumeBytes(
   }
 }
 
-private func writeVolumeObject(
+func writeVolumeObject<M: MutableVolumeMedia>(
   from source: URL, size: UInt64, to file: UInt64, mediaPath: String,
-  volume: FatFileSystem<RecoveryVolumeImageFile>
+  volume: FatFileSystem<M>
 ) throws {
   guard let input = try? FileHandle(forReadingFrom: source)
   else { throw TrainRecoveryMediaError.unreadable(mediaPath) }
@@ -331,23 +335,23 @@ private func writeVolumeObject(
   }
 }
 
-private func makeVolumeDirectory(
+func makeVolumeDirectory<M: MutableVolumeMedia>(
   _ name: String, parent: UInt64, mediaPath: String,
-  volume: FatFileSystem<RecoveryVolumeImageFile>
+  volume: FatFileSystem<M>
 ) throws -> UInt64 {
   do { return try volume.create(parent: parent, name: Array(name.utf8), directory: true) }
   catch { throw TrainRecoveryMediaError.unwritable(mediaPath) }
 }
 
-private func makeVolumeFile(
+func makeVolumeFile<M: MutableVolumeMedia>(
   _ name: String, parent: UInt64, mediaPath: String,
-  volume: FatFileSystem<RecoveryVolumeImageFile>
+  volume: FatFileSystem<M>
 ) throws -> UInt64 {
   do { return try volume.create(parent: parent, name: Array(name.utf8), directory: false) }
   catch { throw TrainRecoveryMediaError.unwritable(mediaPath) }
 }
 
-private func volumeImageObjectSize(_ url: URL) -> UInt64? {
+func volumeImageObjectSize(_ url: URL) -> UInt64? {
   guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
     values.isRegularFile == true, values.isSymbolicLink != true,
     let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -356,13 +360,12 @@ private func volumeImageObjectSize(_ url: URL) -> UInt64? {
   return size.uint64Value
 }
 
-/// Stage the authenticated layout into one formatted raw FAT volume image.
-/// The staging image has a random temporary name, while every byte inside it
-/// is deterministic; it is renamed only after the filesystem is synchronized.
-func stageRecoveryVolumeImage(
-  from publication: URL, output: String,
-  recoveryBootSet: (archive: [UInt8], signature: [UInt8])
-) throws {
+/// The exact object sizes that select a recovery volume's deterministic
+/// geometry. Both bare volume images and partitioned disk images must use
+/// this one measurement of the authenticated extraction.
+func recoveryVolumeObjectSizes(
+  publication: URL, recoveryBootSet: (archive: [UInt8], signature: [UInt8])
+) throws -> (trainSizes: [UInt64], fileSizes: [UInt64]) {
   var trainSizes: [UInt64] = []
   for name in trainRecoveryMediaObjectNames {
     let path = trainRecoveryMediaDirectory + "/" + name
@@ -381,39 +384,20 @@ func stageRecoveryVolumeImage(
       throw TrainRecoveryMediaError.objectTooLarge(path)
     }
   }
+  return (
+    trainSizes,
+    trainSizes + [UInt64(recoveryBootSet.archive.count), UInt64(recoveryBootSet.signature.count)]
+  )
+}
 
-  let fileSizes = trainSizes + [UInt64(recoveryBootSet.archive.count), UInt64(recoveryBootSet.signature.count)]
-  guard let geometry = recoveryVolumeImageGeometry(fileSizes: fileSizes) else {
-    throw TrainRecoveryMediaError.invalidVolumeImage("no FAT geometry carries the authenticated objects")
-  }
-
-  let finalImage = URL(fileURLWithPath: output, isDirectory: false)
-  guard !FileManager.default.fileExists(atPath: finalImage.path) else {
-    throw TrainRecoveryMediaError.outputConflict(output)
-  }
-  let parent = finalImage.deletingLastPathComponent()
-  do { try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true) }
-  catch { throw TrainRecoveryMediaError.unwritable(output) }
-  let staging = parent.appendingPathComponent(
-    finalImage.lastPathComponent + ".partial-" + UUID().uuidString, isDirectory: false)
-  var moved = false
-  defer { if !moved { try? FileManager.default.removeItem(at: staging) } }
-
-  guard let medium = RecoveryVolumeImageFile(creatingAt: staging.path, byteCount: geometry.totalBytes)
-  else { throw TrainRecoveryMediaError.unwritable(output) }
-  var closed = false
-  defer { if !closed { try? medium.close() } }
-  guard formatRecoveryVolumeImage(medium, geometry: geometry) else {
-    throw TrainRecoveryMediaError.unwritable(output)
-  }
-
-  let volume: FatFileSystem<RecoveryVolumeImageFile>
-  do { volume = try FatFileSystem(medium) }
-  catch {
-    throw TrainRecoveryMediaError.invalidVolumeImage(
-      "freshly formatted volume does not mount: \(error)")
-  }
-
+/// Populate a freshly formatted volume with exactly the authenticated
+/// recovery namespace. Creation order is fixed, so allocation order is part
+/// of the artifact's reproducibility contract.
+func populateRecoveryVolume<M: MutableVolumeMedia>(
+  from publication: URL, trainSizes: [UInt64],
+  recoveryBootSet: (archive: [UInt8], signature: [UInt8]),
+  volume: FatFileSystem<M>
+) throws {
   let efi = try makeVolumeDirectory(
     "EFI", parent: volume.root, mediaPath: "EFI", volume: volume)
   let tarwin = try makeVolumeDirectory(
@@ -440,6 +424,51 @@ func stageRecoveryVolumeImage(
   try writeVolumeBytes(
     recoveryBootSet.signature, to: signatureFile, mediaPath: recoveryBootSetSignatureMediaPath,
     volume: volume)
+}
+
+/// Stage the authenticated layout into one formatted raw FAT volume image.
+/// The staging image has a random temporary name, while every byte inside it
+/// is deterministic; it is renamed only after the filesystem is synchronized.
+func stageRecoveryVolumeImage(
+  from publication: URL, output: String,
+  recoveryBootSet: (archive: [UInt8], signature: [UInt8])
+) throws {
+  let sizes = try recoveryVolumeObjectSizes(
+    publication: publication, recoveryBootSet: recoveryBootSet)
+  guard let geometry = recoveryVolumeImageGeometry(fileSizes: sizes.fileSizes) else {
+    throw TrainRecoveryMediaError.invalidVolumeImage("no FAT geometry carries the authenticated objects")
+  }
+
+  let finalImage = URL(fileURLWithPath: output, isDirectory: false)
+  guard !FileManager.default.fileExists(atPath: finalImage.path) else {
+    throw TrainRecoveryMediaError.outputConflict(output)
+  }
+  let parent = finalImage.deletingLastPathComponent()
+  do { try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true) }
+  catch { throw TrainRecoveryMediaError.unwritable(output) }
+  let staging = parent.appendingPathComponent(
+    finalImage.lastPathComponent + ".partial-" + UUID().uuidString, isDirectory: false)
+  var moved = false
+  defer { if !moved { try? FileManager.default.removeItem(at: staging) } }
+
+  guard let medium = RecoveryVolumeImageFile(creatingAt: staging.path, byteCount: geometry.totalBytes)
+  else { throw TrainRecoveryMediaError.unwritable(output) }
+  var closed = false
+  defer { if !closed { try? medium.close() } }
+  var writableMedium = medium
+  guard formatRecoveryVolumeImage(&writableMedium, geometry: geometry) else {
+    throw TrainRecoveryMediaError.unwritable(output)
+  }
+
+  let volume: FatFileSystem<RecoveryVolumeImageFile>
+  do { volume = try FatFileSystem(writableMedium) }
+  catch {
+    throw TrainRecoveryMediaError.invalidVolumeImage(
+      "freshly formatted volume does not mount: \(error)")
+  }
+  try populateRecoveryVolume(
+    from: publication, trainSizes: sizes.trainSizes,
+    recoveryBootSet: recoveryBootSet, volume: volume)
 
   do { try volume.sync() } catch { throw TrainRecoveryMediaError.unwritable(output) }
   try medium.close()
@@ -456,8 +485,8 @@ private func entryName(_ entry: FsEntry) -> String {
   entry.withNameBytes { String(decoding: $0, as: UTF8.self) }
 }
 
-private func volumeChildren(
-  _ volume: FatFileSystem<RecoveryVolumeImageFile>, parent: UInt64, path: String,
+func volumeChildren<M: MutableVolumeMedia>(
+  _ volume: FatFileSystem<M>, parent: UInt64, path: String,
   expected: [(name: String, directory: Bool)]
 ) throws -> [String: UInt64] {
   var children: [String: UInt64] = [:]
@@ -484,8 +513,8 @@ private func volumeChildren(
   return children
 }
 
-private func checkVolumeObject(
-  _ volume: FatFileSystem<RecoveryVolumeImageFile>, file: UInt64, mediaPath: String,
+func checkVolumeObject<M: MutableVolumeMedia>(
+  _ volume: FatFileSystem<M>, file: UInt64, mediaPath: String,
   expectedSize: UInt64, nextBytes: (UInt64, Int) throws -> [UInt8]
 ) throws {
   let attributes: FsEntry
@@ -509,8 +538,8 @@ private func checkVolumeObject(
   }
 }
 
-private func checkVolumeObject(
-  _ volume: FatFileSystem<RecoveryVolumeImageFile>, file: UInt64, mediaPath: String,
+func checkVolumeObject<M: MutableVolumeMedia>(
+  _ volume: FatFileSystem<M>, file: UInt64, mediaPath: String,
   source: URL, size: UInt64
 ) throws {
   guard let input = try? FileHandle(forReadingFrom: source)
@@ -525,21 +554,17 @@ private func checkVolumeObject(
   }
 }
 
-func checkBootableVolumeImage(
-  _ image: String, against publication: URL,
+func checkBootableVolumeImage<M: MutableVolumeMedia>(
+  medium: M, image: String, against publication: URL,
   recoveryArchive: [UInt8], recoverySignature: [UInt8]
 ) throws {
-  guard let medium = RecoveryVolumeImageFile(updatingAt: image) else {
-    throw TrainRecoveryMediaError.unreadable(image)
-  }
-  defer { try? medium.close() }
   // The read-only volume validates the whole allocation structure and tree
   // before serving one node. Checking it as well as opening the writable
   // implementation below keeps validation from depending on the same lazy
   // reader that produced the image.
   do { _ = try FatVolume(medium) }
   catch { throw TrainRecoveryMediaError.invalidVolumeImage("malformed FAT structure") }
-  let volume: FatFileSystem<RecoveryVolumeImageFile>
+  let volume: FatFileSystem<M>
   do { volume = try FatFileSystem(medium) }
   catch { throw TrainRecoveryMediaError.invalidVolumeImage("not a FAT recovery volume") }
   // Validation never writes, but mounting without the read-only request is
@@ -592,6 +617,19 @@ func checkBootableVolumeImage(
       volume, file: file, mediaPath: mediaPath,
       source: publication.appendingPathComponent(name), size: size)
   }
+}
+
+func checkBootableVolumeImage(
+  _ image: String, against publication: URL,
+  recoveryArchive: [UInt8], recoverySignature: [UInt8]
+) throws {
+  guard let medium = RecoveryVolumeImageFile(updatingAt: image) else {
+    throw TrainRecoveryMediaError.unreadable(image)
+  }
+  defer { try? medium.close() }
+  try checkBootableVolumeImage(
+    medium: medium, image: image, against: publication,
+    recoveryArchive: recoveryArchive, recoverySignature: recoverySignature)
 }
 
 /// Stage a complete bootable recovery medium as one raw FAT volume image.

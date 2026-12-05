@@ -102,7 +102,12 @@ pointer accounting and finish/reset reuse. `HostedZoneLoopbackTests` wires
 the same zoned device through the real scheduler, ring pair and service,
 proving zone actions arrive in their payload state, a full zone refuses a
 wire-shaped write, reset returns it to empty and the zone can then be
-written sequentially again. `HostedIommuLoopbackTests`
+written sequentially again. Its restart loopbacks drop the first epoch's
+completion after the media operation reached durable state, then prove the
+replayed sequential write is acknowledged at the same write pointer without
+advancing it twice and the replayed zone action carries the same action
+byte-exactly before the medium's idempotent control state accepts it.
+`HostedIommuLoopbackTests`
 puts the hosted IOMMU beneath that same scheduler/wire/service composition:
 write sources are device-read pages, read destinations are device-write
 pages, a read offered a read-only destination completes unsupported with the

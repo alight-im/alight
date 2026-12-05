@@ -45,6 +45,9 @@ public enum BootSetVerificationRejection: Error, Equatable, Sendable {
 /// over the archive's own bytes.
 public struct BootSetVerification: Equatable, Sendable {
   public var archiveBytes: Int
+  /// The BLAKE3-256 artifact identity of the complete archive: the same
+  /// digest the detached TSG1 transcript authenticates.
+  public var archiveBLAKE3Digest: [UInt8]
   /// The canonical release configuration: slot byte, signer-assigned flags,
   /// requested kernel options and anti-rollback version.
   public var slot: UInt8
@@ -178,6 +181,7 @@ public func verifyBootSetArtifact(
 
   return BootSetVerification(
     archiveBytes: archive.count,
+    archiveBLAKE3Digest: bootSetArchiveBLAKE3Digest(archive),
     slot: bootSet.configuration.slot,
     flags: bootSet.configuration.flags,
     kernelOptions: bootSet.configuration.kernelOptions,

@@ -25,15 +25,17 @@ A received send-once right is owned by `HostSendOnceRight`: a successful
 answer moves it into the reply, while a failed answer, cancellation or
 destruction releases it, exactly once even under concurrent attempts.
 `HostPortSet` owns one port set while its members remain owned by their
-callers. Sends use Mach's byte granularity exactly: a size the user ABI
-cannot represent fails locally rather than being padded, aligned or
-truncated. Receiving copies only the payload arrived with and reads audit
-trailers at Mach's rounded message boundary, including after payloads whose
-size is not a multiple of Mach's trailer word. Linux has no Mach ports, so
-the same interface fails closed there rather than imitating kernel rights
-with file descriptors.
+callers. Mach requires each message's total size to use its four-byte user
+wire granularity and does not carry a separate inline payload length. Sends
+whose size the user ABI cannot represent therefore fail locally rather than
+being padded or truncated; representable payloads are copied exactly.
+Receiving copies only the payload arrived with and reads audit trailers at
+Mach's rounded message boundary, including after payloads whose size is not
+a multiple of the larger audit-trailer alignment. Linux has no Mach ports,
+so the same interface fails closed there rather than imitating kernel
+rights with file descriptors.
 
-The complex-message path carries port descriptors beside byte-exact inline
+The complex-message path carries port descriptors beside inline
 payloads. Its sender-side forms are non-destructive: copy a send right
 (including a `HostMemory` memory-entry right), or make a send or send-once
 right from a borrowed receive right. Received rights are owned by

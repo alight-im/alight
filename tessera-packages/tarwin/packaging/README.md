@@ -239,6 +239,50 @@ recovery namespace and compares every object byte for byte. Foreign files,
 a dirty or malformed volume, a changed object and an existing output path all
 fail closed.
 
+## Partitioned physical recovery disk images
+
+`bootimage` is the bare whole-disk FAT volume tarboot's QEMU recovery media
+uses. Physical removable media are normally partitioned: firmware discovers
+the recovery volume as an EFI system partition through the disk's partition
+table. `bootdisk` produces that physical-media artifact without a host
+partitioning or formatting tool: one deterministic protective-MBR/GPT disk
+image containing exactly one EFI System Partition, with the authenticated
+recovery volume formatted inside it.
+
+```
+tarwin-package-pack bootdisk --package <archive> --output <disk-image> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack bootdiskcheck --package <archive> --image <disk-image> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+The disk uses 512-byte GPT logical sectors, a protective MBR, primary and
+backup GPTs and one partition beginning on a 1 MiB boundary. The partition is
+exactly the deterministic FAT volume's size and is the disk's only defined
+partition; bytes between the primary GPT and that partition are zero. Disk
+and partition identifiers are derived from the authenticated target system
+root rather than random or host state, so packing one release on any host
+produces the same image bytes while different system contents do not share a
+disk identity. As with the bare image, authentication completes before the
+staging file is created, the inner volume is synchronized before the GPTs
+are written, and the finished image moves into place only after the complete
+disk is synchronized.
+
+`bootdiskcheck` authenticates the inputs again, requires the exact disk size,
+protective MBR, primary and backup headers and entry arrays, rejects nonzero
+padding or foreign partition-table bytes, validates the inner FAT structure
+and compares every recovery object byte for byte. A valid but non-canonical
+partition table is therefore not the release artifact, and foreign boot code
+or an extra partition cannot hide in a passing image.
+
 ## Complete release layouts
 
 `release` turns one authenticated train package and one authenticated recovery
@@ -369,6 +413,8 @@ carried-media layout, `stageBootableRecoveryMedia` and
 `validateBootableRecoveryMedia` for authenticated bootable recovery media,
 `stageBootableRecoveryVolumeImage` and `validateBootableRecoveryVolumeImage`
 for the reproducible raw FAT recovery artifact,
+`stageBootableRecoveryDiskImage` and `validateBootableRecoveryDiskImage`
+for the GPT-partitioned physical recovery artifact,
 `stageTrainReleaseLayout` and `validateTrainReleaseLayout` for the complete
 self-contained release layout and its canonical inventory codec,
 plus `packTrainPublication`, `verifyTrainPackage` and

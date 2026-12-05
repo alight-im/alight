@@ -256,6 +256,7 @@ if bootSetMode {
     lines.append("archive-signature=external-policy-required")
   }
   lines.append("archive-bytes=\(verification.archiveBytes)")
+  lines.append("archive-blake3-256=\(hex(verification.archiveBLAKE3Digest))")
   lines.append("slot=\(verification.slot)")
   lines.append("security-version=\(verification.securityVersion)")
   lines.append("flags=0x\(String(verification.flags, radix: 16))")

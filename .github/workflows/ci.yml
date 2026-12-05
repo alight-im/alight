@@ -94,11 +94,15 @@ name: CI
 # - Detection checks out one parent beyond the tested commit and fetches the
 #   validation base only when that object is absent. A pull request's merge
 #   parent therefore usually avoids a second network round trip before
-#   dirty-package detection can start, while a batched or rewritten base uses
-#   the retried fetch and deliberate fallback. Each fetch attempt is bounded
-#   so a wedged connection falls through to the retry and the fallback instead
-#   of hanging until the job timeout turns an environmental outage into a red
-#   verdict on the run.
+#   dirty-package detection can start, while a batched base uses the retried
+#   fetch and deliberate fallback. A checkpoint is accepted only when GitHub's
+#   comparison API proves the tested head descends from it: a green run left
+#   behind on rewritten or force-pushed mirror history can otherwise diff
+#   backwards and call unrelated churn a validation range, so such a base is
+#   refused for the everything-dirty fallback instead. Each fetch attempt is
+#   bounded so a wedged connection falls through to the retry and the fallback
+#   instead of hanging until the job timeout turns an environmental outage into
+#   a red verdict on the run.
 # - Incremental verdicts cover only what their validation range dirtied, so
 #   environmental drift in undisturbed packages — a mutable `swift:` container
 #   image update, a runner image change, a retired upstream dependency host —
@@ -202,6 +206,7 @@ jobs:
           FULL_INPUT: ${{ inputs.full }}
           REPOSITORY: ${{ github.repository }}
           BRANCH_NAME: ${{ github.ref_name }}
+          AFTER: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           # Pull requests diff against their merge base. The weekly drift run
@@ -332,6 +337,11 @@ jobs:
                   "/commits/" + sha)
           }
 
+          func compareURL(repository: String, base: String, head: String) -> URL? {
+              URL(string: "https://api.github.com/repos/" + repository +
+                  "/compare/" + base + "..." + head)
+          }
+
           func isSHA(_ value: String) -> Bool {
               value.range(of: #"^[0-9a-f]{40}$"#,
                           options: [.regularExpression, .caseInsensitive]) != nil
@@ -372,12 +382,46 @@ jobs:
               return (batch, runs.count, malformed)
           }
 
+          // A checkpoint is a validation boundary only when the tested head
+          // descends from it. Mirror history is normally append-only, but a
+          // force-push or rewritten export can leave the newest green run on an
+          // abandoned line. Diffing that line backwards invents changes the
+          // range never made, so an unconfirmed or divergent checkpoint is not
+          // a base at all: the everything-dirty fallback is the only verdict
+          // that still covers the tested tree.
+          func reachesHead(
+              repository: String, base: String, head: String, token: String)
+              -> Bool {
+              guard let url = compareURL(
+                  repository: repository, base: base, head: head),
+                    let data = queryAPI(url: url, token: token),
+                    let object = try? JSONSerialization.jsonObject(with: data),
+                    let comparison = object as? [String: Any],
+                    let status = comparison["status"] as? String
+              else {
+                  FileHandle.standardError.write(Data(
+                      ("validation base " + base + " could not be compared " +
+                       "with tested head " + head + "\n").utf8))
+                  return false
+              }
+              if status == "ahead" || status == "identical" {
+                  return true
+              }
+              FileHandle.standardError.write(Data(
+                  ("validation base " + base + " is not an ancestor of " +
+                   "tested head " + head + " (comparison status " + status +
+                   ")\n").utf8))
+              return false
+          }
+
           let environment = ProcessInfo.processInfo.environment
+          let token = environment["GH_TOKEN"] ?? ""
           guard let repository = environment["REPOSITORY"], !repository.isEmpty,
-                let branch = environment["BRANCH_NAME"], !branch.isEmpty
+                let branch = environment["BRANCH_NAME"], !branch.isEmpty,
+                let head = environment["AFTER"], isSHA(head)
           else {
               FileHandle.standardError.write(Data(
-                  "validation-base query lacks repository or branch metadata\n".utf8))
+                  "validation-base query lacks repository, branch or head metadata\n".utf8))
               exit(0)
           }
           var bestSHA = ""
@@ -394,7 +438,7 @@ jobs:
                   continue
               }
               guard let data = queryAPI(
-                  url: url, token: environment["GH_TOKEN"] ?? "")
+                  url: url, token: token)
               else {
                   queryFailed = true
                   continue
@@ -419,7 +463,12 @@ jobs:
               }
           }
           if !bestSHA.isEmpty {
-              print("sha:" + bestSHA)
+              if reachesHead(
+                  repository: repository, base: bestSHA, head: head, token: token) {
+                  print("sha:" + bestSHA)
+              } else {
+                  print("unrelated")
+              }
               exit(0)
           }
           if queryFailed || !querySucceeded {
@@ -449,7 +498,7 @@ jobs:
                       break
                   }
                   guard let data = queryAPI(
-                      url: url, token: environment["GH_TOKEN"] ?? "")
+                      url: url, token: token)
                   else {
                       scanFailed = true
                       break
@@ -489,7 +538,7 @@ jobs:
               exit(0)
           }
           guard let url = commitURL(repository: repository, sha: oldestSHA),
-                let data = queryAPI(url: url, token: environment["GH_TOKEN"] ?? ""),
+                let data = queryAPI(url: url, token: token),
                 let object = try? JSONSerialization.jsonObject(with: data),
                 let commit = object as? [String: Any],
                 let parents = commit["parents"] as? [[String: Any]]
@@ -505,7 +554,12 @@ jobs:
               print("full")
               exit(0)
           }
-          print("retry:" + sha)
+          if reachesHead(
+              repository: repository, base: sha, head: head, token: token) {
+              print("retry:" + sha)
+          } else {
+              print("unrelated")
+          }
           SWIFT
             checkpoint=$(swift .ci-validation-base.swift)
             rm -f .ci-validation-base.swift
@@ -534,6 +588,10 @@ jobs:
               full)
                 echo "oldest validation batch starts at the repository root;" \
                   "detection treats every package as dirty" ;;
+              unrelated)
+                echo "validation base is divergent or could not be confirmed" \
+                  "as an ancestor of the tested head; detection treats every" \
+                  "package as dirty" >&2 ;;
               error)
                 echo "validation-base query failed after retries;" \
                   "detection treats every package as dirty" >&2 ;;

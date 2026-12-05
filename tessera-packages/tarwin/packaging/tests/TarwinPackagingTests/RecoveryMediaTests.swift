@@ -838,6 +838,217 @@ final class RecoveryMediaTests: XCTestCase {
     XCTAssertEqual(FileManager.default.contents(atPath: output.path), Data([1]))
   }
 
+  func testBootableDiskImageStagesAndValidatesEndToEnd() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+
+    let staged = try stageBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(staged.bootSet.kernelDigest, input.kernel)
+
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    let mbr = try XCTUnwrap(medium.read(at: 0, count: 512))
+    XCTAssertEqual(mbr[450], 0xee)
+    XCTAssertEqual(Array(mbr[510..<512]), [0x55, 0xaa])
+    let header = try XCTUnwrap(medium.read(at: 512, count: 92))
+    XCTAssertEqual(Array(header[0..<8]), Array("EFI PART".utf8))
+    let entries = try XCTUnwrap(medium.read(at: 1024, count: 128))
+    XCTAssertEqual(Array(entries[0..<16]), [
+      0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+      0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+    ])
+    try medium.close()
+
+    let report = try validateBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, image: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(report.train.systemRoot, fixture.targetRoot)
+    XCTAssertEqual(report.bootSet.kernelDigest, input.kernel)
+  }
+
+  func testBootableDiskImageBytesAreReproducible() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let first = temporaryMediaRoot().appendingPathComponent("first-disk.img")
+    let second = temporaryMediaRoot().appendingPathComponent("second-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: first.deletingLastPathComponent().deletingLastPathComponent())
+      try? FileManager.default.removeItem(
+        at: second.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    for output in [first, second] {
+      _ = try stageBootableRecoveryDiskImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, output: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    }
+
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: first.path),
+      FileManager.default.contents(atPath: second.path))
+  }
+
+  func testATamperedDiskGPTIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    XCTAssertTrue(medium.write(at: 512 + 8, bytes: [0xff]))
+    XCTAssertTrue(medium.flush())
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryDiskImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainRecoveryMediaError,
+        .invalidDiskImage("primary GPT header"))
+    }
+  }
+
+  func testForeignBytesBeforeTheDiskPartitionAreRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    XCTAssertTrue(medium.write(at: 34 * 512, bytes: [1]))
+    XCTAssertTrue(medium.flush())
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryDiskImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainRecoveryMediaError,
+        .invalidDiskImage("nonzero bytes before the recovery partition"))
+    }
+  }
+
+  func testATamperedDiskPartitionObjectIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let sizes = try recoveryVolumeObjectSizes(
+      publication: fixture.publication,
+      recoveryBootSet: (
+        archive: [UInt8](try Data(contentsOf: URL(fileURLWithPath: input.archive))),
+        signature: [UInt8](try Data(contentsOf: URL(fileURLWithPath: input.signature)))
+      ))
+    let geometry = try XCTUnwrap(recoveryVolumeImageGeometry(fileSizes: sizes.fileSizes))
+    let layout = try XCTUnwrap(RecoveryDiskImageLayout(volumeGeometry: geometry))
+    let medium = try XCTUnwrap(RecoveryVolumeImageFile(updatingAt: output.path))
+    let partition = RecoveryDiskPartitionMedia(
+      medium: medium, base: layout.partitionByteOffset, byteCount: layout.partitionBytes)
+    let volume = try FatFileSystem(partition)
+    let efi = try volume.lookup(parent: volume.root, name: Array("EFI".utf8))
+    let tarwin = try volume.lookup(parent: efi, name: Array("TARWIN".utf8))
+    let file = try volume.lookup(parent: tarwin, name: Array("BOOT-RECOVERY.TIR".utf8))
+    var byte = try volume.read(file, offset: 0, count: 1)
+    byte[0] ^= 0xff
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: byte), 1)
+    try volume.sync()
+    try medium.close()
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryDiskImage(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, image: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainRecoveryMediaError,
+        .objectMismatch("EFI/TARWIN/BOOT-RECOVERY.TIR"))
+    }
+  }
+
+  func testBootableDiskImageBenchmark() throws {
+    let fixture = try preparePackage(imageSectors: 1024)
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot().appendingPathComponent("recovery-disk.img")
+    defer {
+      try? FileManager.default.removeItem(
+        at: output.deletingLastPathComponent().deletingLastPathComponent())
+    }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+
+    let start = Date()
+    let staged = try stageBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    let validated = try validateBootableRecoveryDiskImage(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, image: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    let elapsed = Date().timeIntervalSince(start)
+    let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
+    let bytes = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+    let megabytes = Double(bytes) / (1024 * 1024)
+    print(
+      "recovery disk image benchmark: staged and validated \(megabytes) MB in \(elapsed)s "
+        + "(\(megabytes / elapsed) MB/s)")
+    XCTAssertEqual(staged.train.systemRoot, validated.train.systemRoot)
+  }
+
   func testRecoveryMediaStagingBenchmark() throws {
     let fixture = try preparePackage(imageSectors: 1024)
     defer { remove(fixture) }

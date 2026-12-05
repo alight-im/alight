@@ -159,7 +159,7 @@ extension HostMachReceivedPort {
 #if os(macOS)
 private let machNullPort: mach_port_t = 0
 
-/// A simple Mach message received through `HostMachTransport`.
+/// A Mach message received through `HostMachTransport`.
 ///
 /// The payload has been copied out of the receive buffer. A send-once reply
 /// right carried by the message is owned by `reply`; dropping the message
@@ -520,9 +520,13 @@ public enum HostMachTransport {
   }
 
   fileprivate static func validateSendPayload(_ bytes: Int) throws {
-    // Mach messages are byte granular. Only the trailer address is rounded;
-    // the inline payload itself is never padded or aligned by the wire ABI.
     try validatePayload(bytes)
+    // The kernel rejects a message whose total size is not a multiple of
+    // its four-byte user word. Mach does not carry a separate payload length,
+    // so inventing padding here would make the bytes part of the payload.
+    guard (headerBytes + bytes) & 3 == 0 else {
+      throw HostError("mach message alignment", code: EINVAL)
+    }
   }
 
   private static func validatedSendBodyBytes(payloadBytes: Int, descriptorCount: Int) throws -> Int {
@@ -719,7 +723,7 @@ public enum HostMachTransport {
 #elseif os(Linux)
 import Glibc
 
-/// Mach simple messages are unavailable where Mach is not the host kernel.
+/// Mach messages are unavailable where Mach is not the host kernel.
 public struct HostMachMessage: Sendable {
   public let id: Int32
   public let payload: [UInt8]

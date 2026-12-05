@@ -1024,6 +1024,89 @@ if have_swiftq; then
             --scratch-path "$out/host-driver-$driver_scratch"
     done
 
+    # Kernel package unit integration: every kernel primitive, platform and
+    # file-system package's own host suite exercises its production objects,
+    # IPC, memory, scheduling, time, synchronization, security, syscall,
+    # loader, device, GPU, block, network, probe, power, panic, trace and
+    # TRFS logic against host-constructed surfaces. The conformance suites
+    # below drive these packages through whole-kernel scenarios and the QEMU
+    # boots boot them; neither substitutes for each package's own unit
+    # evidence, exactly as with the drivers above. tarwin-power/thermal
+    # stands with them: its parity reference is the host-built LibTesseraNative
+    # decoder, not the NativeDriverKit graph of the exclusions above.
+    for kernel_package in \
+        kcore \
+        tarboot \
+        tarwin-arch-aarch64 \
+        tarwin-arch-rv64 \
+        tarwin-arch-x64 \
+        tarwin-block \
+        tarwin-block/qos \
+        tarwin-boot \
+        tarwin-device \
+        tarwin-device/device-memory \
+        tarwin-device/kernel \
+        tarwin-device/restart \
+        tarwin-device/restart-paths \
+        tarwin-gpu \
+        tarwin-gpu/gpu-donation \
+        tarwin-gpu/gpu-kernel \
+        tarwin-gpu/gpu-memory \
+        tarwin-gpu/memory \
+        tarwin-hv \
+        tarwin-ipc \
+        tarwin-ipc/kernel \
+        tarwin-ipc/ring-memory \
+        tarwin-ipc/services \
+        tarwin-loader \
+        tarwin-mm \
+        tarwin-mm/calls \
+        tarwin-mm/memory-kernel \
+        tarwin-mm/ports \
+        tarwin-net \
+        tarwin-object \
+        tarwin-object/revoke \
+        tarwin-panic \
+        tarwin-panic/faults \
+        tarwin-panic/record \
+        tarwin-power \
+        tarwin-power/kernel-log \
+        tarwin-power/log \
+        tarwin-power/power-kernel \
+        tarwin-power/power-ports \
+        tarwin-power/thermal \
+        tarwin-probe \
+        tarwin-probe/probe-kernel \
+        tarwin-sched \
+        tarwin-sched/ports \
+        tarwin-sched/sched-kernel \
+        tarwin-security \
+        tarwin-security/attest \
+        tarwin-security/ports \
+        tarwin-security/security-kernel \
+        tarwin-sync \
+        tarwin-sync/advanced \
+        tarwin-syscall \
+        tarwin-syscall/arch-copy \
+        tarwin-syscall/diagnostics \
+        tarwin-syscall/launch \
+        tarwin-syscall/providers \
+        tarwin-syscall/streams \
+        tarwin-syscall/work-intervals \
+        tarwin-time \
+        tarwin-time/deep \
+        tarwin-trace \
+        tarwin-trace/counters \
+        tarwin-trace/counters/session-kernel \
+        trfs \
+        trfs/journal \
+        trfs/kernel
+    do
+        kernel_scratch=$(echo "$kernel_package" | tr / -)
+        run_swiftq swift test --package-path "$root/$kernel_package" \
+            --scratch-path "$out/host-kernel-$kernel_scratch"
+    done
+
     # Kernel sub-package and user-mode VMM unit integration: the split
     # packages of the kernel primitives (IPC large messages, memory
     # reclamation and virtualization, IPv6 and TCP, probe compilation and
