@@ -353,6 +353,22 @@ public final class HostFolderVolume: @unchecked Sendable {
     }
   }
 
+  /// The capability errors of the atomic rename-mode system calls. macOS
+  /// uses ENOTSUP for a rename flag its backing filesystem cannot perform;
+  /// Linux can use EOPNOTSUPP as well as the flag interface's EINVAL, and an
+  /// absent syscall is ENOSYS. Because the request's mode, names and tree
+  /// shape are validated before the host call, these post-validation errno
+  /// values mean the backing filesystem lacks the atomic mode. They are
+  /// unsupported, never I/O damage. EEXIST remains the no-replace collision
+  /// answer; every other errno keeps the ordinary status mapping.
+  static func renameModeStatus(_ e: Int32) -> FsStatus? {
+    if e == ENOSYS || e == EINVAL || e == ENOTSUP || e == EOPNOTSUPP {
+      return .unsupported
+    }
+    if e == EEXIST { return .exists }
+    return nil
+  }
+
   /// Confined whole-file read for launcher image loading. Components are
   /// walked from the grant root exactly like serving a request: one at a
   /// time, O_NOFOLLOW, never leaving the granted directory. Bytes past
@@ -874,8 +890,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         #endif
       }
       guard rc == 0 else {
-        if errno == ENOSYS || errno == EINVAL { return (.unsupported, 0) }
-        if errno == EEXIST { return (.exists, 0) }
+        if let status = Self.renameModeStatus(errno) { return (status, 0) }
         return (Self.status(errno), 0)
       }
       invalidateListings(r.node, r.other)

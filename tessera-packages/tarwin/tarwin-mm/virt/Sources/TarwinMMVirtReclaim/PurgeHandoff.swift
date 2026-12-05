@@ -9,10 +9,15 @@ import TarwinMMVirt
 // translation of every one of those backing pages must be proven gone first.
 // The unjoined batch proves that through one whole-object revocation port;
 // this composition instead joins each backing page to the virt director's
-// `.purge` backing-transfer machine exactly as compression and swap write-out
-// are joined. Large fan-out on any page costs repeated bounded revocation
+// `.purge` backing-transfer machine exactly as compression and clean-file
+// eviction are joined. Large fan-out on any page costs bounded revocation
 // quanta rather than one unbounded sweep across the object, and a discarded
-// page can never escape the ownership edge that retires its storage.
+// page can never escape the ownership edge that retires its storage. Because
+// volatile purge is opportunistic pressure work, a quantum that cannot reach
+// the object-granular mutation cancels the transfers it prepared before
+// returning: revocations already completed remain real translation progress,
+// while live users are never stranded behind a discard the pressure thread
+// may not resume.
 //
 // Fixed-capacity discipline is the same as the rest of the coordination
 // surface: the caller pins one backing-identity scratch slot per page of the
@@ -112,6 +117,14 @@ public struct VirtPurgeRevocationReport {
   /// retire the storage. Anything else means the discard is forbidden for
   /// this page in this quantum.
   public var readyForMutation = false
+  /// An incomplete transfer was cancelled before the quantum returned. The
+  /// revocations themselves remain real progress, while admission is open
+  /// again for consumers still using the page.
+  public var incompleteTransferCancelled = false
+  /// Cancellation of an incomplete transfer refused. Correct serialized use
+  /// cannot produce this after the transfer was accepted; it is coordination
+  /// invariant evidence and never permission to discard.
+  public var cancellationRefused = false
 
   public init() {}
 }
@@ -137,10 +150,10 @@ public enum VirtPurgeTransferOutcome: Equatable, Sendable {
 /// Request or continue purge ownership transfer of one backing page and
 /// execute at most one bounded revocation batch against it. The function
 /// never loops to fan-out size: if 32 consumers are drained and more remain,
-/// `readyForMutation` is false and the caller must refuse the object's
-/// discard in this quantum. Its cursor survives in caller-owned fixed state,
-/// so the next serialized quantum resumes exactly after the nodes this one
-/// had not examined instead of rescanning sharing history.
+/// `readyForMutation` is false, the caller must refuse the object's discard
+/// in this quantum and the incomplete transfer is cancelled before return.
+/// Completed invalidations are real progress; a later fresh transfer scans
+/// only surviving consumers rather than rescinding revocation work.
 ///
 /// `invalidate` is the translation owner's CPU or device invalidation port.
 /// It runs inside the caller's memory-owner serialization and must not mutate
@@ -177,7 +190,47 @@ public func executeVirtPurgeRevocation(
   case .invalid, .conflict:
     break
   }
+  if report.transferAccepted && !report.readyForMutation {
+    if director.cancelBackingTransfer(source.identity, mutation: .purge) {
+      report.incompleteTransferCancelled = true
+      _ = director.closeUnpublishedBacking(source.identity)
+    } else {
+      report.cancellationRefused = true
+    }
+  }
   return report
+}
+
+/// Cancel every already prepared purge transfer in the first `pages` entries
+/// of a backing scratch snapshot. Object-granular discard is all or nothing:
+/// when a later page cannot become ready in this quantum, the pages that did
+/// become ready must reopen as well rather than keeping their users locked
+/// out behind a mutation that is not running.
+private func cancelPreparedVirtPurgeTransfers(
+  object: MemoryObjectHandle,
+  backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>,
+  pages: Int,
+  director: borrowing VirtFaultDirector
+) -> (cancelled: UInt64, refusals: UInt64) {
+  var cancelled: UInt64 = 0
+  var refusals: UInt64 = 0
+  for page in 0..<pages {
+    guard let backing = unsafe backingScratch[page],
+      virtPurgeStorageNeedsTransfer(backing.storage)
+    else { continue }
+    let identity = virtBackingIdentity(of: backing, object: object, page: page)
+    guard let snapshot = director.handoffs.snapshot(of: identity),
+      snapshot.mutation == .purge,
+      snapshot.state == .transferRequested || snapshot.state == .readyForMutation
+    else { continue }
+    if director.cancelBackingTransfer(identity, mutation: .purge) {
+      cancelled += 1
+      _ = director.closeUnpublishedBacking(identity)
+    } else {
+      refusals += 1
+    }
+  }
+  return (cancelled, refusals)
 }
 
 /// Finish the backing-transfer edge of one purged page. `discarded` is the
@@ -239,10 +292,17 @@ public struct VirtVolatilePurgeBatchReport: Equatable, Sendable {
   public var transferFinishRefusals: UInt64 = 0
   /// Selected objects whose consumer fan-out did not drain inside this
   /// quantum. The object is not charged a failure: its revocations are real
-  /// progress the next serialized quantum resumes. Immediate repetition of
-  /// the batch cannot pass over it, so a blocked object ends the batch
+  /// progress, while its incomplete transfers were cancelled before return
+  /// because volatile purge is opportunistic pressure work. Immediate
+  /// repetition cannot pass over it, so a blocked object ends the batch
   /// exactly as a refusal does.
   public var objectsBlocked: UInt64 = 0
+  /// Incomplete page transfers cancelled before the batch returned. This
+  /// includes cancellation of earlier pages of the same object whose
+  /// transfers had become ready: discard is object-granular, so either every
+  /// prepared page reaches the mutation in this quantum or none remains
+  /// closed to admission after it.
+  public var incompleteTransferCancellations: UInt64 = 0
   /// Selected objects whose page count exceeds the caller's backing-scratch
   /// capacity. Fixed coordination storage sized below the largest volatile
   /// object is a configuration failure, exactly like handoff-ledger
@@ -277,8 +337,10 @@ public struct VirtVolatilePurgeBatchReport: Equatable, Sendable {
 ///    requested or continued and at most one bounded revocation batch
 ///    executed. Hole backing needs none: no translation can name storage
 ///    that does not exist. Any page still draining means the object cannot
-///    be discarded in this quantum; the transfers and cursor remain valid
-///    and the batch stops truthfully;
+///    be discarded in this quantum; because purge is opportunistic pressure
+///    work, the transfers prepared for that object are cancelled before the
+///    batch stops, reopening admission while completed revocations remain
+///    real progress;
 /// 2. only when every backing page of the object is `readyForMutation` does
 ///    tarwin-mm's object-granular volatile discard run, with the compressed
 ///    pool and swap ledger present so volatile objects in every backing
@@ -332,26 +394,34 @@ public func executeVirtVolatilePurgeBatch(
 
     var allReady = true
     var refused = false
+    var preparedPages = 0
     for page in 0..<info.pages {
       let backing = space.backingIdentity(of: candidate, page: page)
       unsafe backingScratch[page] = backing
+      preparedPages = page + 1
       guard let backing, virtPurgeStorageNeedsTransfer(backing.storage) else { continue }
       let step = executeVirtPurgeRevocation(
         object: candidate, page: page, backing: backing, director: director,
         cursor: &revocationCursor, invalidate: invalidate)
-      if step.backingValid, !step.transferAccepted {
+      if step.incompleteTransferCancelled { report.incompleteTransferCancellations += 1 }
+      if step.cancellationRefused || (step.backingValid && !step.transferAccepted) {
         refused = true
         break
       }
       if !step.readyForMutation { allReady = false }
     }
-    if refused {
-      report.transferRefusals += 1
-      report.blocked = true
-      break
-    }
-    guard allReady else {
-      report.objectsBlocked += 1
+    if refused || !allReady {
+      // The current page's own incomplete transfer has already been
+      // cancelled by its revocation step. Cancel the earlier pages too:
+      // discard did not run, so no part of this object may keep admission
+      // closed after the opportunistic quantum returns.
+      let cancellation = unsafe cancelPreparedVirtPurgeTransfers(
+        object: candidate, backingScratch: backingScratch, pages: preparedPages,
+        director: director)
+      report.incompleteTransferCancellations += cancellation.cancelled
+      report.transferRefusals += cancellation.refusals
+      if refused { report.transferRefusals += 1 }
+      if !refused { report.objectsBlocked += 1 }
       report.blocked = true
       break
     }

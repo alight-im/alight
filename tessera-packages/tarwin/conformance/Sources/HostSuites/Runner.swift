@@ -109,6 +109,27 @@ func executableInHostPath(_ name: String, path: String) -> String? {
   executableInSearchPath(name, path: path)
 }
 
+/// Exact-case existence for a registered path. A case-insensitive volume
+/// answers `fileExists` for a path whose real casing differs, which hides
+/// wiring that is broken on the case-sensitive systems the same suites run
+/// on, so every component is compared against the parent directory's exact
+/// listing rather than resolved by the filesystem.
+func hostExactCaseFileExists(atPath path: String) -> Bool {
+  let fileManager = FileManager.default
+  guard fileManager.fileExists(atPath: path) else { return false }
+  let components = path.split(separator: "/").map(String.init)
+  guard !components.isEmpty else { return true }
+  var directory = path.hasPrefix("/") ? "/" : "."
+  for component in components.dropLast() {
+    guard let names = try? fileManager.contentsOfDirectory(atPath: directory),
+      names.contains(component)
+    else { return false }
+    directory = directory == "/" ? "/\(component)" : "\(directory)/\(component)"
+  }
+  guard let names = try? fileManager.contentsOfDirectory(atPath: directory) else { return false }
+  return names.contains(components[components.count - 1])
+}
+
 /// The machine-wide compile queue. `TARWIN_SWIFTQ` names the command or an
 /// executable path; without it the runner discovers `swiftq` on PATH. A host
 /// without the queue has missing harness evidence, never permission to run a
@@ -571,10 +592,10 @@ public func runHostSuites(_ args: [String]) -> Int32 {
         let manifest = URL(fileURLWithPath: package).appendingPathComponent("Package.swift").path
         if swift == nil { unavailable.append("missing-swift") }
         if swiftq == nil { unavailable.append("missing-swiftq") }
-        if !fileManager.fileExists(atPath: manifest) { unavailable.append("missing-package") }
+        if !hostExactCaseFileExists(atPath: manifest) { unavailable.append("missing-package") }
       case .script(let scriptPath):
         script = URL(fileURLWithPath: root).appendingPathComponent(scriptPath).path
-        if !fileManager.fileExists(atPath: script) {
+        if !hostExactCaseFileExists(atPath: script) {
           unavailable.append("missing-script")
         } else if executableInHostPath(hostScriptShell(script), path: path) == nil {
           unavailable.append("missing-shell")

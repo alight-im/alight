@@ -451,6 +451,30 @@ run_embedded_multiarch_probe() {
     run_script_embedded "$script" $embedded_archs
 }
 
+# Harness integrity preflight. Every literal script path the invocations
+# below name is part of the same commit as this harness: a probe, gate or
+# check renamed or removed in its own package without the harness following
+# is harness breakage, not a verdict of the kernel under test. Report every
+# missing reference up front so the gap reads as what it is — including on a
+# case-sensitive host, where a reference whose letter case no longer matches
+# the tree is missing even though a case-insensitive host still runs it. The
+# diagnostic is a warning rather than a failure: a host missing the probe's
+# emulator or toolchain never executes the script either way, and the probes
+# that do execute still fail their own invocation when the file is gone.
+harness_missing=
+for harness_reference in $(grep -o '\$root/[A-Za-z0-9_./+-]*\.sh' "$0" | sort -u); do
+    harness_path=${harness_reference#\$root/}
+    if [ ! -f "$root/$harness_path" ]; then
+        harness_missing="$harness_missing $harness_path"
+    fi
+done
+if [ -n "$harness_missing" ]; then
+    echo "platform-tests.sh: harness reference(s) missing from the tree (renamed or removed in their package):" >&2
+    for harness_path in $harness_missing; do
+        echo "  $harness_path" >&2
+    done
+fi
+
 run_embedded_script "$root/kcore/tests/check-kernel-profile.sh" aarch64-none-none-elf
 run_embedded_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh" aarch64-none-none-elf
 run_embedded_script "$root/tarwin-arch-x64/tests/check-kernel-profile.sh" x86_64-unknown-none-elf
@@ -702,14 +726,14 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/Firmware
 # The aarch64 and rv64 power-port probes boot the same firmware-idle machine
 # shape as the architecture probes beside them, but enter idle through the
 # production power ports the kernel composition uses.
-run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/Tests/Aarch64IdleProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/tests/Aarch64IdleProbe/run.sh" aarch64-none-none-elf
 # The aarch64 performance port is the memory-mapped analogue of the rv64
 # probe below: mapping admission, every access width, read-merge-write field
 # preservation, refusal before partial writes and maximum-before-desired
 # write order all execute through the production embedded port on QEMU's
 # virt machine, with ordinary RAM standing in for the channel registers the
 # machine does not implement.
-run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/Tests/Aarch64PerformanceProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-power/power-ports/tests/Aarch64PerformanceProbe/run.sh" aarch64-none-none-elf
 # The terminal power transitions are boot-chain integration evidence of the
 # same machine boundary: PSCI SYSTEM_RESET, and SYSTEM_RESET2 where the
 # firmware plane implements it, re-enter the real aarch64 entry object with
@@ -826,25 +850,25 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.s
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh" x86_64-unknown-none-elf
-run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/tests/HaltIdleProbe/run.sh" x86_64-unknown-none-elf
 # The MWAIT idle-port probe is the MONITOR/MWAIT half of the x64 idle ports
 # beside the HLT probe above: admission and refusal, a wake sent before the
 # wait and timer-ended waits through the production X64IdlePort boot on
 # QEMU's emulation, and on a host CPU with MONITOR under hardware
 # virtualization the held-pending interrupt delivery runs for real.
-run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/MwaitIdleProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/tests/MwaitIdleProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh" riscv64-none-none-eabi
-run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv64IdleProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/tests/Rv64IdleProbe/run.sh" riscv64-none-none-eabi
 # The rv64 performance port boots against machine-mode firmware implementing
 # SBI CPPC: register-width probing, maximum-before-desired writes, width and
 # firmware refusals, and the surviving target request all execute through the
 # production power-port code at the firmware boundary.
-run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/Tests/Rv64PerformanceProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/tests/Rv64PerformanceProbe/run.sh" riscv64-none-none-eabi
 # The rv64 system-reset probe is the terminal power counterpart of the
 # aarch64 PSCI probe above: SRST discovery and the production terminal ECALL
 # sequence end QEMU/OpenSBI after the pass marker, so the machine boundary

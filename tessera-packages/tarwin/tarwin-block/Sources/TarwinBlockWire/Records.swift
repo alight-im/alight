@@ -274,14 +274,15 @@ public struct BlockLimits: Equatable {
     else { return false }
     for index in 0..<snapshot.count { scratch[index] = UInt32(index) }
     sortDmaVectorOrder(snapshot, scratch, count: snapshot.count)
-    var havePrevious = false
-    var furthestEnd: UInt64 = 0
+    var previous: BlockDmaVector?
     for position in 0..<snapshot.count {
       let vector = snapshot[Int(scratch[position])]
-      if havePrevious && vector.address < furthestEnd { return false }
-      let end = vector.address + UInt64(vector.bytes)
-      if !havePrevious || end > furthestEnd { furthestEnd = end }
-      havePrevious = true
+      // Sorted addresses make the immediate predecessor the nearest possible
+      // overlapping range. Comparing the distance with its length needs no
+      // end address, which cannot represent the exclusive end of a range
+      // that validly reaches the last byte of the u64 IOVA space.
+      if let previous, vector.address - previous.address < UInt64(previous.bytes) { return false }
+      previous = vector
     }
     return true
   }

@@ -5,12 +5,15 @@ let package = Package(
   name: "TarwinRandom", platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinRandomCore", targets: ["TarwinRandomCore"]),
+    .library(name: "TarwinArchEntropy", targets: ["TarwinArchEntropy"]),
     .library(name: "TarwinKernelRandom", targets: ["TarwinKernelRandom"]),
     .library(name: "TarwinProcessKeys", targets: ["TarwinProcessKeys"]),
     .library(name: "TarwinRandomCalls", targets: ["TarwinRandomCalls"]),
   ], dependencies: [
     .package(path: "../../tarwin-loader"), .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-object"), .package(path: "../../tarwin-boot"),
+    .package(path: "../../tarwin-arch-aarch64"), .package(path: "../../tarwin-arch-x64"),
+    .package(path: "../../tarwin-arch-rv64"),
   ],
   targets: [
     .target(
@@ -20,6 +23,14 @@ let package = Package(
         .enableExperimentalFeature("RawLayout"),
         .unsafeFlags(["-enable-builtin-module"]),
       ]),
+    .target(
+      name: "TarwinArchEntropy",
+      dependencies: [
+        "TarwinRandomCore",
+        .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
+        .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
+        .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
+      ], swiftSettings: [.enableExperimentalFeature("Volatile")]),
     .target(
       name: "TarwinProcessKeys",
       dependencies: [
@@ -44,7 +55,10 @@ let package = Package(
     .testTarget(
       name: "TarwinRandomTests",
       dependencies: [
-        "TarwinRandomCore", "TarwinKernelRandom", "TarwinProcessKeys", "TarwinRandomCalls",
+        "TarwinRandomCore", "TarwinArchEntropy", "TarwinKernelRandom", "TarwinProcessKeys", "TarwinRandomCalls",
+        .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
+        .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
+        .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinLoader", package: "tarwin-loader"),

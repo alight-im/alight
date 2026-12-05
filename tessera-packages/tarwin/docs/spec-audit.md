@@ -1,4 +1,102 @@
 # Tarwin specification audit
+Round 155, first increment, at 17836: fold the Tarwin-affecting landed
+changes of 17816 to 17836. They are 17820 (the rv64 cache-block zero probe,
+which executes the production Zicboz span loop on a hart with the extension
+enabled so three complete blocks are zeroed exactly and nonzero guard blocks
+prove the loop neither rounds outside nor partially owns its span, and the
+rv64 system-reset probe, the terminal power counterpart of the aarch64 PSCI
+probe in which SRST discovery and the production terminal ECALL sequence end
+QEMU/OpenSBI after the pass marker so the machine boundary itself is the
+evidence, are both wired into the platform-tests gate; sections 6, 26 and
+34),
+17821 (the hosted user-mode ABI lane joins the conformance host-suite
+registry rather than the platform gate alone: the sibling LibTessera
+backend's native call transport, port-ring waiting, seeded random fast path
+and hosted image trap rewrite tests run as machine-checked host evidence
+bound to the system-calls, objects-ipc, loader-signing and train native-ABI
+inventories, and the block kernel-ports and kernel QoS suite filters join
+the same registry; these exercise the production client and launch-boundary
+code on the host and do not claim verified guest application execution;
+sections 9, 16, 20, 33 and 34),
+17824 (aarch64 publishes live user permission-overlay state to each CPU's
+exception entry: FEAT_S1POE makes POR_EL0 user-writable architectural state
+whether or not overlay-indexed translation is enabled, so after a bring-up
+publication every lower-level frame captures and restores the interrupted
+thread's register, publication writes neither POR_EL0 nor TCR2_EL2 because
+the running thread's register value and the translation mechanism are
+separate composition state, and refusal is exact when the machine-wide
+feature intersection lacks FEAT_S1POE, no per-CPU control block is installed
+or the CPU is inside a pre-gate exception frame; sections 6 and 13),
+17826 (ACPI GPIO line direction configuration commits the grant's direction
+in the same critical section as the controller operation, so a concurrent
+read never observes configured hardware while the endpoint still believes
+the line is unconfigured; sections 19 and 20),
+17827 (sleep entry is a machine comparator-disarm rendezvous over an
+irreversible clock publication, recorded as TS-187: the suspend composition
+requires the initiator in the captured target set, publishes exactly one
+suspended clock, disarms the initiating lane's comparator and only then
+accepts remote delivery, target service samples the exact owed ticket and
+disarms before acknowledging with a superseded ticket as explicit
+uncertainty rather than permission to rearm, and because a suspend
+publication cannot be republished as the same transition the generation is
+activated before the delivery loop with retry arranging exactly the
+incomplete captured targets; sections 12 and 26),
+17828 (ACPI processor inventory admission binds the complete checksum-covered
+root chain to immutable handoff memory ownership before the inventory
+artifact exists, recorded as BO-133: the RSDP, XSDT and MADT extents are
+returned as part of the one-pass location evidence rather than re-read from
+mutable table memory, the binder rewalks every descriptor with short bytes
+as substitution evidence and malformed bytes as mutation evidence, overlap
+with allocator-usable memory is terminal and named per table, and
+composition state changes only after both inventory and ownership validation
+succeed, so processor publication can never treat allocator-owned or
+unbacked ACPI bytes as immutable CPU evidence; sections 6 and 13),
+17829 (the rv64 QEMU boot machine can compose the platform RISC-V IOMMU:
+the device comes out of reset with DMA off and the EDK II build QEMU ships
+does not program one, so it is enabled only on explicit request through
+TARBOOT_RV64_IOMMU=1 with QEMU 11 or later required for a RIMT covering
+every requester ID, and older RIMTs that leave the top requester ID
+uncovered remain refused under BO-071; section 6),
+17830 (process-load memory ownership is proved before any object or mapping
+is made: staging or the page frame can otherwise rewrite the immutable file
+or protection plan that the load and its rollback still have to read, so an
+overlap or wrap of the immutable file, final protection plan, staging
+reservation or page frame is exact invalid evidence and nothing was made;
+sections 7 and 13),
+17835 (job realtime ceiling validation is tightened: resetting a stated cap
+to the inheritance form is a loosening and refused even when an ancestor
+currently masks the stored cap, and an explicit cap is validated against the
+current effective ceiling that already includes the job's own stored cap and
+every ancestor cap, completing the JT-010 inheritance semantics; sections 11
+and 12),
+17836 (work-interval frequency composition is proven end to end: an active
+work interval's completion history reaches the cluster frequency pass as an
+independent demand floor through the platform's demand hook under the
+scheduler lock, the hosted world composes the object owner's demand report
+and the SMP scheduling probe drives a real interval begin whose EWMA
+estimate places demand on the cluster before any work is charged, with the
+demand read back as probe evidence; sections 12 and 34).
+
+Sequences 17816, 17817, 17818, 17823, 17825, 17831, 17833 and 17834 are
+KiOS implementation work with no Tarwin implementation change in their
+landed paths. Sequence 17819 is public-mirror audit documentation and
+sequence 17822 is release/continuous-integration automation with no Tarwin
+implementation change. Sequence 17832 is the previous documentation audit
+fold itself with no implementation behavior change. Sequences after 17836
+remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+coverage evidence update and the implementation-decision copies are
+recorded in their own files.
+
+Decision-log integrity repaired in this increment: TS-187 is rendered from
+`tarwin-time/decisions.md` (whose leading table pipe is malformed in the
+package source) and BO-133 is rendered from `tarwin-boot/decisions.md` into
+the central ledger's table form. The pre-existing gap that BO-130, BO-131
+and BO-132 had landed in `tarwin-boot/decisions.md` before 17815 without
+central-ledger copies is repaired in the same fold. The central ledger's
+remaining duplicate identifiers AR-045, RC-014 and SY-001 still require
+implementer renumbering.
+
 Round 154, first increment, at 17815: fold the Tarwin-affecting landed
 changes of 17697 to 17815. They are 17697 (UEFI runtime-service admission is bound to memory ownership: the system
 table, runtime-services table and callable entry extents are re-walked against

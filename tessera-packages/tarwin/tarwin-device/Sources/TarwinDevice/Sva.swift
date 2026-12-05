@@ -9,6 +9,40 @@
 /// share it (DV-017).
 public let pasidArchitecturalSpace: UInt32 = 1 << 20
 
+/// The exact process-consent proof a driver presents when it asks the kernel
+/// to bind a client's page tables to a PASID. This is the kernel boundary's
+/// representation of the manager's consent record: the client process is the
+/// memory owner, while the lease is the exact device-group assignment whose
+/// driver may present the proof. The proof is a value, not authority by
+/// itself; `SvaDomain.bind` authenticates it against composition-owned live
+/// lease and consent surfaces before anything is programmed.
+public struct SvaConsentProof: Equatable, Sendable {
+  public let id: UInt64
+  /// The consenting client process whose page tables may be bound.
+  public let process: UInt64
+  /// The exact slot lease the consent names.
+  public let lease: GroupLease
+
+  public init?(id: UInt64, process: UInt64, lease: GroupLease) {
+    guard id != 0, process != 0, lease.node != 0, lease.group != 0,
+      lease.process != 0, lease.epoch != 0
+    else { return nil }
+    self.init(uncheckedID: id, process: process, lease: lease)
+  }
+
+  private init(uncheckedID id: UInt64, process: UInt64, lease: GroupLease) {
+    self.id = id
+    self.process = process
+    self.lease = lease
+  }
+
+  /// Storage filler for slots whose occupancy bit is clear. Every field is
+  /// nonzero so the value never violates the type invariant if inspected
+  /// after being accidentally substituted for a live record.
+  static let storageFiller = SvaConsentProof(
+    uncheckedID: 1, process: 1, lease: GroupLease(node: 1, group: 1, process: 1, epoch: 1))
+}
+
 public enum SvaStep: UInt8, Equatable {
   /// Device page requests for this PASID are stopped first: after this step
   /// no new faulting translation can be installed on the binding's behalf.
@@ -35,21 +69,35 @@ public enum SvaRetirePhase: Equatable {
 }
 
 /// One live or retiring PASID binding. `process` is the kernel identity of
-/// the owning process; the page-table pin is composition-owned and held from
-/// successful bind until `releasingPageTables` completes.
+/// the owning process; the exact consent that authorized the binding is
+/// retained so consent revocation can name the binding without scanning or
+/// trusting a driver-restated identifier. The page-table pin is
+/// composition-owned and held from successful bind until
+/// `releasingPageTables` completes.
 public struct SvaBinding: Equatable {
   public let pasid: UInt32
   public let process: UInt64
+  public let consent: SvaConsentProof
   public internal(set) var phase: SvaRetirePhase
 
-  public init(pasid: UInt32, process: UInt64) {
+  public init(pasid: UInt32, process: UInt64, consent: SvaConsentProof) {
     self.pasid = pasid
     self.process = process
+    self.consent = consent
     self.phase = .bound
   }
 }
 
 public enum SvaBindRejection: Equatable, Error {
+  /// The consent names a lease of another IOMMU group. This is decided
+  /// before either authentication surface is consulted.
+  case consentOutsideDomain
+  /// The exact lease inside the consent is not the live slot lease. A stale
+  /// driver cannot present even a genuine pre-restart consent.
+  case leaseNotLive
+  /// The manager-owned consent surface does not contain exactly this
+  /// identifier, client process and lease.
+  case consentInvalid
   /// The domain has no free binding slot or no free PASID.
   case capacity
   /// The process already holds a binding in this domain (DV-017).
@@ -84,6 +132,7 @@ public struct SvaDomain: ~Copyable {
   // slot `p - 1` is meaningful exactly when bit `p - 1` of `occupied` is set.
   private let slots: UnsafeMutablePointer<SvaBinding>
   private let byProcess: IndexTable
+  private let byConsent: IndexTable
   private var occupied = InlineArray<16, UInt64>(repeating: 0)
   public private(set) var count = 0
   private let ownedStorage: UnsafeMutableRawPointer?
@@ -91,7 +140,7 @@ public struct SvaDomain: ~Copyable {
   public static func storageBytes(capacity: Int) -> Int? {
     guard capacity > 0, capacity <= maximumCapacity else { return nil }
     return StorageCarver.bytes(SvaBinding.self, capacity)
-      + StorageCarver.bytes(Int32.self, StorageCarver.tableSlots(capacity))
+      + StorageCarver.bytes(Int32.self, StorageCarver.tableSlots(capacity)) * 2
   }
 
   /// `storage` is exclusively the domain's from here on: at least
@@ -111,8 +160,11 @@ public struct SvaDomain: ~Copyable {
     self.group = group
     self.capacity = capacity
     var carver = StorageCarver(base: base)
-    slots = carver.carve(SvaBinding.self, capacity, SvaBinding(pasid: 0, process: 0))
+    slots = carver.carve(
+      SvaBinding.self, capacity,
+      SvaBinding(pasid: 0, process: 0, consent: SvaConsentProof.storageFiller))
     byProcess = carver.table(capacity)
+    byConsent = carver.table(capacity)
     ownedStorage = owned
   }
 
@@ -154,28 +206,50 @@ public struct SvaDomain: ~Copyable {
     byProcess.find(mix(process)) { slots[Int($0)].process == process }.map { slots[Int($0)] }
   }
 
+  /// The binding made from one exact consent identifier, in one indexed
+  /// probe. Consent revocation uses this rather than walking PASIDs; a
+  /// consent identifier is never reused within a boot, so the identifier is
+  /// an exact binding key even after its process has another consent.
+  public func binding(forConsent consentID: UInt64) -> SvaBinding? {
+    guard consentID != 0 else { return nil }
+    return byConsent.find(mix(consentID)) { slots[Int($0)].consent.id == consentID }
+      .map { slots[Int($0)] }
+  }
+
   /// The binding with the lowest PASID, or nil when the domain is empty.
   public var firstBinding: SvaBinding? { firstOccupied().map { slots[$0] } }
 
-  /// Bind a process's page tables to a fresh PASID. `attach` programs the
-  /// IOMMU (substream on SMMUv3, scalable-mode context on VT-d) for exactly
-  /// this domain, PASID and page-table root; it is invoked only after the
-  /// kernel chose the PASID, never with driver-supplied geometry. The
-  /// page-table pin is taken by composition before this call and released
-  /// only through retirement.
+  /// Bind a consenting process's page tables to a fresh PASID. The driver
+  /// presents only the consent proof; this operation decides authority in
+  /// order before touching the IOMMU. The proof must belong to this domain's
+  /// group, `validateLease` must confirm that the exact lease is still the
+  /// live slot owner under the composition's registry lock, and
+  /// `validateConsent` must confirm exact equality with the manager-owned
+  /// consent record. `attach` programs the IOMMU (substream on SMMUv3,
+  /// scalable-mode context on VT-d) for exactly this domain, PASID and
+  /// page-table root; it is invoked only after the kernel chose the PASID,
+  /// never with driver-supplied geometry. The page-table pin is taken by
+  /// composition before this call and released only through retirement.
   @discardableResult
   public mutating func bind(
-    process: UInt64, attach: (UInt32) -> Bool
+    consent: SvaConsentProof,
+    validateLease: (GroupLease) -> Bool,
+    validateConsent: (SvaConsentProof) -> Bool,
+    attach: (UInt32) -> Bool
   ) -> Result<SvaBinding, SvaBindRejection> {
-    guard process != 0 else { return .failure(.attachFailed) }
-    guard binding(forProcess: process) == nil else { return .failure(.duplicateProcess) }
+    guard consent.lease.group == group else { return .failure(.consentOutsideDomain) }
+    guard validateLease(consent.lease) else { return .failure(.leaseNotLive) }
+    guard validateConsent(consent) else { return .failure(.consentInvalid) }
+    guard binding(forConsent: consent.id) == nil, binding(forProcess: consent.process) == nil
+    else { return .failure(.duplicateProcess) }
     guard let pasid = freePasid() else { return .failure(.capacity) }
     guard attach(pasid) else { return .failure(.attachFailed) }
-    let binding = SvaBinding(pasid: pasid, process: process)
+    let binding = SvaBinding(pasid: pasid, process: consent.process, consent: consent)
     let slot = Int(pasid) - 1
     slots[slot] = binding
     occupied[slot >> 6] |= 1 << UInt64(slot & 63)
-    byProcess.insert(mix(process), Int32(slot))
+    byProcess.insert(mix(consent.process), Int32(slot))
+    byConsent.insert(mix(consent.id), Int32(slot))
     count += 1
     return .success(binding)
   }
@@ -224,6 +298,7 @@ public struct SvaDomain: ~Copyable {
       }
     }
     byProcess.remove(mix(binding.process), Int32(slot)) { mix(slots[Int($0)].process) }
+    byConsent.remove(mix(binding.consent.id), Int32(slot)) { mix(slots[Int($0)].consent.id) }
     occupied[slot >> 6] &= ~(1 << UInt64(slot & 63))
     count -= 1
     return true
