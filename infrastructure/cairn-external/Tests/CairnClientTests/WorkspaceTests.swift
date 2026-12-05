@@ -208,6 +208,7 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   var corruptPackAnswers = false
   var mainDelayNanoseconds: UInt64 = 0
   var mainSequence: UInt64 = 1
+  var historicalItems: [UInt64: [SnapshotFile]] = [:]
   var changedItems: [JSONValue] = []
 
   init(files: [String: Data], executable: [String: Bool] = [:]) {
@@ -222,6 +223,10 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   }
 
   func get(_ path: String) async throws -> JSONValue {
+    let query = URLComponents(string: "http://fake\(path)")?.queryItems
+    let at = query?.first(where: { $0.name == "at" })?.value
+    let sequence = at.flatMap(UInt64.init) ?? mainSequence
+    let snapshot = historicalItems[sequence] ?? items
     if path.contains("/files") {
       // `path` may be empty (the whole repository) and is followed by
       // `limit`: read it as a query item, not by splitting text.
@@ -229,7 +234,7 @@ private actor StatusWorkspaceApi: WorkspaceApi {
         URLComponents(string: "http://fake\(path)")?.queryItems?
         .first(where: { $0.name == "path" })?.value ?? ""
       fileRequests.append(root)
-      let selected = items.filter { item in
+      let selected = snapshot.filter { item in
         root.isEmpty || item.path.hasPrefix(root + "/")
       }
       return .object([
@@ -256,7 +261,7 @@ private actor StatusWorkspaceApi: WorkspaceApi {
       treeRequests.append(folder)
       let prefix = folder.isEmpty ? "" : folder + "/"
       var entries: [String: JSONValue] = [:]
-      for item in items where item.path.hasPrefix(prefix) {
+      for item in snapshot where item.path.hasPrefix(prefix) {
         let rest = item.path.dropFirst(prefix.count)
         if let slash = rest.firstIndex(of: "/") {
           let name = String(rest[..<slash])
@@ -302,9 +307,9 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   }
   func delayMain(by nanoseconds: UInt64) { mainDelayNanoseconds = nanoseconds }
   func moveMain(to sequence: UInt64, files: [String: Data], changes: [JSONValue]) {
+    historicalItems[mainSequence] = items
     mainSequence = sequence
-    blobs = Dictionary(
-      files.map { (blobId(of: $0.value), $0.value) }, uniquingKeysWith: { first, _ in first })
+    for data in files.values { blobs[blobId(of: data)] = data }
     items = files.keys.sorted().map { path in
       let bytes = files[path] ?? Data()
       return SnapshotFile(

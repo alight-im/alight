@@ -78,15 +78,42 @@ public struct HostMachinePersistentMemory: Sendable {
   }
 }
 
-/// A virtio-net device whose link is a NAT in this process (§24.3,
-/// VM-048): the guest reaches what the host reaches, from the host's
-/// address, and nothing reaches the guest that it did not ask for.
+/// A virtio-net device and how its host link is attached (§24.3). A NAT
+/// in this process gives the guest what the host reaches from the host's
+/// address. A TAP interface is the administrator's bridge boundary: frames
+/// cross it as they are, with addressing, routing and firewall policy owned
+/// outside the VM.
 public struct HostMachineNetwork: Sendable {
+  public enum Attachment: Sendable {
+    case nat(TvmmNatConfiguration)
+    case tap(interface: String)
+  }
+
   /// The guest's station address: six bytes, not a group address.
   public var mac: [UInt8]
-  public var nat = TvmmNatConfiguration()
+  public var attachment: Attachment
 
-  public init(mac: [UInt8]) { self.mac = mac }
+  /// NAT configuration, for callers that compose the original attachment.
+  public var nat: TvmmNatConfiguration {
+    get {
+      guard case .nat(let configuration) = attachment else { return TvmmNatConfiguration() }
+      return configuration
+    }
+    set {
+      guard case .nat = attachment else { return }
+      attachment = .nat(newValue)
+    }
+  }
+
+  public init(mac: [UInt8]) {
+    self.mac = mac
+    attachment = .nat(TvmmNatConfiguration())
+  }
+
+  public init(mac: [UInt8], tap interface: String) {
+    self.mac = mac
+    attachment = .tap(interface: interface)
+  }
 
   /// A locally administered station address for the instance of this name.
   public static func mac(instance: String) -> [UInt8] {
@@ -672,22 +699,36 @@ enum HostMachine {
     // A queue pair for each processor the guest has, which is as many as
     // it can use at once (VM-049); the guest says how many it takes.
     let pairs = min(count, VirtioNet.pairLimit)
-    var link: NatLink?
+    var link: (any NetworkDeviceLink)?
     defer { link?.stop() }
     if let network = configuration.network {
+      var made: (any NetworkDeviceLink)?
+      var mtu = UInt64(network.nat.mtu)
+      var receivesOffloads = true
+      switch network.attachment {
+      case .nat(let configuration):
+        made = NatLink(
+          configuration: configuration, memory: ram, lane: lane,
+          deliver: deliver(slot: networkSlot))
+        mtu = UInt64(configuration.mtu)
+      case .tap(let interface):
+        let tap = TapLink(
+          interface: interface, memory: ram, lane: lane, deliver: deliver(slot: networkSlot))
+        if let tap, tap.start() { made = tap }
+        mtu = TapLink.mtu(interface: interface)
+        receivesOffloads = false
+      }
+      guard let made else { return .failure(.network) }
+      link = made
       guard
-        let made = NatLink(
-          configuration: network.nat, memory: ram, lane: lane,
-          deliver: deliver(slot: networkSlot)),
         let device = VirtioNet(
           queueSize: queueSize, vectors: UInt16(pairs * 2 + 2),
           profile: VirtioNetProfile(
-            mac: network.mac, mtu: UInt64(network.nat.mtu), pairs: pairs, checksum: true,
-            tso4: true, tso6: false, receiveChecksum: true, receiveTso4: true,
-            mergeable: true),
+            mac: network.mac, mtu: mtu, pairs: pairs, checksum: true,
+            tso4: true, tso6: false, receiveChecksum: receivesOffloads,
+            receiveTso4: receivesOffloads, mergeable: true),
           host: made)
       else { return .failure(.network) }
-      link = made
       made.device = device
       guard bridge.install(device.function, slot: networkSlot) else { return .failure(.host) }
     }

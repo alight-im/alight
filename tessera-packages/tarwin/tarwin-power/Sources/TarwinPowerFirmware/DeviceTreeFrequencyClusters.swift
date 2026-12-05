@@ -30,15 +30,15 @@ public struct DeviceTreeFrequencyClusterTables: Equatable, Sendable {
 /// `clusters` needs room for one cluster per CPU and `cpuClusters` for every
 /// CPU. `controlPoints` needs room for the points of the used tables that
 /// have complete levels; the whole operating-point count is the upper bound
-/// because those tables are copied once, never once per CPU. `tableClusters`
-/// and `tableControlStarts` are
-/// caller-pinned initialized scratch with one element per operating table;
-/// their contents are clobbered. Outputs are written only after every input
-/// has been validated: nil means a CPU names a table outside `tables`, a CPU's
-/// point range is not exactly its table's, a table's points are empty or
-/// outside `operatingPoints`, the frequencies are not strictly ascending from
-/// a nonzero frequency, or an output or scratch buffer is too small. On nil
-/// nothing is written to the outputs.
+/// for the disjoint tables `deviceTreeOperatingPoints` returns because those
+/// tables are copied once, never once per CPU. `tableClusters` and
+/// `tableControlStarts` are caller-pinned initialized scratch with one element
+/// per operating table; their contents are clobbered. Outputs are written only
+/// after every input has been validated. Nil means a CPU names a table outside
+/// `tables`, a CPU's point range is not exactly its table's, a table's points
+/// are empty or outside `operatingPoints`, the frequencies are not strictly
+/// ascending from a nonzero frequency, or an output or scratch buffer is too
+/// small. On nil nothing is written to the outputs.
 public func deviceTreeFrequencyClusters(
   tables: UnsafeBufferPointer<DeviceTreeOperatingTable>,
   cpus: UnsafeBufferPointer<DeviceTreeCPUOperatingPoints>,

@@ -212,6 +212,106 @@ public struct RevocationWireList {
   }
 }
 
+/// The exact byte count of the canonical member for these entry populations,
+/// or nil when a count is negative, too large for its 32-bit wire field or
+/// the total no longer fits in memory.
+public func revocationWireListByteCount(buildIdentifierCount: Int, serialCount: Int) -> Int? {
+  guard buildIdentifierCount >= 0, serialCount >= 0,
+    buildIdentifierCount <= Int(UInt32.max), serialCount <= Int(UInt32.max)
+  else { return nil }
+  let (buildBytes, buildOverflow) = buildIdentifierCount.multipliedReportingOverflow(
+    by: revocationWireBuildBytes)
+  let (serialBytes, serialOverflow) = serialCount.multipliedReportingOverflow(
+    by: revocationWireSerialBytes)
+  guard !buildOverflow, !serialOverflow else { return nil }
+  let (buildsEnd, endOverflow) = revocationWireHeaderBytes.addingReportingOverflow(buildBytes)
+  let (total, totalOverflow) = buildsEnd.addingReportingOverflow(serialBytes)
+  guard !endOverflow, !totalOverflow else { return nil }
+  return total
+}
+
+/// Write one canonical revocation member.
+///
+/// `buildIdentifiers` is the concatenation of the member's 32-byte build
+/// identifiers and `serialRecords` the concatenation of its 24-byte serial
+/// records, both already in the wire format's strictly increasing canonical
+/// order: the writer is the production boundary of the bytes the kernel will
+/// binary-search, so an input that is not already the canonical member's
+/// exact body is a refusal, never a silently reordered or repaired one. Each
+/// serial record is the wire shape itself: role byte, length byte, two zero
+/// reserved bytes, then the serial content bytes zero-padded to twenty.
+///
+/// Every input proof runs before the first output byte: exact input record
+/// multiples, entry shape and canonical order, the exact output length and
+/// disjointness of both inputs from the whole output. False writes nothing.
+/// Intervals that merely touch end to start remain valid.
+public func writeRevocationWireList(
+  train: TarwinTrainVersion,
+  buildIdentifiers: UnsafeRawBufferPointer,
+  serialRecords: UnsafeRawBufferPointer,
+  into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard buildIdentifiers.count % revocationWireBuildBytes == 0,
+    serialRecords.count % revocationWireSerialBytes == 0
+  else { return false }
+  let buildCount = buildIdentifiers.count / revocationWireBuildBytes
+  let serialCount = serialRecords.count / revocationWireSerialBytes
+  guard let needed = revocationWireListByteCount(
+    buildIdentifierCount: buildCount, serialCount: serialCount),
+    output.count == needed,
+    outputDisjoint(from: buildIdentifiers, into: output),
+    outputDisjoint(from: serialRecords, into: output)
+  else { return false }
+
+  // Whole-input proofs before the first byte written: canonical strict
+  // increase of both populations and exact serial record shape. These are
+  // the same facts the installation-time validator establishes, so bytes
+  // this writer produces always validate.
+  for index in 0..<buildCount where index != 0 {
+    let at = index * revocationWireBuildBytes
+    guard revocationWireCompareBuild(buildIdentifiers, at - revocationWireBuildBytes, at) < 0
+    else { return false }
+  }
+  for index in 0..<serialCount {
+    let at = index * revocationWireSerialBytes
+    let length = Int(serialRecords[at + 1])
+    guard revocationWireSigningRole(serialRecords[at]) != nil, (1...20).contains(length),
+      serialRecords[at + 2] == 0, serialRecords[at + 3] == 0
+    else { return false }
+    for padding in (at + 4 + length)..<(at + revocationWireSerialBytes)
+    where serialRecords[padding] != 0 {
+      return false
+    }
+    if index != 0 {
+      guard revocationWireCompareSerialEntries(
+        serialRecords, at - revocationWireSerialBytes, at) < 0
+      else { return false }
+    }
+  }
+
+  output[0] = revocationWireMagic0
+  output[1] = revocationWireMagic1
+  output[2] = revocationWireMagic2
+  output[3] = revocationWireMagic3
+  output[4] = train.year
+  output[5] = train.month
+  output[6] = train.week
+  output[7] = 0
+  for byte in 0..<4 {
+    output[8 + byte] = UInt8(truncatingIfNeeded: UInt32(buildCount) >> UInt32(byte * 8))
+    output[12 + byte] = UInt8(truncatingIfNeeded: UInt32(serialCount) >> UInt32(byte * 8))
+    output[16 + byte] = 0
+  }
+  for index in 0..<buildIdentifiers.count {
+    output[revocationWireHeaderBytes + index] = buildIdentifiers[index]
+  }
+  let serialsStart = revocationWireHeaderBytes + buildIdentifiers.count
+  for index in 0..<serialRecords.count {
+    output[serialsStart + index] = serialRecords[index]
+  }
+  return true
+}
+
 /// The train-update rule for canonical revocation members: same-or-later
 /// train and a monotone superset of both entry sets. Validation of both wire
 /// members happened before their views existed, so every missing current

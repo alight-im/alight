@@ -5,10 +5,12 @@ and the neighboring Tarwin packages present. It builds **the real sandboxed
 tarwin-task executable**, boots TarwindKernel over a fresh disposable data disk
 and a repository-generated read-only TRFS system fixture, checks its known
 metadata root and exact ordered stage/measurement witness, receives the child's
-Mach check-in, terminates and reaps it, requires a concurrent boot of the
-same data image to be refused while the first kernel holds it, writes one
-authenticated data file,
-shuts down, reboots the same data image and reads that file back. It then
+Mach check-in, terminates and reaps it. While the first kernel holds its
+data image, a concurrent boot of the same image must be refused with the
+media-lock error and a concurrent boot of an independent data image must
+succeed. Together those outcomes prove media exclusion, never a
+one-kernel-per-process limit. The preflight writes one authenticated data
+file, shuts down, reboots the same data image and reads that file back. It then
 damages both anchor slots of the committed data image and requires the next
 boot to refuse it without writing the volume: a damaged data disk fails
 closed, never silently reformatted over committed data. The script repeats

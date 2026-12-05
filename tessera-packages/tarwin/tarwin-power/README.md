@@ -322,15 +322,21 @@ The port, `PerformanceRequestPort`, is the architecture's:
 performance levels. From ACPI, `TarwinPowerACPI` gives the pieces:
 `acpiFrequencyControlPoints` (a `_PSS` table's control values),
 `acpiFrequencyCoordination` (`_PSD`), `acpiCollaborativeScale` and
-`acpiCollaborativeRequest` (`_CPC`). On a devicetree machine
+`acpiCollaborativeRequest` (`_CPC`). `acpiFrequencyClusters` forms the
+actuator's three tables from the decoded `_PSS`/`_PSD` machine: the CPUs of
+one `_PSD` domain share a cluster only while they share the same decoded
+state slice, `SW_ANY` becomes the one-write coordination, every other CPU
+forms an independent cluster even when it shares the copied control-point
+slice as data, and a CPU without a `_PSS` control interface is `noCluster`
+rather than gaining an invented control (PW-160). On a devicetree machine
 `deviceTreeFrequencyClusters` forms the actuator's three tables from the
 operating-point read: one cluster for the CPUs of an `opp-shared` table
 (the binding proves they switch together, not that one control write is
 enough, so every member conservatively writes), one cluster per CPU when
 the table is shared only as data, one copied control-point slice per used
 table, and `noCluster` for a CPU with no table or whose table cannot be
-requested because a point states no `opp-level` (PW-159). The formation validates
-before writing, copies no shared table twice and stays proportional to the
+requested because a point states no `opp-level` (PW-159). The formation
+validates before writing, copies no shared table twice and stays proportional to the
 CPUs, tables and points at 4,096 independent CPUs.
 
 Not admitted: `_PCT` control through an I/O port, and registers in a platform
@@ -343,7 +349,8 @@ channel.
 Tests: `FrequencyActuatorTests` and `PerformanceRegisterTests` (including the
 scheduler's frequency pass bringing a ceiling into real register memory, CPUs
 on their own threads converging on the last request, and request and pass
-cost on 16 and 4,096 CPUs), `AcpiFrequencyControlTests`, and in `power-ports`
+cost on 16 and 4,096 CPUs), `AcpiFrequencyControlTests` (including domain
+formation and its 64/4,096-CPU scaling), and in `power-ports`
 `X64PerformancePortTests` and `RvPerformancePortTests`. `sh
 power-ports/check-embedded.sh` compiles both ports for their targets and
 assembles the SBI calls. `sh

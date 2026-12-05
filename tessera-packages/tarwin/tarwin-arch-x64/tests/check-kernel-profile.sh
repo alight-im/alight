@@ -8,6 +8,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/compile-queue.sh"
 root=$(CDPATH= cd -- "$here/.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$(mktemp -d)
@@ -18,14 +19,14 @@ if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
   tool=$TARWIN_KERNEL_CHECK_TOOL
 else
   scratch=${TARWIN_KERNEL_CHECK_SCRATCH:-$out/build}
-  nice -n 10 swift build -j 2 --package-path "$kcore" --scratch-path "$scratch" \
+  x64_swiftq_compile swift build -j 2 --package-path "$kcore" --scratch-path "$scratch" \
     --product tarwin-kernel-check >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
-  tool=$(swift build --package-path "$kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
+  tool=$(x64_swiftq_compile swift build --package-path "$kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
 fi
 
 silgen() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  x64_swiftq_compile swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module -strict-memory-safety \
     -module-name "$module" -emit-silgen -Xllvm -sil-print-debuginfo "$@" \
@@ -55,7 +56,7 @@ for file in "$root"/Sources/TarwinArchX64/*.swift; do set -- "$@" --source "$fil
 # frame the processor pushes on an interrupt taken on the same stack.
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  x64_swiftq_compile swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone \
@@ -121,7 +122,7 @@ object TarwinArchX64 -I "$out/object" "$root"/Sources/TarwinArchX64/*.swift
 image_check() { # name, assembly on standard input
   name=$1
   cat >"$out/$name.S"
-  clang --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/$name.o"
+  x64_swiftq_compile clang --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/$name.o"
   sh "$here/check-image-general-registers.sh" "$out/$name.o" "$out/image.symbols" >"$out/$name.out" 2>&1
 }
 printf 'bracket_save\n' >"$out/image.symbols"
@@ -169,7 +170,7 @@ then echo "the image check kept an exemption for a routine that touches no such 
 legacy_check() { # name, assembly on standard input
   name=$1
   cat >"$out/$name.S"
-  clang --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/$name.o"
+  x64_swiftq_compile clang --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/$name.o"
   sh "$here/check-image-general-registers.sh" "$out/$name.o" "$out/image.symbols" "$out/image.modes" >"$out/$name.out" 2>&1
 }
 printf 'real_entry 16\n' >"$out/image.modes"

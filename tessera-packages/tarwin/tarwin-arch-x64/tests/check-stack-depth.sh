@@ -6,6 +6,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/compile-queue.sh"
 root=$(CDPATH= cd -- "$here/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
@@ -14,15 +15,15 @@ if [ -n "${TARWIN_STACK_DEPTH_TOOL:-}" ]; then
   tool=$TARWIN_STACK_DEPTH_TOOL
 else
   scratch=${TARWIN_STACK_DEPTH_SCRATCH:-$out/build}
-  nice -n 10 swift build -j 2 --package-path "$root" --scratch-path "$scratch" \
+  x64_swiftq_compile swift build -j 2 --package-path "$root" --scratch-path "$scratch" \
     --product tarwin-stack-depth-x64 >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
-  tool=$(swift build --package-path "$root" --scratch-path "$scratch" --show-bin-path)/tarwin-stack-depth-x64
+  tool=$(x64_swiftq_compile swift build --package-path "$root" --scratch-path "$scratch" --show-bin-path)/tarwin-stack-depth-x64
 fi
 
 fixture() { # name, clang defines...
   name=$1; shift
-  clang --target=x86_64-unknown-elf "$@" -c "$here/StackDepthFixture/Fixture.S" -o "$out/$name.o"
-  ld.lld -e _start -Ttext=0x200000 "$out/$name.o" -o "$out/$name.elf"
+  x64_swiftq_compile clang --target=x86_64-unknown-elf "$@" -c "$here/StackDepthFixture/Fixture.S" -o "$out/$name.o"
+  x64_swiftq_compile ld.lld -e _start -Ttext=0x200000 "$out/$name.o" -o "$out/$name.elf"
 }
 refused() { # elf, expected text, tool arguments...
   elf=$1; expected=$2; shift 2
@@ -76,9 +77,9 @@ refused "$out/exact.o.missing" 'cannot read'
 # The package's entry assembly, linked the way the context-switch probe links
 # it. Entry.S's own facts come from its annotation file; the probe supplies
 # its composition's: what its entry points reach.
-clang --target=x86_64-unknown-elf -ffreestanding -c "$here/ContextSwitchProbe/Probe.S" -o "$out/Boot.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-ld.lld -e _start -Ttext=0x200000 "$out/Boot.o" "$out/Entry.o" -o "$out/probe.elf"
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c "$here/ContextSwitchProbe/Probe.S" -o "$out/Boot.o"
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
+x64_swiftq_compile ld.lld -e _start -Ttext=0x200000 "$out/Boot.o" "$out/Entry.o" -o "$out/probe.elf"
 refused "$out/probe.elf" 'tarwin_x64_exception_common changes the stack pointer'
 cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/probe.annotations"
 cat "$here/ContextSwitchProbe/stack-depth.annotations" >>"$out/probe.annotations"
@@ -97,7 +98,7 @@ SECTIONS {
 }
 physical_start = _start - OFFSET;
 LAYOUT
-ld.lld -T "$out/high.ld" "$out/exact.o" -o "$out/high.elf"
+x64_swiftq_compile ld.lld -T "$out/high.ld" "$out/exact.o" -o "$out/high.elf"
 llvm-nm "$out/high.elf" | grep -E '^0000000000200000 T physical_start$' >/dev/null
 "$tool" "$out/high.elf" | grep -F 'stack depth 1112 of 24576 bytes, deepest from _start' >/dev/null
 
