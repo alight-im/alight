@@ -44,7 +44,8 @@ import Testing
     let malformed: [UInt8] = [0xED, 0xA0, 0x80]
     try malformed.withUnsafeBytes { bad in
       refused { try tessera.logWrite(.info, subsystem: bad, category: bad, message: bad) }
-      #expect(!tessera.traceEnabled(category: bad))
+      let malformedCategoryEnabled = tessera.traceEnabled(category: bad)
+      #expect(!malformedCategoryEnabled)
       refused { try tessera.traceBegin(category: bad, name: bad) }
       refused { try tessera.traceInstant(category: bad, name: bad) }
       refused { try tessera.traceCounter(category: bad, name: bad, value: 1) }

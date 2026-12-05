@@ -41,6 +41,7 @@ public struct MountedRead: ~Copyable {
   /// writable, exact staging share and keeps both buffers valid until released.
   /// A zero-byte operation has no share. Serialize handle resolution and
   /// reservation with name invalidation; a read epoch alone is not a close lock.
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   public static func begin<P: IoPorts & ~Copyable>(
     call: UInt64, name: UInt64, port: UInt64, key: UInt64, offset: UInt64, length: UInt32,
     stage: FsShare?,
@@ -109,6 +110,7 @@ public struct MountedRead: ~Copyable {
   }
   /// If the read never reached the server, a worker may retire its staging
   /// grant synchronously and return credit without consuming a forged reply.
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   @discardableResult public mutating func abandon<P: IoPorts & ~Copyable>(
     at now: UInt64, ports: inout P, drain: () -> Bool, release: () -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void
@@ -122,6 +124,7 @@ public struct MountedRead: ~Copyable {
   /// Commit only the retired prefix; a closed port or cancellation skips
   /// commit entirely. Under the port lock commit must be bounded, nonfaulting,
   /// all-or-nothing and nonreentrant. Release both VM pins on every outcome.
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   @discardableResult public mutating func finish<P: IoPorts & ~Copyable>(
     _ done: FsReceipt, at now: UInt64, ports: inout P,
     commit: (UInt64, UInt32) -> Bool, release: () -> Void,
@@ -136,6 +139,7 @@ public struct MountedRead: ~Copyable {
       release: release, retire: retire)
     return true
   }
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   private mutating func settle<P: IoPorts & ~Copyable>(
     status: FsStatus?, count: UInt32, now: UInt64, ports: inout P,
     commit: (UInt64, UInt32) -> Bool, release: () -> Void,

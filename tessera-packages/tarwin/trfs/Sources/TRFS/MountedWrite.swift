@@ -31,6 +31,7 @@ public struct MountedWrite: ~Copyable {
   /// Copy and validate user iovecs into staging before begin. The VM supplies
   /// an exact, readable share and keeps it valid until release. UInt64.max is
   /// forwarded unchanged as A.5's server-atomic append position.
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; input copies are bounded.
   public static func begin<P: IoPorts & ~Copyable>(
     call: UInt64, name: UInt64, port: UInt64, key: UInt64, offset: UInt64, length: UInt32,
     stage: FsShare?,
@@ -99,6 +100,7 @@ public struct MountedWrite: ~Copyable {
     credit?.matches(port: port, operation: operation) == true
   }
 
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; input copies are bounded.
   @discardableResult public mutating func abandon<P: IoPorts & ~Copyable>(
     at now: UInt64, ports: inout P, drain: () -> Bool, release: () -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void
@@ -111,6 +113,7 @@ public struct MountedWrite: ~Copyable {
   /// The receipt must already represent terminal share revocation. On success
   /// result0 is exactly the server's consumed byte count, including a legal
   /// short write; an error reply cannot expose partial staging as success.
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; input copies are bounded.
   @discardableResult public mutating func finish<P: IoPorts & ~Copyable>(
     _ done: FsReceipt, at now: UInt64, ports: inout P,
     release: () -> Void,
@@ -124,6 +127,7 @@ public struct MountedWrite: ~Copyable {
     return true
   }
 
+  // Invariant: file, port and staging storage stay pinned until terminal revocation; input copies are bounded.
   private mutating func settle<P: IoPorts & ~Copyable>(
     status: FsStatus?, count: UInt32, now: UInt64, ports: inout P,
     release: () -> Void,

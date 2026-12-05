@@ -51,6 +51,7 @@ public struct TrfsPagerState<Store: TrfsPageStore>: ~Copyable {
   fileprivate var oldest: UInt32 = 0, newest: UInt32 = 0
   fileprivate var freshLease = 0, freeLease: UInt32 = 0
   fileprivate var outstanding = 0
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   @unsafe public init(
     store: Store, pages: UnsafeMutableBufferPointer<CachedFilePage>,
     leases: UnsafeMutableBufferPointer<FileLeaseRecord>
@@ -72,10 +73,13 @@ private let watchedMember: UInt8 = 1, watchedLeader: UInt8 = 2
 @safe
 public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   private let state: UnsafeMutablePointer<TrfsPagerState<Store>>
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   @unsafe public init(state: UnsafeMutablePointer<TrfsPagerState<Store>>) { unsafe self.state = state }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private var pages: UnsafeMutableBufferPointer<CachedFilePage> { unsafe state.pointee.pages }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func bucket(_ object: UInt64, _ offset: UInt64) -> Int {
     var mixed = object &* 0x9e37_79b9_7f4a_7c15
     mixed ^= (offset >> 12) &* 0xc2b2_ae3d_27d4_eb4f
@@ -85,6 +89,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return unsafe Int(mixed % UInt64(pages.count))
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func find(_ object: UInt64, _ offset: UInt64) -> Int? {
     let pages = unsafe self.pages
     guard pages.count > 0 else { return nil }
@@ -97,6 +102,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return nil
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func link(_ index: Int) {
     let pages = unsafe self.pages
     let head = unsafe bucket(pages[index].object, pages[index].offset)
@@ -107,6 +113,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     unsafe pages[head].chain = UInt32(index + 1)
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func unlink(_ index: Int) {
     let pages = unsafe self.pages
     let next = unsafe pages[index].chainNext, previous = unsafe pages[index].chainPrev
@@ -120,6 +127,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     unsafe pages[index].chainPrev = 0
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func rest(_ index: Int) {
     let pages = unsafe self.pages
     let last = unsafe state.pointee.newest
@@ -132,6 +140,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     unsafe state.pointee.newest = UInt32(index + 1)
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func rouse(_ index: Int) {
     let pages = unsafe self.pages
     let next = unsafe pages[index].idleNext, previous = unsafe pages[index].idlePrev
@@ -146,6 +155,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     unsafe pages[index].idle = false
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func group(_ object: UInt64) -> Int {
     var mixed = object &* 0xd6e8_feb8_6659_fd93
     mixed ^= mixed >> 32
@@ -153,6 +163,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   }
 
   /// The object's leader among the pages that are dirty or being written.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func leader(of object: UInt64) -> Int? {
     let pages = unsafe self.pages
     guard pages.count > 0 else { return nil }
@@ -165,6 +176,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return nil
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func watch(_ index: Int) {
     let pages = unsafe self.pages
     let own = UInt32(index + 1)
@@ -188,6 +200,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     unsafe pages[index].watched = watchedLeader
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func unwatch(_ index: Int) {
     let pages = unsafe self.pages
     let own = UInt32(index + 1)
@@ -224,6 +237,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   }
 
   /// Put a cached page on the lists its state calls for.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func settle(_ index: Int) {
     let page = unsafe pages[index]
     let attention = page.writer || page.dirty
@@ -238,6 +252,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
 
   /// Give a cached page's frame and slot back. The bucket heads the slot
   /// holds for other pages stay.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func drop(_ index: Int) {
     let pages = unsafe self.pages
     if unsafe pages[index].watched != 0 { unwatch(index) }
@@ -247,6 +262,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     vacate(index)
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func vacate(_ index: Int) {
     let pages = unsafe self.pages
     unsafe pages[index].object = 0
@@ -263,6 +279,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
 
   /// A slot for a new page: one never used or given back, else the clean
   /// page that has gone unused longest.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func claim() -> Int? {
     let pages = unsafe self.pages
     if unsafe state.pointee.free == 0 {
@@ -279,6 +296,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return index
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func lease(_ token: UInt64) -> Int? {
     let leases = unsafe state.pointee.leases
     guard token != 0, leases.count > 0 else { return nil }
@@ -286,6 +304,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return unsafe leases[index].token == token ? index : nil
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   public mutating func pinFilePage(
     _ object: UInt64, offset: UInt64, validBytes: UInt64,
     pageSize: UInt64, write: Bool
@@ -357,6 +376,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   /// write fault without dropping the read lease before unmapping and TLB
   /// invalidation. Any other lease on the same cache page keeps the writer
   /// exclusion and fails the upgrade.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   public mutating func upgradeFilePage(_ token: UInt64) -> FilePageLease {
     let none = FilePageLease(token: 0, physical: 0)
     let pages = unsafe self.pages
@@ -372,6 +392,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return unsafe FilePageLease(token: token, physical: pages[index].frame)
   }
 
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   public mutating func unpinFilePage(_ token: UInt64, dirty: Bool) {
     let pages = unsafe self.pages
     let leases = unsafe state.pointee.leases
@@ -394,6 +415,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
 
   /// Write the object's dirty pages back. False when one has a writer or
   /// could not be stored; that page and the ones not reached stay dirty.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   public mutating func flush(object: UInt64) -> Bool {
     let pages = unsafe self.pages
     while let index = leader(of: object) {
@@ -411,6 +433,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   /// Give up the dirty pages of an object whose backing is gone for good (a
   /// file version nothing can write back any more), so they do not hold
   /// cache slots for ever. A page somebody still holds stays; false then.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   public mutating func abandon(object: UInt64) -> Bool {
     let pages = unsafe self.pages
     guard var index = leader(of: object) else { return true }
@@ -428,6 +451,7 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
 
   /// VM must unmap and synchronize CPU TLBs before dropping its final lease.
   /// A failed writeback or an outstanding lease keeps the slab alive.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   public mutating func shutdown() -> Bool {
     let pages = unsafe self.pages
     guard unsafe state.pointee.outstanding == 0 else { return false }

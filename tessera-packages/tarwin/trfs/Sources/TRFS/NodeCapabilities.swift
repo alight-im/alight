@@ -101,6 +101,7 @@ public struct TrfsProtectedObjects {
 
   /// Zero is never a valid object number. The referenced bytes must remain
   /// pinned and immutable until every namespace using this view is destroyed.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   @unsafe public init?(pinned objects: UnsafeBufferPointer<UInt64>) {
     var objectIterator = unsafe objects.makeIterator()
     while let object = unsafe objectIterator.next() {
@@ -109,6 +110,7 @@ public struct TrfsProtectedObjects {
     unsafe self.objects = objects
   }
 
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func contains(_ object: UInt64) -> Bool {
     if object == 1 { return true }
     var protectedIterator = unsafe objects.makeIterator()
@@ -136,6 +138,7 @@ public struct TrfsNamespace {
 
   /// The caller keeps `objectsToProtect` pinned and immutable for this
   /// namespace's lifetime. Object 1 is protected even when not listed.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public init?(volume: UInt64, mount: UInt64, protectedObjects: UnsafeBufferPointer<UInt64>) {
     guard volume != 0, mount != 0,
       let protected = unsafe TrfsProtectedObjects(pinned: protectedObjects)
@@ -174,6 +177,7 @@ public struct TrfsNamespace {
   private func mutationError<M: TrfsMedia>(_ volumeIO: borrowing TrfsVolume<M>) -> TrfsNamespaceError {
     volumeIO.lastFailure == .spaceExhausted ? .noSpace : .operationFailed
   }
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   func componentBytes(_ name: UnsafeRawBufferPointer) -> Bool {
     guard unsafe !name.isEmpty, name.count <= 255 else { return false }
     if name.count <= 2 {
@@ -190,12 +194,14 @@ public struct TrfsNamespace {
     }
     return true
   }
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   private func component(_ name: [UInt8]) -> Bool {
     name.withUnsafeBytes { unsafe componentBytes($0) }
   }
   /// Validate the public relative-path grammar without materializing its
   /// components. The resolver consumes the original byte string; namespace
   /// admission needs only the component count and first-component length.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   func pathFactsBytes(_ bytes: UnsafeRawBufferPointer) -> (components: Int, firstLength: Int)? {
     if unsafe bytes.isEmpty { return (0, 0) }
     guard bytes.count <= 4096 else { return nil }
@@ -219,6 +225,7 @@ public struct TrfsNamespace {
     }
     return (components, firstLength)
   }
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   private func pathFacts(_ bytes: [UInt8]) -> (components: Int, firstLength: Int)? {
     bytes.withUnsafeBytes { unsafe pathFactsBytes($0) }
   }
@@ -249,6 +256,7 @@ public struct TrfsNamespace {
   /// resolved; interior links remain untraversable.
   /// Kernel spelling of lookup: the path is borrowed caller memory rather
   /// than an allocating array. The memory only needs to live for this call.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func lookupBytes<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, base: TrfsNodeCapability,
     path bytes: UnsafeRawBufferPointer,
@@ -289,6 +297,7 @@ public struct TrfsNamespace {
 
 #if !hasFeature(Embedded)
   /// Hosted compatibility wrapper. Kernel composition calls `lookupBytes`.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func lookup<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, base: TrfsNodeCapability, path bytes: [UInt8],
     storage: TrfsWalkStorage, rights requested: UInt64, followLinks: Bool = true
@@ -305,6 +314,7 @@ public struct TrfsNamespace {
   /// borrowed name bytes valid only for that invocation; returning false
   /// stops the walk early and is a successful bounded enumeration, not an
   /// error. The callback must not mutate or reenter the volume.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func forEachEntry<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability,
     body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer) -> Bool
@@ -324,6 +334,7 @@ public struct TrfsNamespace {
   /// `forEachEntry` from a cursor: 0 starts the directory, and `body`
   /// receives with every entry the cursor that resumes after it (0 when no
   /// entry can follow). True when the walk reached the directory's end.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func forEachEntry<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability, from cursor: UInt64,
     body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer, UInt64) -> Bool
@@ -364,6 +375,7 @@ public struct TrfsNamespace {
   /// Create a file or directory and return its Node capped by the creating
   /// directory's rights. OpenExisting applies only to an existing file and
   /// requires that the returned rights include Read.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func create<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability,
     nameBytes name: UnsafeRawBufferPointer,
@@ -391,6 +403,7 @@ public struct TrfsNamespace {
     return .success(capability(object: object, rights: rights))
   }
 
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func create<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
     kind: TrfsNodeKind, rights requested: UInt64, exclusive: Bool = false,
@@ -406,6 +419,7 @@ public struct TrfsNamespace {
   /// Create one relative symbolic link and return its Node capped by the
   /// creating directory's rights. Creation acts on the link itself; the target
   /// is not resolved, need not exist, and receives no authority from this operation.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func createSymlink<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability,
     nameBytes name: UnsafeRawBufferPointer, targetBytes target: UnsafeRawBufferPointer,
@@ -429,6 +443,7 @@ public struct TrfsNamespace {
     return .success(capability(object: object, rights: rights))
   }
 
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func createSymlink<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
     target: [UInt8], rights requested: UInt64
@@ -447,6 +462,7 @@ public struct TrfsNamespace {
   /// Kernel spelling of readLink: copy the exact target into caller-owned
   /// output and return its byte count. The output is never partially exposed
   /// as a successful result.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func readLinkBytes<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability,
     into output: UnsafeMutableBufferPointer<UInt8>
@@ -465,6 +481,7 @@ public struct TrfsNamespace {
   }
 
 #if !hasFeature(Embedded)
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func readLink<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability
   ) -> Result<[UInt8], TrfsNamespaceError> {
@@ -486,6 +503,7 @@ public struct TrfsNamespace {
   /// scope is meaningful only for a directory and additionally requires the
   /// Traverse right that authorizes the subtree. The caller supplies the fixed
   /// event storage it pins inside the resulting kernel object.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func watch<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability, mask: UInt32,
     storage: UnsafeMutableBufferPointer<UInt8>
@@ -514,6 +532,7 @@ public struct TrfsNamespace {
     return .success(watch)
   }
 
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func delete<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability,
     nameBytes name: UnsafeRawBufferPointer, recursive: Bool = false
@@ -539,6 +558,7 @@ public struct TrfsNamespace {
   /// Rename a file or link inside one mounted volume. Replace and exchange
   /// require Delete on the destination capability as well as Create, because
   /// they displace existing destination authority.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func rename<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability,
     fromNameBytes fromName: UnsafeRawBufferPointer, toDirectory: TrfsNodeCapability,
@@ -604,6 +624,7 @@ public struct TrfsNamespace {
       ? nil : mutationError(volumeIO)
   }
 
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func delete<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
     recursive: Bool = false
@@ -612,6 +633,7 @@ public struct TrfsNamespace {
       unsafe delete(in: &volumeIO, directory: directory, nameBytes: $0, recursive: recursive)
     }
   }
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func rename<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability, fromName: [UInt8],
     toDirectory: TrfsNodeCapability, toName: [UInt8], mode: TrfsRenameMode
@@ -669,6 +691,7 @@ public struct TrfsNamespace {
       volume: volume, mount: mount, object: node.object, rights: rights, mode: mode))
   }
 
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func readFile<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
     into bytes: UnsafeMutableRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer
@@ -686,6 +709,7 @@ public struct TrfsNamespace {
   /// Scatter/gather positional read. The concatenated buffers are one read
   /// range: EOF stops the whole operation once, while media or integrity
   /// damage remains an error rather than a fabricated EOF.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func readFile<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
     buffers: UnsafeBufferPointer<UnsafeMutableRawBufferPointer>,
@@ -701,6 +725,7 @@ public struct TrfsNamespace {
     return .success(count)
   }
 
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func writeFile<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
     bytes: UnsafeRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer,
@@ -725,6 +750,7 @@ public struct TrfsNamespace {
   /// Scatter/gather positional write. The buffers concatenate into one range
   /// for append-position selection and the composing system's hard file-size
   /// check, so a range already known to cross that limit publishes no prefix.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func writeFile<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
     buffers: UnsafeBufferPointer<UnsafeRawBufferPointer>,
@@ -757,6 +783,7 @@ public struct TrfsNamespace {
   /// requires Write because it mutates allocation or data even when EOF does
   /// not move. The namespace boundary rejects ranges beyond the composing
   /// maximum file size before any page can be published.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func allocateFile<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
     length: UInt64, options: UInt32, limit: UInt64,

@@ -29,6 +29,7 @@ public struct TrfsAes256XtsCipher: XtsCipher {
   /// Expand the two AES-256 keys of one XTS key pair. `tweakKey` is the key
   /// used only for encrypted sector tweaks and `dataKey` only for data. The
   /// buffers are exactly 32 bytes each, kernel-private, and distinct.
+  // Invariant: keys are pinned 32-byte inputs; fixed loops stay inside pinned schedule storage.
   public init?(
     keyObject: UInt64,
     tweakKey: UnsafeRawBufferPointer,
@@ -221,6 +222,7 @@ public struct TrfsAes256XtsCipher: XtsCipher {
   /// AES key expansion for the 60 words of an AES-256 schedule, stored as
   /// bytes in round-major then column-major order (round * 16 + column * 4 +
   /// row), matching the packed word rows above.
+  // Invariant: keys are pinned 32-byte inputs; fixed loops stay inside pinned schedule storage.
   private static func expand(
     key: UnsafeRawBufferPointer, into schedule: inout InlineArray<240, UInt8>,
     substitution: borrowing InlineArray<256, UInt8>

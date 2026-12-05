@@ -41,6 +41,7 @@ public struct FsRingSession: ~Copyable {
   public var volume: UInt64 { channel.volume }
   public var epoch: UInt64 { channel.epoch }
   public var lastPublished: UInt64 { channel.last }
+  // Invariant: ring and slot storage is pinned and live; record indexes and share lengths are validated.
   public init?(
     volume: UInt64, epoch: UInt64, slots: UnsafeMutableBufferPointer<FsPendingSlot>,
     requests: consuming RingEndpoint,

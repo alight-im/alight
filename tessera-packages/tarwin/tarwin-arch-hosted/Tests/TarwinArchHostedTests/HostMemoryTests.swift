@@ -10,6 +10,17 @@ final class HostMemoryTests: XCTestCase {
     return UInt64(value)
   }
 
+  func testAnonymousMemoryRoundsAPartialPageUp() throws {
+    let memory = try HostMemory.anonymous(bytes: page - 1)
+    XCTAssertEqual(memory.bytes, page)
+  }
+
+  func testAnonymousMemoryPaddingIsZeroedAndMapped() throws {
+    let memory = try HostMemory.anonymous(bytes: page + 1)
+    let padding = try memory.map(offset: page, access: [.read])
+    XCTAssertEqual(padding.buffer[0], 0)
+  }
+
   func testAnonymousMemoryIsSharedBetweenMappings() throws {
     let memory = try HostMemory.anonymous(bytes: page * 2)
     let writable = try memory.map()

@@ -9,6 +9,7 @@ import TarwinIPC
 public struct FsStage {
   public let id: UInt64, backing: UInt64, offset: UInt64
   public let bytes: UnsafeMutableRawBufferPointer
+  // Invariant: walk and stage storage is pinned and exclusive; copied names stay within checked limits.
   @unsafe public init?(id: UInt64, backing: UInt64, offset: UInt64, bytes: UnsafeMutableRawBufferPointer) {
     guard id != 0, backing != 0, unsafe bytes.baseAddress != nil, bytes.count > 0,
       bytes.count <= Int(UInt32.max), UInt64(bytes.count - 1) <= UInt64.max - offset
@@ -92,6 +93,7 @@ public struct MountedLookup {
 
   /// `root` is the node the `Node` handle names; the caller has checked the
   /// handle's rights. `relative` is read during this call only.
+  // Invariant: walk and stage storage is pinned and exclusive; copied names stay within checked limits.
   public init?(
     volume: UInt64, epoch: UInt64, root: UInt64, relative: UnsafeRawBufferPointer,
     followLinks: Bool, storage: TrfsWalkStorage, input: FsStage, output: FsStage
@@ -116,6 +118,7 @@ public struct MountedLookup {
   /// the request is published; when it refuses, nothing is sent. A caller
   /// that granted and did not get `.ring(.transferred)` withdraws both
   /// stages.
+  // Invariant: walk and stage storage is pinned and exclusive; copied names stay within checked limits.
   public mutating func publish(
     to session: inout FsRingSession, grant: (FsShare) -> Bool = { _ in true },
     events: (FsEvent) -> Void = { _ in }
@@ -148,7 +151,9 @@ public struct MountedLookup {
     case .idle: return .rejected
     case .lookup:
       guard case .lookup(let parent) = walk.next() else { return .rejected }
+      // Invariant: walk and stage storage is pinned and exclusive; copied names stay within checked limits.
       let name = unsafe walk.name
+      // Invariant: walk and stage storage is pinned and exclusive; copied names stay within checked limits.
       for index in 0..<name.count { unsafe input.bytes[index] = name[index] }
       op = .lookup
       node = parent
@@ -189,6 +194,7 @@ public struct MountedLookup {
   /// The receipt of the request last published, which the session issues
   /// only after the server's access to the stages was revoked. Returns false
   /// for a receipt that is not this operation's.
+  // Invariant: walk and stage storage is pinned and exclusive; copied names stay within checked limits.
   public mutating func accept(_ done: FsReceipt) -> Bool {
     guard result == nil, request != 0, done.volume == volume, done.epoch == epoch,
       done.request == request

@@ -40,6 +40,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
   /// key reference transferable or exportable.
   public let binding: TrfsVolumeCryptoBinding
   public var blocks: UInt64 { io.blocks }
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   @unsafe public init?(
     io: IO, cipher: UnsafeMutablePointer<C>, privatePage: SectorPin, ciphertext: SectorPin,
     binding: TrfsVolumeCryptoBinding
@@ -57,6 +58,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     self.stage = ciphertext
     self.binding = binding
   }
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   private func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard bytes.count == 4096, let address = bytes.baseAddress else { return false }
     let a = UInt(bitPattern: address)
@@ -66,6 +68,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     }
     return true
   }
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   private func operate(_ block: UInt64, read: Bool, durable: Bool = false) -> Bool {
     guard block < blocks,
       var t = XtsSector(
@@ -86,6 +89,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
       transferred: transferred, cipher: &cipher.pointee, drain: { true }, erase: { unsafe io.erase($0) })
       == .completed
   }
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   public func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
     guard unsafe valid(.init(dst)) else { return false }
     defer { unsafe io.erase(cache.bytes) }
@@ -93,6 +97,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     unsafe dst.copyMemory(from: .init(cache.bytes))
     return true
   }
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   public func write(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     guard unsafe valid(bytes) else { return false }
     defer { unsafe io.erase(cache.bytes) }
@@ -100,6 +105,7 @@ public struct TrfsEncryptedMedia<IO: TrfsRetiredBlockIO, C: XtsCipher>: TrfsMedi
     return operate(block, read: false)
   }
   public func flush() -> Bool { io.flush() }
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     guard unsafe valid(bytes) else { return false }
     defer { unsafe io.erase(cache.bytes) }
@@ -129,6 +135,7 @@ public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
   public let binding: TrfsVolumeCryptoBinding
   public var blocks: UInt64 { io.blocks }
 
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   @unsafe public init?(
     io: IO, plaintext pin: SectorPin, binding: TrfsVolumeCryptoBinding,
     programWrappedKey: (TrfsVolumeCryptoBinding) -> Bool
@@ -140,6 +147,7 @@ public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
     self.binding = binding
   }
 
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   private func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard bytes.count == 4096, let a = bytes.baseAddress, let b = unsafe pin.bytes.baseAddress
     else { return false }
@@ -147,6 +155,7 @@ public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
     return (x > y ? x - y : y - x) >= 4096
   }
 
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   public func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
     guard block < blocks, unsafe valid(.init(dst)) else { return false }
     unsafe io.erase(pin.bytes)
@@ -157,6 +166,7 @@ public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
     return true
   }
 
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   public func write(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     guard block < blocks, unsafe valid(bytes) else { return false }
     unsafe pin.bytes.copyMemory(from: bytes)
@@ -166,6 +176,7 @@ public struct TrfsInlineEncryptedMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
 
   public func flush() -> Bool { io.flush() }
 
+  // Invariant: the cipher object and disjoint pinned 4 KiB buffers stay live until DMA retirement.
   public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     guard block < blocks, unsafe valid(bytes) else { return false }
     unsafe pin.bytes.copyMemory(from: bytes)

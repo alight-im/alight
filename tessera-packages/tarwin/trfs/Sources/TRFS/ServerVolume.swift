@@ -96,8 +96,10 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public static var inputBytes: Int { 2 * FsEntry.maximumNameBytes + 1 }
   public static var outputBytes: Int { MountedLookup.outputBytes }
   /// The most file bytes one request moves.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public var transferBytes: Int { unsafe min(min(input.bytes.count, output.bytes.count), 1 << 20) }
 
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public init?(
     session: consuming FsRingSession, root: UInt64, link: Link, input: FsStage, output: FsStage,
     walk: TrfsWalkStorage, watch watchStage: FsStage? = nil
@@ -126,6 +128,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     self.watchStage = watchStage
   }
 
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private static func overlaps(_ a: FsStage, _ b: FsStage) -> Bool {
     guard a.backing == b.backing else { return false }
     if a.offset <= b.offset { return unsafe b.offset - a.offset < UInt64(a.bytes.count) }
@@ -155,6 +158,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// Publish the one outstanding `watch` request. Servers with nothing
   /// outside the kernel's mediation to report answer `unsupported` once and
   /// are never asked again.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private mutating func serveWatchArming() -> Bool {
     guard !lost, !watchEnded, watchRequest == 0, let stage = watchStage,
       unsafe stage.bytes.count <= Int(UInt32.max)
@@ -190,6 +194,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// completion — ends the service without faulting the volume: the server
   /// has nothing outside the kernel's mediation to report. A re-arming that
   /// the ring cannot take now is tried again by the next operation.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private mutating func serveWatchCompletion(_ receipt: FsReceipt) -> Bool {
     guard let stage = watchStage, receipt.status != nil else { return false }
     guard receipt.status == .ok, receipt.count != 0 else {
@@ -255,6 +260,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
 
   /// One request and its reply. `sent` bytes of the input stage and room
   /// for `room` bytes in the output stage are the request's shares.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private mutating func call(
     _ op: FsOp, node: UInt64, other: UInt64 = 0, offset: UInt64 = 0, sent: Int = 0, room: Int = 0
   ) -> Result<Int, ServerVolumeError> {
@@ -307,12 +313,14 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return .success(Int(done.count))
   }
 
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private func word(_ at: Int = 0) -> UInt64 {
     var value: UInt64 = 0
     for index in 0..<8 { unsafe value |= UInt64(output.bytes[at + index]) << (UInt64(index) * 8) }
     return value
   }
 
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private func stage(_ name: UnsafeRawBufferPointer, at: Int = 0) -> Bool {
     guard name.count >= 1, name.count <= FsEntry.maximumNameBytes else { return false }
     for index in 0..<name.count {
@@ -327,6 +335,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// opaque byte string to the namespace layer; zero is excluded because it
   /// is the set operation's name/value separator and the list operation's
   /// terminator.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private func stageXattrName(_ name: UnsafeRawBufferPointer, at: Int = 0) -> Bool {
     guard name.count >= 1, unsafe at <= input.bytes.count, unsafe name.count <= input.bytes.count - at
     else { return false }
@@ -351,6 +360,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// Resolve `relative` under the node `start` by the rule of section 20.4.
   /// The caller has checked the rights of the `Node` handle that names
   /// `start`. `relative` is read during this call only.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func lookup(
     from start: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool
   ) -> MountedLookupResult {
@@ -394,6 +404,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     }
   }
 
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   private func entry(_ count: Int) -> FsEntry? {
     guard count >= 24, unsafe count <= output.bytes.count else { return nil }
     return unsafe FsEntry(
@@ -433,9 +444,11 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   }
 
   /// Make a file or a directory named `name` in `parent`; answers its node.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func create(in parent: UInt64, name: UnsafeRawBufferPointer, directory: Bool)
     -> Result<UInt64, ServerVolumeError>
   {
+    // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
     guard unsafe stage(name) else { return .failure(.invalid) }
     switch call(.create, node: parent, offset: directory ? 2 : 1, sent: name.count, room: 8) {
     case .failure(let error): return .failure(error)
@@ -445,6 +458,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     }
   }
 
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func remove(from parent: UInt64, name: UnsafeRawBufferPointer)
     -> ServerVolumeError?
   {
@@ -457,6 +471,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// `mode` of Appendix A.5 (decision ST-083): the server enforces the mode
   /// atomically and answers unsupported for one its backing file system
   /// cannot perform.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func rename(
     from parent: UInt64, name: UnsafeRawBufferPointer, to destination: UInt64,
     newName: UnsafeRawBufferPointer, mode: TrfsRenameMode = .replace
@@ -479,6 +494,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// Give the regular file `node` the additional name `name` in
   /// `destination` (decision ST-082). The server answers unsupported when
   /// its format has no hard links.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func link(
     _ node: UInt64, into destination: UInt64, name: UnsafeRawBufferPointer
   ) -> ServerVolumeError? {
@@ -495,6 +511,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
 
   /// Read from `offset` of the file `node` into `bytes`; short only at the
   /// end of the file. A failure delivers nothing of the failing request.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func read(
     _ node: UInt64, at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
@@ -516,6 +533,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// Write `bytes` at `offset` of the file `node`, `UInt64.max` for the
   /// server's append position; answers the bytes the server took. An
   /// append is one request, so that it lands in one piece.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func write(_ node: UInt64, at offset: UInt64, from bytes: UnsafeRawBufferPointer)
     -> Result<Int, ServerVolumeError>
   {
@@ -526,9 +544,11 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       guard offset == .max || want == 0 || UInt64(done + want - 1) <= UInt64.max - offset else {
         return .failure(.invalid)
       }
+      // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
       for index in 0..<want { unsafe input.bytes[index] = bytes[done + index] }
       let sent = call(.write, node: node, offset: at, sent: want)
       // The stage held the caller's bytes: nothing of them stays behind.
+      // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
       for index in 0..<want { unsafe input.bytes[index] = 0 }
       switch sent {
       case .failure(let error): return done == 0 ? .failure(error) : .success(done)
@@ -553,6 +573,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// byte of output-share room even when the attribute's value is empty;
   /// the answer is the produced byte count. Too small a buffer is the
   /// server's `noSpace`, never a prefix.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func getXattr(
     of node: UInt64, name: UnsafeRawBufferPointer, into value: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
@@ -571,6 +592,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// opaque bytes `value`. The wire input is the name, one zero separator
   /// and the exact value; the staging bytes are scrubbed when the request
   /// ends because attribute values are not the server's to retain.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func setXattr(
     on node: UInt64, name: UnsafeRawBufferPointer, value: UnsafeRawBufferPointer
   ) -> ServerVolumeError? {
@@ -587,6 +609,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   }
 
   /// Remove the extended attribute `name` of `node`.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func removeXattr(
     from node: UInt64, name: UnsafeRawBufferPointer
   ) -> ServerVolumeError? {
@@ -601,6 +624,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// the exact order the server returned. An empty list produces zero
   /// bytes. The wire stream is validated before any of it reaches the
   /// caller: every name is nonempty and terminated.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func listXattrs(
     of node: UInt64, into names: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
@@ -629,6 +653,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// length and the options of LibTessera's `AllocateOptions`. A server
   /// whose backing file system cannot perform the option answers
   /// unsupported.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func allocate(
     _ node: UInt64, at offset: UInt64, length: UInt64, options: UInt32
   ) -> ServerVolumeError? {
@@ -661,6 +686,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return nil
   }
 
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func statistics() -> Result<FsVolumeStatistics, ServerVolumeError> {
     switch call(.statFileSystem, node: root, room: 64) {
     case .failure(let error): return .failure(error)
