@@ -8,8 +8,10 @@
 # module's aarch64 object is also disassembled: no instruction may name a
 # floating-point or vector register, and no target's object may carry
 # unwind tables. TarwinIPCRoundTrip is user code and not kernel profiled;
-# the kernel-composition module TarwinIPCKernel has the gate of
-# `kernel/check-embedded.sh` and this one's source invariants.
+# the kernel-composition module TarwinIPCKernel is held to the same profile
+# by `kernel/check-embedded.sh`, which runs tarwin-kernel-check over its
+# strict-memory-safety SIL beside the embedded compilation of the modules it
+# joins.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

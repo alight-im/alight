@@ -182,7 +182,7 @@ private func reassembled6(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]
 
 @Test func transmitLargeTcp6WithExtensionHeadersBecomesWholePlainFrames() throws {
   let data = payload(5000)
-  let large = stream6(payload: data, segment: 1440)
+  let large = stream6(payload: data, segment: 1400)
   let packet = NetTxPacket(
     frame: large.frame, checksumStart: large.checksumStart,
     checksumOffset: large.checksumOffset, gsoType: 4, headerLength: large.headerLength,
@@ -196,7 +196,7 @@ private func reassembled6(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]
   // headers count in it, while the TCP pseudo-header length still counts
   // the TCP header and that segment's payload alone.
   #expect(frames.allSatisfy { half($0, 18) == $0.count - 54 })
-  #expect(frames.dropLast().allSatisfy { $0.count == 82 + 1440 })
+  #expect(frames.dropLast().allSatisfy { $0.count == 82 + 1400 })
 
   // The virtio ECN bit modifies the offload's meaning, not the family.
   var ecn = packet
@@ -296,7 +296,7 @@ private func reassembled(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]?
   try driver.start(features: NetDriver.everything | checksumBit | largeBit)
   let buffers = driver.postBuffers(8, bytes: 1600)
   let data = payload(5000)
-  driver.host.incomingPackets = [stream6(payload: data, segment: 1440)]
+  driver.host.incomingPackets = [stream6(payload: data, segment: 1400)]
   driver.device.linkReady()
 
   let packets = driver.received(from: 0, buffers: buffers, merged: false)

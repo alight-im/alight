@@ -404,6 +404,33 @@ final class LifecycleIndexTests: XCTestCase {
     }
   }
 
+  func testRetiredMemoryTeardownIsVisibleUntilCompletion() {
+    withRegistry(capacity: 2) { registry in
+      let slot = 1
+      registry.records[slot].state = LifecycleProcessRecord.live
+      registry.records[slot].koid = 91
+      registry.records[slot].generation = 4
+      registry.records[slot].process = 1
+      registry.records[slot].hasMap = true
+      registry.records[slot].map = 0x9100_0000
+      registry.records[slot].memoryReleaseQueued = true
+      registry.records[slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+      registry.memorySlotNodes[slot].map = 42
+      XCTAssertTrue(registry.index.insert(slot))
+      XCTAssertTrue(registry.memorySlotIndex.insert(slot))
+      let token = LifecycleProcessToken(slot: slot, generation: 4)
+
+      XCTAssertFalse(registry.hasMemoryTeardowns())
+      XCTAssertTrue(registry.retire(token))
+      XCTAssertTrue(registry.hasMemoryTeardowns())
+      XCTAssertTrue(registry.records[slot].memoryTeardownPending)
+
+      XCTAssertTrue(registry.addressSpaceReleased(slot: 42))
+      XCTAssertFalse(registry.hasMemoryTeardowns())
+      XCTAssertFalse(registry.records[slot].memoryTeardownPending)
+    }
+  }
+
   func testUnqueuedMemoryTeardownKeepsRetiredGenerationOwned() {
     withRegistry(capacity: 4) { registry in
       let slot = 2
@@ -603,11 +630,13 @@ final class LifecycleIndexTests: XCTestCase {
       XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.live)
       XCTAssertEqual(registry.records[slot].generation, 3)
       XCTAssertFalse(registry.memoryTeardownComplete(of: token))
+      XCTAssertFalse(registry.hasMemoryTeardowns())
 
       XCTAssertTrue(registry.retire(token))
       XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.retired)
       XCTAssertEqual(registry.records[slot].generation, 3)
       XCTAssertTrue(registry.memoryTeardownComplete(of: token))
+      XCTAssertFalse(registry.hasMemoryTeardowns())
 
       withProjection(capacity: 1) { projection in
         let drain = registry.drainTerminations(maximum: 1, consumer: &projection)

@@ -10,13 +10,17 @@ public struct LifecycleWorkerReport: Sendable, Equatable {
   public var terminations = LifecycleTerminationDrain()
   public var footprintViolations = LifecycleFootprintViolationDrain()
   public var memoryReleaseRetries = LifecycleMemoryReleaseDrain()
+  /// Retired process generations whose address-space teardown has not
+  /// completed. This is lifecycle work even when the release entered the
+  /// memory manager successfully and therefore occupies no retry chain.
+  public var memoryTeardownsRemaining = false
   public var memorySettlePasses = 0
 
   public init() {}
 
   public var hasRemainingWork: Bool {
     standing.remaining || terminations.remaining || footprintViolations.remaining
-      || memoryReleaseRetries.remaining
+      || memoryReleaseRetries.remaining || memoryTeardownsRemaining
   }
 }
 
@@ -90,6 +94,7 @@ where Machine.MemoryLock == Lock {
     report.terminations.remaining = unsafe registry.pointee.hasTerminations()
     report.footprintViolations.remaining = unsafe registry.pointee.hasFootprintViolations()
     report.memoryReleaseRetries.remaining = unsafe registry.pointee.hasMemoryReleaseRetries()
+    report.memoryTeardownsRemaining = unsafe registry.pointee.hasMemoryTeardowns()
     return report
   }
 
@@ -137,7 +142,8 @@ where Machine.MemoryLock == Lock {
       rounds += 1
       unsafe accumulate(round, into: &total)
       if !(round.standing.remaining || round.terminations.remaining
-        || round.footprintViolations.remaining || round.memoryReleaseRetries.remaining)
+        || round.footprintViolations.remaining || round.memoryReleaseRetries.remaining
+        || round.memoryTeardownsRemaining)
       {
         return total
       }
@@ -146,6 +152,7 @@ where Machine.MemoryLock == Lock {
     total.terminations.remaining = unsafe registry.pointee.hasTerminations()
     total.footprintViolations.remaining = unsafe registry.pointee.hasFootprintViolations()
     total.memoryReleaseRetries.remaining = unsafe registry.pointee.hasMemoryReleaseRetries()
+    total.memoryTeardownsRemaining = unsafe registry.pointee.hasMemoryTeardowns()
     return total
   }
 

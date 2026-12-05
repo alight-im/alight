@@ -2,6 +2,7 @@ import AppKit
 import Dispatch
 import XCTest
 import HostedDeviceWire
+import HIDInput
 @testable import MacHIDCapture
 import MacHIDDriver
 import TarwinArchHosted
@@ -116,7 +117,8 @@ final class HIDTests: XCTestCase {
     translator.setFocused(false, timestampNs: 124)
     XCTAssertEqual(ring.pop()?.bytes[2], 0)
     XCTAssertEqual(ring.pop()?.deviceId, 2); XCTAssertEqual(ring.pop()?.deviceId, 3)
-    XCTAssertEqual(ring.pop()?.deviceId, 3); XCTAssertEqual(ring.pop()?.deviceId, 6)
+    XCTAssertEqual(ring.pop()?.deviceId, 3); XCTAssertEqual(ring.pop()?.deviceId, 7)
+    XCTAssertEqual(ring.pop()?.deviceId, 6)
     var leds: UInt8 = 0
     host.onReceive = { bytes in leds = FrameView(bytes)!.payload[0] }
     driver.setLEDs(2); XCTAssertEqual(leds, 2)
@@ -135,7 +137,7 @@ final class HIDTests: XCTestCase {
       host.send(frame: UnsafeRawBufferPointer(out))
     }
     XCTAssertTrue(pong)
-    for kind: UInt16 in [1,2,3,4,900] {
+    for kind: UInt16 in [1,2,3,4,6,7,900] {
       bytes.withUnsafeMutableBytes { out in
         _ = FrameView.encode(family: 1, kind: kind, sequence: 1, timestampNs: 7,
           payload: .init(start: nil,count: 0), into: out)
@@ -233,7 +235,7 @@ final class HIDTests: XCTestCase {
     XCTAssertEqual(ring.pop()?.bytes[5], 0); XCTAssertNotNil(ring.pop())
     send(2, pointer)
     XCTAssertEqual(ring.pop()?.bytes[5], 1); XCTAssertNotNil(ring.pop())
-    for (kind, size) in [(UInt16(3),13),(UInt16(4),17),(UInt16(6),2)] {
+    for (kind, size) in [(UInt16(3),13),(UInt16(4),17),(UInt16(6),2),(UInt16(7),53)] {
       var payload = [UInt8](repeating: 0, count: size); payload[0] = 3
       send(kind, payload)
       let report = ring.pop()!
@@ -279,6 +281,7 @@ final class HIDTests: XCTestCase {
     XCTAssertEqual(ring.pop()?.deviceId, 2)
     XCTAssertEqual(ring.pop()?.deviceId, 3)
     XCTAssertEqual(ring.pop()?.deviceId, 3)
+    XCTAssertEqual(ring.pop()?.deviceId, 7)
     let released = try XCTUnwrap(ring.pop())
     XCTAssertEqual(released.deviceId, 6)
     XCTAssertEqual(released.timestampNs, 51)
@@ -288,6 +291,143 @@ final class HIDTests: XCTestCase {
     XCTAssertNil(ring.pop())
     translator.translate(try mediaEvent(16, down: false), windowSize: .zero)
     XCTAssertNil(ring.pop())
+    withExtendedLifetime(driver) {}
+  }
+
+  @MainActor func testMultitouchLifecycleAndHIDDescriptor() throws {
+    let (host, endpoint) = LoopbackChannel.pair()
+    let ring = InputRing(capacity: 16)!
+    let driver = MacHIDDriver(channel: endpoint, ring: ring)
+    let translator = HIDEventTranslator(channel: host)
+    translator.setFocused(true)
+    let firstIdentity: any NSCopying & NSObjectProtocol = NSString(string: "first")
+    let secondIdentity: any NSCopying & NSObjectProtocol = NSString(string: "second")
+    func sample(
+      _ identity: any NSCopying & NSObjectProtocol, _ x: Double, _ y: Double,
+      _ phase: NSTouch.Phase, resting: Bool = false
+    ) -> HIDTouchSample {
+      HIDTouchSample(identity: identity, x: x, y: y, phase: phase, resting: resting)
+    }
+    func word(_ report: InputReportRecord, _ offset: Int) -> UInt16 {
+      UInt16(report.bytes[offset]) | UInt16(report.bytes[offset + 1]) << 8
+    }
+
+    translator.touchReport([
+      sample(firstIdentity, 0.25, 0.5, .began),
+      sample(secondIdentity, 0.75, 0.25, .began),
+    ], time: 100_000)
+    var report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.deviceId, UInt32(HIDKind.touch))
+    XCTAssertEqual(report.reportLength, 53)
+    XCTAssertEqual(report.timestampNs, 100_000)
+    XCTAssertEqual(report.bytes[0], 7, "slot one is confident contact 1 with tip down")
+    XCTAssertEqual(word(report, 1), 16_384)
+    XCTAssertEqual(word(report, 3), 32_768)
+    XCTAssertEqual(report.bytes[5], 11, "slot two is confident contact 2 with tip down")
+    XCTAssertEqual(word(report, 8), 49_151, "AppKit Y 0.25 from the bottom is 0.75 down the digitizer")
+    XCTAssertEqual(report.bytes[52], 2)
+    XCTAssertEqual(word(report, 50), 1, "scan time is in 100 microsecond units")
+
+    // The same bytes are a valid input report under the public HID descriptor,
+    // and the descriptor decodes the same contacts rather than a parallel
+    // private layout.
+    let descriptor = try HIDReportDescriptor(bytes: HIDDescriptors.touch)
+    var wireBytes: [UInt8] = []
+    for index in 0..<Int(report.reportLength) { wireBytes.append(report.bytes[index]) }
+    let parsed = try HIDReport(wireBytes, kind: .input, descriptor: descriptor)
+    var confidences: [Int64] = []
+    var tips: [Int64] = []
+    var identifiers: [Int64] = []
+    var xs: [Int64] = []
+    var ys: [Int64] = []
+    var scanTimes: [Int64] = []
+    var counts: [Int64] = []
+    parsed.forEachControl(in: descriptor) { usage, value, _ in
+      switch (usage.page, usage.id) {
+      case (0x0d, 0x47): confidences.append(value)
+      case (0x0d, 0x42): tips.append(value)
+      case (0x0d, 0x51): identifiers.append(value)
+      case (0x01, 0x30): xs.append(value)
+      case (0x01, 0x31): ys.append(value)
+      case (0x0d, 0x56): scanTimes.append(value)
+      case (0x0d, 0x54): counts.append(value)
+      default: break
+      }
+    }
+    XCTAssertEqual(Array(confidences.prefix(2)), [1, 1])
+    XCTAssertEqual(Array(tips.prefix(2)), [1, 1])
+    XCTAssertEqual(Array(identifiers.prefix(2)), [1, 2])
+    XCTAssertEqual(xs.first, 16_384)
+    XCTAssertEqual(ys.first, 32_768)
+    XCTAssertEqual(ys[1], 49_151)
+    XCTAssertEqual(xs.count, 10)
+    XCTAssertEqual(ys.count, 10)
+    XCTAssertEqual(scanTimes, [1])
+    XCTAssertEqual(counts, [2])
+
+    // A resting contact is still present on the surface: the identity, tip
+    // and contact number remain owned while Confidence is clear.
+    translator.touchReport([
+      sample(firstIdentity, 0.5, 0.5, .moved),
+      sample(secondIdentity, 0.4, 0.2, .stationary, resting: true),
+    ], time: 200_000)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[0] & 2, 2)
+    XCTAssertEqual(word(report, 1), 32_768)
+    XCTAssertEqual(report.bytes[5], 10, "resting keeps contact 2 present but clears confidence")
+    XCTAssertEqual(report.bytes[52], 2)
+
+    translator.touchReport([
+      sample(firstIdentity, 0.5, 0.5, .stationary),
+      sample(secondIdentity, 0.4, 0.2, .moved),
+    ], time: 300_000)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[5], 11, "the same rested contact becomes confident in its old slot")
+    XCTAssertEqual(report.bytes[52], 2)
+
+    // Physical end emits one tip-up frame in the old slot, then the identity
+    // leaves the fixed table and subsequent snapshots zero that slot.
+    translator.touchReport([
+      sample(firstIdentity, 0.5, 0.5, .stationary),
+      sample(secondIdentity, 0.4, 0.2, .ended),
+    ], time: 400_000)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[5], 8)
+    XCTAssertEqual(report.bytes[52], 1)
+    translator.touchReport([sample(firstIdentity, 0.5, 0.5, .stationary)], time: 500_000)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[5], 0)
+    XCTAssertEqual(report.bytes[52], 1)
+
+    // Cancellation is the same terminal transition, even when the cancelled
+    // contact had only just occupied its slot.
+    translator.touchReport([
+      sample(firstIdentity, 0.5, 0.5, .stationary),
+      sample(secondIdentity, 0.4, 0.2, .began),
+    ], time: 550_000)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[5], 11)
+    translator.touchReport([
+      sample(firstIdentity, 0.5, 0.5, .stationary),
+      sample(secondIdentity, 0.4, 0.2, .cancelled),
+    ], time: 575_000)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[5], 8)
+    XCTAssertEqual(report.bytes[52], 1)
+    translator.touchReport([sample(firstIdentity, 0.5, 0.5, .stationary)], time: 590_000)
+    report = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(report.bytes[5], 0)
+
+    translator.setFocused(false, timestampNs: 600_000)
+    XCTAssertEqual(ring.pop()?.deviceId, UInt32(HIDKind.keyboard))
+    XCTAssertEqual(ring.pop()?.deviceId, UInt32(HIDKind.pointer))
+    XCTAssertEqual(ring.pop()?.deviceId, UInt32(HIDKind.tablet))
+    XCTAssertEqual(ring.pop()?.deviceId, UInt32(HIDKind.tablet))
+    let touchReset = try XCTUnwrap(ring.pop())
+    XCTAssertEqual(touchReset.deviceId, UInt32(HIDKind.touch))
+    XCTAssertEqual(touchReset.bytes[0], 0)
+    XCTAssertEqual(touchReset.bytes[52], 0)
+    XCTAssertEqual(ring.pop()?.deviceId, UInt32(HIDKind.consumer))
     withExtendedLifetime(driver) {}
   }
 
@@ -354,7 +494,8 @@ final class HIDTests: XCTestCase {
 
   func testDescriptorSizes() {
     for (descriptor, expected, output) in [(HIDDescriptors.keyboard,64,8),(HIDDescriptors.pointer,72,0),
-      (HIDDescriptors.tablet,104,0),(HIDDescriptors.gestures,136,0),(HIDDescriptors.consumer,16,0)] {
+      (HIDDescriptors.tablet,104,0),(HIDDescriptors.gestures,136,0),(HIDDescriptors.consumer,16,0),
+      (HIDDescriptors.touch,424,0)] {
       var index = 0, size = 0, count = 0, inputBits = 0, outputBits = 0, depth = 0
       while index < descriptor.count {
         let prefix = descriptor[index]; index += 1

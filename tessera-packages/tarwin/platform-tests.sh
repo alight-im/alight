@@ -633,12 +633,29 @@ run_script_embedded() {
             embedded_script_swiftc=$embedded_queue_dir/swiftc
             embedded_script_path=$embedded_queue_dir:$embedded_toolchain_dir
         fi
-        ( if [ "${TARWIN_EMBEDDED_COMPILE_QUEUE:-}" = yes ]; then
-              # Firmware probes derive their tool bin from EMBEDDED_SWIFTC.
-              # In compile-queue mode that bin is the shim directory, so their
-              # explicit $bin/swiftc, clang and linker invocations are queued
-              # exactly like the literal tool lookups on PATH.
+        ( # Many execution probes derive their whole tool bin from
+          # EMBEDDED_SWIFTC — bin=$(dirname "$EMBEDDED_SWIFTC"), then explicit
+          # $bin/swiftc, $bin/clang, $bin/ld.lld, $bin/lld-link and
+          # $bin/llvm-objcopy invocations — and hard-require the variable with
+          # ${EMBEDDED_SWIFTC:?}. Both shim directories the harness
+          # materializes are exactly such a bin: every companion tool sits
+          # beside the swiftc shim, so the probes' flat lookups resolve in
+          # either mode. Export the variable unconditionally rather than only
+          # in compile-queue mode: without it a host whose default swiftc is
+          # embedded-capable but whose operator never set the variable —
+          # the host best equipped to produce the probe's evidence — watched
+          # every such probe die on its own :? guard, and the gate recorded
+          # a false failure of the tree under test for what was harness
+          # provisioning the harness itself had already resolved. In
+          # compile-queue mode the bin is the queue shim directory, so the
+          # explicit $bin/swiftc, clang and linker invocations are queued
+          # exactly like the literal tool lookups on PATH; otherwise it is
+          # the toolchain shim directory, whose companions exec the real
+          # resolved tools.
+          if [ "${TARWIN_EMBEDDED_COMPILE_QUEUE:-}" = yes ]; then
               export EMBEDDED_SWIFTC="$embedded_script_swiftc"
+          else
+              export EMBEDDED_SWIFTC="$embedded_toolchain_dir/swiftc"
           fi
           export TARWIN_EMBEDDED_SWIFTC="$embedded_script_swiftc"
           export TARWIN_EMBEDDED_TOOLCHAIN_SWIFT="$embedded_toolchain_swift"
@@ -2774,6 +2791,26 @@ elif [ "$(uname -s)" = Darwin ]; then
         --scratch-path "$out/host-kernel-ports"
     run_swift_gate swift test --package-path "$root/tarwin-arch-hosted/conformance" \
         --scratch-path "$out/hosted-conformance"
+    # The hosted kernel conformance driver is the execution half of that
+    # composition: rather than scoring the runner's own behavior, it builds
+    # the tarwin-hosted-conformance product and boots one fresh production
+    # TarwinArchHostedMachine per cross-suite smoke case — object lifetime,
+    # IPC rings, syscall dispatch origins, scheduling, copy-on-write memory,
+    # loader integrity, security admission, boot fallback and exact limits —
+    # validating the driver-owned evidence envelope of every boot. The same
+    # hosted development evidence the suite above carries, never native
+    # acceptance. The script queues its own dependency-graph build through
+    # the compile queue and reuses SwiftPM's package build directory, so it
+    # runs unwrapped here exactly like the hosted-e2e preflight; the harness
+    # supplies no work directory, leaving the evidence scratch internal. Its
+    # missing-equipment exits are usage and host-check failures rather than
+    # the probes' 77, so the nice check is lifted here exactly as for the
+    # Metal host validation below.
+    if have nice; then
+        run_script "$root/conformance/check-hosted-kernel-conformance.sh"
+    else
+        skip_gate "hosted kernel conformance driver: not run on this host (nice is not on PATH)"
+    fi
     # Malformed-input and massive-scale host conformance. The fuzz harnesses
     # feed valid, tampered and arbitrary bytes to the kernel's input surfaces
     # (image loading and paging, syscall entry and dispatch, network
@@ -2806,7 +2843,21 @@ else
     skip_gate "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)"
 fi
 
-if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
+# The W1 embedded composition builds through SwiftPM's --toolchain layout,
+# which no shim directory can stand in for: it genuinely requires the
+# operator-named swift.org toolchain in EMBEDDED_SWIFTC. That requirement is
+# machine-local harness equipment, so its absence is recorded like every
+# other missing equipment in this gate — a host without the variable carried
+# no record of the composition rows at all, and a selection naming only them
+# read as a vacuous mistyping rather than missing equipment. The selection is
+# decided before the equipment probe exactly as the composite probe groups
+# below decide theirs, so a selection reaching only these rows is never
+# mistaken for a mistyped selector on a host that cannot execute them.
+if ! select_gate_group "W1 embedded composition (aarch64-none-none-elf)" \
+    "W1 embedded composition (x86_64-unknown-none-elf)" \
+    "W1 embedded composition (riscv64-none-none-eabi)"; then
+    :
+elif [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
     composition="$root/../tessera/build/tarwin"
     bin=$(CDPATH= cd -- "$(dirname -- "$EMBEDDED_SWIFTC")" && pwd)
     for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
@@ -2846,15 +2897,29 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ] && have_swiftq; then
             note_gate_failure "W1 embedded composition build ($target)"
         fi
     done
-    run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh" aarch64-none-none-elf
-    run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh" aarch64-none-none-elf
-    run_embedded_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64DeadlineProbe/run.sh" x86_64-unknown-none-elf
-    run_embedded_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh" x86_64-unknown-none-elf
-    run_embedded_probe qemu-system-riscv64 "$root/tarwin-time/tests/RvDeadlineProbe/run.sh" riscv64-none-none-eabi
-    run_embedded_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh" aarch64-none-none-elf
 elif [ -n "${EMBEDDED_SWIFTC:-}" ]; then
-    skip_gate "Embedded Swift composition and deadline probes: not run on this host (the swiftq compile queue is not available)"
+    skip_gate "W1 embedded composition: not run on this host (the swiftq compile queue is not available)"
+else
+    skip_gate "W1 embedded composition: not run on this host (EMBEDDED_SWIFTC is not set; the composition builds through the swift.org toolchain's SwiftPM --toolchain layout)"
 fi
+
+# The deadline, clock and virtualization-header probes boot their timer and
+# dispatch machines on the same embedded capability every other execution
+# probe above requires: their scripts hard-require EMBEDDED_SWIFTC, which
+# run_script_embedded now provisions from the harness-resolved toolchain in
+# either queue mode, so nothing about them depends on the operator naming a
+# swift.org toolchain any more than the counter, transfer or firmware probes
+# do. They stand beside those probes under their own per-gate equipment
+# verdicts rather than inside the W1 composition's toolchain conditional,
+# where a host whose default compiler is embedded-capable but whose operator
+# never set the variable silently lost all six machines' evidence without
+# even a skip record.
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64DeadlineProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-time/tests/RvDeadlineProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh" aarch64-none-none-elf
 
 # Firmware interop probes: tarboot's FirmwareProbe, tarwin-syscall's
 # ExecutionProbe and tarwin-device's FirmwarePCI each build a disposable EFI

@@ -42,6 +42,18 @@ _start:
     csrw menvcfg, t0
     li t0, 7                      /* the probe reads instret */
     csrw mcounteren, t0
+    /* Adversarial-but-legal handoff state: user pointer masking is on with
+       the widest architectural tag where Ssnpm exists. The kernel entry is
+       responsible for proving it off before any user execution; a hart
+       without Ssnpm simply leaves these WARL bits zero. Publish the accepted
+       bits as firmware evidence: a probe that requires the adversarial state
+       can tell it apart from a hart whose WARL field was already zero. */
+    li t0, 0x300000000
+    csrs senvcfg, t0
+    csrr t1, senvcfg
+    and t1, t1, t0
+    la t2, firmware_pmm_state
+    sd t1, 0(t2)
     /* F and V usable, previous mode S, interrupts off. */
     li t0, 0x1800
     csrc mstatus, t0
@@ -144,6 +156,11 @@ firmware_fail:
     li t1, 0x13333
     sw t1, 0(t0)
 0:  j 0b
+
+.section .data,"aw",@progbits
+.balign 8
+.globl firmware_pmm_state
+firmware_pmm_state: .quad 0
 
 .section .bss
 .balign 16

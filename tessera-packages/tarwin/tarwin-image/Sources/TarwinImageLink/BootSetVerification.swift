@@ -193,11 +193,10 @@ private func bootSetAuthentication<S: ByteSource>(
     var configurationScratch = [UInt8](repeating: 0, count: 4096)
     var digestScratch = BootBlake3Scratch()
     return configurationScratch.withUnsafeMutableBytes { scratch in
-      authenticateBootSetWithBlake3(
+      authenticateBootSet(
         archive: archive,
         driverNames: drivers,
         scratch: scratch,
-        digestScratch: &digestScratch,
         // The archive's detached signature is outside the TIRA bytes. An
         // internal proof uses the release-signer allowance, which is the
         // train's maximum; once the detached signature has authenticated,
@@ -207,7 +206,12 @@ private func bootSetAuthentication<S: ByteSource>(
           allowedBootKernelOptions(signer: authenticatedSigner ?? .tesseraRelease)
         },
         flagBit: { bootFlagBit($0, signer: authenticatedSigner ?? .tesseraRelease) },
-        archiveSignature: { _ in true })
+        archiveSignature: { _ in true },
+        memberDigest: { source, offset, size, expected in
+          bootSetMemberDigestMatches(
+            source, offset: offset, length: size, expected: expected,
+            scratch: &digestScratch)
+        })
     }
   }
 }

@@ -30,6 +30,10 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   /// The memory manager has been asked to tear the address space down and
   /// its completion has not come back through `addressSpaceReleased`.
   var memoryReleaseQueued = false
+  /// This exact retired generation is represented in the registry's
+  /// constant-time pending-teardown count. The bit makes completion accounting
+  /// exact even though teardown can finish before the retirement edge runs.
+  var memoryTeardownPending = false
   /// A release edge that refused before entering the memory manager is
   /// level-state retry work: the process still owns the map, so exactly one
   /// intrusive chain entry asks the bounded worker to try the current edge
@@ -230,6 +234,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   private var terminationTail = -1
   private var memoryReleaseRetryHead = -1
   private var memoryReleaseRetryTail = -1
+  /// Retired generations whose address-space ownership has not yet completed.
+  /// Gate-protected because retirement and memory completion serialize there;
+  /// the worker's remaining-work predicate is then one constant-time read.
+  private var retiredMemoryTeardowns = 0
   private let liveCount = Atomic<Int>(0)
 
   /// Kernel memory held by the task-space registration every created process
@@ -388,6 +396,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].hasMap = false
     unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressNone
     unsafe records[slot].memoryReleaseQueued = false
+    unsafe records[slot].memoryTeardownPending = false
     unsafe records[slot].pressureRetired = false
     unsafe records[slot].pressure = nil
     unsafe records[slot].footprint = 0
@@ -454,6 +463,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].hasMap = map != nil
     unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressNone
     unsafe records[slot].memoryReleaseQueued = false
+    unsafe records[slot].memoryTeardownPending = false
     unsafe records[slot].pressureRetired = false
     let initialFootprint = Self.footprintTotal(
       memory: memoryFootprint, external: 0,
@@ -1046,6 +1056,16 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return memoryReleaseRetryHead != -1
   }
 
+  /// Whether any retired process generation still owns address-space memory.
+  /// This is separate from the retry chain: a successfully queued teardown is
+  /// exact pending lifecycle work until the memory manager's completion edge.
+  @_semantics("tarwin.context.any")
+  func hasMemoryTeardowns() -> Bool {
+    gate.lock()
+    defer { gate.unlock() }
+    return retiredMemoryTeardowns != 0
+  }
+
   /// Pop one termination-publication entry. The slot cannot have been
   /// recycled while queued, so its koid is still the exact dead process's
   /// identity. Publication is infallible level-state removal, but the fixed
@@ -1549,6 +1569,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe memorySlotNodes[slot].map = 0
     unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressNone
     unsafe records[slot].memoryReleaseQueued = false
+    if unsafe records[slot].memoryTeardownPending {
+      unsafe records[slot].memoryTeardownPending = false
+      retiredMemoryTeardowns -= 1
+    }
     unsafe records[slot].hasMap = false
     unsafe records[slot].map = 0
     let retiredState = unsafe records[slot].state == LifecycleProcessRecord.retired
@@ -1574,6 +1598,14 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard isLive(token) else { gate.unlock(); return false }
     let slot = token.slot
     unsafe records[slot].state = LifecycleProcessRecord.retired
+    if unsafe records[slot].hasMap {
+      // Count the dead process's memory ownership before the retired state
+      // can become visible to a completion on another processor. Completion
+      // before retirement carries no count; retirement then observes hasMap
+      // already false and remains balanced exactly.
+      unsafe records[slot].memoryTeardownPending = true
+      retiredMemoryTeardowns += 1
+    }
     queueTerminationLocked(slot: slot)
     let pressureToken = unsafe records[slot].pressure
     gate.unlock()

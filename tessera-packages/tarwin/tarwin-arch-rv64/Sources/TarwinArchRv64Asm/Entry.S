@@ -129,6 +129,25 @@
 96:
 .endm
 
+/* Tarwin never runs user mode with pointer masking enabled: its user/kernel
+   address-half proofs, frame validation and copy predicates are exact
+   architectural canonical-address facts, not facts about addresses after
+   pointer masking's ignore transformation. senvcfg.PMM is otherwise
+   firmware-inherited state. Every hart entry therefore writes the
+   architecturally always legal disabled value and proves that the WARL field
+   accepted it before any user execution can be published. Bits 33...32 are
+   PMM: encoding 01 is reserved, 10 masks seven bits and 11 masks sixteen.
+   Zero is the only Tarwin state.
+
+   Straight-line code: a0 and a1 are preserved. Clobbers t0 and t1. */
+.macro TARWIN_RV64_DISABLE_USER_POINTER_MASKING
+    li t0, 0x300000000
+    csrc senvcfg, t0
+    csrr t1, senvcfg
+    and t1, t1, t0
+    bnez t1, tarwin_rv64_bad_boot
+.endm
+
 /* Tarwin section 6.7: each hart turns its control-flow integrity on before
    it runs any other kernel code. For user mode that is senvcfg.LPE and
    senvcfg.SSE. For supervisor mode it is menvcfg.LPE and menvcfg.SSE, which
@@ -213,6 +232,7 @@ tarwin_rv64_kernel_entry:
        before any other kernel code; only the user-copy primitives open it. */
     li t0, 0x40000
     csrc sstatus, t0
+    TARWIN_RV64_DISABLE_USER_POINTER_MASKING
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
     TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     /* With shadow stacks in force the hart has one before the first
@@ -274,6 +294,7 @@ tarwin_rv64_secondary_entry:
        before any other kernel code; only the user-copy primitives open it. */
     li t0, 0x40000
     csrc sstatus, t0
+    TARWIN_RV64_DISABLE_USER_POINTER_MASKING
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
     TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     csrr t0, satp
@@ -2086,6 +2107,7 @@ tarwin_rv64_suspend_resume_entry:
     csrs sstatus, t0
     li t0, 0x40000
     csrc sstatus, t0
+    TARWIN_RV64_DISABLE_USER_POINTER_MASKING
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
     TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     csrr t0, satp

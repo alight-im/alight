@@ -62,6 +62,7 @@
 .equ PERCPU_SPECULATION, 88
 .equ USER_PASS_CALL, 0x5454
 .equ USER_FAIL_CALL, 0x5555
+.equ POINTER_MASK_FAULT_MAGIC, 0x504d5f4641554c54
 
 /* RvInitialState's first-entry sstatus: user mode, SPIE set, FS/VS Initial,
    UXL64. Executing the FP and vector instructions below must dirty both
@@ -126,6 +127,21 @@ supervisor_start:
 .globl tarwin_kernel_bootstrap
 tarwin_kernel_bootstrap:
     lpad 0
+    /* Firmware deliberately handed this hart over with senvcfg.PMM enabled,
+       which its machine-mode readback evidence must confirm. Otherwise a hart
+       whose WARL field was always zero would make the architectural tagged-
+       access proof vacuous. The architecture entry must have forced and
+       proven the disabled state before running this composition: Tarwin's
+       canonical user/kernel-half validation is not defined on pointer-masked
+       effective addresses. */
+    li t1, 0x300000000
+    la t2, firmware_pmm_state
+    ld t3, 0(t2)
+    bne t3, t1, fail
+    csrr t0, senvcfg
+    and t0, t0, t1
+    bnez t0, fail
+
     /* Publish this hart's control block in the architectural kernel form:
        tp names it while sscratch is zero. */
     la tp, percpu
@@ -385,6 +401,26 @@ user_first_ecall:
     addi t5, t5, 1
     bne t1, t2, 3b
 
+    /* Architectural behavior, not merely the control bit: with pointer
+       masking disabled the high-bit-tagged form of this valid user address
+       is invalid and the load faults. Firmware enabled the widest masking
+       before entry; had the kernel left it active, the ignore transformation
+       would zero the tag and this load would succeed instead. The trap
+       composition below recognizes exactly this instruction, completes it
+       once and records the architectural fault evidence. */
+    li t0, 0x1999
+    sd t0, USER_STORE_FCSR(sp)
+    li t1, 1
+    slli t1, t1, 48                 /* inside the sixteen-bit ignore field */
+    add t2, sp, t1
+.balign 4
+user_tagged_load:
+    ld t3, USER_STORE_FCSR(t2)
+    la t0, pointer_mask_faulted
+    ld t1, 0(t0)
+    li t2, POINTER_MASK_FAULT_MAGIC
+    bne t1, t2, user_verify_failed
+
     li a7, USER_PASS_CALL
     ecall
 
@@ -405,6 +441,10 @@ tarwin_rv64_exception_dispatch:
     sd ra, 8(sp)
 
     ld t0, FRAME_SCAUSE(a0)
+    li t1, 5                        /* load access fault: tagged physical address */
+    beq t0, t1, pointer_mask_fault
+    li t1, 13                       /* load page fault where translation is active */
+    beq t0, t1, pointer_mask_fault
     li t1, 8                        /* environment call from U-mode */
     bne t0, t1, fail
     ld t0, FRAME_STVAL(a0)
@@ -474,6 +514,37 @@ tarwin_rv64_exception_dispatch:
 .endr
     li t0, 0x40                     /* RDN, no accrued flags */
     fscsr t0
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    ret
+
+/* The tagged load is architectural evidence only when it traps exactly
+ * once, in user mode, at its labeled instruction after the measured syscall.
+ * Advancing four bytes completes the fixed-length uncompressed load; had
+ * pointer masking remained enabled the instruction would not have trapped at
+ * all, so user mode would find no marker and report failure. */
+.balign 4
+pointer_mask_fault:
+    ld t0, FRAME_FROM_USER(a0)
+    li t1, 1
+    bne t0, t1, fail
+    ld t0, FRAME_SSTATUS(a0)
+    andi t1, t0, 0x100
+    bnez t1, fail
+    ld t0, FRAME_SEPC(a0)
+    la t1, user_tagged_load
+    bne t0, t1, fail
+    la t2, call_count
+    ld t3, 0(t2)
+    li t4, 1
+    bne t3, t4, fail
+    la t2, pointer_mask_faulted
+    ld t3, 0(t2)
+    bnez t3, fail
+    li t3, POINTER_MASK_FAULT_MAGIC
+    sd t3, 0(t2)
+    addi t0, t0, 4
+    sd t0, FRAME_SEPC(a0)
     ld ra, 8(sp)
     addi sp, sp, 16
     ret
@@ -564,6 +635,7 @@ boot_block: .quad 0x5442494254424954
 .section .data,"aw",@progbits
 .balign 8
 call_count: .quad 0
+pointer_mask_faulted: .quad 0
 
 .section .bss
 .balign 16

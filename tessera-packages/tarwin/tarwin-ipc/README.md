@@ -644,6 +644,15 @@ and RV64. A change that type-checks on the host but cannot enter the kernel
 image fails there. `large/check-embedded.sh` does the same for
 `TarwinIPCLarge` and the memory-manager kernel modules it joins, so the
 copy-on-write composition is held to the freestanding boundary as well.
+`kernel/check-embedded.sh` compiles `TarwinIPCKernel` and every kernel
+module it joins for the three targets and additionally holds
+`TarwinIPCKernel` itself to the section 8.1 kernel profile: strict memory
+safety with no unmarked unsafe construct, `tarwin-kernel-check` over the
+module's SIL for each target (TARWIN-K0001 context discipline, TARWIN-K0003
+unsafe invariants, the floating-point rule and the recursion bound), no
+unwind tables and no floating-point or vector registers in the aarch64
+object. The portable modules' own profile gate is
+`tests/check-kernel-profile.sh`.
 
 ## Benchmarks
 

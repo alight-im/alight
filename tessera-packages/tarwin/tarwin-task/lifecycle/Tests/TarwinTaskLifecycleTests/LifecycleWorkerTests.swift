@@ -121,4 +121,57 @@ final class LifecycleWorkerTests: XCTestCase {
       }
     }
   }
+
+  /// A successfully queued address-space teardown is not in the retry chain,
+  /// yet it is still lifecycle-owned memory until the completion edge. The
+  /// worker must not call the round idle merely because every drain chain is
+  /// empty while that memory remains owned by the dead generation.
+  func testQueuedMemoryTeardownKeepsWorkerBusyUntilCompletion() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      withUnsafeMutablePointer(to: &registry) { registryPointer in
+        let process = fixture.makeProcess()
+        var admitted: LifecycleProcessToken?
+        switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+        case .success(let token): admitted = token
+        case .failure(let failure): XCTFail("admission failed: \(failure)")
+        }
+        guard let token = admitted else { return }
+
+        memset(
+          UnsafeMutableRawPointer(fixture.memory), 0,
+          MemoryLayout<KernelMemorySpace<AdmissionLock>>.size)
+
+        // Give the exact generation a queued teardown completion key, then
+        // retire it. The memory manager itself is outside this worker test;
+        // the completion injection below is the same registry edge it uses.
+        registry.records[token.slot].hasMap = true
+        registry.records[token.slot].map = 0x9100_0000
+        registry.records[token.slot].memoryReleaseQueued = true
+        registry.records[token.slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+        registry.memorySlotNodes[token.slot].map = 42
+        XCTAssertTrue(registry.memorySlotIndex.insert(token.slot))
+        XCTAssertTrue(registry.retire(token))
+
+        let machine = LifecycleMachine(
+          base: WorkerBaseMachine(), registry: registryPointer, tasks: fixture.tasks)
+        var worker = LifecycleWorker(
+          registry: registryPointer, tasks: fixture.tasks,
+          memory: UnsafePointer(fixture.memory), machine: machine)
+        var probe = WorkerRemovalProbe()
+        let pending = worker.run(maximum: 8, consumer: &probe)
+
+        XCTAssertEqual(probe.removed, [process.pointee.koid])
+        XCTAssertFalse(pending.terminations.remaining)
+        XCTAssertFalse(pending.memoryReleaseRetries.remaining)
+        XCTAssertTrue(pending.memoryTeardownsRemaining)
+        XCTAssertTrue(pending.hasRemainingWork)
+
+        XCTAssertTrue(registry.addressSpaceReleased(slot: 42))
+        let complete = worker.run(maximum: 8, consumer: &probe)
+        XCTAssertFalse(complete.memoryTeardownsRemaining)
+        XCTAssertFalse(complete.hasRemainingWork)
+      }
+    }
+  }
 }

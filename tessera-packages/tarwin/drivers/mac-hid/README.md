@@ -122,8 +122,8 @@ global macOS LED object, so each physical keyboard is written individually.
 On the driver side retain `MacHIDDriver(channel:ring:)`. It installs the receive
 callback. One receive producer and one input-service consumer own the SPSC ring.
 Descriptors correspond to device IDs 1 keyboard, 2 relative pointer, 3 tablet,
-4 gestures, and 6 consumer control; no report IDs are prepended. Deliver LED
-output via `setLEDs`.
+4 gestures, 6 consumer control, and 7 indirect multitouch; no report IDs are
+prepended. Deliver LED output via `setLEDs`.
 
 ## Frame wire format, version 1
 
@@ -159,6 +159,7 @@ pong echoes the ping's sequence and timestamp. The host should ping input every
 | 4 gesture | 17 bytes: type u8, delta X i32, delta Y i32, phase u32, momentum phase u32 |
 | 5 LEDs | 1 byte: standard boot-keyboard LED bitmap (Num/Caps/Scroll/Compose/Kana bits 0–4) |
 | 6 consumer | 2 bytes: little-endian bitmap of the 15 consumer controls below; bit 15 zero |
+| 7 touch | 53 bytes: ten fixed five-byte contact slots, scan time u16, present-contact count u8 |
 
 Keyboard modifier bits 0–7 mean left Control/Shift/Alt/GUI, right
 Control/Shift/Alt/GUI (usages E0–E7). Six-key overflow emits ErrorRollOver (1)
@@ -212,6 +213,35 @@ this type has no offline or posted-event evidence: it is delivered only by real
 Force Touch hardware to the first responder, through the same 17-byte gesture
 encoding path the other subtypes use.
 
+Touch kind 7 is the indirect trackpad contact stream delivered to the focused
+scanout view's `touchesBegan/Moved/Ended/Cancelled` responder methods. It is a
+separate input device from pointer emulation. Each of the ten fixed slots uses
+five bytes: byte 0 bit 0 is HID Confidence, bit 1 is Tip Switch and bits 2...7
+are the contact identifier (1...10 while a touch owns the slot), followed by X
+and Y u16 in the touch surface's normalized 0…65535 coordinate space. This is
+the same flag order as Tarwin's native precision-touchpad translators. macOS
+measures indirect Y upward from the lower-left surface origin; the translator
+inverts it into Tarwin's digitizer top-down Y direction. Bytes 50...51 are the
+wrapping scan time in the descriptor's 100 µs units and byte 52 is the number
+of present contacts. Inactive slots are zero except that an end or cancellation
+first emits one tip-up snapshot in its old slot, regardless of whether the
+contact had been resting. Resting is not lifetime removal or tip removal: a
+thumb resting on the trackpad keeps its identity, contact ID and Tip Switch
+with Confidence clear, so a later active transition keeps the same slot. At
+most ten contacts are admitted; excess simultaneous contacts are ignored rather
+than overwriting live slots. `NSTouch.identity` values are compared with
+`isEqual` as AppKit requires, never by object address. Focus loss clears every
+slot and emits one empty snapshot. The public HID descriptor is a Touch Pad
+application collection whose report layout exactly matches these 53 bytes; X/Y
+are unitless because macOS exposes normalized indirect positions, not a trusted
+physical trackpad extent. Per-contact pressure and contact size are not
+invented because public AppKit does not supply them. Click, scroll and gesture
+semantics remain on the existing pointer and gesture devices. `NSTouch` has no
+public initializer and indirect touch events have no public event-tap posting
+path, so offline evidence exercises the same identity/phase contract through
+translator snapshots and scanout responder forwarding separately; only real
+trackpad hardware can produce AppKit's object-level end-to-end event stream.
+
 Reports and payloads have the same layout except the pointer conversion above.
 Driver rejects incorrect payload sizes and ignores unknown kinds.
 `InputReportRecord` holds deviceId, reportLength, timestampNs and 64 inline bytes;
@@ -222,6 +252,7 @@ indices publish complete records; full rings drop new records and increment
 The frame codec, report builder and ring use no Foundation or steady-state heap
 allocation; AppKit/XPC adapters are regular Swift and may allocate.
 `HIDScaleBenchmarkTests` proves the ring push/pop round trip, overflow drops,
-pointer, keyboard, tablet, gesture and consumer-control translation, and
-malformed-frame rejection each cost the same after hundreds of thousands of
+pointer, keyboard, tablet, gesture, consumer-control and maximum-size touch
+translation, end-to-end ten-contact touch tracking, and malformed-frame
+rejection each cost the same after hundreds of thousands of
 operations: no scan, allocation or compaction may appear with input history.
