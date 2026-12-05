@@ -24,6 +24,9 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
     let machine = Self.require(
       HostedMachine(cpuCount: 2, counter: .manual(start: 1_000)),
       "the fixed two-CPU hosted machine is valid")
+    if HostedMachine.exceptionStacksSupported {
+      precondition(machine.installExceptionStacks(shadowStacks: false))
+    }
     let points = [
       Self.require(
         HostedOperatingPoint(hz: 600, capacity: 100, powerMicrowatts: 300),
@@ -146,6 +149,23 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
 
 private typealias HostedTestPlatform = HostedKernelSchedulerPlatform<HostedKernelPlatformOwner>
 
+private final class HostedFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = false
+
+  func set() {
+    lock.lock()
+    value = true
+    lock.unlock()
+  }
+
+  var isSet: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
+  }
+}
+
 private final class HostedInterruptLog: @unchecked Sendable {
   private let lock = NSLock()
   private var storage: [HostedInterruptSource] = []
@@ -220,6 +240,24 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(
       HostedTestPlatform.idleLatencyPolicy,
       HostedKernelPlatformOwner.fixture.tables.idleLatencyPolicy)
+
+    // The descriptions are not decorative: they compose the scheduler over
+    // the hosted machine boundary whose meters and clocks are pinned here.
+    let cpus = try XCTUnwrap(HostedKernelPlatformOwner.fixture.tables.kernelSchedulerCPUs(
+      features: [.max, .max], efficiency: [false, false]))
+    let bytes = try XCTUnwrap(KernelScheduler<HostedTestPlatform>.storageBytes(
+      cpus: 2, threadsPerCPU: 8, timerSlots: 8))
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 64)
+    defer { memory.deallocate() }
+    let composed = cpus.withUnsafeBufferPointer { cpus in
+      KernelScheduler<HostedTestPlatform>.compose(
+        in: memory, cpus: cpus,
+        clocks: UnsafePointer(HostedKernelPlatformOwner.fixture.clockStorage),
+        threadsPerCPU: 8, timerSlots: 8,
+        now: HostedKernelPlatformOwner.fixture.machine.counter(),
+        machine: { cpu in HostedTestPlatform.machine(on: cpu) })
+    }
+    XCTAssertNotNil(composed)
   }
 
   /// Platform hooks act on the virtual CPU's real comparator, interrupt
@@ -322,5 +360,136 @@ final class HostedKernelPlatformTests: XCTestCase {
     machine.advanceCounter(by: 40)
     XCTAssertEqual(machine.frequency(ofCPU: 0), 1_200)
     XCTAssertNil(HostedTestPlatform.requestFrequency(cluster: 2, hz: 1_200, now: askedAt))
+  }
+
+  /// Preemption work is only requested on the exception stack and runs after
+  /// the outermost exit, on the interrupted thread's own stack.
+  func testHostedPlatformThreadWorkLeavesTheExceptionStack() throws {
+    try XCTSkipUnless(HostedMachine.exceptionStacksSupported)
+    let machine = HostedKernelPlatformOwner.fixture.machine
+    let requested = HostedFlag()
+    let ran = HostedFlag()
+    machine.setInterruptHandler { interrupt in
+      guard interrupt.source == .reschedule else { return }
+      XCTAssertTrue(machine.isOnExceptionStack)
+      HostedTestPlatform.requestThreadWork()
+      requested.set()
+    }
+    machine.setThreadWorkHandler { frame in
+      XCTAssertNil(frame)
+      XCTAssertFalse(machine.isOnExceptionStack)
+      XCTAssertTrue(machine.takeThreadWork())
+      ran.set()
+    }
+    defer {
+      machine.setInterruptHandler(nil)
+      machine.setThreadWorkHandler(nil)
+    }
+
+    var threadWorkRuns: UInt64 = 0
+    try XCTUnwrap(machine.run(cpu: 0) {
+      XCTAssertTrue(machine.sendReschedule(to: 0))
+      machine.restoreInterrupts(0)
+      threadWorkRuns = machine.threadWorkRunCount
+    })
+
+    XCTAssertTrue(requested.isSet)
+    XCTAssertTrue(ran.isSet)
+    XCTAssertEqual(threadWorkRuns, 1)
+  }
+
+  /// Hosted frequency evidence becomes one exact heterogeneous machine
+  /// model: capacities are machine-wide, frequency energy is per unit of
+  /// machine-reference work, and processor descriptions carry the machine's
+  /// cluster and core topology through unchanged.
+  func testHostedTablesComposeHeterogeneousMachineExactly() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 3, counter: .manual(start: 0)))
+    let small = try [
+      XCTUnwrap(HostedOperatingPoint(hz: 600, capacity: 300, powerMicrowatts: 30_000)),
+      XCTUnwrap(HostedOperatingPoint(hz: 1_000, capacity: 500, powerMicrowatts: 60_000)),
+    ]
+    let big = try [
+      XCTUnwrap(HostedOperatingPoint(hz: 1_000, capacity: 1_000, powerMicrowatts: 200_000)),
+      XCTUnwrap(HostedOperatingPoint(hz: 2_000, capacity: 2_000, powerMicrowatts: 600_000)),
+    ]
+    XCTAssertTrue(machine.installClusters([
+      HostedClusterDescription(cpus: 0..<2, points: small, transitionLatency: 0),
+      HostedClusterDescription(cpus: 2..<3, points: big, transitionLatency: 0),
+    ]))
+    XCTAssertTrue(machine.installCores([0, 0, 1]))
+    XCTAssertTrue(machine.installIdleStates([.architectural], cpus: 0..<3))
+    let boost = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
+    let latency = IdleLatencyPolicy(
+      background: .max, utility: .max, normal: .max, initiated: .max,
+      interactive: .max, deadline: .max)
+    let tables = try XCTUnwrap(HostedKernelSchedulerTables(
+      machine: machine, frequencyBoost: boost, idlePower: [[1], [1], [1]],
+      idleLatencyPolicy: latency))
+
+    XCTAssertEqual(tables.capacityModels[0].capacityPpb, 250_000_000)
+    XCTAssertEqual(tables.capacityModels[1].capacityPpb, 250_000_000)
+    XCTAssertEqual(tables.capacityModels[2].capacityPpb, 1_000_000_000)
+    XCTAssertEqual(tables.staticEnergyModels[0].efficientCapacityPpb, 150_000_000)
+    XCTAssertEqual(tables.staticEnergyModels[0].energyMicrowattsPerReferenceCPU, 200_000)
+    XCTAssertEqual(tables.staticEnergyModels[2].efficientCapacityPpb, 500_000_000)
+    XCTAssertEqual(tables.staticEnergyModels[2].energyMicrowattsPerReferenceCPU, 400_000)
+
+    let smallDomain = try XCTUnwrap(tables.frequencyDomain(cluster: 0))
+    XCTAssertEqual(smallDomain.points[0].capacity, 600_000_000)
+    XCTAssertEqual(smallDomain.points[0].energy, 200_000)
+    XCTAssertEqual(smallDomain.points[1].capacity, 1_000_000_000)
+    XCTAssertEqual(smallDomain.points[1].energy, 240_000)
+    let bigDomain = try XCTUnwrap(tables.frequencyDomain(cluster: 1))
+    XCTAssertEqual(bigDomain.points[0].capacity, 500_000_000)
+    XCTAssertEqual(bigDomain.points[0].energy, 400_000)
+    XCTAssertEqual(bigDomain.points[1].capacity, 1_000_000_000)
+    XCTAssertEqual(bigDomain.points[1].energy, 600_000)
+
+    let cpus = try XCTUnwrap(tables.kernelSchedulerCPUs(
+      features: [3, 3, 7], efficiency: [true, true, false]))
+    XCTAssertEqual(cpus[0].cluster, 0)
+    XCTAssertEqual(cpus[0].capacity, 250_000_000)
+    XCTAssertEqual(cpus[0].energy, 200_000)
+    XCTAssertTrue(cpus[0].efficiency)
+    XCTAssertEqual(cpus[0].core, 0)
+    XCTAssertEqual(cpus[1].core, 0)
+    XCTAssertEqual(cpus[2].cluster, 1)
+    XCTAssertEqual(cpus[2].capacity, 1_000_000_000)
+    XCTAssertEqual(cpus[2].energy, 400_000)
+    XCTAssertFalse(cpus[2].efficiency)
+    XCTAssertEqual(cpus[2].core, 1)
+    XCTAssertNil(tables.kernelSchedulerCPUs(features: [3], efficiency: [true, true, false]))
+  }
+
+  /// Equal-capacity operating points remain separate frequency choices: the
+  /// governor can pick the one with the lower exact energy cost instead of
+  /// the table conversion rejecting or collapsing hosted firmware evidence.
+  func testHostedFrequencyModelKeepsEqualCapacityEnergyChoices() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: 0)))
+    let points = try [
+      XCTUnwrap(HostedOperatingPoint(hz: 600, capacity: 300, powerMicrowatts: 30_000)),
+      XCTUnwrap(HostedOperatingPoint(hz: 800, capacity: 300, powerMicrowatts: 20_000)),
+      XCTUnwrap(HostedOperatingPoint(hz: 1_000, capacity: 600, powerMicrowatts: 90_000)),
+    ]
+    XCTAssertTrue(machine.installClusters([
+      HostedClusterDescription(cpus: 0..<1, points: points, transitionLatency: 0)
+    ]))
+    XCTAssertTrue(machine.installIdleStates([.architectural], cpus: 0..<1))
+    let boost = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
+    let tables = try XCTUnwrap(HostedKernelSchedulerTables(
+      machine: machine, frequencyBoost: boost, idlePower: [[1]],
+      idleLatencyPolicy: IdleLatencyPolicy(
+        background: .max, utility: .max, normal: .max, initiated: .max,
+        interactive: .max, deadline: .max)))
+
+    let domain = try XCTUnwrap(tables.frequencyDomain(cluster: 0))
+    XCTAssertEqual(domain.points[0].capacity, 500_000_000)
+    XCTAssertEqual(domain.points[1].capacity, 500_000_000)
+    XCTAssertEqual(domain.points[0].energy, 60_000)
+    XCTAssertEqual(domain.points[1].energy, 40_000)
+    XCTAssertEqual(
+      selectFrequency(domain.points, demandPpb: 500_000_000, thermalCeilingHz: .max), 1)
   }
 }

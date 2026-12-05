@@ -54,6 +54,9 @@ public enum KernelSchedulerFault: UInt8, Equatable, Sendable {
   case processorMissing
   /// The architecture could not complete the register switch it selected.
   case contextSwitchRefused
+  /// The architecture refused to defer preemption work onto the interrupted
+  /// thread's own stack.
+  case threadWorkRefused
 }
 
 /// What programming the processor's wake source did. `programmed` carries
