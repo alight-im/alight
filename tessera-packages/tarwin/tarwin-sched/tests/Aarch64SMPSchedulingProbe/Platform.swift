@@ -52,6 +52,14 @@ func platformSetDeadline(_ deadline: UInt64?) -> Bool {
   unsafe setArmPhysicalDeadline(deadline, clock: clocks.pointee)
 }
 
+func platformProgramCompare(_ word: UInt64) -> Bool {
+  unsafe setArmPhysicalCompare(word)
+}
+
+func platformDisarmCompare() {
+  guard unsafe setArmPhysicalCompare(nil) else { fail(0x1e) }
+}
+
 func platformPrepare(_ thread: UInt64) -> Bool {
   unsafe initializeArmMachineContext(
     storage: contextAddress(thread), stackTop: threadStackTop(thread),

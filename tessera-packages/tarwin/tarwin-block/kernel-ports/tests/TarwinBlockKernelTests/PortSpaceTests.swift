@@ -25,38 +25,46 @@ private final class KernelPortFakeRecord {
   let storage: UnsafeMutableBufferPointer<PortSlot>
   var open = true
 
-  init?(koidSource: inout KoidSource) {
+  init?(koidSource: borrowing KoidSource) {
     storage = .allocate(capacity: 4)
     header = .allocate(capacity: 1)
     port = .allocate(capacity: 1)
     guard let object = ObjectHeader(source: koidSource, ownerJob: 1, kind: TarwinKind.port, maximumRights: 0xffff),
       let completion = CompletionPort(storage: storage)
-    else { return nil }
+    else {
+      storage.deallocate()
+      header.deallocate()
+      port.deallocate()
+      return nil
+    }
     header.initialize(to: object)
     port.initialize(to: completion)
   }
 
   var koid: UInt64 { header.pointee.koid }
 
-  func close() {
-    guard open else { return }
+  @discardableResult
+  func close() -> ReleaseAction {
+    guard open else { return .alreadyReleased }
     open = false
     port.pointee.close()
     // The closeable handle's object reference goes with the close. A block
     // retention, if one exists, is then what keeps the header alive.
-    _ = header.pointee.release()
+    return header.pointee.release()
   }
 
   deinit {
-    storage.deallocate()
-    header.deallocate()
+    port.deinitialize(count: 1)
     port.deallocate()
+    header.deinitialize(count: 1)
+    header.deallocate()
+    storage.deinitialize()
+    storage.deallocate()
   }
 
 }
 
 private final class KernelPortFakeSpaceState {
-  var source = KoidSource()
   var records: [KernelPortFakeRecord] = []
   var destroyed: [UInt64] = []
 }
@@ -64,8 +72,8 @@ private final class KernelPortFakeSpaceState {
 private struct KernelPortFakeSpace: BlockKernelPortSpace {
   let state = KernelPortFakeSpaceState()
 
-  func makePort() -> KernelPortFakeRecord? {
-    guard let record = KernelPortFakeRecord(koidSource: &state.source) else { return nil }
+  func makePort(koidSource: borrowing KoidSource) -> KernelPortFakeRecord? {
+    guard let record = KernelPortFakeRecord(koidSource: koidSource) else { return nil }
     state.records.append(record)
     return record
   }
@@ -121,7 +129,8 @@ final class KernelPortsTests: XCTestCase {
       spacePointer.deallocate()
     }
     let space = spacePointer.pointee
-    guard let record = space.makePort() else { return XCTFail("fake port rejected") }
+    let ids = KoidSource()
+    guard let record = space.makePort(koidSource: ids) else { return XCTFail("fake port rejected") }
     let machine = KernelPortFakeMachine()
     let (slotStorage, bucketStorage) = adapterStorage(2, 4)
     defer {
@@ -138,7 +147,7 @@ final class KernelPortsTests: XCTestCase {
     ports.withLockedPort(record.koid) { _ in visitedWhileOpen = true }
     XCTAssertTrue(visitedWhileOpen)
 
-    record.close()
+    XCTAssertEqual(record.close(), .stillLive)
     XCTAssertFalse(ports.retainPort(record.koid), "a closed port must not accept new work")
     var visitedAfterClose = false
     var closedAfterClose = false
@@ -163,7 +172,8 @@ final class KernelPortsTests: XCTestCase {
       spacePointer.deallocate()
     }
     let space = spacePointer.pointee
-    guard let first = space.makePort(), let second = space.makePort() else {
+    let ids = KoidSource()
+    guard let first = space.makePort(koidSource: ids), let second = space.makePort(koidSource: ids) else {
       return XCTFail("fake ports rejected")
     }
     let machine = KernelPortFakeMachine()
@@ -182,9 +192,10 @@ final class KernelPortsTests: XCTestCase {
     XCTAssertTrue(space.state.destroyed.isEmpty, "the open handle still owns the first port")
     XCTAssertTrue(ports.retainPort(second.koid))
     XCTAssertFalse(ports.retainPort(first.koid))
-    second.close()
+    XCTAssertEqual(second.close(), .stillLive)
     ports.releasePort(second.koid)
     XCTAssertEqual(space.state.destroyed, [second.koid])
+    XCTAssertEqual(first.close(), .destroy)
   }
 
   func testIoReservationUsesTheExactRetainedPortAndWakesThroughTheMachine() {
@@ -195,7 +206,8 @@ final class KernelPortsTests: XCTestCase {
       spacePointer.deallocate()
     }
     let space = spacePointer.pointee
-    guard let record = space.makePort() else { return XCTFail("fake port rejected") }
+    let ids = KoidSource()
+    guard let record = space.makePort(koidSource: ids) else { return XCTFail("fake port rejected") }
     let machine = KernelPortFakeMachine()
     let (slotStorage, bucketStorage) = adapterStorage(2, 4)
     defer {
@@ -219,6 +231,7 @@ final class KernelPortsTests: XCTestCase {
     XCTAssertEqual(packetKey, 77)
     XCTAssertEqual(ports.count, 0)
     XCTAssertEqual(machine.wakes.map(\.port), [record.koid])
+    XCTAssertEqual(record.close(), .destroy)
   }
 
 
@@ -226,7 +239,8 @@ final class KernelPortsTests: XCTestCase {
     let spacePointer = fakeSpace()
     defer { releaseFakeSpace(spacePointer) }
     let space = spacePointer.pointee
-    guard let record = space.makePort() else { return XCTFail("fake port rejected") }
+    let ids = KoidSource()
+    guard let record = space.makePort(koidSource: ids) else { return XCTFail("fake port rejected") }
     let machine = KernelPortFakeMachine()
     let (slotStorage, bucketStorage) = adapterStorage(2, 4)
     defer {
@@ -240,7 +254,7 @@ final class KernelPortsTests: XCTestCase {
     guard let reservation = IoReservation(
       port: record.koid, object: 99, key: 77, kind: 3, ports: &ports)
     else { return XCTFail("reservation rejected") }
-    record.close()
+    XCTAssertEqual(record.close(), .stillLive)
     var resultRan = false
     reservation.finish(at: 10, ports: &ports) {
       resultRan = true

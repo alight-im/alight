@@ -607,12 +607,18 @@ array endpoint object and its allocation move to `RawEndpointHosted.swift`.
 ReceiveBuffer is memory geometry as well as admission policy: a pre-bind
 value sizes the mailbox before binding, later mutation can shrink and grow
 inside that fixed memory, and a live increase beyond it is refused when
-the option is set rather than stored for admission to misreport.
+the option is set rather than stored for admission to misreport. NET-120
+converts the UDP endpoint mailbox mechanism: `UdpMailboxCore` places the
+receive `MessageRing`, direct-receive metadata, multicast membership,
+complete-packet egress ring and cork state in owner memory fixed before
+binding. Direct fills carry only tokens inside the mechanism, with the
+owner's memory write supplied at input; buffer resizing is bounded by the
+memory geometry and configured pre-bind values size the hosted allocation.
+The class object, array tuple facade, direct-write closures and hosted
+copies move to `UdpMailboxHosted.swift` outside the profile.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets), the MPTCP pipe, the Ethernet
-link and the UDP endpoint mailbox (it holds received messages and packets
-to send through the converted rings; the mailbox class itself, which owns
-and grows the rings' storage, is not converted). They reach converted code
+connections, mailboxes and queued packets), the MPTCP pipe and the
+Ethernet link. They reach converted code
 through `LegacyArrayForms.swift`.

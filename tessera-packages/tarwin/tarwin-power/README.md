@@ -656,8 +656,12 @@ with sleep follow-ups preserved for the composition to run after the power
 locks are released. Pin one `PowerThermalObservation` beside the thermal
 space and call `reportEvaluation` after an evaluation has been applied. The
 same package's `KernelLog` extensions report service-call outcomes that have
-no transition hook: refused sleep admission, degraded recovery, unaccepted
-shutdown results and effective frequency-ceiling programming. Run
+no transition hook and lifecycle endings the power space observes: refused
+sleep admission, degraded recovery, unaccepted shutdown results, expired or
+revoked wake locks, and effective frequency-ceiling programming. The kernel
+power space reports each terminal wake-lock end through its
+`powerWakeLockEnded` machine hook before publishing the object-state change,
+so the composition's log and object lifecycle cannot diverge. Run
 `swift test --filter TarwinPowerKernelLogTests` in `kernel-log/` and
 `SWIFTC=swiftc sh check-profile.sh` there for the non-allocating three-ISA
 object check.

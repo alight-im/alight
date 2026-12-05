@@ -77,6 +77,14 @@ func platformSetDeadline(_ deadline: UInt64?) -> Bool {
   unsafe setX64TscDeadline(deadline, clock: clocks.pointee)
 }
 
+func platformProgramCompare(_ word: UInt64) -> Bool {
+  unsafe setX64TscCompare(word)
+}
+
+func platformDisarmCompare() {
+  guard unsafe setX64TscCompare(nil) else { fail(0x1e) }
+}
+
 func platformPrepare(_ thread: UInt64) -> Bool {
   unsafe initializeX64MachineContext(
     storage: contextAddress(thread), stackTop: threadStackTop(thread),

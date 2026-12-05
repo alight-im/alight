@@ -163,6 +163,19 @@ extension KernelLog {
     return report(event, cpu: cpu, at: clock)
   }
 
+  /// Log the terminal end of one wake lock from the power space's
+  /// `powerWakeLockEnded` machine hook. Active and released locks produce no
+  /// entry: release is the ordinary capability close, while expiry and
+  /// revocation are power events §28.1 records.
+  @discardableResult
+  public borrowing func reportWakeLockEnd(
+    _ holder: WakeHolder, state: WakeLockState,
+    cpu: UInt64, at clock: () -> UInt64
+  ) -> KernelLogWriteResult? {
+    guard let end = WakeLockEnd(state) else { return nil }
+    return report(.wakeLock(end, process: holder.process, kind: holder.kind), cpu: cpu, at: clock)
+  }
+
   /// Log the outcome of one effective frequency-ceiling programming. The
   /// caller passes the control-point frequency actually programmed, not the
   /// possibly higher policy ceiling the service requested. An unsatisfiable

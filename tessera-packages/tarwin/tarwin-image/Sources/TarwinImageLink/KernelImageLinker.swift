@@ -6,12 +6,15 @@ import TarwinSecurity
 // conventional ET_DYN carrying `.rela.dyn`, `.dynamic` and friends) becomes
 // the unsigned Tessera-profile image of its role:
 //
-// - every dynamic relocation must be the architecture's relative relocation;
-//   its addend is stored in the slot and the slot is recorded in the output
-//   `.tirload` relative table, which this converter alone emits from RELA;
+// - every dynamic relocation must be the architecture's relative relocation
+//   or a consumed source binding fixup; a relative addend is stored in the
+//   slot and the slot is recorded in the output `.tirload` relative table,
+//   which this converter alone emits from RELA;
 // - non-relative loader evidence of an input `.tirload` is carried exactly
-//   into the re-emitted directory, with `.tirimport`, `.tirfeat` and TLD1 v2
-//   dispatch-field placement proved through the link consumer before return;
+//   into the re-emitted directory, with DISPATCH64 source fixups bound through
+//   their immutable fallback words into the TLD1 v2 field table and with
+//   `.tirimport`, `.tirfeat` and dispatch-field placement proved through the
+//   link consumer before return;
 // - the dynamic linking apparatus is removed: no PT_DYNAMIC, no PT_INTERP,
 //   no dynamic-loader symbol resolution apparatus;
 // - code, read-only data, relocated read-only data and writable data become
@@ -678,9 +681,13 @@ public func linkKernelImage(
     return 0
   }
 
-  // §7.5: nothing but relative relocations. Each slot is a whole aligned
-  // word of relocatable data; its link-time value is the target RVA.
+  // §7.5: nothing but relative relocations and consumed source binding
+  // fixups. A relative slot is a whole aligned word of relocatable data; its
+  // link-time value is the target RVA. A DISPATCH64 source fixup is consumed
+  // into the TLD1 v2 field table and never rewritten in place.
   let relative = relativeRelocationType(architecture)
+  let inputDispatchFallbacks = nonRelativeRecords?.fallbackSlots ?? [:]
+  var sourceDispatchFields: [(field: UInt64, slot: UInt64)] = []
   var slots: [UInt64] = []
   // File-backed relocatable data, shortened so a whole word always fits.
   var relocatable: [Range<UInt64>] = []
@@ -698,6 +705,42 @@ public func linkKernelImage(
       at += 24
       let type = UInt32(truncatingIfNeeded: info)
       if type == 0 && info >> 32 == 0 { continue }
+      if type == tarwinSourceDispatch64RelocationType, metadata.role != .kernel {
+        guard addend == 0 else {
+          throw .relocation("DISPATCH64 source fixup has a nonzero addend")
+        }
+        // The ELF symbol index is static-link bookkeeping, not binding
+        // authority: IMAGE-WIRE gives DISPATCH64 no explicit tag and makes
+        // the immutable fallback word the exact set evidence.
+        guard offset % 8 == 0 else {
+          throw .relocation("DISPATCH64 field is not 8-byte aligned")
+        }
+        guard nonRelativeRecords != nil else {
+          throw .relocation("DISPATCH64 field has no input dispatch binding records")
+        }
+        guard nonRelativeRecords?.dispatchFields == nil else {
+          throw .relocation("input TLD1 fields and DISPATCH64 fixups are two field authorities")
+        }
+        guard
+          sections.contains(where: {
+            $0.name == ".data.rel.ro" && offset >= $0.address
+              && offset <= $0.address + $0.size && $0.size - (offset - $0.address) >= 8
+          })
+        else {
+          throw .relocation("DISPATCH64 field is outside file-backed .data.rel.ro")
+        }
+        var fallback: UInt64 = 0
+        for byte in 0..<8 {
+          fallback |= UInt64(out[Int(offset) + byte]) << (UInt64(byte) * 8)
+        }
+        guard let slotsForFallback = inputDispatchFallbacks[fallback],
+          slotsForFallback.count == 1, let dispatchSlot = slotsForFallback.first
+        else {
+          throw .relocation("DISPATCH64 field word is not one dispatch set's exact fallback")
+        }
+        sourceDispatchFields.append((offset, dispatchSlot))
+        continue
+      }
       guard type == relative, info >> 32 == 0 else {
         throw .nonRelativeRelocation(type: type, offset: offset)
       }
@@ -736,6 +779,25 @@ public func linkKernelImage(
   slots.sort()
   for index in slots.indices.dropFirst() where slots[index] == slots[index - 1] {
     throw .relocation("two relative relocations share a slot")
+  }
+  sourceDispatchFields.sort { $0.field < $1.field }
+  for index in sourceDispatchFields.indices.dropFirst()
+  where sourceDispatchFields[index].field == sourceDispatchFields[index - 1].field
+  {
+    throw .relocation("two DISPATCH64 source fixups share a field")
+  }
+  var generatedDispatchFields: LoaderRecordPayload?
+  if !sourceDispatchFields.isEmpty {
+    guard sourceDispatchFields.count <= Int(UInt32.max) else {
+      throw .relocation("too many DISPATCH64 source fields")
+    }
+    var fieldBytes: [UInt8] = []
+    fieldBytes.reserveCapacity(sourceDispatchFields.count * 16)
+    for source in sourceDispatchFields {
+      fieldBytes += le64(source.field) + le64(source.slot)
+    }
+    generatedDispatchFields = LoaderRecordPayload(
+      bytes: fieldBytes, count: UInt32(sourceDispatchFields.count))
   }
 
   // Program headers.
@@ -827,7 +889,9 @@ public func linkKernelImage(
   let notesAt = out.count
   out += notes
   while out.count % 8 != 0 { out.append(0) }
-  let records = try imageLoaderRecords(relativeSlots: slots, input: nonRelativeRecords)
+  let records = try imageLoaderRecords(
+    relativeSlots: slots, input: nonRelativeRecords,
+    generatedDispatchFields: generatedDispatchFields)
   let recordsAt = out.count
   out += records
   var initializerOutput: (section: InputMetadataSection, at: Int)?

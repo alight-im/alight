@@ -217,6 +217,24 @@ public struct RevokingHandleTable: ~Copyable {
       take: take)
   }
 
+  /// Kernel-authority move of one exactly revalidated handle. The single-name
+  /// edge is still a transfer withdrawal: admission through the old local name
+  /// ends when the grant leaves this table, while operations already admitted
+  /// keep their original completion ownership.
+  // Invariant: `object` is the pinned header the caller resolved before this
+  // mutation lane; the table compares the address without following it.
+  @_semantics("tarwin.context.any")
+  public mutating func takeForKernel<L: ObjectRevocationLifecycle>(
+    _ name: UInt64, object: UnsafePointer<ObjectHeader>, need: UInt64,
+    lifecycle: inout L
+  ) -> ObjectGrant? {
+    guard let grant = unsafe table.takeForKernel(name, object: object, need: need) else {
+      return nil
+    }
+    lifecycle.handleTransferred(process: process, name: name)
+    return grant
+  }
+
   /// Process termination closes every local capability. Propagation follows
   /// live entries only, so exit cost is proportional to open handles rather
   /// than a job-raised million-slot capacity. Borrowed permanent names are

@@ -53,6 +53,11 @@ public protocol PowerCallMachine: CallMachine {
   func hasAudioOutput(process: UInt64) -> Bool
   /// One wake lock was acquired: a record for the power service's audit log.
   func auditWakeLock(_ holder: WakeHolder)
+  /// One wake lock stopped holding power without being released. `state` is
+  /// its terminal state (expired or revoked). Called with the power lock held,
+  /// before the object layer publishes PEER_CLOSED, so this is a bounded
+  /// non-sleeping observation hook that never reenters the power space.
+  func powerWakeLockEnded(_ holder: WakeHolder, state: WakeLockState)
   /// A scheduled wake is due: resume the process with this koid, or launch
   /// it with the resume reason when it no longer runs.
   func resumeForWake(process: UInt64, deadline: UInt64)

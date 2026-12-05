@@ -18,8 +18,10 @@ name: CI
 # GitHub still reports, so a failed first batch cannot fall out of validation
 # when a later unrelated batch runs; a genuinely first batch starts at its own
 # parent rather than multiplying expensive full matrices before the checkpoint
-# chain can start. The weekly full matrix is the whole-tree backstop. Pull
-# requests still receive an independent verdict for their own merge commit.
+# chain can start. A full-matrix backstop is due whenever its newest green
+# checkpoint artifact is absent or too old, so a delayed or dropped schedule
+# slot cannot erase the whole-tree validation cadence. Pull requests still
+# receive an independent verdict for their own merge commit.
 #
 # The one push exception is CI machinery itself: `.github` plus
 # `GITHUB_MIRROR_ALLOW_LIST.txt`. Workflow, detection-script and
@@ -155,9 +157,20 @@ name: CI
 # - Incremental verdicts cover only what their validation range dirtied, so
 #   environmental drift in undisturbed packages — a mutable `swift:` container
 #   image update, a runner image change, a retired upstream dependency host —
-#   would otherwise surface weeks later against an innocent range. The weekly
-#   scheduled run deliberately has no base, so detection treats every package
-#   as dirty and the whole matrix gets a verdict that belongs to no range.
+#   would otherwise surface weeks later against an innocent range. A
+#   full-validation run deliberately has no base, so detection treats every
+#   package as dirty and the whole matrix gets a verdict that belongs to no
+#   range. The cadence is not derived from the cron entry that happened to
+#   start the run: schedule payloads do not carry that entry and queued runs
+#   can start late. Instead a green scheduled full run publishes a small
+#   checkpoint artifact, and later scheduled batches become full when that
+#   checkpoint is absent or older than the cadence slack. A separate attempt
+#   lease throttles full retries for a day: it is never green evidence, but
+#   it keeps overlapping uncancelled hourly batches or a red backstop from
+#   compounding into concurrent full matrices. Only scheduled runs publish
+#   either artifact because they alone are guaranteed to target the default
+#   branch; a manual full dispatch of another branch must not reset main's
+#   whole-tree clock.
 # - Mirror-boundary omissions are never a verdict, but a breakage inside the
 #   boundary is: a package whose local dependency closure is absent from the
 #   checkout is omitted only while the missing tree is one the mirror never
@@ -220,8 +233,10 @@ on:
     # still-running batch as its green base, so it would redo the same range
     # rather than reduce runner demand.
     - cron: '7 * * * *'
-    # Monday 04:17 UTC: a complete matrix, so environmental drift in a
-    # package no validation range has touched still gets a verdict.
+    # Monday 04:17 UTC: an extra weekly trigger beside the hourly chain. The
+    # run itself does not know which cron entry started it; detection's
+    # checkpoint-artifact cadence decides whether this trigger is the
+    # whole-tree backstop or an ordinary incremental batch.
     - cron: '17 4 * * 1'
 
 permissions:
@@ -332,13 +347,26 @@ jobs:
               exit missing
             }
           ' "$workflow"
+          # The full-validation cadence depends on two retried artifact
+          # slots: the retry lease in detection and the green checkpoint in
+          # the final aggregate job. If either pair disappears, detection can
+          # never refresh the artifact it consults and every later cadence
+          # query degrades to a missing checkpoint. Refuse that wiring defect
+          # before it can become expensive green-looking evidence machinery.
+          for artifact in \
+            ci-full-validation-attempt ci-full-validation-checkpoint; do
+            uploads=$(grep -c "^          name: $artifact\$" "$workflow" || true)
+            if [ "$uploads" -lt 2 ]; then
+              echo "workflow artifact $artifact is not wired through upload and retry" >&2
+              exit 1
+            fi
+          done
       - id: validation-base
         name: Choose the validation base
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_BEFORE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
-          SCHEDULE: ${{ github.event.schedule }}
           FULL_INPUT: ${{ inputs.full }}
           REPOSITORY: ${{ github.repository }}
           BRANCH_NAME: ${{ github.ref_name }}
@@ -348,7 +376,7 @@ jobs:
           # Pull requests diff against their merge base. Infrastructure push
           # runs diff against the exact preceding push commit GitHub reports:
           # they are prompt feedback for the workflow machinery, not batched
-          # checkpoint evidence. The weekly drift run and explicit full
+          # checkpoint evidence. Schedule-cadenced full runs and explicit full
           # dispatches have no base. Other scheduled and manual runs checkpoint
           # from the newest green batched validation on the same branch: a
           # failed batch is deliberately never a checkpoint, so the next range
@@ -357,11 +385,22 @@ jobs:
           # batch GitHub still reports. That keeps a failed first batch inside
           # every later range instead of letting an unrelated later range turn
           # the current head green without exercising it. Whole-tree evidence
-          # remains the weekly full matrix's job. Pull requests and
+          # remains the schedule-cadenced full matrix's job. Pull requests and
           # infrastructure pushes are never checkpoints: pull-request merge
           # commits are ephemeral rather than durable mirror history, while a
           # path-filtered push verdict can be event-local rather than a batch
-          # over every mirror change since the preceding checkpoint.
+          # over every mirror change since the preceding checkpoint. Scheduled
+          # batches first consult the full-validation checkpoint artifact:
+          # schedule payloads carry no cron field, so the workflow cannot know
+          # whether the hourly or weekly entry started the run, and delayed
+          # delivery makes wall-clock inference unreliable. An absent, expired
+          # or stale checkpoint makes this batch the full-matrix backstop;
+          # otherwise it uses the incremental checkpoint chain. Before
+          # starting that full matrix the detector publishes a separate
+          # attempt lease, so overlapping uncancelled batches do not each
+          # choose another full matrix while the first is still in flight;
+          # unlike the green checkpoint, the lease only throttles retries and
+          # never becomes validation evidence.
           base=""
           need_base=0
           cold_cache=0
@@ -406,11 +445,11 @@ jobs:
                 cold_cache=1
               fi ;;
             schedule)
-              if [ "$SCHEDULE" != '17 4 * * 1' ]; then
-                need_base=1
-              else
-                cold_cache=1
-              fi ;;
+              # The cron entry is deliberately not inspectable here. One
+              # detector pass decides first whether the full-validation
+              # checkpoint artifact is stale and otherwise chooses the newest
+              # reachable incremental base.
+              need_base=1 ;;
           esac
           if [ "$need_base" -eq 1 ]; then
             cat > .ci-validation-base.swift <<'SWIFT'
@@ -497,6 +536,191 @@ jobs:
           func compareURL(repository: String, base: String, head: String) -> URL? {
               URL(string: "https://api.github.com/repos/" + repository +
                   "/compare/" + base + "..." + head)
+          }
+
+          func artifactsURL(repository: String, name: String) -> URL? {
+              guard var components = URLComponents(
+                  string: "https://api.github.com/repos/" + repository +
+                      "/actions/artifacts")
+              else { return nil }
+              components.queryItems = [
+                  URLQueryItem(name: "name", value: name),
+                  URLQueryItem(name: "per_page", value: "100"),
+              ]
+              return components.url
+          }
+
+          func workflowRunURL(repository: String, id: Int64) -> URL? {
+              URL(string: "https://api.github.com/repos/" + repository +
+                  "/actions/runs/" + String(id))
+          }
+
+          func githubDate(_ value: String) -> Date? {
+              let fractional = ISO8601DateFormatter()
+              fractional.formatOptions = [
+                  .withInternetDateTime, .withFractionalSeconds,
+              ]
+              if let date = fractional.date(from: value) { return date }
+              return ISO8601DateFormatter().date(from: value)
+          }
+
+          enum ArtifactLookup {
+              case missing
+              case present(Date)
+              case unreadable
+          }
+
+          enum ArtifactTrust {
+              case trusted
+              case untrusted
+              case unknown
+          }
+
+          struct ArtifactCandidate {
+              let created: Date
+              let artifact: [String: Any]
+          }
+
+          // Artifact names are not provenance: any workflow that can upload an
+          // artifact could otherwise mint a green full-validation checkpoint
+          // or suppress the backstop with a forged retry lease. Trust one only
+          // after its owning run proves to be this workflow's scheduled event
+          // on the same branch. The green checkpoint additionally requires
+          // that run's completed success; the attempt lease deliberately does
+          // not, because failed and still-running attempts are exactly what it
+          // throttles.
+          func artifactTrust(
+              artifact: [String: Any], repository: String, branch: String,
+              token: String, requireGreen: Bool) -> ArtifactTrust {
+              guard let run = artifact["workflow_run"] as? [String: Any],
+                    let id = (run["id"] as? NSNumber)?.int64Value,
+                    let url = workflowRunURL(repository: repository, id: id)
+              else { return .untrusted }
+              guard let data = queryAPI(url: url, token: token),
+                    let object = try? JSONSerialization.jsonObject(with: data),
+                    let workflowRun = object as? [String: Any],
+                    let event = workflowRun["event"] as? String,
+                    let runBranch = workflowRun["head_branch"] as? String,
+                    let path = workflowRun["path"] as? String,
+                    let status = workflowRun["status"] as? String
+              else { return .unknown }
+              // The run API spells workflow paths as the file plus its ref
+              // (`.github/workflows/ci.yml@main`), not as the file alone.
+              guard event == "schedule", runBranch == branch,
+                    path == ".github/workflows/ci.yml" ||
+                    path.hasPrefix(".github/workflows/ci.yml@")
+              else { return .untrusted }
+              if requireGreen {
+                  guard status == "completed",
+                        workflowRun["conclusion"] as? String == "success"
+                  else { return .untrusted }
+              }
+              return .trusted
+          }
+
+          // Stable artifact names keep these lookups bounded no matter how
+          // many release binaries later runs upload: the artifacts API can
+          // filter exactly one name even though each run publishes its own
+          // artifact instance. At most ten newest candidates are
+          // provenance-checked; abnormal duplicate piles cannot become an
+          // unbounded API scan.
+          func liveArtifactLookup(
+              repository: String, branch: String, name: String,
+              token: String, requireGreen: Bool) -> ArtifactLookup {
+              guard let url = artifactsURL(
+                  repository: repository, name: name),
+                    let data = queryAPI(url: url, token: token),
+                    let object = try? JSONSerialization.jsonObject(with: data),
+                    let response = object as? [String: Any],
+                    let artifacts = response["artifacts"] as? [[String: Any]]
+              else { return .unreadable }
+              var candidates: [ArtifactCandidate] = []
+              for artifact in artifacts {
+                  guard let expired = artifact["expired"] as? Bool
+                  else { return .unreadable }
+                  if expired { continue }
+                  // The API documents a nullable creation time. A timestampless
+                  // artifact proves neither a green checkpoint nor a live retry
+                  // lease, so it is equivalent to no artifact rather than a
+                  // schema failure that poisons every later lookup.
+                  if artifact["created_at"] is NSNull { continue }
+                  guard let created = artifact["created_at"] as? String,
+                        let createdDate = githubDate(created)
+                  else { return .unreadable }
+                  candidates.append(ArtifactCandidate(
+                      created: createdDate, artifact: artifact))
+              }
+              let ordered = candidates.sorted { $0.created > $1.created }
+              for candidate in ordered.prefix(10) {
+                  switch artifactTrust(
+                      artifact: candidate.artifact, repository: repository,
+                      branch: branch, token: token, requireGreen: requireGreen) {
+                  case .trusted:
+                      return .present(candidate.created)
+                  case .untrusted:
+                      continue
+                  case .unknown:
+                      return .unreadable
+                  }
+              }
+              return .missing
+          }
+
+          // The full-matrix backstop must survive GitHub dropping or delaying
+          // one schedule slot, but an absent green checkpoint must not turn
+          // every overlapping hourly batch into another full matrix while the
+          // first full validation is still running. Two artifacts separate
+          // those facts: the checkpoint proves a green full matrix, while the
+          // attempt lease only throttles retries. A failed or externally
+          // cancelled full attempt therefore delays the next full retry by at
+          // most a day without ever becoming green evidence. Artifact query
+          // or schema failures take the full-matrix direction: the cost is one
+          // heavier batch, while the opposite failure can leave environmental
+          // drift unvalidated indefinitely. Seven days plus six hours gives
+          // the weekly trigger room to be late without making ordinary hourly
+          // batches full.
+          func fullValidationDue(
+              repository: String, branch: String, token: String) -> Bool {
+              let cadence = TimeInterval((7 * 24 + 6) * 60 * 60)
+              switch liveArtifactLookup(
+                  repository: repository, branch: branch,
+                  name: "ci-full-validation-checkpoint", token: token,
+                  requireGreen: true) {
+              case .present(let checkpoint):
+                  if Date().timeIntervalSince(checkpoint) < cadence {
+                      return false
+                  }
+                  FileHandle.standardError.write(Data(
+                      "full-validation checkpoint is older than the cadence slack\n".utf8))
+              case .missing:
+                  FileHandle.standardError.write(Data(
+                      "no live full-validation checkpoint artifact\n".utf8))
+              case .unreadable:
+                  FileHandle.standardError.write(Data(
+                      "full-validation checkpoint query failed or was malformed\n".utf8))
+              }
+
+              let lease = TimeInterval(24 * 60 * 60)
+              switch liveArtifactLookup(
+                  repository: repository, branch: branch,
+                  name: "ci-full-validation-attempt", token: token,
+                  requireGreen: false) {
+              case .present(let attempt):
+                  if Date().timeIntervalSince(attempt) < lease {
+                      FileHandle.standardError.write(Data(
+                          "a full-validation attempt is inside its retry lease; keeping this batch incremental\n".utf8))
+                      return false
+                  }
+                  FileHandle.standardError.write(Data(
+                      "the full-validation attempt lease has expired; running the full matrix\n".utf8))
+              case .missing:
+                  FileHandle.standardError.write(Data(
+                      "no full-validation attempt lease exists; running the full matrix\n".utf8))
+              case .unreadable:
+                  FileHandle.standardError.write(Data(
+                      "full-validation attempt query failed or was malformed; running the full matrix\n".utf8))
+              }
+              return true
           }
 
           func isSHA(_ value: String) -> Bool {
@@ -605,6 +829,12 @@ jobs:
           else {
               FileHandle.standardError.write(Data(
                   "validation-base query lacks repository, branch or head metadata\n".utf8))
+              exit(0)
+          }
+          if environment["EVENT_NAME"] == "schedule" &&
+             fullValidationDue(
+                 repository: repository, branch: branch, token: token) {
+              print("cadence-full")
               exit(0)
           }
           var greenRuns: [BatchRun] = []
@@ -786,6 +1016,10 @@ jobs:
               exit "$checkpoint_rc"
             fi
             case "$checkpoint" in
+              cadence-full)
+                cold_cache=1
+                echo "full-validation checkpoint is absent or stale;" \
+                  "detection treats every package as dirty" ;;
               sha:*)
                 base=${checkpoint#sha:}
                 echo "validation base is the newest green batched run: $base" ;;
@@ -837,6 +1071,42 @@ jobs:
           fi
           echo "before=$base" >> "$GITHUB_OUTPUT"
           echo "cold-cache=$cold_cache" >> "$GITHUB_OUTPUT"
+      # Once detection chooses the full matrix, publish the retry lease before
+      # fan-out starts. The lease is not validation evidence: only the final
+      # green checkpoint artifact is. It exists so hourly batches that start
+      # while this uncancelled full matrix is still in flight — or after it
+      # fails — stay incremental instead of compounding one backstop into a
+      # fleet of overlapping full matrices. Artifact upload is still not part
+      # of the revision verdict: a service outage merely loses the throttle,
+      # which fails toward the safe but more expensive full-matrix direction.
+      - name: Write the full-validation attempt lease
+        if: github.event_name == 'schedule' && steps.validation-base.outputs.cold-cache == '1'
+        continue-on-error: true
+        run: |
+          {
+            printf 'run=%s\n' "$GITHUB_RUN_ID"
+            printf 'sha=%s\n' "$GITHUB_SHA"
+            date -u '+started=%Y-%m-%dT%H:%M:%SZ\n'
+          } > full-validation-attempt
+      - id: full-attempt-first
+        if: github.event_name == 'schedule' && steps.validation-base.outputs.cold-cache == '1'
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ci-full-validation-attempt
+          path: full-validation-attempt
+          retention-days: 7
+          overwrite: true
+      - if: steps.full-attempt-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.full-attempt-first.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ci-full-validation-attempt
+          path: full-validation-attempt
+          retention-days: 7
+          overwrite: true
       - name: Fetch the validation base
         env:
           BEFORE: ${{ steps.validation-base.outputs.before }}
@@ -2226,3 +2496,43 @@ jobs:
             echo "detection or a matrix leg did not complete successfully" >&2
             exit 1
           fi
+
+      # A deliberate scheduled full matrix becomes the cadence checkpoint
+      # only after the aggregate verdict above is green. The artifact's server-side
+      # creation time is what later batches read; the file contents are only
+      # provenance for a human inspecting the checkpoint. Keep the name
+      # stable so detection's exact-name artifact query stays bounded behind
+      # however many release-binary artifacts later runs upload.
+      - name: Write the full-validation checkpoint marker
+        if: success() && github.event_name == 'schedule' && needs.detect.outputs.cold-cache == '1'
+        continue-on-error: true
+        run: |
+          {
+            printf 'run=%s\n' "$GITHUB_RUN_ID"
+            printf 'sha=%s\n' "$GITHUB_SHA"
+            date -u '+completed=%Y-%m-%dT%H:%M:%SZ\n'
+          } > full-validation-checkpoint
+      - id: full-marker-first
+        if: success() && github.event_name == 'schedule' && needs.detect.outputs.cold-cache == '1'
+        uses: actions/upload-artifact@v7
+        # The checkpoint is an optimisation of later runner demand, not part
+        # of this revision's verdict. Retry a transient upload outage once,
+        # but never turn a green full matrix red because its marker could not
+        # be published; a batch after the attempt lease expires simply pays
+        # another full matrix and republishes it.
+        continue-on-error: true
+        with:
+          name: ci-full-validation-checkpoint
+          path: full-validation-checkpoint
+          retention-days: 30
+          overwrite: true
+      - if: steps.full-marker-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.full-marker-first.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ci-full-validation-checkpoint
+          path: full-validation-checkpoint
+          retention-days: 30
+          overwrite: true

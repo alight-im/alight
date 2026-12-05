@@ -523,6 +523,10 @@ run_embedded_script "$root/tarwin-security/check-crypto-embedded.sh" aarch64-non
 run_embedded_script "$root/tarwin-security/check-keys-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-security/check-revocation-wire-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-security/check-security-core-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+# The hardware entropy adapters are the architectural leaves of the security
+# entropy source: they exist only in a kernel image, so their no-allocation
+# compile evidence stands beside the portable security-core objects above.
+run_embedded_script "$root/tarwin-security/random/check-arch-entropy-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 if have nice; then
     run_embedded_script "$root/tarwin-power/check-acpi-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     run_embedded_script "$root/tarwin-power/check-calls-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
