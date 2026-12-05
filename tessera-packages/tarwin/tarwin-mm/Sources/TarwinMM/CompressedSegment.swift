@@ -121,6 +121,11 @@ public struct CompressedSegment: ~Copyable {
   private var serial: UInt64 = 0
   private var allAgeHeads = InlineArray<256, Int>(repeating: -1)
   private var lz4AgeHeads = InlineArray<256, Int>(repeating: -1)
+  /// Exact cardinality of every fixed age bucket. The pressure ladder's
+  /// availability snapshot sums at most the 256 coldness buckets rather than
+  /// walking compressed-block history.
+  private var allAgeCounts = InlineArray<256, Int>(repeating: 0)
+  private var lz4AgeCounts = InlineArray<256, Int>(repeating: 0)
 
   /// Original one-shard form. It remains the smallest compressed pool: one
   /// wired base page and one caller-owned slot array of at most 64 entries.
@@ -314,10 +319,24 @@ public struct CompressedSegment: ~Copyable {
     }
   }
 
+  private func ageCount(_ kind: CompressedAgeClass, _ age: Int) -> Int {
+    switch kind {
+    case .all: return allAgeCounts[age]
+    case .lz4: return lz4AgeCounts[age]
+    }
+  }
+
   private mutating func setAgeHead(_ kind: CompressedAgeClass, _ age: Int, _ value: Int) {
     switch kind {
     case .all: allAgeHeads[age] = value
     case .lz4: lz4AgeHeads[age] = value
+    }
+  }
+
+  private mutating func addAgeCount(_ kind: CompressedAgeClass, _ age: Int, _ delta: Int) {
+    switch kind {
+    case .all: allAgeCounts[age] += delta
+    case .lz4: lz4AgeCounts[age] += delta
     }
   }
 
@@ -334,6 +353,7 @@ public struct CompressedSegment: ~Copyable {
       setAgeLink(oldHead, kind, previous: slot, next: oldNext)
     }
     setAgeHead(kind, age, slot)
+    addAgeCount(kind, age, 1)
   }
 
   private mutating func unlinkAge(_ slot: Int, _ kind: CompressedAgeClass) {
@@ -349,6 +369,7 @@ public struct CompressedSegment: ~Copyable {
       setAgeLink(links.next, kind, previous: links.previous, next: ageLink(links.next, kind).next)
     }
     setAgeLink(slot, kind, previous: -2, next: -2)
+    if ageCount(kind, age) > 0 { addAgeCount(kind, age, -1) }
   }
 
   private func occupancyLinked(_ slot: Int) -> Bool {
@@ -658,6 +679,15 @@ public struct CompressedSegment: ~Copyable {
     return nil
   }
 
+  /// Exact number of live reclaim-path LZ4 blocks at or below a coldness
+  /// threshold. The fixed 256-entry age domain makes this availability
+  /// snapshot independent of compressed-pool capacity and history.
+  public borrowing func recompressCandidateCount(coldThreshold: UInt8) -> Int {
+    var total = 0
+    for age in 0...Int(coldThreshold) { total += lz4AgeCounts[age] }
+    return total
+  }
+
   /// Coldest reclaim-path block eligible for zstd recompression. zstd blocks
   /// already carry the background codec and never recompress again.
   public borrowing func recompressCandidate(coldThreshold: UInt8) -> CompressedPage? {
@@ -698,6 +728,16 @@ public struct CompressedSegment: ~Copyable {
       }
     }
     return nil
+  }
+
+  /// Exact number of live compressed blocks at or below a coldness
+  /// threshold, counting a shared immutable block once no matter how many
+  /// object entries reference it. This is the swap rung's constant-time
+  /// availability evidence; both codecs are swap eligible.
+  public borrowing func swapCandidateCount(coldThreshold: UInt8) -> Int {
+    var total = 0
+    for age in 0...Int(coldThreshold) { total += allAgeCounts[age] }
+    return total
   }
 
   /// Coldest compressed block eligible for encrypted swap. Shared immutable

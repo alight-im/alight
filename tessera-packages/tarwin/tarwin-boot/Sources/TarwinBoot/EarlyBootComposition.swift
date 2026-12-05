@@ -113,6 +113,21 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of mailbox binding against the
   /// immutable handoff memory map and caller-pinned physical memory.
   case wakeupMailboxBinding(X64WakeupMailboxBindingFailure)
+  /// aarch64 publication over the PSCI CPU_ON transport requires the
+  /// admitted PSCI artifact. Startup over a secure-monitor interface
+  /// whose presence, conduit and version-usable form were never proven is
+  /// not exact evidence.
+  case psciNotAdmitted
+  /// The complete PSCI artifact already exists. Re-validation cannot
+  /// replace it because the boot's authority is the first validated
+  /// mechanism description, not whichever bytes a later caller pins.
+  case psciAlreadyAdmitted
+  /// The unchanged failure evidence of flattened-device-tree `/psci`
+  /// validation when the handoff carries the device-tree root.
+  case psciTreeAdmission(AArch64PSCITreeFailure)
+  /// The unchanged failure evidence of fixed-ACPI-table PSCI validation
+  /// when the handoff carries only the ACPI root.
+  case psciACPIAdmission(AArch64PSCIACPIFailure)
   /// The composition's one secondary-startup drive attempt is already
   /// consumed. Consumption happens before the first machine-visible
   /// doorbell and is never reset, whether the drive completed or failed:
@@ -250,6 +265,11 @@ public struct EarlyBootComposition {
   /// physical memory. Machines without the mechanism, and every non-x64
   /// machine, carry no such object.
   public private(set) var x64WakeupMailbox: X64WakeupMailboxBinding?
+  /// The discovery path of the admitted aarch64 PSCI mechanism, present
+  /// only after the immutable handoff's device-tree root or fixed ACPI
+  /// table has proven the interface's presence and SMC conduit. Machines
+  /// of every other family carry no such object.
+  public private(set) var aarch64PSCIDiscovery: AArch64PSCIDiscoveryPath?
   /// Whether the seed words of the immutable admitted block have been
   /// proven nonzero. Validation is one-shot and changes no machine state,
   /// so it is not an IM-044 phase, but heap establishment cannot occur
@@ -432,6 +452,46 @@ public struct EarlyBootComposition {
     case .success(let binding):
       x64WakeupMailbox = binding
       return .success(binding)
+    }
+  }
+
+  /// Admit aarch64's PSCI CPU_ON mechanism as boot evidence through the
+  /// immutable handoff's firmware roots. The device-tree root is the
+  /// authoritative description when the block carries one, exactly as it
+  /// is for the processor inventory; the fixed ACPI table is the evidence
+  /// only when no device-tree root exists, because Tarwin has no other
+  /// firmware table the mechanism can live in. Both paths prove presence
+  /// and the SMC conduit an EL2 kernel requires; neither carries a
+  /// mechanism address to bind, because the doorbell is an architectural
+  /// secure-monitor call rather than memory firmware owns. Validation is
+  /// one-shot, changes no machine state and is therefore not an IM-044
+  /// phase, but aarch64 publication over the PSCI transport cannot occur
+  /// without this artifact.
+  @_semantics("tarwin.context.any")
+  public mutating func admitAArch64PSCI<S: ByteSource>(
+    _ source: S
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard aarch64PSCIDiscovery == nil else { return .failure(.psciAlreadyAdmitted) }
+    if info.deviceTree != 0 {
+      let tree = WindowedSource(source: source, base: info.deviceTree)
+      switch TarwinBoot.admitTreePSCI(tree) {
+      case .failure(let failure):
+        return .failure(.psciTreeAdmission(failure))
+      case .success:
+        aarch64PSCIDiscovery = .deviceTree
+        return .success(())
+      }
+    }
+    // One of the two roots is nonzero in every admitted handoff, so the
+    // fixed-table path always has its root; a zero root inside the table
+    // discovery itself remains the unchanged null-RSDP chain evidence.
+    switch TarwinBoot.admitACPIAArch64PSCI(source, rsdp: info.rsdp) {
+    case .failure(let failure):
+      return .failure(.psciACPIAdmission(failure))
+    case .success:
+      aarch64PSCIDiscovery = .acpiFixedTable
+      return .success(())
     }
   }
 
@@ -653,6 +713,9 @@ public struct EarlyBootComposition {
       } else {
         return .processorInventoryAbsentInHandoff
       }
+    }
+    if controller.transport == .psciCPUOn, aarch64PSCIDiscovery == nil {
+      return .psciNotAdmitted
     }
     guard inventoryFamily == controller.family else {
       return .processorInventoryFamilyMismatch(

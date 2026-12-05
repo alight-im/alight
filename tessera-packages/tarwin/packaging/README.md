@@ -307,10 +307,14 @@ tarwin-package-pack metacheck --package <archive> --metadata <metadata>
 ```
 
 Emission verifies the archive end to end first, then decodes the signed
-manifests the archive carries and cross-checks them against the archived
-objects: a manifest whose claimed boot-set archive, detached signature,
-kernel member digest, image size or image digest is not what the archive
-carries never becomes metadata. The kernel architecture is read from both
+manifests of both slots and every edition the archive carries and
+cross-checks them against that slot's archived objects: a manifest whose
+claimed boot-set archive, detached signature, kernel member digest, image
+size or image digest is not what the archive carries never becomes metadata.
+Because TRM1 names one image digest for an edition, the slot manifests must
+describe one train and their image objects must bind to the same size and
+digest; a missing or divergent slot-B object is not metadata emission can
+overlook. The kernel architecture and kernel digest are read from both
 boot-set kernel images and emission refuses the archive when they differ.
 The record is reproducible - one archive, one byte sequence on every host -
 so release automation checks reproduction with `metacheck`, which

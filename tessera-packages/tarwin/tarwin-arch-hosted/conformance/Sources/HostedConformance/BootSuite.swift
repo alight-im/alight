@@ -1,3 +1,5 @@
+import TarwinArchHostedBoot
+import TarwinArchHostedMachine
 import TarwinBoot
 
 // `boot.ab-fallback`: the protected A/B slot rules of TarwinBoot section 6.5
@@ -512,6 +514,327 @@ func makeBootABFallbackCase() -> HostedCase {
   }
 }
 
+
+// `boot.rollback`: anti-rollback admission and floor advancement over the
+// hosted secure element. The authentication bit is the verdict the boot-set
+// verifier supplies; everything that decides what may raise the floor, how
+// far it may move, what an older boot set is refused as, and whether the
+// floor survives firmware reset is tarwin-boot's production code driving the
+// secure element through its real mailbox registers.
+
+private struct HostedRollbackFirstBoot {
+  var transport = false
+  var floorStartedAtZero = false
+  var authenticationRefusals = false
+  var onlyConfirmedAuthenticAdvance = false
+  var floorAdvancedExactly = false
+  var rollbackAdmission = false
+  var confirmationFloorRule = false
+  var rolledBackUpdateFallback = false
+  var reset = false
+}
+
+private struct HostedRollbackSecondBoot {
+  var transport = false
+  var floorPersisted = false
+  var rollbackStillRefused = false
+  var floorNeverDecreases = false
+  var laterConfirmedAdvance = false
+}
+
+/// A rolled-back update is never entered: selection spends each of its
+/// tries, tarboot's refusal charge restarts, and the confirmed fallback slot
+/// is selected exactly when the rolled-back slot is exhausted.
+private func hostedRolledBackUpdateFallback(_ checks: inout HostedBootObservations) -> Bool {
+  let machine = HostedBootMachine()
+  defer { machine.release() }
+  guard machine.provision(hostedConfirmedA()), machine.armB() == .armed,
+    let armed = machine.stored
+  else {
+    checks.expect(false, "the rollback fallback machine arms its inactive slot")
+    return false
+  }
+  let granted = Int(armed.b.tries)
+  var selectedRolledBack = 0
+  var refusedRolledBack = 0
+  var restarts = 0
+  var wrongAdmission = 0
+  var fellBack = false
+
+  restartLoop: while restarts < hostedBootPatience {
+    var store = machine.store
+    let selection = selectProtectedBootSlot(&store, recoveryRequested: false)
+    switch selection {
+    case .slot(.b):
+      selectedRolledBack &+= 1
+      // The boot-set verifier authenticated the image but reports security
+      // version 4 to a machine whose monotonic floor is already 5.
+      if bootSetError(true, version: 4, floor: 5) == 2,
+        chargeRefusedBootSet(&store, selection: selection) == .restart
+      {
+        refusedRolledBack &+= 1
+      } else {
+        wrongAdmission &+= 1
+      }
+      restarts &+= 1
+    case .slot(.a):
+      fellBack = true
+      break restartLoop
+    case .recovery, .persistenceUncertain:
+      wrongAdmission &+= 1
+      restarts &+= 1
+    }
+  }
+
+  let holds = granted > 0 && selectedRolledBack == granted
+    && refusedRolledBack == granted && wrongAdmission == 0 && fellBack
+    && machine.stored?.active == 0 && machine.stored?.b.tries == 0
+    && machine.stored?.b.confirmed == false && machine.stored?.a.confirmed == true
+  checks.expect(
+    holds,
+    "a rolled-back update spends exactly its tries, is never entered and falls back")
+  return holds
+}
+
+/// The first boot: refuse floor movement for anything but the same
+/// authenticated confirmed slot, advance to its security version through the
+/// monotonic counter, then reset through firmware.
+private func hostedRollbackFirstBoot(
+  _ context: HostedCaseContext, _ checks: inout HostedBootObservations
+) -> HostedRollbackFirstBoot? {
+  let machine = context.machine
+  let configuration = HostedSecureElementConfiguration(
+    firmwareMeasurement: [UInt8](repeating: 0x42, count: 32),
+    counterCount: 2, slotCount: 2,
+    operationMicroseconds: 1, writeMicroseconds: 1)
+  guard machine.resetDomain.installSecureElement(configuration) != nil else {
+    return nil
+  }
+  return context.onCPU(0, {
+    var result = HostedRollbackFirstBoot()
+    var scratch = [UInt8](repeating: 0, count: 1024)
+    scratch.withUnsafeMutableBytes { scratchBytes in
+      guard let window = HostedSecureElementMailbox(machine: machine),
+        var element = SecureElementMailbox(registers: window, scratch: scratchBytes, pollLimit: 32)
+      else {
+        checks.expect(false, "tarwin-boot's secure-element driver binds the hosted mailbox")
+        return
+      }
+      result.transport = true
+      result.floorStartedAtZero = element.counter(0) == 0
+      checks.expect(
+        result.floorStartedAtZero, "a new installation's anti-rollback counter starts at zero")
+
+      // Authentication failure is TARWIN-B0001 whatever the floor; an
+      // authenticated boot set below the floor is TARWIN-B0002.
+      result.authenticationRefusals = bootSetError(false, version: 9, floor: 0) == 1
+        && bootSetError(true, version: 0, floor: 1) == 2
+        && bootSetError(true, version: 1, floor: 1) == 0
+        && bootSetError(true, version: 2, floor: 1) == 0
+      checks.expect(
+        result.authenticationRefusals,
+        "production admission distinguishes authentication failure, rollback and admission")
+
+      // Neither confirmation without authentication, authentication without
+      // confirmation, nor malformed slot state may touch the counter.
+      let unconfirmed = advanceConfirmedSlotSecurityFloor(
+        secureElement: &element, counter: 0,
+        slot: SlotState(tries: 3, confirmed: false), authenticated: true, version: 5)
+      let unauthenticated = advanceConfirmedSlotSecurityFloor(
+        secureElement: &element, counter: 0,
+        slot: SlotState(tries: 0, confirmed: true), authenticated: false, version: 5)
+      let malformed = advanceConfirmedSlotSecurityFloor(
+        secureElement: &element, counter: 0,
+        slot: SlotState(tries: 4, confirmed: true), authenticated: true, version: 5)
+      result.onlyConfirmedAuthenticAdvance = !unconfirmed && !unauthenticated && !malformed
+        && element.counter(0) == 0
+      checks.expect(
+        result.onlyConfirmedAuthenticAdvance,
+        "only the same authenticated confirmed boot can advance the floor")
+
+      result.floorAdvancedExactly = advanceConfirmedSlotSecurityFloor(
+        secureElement: &element, counter: 0,
+        slot: SlotState(tries: 0, confirmed: true), authenticated: true, version: 5)
+        && element.counter(0) == 5
+      checks.expect(
+        result.floorAdvancedExactly,
+        "a confirmed authentic version-5 boot raises the secure-element floor exactly to five")
+
+      result.rollbackAdmission = bootSetError(true, version: 4, floor: 5) == 2
+        && bootSetError(true, version: 5, floor: 5) == 0
+        && bootSetError(true, version: 6, floor: 5) == 0
+        && bootSetError(false, version: 6, floor: 5) == 1
+      checks.expect(
+        result.rollbackAdmission,
+        "after the advance, an older boot set is rollback while equal and newer are admitted")
+
+      // The pure admission-state rule agrees with the device transition:
+      // confirmation and authentication together can only raise or keep the
+      // floor, never lower it; either one missing leaves it unchanged.
+      result.confirmationFloorRule = confirmedFloor(
+        5, version: 4, authenticated: true, confirmed: true) == 5
+        && confirmedFloor(5, version: 6, authenticated: false, confirmed: true) == 5
+        && confirmedFloor(5, version: 6, authenticated: true, confirmed: false) == 5
+        && confirmedFloor(5, version: 6, authenticated: true, confirmed: true) == 6
+      checks.expect(
+        result.confirmationFloorRule,
+        "the floor admission rule is monotonic and bound to confirmed authentication")
+
+      result.rolledBackUpdateFallback = hostedRolledBackUpdateFallback(&checks)
+
+      result.reset = machine.reset(.warm)
+      checks.expect(result.reset, "the first boot resets through firmware")
+    }
+    return result
+  })
+}
+
+/// The next boot on the same platform: non-volatile rollback state survived
+/// the warm reset, still refuses the old train, cannot be driven backwards,
+/// and advances again only for a later confirmed authentic boot.
+private func hostedRollbackSecondBoot(
+  _ domain: HostedResetDomain, _ checks: inout HostedBootObservations
+) -> HostedRollbackSecondBoot? {
+  guard let machine = HostedMachine(
+    cpuCount: 1, counter: .manual(start: 2_000), resetDomain: domain)
+  else { return nil }
+  return machine.run(cpu: 0, {
+    var result = HostedRollbackSecondBoot()
+    var scratch = [UInt8](repeating: 0, count: 1024)
+    scratch.withUnsafeMutableBytes { scratchBytes in
+      guard let window = HostedSecureElementMailbox(machine: machine),
+        var element = SecureElementMailbox(registers: window, scratch: scratchBytes, pollLimit: 32)
+      else {
+        checks.expect(false, "the second boot's secure-element driver binds the hosted mailbox")
+        return
+      }
+      result.transport = true
+      result.floorPersisted = element.counter(0) == 5
+      checks.expect(
+        result.floorPersisted, "the anti-rollback counter survives the warm reset")
+      result.rollbackStillRefused = bootSetError(true, version: 4, floor: 5) == 2
+        && bootSetError(true, version: 5, floor: 5) == 0
+      checks.expect(
+        result.rollbackStillRefused,
+        "the older train remains rollback and the confirmed train remains admitted after reset")
+
+      let decrease = advanceConfirmedSlotSecurityFloor(
+        secureElement: &element, counter: 0,
+        slot: SlotState(tries: 0, confirmed: true), authenticated: true, version: 4)
+      result.floorNeverDecreases = !decrease && element.counter(0) == 5
+      checks.expect(
+        result.floorNeverDecreases,
+        "even confirmed authentication of an older version cannot move the counter backwards")
+
+      result.laterConfirmedAdvance = advanceConfirmedSlotSecurityFloor(
+        secureElement: &element, counter: 0,
+        slot: SlotState(tries: 0, confirmed: true), authenticated: true, version: 7)
+        && element.counter(0) == 7
+        && bootSetError(true, version: 5, floor: 7) == 2
+        && bootSetError(true, version: 7, floor: 7) == 0
+      checks.expect(
+        result.laterConfirmedAdvance,
+        "a later confirmed authentic train advances the persisted floor and supersedes the old one")
+    }
+    return result
+  })
+}
+
+private func hostedRollbackEvidence(
+  _ behavior: String, completed: Bool, failuresBefore: Int,
+  checks: HostedBootObservations, rows: inout [String], failures: inout [String]
+) {
+  let outcome: String
+  if !completed {
+    outcome = checks.failureCount == failuresBefore ? "incomplete" : "failed-incomplete"
+  } else {
+    outcome = checks.failureCount == failuresBefore ? "completed-passed" : "completed-failed"
+  }
+  rows.append("boot-rollback\t\(behavior)\t\(outcome)")
+  if outcome != "completed-passed" { failures.append(behavior) }
+}
+
+private func runHostedBootRollback(context: HostedCaseContext) -> (
+  outcome: HostedCaseOutcome?, failure: String?
+) {
+  var checks = HostedBootObservations()
+  var rows: [String] = []
+  var failedBehaviors: [String] = []
+
+  var before = checks.failureCount
+  guard let first = hostedRollbackFirstBoot(context, &checks) else {
+    return (nil, "the platform refused its secure element or first cpu entry")
+  }
+  let firstCompleted = first.transport && first.floorStartedAtZero
+    && first.authenticationRefusals && first.onlyConfirmedAuthenticAdvance
+    && first.floorAdvancedExactly && first.rollbackAdmission
+    && first.confirmationFloorRule && first.rolledBackUpdateFallback && first.reset
+  hostedRollbackEvidence(
+    "confirmed-authenticated-advance", completed: firstCompleted, failuresBefore: before,
+    checks: checks, rows: &rows, failures: &failedBehaviors)
+
+  before = checks.failureCount
+  guard context.machine.isReset else {
+    hostedRollbackEvidence(
+      "monotonic-floor-across-reset", completed: false, failuresBefore: before,
+      checks: checks, rows: &rows, failures: &failedBehaviors)
+    rows.append("boot-update-behavior\trollback-protection\tcompleted-failed")
+    return (HostedCaseOutcome(
+      status: .fail,
+      summary: "the first boot did not reset, so no second boot was observed",
+      rows: rows), nil)
+  }
+  guard context.machine.powerOff() else {
+    return (nil, "the reset machine refused host teardown")
+  }
+  guard let second = hostedRollbackSecondBoot(context.machine.resetDomain, &checks) else {
+    return (nil, "the second boot refused its machine or cpu entry")
+  }
+  let secondCompleted = second.transport && second.floorPersisted
+    && second.rollbackStillRefused && second.floorNeverDecreases
+    && second.laterConfirmedAdvance
+  hostedRollbackEvidence(
+    "monotonic-floor-across-reset", completed: secondCompleted, failuresBefore: before,
+    checks: checks, rows: &rows, failures: &failedBehaviors)
+
+  let rollbackHolds = failedBehaviors.isEmpty
+  rows.append(
+    "boot-update-behavior\trollback-protection\t"
+      + (rollbackHolds ? "completed-passed" : "completed-failed"))
+  return (HostedCaseOutcome(
+    status: rollbackHolds ? .pass : .fail,
+    summary: rollbackHolds
+      ? "rollback admission and the monotonic floor held across a warm reset"
+      : failedBehaviors.joined(separator: ","),
+    rows: rows), nil)
+}
+
+/// The acceptance-keyed hosted rollback case. It uses the production secure
+/// element mailbox driver and tarwin-boot's confirmed-slot floor operation;
+/// the hosted part supplies the monotonic non-volatile counter.
+func makeBootRollbackCase() -> HostedCase {
+  HostedCase(
+    key: "boot.rollback", suite: HostedSuiteName.bootUpdate,
+    title: "anti-rollback admission, floor advancement and persistence across reset",
+    cpuCount: 1
+  ) { context in
+    let result = runHostedBootRollback(context: context)
+    if let failure = result.failure {
+      return .notVerified(failure)
+    }
+    guard var outcome = result.outcome else {
+      return .notVerified("the rollback case produced no outcome")
+    }
+    if context.machine.frameFaultCount != 0 {
+      outcome = HostedCaseOutcome(
+        status: .fail,
+        summary: "machine-frame-faults:\(context.machine.frameFaultCount)",
+        rows: outcome.rows)
+    }
+    return outcome
+  }
+}
+
 func bootUpdateCases() -> [HostedCase] {
-  [makeBootABFallbackCase()]
+  [makeBootABFallbackCase(), makeBootRollbackCase()]
 }

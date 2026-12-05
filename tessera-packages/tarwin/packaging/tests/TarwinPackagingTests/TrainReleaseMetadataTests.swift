@@ -279,10 +279,9 @@ final class TrainReleaseMetadataTests: XCTestCase {
     let (root, _) = try makePublication()
     defer { try? FileManager.default.removeItem(at: root) }
     // Rewrite the manifest's image claim so the archive's index, hashed from
-    // the real bytes, can never agree with it. TRAIN-B.MAN is packed beside
-    // it but emission reads the A record, so both must stay consistent: the
-    // archive format does not authenticate either, the mismatch itself is
-    // what emission must refuse.
+    // the real bytes, can never agree with it. The archive format does not
+    // authenticate either slot's manifest; the mismatch itself is what
+    // emission must refuse.
     let image = imageBytes(5, count: 300_000)
     let train = TarwinTrainVersion(year: 26, month: 11, week: 1)!
     let targetRoot = sha256([UInt8]("system root".utf8))
@@ -364,6 +363,66 @@ final class TrainReleaseMetadataTests: XCTestCase {
     XCTAssertThrowsError(try decodeTrainReleaseMetadata(bytes)) { error in
       guard case TrainReleaseMetadataError.malformedMetadata = error else {
         return XCTFail("expected malformedMetadata, got \(error)")
+      }
+    }
+  }
+
+  func testEmissionRefusesAMissingSlotBManifest() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.removeItem(at: root.appendingPathComponent("TRAIN-B.MAN"))
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    XCTAssertThrowsError(try emitTrainReleaseMetadata(package: archive, output: output)) { error in
+      guard case TrainReleaseMetadataError.manifestInconsistent = error else {
+        return XCTFail("expected manifestInconsistent, got \(error)")
+      }
+    }
+  }
+
+  func testEmissionRefusesSlotImageObjectsThatDiffer() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var image = imageBytes(5, count: 300_000)
+    image[17] ^= 0xFF
+    try write(root, "IMAGE-B.TDL", image)
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    XCTAssertThrowsError(try emitTrainReleaseMetadata(package: archive, output: output)) { error in
+      guard case TrainReleaseMetadataError.imageInconsistent = error else {
+        return XCTFail("expected imageInconsistent, got \(error)")
+      }
+    }
+  }
+
+  func testEmissionRefusesSlotManifestsThatDescribeDifferentTrains() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    guard var manifest = FileManager.default.contents(
+      atPath: root.appendingPathComponent("TRAIN-B.MAN").path)
+    else { throw FixtureFailure.invalid }
+    manifest[5] ^= 2
+    try manifest.write(to: root.appendingPathComponent("TRAIN-B.MAN"), options: .atomic)
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    XCTAssertThrowsError(try emitTrainReleaseMetadata(package: archive, output: output)) { error in
+      guard case TrainReleaseMetadataError.manifestInconsistent = error else {
+        return XCTFail("expected manifestInconsistent, got \(error)")
       }
     }
   }

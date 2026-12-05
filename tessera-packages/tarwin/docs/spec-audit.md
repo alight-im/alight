@@ -1,4 +1,153 @@
 # Tarwin specification audit
+Round 141, first increment, at 17225: fold the Tarwin-affecting landed
+changes of 17188 to 17225. They are 17188 (memory reclamation availability
+became exact over real memory: `MemoryObjectSpace.compressionReclaimCandidateCount`
+is a constant-time count of privately owned, unpinned resident compression
+candidates, maintained incrementally through backing, sharing, pin and
+frozen-state transitions; the real-memory ladder composition compresses
+exactly the 32-page deficit out of 40 candidates and reaches the free-memory
+target through frames compression genuinely released, while a pass with only
+8 candidates and 30 pinned pages refreshes empty availability before jetsam
+escalation; section 13), 17195 (hosted scheduler machines compose exact
+heterogeneous processor evidence: invariant hosted operating capacities
+become machine-wide parts-per-billion capacity models, frequency energy is
+microwatts per machine-reference CPU of throughput, equal-capacity operating
+points remain distinct energy choices, cluster/core/sibling-leak topology is
+carried into `KernelSchedulerCPU`, and the composed storage is exercised
+against the real hosted machine boundary; preemption work is requested on
+the per-CPU exception stack and deferred exactly once to the interrupted
+thread's own stack, with refusal a composition fault; sections 5 and 12),
+17196 (virtio-block backend ownership became exact: reads, writes, flush,
+discard, write-zeroes and secure erase answer completed, definite
+pre-operation wait, I/O error or unsupported instead of throwing after an
+uncertain partial operation; `.wait` leaves storage and the request
+untouched, the device retains a validated chain and immutable operation
+snapshot behind backpressure, retries it before younger work on the same
+queue, cancels it only at reset and breaks a queue deterministically after
+malformed outer framing or memory/protocol failure; section 24), 17197
+(the production system-call dispatcher treats a successful `Thread.exit`
+as terminal dispatch exactly like `Process.exit`: the observer sees the
+completed call before the trap path is told to switch away rather than
+resume or reply to the exited thread; sections 10 and 11), 17198
+(tarboot centralized the panic-record variable attribute constant and now
+stores and admits only numeric attributes 6. This fold records the
+implementation exactly but does not count it as positive evidence for the
+required non-volatile boot-services-only handoff: UEFI's bit assignments
+make non-volatile plus boot-services access numeric 3, while 6 is
+boot-services plus runtime access and lacks non-volatile. The change is
+therefore a tarboot implementation defect outside this lane's ownership,
+not a decision to weaken section 28.4's warm-reset evidence; sections 6,
+28 and 30), 17199 (the machine-generation shared page is canonical,
+recorded centrally as SE-083: four atomic 64-bit words at the start of a
+naturally aligned 4 KiB or 16 KiB page carry sequence, version and the
+generation low/high pair; zero is unpublished, odd is an open replacement,
+even and nonzero is complete, exhaustion never wraps, both zero generation
+words mean physical hardware, provenance is deliberately omitted, restore
+separates invalidate from publish so no output can rely on pre-fresh-entropy
+state, and readers take one bounded coherent read that answers nothing for
+malformed versions, open replacement or persistent interference; sections
+10, 25 and 31), 17201 (the x64 machine-context probes now execute the real
+process-boundary switch where architectural CPUID evidence enumerates IBPB:
+the third-thread probe crosses the IBPB and return-stack overwrite while
+validating integer callee state, every YMM lane, x87/SSE control state,
+first-entry initial vector state and repeated continuations, the AVX-512
+probe applies the same discipline to the XSAVE process-switch form, and an
+automatic Linux host run continues into QEMU for the privileged evidence
+while absent IBPB remains an explicit bounded non-evidence marker; sections
+11, 12 and 34), 17202 (hosted sparse images gained durable zoned media
+state: a `<image>.zones` sidecar carries fixed geometry plus two
+generation-checksummed copies of every zone record, write-like operations
+are sequential within one zone and never cross its boundary, the image is
+synchronized before a write pointer is committed, byte-exact lost-completion
+replay under a new epoch is acknowledged without moving the pointer twice,
+open/close/finish/reset compose the zone state machine idempotently with
+reset zeroing for deterministic reuse, discard is not advertised on zoned
+media, and direct plus real scheduler/ring/service loopback tests exercise
+the behavior; this is a hosted medium model, not physical host-managed-drive
+evidence; section 20), 17206 (task process-registration memory joined the
+per-process charge, recorded centrally as TA-010: the object header,
+process slot, process call-state record and member-directory entry occupied
+by every created process are included in `occupiedProcessMemory`, admission
+and rollback remain pre-publication exact, termination reverses the charge
+with the process footprint, the job tree separately charges its `JobMember`
+slot, and per-image thread/handle backing arrays remain the next accounting
+term because their widths are image inputs; sections 11 and 13), 17207
+(KMetal command buffers record validated frozen mipmap-generation commands:
+encoding requires the live render context, re-resolved texture admission
+and both blit-source and blit-destination usage, records one-level textures
+as KMetal's exact no-op, refuses multisample mip chains, freezes dimensions,
+layer/mip counts, format, layout, compression token and usage, carries the
+command in captures and holds the texture until exactly that batch finishes;
+section 22), 17208 (`platform-tests.sh` now wires the measured-boot
+cold-remount qtest on suitably equipped macOS hosts: BlockQTest drives a
+q35 qtest machine with an isolated software TPM, extends a TRFS verified
+root into PCR 11 before the encrypted read-only mount and independently
+replays the measurement once for a generated fixture and once for the
+checked-in signed system-root corpus, while missing queue, compiler, QEMU
+or swtpm equipment is reported rather than failed; sections 6, 20, 25 and
+34), 17210 (TVISA hosted parity now covers whole-memory edge behavior and
+port I/O: page-crossing little-endian loads reassemble bytes, accesses
+crossing into unmapped memory fault without partial writes, narrow fault
+shape, read/write/execute permission faults, zero-extending widths,
+unaligned in-page access, non-executable fetch refusal, port-read and
+width-masked port-write exits, undefined port instructions on machines
+without port I/O and spurious or nonmatching interrupt acknowledgements all
+compare exit shape, registers, program counter, instruction count and the
+complete memory image between the hosted unit and interpreter; sections
+23, 24 and 34), 17211 (TRFSJournal converted to strict memory safety:
+raw sector buffers enter only through explicitly unsafe media, codec,
+committer, authenticated-read and fault-injection boundaries with lifetime,
+width, ownership and non-retention invariants, committer scratch is
+encapsulated while torn-write mutation remains explicitly unsafe, and the
+embedded cross-target gate enforces strict memory safety with warnings as
+errors; sections 8 and 20), 17214 (macOS 26 scanout mouse cancellation is
+no longer dropped: the output view forwards cancellation through the trusted
+input boundary, and because the guest wire has no cancellation subtype the
+HID translator clears every pressed host button and emits one zero-delta
+pointer frame at the cancellation position, while cancellation with no
+pressed buttons emits nothing; sections 19 and 22), 17218 (LibTessera's
+native `tessera.system` channel gained the attach request: it is the exact
+empty ordinal-derived request, its answer must be the matching empty reply
+or a propagated error, wire-format tests cover short buffers, transaction
+mismatch and broker refusal, benchmark coverage measures encode/reply, and
+the landing records that targeted compilation is obstructed by an unrelated
+macOS 27 `InlineArray` iteration dependency in tarwin-syscall launch while
+the package floor is macOS 26; section 31), 17220 (the durable zoned
+replay identity itself is now proven across close and reopen: only the same
+scheduler operation under a new epoch is acknowledged byte-identically at
+the end of the write pointer, while an unrelated operation there is refused
+as a random rewrite even when its bytes happen to match; section 20), 17223
+(the host-suite registry wires the rv64 syscall-entry on-target probe,
+repairs missing timeout and QEMU requirements so absent harness equipment is
+reported as missing evidence rather than a kernel failure, merges the
+duplicate scale registration into the canonical scale entry and covers the
+wiring in HostSuitesTests; section 34), and 17224 (the rv64 syscall-entry
+execution probe now covers the whole section 10.2 four-word result contract:
+a0 status, a1 detail and a2/a3 values are distinct and exact for the fold,
+complement and unknown-selector paths, while every non-result integer
+register plus scalar floating-point and complete vector state remains
+bit-exact across repeated ecalls under QEMU with Zicfilp and Zicfiss;
+sections 10 and 34).
+
+Sequences 17189, 17190, 17191, 17192, 17193, 17194, 17203, 17209, 17212,
+17213, 17216, 17217, 17219, 17221, 17222 and 17225 are KiOS work with no
+Tarwin implementation change in their landed paths. Sequences 17204 and
+17215 are continuous-integration or release automation; sequence 17205 is
+Cairn provenance documentation; none changes Tarwin implementation. Sequence 17200 is this
+audit system's own previous landing. Sequences from 17226 remain unaudited.
+Run here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the implementation-decision repair
+is recorded below.
+
+Decision-log integrity repaired in this increment: TA-010 is copied from
+the task package row and SE-083 from the security package row, both into
+central decisions. The tarwin-time TS numbering collision recorded in
+round 122 and distinct colliding identifiers AR-045, RC-014, SY-001 and
+SY-028 still require implementer renumbering. The tarboot panic-record
+attribute regression identified above requires an implementer correction;
+it is not recorded as a decision because the numeric value contradicts the
+UEFI attribute meanings the code comments claim.
+
 Round 140, first increment, at 17187: fold the Tarwin-affecting landed
 changes of 17155 to 17187. They are 17157 (the swap-victim rung scale
 benchmark's evidence was corrected so its victim directory depletes
@@ -8092,9 +8241,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarboot/Sources/Tarboot/PanicRecordRegion.swift`), types exactly
     those pages 9 (`writeSoCMemoryMap`) and stops on a declaration it
     cannot use (`tarboot/soc/Boot.swift`). The UEFI application keeps
-    1 MiB itself, the same pages at every boot through a
-    boot-services-only variable
-    (`FirmwareBootServices.reservePanicRecord`, `FirmwareExit.swift`).
+    1 MiB itself and intends to keep the same pages at every boot through
+    a boot-services-only variable (`FirmwareBootServices.reservePanicRecord`,
+    `FirmwareExit.swift`). At 17198 the implementation centralized the
+    attributes as numeric 6, which under UEFI is boot-services plus runtime
+    access and lacks non-volatile rather than the required non-volatile
+    boot-services form 3. Until tarboot is corrected this is negative
+    evidence for the warm-reset variable, not proof of it.
     Offset 208 is the region's address when its first byte is the
     commit byte, else zero. Host tests
     `soCPanicRecordRegionIsTheOneTheChainDeclares`,
