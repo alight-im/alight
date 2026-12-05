@@ -34,7 +34,9 @@ root as its only trust anchor.
   a small PT_TLS template; the loader-record directory for those slots;
   dispatch candidates, its TLS record and feature byte; two canonical-order
   native initializer records; and the machine's baseline target note. The
-  framework carries one exported tagged entry and one initializer. Both are
+  framework carries one exported tagged entry, one initializer and its own
+  PT_TLS template of distinct file-backed bytes in a small writable data
+  segment. Both are
   signed with the kernel's own Ed25519 and ML-DSA-65 code under a probe-only
   root (decision LD-128). The fixture writes nothing unless the loader admits
   both images on the host.
@@ -46,7 +48,7 @@ root as its only trust anchor.
 | `loader-target` | later train, missing CPU feature, other architectures, altered and expired together |
 | `loader-page` | page verified at page-in; outside the segment; altered after load (code and padding); image stays invalid afterwards |
 | `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS, feature and DISPATCH64 field records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the slot and referring data field receive the same selected virtual address, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back including the field; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
-| `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; after the initial layout closes its 64 KiB surplus, a late block gets a distinct signed TP-relative offset and initializes both existing thread blocks, while overlapping thread blocks are refused before any write |
+| `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; on every machine the closure's signed ProbeLib framework supplies its own distinct PT_TLS template for the late-image case: after the executable's initial layout closes its 64 KiB surplus, the framework's block gets a distinct signed TP-relative offset and initializes both existing thread blocks from the framework's relocated bytes, while overlapping thread blocks are refused before any write |
 | `loader-initializers` | on x64/rv64 the signed `.tirinit` plan emits nothing before its one-way seal, then emits exactly the signed canonical `(priority, function index)` order rather than text order |
 | `loader-process` | on every machine a missing `ProbeLib` is refused as `TIR-RT-0200` with nothing installed; the signed `ProbeLib` framework is then admitted, opened and installed before the executable, the executable import resolves through the framework's real dynamic export index, the process main thread receives the framework initializer before the executable's two canonical initializers, and process unload removes and closes images newest first |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
@@ -69,10 +71,11 @@ count of admission, a refusal, one page-in and each relocation pass
   exercised against a trusted CPU snapshot both with and without the optional
   feature, plus a refusal when feature observations are unavailable. Initial
   and later-image TLS memory initialization run through the loader's real
-  layout and template code on x64/rv64; the later-image case reuses the same
-  authenticated template shape rather than loading a second framework through
-  a dependency closure, and its two destinations are quiescent by construction
-  rather than running threads stopped and resumed by process management. The
+  layout and template code; the later-image case uses the signed ProbeLib
+  framework's own distinct authenticated template, admitted as a second image
+  of the dependency closure, and its two destinations are quiescent by
+  construction rather than running threads stopped and resumed by process
+  management. The
   independent aarch64 image has no relocation write before its import, so its
   rollback case proves a refusal leaves that slot in its signed state;
   rollback of earlier relocation writes is the x64/rv64 case above. The
