@@ -18,7 +18,8 @@ name: Release
 # - no concurrency group replaces one pending release dispatch with a newer
 #   one: every invocation gets an independent verdict, and same-tag races are
 #   resolved by the read-only tag checks before and after the build matrix
-#   rather than by cancelling a dispatch before it can start;
+#   plus atomic tag-ref creation at publication, rather than by cancelling a
+#   dispatch before it can start;
 # - the plan job refuses unknown packages, malformed or wrong-package tags
 #   and tags that conflict with another commit, so a bad invocation fails in
 #   seconds instead of after the whole build matrix has run — and one
@@ -111,19 +112,26 @@ name: Release
 #   their own uniquely named artifact, so retrying a leg after an uncertain
 #   upload response cannot strand the run behind an immutable artifact name.
 #   Publication itself is idempotent and retried once: a response lost after
-#   GitHub applied a create or upload resumes through the existing release
-#   and clobbering upload instead of hiding that partial success. Creation
-#   writes an invisible workflow-run marker into the release notes, including
-#   generated notes, before the atomic create. Resumption accepts only
-#   non-draft release state at the same target commit with the prerelease
-#   flag implied by the tag and a valid automation marker. A tag absent during
-#   planning requires this run's marker, so the loser of a same-tag race can
-#   never receive the winner's release or report success. A tag that already
-#   existed keeps the documented same-commit resume path through an earlier
-#   run's automation marker. A hand-made release without that marker is
-#   foreign state and is refused. Re-running a failed job keeps the same run
-#   id and can resume its earlier partial attempt either way. Semver-suffixed
-#   tags publish as GitHub prereleases.
+#   GitHub applied a tag creation, release creation or upload resumes through
+#   the existing state instead of hiding that partial success. Before release
+#   creation the automation atomically creates or verifies the tag ref at
+#   this commit through the Git refs API: release creation ignores its target
+#   argument when the tag already exists, so the read-only checks alone would
+#   leave a narrow wrong-commit race. The release is created without assets
+#   and its target, prerelease state and automation marker are verified
+#   before upload, so even mutation inside that create window cannot attach
+#   binaries to foreign state. Creation writes an invisible workflow-run
+#   marker into the release notes, including generated notes, before the
+#   create. Resumption accepts only non-draft release state at the same
+#   target commit with the prerelease flag implied by the tag and a valid
+#   automation marker. A tag absent during planning requires this run's
+#   marker, so the loser of a same-tag race can never receive the winner's
+#   release or report success. A tag that already existed keeps the
+#   documented same-commit resume path through an earlier run's automation
+#   marker. A hand-made release without that marker is foreign state and is
+#   refused. Re-running a failed job keeps the same run id and can resume its
+#   earlier partial attempt either way. Semver-suffixed tags publish as
+#   GitHub prereleases.
 
 on:
   workflow_dispatch:

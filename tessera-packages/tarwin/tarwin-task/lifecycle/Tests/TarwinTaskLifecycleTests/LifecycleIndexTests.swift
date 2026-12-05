@@ -358,6 +358,90 @@ final class LifecycleIndexTests: XCTestCase {
     }
   }
 
+  func testMemoryReleaseRetryDrainIsBoundedAndDoesNotStarveQueuedWork() {
+    withRegistry(capacity: 4) { registry in
+      _ = admitTestRecord(&registry, slot: 1, koid: 701, generation: 3)
+      _ = admitTestRecord(&registry, slot: 2, koid: 702, generation: 5)
+      for (slot, map) in [(1, UInt64(0x7100_0001)), (2, UInt64(0x7200_0001))] {
+        registry.records[slot].hasMap = true
+        registry.records[slot].map = map
+      }
+      XCTAssertTrue(registry.queueMemoryReleaseRetry(slot: 1, generation: 3))
+      XCTAssertTrue(registry.queueMemoryReleaseRetry(slot: 2, generation: 5))
+
+      var attempts: [Int] = []
+      var drain = registry.drainMemoryReleaseRetries(maximum: 1) { token in
+        attempts.append(token.slot)
+        return false
+      }
+      XCTAssertEqual(attempts, [1])
+      XCTAssertEqual(drain.popped, 1)
+      XCTAssertEqual(drain.releaseQueued, 0)
+      XCTAssertEqual(drain.stillPending, 1)
+      XCTAssertTrue(drain.remaining)
+
+      // The first refusal went behind the already queued second process when
+      // the first pass ended. Detaching the batch is what keeps a refusing
+      // process from consuming every bounded retry slot ahead of that work.
+      attempts.removeAll()
+      drain = registry.drainMemoryReleaseRetries(maximum: 2) { token in
+        attempts.append(token.slot)
+        return token.slot == 2
+      }
+      XCTAssertEqual(attempts, [2, 1])
+      XCTAssertEqual(drain.popped, 2)
+      XCTAssertEqual(drain.releaseQueued, 1)
+      XCTAssertEqual(drain.stillPending, 1)
+      XCTAssertTrue(drain.remaining)
+
+      attempts.removeAll()
+      drain = registry.drainMemoryReleaseRetries(maximum: 2) { token in
+        attempts.append(token.slot)
+        return true
+      }
+      XCTAssertEqual(attempts, [1])
+      XCTAssertEqual(drain.popped, 1)
+      XCTAssertEqual(drain.releaseQueued, 1)
+      XCTAssertEqual(drain.stillPending, 0)
+      XCTAssertFalse(drain.remaining)
+    }
+  }
+
+  func testMemoryReleaseRetryCannotBeReattributedToRecycledGeneration() {
+    withRegistry(capacity: 2) { registry in
+      _ = admitTestRecord(&registry, slot: 1, koid: 703, generation: 7)
+      registry.records[1].hasMap = true
+      registry.records[1].map = 0x7300_0001
+      XCTAssertTrue(registry.queueMemoryReleaseRetry(slot: 1, generation: 7))
+
+      // A genuinely pending retry pins the record through `hasMap`. This is
+      // the other possible state: an independent retry succeeded, teardown
+      // completed, and the now-stale chain entry survived recycling because
+      // removing it would require a population scan.
+      registry.records[1].hasMap = false
+      registry.records[1].map = 0
+      registry.recycleLocked(1)
+      XCTAssertEqual(registry.records[1].generation, 8)
+      XCTAssertTrue(registry.records[1].memoryReleaseRetryQueued)
+
+      registry.records[1].state = LifecycleProcessRecord.live
+      registry.records[1].koid = 704
+      registry.records[1].process = 1
+      registry.records[1].hasMap = true
+      registry.records[1].map = 0x7400_0001
+      var attempts: [Int] = []
+      let drain = registry.drainMemoryReleaseRetries(maximum: 4) { token in
+        attempts.append(token.slot)
+        return true
+      }
+      XCTAssertEqual(attempts, [])
+      XCTAssertEqual(drain.popped, 0)
+      XCTAssertFalse(drain.remaining)
+      XCTAssertTrue(registry.records[1].hasMap)
+      XCTAssertEqual(registry.records[1].map, 0x7400_0001)
+    }
+  }
+
   func testTerminationDrainBenchmarkWithLargeUnrelatedPopulation() {
     withRegistry(capacity: 16_384) { registry in
       withProjection(capacity: 16_384) { projection in

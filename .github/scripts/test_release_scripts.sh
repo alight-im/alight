@@ -1215,10 +1215,11 @@ echo "== publish_release.sh / reconcile_release_assets.sh / verify_release_asset
 # A fake gh release backend exercises the publication scripts end to end:
 # state is one directory per tag holding the asset files, so fixtures can
 # seed, inspect and corrupt the backend directly. Failure injection uses
-# GH_STUB_FAIL, a comma-separated list of once-only failures — upload,
-# create-applied, delete, delete-applied, download-partial — where the
-# *-applied variants apply the mutation and then drop the response, the
-# failure mode idempotent retry exists for.
+# GH_STUB_FAIL, a comma-separated list of once-only failures — tag-create,
+# tag-create-applied, upload, upload-applied, create-applied, delete,
+# delete-applied, download-partial — where the *-applied variants apply the
+# mutation and then drop the response, the failure mode idempotent retry
+# exists for.
 export RELEASE_RETRY_BACKOFF=0
 export RELEASE_RUN_ID=424242
 export RELEASE_TAG_STATE=absent
@@ -1230,13 +1231,6 @@ cat > "$ghbin/gh" <<'GHSTUB'
 #!/bin/bash
 set -euo pipefail
 state=$GH_STUB_STATE
-if [ "${1:-}" = api ]; then
-    printf 'generated release notes for fixture\n'
-    exit 0
-fi
-[ "${1:-}" = release ] || exit 2
-op=${2:-}
-shift 2 || exit 2
 
 fired() {
     key=$1
@@ -1251,6 +1245,72 @@ fired() {
     touch "$marker"
     return 0
 }
+
+if [ "${1:-}" = api ]; then
+    endpoint=${2:-}
+    case "$endpoint" in
+        'repos/{owner}/{repo}/releases/generate-notes')
+            printf 'generated release notes for fixture\n'
+            exit 0
+            ;;
+        'repos/{owner}/{repo}/git/refs')
+            ref=
+            sha=
+            shift 2
+            while [ "$#" -gt 0 ]; do
+                case $1 in
+                    -f)
+                        case $2 in
+                            ref=refs/tags/*) ref=${2#ref=refs/tags/} ;;
+                            sha=*) sha=${2#sha=} ;;
+                        esac
+                        shift 2
+                        ;;
+                    *) shift ;;
+                esac
+            done
+            [ -n "$ref" ] && [ -n "$sha" ] || exit 2
+            if fired tag-create; then
+                exit 1
+            fi
+            [ ! -e "$state/.refs/$ref" ] || exit 1
+            mkdir -p "$state/.refs"
+            printf '%s\n' "$sha" > "$state/.refs/$ref"
+            if fired tag-create-applied; then
+                exit 1
+            fi
+            exit 0
+            ;;
+        'repos/{owner}/{repo}/git/ref/tags/'*)
+            ref=${endpoint#'repos/{owner}/{repo}/git/ref/tags/'}
+            if [ -f "$state/.refs/$ref" ]; then
+                ref_value=$(cat "$state/.refs/$ref")
+            elif [ -d "$state/$ref" ]; then
+                # Release fixtures seed the release directory directly. Unless
+                # a test explicitly seeds or moves the ref, that shorthand
+                # represents the ordinary correct tag beside the release.
+                ref_value=deadbeef
+            else
+                exit 1
+            fi
+            case $ref_value in
+                tag:*) printf 'tag %s\n' "${ref_value#tag:}" ;;
+                *) printf 'commit %s\n' "$ref_value" ;;
+            esac
+            exit 0
+            ;;
+        'repos/{owner}/{repo}/git/tags/'*)
+            object=${endpoint#'repos/{owner}/{repo}/git/tags/'}
+            [ -f "$state/.tag-objects/$object" ] || exit 1
+            cat "$state/.tag-objects/$object"
+            exit 0
+            ;;
+        *) exit 2 ;;
+    esac
+fi
+[ "${1:-}" = release ] || exit 2
+op=${2:-}
+shift 2 || exit 2
 
 asset_args() {
     # Copy the positional (non-flag) file arguments into the release. Flags
@@ -1297,15 +1357,18 @@ case $op in
         ;;
     create)
         tag=$1; shift
-        # GitHub's create is the atomic same-tag race point: only one
-        # invocation can create the release for a tag.
+        # GitHub's create is the atomic same-release race point: only one
+        # invocation can create the release for a tag. When a tag ref already
+        # exists GitHub ignores the requested target and uses the ref instead,
+        # the race the publication script must close before uploading assets.
         [ ! -d "$state/$tag" ] || exit 1
         mkdir -p "$state/$tag"
         create_args=("$@")
+        requested_target=
         while [ "$#" -gt 0 ]; do
             case $1 in
                 --target)
-                    printf '%s\n' "$2" > "$state/$tag/.target"
+                    requested_target=$2
                     shift 2
                     ;;
                 --prerelease)
@@ -1319,6 +1382,23 @@ case $op in
                 *) shift ;;
             esac
         done
+        release_target=$requested_target
+        if [ -f "$state/.refs/$tag" ]; then
+            ref_value=$(cat "$state/.refs/$tag")
+            case $ref_value in
+                tag:*) release_target=$(cat "$state/.tag-objects/${ref_value#tag:}") ;;
+                *) release_target=$ref_value ;;
+            esac
+        fi
+        # A fixture can move the tag inside the narrow window after ref
+        # creation and before release creation. The create must not carry
+        # assets when that happens; the publication script has to detect the
+        # wrong target before its separate upload.
+        release_target=${GH_STUB_CREATE_TARGET:-$release_target}
+        printf '%s\n' "$release_target" > "$state/$tag/.target"
+        if [ -n "${GH_STUB_MOVE_REF_AFTER_CREATE:-}" ]; then
+            printf '%s\n' "$GH_STUB_MOVE_REF_AFTER_CREATE" > "$state/.refs/$tag"
+        fi
         asset_args "$state/$tag" "${create_args[@]}"
         if fired create-applied; then
             exit 1
@@ -1328,6 +1408,10 @@ case $op in
         tag=$1; shift
         [ -d "$state/$tag" ] || exit 1
         if fired upload; then
+            exit 1
+        fi
+        if fired upload-applied; then
+            asset_args "$state/$tag" "$@"
             exit 1
         fi
         asset_args "$state/$tag" "$@"
@@ -1401,6 +1485,53 @@ check "create landed the linux asset" 0 \
     cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
 check "create landed the macos asset" 0 \
     cmp "$pub_state/$pub_tag/tool-macos-arm64" "$pub_dist/tool-macos-arm64"
+check "publication created the tag at the target commit" 0 \
+    grep -Fxq deadbeef "$pub_state/.refs/$pub_tag"
+
+new_pub_fixture
+mkdir -p "$pub_state/.refs"
+echo cafebabe > "$pub_state/.refs/$pub_tag"
+check "conflicting existing tag refused before release creation" 1 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+expect_in "conflicting tag refusal names the foreign commit" "exists at cafebabe"
+check "conflicting tag did not create a release" 1 \
+    test -d "$pub_state/$pub_tag"
+
+new_pub_fixture
+mkdir -p "$pub_state/.refs"
+echo deadbeef > "$pub_state/.refs/$pub_tag"
+check "correct lightweight tag already present publishes" 0 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+
+new_pub_fixture
+mkdir -p "$pub_state/.refs" "$pub_state/.tag-objects"
+echo tag:annotated-object > "$pub_state/.refs/$pub_tag"
+echo deadbeef > "$pub_state/.tag-objects/annotated-object"
+check "correct annotated tag already present publishes" 0 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+
+new_pub_fixture
+check "dropped applied tag creation response resumes" 0 \
+    env GH_STUB_FAIL=tag-create-applied bash "$scripts/publish_release.sh" \
+        "$pub_tag" "$pub_dist" deadbeef
+check "resumed tag creation still lands assets" 0 \
+    cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
+
+new_pub_fixture
+check "wrong-target release creation rejected before upload" 1 \
+    env GH_STUB_CREATE_TARGET=cafebabe bash "$scripts/publish_release.sh" \
+        "$pub_tag" "$pub_dist" deadbeef
+expect_in "wrong-target create refusal names the foreign target" "targets cafebabe"
+check "wrong-target creation carried no assets" 1 \
+    test -e "$pub_state/$pub_tag/tool-linux-arm64"
+
+new_pub_fixture
+check "tag moved after creation rejected before upload" 1 \
+    env GH_STUB_MOVE_REF_AFTER_CREATE=cafebabe bash "$scripts/publish_release.sh" \
+        "$pub_tag" "$pub_dist" deadbeef
+expect_in "moved tag refusal names the foreign commit" "exists at cafebabe"
+check "moved tag carried no assets" 1 \
+    test -e "$pub_state/$pub_tag/tool-linux-arm64"
 
 new_pub_fixture
 check "create without notes uses generated notes" 0 \
@@ -1516,6 +1647,13 @@ check "dropped upload response retried" 0 \
     env GH_STUB_FAIL=upload bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
 check "retried upload landed the assets" 0 \
     cmp "$pub_state/$pub_tag/tool-macos-arm64" "$pub_dist/tool-macos-arm64"
+
+new_pub_fixture
+check "upload applied then response dropped resumes" 0 \
+    env GH_STUB_FAIL=upload-applied bash "$scripts/publish_release.sh" \
+        "$pub_tag" "$pub_dist" deadbeef
+check "resumed applied upload still carries both assets" 0 \
+    bash -c "cmp '$pub_state/$pub_tag/tool-linux-arm64' '$pub_dist/tool-linux-arm64' && cmp '$pub_state/$pub_tag/tool-macos-arm64' '$pub_dist/tool-macos-arm64'"
 
 new_pub_fixture
 check "create applied then response dropped resumes" 0 \
