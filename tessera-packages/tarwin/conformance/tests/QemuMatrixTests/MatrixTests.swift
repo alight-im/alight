@@ -56,6 +56,26 @@ import Testing
   #expect(findToolchain(["PATH": "/definitely-missing"]) == nil)
 }
 
+
+@Test func stageTwoHarnessIsSubmittedToTheCompileQueue() throws {
+  #expect(
+    matrixHarnessArguments(
+      swiftq: "swiftq", shell: "sh", script: "run.sh", isa: "arm", profile: "kernel")
+      == ["-n", "10", "swiftq", "run", "sh", "run.sh", "arm", "kernel"])
+
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: root) }
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  let queue = root.appendingPathComponent("swiftq").path
+  try Data("#!/bin/sh\nexit 0\n".utf8).write(to: URL(fileURLWithPath: queue))
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: queue)
+  #expect(matrixSwiftQCommand(environment: ["PATH": root.path]) == queue)
+  #expect(matrixSwiftQCommand(environment: ["PATH": root.path, "TARWIN_SWIFTQ": "swiftq"]) == queue)
+  #expect(matrixSwiftQCommand(environment: ["PATH": root.path, "TARWIN_SWIFTQ": queue]) == queue)
+  #expect(matrixSwiftQCommand(environment: ["PATH": root.path, "TARWIN_SWIFTQ": "missing-swiftq"]) == nil)
+  #expect(matrixSwiftQCommand(environment: ["PATH": "", "TARWIN_SWIFTQ": queue]) == queue)
+}
+
 @Test func matrixReportIsMachineReadableAndDoesNotOverclaim() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: root) }

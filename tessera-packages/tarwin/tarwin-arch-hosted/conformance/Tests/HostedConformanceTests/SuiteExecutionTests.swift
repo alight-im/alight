@@ -518,4 +518,38 @@ final class SuiteExecutionTests: XCTestCase {
         $0 == "trace-behavior\tpanic-warm-reset\tcompleted-passed"
       })
   }
+
+  func testMutexInheritanceHolds() {
+    let result = run("sync.mutex-inheritance")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "mutex inheritance wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "sync-behavior\tfifo-over-precedence\tcompleted-passed"
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "sync-behavior\townership-transferred-at-handoff\tcompleted-passed"
+      })
+  }
+
+  func testRwLockWriterPreferenceHolds() {
+    let result = run("sync.rwlock-writer-preference")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "reader-writer lock wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "sync-behavior\tdrain-hands-to-writer-alone\tcompleted-passed"
+      })
+  }
+
+  func testWaitQueueHolds() {
+    let result = run("sync.wait-queue")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "wait queue wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "sync-behavior\tcounted-wake-fifo\tcompleted-passed"
+      })
+  }
 }

@@ -867,4 +867,243 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 4)
   }
 
+  /// One real object space of `population` cold compressible anonymous
+  /// pages, fixed for the length of the closure. Setup is the caller's;
+  /// nothing here is timed.
+  private func withColdObjectSpace<Result>(
+    population: Int,
+    _ body: (borrowing MemoryObjectSpace) -> Result?
+  ) -> Result? {
+    var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: population)
+    var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: population)
+    var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: population)
+    var memoryIndex = MemoryObjectSpaceIndex()
+    let backing = UnsafeMutableRawPointer.allocate(byteCount: population * 4096, alignment: 4096)
+    defer { backing.deallocate() }
+    return objectSlots.withUnsafeMutableBufferPointer { objects in
+      entrySlots.withUnsafeMutableBufferPointer { entries in
+        pageSlots.withUnsafeMutableBufferPointer { pages in
+          let bytes = UnsafeMutableRawBufferPointer(start: backing, count: population * 4096)
+          guard let space = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pages, bytes: bytes,
+            index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+          else {
+            XCTFail("scale object space refused fixed storage")
+            return nil
+          }
+          let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+          defer { inputMemory.deallocate() }
+          for i in 0..<4096 { inputMemory[i] = i % 512 == 0 ? UInt8(i / 512) : 0x53 }
+          let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+          for _ in 0..<population {
+            guard let object = space.create(kind: .anonymous, pages: 1),
+              space.write(object, offset: 0, from: input)
+            else {
+              XCTFail("scale object space capacity is too small for its population")
+              return nil
+            }
+          }
+          for _ in 0..<5 { executeResidentAgingEpoch(space: space) }
+          return body(space)
+        }
+      }
+    }
+  }
+
+  /// Drain a cold resident population through single-segment compression
+  /// batches of exactly 32 pages against one fixed pool geometry, and answer
+  /// nanoseconds per batch. The pool is identical at every population so the
+  /// comparison isolates the population the candidate index and pool already
+  /// hold, never the geometry.
+  private func measureCompressionBatchDrain(population: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      let shards = 64
+      var storage = [UInt8](repeating: 0, count: shards * 4096)
+      var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecords = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positions = [Int](repeating: 0, count: shards)
+      var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+      var elapsed: UInt64?
+      var batchCount = 0
+      let result: Bool?? = storage.withUnsafeMutableBufferPointer { storageBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+            positions.withUnsafeMutableBufferPointer { positionBuffer in
+              directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+                withColdObjectSpace(population: population) { space in
+                  guard var pool = CompressedSegment(
+                    identity: 9900 + UInt64(population), storage: storageBuffer,
+                    slots: slotBuffer, shards: shardBuffer,
+                    shardPositions: positionBuffer)
+                  else {
+                    XCTFail("compression scale pool refused fixed storage")
+                    return false
+                  }
+                  var directory = CompressedPoolDirectory(records: directoryBuffer)
+                  guard let poolSegment = directory.register(capacity: UInt32(shards * 4096))
+                  else {
+                    XCTFail("compression scale directory refused registration")
+                    return false
+                  }
+                  let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+                  defer { scratchMemory.deallocate() }
+                  let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+                  var table = ReclaimTestTable()
+                  let start = Self.nanoseconds()
+                  while true {
+                    let report = executeCompressionBatch(
+                      space: space, pool: &pool, poolSegment: poolSegment,
+                      directory: &directory,
+                      coldThreshold: machineColdnessThresholds().cold,
+                      blocks: compressionBatchExecutionLimit(), frameScratch: scratch,
+                      table: &table,
+                      revokeTranslations: { _, _ in true })
+                    if report.failed != 0 {
+                      XCTFail("compression drain stopped at a failed candidate")
+                      return false
+                    }
+                    if report.attempted == 0 && !report.exhaustedCandidates {
+                      XCTFail("compression drain neither progressed nor exhausted")
+                      return false
+                    }
+                    if report.attempted != 0 { batchCount += 1 }
+                    if report.exhaustedCandidates { break }
+                  }
+                  elapsed = Self.nanoseconds() - start
+                  return true
+                }
+              }
+            }
+          }
+        }
+      }
+      guard result == true, let elapsed, batchCount != 0 else { return .infinity }
+      best = min(best, elapsed / UInt64(batchCount))
+    }
+    return Double(best)
+  }
+
+  func testCompressionBatchCostDoesNotGrowWithResidentPopulation() {
+    _ = measureCompressionBatchDrain(population: 96)
+    let small = measureCompressionBatchDrain(population: 96)
+    let large = measureCompressionBatchDrain(population: 768)
+    print(
+      "compression batch of 32 pages: \(small) ns among 96 resident, "
+        + "\(large) ns among 768")
+    XCTAssertLessThan(large, small * 6)
+  }
+
+  /// Drain a cold resident population through pool-wide compression batches
+  /// against two fixed multi-shard segments under one directory. Same
+  /// isolation as the single-segment drain: geometries are identical at
+  /// every population, so any growth is cost the compressed population or
+  /// the resident candidate index adds to one bounded batch.
+  private func measurePoolCompressionBatchDrain(population: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      let shards = 32
+      var storageA = [UInt8](repeating: 0, count: shards * 4096)
+      var storageB = [UInt8](repeating: 0, count: shards * 4096)
+      var slotsA = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var slotsB = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecordsA = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var shardRecordsB = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positionsA = [Int](repeating: 0, count: shards)
+      var positionsB = [Int](repeating: 0, count: shards)
+      var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 2)
+      var elapsed: UInt64?
+      var batchCount = 0
+      let result: Bool?? = storageA.withUnsafeMutableBufferPointer { storageBufferA in
+        storageB.withUnsafeMutableBufferPointer { storageBufferB in
+          slotsA.withUnsafeMutableBufferPointer { slotBufferA in
+            slotsB.withUnsafeMutableBufferPointer { slotBufferB in
+              shardRecordsA.withUnsafeMutableBufferPointer { shardBufferA in
+                shardRecordsB.withUnsafeMutableBufferPointer { shardBufferB in
+                  positionsA.withUnsafeMutableBufferPointer { positionBufferA in
+                    positionsB.withUnsafeMutableBufferPointer { positionBufferB in
+                      directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+                        withColdObjectSpace(population: population) { space in
+                          guard var poolA = CompressedSegment(
+                            identity: 9950 + UInt64(population), storage: storageBufferA,
+                            slots: slotBufferA, shards: shardBufferA,
+                            shardPositions: positionBufferA),
+                            var poolB = CompressedSegment(
+                              identity: 9960 + UInt64(population), storage: storageBufferB,
+                              slots: slotBufferB, shards: shardBufferB,
+                              shardPositions: positionBufferB)
+                          else {
+                            XCTFail("pool-wide scale pool refused fixed storage")
+                            return false
+                          }
+                          var directory = CompressedPoolDirectory(records: directoryBuffer)
+                          guard let indexA = directory.register(capacity: UInt32(shards * 4096)),
+                            let indexB = directory.register(capacity: UInt32(shards * 4096))
+                          else {
+                            XCTFail("pool-wide scale directory refused registration")
+                            return false
+                          }
+                          let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+                          defer { scratchMemory.deallocate() }
+                          let scratch = UnsafeMutableBufferPointer(
+                            start: scratchMemory, count: 4224)
+                          var table = ReclaimTestTable()
+                          let start = Self.nanoseconds()
+                          while true {
+                            let report = executePoolCompressionBatch(
+                              space: space, directory: &directory,
+                              coldThreshold: machineColdnessThresholds().cold,
+                              blocks: compressionBatchExecutionLimit(),
+                              frameScratch: scratch,
+                              table: &table,
+                              withPoolSegment: { index, body in
+                                if index == indexA { body(&poolA); return true }
+                                if index == indexB { body(&poolB); return true }
+                                return false
+                              },
+                              revokeTranslations: { _, _ in true })
+                            if report.failed != 0 || report.poolCapacityExhausted
+                              || report.segmentMissing
+                            {
+                              XCTFail("pool-wide compression drain stopped early")
+                              return false
+                            }
+                            if report.attempted == 0 && !report.exhaustedCandidates {
+                              XCTFail("pool-wide drain neither progressed nor exhausted")
+                              return false
+                            }
+                            if report.attempted != 0 { batchCount += 1 }
+                            if report.exhaustedCandidates { break }
+                          }
+                          elapsed = Self.nanoseconds() - start
+                          return true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      guard result == true, let elapsed, batchCount != 0 else { return .infinity }
+      best = min(best, elapsed / UInt64(batchCount))
+    }
+    return Double(best)
+  }
+
+  func testPoolCompressionBatchCostDoesNotGrowWithResidentPopulation() {
+    _ = measurePoolCompressionBatchDrain(population: 96)
+    let small = measurePoolCompressionBatchDrain(population: 96)
+    let large = measurePoolCompressionBatchDrain(population: 768)
+    print(
+      "pool-wide compression batch of 32 pages: \(small) ns among 96 resident, "
+        + "\(large) ns among 768")
+    XCTAssertLessThan(large, small * 6)
+  }
+
 }

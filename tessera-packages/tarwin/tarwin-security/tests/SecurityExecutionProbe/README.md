@@ -33,7 +33,7 @@ records the exception it raises.
 | `security-code-pointer` | a signed stored pointer authenticates and is called; the same pointer moved to another slot, used under another type tag, or stored unsigned is refused; (aarch64) the loader's process-IA primitive signs reproducibly under a pair distinct from the host pair and restores the host pair |
 | `security-stack` | the kernel's guard installs once from an entropy draw; a protected frame within bounds returns; one overrun by a word reaches the kernel's `__stack_chk_fail` before it returns; later frames are unaffected |
 | `security-gated-writer` | a direct store to a page table is refused; `GatedWriter.writePageTableEntry` refuses writable-and-executable, a writable mapping of code, kernel data, kernel code or a page table mapped to user, a table pointer naming a data page, and (aarch64) a kernel-executable user page; a valid entry is stored through the alias and the hardware walks it; the alias is unmapped again after the write; removal is walked too |
-| `security-protected-data` | a direct store to the protected run is refused; `KernelProtectedData` over `AliasProtectedMemoryPort` records an image, marks it executable, installs entitlements and creates a resource, each read back from the read-only run; direct stores to all three pages are still refused afterwards, the alias is unmapped and the interrupt state is what it was; removal; a port whose alias entry is already in use is refused. On x64 with supervisor protection keys the same lifetime runs over `KeyedProtectedMemoryPort` on a second run mapped writable under key 1, where the refusal is a protection-key fault |
+| `security-protected-data` | a direct store to the protected run is refused; `KernelProtectedData` over `AliasProtectedMemoryPort` records an image, marks it executable, installs entitlements and creates a resource, each read back from the read-only run; direct stores to all three pages are still refused afterwards, the alias is unmapped and the interrupt state is what it was; removal; a port whose alias entry is already in use is refused. On x64 with supervisor protection keys the same lifetime runs over `KeyedProtectedMemoryPort` on a second run mapped writable under key 1, where the refusal is a protection-key fault. On aarch64 with FEAT_S1POE the same lifetime runs over `KeyedProtectedMemoryPort` on a second run whose writable leaves carry overlay index 1, where the refusal is the closed overlay's permission fault |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
 `FAIL suite case` with the trap's cause and address, and the run fails. A
@@ -42,7 +42,7 @@ and is never counted as passing.
 
 | ISA | Controls armed | Not run |
 | --- | --- | --- |
-| aarch64 | PAN, WXN, PAC (instruction key A), BTI on guarded pages | — |
+| aarch64 | PAN, WXN, PAC (instruction key A), BTI on guarded pages; FEAT_S1POE where the CPU has it | permission overlay when the CPU has no FEAT_S1POE (always under QEMU) |
 | x64 | SMEP, SMAP, CR0.WP, NX | forged return (shadow stacks), mid-function branch (indirect branch tracking), code-pointer substitution |
 | rv64 | `sstatus.SUM` clear, Sv48 permissions; with a QEMU that models them, Zicfiss shadow stack and Zicfilp landing pads | code-pointer substitution; forged return and mid-function branch when QEMU has no Zicfiss or Zicfilp |
 
@@ -82,8 +82,11 @@ and is never counted as passing.
   for the per-CPU slot the architecture's gate primitive owns.
 - `security-protected-data` runs on one CPU, so it does not show two CPUs
   storing at once or an alias staying invisible to another CPU. The
-  protection-key rows need a CPU model with PKS (QEMU's `max` has it);
-  without it they are reported as not run. aarch64 and rv64 have no key
-  rows: neither port uses permission overlays.
+  protection-key rows need a CPU model with PKS (QEMU's `max` has it) and
+  the overlay rows one with FEAT_S1POE. QEMU's emulated aarch64 CPUs do
+  not implement the overlay extension, so under emulation the overlay rows
+  are reported as not run; they need hardware or an emulator that has the
+  feature. rv64 has no key rows: the architecture has neither keys nor
+  overlays.
 - Rows are development evidence. They are not acceptance records for the
   `security.*` cases of the conformance catalog.

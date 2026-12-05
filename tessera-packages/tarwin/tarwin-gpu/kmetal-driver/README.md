@@ -97,14 +97,34 @@ GPU address must be 4-byte aligned. Commit revalidates the pipeline and the
 arguments buffer and counts both, so neither the program memory nor the
 arguments memory can be reused while the device may still read the command;
 the pipeline-aware commit and finish forms are mandatory exactly as they are
-for a direct dispatch. `KMetalCommandBufferTests` runs the recorded blit
+for a direct dispatch. Draws are recorded in both direct and indexed forms:
+`drawPrimitives` keeps the exact primitive topology, vertex start and count,
+instance count and base instance, with a zero vertex or instance count an
+empty draw recorded exactly rather than refused or dropped;
+`drawIndexedPrimitives` additionally resolves the exact index byte count —
+the count times the 16- or 32-bit index width, overflow refusing the command —
+as a device-read range of one buffer of the same context at a naturally
+aligned offset, carries the signed base vertex exactly, and reads no index
+memory at all for a zero index count. Encoding validates the live context,
+the render operation class and the render pipeline of the same context, and
+freezes the pipeline facts; commit revalidates the pipeline and the index
+memory and counts both, so neither the program memory nor the index memory
+can be reused while the device may still read the command. The pipeline-aware
+commit and finish forms are mandatory for a batch containing a draw exactly
+as they are for one containing a dispatch. Vertex buffer bindings, render
+targets, family state and hardware-limit validation remain the family
+backend's command validation, since the generic pipeline admission
+deliberately does not interpret family-private state. `KMetalDrawTests`
+checks exact direct and indexed draw geometry, frozen pipeline evidence,
+index-memory resolution and lifetime drain of both pipeline and index
+memory, and every refusal. `KMetalCommandBufferTests` runs the recorded blit
 commands through a memory executor keyed by GPU address and checks the bytes,
 the refusals and the drain, plus flat encode/commit/finish cost over
 thousands of retired batches. `KMetalComputeDispatchTests` checks exact
 direct and indirect dispatch geometry, frozen pipeline evidence, GPU-address
 resolution, pipeline-aware lifetime drain of both pipeline and indirect
 arguments memory, and flat dispatch cost. Run
-`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch"`.
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch|KMetalDraw"`.
 
 ## Capture
 

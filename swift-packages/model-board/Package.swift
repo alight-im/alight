@@ -14,7 +14,8 @@ let package = Package(
   products: [.library(name: "ModelBoard", targets: ["ModelBoard"])],
   dependencies: [.package(path: "../swallowed-error-check")],
   targets: [
-    .target(name: "ModelBoard", plugins: errorCheck)
+    .target(name: "ModelBoard", plugins: errorCheck),
+    .testTarget(name: "ModelBoardTests", dependencies: ["ModelBoard"], plugins: errorCheck),
   ],
   swiftLanguageModes: [.v6]
 )

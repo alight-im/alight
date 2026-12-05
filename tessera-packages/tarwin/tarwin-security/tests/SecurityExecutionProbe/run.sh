@@ -71,7 +71,9 @@ for isa in "$@"; do
   if [ "$isa" = aarch64 ]; then
     $assemble -c "$security/ports/Sources/TarwinSecurityPortsAsm/Aarch64ProcessSigner.S" \
       -o "$work/ProcessSigner.o"
-    portsasm="$work/ProcessSigner.o"
+    $assemble -c "$security/ports/Sources/TarwinSecurityPortsAsm/Aarch64PermissionOverlay.S" \
+      -o "$work/PermissionOverlay.o"
+    portsasm="$work/ProcessSigner.o $work/PermissionOverlay.o"
   fi
   $compile -module-name TarwinSecurity \
     -emit-module -emit-module-path "$work/TarwinSecurity.swiftmodule" \

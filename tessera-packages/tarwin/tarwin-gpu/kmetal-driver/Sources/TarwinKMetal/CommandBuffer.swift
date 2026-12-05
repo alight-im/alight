@@ -9,6 +9,11 @@ public enum KMetalCommandKind: UInt8 {
   /// Run a compute pipeline whose thread space the device reads from a
   /// validated indirect-arguments buffer when execution reaches the command.
   case indirectDispatch = 4
+  /// Run a render pipeline over an explicit vertex and instance space.
+  case draw = 5
+  /// Run a render pipeline whose vertices the device reads through a
+  /// validated index buffer.
+  case indexedDraw = 6
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -24,10 +29,13 @@ public enum KMetalCommandRefusal: Equatable {
   case invalidRange
   /// Copy source and destination overlap under one binding.
   case overlapping
-  /// The pipeline does not resolve as a compute pipeline of this context.
+  /// The pipeline does not resolve as a pipeline of the kind this command
+  /// needs in this context.
   case invalidPipeline
   /// The dispatch thread space is not representable exactly.
   case invalidDispatch
+  /// The draw geometry is not representable exactly.
+  case invalidDraw
   /// The command storage is full.
   case full
   /// The command buffer was committed; it records nothing more.
@@ -123,6 +131,61 @@ public enum KMetalIndirectDispatchForm: UInt8, Equatable {
   }
 }
 
+/// The primitive topology of one draw. The values are the driver contract's
+/// own; a family backend maps them to its hardware's topology encoding.
+public enum KMetalPrimitiveKind: UInt8, Equatable {
+  case point = 1
+  case line = 2
+  case lineStrip = 3
+  case triangle = 4
+  case triangleStrip = 5
+}
+
+/// The width of one index in an indexed draw's index buffer.
+public enum KMetalIndexKind: UInt8, Equatable {
+  case uint16 = 1
+  case uint32 = 2
+
+  /// Bytes of one index.
+  public var bytes: UInt64 {
+    switch self {
+    case .uint16: return 2
+    case .uint32: return 4
+    }
+  }
+}
+
+/// One direct draw. The geometry is exact as the client expressed it: a zero
+/// vertex or instance count is an empty draw, recorded as such rather than
+/// refused or dropped. Vertex buffer bindings, render targets and hardware
+/// limits are the family backend's command validation: this record carries
+/// the pipeline, geometry and lifetime evidence every implementation needs.
+public struct KMetalRecordedDraw: Equatable {
+  public let primitive: KMetalPrimitiveKind
+  public let vertexStart: UInt64
+  public let vertexCount: UInt64
+  public let instanceCount: UInt64
+  public let baseInstance: UInt64
+  public let pipeline: KMetalRecordedPipeline
+}
+
+/// One indexed draw. `indices` is the validated device-read range the device
+/// reads the draw's indices from: exactly `indexCount` indices of `index`
+/// width from the buffer offset the client named, empty when `indexCount` is
+/// zero because the device reads nothing for an empty draw. `baseVertex` is
+/// signed exactly as the client expressed it. Vertex buffer bindings, render
+/// targets and hardware limits are the family backend's command validation.
+public struct KMetalRecordedIndexedDraw: Equatable {
+  public let primitive: KMetalPrimitiveKind
+  public let indexCount: UInt64
+  public let index: KMetalIndexKind
+  public let indices: KMetalBufferRange
+  public let baseVertex: Int64
+  public let instanceCount: UInt64
+  public let baseInstance: UInt64
+  public let pipeline: KMetalRecordedPipeline
+}
+
 /// One indirect compute dispatch. `arguments` is the validated device-read
 /// range the device reads when execution reaches the command; its contents
 /// deliberately are not copied or treated as command evidence at encode time.
@@ -157,6 +220,10 @@ public struct KMetalRecordedCommand: Equatable {
   public let dispatch: KMetalRecordedDispatch?
   /// The frozen indirect compute dispatch; nil for every other command.
   public let indirectDispatch: KMetalRecordedIndirectDispatch?
+  /// The frozen direct draw; nil for every other command.
+  public let draw: KMetalRecordedDraw?
+  /// The frozen indexed draw; nil for every other command.
+  public let indexedDraw: KMetalRecordedIndexedDraw?
 }
 
 /// Caller-owned storage of one command.
@@ -169,6 +236,8 @@ public struct KMetalCommandSlot {
   internal var value: UInt8 = 0
   internal var dispatch: KMetalRecordedDispatch?
   internal var indirectDispatch: KMetalRecordedIndirectDispatch?
+  internal var draw: KMetalRecordedDraw?
+  internal var indexedDraw: KMetalRecordedIndexedDraw?
 
   public init() {}
 }
@@ -236,7 +305,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     let slot = slots[index]
     return KMetalRecordedCommand(
       kind: slot.kind, destination: slot.destination, source: slot.source, value: slot.value,
-      dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch)
+      dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch,
+      draw: slot.draw, indexedDraw: slot.indexedDraw)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -250,7 +320,8 @@ public struct KMetalCommandBuffer: ~Copyable {
   private mutating func record(
     kind: KMetalCommandKind, destination: KMetalBufferRange, source: KMetalBufferRange?,
     value: UInt8, dispatch: KMetalRecordedDispatch? = nil,
-    indirectDispatch: KMetalRecordedIndirectDispatch? = nil
+    indirectDispatch: KMetalRecordedIndirectDispatch? = nil,
+    draw: KMetalRecordedDraw? = nil, indexedDraw: KMetalRecordedIndexedDraw? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -260,6 +331,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].value = value
     slots[count].dispatch = dispatch
     slots[count].indirectDispatch = indirectDispatch
+    slots[count].draw = draw
+    slots[count].indexedDraw = indexedDraw
     count += 1
     return nil
   }
@@ -555,25 +628,120 @@ public struct KMetalCommandBuffer: ~Copyable {
       threadsPerThreadgroup: nil, arguments: range)
   }
 
-  private func recordsDispatch() -> Bool {
-    for index in 0..<count
-    where slots[index].live && (slots[index].kind == .dispatch || slots[index].kind == .indirectDispatch)
-    {
+  private func recordsPipelineWork() -> Bool {
+    for index in 0..<count where slots[index].live && Self.isPipelineWork(slots[index].kind) {
       return true
     }
     return false
+  }
+
+  private static func isPipelineWork(_ kind: KMetalCommandKind) -> Bool {
+    switch kind {
+    case .dispatch, .indirectDispatch, .draw, .indexedDraw: return true
+    case .fill, .copy: return false
+    }
+  }
+
+  private func renderPipelineDescription(
+    _ pipeline: KMetalPipeline, context: borrowing KMetalContext,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalPipelineDescription? {
+    guard
+      let description = pipelines.resolve(pipeline, context: context),
+      description.kind == .render, description.operation == KMetalOperation.render
+    else { return nil }
+    return description
+  }
+
+  private func admitsRenderWork(_ context: borrowing KMetalContext) -> KMetalCommandRefusal? {
+    guard !committed else { return .committed }
+    if let refusal = admits(context) { return refusal }
+    guard context.permits(KMetalOperation.render) else { return .missingOperationClass }
+    return nil
+  }
+
+  /// Record a direct draw of `vertexCount` vertices starting at
+  /// `vertexStart`, instanced `instanceCount` times from `baseInstance`,
+  /// through the render pipeline `pipeline` (Tarwin.md sections 22.5, 22.6
+  /// and 22.8). A zero vertex or instance count is an empty draw, recorded
+  /// exactly. Vertex buffer bindings, render targets, family state and
+  /// hardware limits are the family backend's command validation; encoding
+  /// validates the live context, the render operation class and the render
+  /// pipeline of the same context, and freezes the pipeline facts so
+  /// execution never depends on a client reference that may close in flight.
+  public mutating func drawPrimitives(
+    pipeline: KMetalPipeline, primitive: KMetalPrimitiveKind,
+    vertexStart: UInt64, vertexCount: UInt64, instanceCount: UInt64, baseInstance: UInt64,
+    context: borrowing KMetalContext, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = renderPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    let draw = KMetalRecordedDraw(
+      primitive: primitive, vertexStart: vertexStart, vertexCount: vertexCount,
+      instanceCount: instanceCount, baseInstance: baseInstance,
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description))
+    return record(
+      kind: .draw, destination: Self.emptyRange(), source: nil, value: 0, draw: draw)
+  }
+
+  /// Record an indexed draw of `indexCount` indices of `index` width, read
+  /// by the device from `indexBufferOffset` of `indexBuffer` and displaced by
+  /// the signed `baseVertex`, instanced `instanceCount` times from
+  /// `baseInstance`. The exact index byte count must be representable and
+  /// resolve as a device-read range of one buffer of the same context, at a
+  /// naturally aligned offset; a zero index count is an empty draw the device
+  /// reads no index memory for. The same pipeline, context, family-resource
+  /// and hardware validation rules as `drawPrimitives` apply. Commit
+  /// revalidates the pipeline and the index memory and counts both, so
+  /// neither can be reused while the device may still read the command.
+  public mutating func drawIndexedPrimitives(
+    pipeline: KMetalPipeline, primitive: KMetalPrimitiveKind,
+    indexCount: UInt64, index: KMetalIndexKind,
+    indexBuffer: KMetalBuffer, indexBufferOffset: UInt64, baseVertex: Int64,
+    instanceCount: UInt64, baseInstance: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = renderPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    let width = indexCount.multipliedReportingOverflow(by: index.bytes)
+    guard !width.overflow else { return .invalidDraw }
+    let bytes = width.partialValue
+    var indices = Self.emptyRange()
+    if bytes != 0 {
+      guard indexBufferOffset % index.bytes == 0 else { return .invalidDraw }
+      guard
+        let range = buffers.range(
+          of: indexBuffer, offset: indexBufferOffset, bytes: bytes,
+          access: KMetalBufferAccess.deviceRead, context: context)
+      else { return .invalidRange }
+      indices = range
+    }
+    let draw = KMetalRecordedIndexedDraw(
+      primitive: primitive, indexCount: indexCount, index: index, indices: indices,
+      baseVertex: baseVertex, instanceCount: instanceCount, baseInstance: baseInstance,
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description))
+    return record(
+      kind: .indexedDraw, destination: Self.emptyRange(), source: nil, value: 0, indexedDraw: draw)
   }
 
   private static func validateBufferUses(
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: borrowing KMetalBufferTable
   ) -> Bool {
-    if slot.kind == .dispatch { return true }
+    if slot.kind == .dispatch || slot.kind == .draw { return true }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch,
         buffers.resolve(indirect.arguments.buffer, context: context) != nil
       else { return false }
       return true
+    }
+    if slot.kind == .indexedDraw {
+      guard let draw = slot.indexedDraw else { return false }
+      if draw.indices.bytes == 0 { return true }
+      return buffers.resolve(draw.indices.buffer, context: context) != nil
     }
     guard buffers.resolve(slot.destination.buffer, context: context) != nil else { return false }
     if let source = slot.source, buffers.resolve(source.buffer, context: context) == nil {
@@ -587,18 +755,34 @@ public struct KMetalCommandBuffer: ~Copyable {
     pipelines: borrowing KMetalPipelineTable
   ) -> Bool {
     let pipeline: KMetalRecordedPipeline?
-    if slot.kind == .dispatch {
+    let render: Bool
+    switch slot.kind {
+    case .dispatch:
       pipeline = slot.dispatch?.pipeline
-    } else if slot.kind == .indirectDispatch {
+      render = false
+    case .indirectDispatch:
       pipeline = slot.indirectDispatch?.pipeline
-    } else {
+      render = false
+    case .draw:
+      pipeline = slot.draw?.pipeline
+      render = true
+    case .indexedDraw:
+      pipeline = slot.indexedDraw?.pipeline
+      render = true
+    case .fill, .copy:
       return true
     }
     guard let pipeline,
       let description = pipelines.resolve(pipeline.ticket, context: context),
-      description.kind == .compute, description.operation == KMetalOperation.compute,
       pipeline.matches(description)
     else { return false }
+    if render {
+      guard description.kind == .render, description.operation == KMetalOperation.render
+      else { return false }
+    } else {
+      guard description.kind == .compute, description.operation == KMetalOperation.compute
+      else { return false }
+    }
     return true
   }
 
@@ -606,10 +790,15 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: inout KMetalBufferTable
   ) -> Bool {
-    if slot.kind == .dispatch { return true }
+    if slot.kind == .dispatch || slot.kind == .draw { return true }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch else { return false }
       return buffers.beginUse(indirect.arguments.buffer, context: context)
+    }
+    if slot.kind == .indexedDraw {
+      guard let draw = slot.indexedDraw else { return false }
+      if draw.indices.bytes == 0 { return true }
+      return buffers.beginUse(draw.indices.buffer, context: context)
     }
     guard buffers.beginUse(slot.destination.buffer, context: context) else { return false }
     if let source = slot.source, !buffers.beginUse(source.buffer, context: context) {
@@ -622,9 +811,15 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func endBufferUses(
     of slot: KMetalCommandSlot, buffers: inout KMetalBufferTable
   ) {
-    if slot.kind == .dispatch { return }
+    if slot.kind == .dispatch || slot.kind == .draw { return }
     if slot.kind == .indirectDispatch {
       if let indirect = slot.indirectDispatch { buffers.endUse(indirect.arguments.buffer) }
+      return
+    }
+    if slot.kind == .indexedDraw {
+      if let draw = slot.indexedDraw, draw.indices.bytes != 0 {
+        buffers.endUse(draw.indices.buffer)
+      }
       return
     }
     buffers.endUse(slot.destination.buffer)
@@ -636,11 +831,16 @@ public struct KMetalCommandBuffer: ~Copyable {
     pipelines: inout KMetalPipelineTable
   ) -> Bool {
     let ticket: KMetalPipeline?
-    if slot.kind == .dispatch {
+    switch slot.kind {
+    case .dispatch:
       ticket = slot.dispatch?.pipeline.ticket
-    } else if slot.kind == .indirectDispatch {
+    case .indirectDispatch:
       ticket = slot.indirectDispatch?.pipeline.ticket
-    } else {
+    case .draw:
+      ticket = slot.draw?.pipeline.ticket
+    case .indexedDraw:
+      ticket = slot.indexedDraw?.pipeline.ticket
+    case .fill, .copy:
       return true
     }
     guard let ticket else { return false }
@@ -654,21 +854,25 @@ public struct KMetalCommandBuffer: ~Copyable {
       pipelines.endUse(dispatch.pipeline.ticket)
     } else if slot.kind == .indirectDispatch, let indirect = slot.indirectDispatch {
       pipelines.endUse(indirect.pipeline.ticket)
+    } else if slot.kind == .draw, let draw = slot.draw {
+      pipelines.endUse(draw.pipeline.ticket)
+    } else if slot.kind == .indexedDraw, let draw = slot.indexedDraw {
+      pipelines.endUse(draw.pipeline.ticket)
     }
   }
 
   /// Submit explicitly (Tarwin.md section 22.8 rule 1) a batch with no
-  /// dispatch. Every buffer a recorded command names is validated again
-  /// against the live context and epoch — nothing submitted earlier is
+  /// dispatch or draw. Every buffer a recorded command names is validated
+  /// again against the live context and epoch — nothing submitted earlier is
   /// trusted — and then counts one use for each command that names it, so its
   /// memory cannot leave while the device may still hold the command. False,
   /// with nothing counted, when the context no longer admits work, any buffer
-  /// stopped resolving, or the batch contains a dispatch; such a batch is
-  /// never partially submitted.
+  /// stopped resolving, or the batch contains a dispatch or draw; such a
+  /// batch is never partially submitted.
   public mutating func commit(
     context: borrowing KMetalContext, buffers: inout KMetalBufferTable
   ) -> Bool {
-    guard !committed, !finished, count != 0, admits(context) == nil, !recordsDispatch()
+    guard !committed, !finished, count != 0, admits(context) == nil, !recordsPipelineWork()
     else { return false }
     for index in 0..<count where !Self.validateBufferUses(
       of: slots[index], context: context, buffers: buffers)
@@ -692,12 +896,12 @@ public struct KMetalCommandBuffer: ~Copyable {
     return true
   }
 
-  /// Submit explicitly a batch that may contain compute dispatches. Every
-  /// buffer and pipeline is revalidated against the live context and epoch,
-  /// then counted once per command that names it. The frozen dispatch facts
-  /// must still be exactly what the live pipeline admission resolves to.
-  /// False with nothing counted when any object stopped resolving; the batch
-  /// is never partially submitted.
+  /// Submit explicitly a batch that may contain compute dispatches and
+  /// draws. Every buffer and pipeline is revalidated against the live context
+  /// and epoch, then counted once per command that names it. The frozen
+  /// dispatch and draw facts must still be exactly what the live pipeline
+  /// admission resolves to. False with nothing counted when any object
+  /// stopped resolving; the batch is never partially submitted.
   public mutating func commit(
     context: borrowing KMetalContext, buffers: inout KMetalBufferTable,
     pipelines: inout KMetalPipelineTable
@@ -751,10 +955,11 @@ public struct KMetalCommandBuffer: ~Copyable {
   /// The executor's report that exactly this batch completed or was
   /// discarded: every buffer use `commit` counted ends (Tarwin.md section
   /// 22.6 rule 1). False when the buffer was never committed, was finished
-  /// before, or contains a dispatch; a dispatch batch must finish through the
-  /// pipeline-aware form so its pipeline use ends exactly once too.
+  /// before, or contains a dispatch or draw; such a batch must finish
+  /// through the pipeline-aware form so its pipeline use ends exactly once
+  /// too.
   public mutating func finish(buffers: inout KMetalBufferTable) -> Bool {
-    guard committed, !finished, !recordsDispatch() else { return false }
+    guard committed, !finished, !recordsPipelineWork() else { return false }
     finished = true
     for index in 0..<count {
       Self.endBufferUses(of: slots[index], buffers: &buffers)

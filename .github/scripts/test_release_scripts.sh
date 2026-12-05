@@ -754,6 +754,135 @@ EOF
     fi
     expect_in "dependency refusal names the mirror boundary" \
         "not published to the GitHub mirror"
+
+    # Tarwin release validation registrations are part of the plan's
+    # contract. Build a checkout-shaped fixture whose test target uses a
+    # custom lowercase path, exactly as the real packages do: class suites
+    # must resolve for packaging, while image validation may name whole test
+    # targets even though no suite type carries the target's name.
+    printf 'infrastructure\nlanguages/kmir\ntessera-packages/tarwin\n' \
+        > "$mirror/GITHUB_MIRROR_ALLOW_LIST.txt"
+    mkdir -p "$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests" \
+        "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageTests" \
+        "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageLinkTests"
+    cat > "$mirror/tessera-packages/tarwin/packaging/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "TarwinPackaging",
+    products: [
+        .executable(name: "tarwin-package-check", targets: ["check"]),
+        .executable(name: "tarwin-package-pack", targets: ["pack"]),
+    ],
+    targets: [
+        .executableTarget(name: "check"),
+        .executableTarget(name: "pack"),
+        .testTarget(
+            name: "TarwinPackagingTests",
+            dependencies: [],
+            path: "tests/TarwinPackagingTests"),
+    ]
+)
+EOF
+    cat > "$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests/ReleaseSuites.swift" <<'EOF'
+final class MirrorValidationTests {}
+final class PackageValidationTests {}
+final class PublicationValidationTests {}
+final class RecoveryMediaTests {}
+final class TrainPackageArchiveTests {}
+final class TrainReleaseMetadataTests {}
+EOF
+    cat > "$mirror/tessera-packages/tarwin/tarwin-image/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "TarwinImage",
+    products: [
+        .executable(name: "tarwin-image-link", targets: ["link"]),
+        .executable(name: "tarwin-image-sign", targets: ["sign"]),
+        .executable(name: "tarwin-image-stage", targets: ["stage"]),
+    ],
+    targets: [
+        .executableTarget(name: "link"),
+        .executableTarget(name: "sign"),
+        .executableTarget(name: "stage"),
+        .testTarget(
+            name: "TarwinImageTests",
+            dependencies: [],
+            path: "tests/TarwinImageTests"),
+        .testTarget(
+            name: "TarwinImageLinkTests",
+            dependencies: [],
+            path: "tests/TarwinImageLinkTests"),
+    ]
+)
+EOF
+    cat > "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageTests/ImageSuites.swift" <<'EOF'
+struct KernelCodeModelTests {}
+EOF
+    cat > "$mirror/tessera-packages/tarwin/tarwin-image/tests/TarwinImageLinkTests/LinkSuites.swift" <<'EOF'
+struct KernelImageLinkTests {}
+EOF
+
+    output_file="$work/github-output-packaging"
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$output_file" \
+        swift "$scripts/detect_dirty.swift" \
+        --release-info tessera-packages/tarwin/packaging \
+        --tag packaging-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        passes=$((passes + 1))
+        echo "ok   packaging release validation filters resolve"
+    else
+        failures=$((failures + 1))
+        echo "FAIL packaging release validation filters resolve (status $status)"
+        sed 's/^/     | /' "$work/last-out" | head -5
+    fi
+    check "packaging validation emits the mirror suite" 0 \
+        grep -Fq 'MirrorValidationTests' "$output_file"
+
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-image" \
+        swift "$scripts/detect_dirty.swift" \
+        --release-info tessera-packages/tarwin/tarwin-image \
+        --tag tarwin-image-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        passes=$((passes + 1))
+        echo "ok   image validation may name whole test targets"
+    else
+        failures=$((failures + 1))
+        echo "FAIL image validation may name whole test targets (status $status)"
+        sed 's/^/     | /' "$work/last-out" | head -5
+    fi
+
+    # Rename one registered packaging suite away. The plan must refuse before
+    # validation jobs start rather than rediscover the phantom filter there.
+    suites="$mirror/tessera-packages/tarwin/packaging/tests/TarwinPackagingTests/ReleaseSuites.swift"
+    sed 's/MirrorValidationTests/RenamedMirrorValidationTests/' "$suites" \
+        > "$work/ReleaseSuites.swift"
+    mv "$work/ReleaseSuites.swift" "$suites"
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-missing-validation" \
+        swift "$scripts/detect_dirty.swift" \
+        --release-info tessera-packages/tarwin/packaging \
+        --tag packaging-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   missing validation suite refused during planning"
+    else
+        failures=$((failures + 1))
+        echo "FAIL missing validation suite refused during planning (status $status)"
+    fi
+    expect_in "missing validation names the phantom filter" \
+        "MirrorValidationTests"
+    expect_in "missing validation explains the resolution failure" \
+        "name no test target or suite type"
 else
     echo "skipped detect_dirty.swift tests: no swift toolchain on PATH"
 fi

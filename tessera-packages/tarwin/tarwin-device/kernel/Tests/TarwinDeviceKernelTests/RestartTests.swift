@@ -41,7 +41,7 @@ final class RestartTests: XCTestCase {
     let first = host.board.isolated[0].epoch
     XCTAssertEqual(
       host.board.diagnostics,
-      [DeviceDiagnostic(code: .driverRestart, group: 7, epoch: first, failure: .terminated)])
+      [DeviceDiagnostic(code: .driverRestart, group: 7, epoch: first, node: node, failure: .terminated)])
     // The replacement's lease moves the data paths again.
     host.board.clock = 1_000 + budget
     _ = manager.slot(node)

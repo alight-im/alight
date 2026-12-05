@@ -79,11 +79,21 @@ public protocol DeviceCallMachine: CallMachine {
   /// lease to its `KernelDeviceRestarts` here. Called outside the device
   /// lock, before the creator's handle is installed.
   func slotCreated(lease: GroupLease, koid: UInt64)
+  /// A device-area diagnostic outside driver restart (Tarwin §35): today
+  /// exactly the `TARWIN-D0001` coverage refusal, raised once per refused
+  /// creation when the node's device is in no IOMMU group and so can never
+  /// be granted (DV-004). Called outside the device lock; it must not
+  /// sleep, allocate or reenter the device space. Rate limiting and the
+  /// binary or log encoding belong to the trace composition this hands the
+  /// typed event to.
+  func reportDeviceDiagnostic(_ diagnostic: DeviceDiagnostic)
 }
 
 extension DeviceCallMachine {
   @_semantics("tarwin.context.any")
   public func slotCreated(lease: GroupLease, koid: UInt64) {}
+  @_semantics("tarwin.context.any")
+  public func reportDeviceDiagnostic(_ diagnostic: DeviceDiagnostic) {}
 }
 
 /// A machine that maps no device registers: every `MmioRange.map` is
@@ -236,7 +246,15 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
     case .created(let index): slot = index
     case .exhausted: return failure(30)
     case .missing: return failure(20)
-    case .unassignable: return failure(10)
+    case .unassignable:
+      // The device is in no IOMMU group, so it can never be isolated and
+      // never granted: TARWIN-D0001 (Tarwin §35). One creation call reaches
+      // this answer at most once, retried or not, and the space has already
+      // released the device lock, so the report is exactly one event per
+      // refused creation outside every lock.
+      machine.reportDeviceDiagnostic(
+        DeviceDiagnostic(code: .deviceWithoutIommuCoverage, group: 0, epoch: 0, node: node))
+      return failure(10)
     case .refused: return failure(22)
     }
     let header = unsafe devices.pointee.header(of: slot)
