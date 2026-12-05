@@ -518,6 +518,22 @@ public struct DeviceKitManagerRuntime: Sendable {
 
   // MARK: - Removal
 
+  /// Commit `node` to section 8.7 removal before its first asynchronous
+  /// prepare or stop driver call. The visible lifecycle transition still
+  /// belongs to `nodeRemoved` after the removal script, but failure ownership
+  /// changes now: probe, start, power and restart answers already in flight
+  /// become inert, an already armed restart timer is retired so its queued
+  /// fire is stale, and a crash or hang can order only the idempotent kill,
+  /// never a replacement for a device that is leaving. Removal has no cancel
+  /// operation, so repeating the commitment is inert. Unknown nodes are
+  /// inert; the shell commits exactly the scripted nodes it supervises.
+  public mutating func nodeRemovalBegan(_ node: UInt64) {
+    guard var supervisor = supervisors[node] else { return }
+    supervisor.commitRemoval()
+    supervisors[node] = supervisor
+    restartTimers[node] = nil
+  }
+
   /// The device left the machine in any state (section 8.3 row "Any"). The
   /// node stops being supervised: its restart timer is retired, its process
   /// membership is unbound, and a shared process keeps running for its

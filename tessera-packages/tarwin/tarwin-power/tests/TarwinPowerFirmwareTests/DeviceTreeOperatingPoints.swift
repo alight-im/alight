@@ -151,24 +151,31 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
   // The firmware lists the little table out of frequency order, and puts one
   // table before `/cpus` and one after it under `/soc`.
   private func phone() -> TreeNode {
-    machine(
-      cpus: (0..<4).map { cpu(UInt64($0), table: [10], coefficient: littleCoefficient,
-          capacity: 400) }
-        + (0..<4).map { cpu(0x100 + UInt64($0), table: [11], coefficient: 450, capacity: 1_024) },
-      before: [
-        table("opp-table-little", handle: 10, [2, 0, 1].map {
-          point(
-            littleHz[$0], microvolts: [littleVolts[$0]], latency: 50_000,
-            level: UInt32($0 + 1))
-        })
-      ],
+    let littleCPUs = (0..<4).map {
+      cpu(UInt64($0), table: [10], coefficient: littleCoefficient, capacity: 400)
+    }
+    let bigCPUs = (0..<4).map {
+      cpu(0x100 + UInt64($0), table: [11], coefficient: 450, capacity: 1_024)
+    }
+    let littlePoints = [2, 0, 1].map {
+      point(
+        littleHz[$0], microvolts: [littleVolts[$0]], latency: 50_000,
+        level: UInt32($0 + 1))
+    }
+    var bigPoints: [TreeNode] = []
+    for index in 0..<4 {
+      let microvolts: [UInt32] = [900_000, 850_000, 950_000]
+      bigPoints.append(
+        point(
+          bigHz[index], microvolts: microvolts, microwatts: [bigWatts[index]],
+          level: UInt32(0x20 + index), turbo: index == 3, suspend: index == 0))
+    }
+    return machine(
+      cpus: littleCPUs + bigCPUs,
+      before: [table("opp-table-little", handle: 10, littlePoints)],
       after: [
         TreeNode("soc", [("compatible", .text("simple-bus"))], [
-          table("opp-table-big", handle: 11, (0..<4).map {
-            point(
-              bigHz[$0], microvolts: [900_000, 850_000, 950_000], microwatts: [bigWatts[$0]],
-              level: UInt32(0x20 + $0), turbo: $0 == 3, suspend: $0 == 0)
-          })
+          table("opp-table-big", handle: 11, bigPoints)
         ])
       ])
   }
@@ -437,7 +444,7 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     built.initialize(
       repeating: FrequencyControlPoint(hz: .max, control: .max, transitionNanoseconds: .max))
     defer {
-      built.deinitialize(count: operating.count)
+      built.deinitialize()
       built.deallocate()
     }
     let written = operating.withUnsafeBufferPointer {

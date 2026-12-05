@@ -322,7 +322,16 @@ The port, `PerformanceRequestPort`, is the architecture's:
 performance levels. From ACPI, `TarwinPowerACPI` gives the pieces:
 `acpiFrequencyControlPoints` (a `_PSS` table's control values),
 `acpiFrequencyCoordination` (`_PSD`), `acpiCollaborativeScale` and
-`acpiCollaborativeRequest` (`_CPC`).
+`acpiCollaborativeRequest` (`_CPC`). On a devicetree machine
+`deviceTreeFrequencyClusters` forms the actuator's three tables from the
+operating-point read: one cluster for the CPUs of an `opp-shared` table
+(the binding proves they switch together, not that one control write is
+enough, so every member conservatively writes), one cluster per CPU when
+the table is shared only as data, one copied control-point slice per used
+table, and `noCluster` for a CPU with no table or whose table cannot be
+requested because a point states no `opp-level` (PW-159). The formation validates
+before writing, copies no shared table twice and stays proportional to the
+CPUs, tables and points at 4,096 independent CPUs.
 
 Not admitted: `_PCT` control through an I/O port, and registers in a platform
 communication channel (most ARM server `_CPC` tables), whose transaction

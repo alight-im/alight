@@ -359,3 +359,115 @@ public struct HardwareRemovalBatchExecution: Equatable, Sendable {
     }
   }
 }
+
+/// The result of completing one removal driver call through
+/// `DeviceKitHardwareRemovalCoordinator`. `lifecycle` is empty until the
+/// batch-wide barrier; at the barrier it is exactly the merged result of
+/// retiring every removed node from manager supervision, in deterministic
+/// leaf-to-root plan order.
+public struct DeviceKitRemovalCompletion: Equatable, Sendable {
+  public let batch: HardwareRemovalBatchAdvance
+  public let lifecycle: ManagerDecision
+
+  public init(batch: HardwareRemovalBatchAdvance, lifecycle: ManagerDecision) {
+    self.batch = batch
+    self.lifecycle = lifecycle
+  }
+}
+
+/// Composition of one reconciliation plan's removal batch with the manager
+/// lifecycle runtime (DV-165). The coordinator closes the asynchronous
+/// hot-unplug race that neither piece can close alone: before the first
+/// prepare or stop driver call is issued, every scripted node is committed
+/// to removal in the runtime, so an in-flight probe/start/power answer, a
+/// restart timer, a crash or a hang cannot bind or relaunch a driver for a
+/// device that is leaving. Only after every independent subtree reaches the
+/// batch barrier does the coordinator retire the nodes from supervision,
+/// exactly once, in the same leaf-to-root order the plan scripted.
+///
+/// The shell still transports every `HardwareRemovalBatchCall`, executes the
+/// returned supervisor actions, applies the reconciliation plan's registry
+/// mutation and additions through `DeviceRootInventoryMirror.apply`, and
+/// drains log records. A driver-visible prepare or stop failure does not
+/// veto removal; `HardwareRemovalBatchExecution` owns that record.
+public struct DeviceKitHardwareRemovalCoordinator: Equatable, Sendable {
+  public private(set) var batch: HardwareRemovalBatchExecution
+  /// Unique scripted nodes in first-use order. For an orderly script that is
+  /// the prepare phase's leaf-to-root order; for surprise removal it is the
+  /// stop order. Independent trees keep the plan's deterministic order.
+  private let nodes: [UInt64]
+  private var lifecycleFinished = false
+
+  /// Nil when the plans overlap and therefore cannot be one exact concurrent
+  /// batch. An empty removal set is representable and finishes immediately.
+  public init?(plan: HardwareReconciliationPlan) {
+    guard let batch = HardwareRemovalBatchExecution(removals: plan.removals) else { return nil }
+    var seen: Set<UInt64> = []
+    var nodes: [UInt64] = []
+    for removal in plan.removals {
+      for step in removal.script where seen.insert(step.node).inserted {
+        nodes.append(step.node)
+      }
+    }
+    self.batch = batch
+    self.nodes = nodes
+  }
+
+  public var finished: Bool { batch.finished }
+  public var outstandingCalls: [HardwareRemovalBatchCall] { batch.outstandingCalls }
+  public var failures: [HardwareRemovalBatchFailure] { batch.failures }
+
+  /// Commit every scripted node to removal, then issue the first serialized
+  /// call of each independent subtree. Calling this again is an inventory of
+  /// the same outstanding calls, never duplicated work; the runtime
+  /// commitments are idempotent as well.
+  @discardableResult
+  public mutating func start(runtime: inout DeviceKitManagerRuntime)
+    -> [HardwareRemovalBatchCall]
+  {
+    for node in nodes { runtime.nodeRemovalBegan(node) }
+    return batch.start()
+  }
+
+  /// Retry one exact outstanding call whose transport was lost before any
+  /// answer could have been generated.
+  public mutating func retry(_ call: HardwareRemovalBatchCall) -> HardwareRemovalBatchCall? {
+    batch.retry(call)
+  }
+
+  /// Complete one exact outstanding driver call. When this reaches the
+  /// batch-wide barrier, the same serialized event also retires every removed
+  /// node from the lifecycle runtime and returns the merged process-stop
+  /// effects. A stale or foreign answer changes neither side.
+  public mutating func complete(
+    _ call: HardwareRemovalBatchCall, result: Result<Void, DriverError>,
+    runtime: inout DeviceKitManagerRuntime, at now: UInt64
+  ) -> DeviceKitRemovalCompletion {
+    let advance = batch.complete(call, result: result)
+    var lifecycle = ManagerDecision()
+    if case .finished = advance {
+      lifecycle = finishLifecycle(runtime: &runtime, at: now)
+    }
+    return DeviceKitRemovalCompletion(batch: advance, lifecycle: lifecycle)
+  }
+
+  /// Retire the plan's nodes from supervision after the batch barrier. This
+  /// is idempotent and separate so an already-finished empty batch can be
+  /// finalized through the same path; normal execution reaches it from
+  /// `complete` exactly once.
+  @discardableResult
+  public mutating func finishLifecycle(
+    runtime: inout DeviceKitManagerRuntime, at now: UInt64
+  ) -> ManagerDecision {
+    guard batch.finished, !lifecycleFinished else { return .empty }
+    lifecycleFinished = true
+    var merged = ManagerDecision()
+    for node in nodes {
+      let decision = runtime.nodeRemoved(node, at: now)
+      merged.nodeActions.append(contentsOf: decision.nodeActions)
+      merged.pings.append(contentsOf: decision.pings)
+      merged.restartTimers.append(contentsOf: decision.restartTimers)
+    }
+    return merged
+  }
+}
