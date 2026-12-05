@@ -3,9 +3,10 @@ import Foundation
 // Host driver for check-tree.sh: builds the machine tree the stand-in
 // would build for a synthetic machine — a MADT with four enabled
 // processors and one disabled, a GIC distributor, redistributor region and
-// ITS, and a memory map of one contiguous RAM block with holes — and writes
-// the flattened tree to the file named by the first argument. Exits nonzero
-// with a message when the evidence read or the build is wrong.
+// ITS, an IORT with one SMMUv3 and a memory map of one contiguous RAM block
+// with holes — and writes the flattened tree to the file named by the first
+// argument. Exits nonzero with a message when the evidence read or the build
+// is wrong.
 
 func write32(_ at: UnsafeMutableRawPointer, _ value: UInt32) {
   at.storeBytes(of: value, as: UInt32.self)
@@ -60,6 +61,30 @@ func makeMADT(_ table: UnsafeMutableRawPointer) -> Int {
   cursor += 20
   write32le(table.advanced(by: 4), UInt32(cursor))
   return cursor
+}
+
+/// An IORT with one fixed-format SMMUv3 node: base 0x9050000 and QEMU
+/// virt's contiguous event, PRI, command-sync and error GSIVs. The IORT's
+/// field order has GERR before sync; the tree's order does not.
+func makeIORT(_ table: UnsafeMutableRawPointer) -> Int {
+  for i in 0..<256 { table.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+  table.storeBytes(of: 0x49, as: UInt8.self)  // "IORT"
+  table.storeBytes(of: 0x4f, toByteOffset: 1, as: UInt8.self)
+  table.storeBytes(of: 0x52, toByteOffset: 2, as: UInt8.self)
+  table.storeBytes(of: 0x54, toByteOffset: 3, as: UInt8.self)
+  let length = 48 + 68
+  write32le(table.advanced(by: 4), UInt32(length))
+  write32le(table.advanced(by: 36), 1)
+  write32le(table.advanced(by: 40), 48)
+  let node = 48
+  table.storeBytes(of: 4, toByteOffset: node, as: UInt8.self)
+  table.storeBytes(of: 68, toByteOffset: node + 1, as: UInt8.self)
+  write64le(table.advanced(by: node + 16), 0x0905_0000)
+  write32le(table.advanced(by: node + 44), 74)  // event
+  write32le(table.advanced(by: node + 48), 75)  // PRI
+  write32le(table.advanced(by: node + 52), 77)  // GERR
+  write32le(table.advanced(by: node + 56), 76)  // command-sync
+  return length
 }
 
 /// A memory map: reserved memory below the RAM base, conventional memory
@@ -117,6 +142,41 @@ struct CheckTreeMain {
       Foundation.exit(1)
     }
 
+    let iort = UnsafeMutableRawPointer.allocate(byteCount: 256, alignment: 8)
+    let iortBytes = makeIORT(iort)
+    guard let smmu = readIORTSmmuv3(UnsafeRawPointer(iort), bytes: iortBytes),
+      smmu.base == 0x0905_0000, smmu.event == 74, smmu.pri == 75,
+      smmu.sync == 76, smmu.gerr == 77
+    else {
+      FileHandle.standardError.write(Data("readIORTSmmuv3: wrong SMMU facts\n".utf8))
+      Foundation.exit(1)
+    }
+    // The reader validates the whole node array rather than stopping at the
+    // first SMMU: no nodes, truncation and a second SMMU all refuse the
+    // evidence instead of publishing a translation map it does not prove.
+    write32le(iort.advanced(by: 36), 0)
+    guard readIORTSmmuv3(UnsafeRawPointer(iort), bytes: iortBytes) == nil else {
+      FileHandle.standardError.write(Data("readIORTSmmuv3 accepted no nodes\n".utf8))
+      Foundation.exit(1)
+    }
+    write32le(iort.advanced(by: 36), 1)
+    guard readIORTSmmuv3(UnsafeRawPointer(iort), bytes: iortBytes - 1) == nil else {
+      FileHandle.standardError.write(Data("readIORTSmmuv3 accepted truncation\n".utf8))
+      Foundation.exit(1)
+    }
+    for index in 0..<68 {
+      let byte = iort.load(fromByteOffset: 48 + index, as: UInt8.self)
+      iort.storeBytes(of: byte, toByteOffset: 48 + 68 + index, as: UInt8.self)
+    }
+    write32le(iort.advanced(by: 4), UInt32(48 + 68 + 68))
+    write32le(iort.advanced(by: 36), 2)
+    guard readIORTSmmuv3(UnsafeRawPointer(iort), bytes: 48 + 68 + 68) == nil else {
+      FileHandle.standardError.write(Data("readIORTSmmuv3 accepted two SMMUs\n".utf8))
+      Foundation.exit(1)
+    }
+    write32le(iort.advanced(by: 4), UInt32(iortBytes))
+    write32le(iort.advanced(by: 36), 1)
+
     let output = UnsafeMutableRawPointer.allocate(byteCount: 16384, alignment: 8)
     for i in 0..<16384 { output.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
     let strings = UnsafeMutableRawPointer.allocate(byteCount: 2048, alignment: 8)
@@ -127,7 +187,7 @@ struct CheckTreeMain {
           strings: strings, stringsCapacity: 2048,
           memoryBase: 0x4000_0000, memoryBytes: memory,
           processors: UnsafePointer($0), processorCount: facts.processorCount,
-          facts: facts)
+          facts: facts, smmu: smmu)
       }
     }
     guard length != 0 else {

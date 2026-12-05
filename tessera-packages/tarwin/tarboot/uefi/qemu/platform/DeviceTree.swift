@@ -1,12 +1,13 @@
 // The machine description the platform stand-in publishes as a flattened
 // device tree (decision BO-098): the QEMU virt machine's memory, processors,
-// GICv3 interrupt controller, timer, PSCI, console UART and firmware
-// configuration device, so a kernel composition that reads its interrupt
-// controller and processors from the device tree finds the machine it is
-// really running on. What varies with the machine's configuration — the
-// memory size, the processors and the GIC — is read from the machine's own
-// ACPI MADT and memory map; what is fixed in the machine's design carries
-// the same values QEMU's own device tree statement of `virt` carries.
+// GICv3 interrupt controller, SMMUv3, PCIe host bridge, timer, PSCI, console
+// UART and firmware configuration device, so a kernel composition that reads
+// its interrupt controller, processors and PCI translation evidence from the
+// device tree finds the machine it is really running on. What varies with
+// the machine's configuration — the memory size, the processors, the GIC and
+// the SMMU — is read from the machine's own ACPI MADT, IORT and memory map;
+// what is fixed in the machine's design carries the same values QEMU's own
+// device tree statement of `virt` carries.
 //
 // Everything here is byte work over caller-owned memory: no allocation, no
 // runtime, so the same source compiles into the freestanding application
@@ -184,6 +185,25 @@ struct TreeWriter {
     endProperty(length: length)
   }
 
+  /// Four NUL-terminated strings in sequence.
+  mutating func propertyList4(
+    _ name: StaticString, _ a: StaticString, _ b: StaticString,
+    _ c: StaticString, _ d: StaticString
+  ) {
+    let la = a.utf8CodeUnitCount + 1
+    let lb = b.utf8CodeUnitCount + 1
+    let lc = c.utf8CodeUnitCount + 1
+    let ld = d.utf8CodeUnitCount + 1
+    let length = la + lb + lc + ld
+    let at = beginProperty(name, length: length)
+    guard !failed else { return }
+    _ = putBytes(structure.advanced(by: at), a)
+    _ = putBytes(structure.advanced(by: at + la), b)
+    _ = putBytes(structure.advanced(by: at + la + lb), c)
+    _ = putBytes(structure.advanced(by: at + la + lb + lc), d)
+    endProperty(length: length)
+  }
+
   mutating func finish() {
     token(9)
   }
@@ -279,23 +299,76 @@ func machineMemoryBytes(
   return end - base
 }
 
+/// Facts collected from the machine's ACPI IORT about its SMMUv3. The
+/// interrupt numbers are the IORT's GSIVs; the device tree carries them in
+/// its event, PRI, command-sync and error order.
+struct MachineSmmuv3Facts {
+  var base: UInt64 = 0
+  var event: UInt32 = 0
+  var pri: UInt32 = 0
+  var sync: UInt32 = 0
+  var gerr: UInt32 = 0
+
+  init() {}
+}
+
+/// Reads the one SMMUv3 node of an IORT (`table` at its first byte, `bytes`
+/// its stated length or more). Returns nil when the node array is malformed,
+/// has no SMMUv3 or has more than one: publishing only one of several would
+/// make the PCI translation map false. The node layout is the fixed 68-byte
+/// SMMUv3 format, before any ID mappings it carries.
+func readIORTSmmuv3(_ table: UnsafeRawPointer, bytes: Int) -> MachineSmmuv3Facts? {
+  guard bytes >= 48 else { return nil }
+  let count = Int(table.loadUnaligned(fromByteOffset: 36, as: UInt32.self))
+  var cursor = Int(table.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+  guard cursor >= 48 else { return nil }
+  var found: MachineSmmuv3Facts?
+  for _ in 0..<count {
+    guard cursor + 16 <= bytes else { return nil }
+    let type = table.load(fromByteOffset: cursor, as: UInt8.self)
+    let length = Int(table.loadUnaligned(fromByteOffset: cursor + 1, as: UInt16.self))
+    guard length >= 16, cursor + length <= bytes else { return nil }
+    if type == 4 {
+      // The tree has one machine-wide translation unit. Multiple SMMUs are
+      // outside the fixed QEMU machine this evidence describes; publishing
+      // only one would make the translation map false.
+      guard length >= 68, found == nil else { return nil }
+      var facts = MachineSmmuv3Facts()
+      facts.base = table.loadUnaligned(fromByteOffset: cursor + 16, as: UInt64.self)
+      facts.event = table.loadUnaligned(fromByteOffset: cursor + 44, as: UInt32.self)
+      facts.pri = table.loadUnaligned(fromByteOffset: cursor + 48, as: UInt32.self)
+      facts.gerr = table.loadUnaligned(fromByteOffset: cursor + 52, as: UInt32.self)
+      facts.sync = table.loadUnaligned(fromByteOffset: cursor + 56, as: UInt32.self)
+      guard facts.base != 0, facts.event != 0, facts.pri != 0,
+        facts.sync != 0, facts.gerr != 0
+      else { return nil }
+      found = facts
+    }
+    cursor += length
+  }
+  return found
+}
+
 // MARK: - The tree
 
 /// Writes the machine's flattened device tree into `output` (zero-filled by
 /// the caller, `capacity` bytes, at least 8 KiB) using `strings` as scratch
 /// for the strings block (1 KiB serves every machine). Returns the tree's
 /// length, or zero when the buffers do not hold it or the facts are not a
-/// machine: memory, at least one processor and a GIC are required. The
-/// phandle of the interrupt controller is 1, referenced from the root.
+/// machine: memory, at least one processor, a GIC with its translation
+/// service and the machine's SMMU are required. The interrupt controller,
+/// translation service and SMMU have phandles 1, 2 and 3; the root
+/// references the first and the PCI host the other two.
 func buildMachineTree(
   output: UnsafeMutableRawPointer, capacity: Int,
   strings: UnsafeMutableRawPointer, stringsCapacity: Int,
   memoryBase: UInt64, memoryBytes: UInt64,
   processors: UnsafePointer<UInt64>, processorCount: Int,
-  facts: MachineInterruptFacts
+  facts: MachineInterruptFacts, smmu: MachineSmmuv3Facts
 ) -> Int {
   guard memoryBase != 0, memoryBytes != 0, processorCount > 0,
-    facts.distributor != 0, facts.redistributorBase != 0, facts.redistributorBytes != 0
+    facts.distributor != 0, facts.redistributorBase != 0, facts.redistributorBytes != 0,
+    facts.translationService != 0, smmu.base != 0
   else { return 0 }
   // The 40-byte header and the 16 bytes of an empty memory reserve map
   // precede the structure block, which is written in place.
@@ -369,6 +442,7 @@ func buildMachineTree(
     writer.beginNodeAt("its", unit: facts.translationService)
     writer.property("compatible", "arm,gic-v3-its")
     writer.propertyEmpty("msi-controller")
+    writer.propertyCell("phandle", 2)
     writer.propertyCell("#msi-cells", 1)
     let itsReg = writer.beginProperty("reg", length: 16)
     guard !writer.failed else { return 0 }
@@ -395,6 +469,115 @@ func buildMachineTree(
     be32(cell.advanced(by: 8), 4)
   }
   writer.endProperty(length: 48)
+  writer.endNode()
+
+  // The machine-wide SMMUv3. Its interrupt ordering in the tree is the
+  // binding's event, PRI, command-sync and error order; QEMU's contiguous
+  // GSIVs make those numbers 74 through 77 on `virt`.
+  writer.beginNodeAt("smmuv3", unit: smmu.base)
+  writer.property("compatible", "arm,smmu-v3")
+  let smmuReg = writer.beginProperty("reg", length: 16)
+  guard !writer.failed else { return 0 }
+  put64be(writer.structure.advanced(by: smmuReg), smmu.base)
+  put64be(writer.structure.advanced(by: smmuReg + 8), 0x2_0000)
+  writer.endProperty(length: 16)
+  let smmuInts = writer.beginProperty("interrupts", length: 48)
+  guard !writer.failed else { return 0 }
+  for index in 0..<4 {
+    let number: UInt32
+    if index == 0 { number = smmu.event }
+    else if index == 1 { number = smmu.pri }
+    else if index == 2 { number = smmu.sync }
+    else { number = smmu.gerr }
+    let cell = writer.structure.advanced(by: smmuInts + index * 12)
+    be32(cell, 0)
+    be32(cell.advanced(by: 4), number)
+    be32(cell.advanced(by: 8), 1)
+  }
+  writer.endProperty(length: 48)
+  writer.propertyList4("interrupt-names", "eventq", "priq", "cmdq-sync", "gerror")
+  writer.propertyEmpty("dma-coherent")
+  writer.propertyCell("#iommu-cells", 1)
+  writer.propertyCell("phandle", 3)
+  writer.endNode()
+
+  // The GPEX PCIe host bridge. Its node name is the low MMIO base, while
+  // `reg` names the high ECAM window: this is the fixed layout of QEMU's
+  // 64-bit `virt` machine. The interrupt map is the standard four-slot
+  // swizzle; parent interrupt entries carry the interrupt controller's two
+  // unit-address cells before its three interrupt cells.
+  writer.beginNodeAt("pcie", unit: 0x1000_0000)
+  writer.property("compatible", "pci-host-ecam-generic")
+  writer.property("device_type", "pci")
+  writer.propertyCell("#address-cells", 3)
+  writer.propertyCell("#size-cells", 2)
+  writer.propertyCell("linux,pci-domain", 0)
+  // bus-range is two cells: first bus zero, last bus 255.
+  do {
+    let at = writer.beginProperty("bus-range", length: 8)
+    guard !writer.failed else { return 0 }
+    be32(writer.structure.advanced(by: at), 0)
+    be32(writer.structure.advanced(by: at + 4), 255)
+    writer.endProperty(length: 8)
+  }
+  writer.propertyEmpty("dma-coherent")
+  let msi = writer.beginProperty("msi-map", length: 16)
+  guard !writer.failed else { return 0 }
+  for index in 0..<4 {
+    let value: UInt32 = index == 1 ? 2 : index == 3 ? 0x1_0000 : 0
+    be32(writer.structure.advanced(by: msi + index * 4), value)
+  }
+  writer.endProperty(length: 16)
+  let ecam = writer.beginProperty("reg", length: 16)
+  guard !writer.failed else { return 0 }
+  put64be(writer.structure.advanced(by: ecam), 0x40_1000_0000)
+  put64be(writer.structure.advanced(by: ecam + 8), 0x1000_0000)
+  writer.endProperty(length: 16)
+
+  let ranges = writer.beginProperty("ranges", length: 84)
+  guard !writer.failed else { return 0 }
+  let rangeCells: InlineArray<21, UInt32> = [
+    0x0100_0000, 0, 0, 0, 0x3eff_0000, 0, 0x1_0000,
+    0x0200_0000, 0, 0x1000_0000, 0, 0x1000_0000, 0, 0x2eff_0000,
+    0x0300_0000, 0x80, 0, 0x80, 0, 0x80, 0,
+  ]
+  for index in 0..<21 {
+    be32(writer.structure.advanced(by: ranges + index * 4), rangeCells[index])
+  }
+  writer.endProperty(length: 84)
+  writer.propertyCell("#interrupt-cells", 1)
+
+  let mask = writer.beginProperty("interrupt-map-mask", length: 16)
+  guard !writer.failed else { return 0 }
+  be32(writer.structure.advanced(by: mask), 0x1800)
+  be32(writer.structure.advanced(by: mask + 4), 0)
+  be32(writer.structure.advanced(by: mask + 8), 0)
+  be32(writer.structure.advanced(by: mask + 12), 7)
+  writer.endProperty(length: 16)
+  let interruptMap = writer.beginProperty("interrupt-map", length: 640)
+  guard !writer.failed else { return 0 }
+  var interruptAt = interruptMap
+  for slot in 0..<4 {
+    for pin in 0..<4 {
+      let irq = UInt32(3 + ((pin + slot) & 3))
+      let values: InlineArray<10, UInt32> = [
+        UInt32(slot * 0x800), 0, 0, UInt32(pin + 1), 1,
+        0, 0, 0, irq, 4,
+      ]
+      for index in 0..<10 {
+        be32(writer.structure.advanced(by: interruptAt + index * 4), values[index])
+      }
+      interruptAt += 40
+    }
+  }
+  writer.endProperty(length: 640)
+  let iommu = writer.beginProperty("iommu-map", length: 16)
+  guard !writer.failed else { return 0 }
+  for index in 0..<4 {
+    let value: UInt32 = index == 1 ? 3 : index == 3 ? 0x1_0000 : 0
+    be32(writer.structure.advanced(by: iommu + index * 4), value)
+  }
+  writer.endProperty(length: 16)
   writer.endNode()
 
   // The machine's console UART and firmware configuration device, at the

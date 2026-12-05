@@ -103,7 +103,10 @@ name: CI
 #   incremental objects with another. Product names outside the artifact and
 #   shell-list contract are refused for the same reason. Duplicate Linux
 #   artifact names are refused before upload retries can overwrite one
-#   published binary with another.
+#   published binary with another. Infrastructure pushes inject a smoke
+#   package, and filtering requires that package to reach both Linux matrices:
+#   an omitted smoke input is a detection or mirror-contract failure, never a
+#   green no-op.
 # - Deleting or renaming a package manifest removes the current-checkout
 #   graph node whose files would otherwise map the deletion back to that
 #   package. Detection cannot know which dependents the removed node used to
@@ -237,10 +240,15 @@ jobs:
               # carrying none of them falls back to the everything-dirty
               # verdict rather than a silent no-op pass.
               smoke=""
+              # Tarwin's host tools come first: their local dependency
+              # closures stay inside the fully mirrored tessera-packages
+              # tree, so the smoke input cannot disappear at the deliberate
+              # mirror boundary. The infrastructure packages remain fallbacks
+              # and still exercise broader external dependency resolution.
               for candidate in \
-                infrastructure/meshscale \
                 tessera-packages/tarwin/tarwin-image \
                 tessera-packages/tarwin/packaging \
+                infrastructure/meshscale \
                 infrastructure/cairn-swift; do
                 if [ -f "$candidate/Package.swift" ]; then
                   smoke=$candidate
@@ -249,6 +257,7 @@ jobs:
               done
               if [ -n "$smoke" ]; then
                 echo "$smoke/Package.swift" >> "$files"
+                echo "smoke=$smoke" >> "$GITHUB_OUTPUT"
                 swift .github/scripts/detect_dirty.swift --changed-files "$files"
               else
                 echo "no smoke package exists in this checkout;" \
@@ -276,6 +285,7 @@ jobs:
         env:
           MATRIX_LINUX: ${{ steps.dirty.outputs.linux }}
           MATRIX_BINARIES_LINUX: ${{ steps.dirty.outputs.binaries-linux }}
+          SMOKE_PACKAGE: ${{ steps.dirty.outputs.smoke }}
         # This filter is Swift rather than Python because the Swift container
         # guarantees a Swift toolchain but not a Python runtime.
         run: |
@@ -650,8 +660,11 @@ jobs:
               (name: "linux", entries: matrix("MATRIX_LINUX")),
               (name: "binaries-linux", entries: matrix("MATRIX_BINARIES_LINUX")),
           ]
+          let smokePackage = ProcessInfo.processInfo.environment["SMOKE_PACKAGE"]?
+              .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
           var omitted: [String: [String]] = [:]
           var broken: [String: [String]] = [:]
+          var completeByMatrix: [String: [[String: Any]]] = [:]
           let allowList = mirrorAllowList()
           for input in inputs {
               validateMatrix(input.name, input.entries,
@@ -679,6 +692,7 @@ jobs:
                       }
                   }
               }
+              completeByMatrix[input.name] = complete
               writeOutput(input.name,
                           input.name == "binaries-linux"
                               ? groupedReleaseProducts(complete) : complete)
@@ -709,6 +723,37 @@ jobs:
                   appendFile(at: summaryPath, report + "\n")
               }
               exit(1)
+          }
+
+          if !smokePackage.isEmpty {
+              var missingSmokeMatrices: [String] = []
+              for input in inputs {
+                  let entries = completeByMatrix[input.name] ?? []
+                  if !entries.contains(where: {
+                      ($0["path"] as? String) == smokePackage
+                  }) {
+                      missingSmokeMatrices.append(input.name)
+                  }
+              }
+              if !missingSmokeMatrices.isEmpty {
+                  let report = [
+                      "## Infrastructure smoke input missing from the matrices",
+                      "",
+                      "`\(smokePackage)` was injected because this push touched `.github`,",
+                      "but mirror-closure filtering left it out of: " +
+                          missingSmokeMatrices.joined(separator: ", ") + ".",
+                      "The smoke input proves nothing unless it reaches both a Linux",
+                      "build/test leg and a release-binary leg, so its disappearance is",
+                      "a detection or mirror-contract failure rather than a no-work pass.",
+                      "",
+                  ].joined(separator: "\n") + "\n"
+                  FileHandle.standardError.write(Data(report.utf8))
+                  if let summaryPath = ProcessInfo.processInfo
+                      .environment["GITHUB_STEP_SUMMARY"] {
+                      appendFile(at: summaryPath, report + "\n")
+                  }
+                  exit(1)
+              }
           }
 
           if !omitted.isEmpty {

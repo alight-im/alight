@@ -84,44 +84,60 @@ public struct StagedBootSet: Sendable {
   public let archive: [UInt8]
   /// Where the kernel member sits in `archive`.
   public let kernel: Range<Int>
+  /// Where the canonical boot configuration member measured into PCR 9 sits
+  /// in `archive`.
+  public let configuration: Range<Int>
 
   public init(archive: [UInt8], kernelImage: [UInt8]) throws(StagedBootSetRejection) {
     guard !archive.isEmpty, !kernelImage.isEmpty else { throw .invalidArchive }
     var scratch = BootBlake3Scratch()
-    let members: Result<Range<Int>, StagedBootSetRejection> = archive.withUnsafeBytes { raw in
-      let source = StagedBytes(bytes: raw)
-      var kernelMember: BootMember?
-      for path: StaticString in [
-        "kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
-        "system.trfs.root",
-      ] {
-        switch stagedRequiredMember(source, bytes: raw, path: path, scratch: &scratch) {
-        case .success(let member):
-          // `kernel` is the first required member scanned above.
-          if kernelMember == nil { kernelMember = member }
-        case .failure(let rejection):
-          return .failure(rejection)
+    let members: Result<(kernel: Range<Int>, configuration: Range<Int>), StagedBootSetRejection> =
+      archive.withUnsafeBytes { raw in
+        let source = StagedBytes(bytes: raw)
+        var kernelMember: BootMember?
+        var configurationMember: BootMember?
+        var index = 0
+        for path: StaticString in [
+          "kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
+          "system.trfs.root",
+        ] {
+          switch stagedRequiredMember(source, bytes: raw, path: path, scratch: &scratch) {
+          case .success(let member):
+            if index == 0 { kernelMember = member }
+            if index == 1 { configurationMember = member }
+          case .failure(let rejection):
+            return .failure(rejection)
+          }
+          index += 1
         }
+        func extent(_ member: BootMember) -> Range<Int>? {
+          guard member.size <= UInt64(Int.max), member.offset <= UInt64(Int.max),
+            member.size <= UInt64(Int.max) - member.offset
+          else { return nil }
+          let lower = Int(member.offset)
+          let upper = lower + Int(member.size)
+          return upper <= archive.count ? lower..<upper : nil
+        }
+        guard let kernelMember, let configurationMember,
+          let kernel = extent(kernelMember), let configuration = extent(configurationMember)
+        else { return .failure(.invalidArchive) }
+        return .success((kernel: kernel, configuration: configuration))
       }
-      guard let kernelMember, kernelMember.size <= UInt64(Int.max),
-        kernelMember.offset <= UInt64(Int.max),
-        kernelMember.size <= UInt64(Int.max) - kernelMember.offset
-      else { return .failure(.invalidArchive) }
-      let lower = Int(kernelMember.offset)
-      let upper = lower + Int(kernelMember.size)
-      guard upper <= archive.count else { return .failure(.invalidArchive) }
-      return .success(lower..<upper)
-    }
     let kernel: Range<Int>
+    let configuration: Range<Int>
     switch members {
-    case .success(let range): kernel = range
-    case .failure(let rejection): throw rejection
+    case .success(let ranges):
+      kernel = ranges.kernel
+      configuration = ranges.configuration
+    case .failure(let rejection):
+      throw rejection
     }
     guard archive[kernel].count == kernelImage.count,
       archive[kernel].elementsEqual(kernelImage)
     else { throw .kernelMismatch }
     self.archive = archive
     self.kernel = kernel
+    self.configuration = configuration
   }
 }
 
@@ -166,6 +182,72 @@ public func bootInfoForVerifiedStagedBootSet(
   return info
 }
 
+private struct StagedMeasurementLabel: ByteSource {
+  let text: StaticString
+
+  func byteCount() -> UInt64 { UInt64(text.utf8CodeUnitCount) }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    precondition(offset < UInt64(text.utf8CodeUnitCount))
+    return text.utf8Start[Int(offset)]
+  }
+}
+
+/// The exact crypto-agile event log a measured staged boot hands the kernel.
+///
+/// A real boot chain extends PCR 8 with the whole archive and PCR 9 with the
+/// canonical configuration member, then records the developer-mode statement
+/// when the protected platform state has it enabled. The staging tool has no
+/// TPM behind it, but the handoff still carries the same TCG log format and
+/// exact measurements so the kernel's event-log evidence is complete rather
+/// than a fabricated omission. In developer mode the statement is included
+/// only because the invoker explicitly staged that platform state.
+@available(macOS 26, *)
+public func stagedBootEventLog(
+  _ bootSet: VerifiedStagedBootSet, developerMode: Bool = false
+) -> [UInt8]? {
+  let capacity = Int(socBootEventLogBytes(developerMode: developerMode))
+  var bytes = [UInt8](repeating: 0, count: capacity)
+  var complete = false
+  bytes.withUnsafeMutableBytes { storage in
+    guard var state = beginSoCEventLog(storage) else { return }
+    complete = bootSet.staged.archive.withUnsafeBytes { archive in
+      let configuration = UnsafeRawBufferPointer(
+        rebasing: archive[bootSet.staged.configuration])
+      guard var archiveDigest = bootMeasurementSHA256(archive),
+        var configurationDigest = bootMeasurementSHA256(configuration)
+      else { return false }
+      var window = RawByteWindow(storage)
+      let archiveRecorded = withUnsafeBytes(of: &archiveDigest) { digest in
+        recordMeasurement(
+          state: &state, log: &window, pcr: 8,
+          digest: StagedBytes(bytes: digest),
+          event: StagedMeasurementLabel(text: "Tarwin boot set"))
+      }
+      guard archiveRecorded else { return false }
+      let configurationRecorded = withUnsafeBytes(of: &configurationDigest) { digest in
+        recordMeasurement(
+          state: &state, log: &window, pcr: 9,
+          digest: StagedBytes(bytes: digest),
+          event: StagedMeasurementLabel(text: "Tarwin boot configuration"))
+      }
+      guard configurationRecorded else { return false }
+      if developerMode {
+        guard var statementDigest = developerModeMeasurementDigest() else { return false }
+        let statementRecorded = withUnsafeBytes(of: &statementDigest) { digest in
+          recordMeasurement(
+            state: &state, log: &window, pcr: 9,
+            digest: StagedBytes(bytes: digest),
+            event: StagedMeasurementLabel(text: developerModeMeasurementLabel))
+        }
+        guard statementRecorded else { return false }
+      }
+      return !state.stopped && state.used == UInt64(capacity)
+    }
+  }
+  return complete ? bytes : nil
+}
+
 /// Pages reserved for the x64 exact identity map: root, directory-pointer,
 /// at most four directories below 4 GiB and the four edge small-page tables.
 public let stagedX64IdentityTablePages: UInt64 = 10
@@ -180,8 +262,10 @@ public let stagedX64IdentityTablePages: UInt64 = 10
 /// real archive occupies that page range and no device tree or external
 /// firmware table is being handed over, one zeroed stand-in firmware page
 /// follows it; the historical empty one-page boot set already is that zero
-/// page and needs no extra one. Device-tree pages and the x64 transition
-/// tables follow in order. x64 reserves `stagedX64IdentityTablePages` pages:
+/// page and needs no extra one. A real measured archive's event log then owns
+/// the whole pages its exact byte count rounds up to. Device-tree pages and
+/// the x64 transition tables follow in order. x64 reserves
+/// `stagedX64IdentityTablePages` pages:
 /// the root and directory-pointer table, at most four page directories
 /// below 4 GiB, and enough page tables for the edge blocks of the two
 /// independently placed extents being entered. Interior 2 MiB runs use
@@ -191,6 +275,8 @@ public struct StagedHandoffLayout: Equatable, Sendable {
   public let bootSetOffset: UInt64
   public let bootSetReservedBytes: UInt64
   public let firmwareStandinOffset: UInt64?
+  public let eventLogOffset: UInt64
+  public let eventLogReservedBytes: UInt64
   public let deviceTreeOffset: UInt64
   public let deviceTreeReservedBytes: UInt64
   public let architectureTableOffset: UInt64?
@@ -199,7 +285,7 @@ public struct StagedHandoffLayout: Equatable, Sendable {
 
   public init?(
     architecture: KernelImageArchitecture, pageBytes: UInt64, bootSetBytes: UInt64,
-    deviceTreeBytes: UInt64, dedicatedFirmwareStandin: Bool
+    eventLogBytes: UInt64, deviceTreeBytes: UInt64, dedicatedFirmwareStandin: Bool
   ) {
     guard pageBytes != 0, bootSetBytes != 0 else { return nil }
     func rounded(_ bytes: UInt64) -> UInt64? {
@@ -209,6 +295,7 @@ public struct StagedHandoffLayout: Equatable, Sendable {
       return pages * pageBytes
     }
     guard let bootSetReserved = rounded(bootSetBytes),
+      let eventLogReserved = rounded(eventLogBytes),
       let deviceTreeReserved = rounded(deviceTreeBytes),
       pageBytes <= UInt64.max / 3
     else { return nil }
@@ -224,6 +311,10 @@ public struct StagedHandoffLayout: Equatable, Sendable {
     } else {
       firmwareStandinOffset = nil
     }
+    eventLogOffset = cursor
+    guard cursor <= UInt64.max - eventLogReserved else { return nil }
+    cursor += eventLogReserved
+    eventLogReservedBytes = eventLogReserved
     deviceTreeOffset = cursor
     guard cursor <= UInt64.max - deviceTreeReserved else { return nil }
     cursor += deviceTreeReserved

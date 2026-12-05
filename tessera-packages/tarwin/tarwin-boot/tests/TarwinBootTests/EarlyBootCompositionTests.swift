@@ -42,6 +42,8 @@ private func compositionFixture(
   info.kernelPhysical = 0x40000
   info.slot = 1
   info.security = 1
+  info.entropy0 = 0x9e37_79b9_7f4a_7c15
+  info.entropy3 = 0x243f_6a88_85a3_08d3
   var map: [UInt8] = []
   for region in regions {
     for offset in 0..<32 { map.append(regionByte(region, offset: UInt64(offset))) }
@@ -347,6 +349,9 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
           return words
         }(), physicalAddressBits: 42, virtualAddressBits: 48))
 
+  guard case .success = composition.admitBootEntropy() else {
+    Issue.record("boot entropy admission refused"); return
+  }
   guard case .success(let layout) = composition.establishHeap(
     allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
   else { Issue.record("heap establishment refused"); return }
@@ -503,11 +508,96 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
     { published = true }
   }
   try #require(published)
+  var entropyAdmitted = false
+  if case .success = composition.admitBootEntropy() { entropyAdmitted = true }
+  try #require(entropyAdmitted)
   var failure: EarlyBootCompositionFailure?
   if case .failure(let exact) = composition.establishHeap(
     allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
   { failure = exact }
   #expect(failure == .ordering(.machineSecurityNotActivated))
+}
+
+@Test func theHeapCannotPrecedeBootEntropyAdmission() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let admitted: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  try #require(admitted == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  try #require(admitCompositionACPIInventory(into: &composition, scratch: acpiScratch) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var published = false
+  enteredController(compositionInventory(), states: &states, publication: &publication) {
+    controller, output in
+    if case .success = composition.publishProcessorPopulation(
+      controller: controller, into: output)
+    { published = true }
+  }
+  try #require(published)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  { failure = exact }
+  #expect(failure == .bootEntropyNotAdmitted && composition.heapLayout == nil)
+}
+
+@Test func bootEntropyAdmissionIsExactAndOneShot() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  var beforeHandoff: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitBootEntropy() { beforeHandoff = exact }
+  #expect(beforeHandoff == .ordering(.handoffNotAdmitted))
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var admitted: BootEntropySeed?
+  if case .success(let seed) = composition.admitBootEntropy() { admitted = seed }
+  #expect(
+    admitted
+      == BootEntropySeed(
+        entropy0: 0x9e37_79b9_7f4a_7c15, entropy1: 0, entropy2: 0,
+        entropy3: 0x243f_6a88_85a3_08d3, entropy4: 0, entropy5: 0, entropy6: 0, entropy7: 0)
+      && composition.bootEntropy == admitted)
+  var repeated: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitBootEntropy() { repeated = exact }
+  #expect(repeated == .bootEntropyAlreadyAdmitted)
+}
+
+@Test func aZeroSeedIsCorruptionEvidenceRatherThanAnEmptySecret() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  // Zero the entropy words of the admitted block: the loader never hands
+  // this over, so the composition must refuse it exactly.
+  fixture.info.entropy0 = 0
+  fixture.info.entropy3 = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitBootEntropy() { failure = exact }
+  #expect(failure == .zeroBootEntropy && composition.bootEntropy == nil)
+}
+
+@Test func theSeedHandoutIsExactOnceForOneConsumer() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  var beforeAdmission: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.takeBootEntropySeed() { beforeAdmission = exact }
+  #expect(beforeAdmission == .bootEntropyNotAdmitted)
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  guard case .success(let admitted) = composition.admitBootEntropy() else {
+    Issue.record("boot entropy admission refused"); return
+  }
+  var taken: BootEntropySeed?
+  if case .success(let seed) = composition.takeBootEntropySeed() { taken = seed }
+  #expect(taken == admitted)
+  var second: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.takeBootEntropySeed() { second = exact }
+  #expect(second == .bootSeedAlreadyTaken)
 }
 
 @Test func compositionHandoffAdmissionCarriesFirmwareBackingEvidence() {

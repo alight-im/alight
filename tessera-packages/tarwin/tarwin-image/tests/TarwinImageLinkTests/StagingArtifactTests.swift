@@ -1,3 +1,4 @@
+import Tarboot
 import TarbootSet
 import TarwinBoot
 import TarwinImage
@@ -110,6 +111,43 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     }
   }
 
+  /// The staged log is not a label-only artifact: the kernel consumer's own
+  /// replay proves the exact archive and canonical configuration digests in
+  /// PCR order over the bytes the handoff copies.
+  @Test func measuredBootEventLogReplaysTheExactBootSetMeasurements() throws {
+    let fixture = try verificationBootSet()
+    let admitted = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    let log = try #require(stagedBootEventLog(admitted))
+    let archiveDigest = try #require(
+      fixture.archive.withUnsafeBytes { bootMeasurementSHA256($0) })
+    let configurationBytes = Array(fixture.archive[admitted.staged.configuration])
+    let configurationDigest = try #require(
+      configurationBytes.withUnsafeBytes { bootMeasurementSHA256($0) })
+
+    let replay = log.withUnsafeBytes {
+      replayColdFirmwarePCRs(
+        $0, archive: archiveDigest, configuration: configurationDigest, dedicatedBanks: false)
+    }
+    #expect(replay != nil && log.count == Int(socBootEventLogBytes(developerMode: false)))
+  }
+
+  /// Explicitly staged developer mode is measured exactly once behind the
+  /// configuration, so its handoff evidence differs from a normal boot in
+  /// the same way tarboot's TPM boot does.
+  @Test func developerModeBootEventLogRecordsItsMeasuredStatement() throws {
+    let fixture = try verificationBootSet()
+    let admitted = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    let log = try #require(stagedBootEventLog(admitted, developerMode: true))
+
+    let developerMode = log.withUnsafeBytes { eventLogDeveloperMode($0) }
+    #expect(
+      developerMode == true && log.count == Int(socBootEventLogBytes(developerMode: true)))
+  }
+
   /// The staging layout owns the archive's whole final page, keeps optional
   /// firmware evidence disjoint behind it and only then places x64's tables.
   @Test func handoffLayoutOwnsWholeArtifactPagesInOrder() throws {
@@ -118,14 +156,16 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     let layout = try #require(
       StagedHandoffLayout(
         architecture: .x64, pageBytes: page, bootSetBytes: bootSetBytes,
-        deviceTreeBytes: 100, dedicatedFirmwareStandin: true))
+        eventLogBytes: 200, deviceTreeBytes: 100, dedicatedFirmwareStandin: true))
 
     #expect(layout.bootSetReservedBytes % page == 0)
     #expect(layout.bootSetReservedBytes >= bootSetBytes)
     #expect(layout.bootSetReservedBytes - bootSetBytes < page)
     let standin = try #require(layout.firmwareStandinOffset)
     #expect(standin == layout.bootSetOffset + layout.bootSetReservedBytes)
-    #expect(layout.deviceTreeOffset == standin + page)
+    #expect(layout.eventLogOffset == standin + page)
+    #expect(layout.eventLogReservedBytes == page)
+    #expect(layout.deviceTreeOffset == layout.eventLogOffset + page)
     #expect(layout.deviceTreeReservedBytes % page == 0)
     #expect(layout.deviceTreeReservedBytes >= 100)
     #expect(layout.deviceTreeReservedBytes - 100 < page)
@@ -142,10 +182,11 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     let layout = try #require(
       StagedHandoffLayout(
         architecture: .aarch64, pageBytes: page, bootSetBytes: page,
-        deviceTreeBytes: 40, dedicatedFirmwareStandin: false))
+        eventLogBytes: 0, deviceTreeBytes: 40, dedicatedFirmwareStandin: false))
 
     #expect(layout.bootSetReservedBytes == page)
     #expect(layout.firmwareStandinOffset == nil)
+    #expect(layout.eventLogReservedBytes == 0)
     #expect(layout.deviceTreeOffset == layout.bootSetOffset + page)
     #expect(layout.architectureTableOffset == nil)
   }
