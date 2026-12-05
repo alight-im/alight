@@ -214,7 +214,7 @@ private func netHeader(
   host.put(324, 0, 2)
 
   host.transmitAnswer = .wait
-  #expect(put(4096, 2, 1))
+  #expect(put(4100, 2, 1))
   #expect(host.waiting.count == 1 && host.waiting[0].0 == 1 && host.waiting[0].1)
   #expect(host.transmitCalls == 1 && host.packets.isEmpty)
   #expect(host.load16Acquire(386) == 0)

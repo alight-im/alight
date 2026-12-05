@@ -420,10 +420,10 @@ signatures against enrolled roots remains `tarwin-package-check`'s contract.
 
 One mirror normally offers more than one train and may offer the same train
 for several kernel architectures. `TRC1` is the small canonical discovery
-record at that mirror root: each entry names a release prefix, copies the
-train, security version, kernel architecture, target system root, package
-size and digest a client needs for first selection, and binds the exact
-size and SHA-256 of the canonical `TRM1` object at `<prefix>train.trm`.
+record `catalog.trc` at that mirror root: each entry names a release prefix,
+copies the train, security version, kernel architecture, target system root,
+package size and digest a client needs for first selection, and binds the
+exact size and SHA-256 of the canonical `TRM1` object at `<prefix>train.trm`.
 The train object tree `mirrorstage` produces is published at
 `<prefix>objects/`; that object-tree prefix is what a device's
 `HttpTrainSource` is configured with. Discovery therefore never requires
@@ -441,9 +441,12 @@ tarwin-package-pack catalogcheck --catalog <catalog> \
 
 Release prefixes are URL paths, never host paths: they start and end with
 `/`, use ASCII letters, digits, `-`, `.`, `_` or `~` inside non-empty path
-components and reject `.` and `..` components. Entries are independent of
-input order and canonicalize to kernel architecture ascending, then train
-version descending, then prefix bytes. One catalog is one linear channel:
+components and reject `.` and `..` components. Prefixes are disjoint
+publication namespaces: one prefix may not nest inside another, because every
+prefix owns the fixed `train.trm` and `objects/` names and overlap would make
+foreign-object validation ambiguous. Entries are independent of input order
+and canonicalize to kernel architecture ascending, then train version
+descending, then prefix bytes. One catalog is one linear channel:
 a release prefix may appear once, an architecture and train pair may appear
 once, one train carries the same security version on every architecture,
 and an older entry may not carry a higher security version than a newer
@@ -461,9 +464,10 @@ train signer against enrolled roots remains the package validation gate.
 ## Local mirror staging
 
 Before a mirror can serve a train, release automation has to produce the
-document tree it uploads. Plain archive extraction is not that contract: it
-proves object digests but does not authenticate the train under installation
-trust. `mirrorstage` closes that pre-upload gap. It verifies and extracts the
+object payload tree it uploads at `<prefix>objects/`. Plain archive extraction
+is not that contract: it proves object digests but does not authenticate the
+train under installation trust. `mirrorstage` closes that pre-upload gap. It
+verifies and extracts the
 package only under a temporary sibling, authenticates the extraction end to
 end and cross-checks the archive header, then moves the exact tree into place
 atomically. An unauthenticated or incomplete train never appears at the
@@ -493,6 +497,54 @@ uploaded, so host metadata must be excluded before upload rather than carried
 into the mirror namespace. The multi-megabyte staging and validation
 benchmark in `MirrorValidationTests` prints both operation durations, so
 release CI has an operation-level performance signal for the pre-upload gate.
+
+## Complete mirror release document trees
+
+`mirrorstage` prepares only the object payload. The mirror document root a
+client discovers is the larger fixed namespace: `catalog.trc`, then for every
+release prefix the canonical `<prefix>train.trm` and the exact object tree at
+`<prefix>objects/`. `mirrorrelease` stages that complete tree from one or more
+authenticated train packages, and `mirrorreleasecheck` proves an operator-visible
+root is exactly what those same authenticated packages reproduce.
+
+```
+tarwin-package-pack mirrorrelease --output <mirror-root> \
+  --release-prefix <path> --package <archive> \
+  [--release-prefix <path> --package <archive>]... \
+  (--release-root <root certificate DER> | --platform-root <der>)... \
+  --boot-driver <archive member path>... \
+  [--trust certified|standard] [--revocations <revocation member>] \
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack mirrorreleasecheck --mirror <mirror-root> \
+  --release-prefix <path> --package <archive> \
+  [--release-prefix <path> --package <archive>]... \
+  (--release-root <root certificate DER> | --platform-root <der>)... \
+  --boot-driver <archive member path>... \
+  [--trust certified|standard] [--revocations <revocation member>] \
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+Every package's archive is verified, extracted and authenticated under
+installation trust before the output root appears. Its canonical TRM1 bytes
+are derived from the same digest-bound extraction that is staged, and the
+catalog is derived from those exact metadata bytes; metadata is never copied
+from a separately supplied file that could describe different bytes. The
+output root must not exist and is moved into place only after every object,
+metadata record and the catalog are complete. Input source order does not
+change the resulting tree: release prefixes are processed in byte order and
+catalog entries use the TRC1 canonical order.
+
+`mirrorreleasecheck` authenticates every package again, compares each
+`<prefix>train.trm` byte for byte with freshly derived metadata, validates
+each `<prefix>objects/` tree exactly as `mirrorlayoutcheck` validates an
+object payload, requires the exact whole-root namespace and finally requires
+`catalog.trc` to reproduce byte for byte. Foreign files or directories,
+`.DS_Store` or `._*` spill, links, missing objects, changed bytes, nested
+release prefixes and a substituted catalog all fail closed. The tree is a
+machine upload contract, so host metadata is excluded rather than tolerated.
+The benchmark in `MirrorReleaseTests` prints staging and validation durations
+for a multi-megabyte mirror tree, giving release CI an operation-level
+performance signal for the complete pre-upload layout gate.
 
 ## Served-mirror validation
 
@@ -537,6 +589,9 @@ plus `validateTrainPackage` for the end-to-end artifact gate,
 pre-upload mirror document tree,
 `validateTrainMirror` and the host-side `TrainMirrorConnection` for the
 served-mirror distribution gate,
+`stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete
+mirror document tree carrying `catalog.trc`, per-release metadata and object
+payloads,
 `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the
 carried-media layout, `stageBootableRecoveryMedia` and
 `validateBootableRecoveryMedia` for authenticated bootable recovery media,

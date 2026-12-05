@@ -105,6 +105,20 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mirrorrelease --output <mirror-root>
+           --release-prefix <path> --package <archive>
+           [--release-prefix <path> --package <archive>]...
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mirrorreleasecheck --mirror <mirror-root>
+           --release-prefix <path> --package <archive>
+           [--release-prefix <path> --package <archive>]...
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrorcheck --package <archive>
            --host <host> [--port <port>] --prefix <path>
            (--release-root <der> | --platform-root <der>)...
@@ -167,8 +181,8 @@ guard let mode = arguments.first,
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
     "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
-    "macosarchivecheck", "mirrorstage", "mirrorlayoutcheck", "mirrorcheck",
-    "catalog", "catalogcheck",
+    "macosarchivecheck", "mirrorstage", "mirrorlayoutcheck", "mirrorrelease",
+    "mirrorreleasecheck", "mirrorcheck", "catalog", "catalogcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -181,6 +195,8 @@ var metadataPath: String?
 var catalogPath: String?
 var catalogSourcesInput: [(prefix: String, metadataPath: String)] = []
 var pendingCatalogPrefix: String?
+var mirrorReleaseSourcesInput: [(prefix: String, packagePath: String)] = []
+var pendingMirrorReleasePrefix: String?
 var mediaPath: String?
 var imagePath: String?
 var releasePath: String?
@@ -204,7 +220,16 @@ while !arguments.isEmpty {
   switch name {
   case "--publication": publication = value
   case "--output": output = value
-  case "--package": package = value
+  case "--package":
+    if mode == "mirrorrelease" || mode == "mirrorreleasecheck" {
+      guard let prefix = pendingMirrorReleasePrefix else {
+        stop(2, "--package needs a preceding --release-prefix")
+      }
+      mirrorReleaseSourcesInput.append((prefix: prefix, packagePath: value))
+      pendingMirrorReleasePrefix = nil
+    } else {
+      package = value
+    }
   case "--directory": directory = value
   case "--metadata":
     if mode == "catalog" || mode == "catalogcheck" {
@@ -218,11 +243,20 @@ while !arguments.isEmpty {
     }
   case "--catalog": catalogPath = value
   case "--release-prefix":
-    guard mode == "catalog" || mode == "catalogcheck" else { stop(2, "unknown option \(name)") }
-    guard pendingCatalogPrefix == nil else {
-      stop(2, "--release-prefix needs its --metadata before another prefix")
+    guard mode == "catalog" || mode == "catalogcheck" || mode == "mirrorrelease"
+      || mode == "mirrorreleasecheck"
+    else { stop(2, "unknown option \(name)") }
+    if mode == "catalog" || mode == "catalogcheck" {
+      guard pendingCatalogPrefix == nil else {
+        stop(2, "--release-prefix needs its --metadata before another prefix")
+      }
+      pendingCatalogPrefix = value
+    } else {
+      guard pendingMirrorReleasePrefix == nil else {
+        stop(2, "--release-prefix needs its --package before another prefix")
+      }
+      pendingMirrorReleasePrefix = value
     }
-    pendingCatalogPrefix = value
   case "--media": mediaPath = value
   case "--image": imagePath = value
   case "--release": releasePath = value
@@ -254,6 +288,9 @@ while !arguments.isEmpty {
 if pendingCatalogPrefix != nil {
   stop(2, "--release-prefix needs its --metadata")
 }
+if pendingMirrorReleasePrefix != nil {
+  stop(2, "--release-prefix needs its --package")
+}
 
 func catalogSourceArguments(
   _ input: [(prefix: String, metadataPath: String)]
@@ -263,6 +300,17 @@ func catalogSourceArguments(
   }
   return input.map {
     TrainReleaseCatalogSource(releasePrefix: $0.prefix, metadataPath: $0.metadataPath)
+  }
+}
+
+func mirrorReleaseSourceArguments(
+  _ input: [(prefix: String, packagePath: String)]
+) -> [TrainMirrorReleaseSource] {
+  guard !input.isEmpty else {
+    stop(2, "at least one --release-prefix/--package pair is required")
+  }
+  return input.map {
+    TrainMirrorReleaseSource(releasePrefix: $0.prefix, packagePath: $0.packagePath)
   }
 }
 
@@ -314,6 +362,20 @@ func printMirrorLayoutReport(_ report: TrainMirrorLayoutReport) {
   printReport(report.train)
   print("mirror objects \(report.objects)")
   print("mirror bytes \(report.bytes)")
+}
+
+func printMirrorReleaseReport(_ report: TrainMirrorReleaseReport) {
+  print("catalog entries \(report.catalog.entries.count)")
+  print("mirror release objects \(report.publicationObjects)")
+  print("mirror release bytes \(report.publicationBytes)")
+  print("mirror release metadata bytes \(report.metadataBytes)")
+  print("mirror release catalog bytes \(report.catalogBytes)")
+  for entry in report.catalog.entries {
+    print(
+      "\(entry.releasePrefix)\t\(architectureName(entry.kernelArchitecture))\t"
+        + "\(entry.train.year).\(entry.train.month).\(entry.train.week)\t"
+        + "package \(hex(entry.packageDigest))")
+  }
 }
 
 func printReleaseReport(_ report: TrainReleaseLayoutReport) {
@@ -467,6 +529,18 @@ do {
     printMirrorLayoutReport(
       try validateTrainMirrorLayout(
         package: package, mirror: mirrorLayoutPath, options: validationOptions()))
+  case "mirrorrelease":
+    guard let output else { usage() }
+    printMirrorReleaseReport(
+      try stageTrainMirrorRelease(
+        sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput), output: output,
+        options: validationOptions()))
+  case "mirrorreleasecheck":
+    guard let mirrorLayoutPath else { usage() }
+    printMirrorReleaseReport(
+      try validateTrainMirrorRelease(
+        sources: mirrorReleaseSourceArguments(mirrorReleaseSourcesInput),
+        mirror: mirrorLayoutPath, options: validationOptions()))
   case "mirrorcheck":
     guard let package, let mirrorHost, let mirrorPrefix else { usage() }
     printMirrorReport(
@@ -492,6 +566,8 @@ do {
 } catch let error as TrainMirrorValidationError {
   stop(1, error.description)
 } catch let error as TrainMirrorLayoutError {
+  stop(1, error.description)
+} catch let error as TrainMirrorReleaseError {
   stop(1, error.description)
 } catch let error as MacOSReleaseArchiveError {
   stop(1, error.description)
