@@ -22,8 +22,11 @@ with the number of registrations the queue holds.
 task-host command channels. Sending borrows a send right and copies it;
 a request may carry a send-once right made from a borrowed receive right.
 A received send-once right is owned by `HostSendOnceRight`: a successful
-answer moves it into the reply, while a failed answer, cancellation or
-destruction releases it, exactly once even under concurrent attempts.
+simple or complex answer moves it into the reply, while a failed answer,
+cancellation or destruction releases it, exactly once even under concurrent
+attempts. Complex answers carry port and out-of-line-memory descriptors in
+the same order the receiver adopts them, and local validation of an answer
+never spends the right before Mach is invoked.
 `HostPortSet` owns one port set while its members remain owned by their
 callers. Mach requires each message's total size to use its four-byte user
 wire granularity and does not carry a separate inline payload length. Sends

@@ -88,6 +88,69 @@ final class HostMachMessageTests: XCTestCase {
     XCTAssertNil(answer.reply)
   }
 
+  func testSendOnceReplyCarriesComplexDescriptorsExactlyOnce() throws {
+    let server = try HostPort.receive()
+    let serverSend = try server.makeSend()
+    let clientReply = try HostPort.receive()
+    let capability = try HostPort.receive()
+    let request: [UInt8] = [1, 2, 3, 4]
+    try request.withUnsafeBytes {
+      try HostMachTransport.sendSimple(payload: $0, id: 51, to: serverSend, replyOn: clientReply)
+    }
+    let incoming = try HostMachTransport.receiveSimple(
+      on: server, maximumPayloadBytes: 8, timeoutMilliseconds: 1_000)
+    let reply = try XCTUnwrap(incoming.reply)
+
+    let response: [UInt8] = [4, 3, 2, 1]
+    let outOfLineBytes: [UInt8] = [9, 7, 5, 3, 1, 2, 4, 8]
+    let source = UnsafeMutableRawPointer.allocate(byteCount: outOfLineBytes.count, alignment: 1)
+    defer { source.deallocate() }
+    outOfLineBytes.withUnsafeBytes {
+      source.copyMemory(from: $0.baseAddress!, byteCount: outOfLineBytes.count)
+    }
+    let memoryDescriptor = try HostMachOutOfLineDescriptor.copying(
+      UnsafeRawBufferPointer(start: source, count: outOfLineBytes.count))
+    let portDescriptor = try HostMachPortDescriptor.makingSend(capability)
+    let descriptors: [HostMachDescriptor] = [.outOfLine(memoryDescriptor), .port(portDescriptor)]
+    XCTAssertThrowsError(try [UInt8(1)].withUnsafeBytes {
+      try reply.sendComplex(payload: $0, id: 52, descriptors: descriptors, timeoutMilliseconds: 1_000)
+    })
+    XCTAssertFalse(reply.isSpent)
+
+    try response.withUnsafeBytes {
+      try reply.sendComplex(payload: $0, id: 52, descriptors: descriptors, timeoutMilliseconds: 1_000)
+    }
+    XCTAssertTrue(reply.isSpent)
+    XCTAssertThrowsError(try response.withUnsafeBytes {
+      try reply.sendComplex(payload: $0, id: 52, descriptors: descriptors, timeoutMilliseconds: 1_000)
+    })
+
+    let answer = try HostMachTransport.receiveComplex(
+      on: clientReply, maximumPayloadBytes: 4, maximumPortDescriptors: 1,
+      maximumOutOfLineDescriptors: 1, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(answer.id, 52)
+    XCTAssertEqual(answer.payload, response)
+    XCTAssertEqual(answer.descriptors.count, 2)
+    guard case .outOfLine(let receivedMemory) = answer.descriptors[0] else {
+      XCTFail("first reply descriptor must be out-of-line memory")
+      return
+    }
+    guard case .port(let receivedCapability) = answer.descriptors[1] else {
+      XCTFail("second reply descriptor must be a port")
+      return
+    }
+    XCTAssertEqual(try receivedMemory.copyBytes(), outOfLineBytes)
+    let transferredSend = try receivedCapability.adoptPort()
+    XCTAssertEqual(transferredSend.kind, .send)
+    let loopbackBytes: [UInt8] = [8, 7, 6, 5]
+    try loopbackBytes.withUnsafeBytes {
+      try HostMachTransport.sendSimple(payload: $0, id: 53, to: transferredSend)
+    }
+    let loopback = try HostMachTransport.receiveSimple(
+      on: capability, maximumPayloadBytes: 4, timeoutMilliseconds: 1_000)
+    XCTAssertEqual(loopback.payload, loopbackBytes)
+  }
+
   func testCallSimpleCombinesSendAndReceive() throws {
     let gate = try HostPort.receive()
     let gateSend = try gate.makeSend()

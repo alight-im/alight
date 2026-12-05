@@ -544,6 +544,35 @@ public final class HostSendOnceRight: @unchecked Sendable {
     guard status == KERN_SUCCESS else { throw HostError("send-once reply", code: status) }
   }
 
+  /// Sends one complex reply carrying port rights beside its inline bytes.
+  ///
+  /// Validation happens before the send-once right is spent. Once the Mach
+  /// send is attempted, success moves the right into the reply and failure
+  /// destroys it, exactly as a simple answer does.
+  public func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32,
+    portDescriptors: [HostMachPortDescriptor], timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    try sendComplex(payload: payload, id: id,
+      descriptors: portDescriptors.map(HostMachDescriptor.port), timeoutMilliseconds: timeoutMilliseconds)
+  }
+
+  /// Sends one complex reply carrying port rights and out-of-line memory in
+  /// descriptor order beside its inline bytes.
+  public func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32,
+    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    let bodyBytes = try HostMachTransport.validatedSendBodyBytes(
+      payloadBytes: payload.count, descriptors: descriptors)
+    guard let right = take() else { throw HostError("send-once reply", code: ESRCH) }
+    let status = HostMachTransport.sendRaw(
+      payload: payload, descriptors: descriptors, bodyBytes: bodyBytes, id: id,
+      destination: right, destinationDisposition: MACH_MSG_TYPE_MOVE_SEND_ONCE,
+      timeoutMilliseconds: timeoutMilliseconds)
+    guard status == KERN_SUCCESS else { throw HostError("send-once reply", code: status) }
+  }
+
   private func take() -> mach_port_t? {
     lock.lock()
     defer { lock.unlock() }
@@ -1011,7 +1040,7 @@ public enum HostMachTransport {
     }
   }
 
-  private static func validatedSendBodyBytes(
+  fileprivate static func validatedSendBodyBytes(
     payloadBytes: Int, descriptors: [HostMachDescriptor]
   ) throws -> Int {
     try validateSendPayload(payloadBytes)
@@ -1381,6 +1410,18 @@ public final class HostSendOnceRight: @unchecked Sendable {
   public func cancel() {}
   public func sendSimple(
     payload: UnsafeRawBufferPointer, id: Int32, timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    throw HostError("send-once reply unsupported", code: ENOSYS)
+  }
+  public func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32,
+    portDescriptors: [HostMachPortDescriptor], timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    throw HostError("send-once reply unsupported", code: ENOSYS)
+  }
+  public func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32,
+    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil
   ) throws {
     throw HostError("send-once reply unsupported", code: ENOSYS)
   }

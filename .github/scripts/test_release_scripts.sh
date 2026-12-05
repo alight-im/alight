@@ -1596,9 +1596,9 @@ echo "== publish_release.sh / reconcile_release_assets.sh / verify_release_asset
 # seed, inspect and corrupt the backend directly. Failure injection uses
 # GH_STUB_FAIL, a comma-separated list of once-only failures — tag-create,
 # tag-create-applied, upload, upload-applied, create-applied, delete,
-# delete-applied, download-partial — where the *-applied variants apply the
-# mutation and then drop the response, the failure mode idempotent retry
-# exists for.
+# delete-applied, download-partial, compare — where the *-applied variants
+# apply the mutation and then drop the response, the failure mode idempotent
+# retry exists for.
 export RELEASE_RETRY_BACKOFF=0
 export RELEASE_RUN_ID=424242
 export RELEASE_TAG_STATE=absent
@@ -1682,6 +1682,16 @@ if [ "${1:-}" = api ]; then
             object=${endpoint#'repos/{owner}/{repo}/git/tags/'}
             [ -f "$state/.tag-objects/$object" ] || exit 1
             cat "$state/.tag-objects/$object"
+            exit 0
+            ;;
+        'repos/{owner}/{repo}/compare/'*)
+            comparison=${endpoint#'repos/{owner}/{repo}/compare/'}
+            base=${comparison%%...*}
+            if fired compare; then
+                exit 1
+            fi
+            [ -f "$state/.compare/$base" ] || exit 1
+            cat "$state/.compare/$base"
             exit 0
             ;;
         *) exit 2 ;;
@@ -2127,6 +2137,65 @@ expect_in "scratch-masked corruption is still named" \
 
 new_pub_fixture
 
+echo "== check_release_commit.sh =="
+
+# The fake backend answers a compare query with the status word seeded under
+# .compare/<commit>, so each mainline shape can be exercised without a real
+# repository network. deadbeef and cafebabe are valid hexadecimal object ids
+# for the invocation shape check.
+mkdir -p "$pub_state/.compare"
+seed_comparison() {
+    rm -rf "$pub_state/.compare"
+    mkdir -p "$pub_state/.compare"
+    printf '%s\n' "$2" > "$pub_state/.compare/$1"
+}
+
+seed_comparison deadbeef ahead
+check "mainline ancestor accepted" 0 \
+    bash "$scripts/check_release_commit.sh" deadbeef
+expect_in "ancestor verdict says so" "reachable from the mainline"
+
+seed_comparison deadbeef identical
+check "mainline head accepted" 0 \
+    bash "$scripts/check_release_commit.sh" deadbeef
+expect_in "head verdict says so" "mainline head"
+
+seed_comparison deadbeef behind
+check "unmerged commit refused" 1 \
+    bash "$scripts/check_release_commit.sh" deadbeef
+expect_in "unmerged refusal says so" "unmerged work"
+
+seed_comparison deadbeef diverged
+check "diverged commit refused" 1 \
+    bash "$scripts/check_release_commit.sh" deadbeef
+expect_in "diverged refusal says so" "diverged"
+
+seed_comparison deadbeef ahead
+check "transient comparison failure retried" 0 \
+    env GH_STUB_FAIL=compare \
+    bash "$scripts/check_release_commit.sh" deadbeef
+expect_in "retried comparison still reaches the verdict" \
+    "reachable from the mainline"
+
+rm -rf "$pub_state/.compare"
+check "unanswerable comparison fails closed" 1 \
+    bash "$scripts/check_release_commit.sh" deadbeef
+expect_in "unanswerable comparison says so" "could not compare"
+
+seed_comparison deadbeef sideways
+check "unexpected comparison status refused" 1 \
+    bash "$scripts/check_release_commit.sh" deadbeef
+expect_in "unexpected status named" "unexpected status"
+
+check "non-hexadecimal commit rejected as usage error" 2 \
+    bash "$scripts/check_release_commit.sh" not-a-commit!!
+check "missing commit argument rejected as usage error" 2 \
+    bash "$scripts/check_release_commit.sh"
+
+# The verdict must be checked before the build matrix and again before
+# publication; the wiring assertions live in the structural section.
+rm -rf "$pub_state/.compare"
+
 echo "== release.yml structural checks =="
 
 structural_failed=0
@@ -2342,6 +2411,10 @@ grep -Fq 'tag_state: ${{ steps.tag-state.outputs.state }}' "$release_workflow" |
     structural_error "plan does not output the pre-build tag state"
 grep -Fq 'EMIT_TAG_STATE: "1"' "$release_workflow" || \
     structural_error "plan does not opt into pre-build tag state output"
+if [ "$(grep -Fc 'bash .github/scripts/check_release_commit.sh "$GITHUB_SHA"' \
+        "$release_workflow")" -ne 2 ]; then
+    structural_error "plan and release do not both verify mainline reachability"
+fi
 for script in "$extracted_scripts"/script-*.sh; do
     [ -e "$script" ] || continue
     if grep -Fq 'require_success' "$script"; then

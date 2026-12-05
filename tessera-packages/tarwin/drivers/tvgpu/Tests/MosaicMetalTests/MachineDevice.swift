@@ -470,6 +470,124 @@ final class MosaicMetalMachineDeviceTests: XCTestCase {
     XCTAssertEqual(second.serial, first.serial + 1)
   }
 
+  /// Adapter power loss before consumption gives the ringed command exact
+  /// failure ownership without Metal execution: exactly one failure receipt
+  /// naming the command's exact identity, exactly one interrupt edge, target
+  /// bytes untouched, a faulting doorbell, wire-visible quarantine and the
+  /// failed frame still available for resource drain.
+  func testPowerLossFailsRingedCommandExactlyWithoutMetalExecution() throws {
+    let (_, harness) = try harness()
+    guard var device = harness.makeDevice() else { return XCTFail("device rejected") }
+    let ram = harness.ram
+    let surfaceBase = ram.ramBase + 0x20_000
+    guard let epoch = metalMachineNegotiate(ram, &device),
+      metalMachineRegister(
+        ram, &device, id: 19, base: surfaceBase, bytes: 4096,
+        width: 4, height: 4, surface: true) == 1,
+      var guest = metalMachineGuest(ram, epoch: epoch)
+    else { return XCTFail("setup refused") }
+    XCTAssertEqual(device.laneKind(0), .service)
+    [UInt8](repeating: 0xa5, count: 64).withUnsafeBytes {
+      ram.memory.advanced(by: 0x20_000).copyMemory(from: $0.baseAddress!, byteCount: 64)
+    }
+    metalMachineWire(epoch: epoch, serial: 1, surface: 19, operation: .clear(0xff40_8020))
+      .withUnsafeBytes { XCTAssertEqual(guest.submitCommand($0), .written) }
+
+    device.powerDown()
+    device.powerDown()
+
+    var slot = [UInt8](repeating: 0, count: 64)
+    let read = slot.withUnsafeMutableBytes { guest.pollReceipt(into: $0) }
+    XCTAssertEqual(read, .copied)
+    let receipt = try XCTUnwrap(
+      MosaicReceipt(slotBytes: slot), "power loss published no exact failure receipt")
+    XCTAssertEqual(receipt.phase, .failed)
+    XCTAssertEqual(receipt.epoch, epoch)
+    XCTAssertEqual(receipt.serial, 1)
+    XCTAssertEqual(receipt.surface, 19)
+    XCTAssertEqual(device.interruptEdges(0), 1)
+    XCTAssertEqual(
+      Array(UnsafeBufferPointer(
+        start: ram.memory.advanced(by: 0x20_000).assumingMemoryBound(to: UInt8.self), count: 64)),
+      [UInt8](repeating: 0xa5, count: 64))
+    var rig = ram
+    XCTAssertEqual(
+      device.access(
+        .store, offset: TvGpuDeviceInterface.doorbellSlotBase(lane: 0), bytes: 4, value: 0,
+        machine: &rig, memory: { base, count in ram.resolve(base, count) }),
+      .fault)
+
+    metalMachineService(ram, &device)
+    var second = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(
+      second.withUnsafeMutableBytes { guest.pollReceipt(into: $0) }, .empty)
+    XCTAssertEqual(device.interruptEdges(0), 1)
+    metalMachineStore(ram, &device, TvGpuDeviceInterface.laneSelectOffset, 0)
+    XCTAssertEqual(metalMachineWord(ram, &device, TvGpuDeviceInterface.laneStatusOffset), 2)
+    // The ringed command never executed, so no frame resources exist to
+    // drain: only an executed outstanding frame remains visible for drain.
+    XCTAssertNil(device.outstandingCommand(0))
+  }
+
+  /// Power loss with one rendered-but-unreleased frame outstanding publishes
+  /// its exact failure in FIFO order behind the already published rendered
+  /// receipt. The command ringed behind the failed frame never executes and
+  /// never produces a receipt: the lane is terminal for this epoch, so serial
+  /// ordering makes every later submission definitively unexecuted rather
+  /// than indeterminate. The executed frame stays visible for resource drain.
+  func testPowerLossFailsOutstandingWorkInFifoOrderBehindRendered() throws {
+    let (_, harness) = try harness()
+    guard var device = harness.makeDevice() else { return XCTFail("device rejected") }
+    let ram = harness.ram
+    let surfaceBase = ram.ramBase + 0x20_000
+    guard let epoch = metalMachineNegotiate(ram, &device),
+      metalMachineRegister(
+        ram, &device, id: 19, base: surfaceBase, bytes: 4096,
+        width: 4, height: 4, surface: true) == 1,
+      var guest = metalMachineGuest(ram, epoch: epoch)
+    else { return XCTFail("setup refused") }
+    metalMachineWire(epoch: epoch, serial: 1, surface: 19, operation: .clear(0xff40_8020))
+      .withUnsafeBytes { XCTAssertEqual(guest.submitCommand($0), .written) }
+    XCTAssertTrue(
+      metalMachinePump(ram, &device, beyond: 0),
+      "hosted Metal lane did not publish its rendered receipt")
+    metalMachineWire(epoch: epoch, serial: 2, surface: 19, operation: .clear(0xff11_2233))
+      .withUnsafeBytes { XCTAssertEqual(guest.submitCommand($0), .written) }
+
+    device.powerDown()
+
+    var receipts: [MosaicReceipt] = []
+    for _ in 0..<2 {
+      var slot = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        slot.withUnsafeMutableBytes { guest.pollReceipt(into: $0) }, .copied)
+      receipts.append(try XCTUnwrap(MosaicReceipt(slotBytes: slot)))
+    }
+    XCTAssertEqual(receipts.map(\.phase), [.rendered, .failed])
+    XCTAssertEqual(receipts.map(\.serial), [1, 1])
+    XCTAssertEqual(receipts.map(\.epoch), [epoch, epoch])
+    XCTAssertEqual(receipts.map(\.surface), [19, 19])
+    var empty = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(
+      empty.withUnsafeMutableBytes { guest.pollReceipt(into: $0) }, .empty)
+    XCTAssertEqual(device.interruptEdges(0), 2)
+    XCTAssertEqual(device.outstandingCommand(0)?.serial, 1)
+    metalMachineService(ram, &device)
+    XCTAssertEqual(
+      empty.withUnsafeMutableBytes { guest.pollReceipt(into: $0) }, .empty)
+    XCTAssertEqual(device.interruptEdges(0), 2)
+    XCTAssertEqual(
+      metalMachinePixels(ram, offset: 0x20_000, count: 16),
+      [UInt32](repeating: 0xff40_8020, count: 16),
+      "the frame that completed before power loss keeps its exact pixels and the ringed command never executed")
+    var rig = ram
+    XCTAssertEqual(
+      device.access(
+        .store, offset: TvGpuDeviceInterface.doorbellSlotBase(lane: 0), bytes: 4, value: 0,
+        machine: &rig, memory: { base, count in ram.resolve(base, count) }),
+      .fault)
+  }
+
   /// An empty service pass is fixed-cost over the direct-indexed lanes: it
   /// does not scan transport, registration or completion history. Repeat it
   /// behind a bound Metal lane and reject growth across batches.

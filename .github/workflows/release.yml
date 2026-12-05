@@ -23,7 +23,13 @@ name: Release
 # - the plan job refuses unknown packages, malformed or wrong-package tags
 #   and tags that conflict with another commit, so a bad invocation fails in
 #   seconds instead of after the whole build matrix has run — and one
-#   registered package's binaries can never be published under another's tag;
+#   registered package's binaries can never be published under another's tag.
+#   The released commit itself must be reachable from the mirror's mainline:
+#   a manual dispatch can run on any ref, so without that check a tag could
+#   pin binaries built from unmerged code — or from a commit that vanishes
+#   with its branch, breaking the rebuild-from-tag promise. The verdict is
+#   re-checked after the build matrix alongside the tag, because a rewritten
+#   mainline can unmoor a commit that was reachable when the plan ran;
 # - the same plan enforces the public mirror boundary across the package's
 #   whole local dependency closure, so a private checkout that can resolve an
 #   unmirrored dependency still cannot publish its code in a public binary.
@@ -242,6 +248,11 @@ jobs:
           EMIT_TAG_STATE: "1"
         run: |
           bash .github/scripts/check_release_tag.sh "$TAG" "$GITHUB_SHA"
+      - name: Refuse a commit outside the mainline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/scripts/check_release_commit.sh "$GITHUB_SHA"
       - name: Validate the stored release notes
         env:
           PKG: ${{ inputs.package }}
@@ -543,8 +554,11 @@ jobs:
         run: |
           set -euo pipefail
           # Check again after the build matrix: the tag must not have moved
-          # or been created at another commit while the binaries were built.
+          # or been created at another commit while the binaries were built,
+          # and the mainline must still carry the commit — a rewritten main
+          # can unmoor a commit that was reachable when the plan ran.
           bash .github/scripts/check_release_tag.sh "$TAG" "$GITHUB_SHA"
+          bash .github/scripts/check_release_commit.sh "$GITHUB_SHA"
 
           # Publication — create or resume, idempotently retried — is a
           # script the automation regression suite exercises against a fake
