@@ -151,7 +151,7 @@ public func compactionExecutionLimit() -> UInt32 { 32 }
 /// storage bytes, not logical page bytes; it is the exact occupancy the victim
 /// no longer carries. Failed candidates were attempted exactly once in this
 /// pass and remain in the victim.
-public struct CompactionPassReport: Equatable {
+public struct CompactionPassReport: Equatable, Sendable {
   public var attempted: UInt32 = 0
   public var moved: UInt32 = 0
   public var failed: UInt32 = 0
@@ -313,4 +313,158 @@ public func executeBestFitCompactionPass(
 /// finish.
 public func compactionWorkRemains(_ report: CompactionPassReport) -> Bool {
   return !report.exhaustedVictim || report.failed != 0
+}
+
+/// Exact evidence of how one evacuation victim was selected. An indexed pool
+/// answers from its occupied-shard heap root; `shardsExamined` is therefore
+/// zero. A compatibility pool built without that metadata uses a scan bounded
+/// by fixed shard geometry, and the count proves it never touched compressed
+/// blocks or object history.
+public struct CompressedPoolEvacuationVictimSelection: Equatable, Sendable {
+  public var victim: Int?
+  public var usedVictimIndex = false
+  public var shardsExamined: UInt32 = 0
+
+  public init(victim: Int?, usedVictimIndex: Bool, shardsExamined: UInt32) {
+    self.victim = victim
+    self.usedVictimIndex = usedVictimIndex
+    self.shardsExamined = shardsExamined
+  }
+}
+
+/// Select the compressed-pool byte shard whose evacuation repays the most
+/// storage: the non-empty shard with the lowest utilization, but only when
+/// that utilization is at or below half. Every shard of one segment has the
+/// same byte capacity, so greatest free bytes is exact lowest utilization.
+/// Empty shards are already reclaimed storage, and a one-shard pool has no
+/// evacuation target at all.
+///
+/// Production pools carry caller-pinned victim-heap metadata and answer from
+/// that heap in constant time. The compatibility scan remains for pools built
+/// before that metadata existed; it is bounded by the fixed shard records and
+/// never by compressed-block population.
+public func selectCompressedPoolEvacuationVictim(
+  segment: borrowing CompressedSegment
+) -> CompressedPoolEvacuationVictimSelection {
+  // Shard indices are contiguous, so one fixed probe distinguishes the
+  // no-target one-shard geometry without scanning the shard records.
+  guard segment.shardUsedBytes(1) != nil else {
+    return CompressedPoolEvacuationVictimSelection(
+      victim: nil, usedVictimIndex: segment.hasEvacuationVictimIndex(), shardsExamined: 0)
+  }
+  if segment.hasEvacuationVictimIndex() {
+    return CompressedPoolEvacuationVictimSelection(
+      victim: segment.evacuationVictim(), usedVictimIndex: true, shardsExamined: 0)
+  }
+
+  var shardCount = 0
+  var victim = -1
+  var victimFree = -1
+  var shard = 0
+  var examined: UInt32 = 0
+  while let used = segment.shardUsedBytes(shard),
+    let free = segment.shardFreeBytes(shard),
+    let occupancy = segment.shardOccupancyCount(shard)
+  {
+    shardCount += 1
+    examined += 1
+    let capacity = used + free
+    if occupancy != 0, capacity != 0, used <= capacity / 2, free > victimFree {
+      victim = shard
+      victimFree = free
+    }
+    shard += 1
+  }
+  guard shardCount > 1 else {
+    return CompressedPoolEvacuationVictimSelection(
+      victim: nil, usedVictimIndex: false, shardsExamined: examined)
+  }
+  return CompressedPoolEvacuationVictimSelection(
+    victim: victim >= 0 ? victim : nil, usedVictimIndex: false, shardsExamined: examined)
+}
+
+/// True when a bounded evacuation pass may usefully continue the same victim
+/// in the next serialized quantum. Only a clean full-budget pass continues:
+/// moved occupants leave the victim list, so the next pass resumes with
+/// unattempted occupants. A failed occupant would be reselected before them,
+/// and capacity exhaustion is not cured by spinning inside one maintenance
+/// step.
+public func evacuationPassWorkRemains(
+  _ report: CompactionPassReport, budget: UInt32
+) -> Bool {
+  if budget == 0 || report.failed != 0 { return false }
+  let effective = budget < compactionExecutionLimit() ? budget : compactionExecutionLimit()
+  return report.attempted == effective && !report.exhaustedVictim
+}
+
+/// What one victim-selected evacuation pass did. `victim` is the byte shard
+/// whose occupants the movement report describes. `continuationVictim` is
+/// that same shard only when `evacuationPassWorkRemains` is true; otherwise
+/// it is -1, telling the scheduler to clear any victim continuation it kept.
+public struct EvacuationPassReport: Equatable, Sendable {
+  public var victim = -1
+  public var victimSelected = false
+  public var victimSelectionUsedIndex = false
+  public var victimSelectionShardsExamined: UInt32 = 0
+  /// A caller-supplied continuation victim is not part of the pool any more.
+  /// The movement pass did not run; stale continuation state must be cleared.
+  public var victimMissing = false
+  public var movement = CompactionPassReport()
+  public var continuationVictim = -1
+
+  public init() {}
+}
+
+/// Execute one bounded victim-shard evacuation pass. Without a continuation
+/// the victim is the exact lowest-utilization occupied shard selected above;
+/// with one the same victim is retained until it empties or becomes blocked,
+/// so successive quanta finish one evacuation instead of chasing whichever
+/// shard fragmentation made coldest in the meantime. Movement itself remains
+/// `executeBestFitCompactionPass`: immutable bytes move, compressed-page
+/// identities and object owners do not.
+///
+/// A zero budget performs no victim selection at all. An empty continued
+/// victim is successful completion evidence rather than missing state: the
+/// scheduler clears its continuation and pays no scan. Selection of a fresh
+/// victim uses the occupied-shard heap when the pool carries one, with the
+/// fixed-geometry compatibility scan only for older pool instances.
+public func executeEvacuationCompactionPass(
+  segment: inout CompressedSegment,
+  blocks: UInt32,
+  continuingVictim: Int? = nil
+) -> EvacuationPassReport {
+  var report = EvacuationPassReport()
+  guard blocks != 0 else { return report }
+
+  let victim: Int
+  if let continuingVictim {
+    guard segment.shardUsedBytes(continuingVictim) != nil,
+      let occupancy = segment.shardOccupancyCount(continuingVictim)
+    else {
+      report.victimMissing = true
+      return report
+    }
+    victim = continuingVictim
+    report.victim = victim
+    report.victimSelected = true
+    if occupancy == 0 {
+      report.movement.exhaustedVictim = true
+      return report
+    }
+  } else {
+    let selection = selectCompressedPoolEvacuationVictim(segment: segment)
+    report.victimSelectionUsedIndex = selection.usedVictimIndex
+    report.victimSelectionShardsExamined = selection.shardsExamined
+    guard let selected = selection.victim else { return report }
+    victim = selected
+    report.victim = victim
+    report.victimSelected = true
+  }
+
+  report.movement = executeBestFitCompactionPass(
+    segment: &segment, victim: victim, blocks: blocks)
+  if evacuationPassWorkRemains(report.movement, budget: blocks) {
+    report.continuationVictim = victim
+  }
+  return report
 }
