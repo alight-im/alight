@@ -1,13 +1,14 @@
 #!/bin/sh
 # Host check of the machine device tree the stand-in publishes: compiles
-# DeviceTree.swift (the same source the freestanding application uses) with
-# the host compiler, builds the tree of a synthetic machine and validates
-# its structure and contents with check-tree.py. Usage: sh check-tree.sh
+# DeviceTree.swift and the machine evidence chain in Main.swift (the same
+# sources the freestanding application uses) with the host compiler, builds
+# the tree of a synthetic machine and validates its structure and contents
+# with check-tree.py. Usage: sh check-tree.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-swiftc -O -o "$work/check-tree" "$here/DeviceTree.swift" "$here/check-tree-main.swift"
+swiftc -O -o "$work/check-tree" "$here/DeviceTree.swift" "$here/Main.swift" "$here/check-tree-main.swift"
 "$work/check-tree" "$work/machine.dtb"
 python3 "$here/check-tree.py" "$work/machine.dtb" > "$work/machine.nodes"
 
@@ -19,7 +20,7 @@ require() {
   }
 }
 require 'memory@40000000 {'
-require 'reg = <0x0 0x40000000 0x0 0x40000000>'
+require 'reg = <0x0 0x40000000 0x0 0x80000000>'
 require 'device_type = "memory"'
 require 'cpu@0 {'
 require 'cpu@3 {'

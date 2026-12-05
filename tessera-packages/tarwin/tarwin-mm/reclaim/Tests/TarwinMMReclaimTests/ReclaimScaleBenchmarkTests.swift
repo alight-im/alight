@@ -1208,24 +1208,29 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
       var complete = false
       records.withUnsafeMutableBufferPointer { buffer in
         var directory = CompressedPoolDirectory(records: buffer)
-        guard let victim = directory.register(capacity: 4096) else {
+        let iterations = 128
+        var remaining = UInt32(assignment * iterations)
+        guard let victim = directory.register(capacity: remaining * 128) else {
           XCTFail("swap victim rung directory refused registration")
           return
         }
-        directory.noteStored(victim, liveBytes: 128, pageCount: 1)
+        directory.noteStored(victim, liveBytes: remaining * 128, pageCount: remaining)
         directory.noteColdestAge(victim, age: 0)
-        let iterations = 128
         let start = Self.nanoseconds()
         for _ in 0..<iterations {
           let report = executeSwapVictimRung(
             directory: &directory, thresholds: machineColdnessThresholds(),
             pages: UInt64(assignment),
             step: { _, _, budget in
+              let converted = min(budget, remaining)
+              remaining -= converted
               var batch = ObjectSwapBatchReport()
-              batch.attempted = budget
-              batch.swapped = budget
+              batch.attempted = converted
+              batch.swapped = converted
+              batch.exhaustedCandidates = remaining == 0
               return SwapVictimBatchEvidence(
-                report: batch, liveBytes: 128, pageCount: 1, coldestAge: 0)
+                report: batch, liveBytes: remaining * 128, pageCount: remaining,
+                coldestAge: remaining == 0 ? 255 : 0)
             })
           passCount += report.passes
           if !report.complete || report.failed != 0 || report.victimRepeated

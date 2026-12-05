@@ -1,4 +1,238 @@
 # Tarwin specification audit
+Round 138, first increment, at 17121: fold the Tarwin-affecting landed
+changes of 17058 to 17121. They are 17058 (the hosted Mac scanout view
+became a focused input source: it accepts first responder and first mouse,
+enables mouse-moved events in its window, claims responder only when no
+embedded host control owns it, forwards keyboard including key equivalents,
+button, motion, wheel, gesture and tablet events with locations converted
+into the output view and paired with that view's extent, reports focus only
+while first responder of a key window and always resigns focus when the
+output stops. `MacDisplayInputBridge` is the exclusive retained binding to
+`MacHIDCapture.HIDEventTranslator`; disconnect emits the translator's
+all-released reports before detaching. These remain trusted host hooks, not
+client authority, and Tessera.app/H7 still owns event policy outside the
+scanout, authentication and the XPC channel; section 22), 17060 (boot
+entropy admission and seed ownership were separated, recorded centrally as
+BO-122: admission proves the immutable handoff seed words nonzero and
+publishes only admission/held facts, the exact-once consumer handout erases
+the composition's volatile copy before returning the consumer's copy, and
+heap establishment gates on admission evidence because randomness must
+already have consumed the seed to draw the allocator range; sections 6, 7
+and 31), 17064 (a bare-metal x64 QEMU probe now executes the unmodified
+`Entry.S` complete eager-vector context switch: with the full AVX-512 XCR0
+set enumerated it initializes one zero extended XSAVE image and proves
+integer callee state, ZMM0, ZMM31 and opmask state across repeated
+two-context ping-pongs. A processor without the required AVX-512 XSAVE
+components reports bounded absence rather than positive evidence; the local
+TCG run took that path because this QEMU lacks AVX-512; sections 12 and
+34), 17065 (closure-installation tests now drive the production plain x64
+binder and the memory manager's real object space rather than a provider
+whose binder never exists: image fixtures carry the empty trap and unwind
+tables the x64 profile requires, placements reserve and unreserve real
+process memory, page-in reads fixture bytes, binder creation uses production
+scratch sizing, and injected failure after the first image is staged proves
+rollback of live memory as well as placements, bindings and closes;
+sections 7 and 13), 17066 (the host-suite registry gained the already
+existing on-target probes it had omitted: aarch64 hard-lockup, processor
+admission, SME/SVE first use, syscall entry, user fault and guest entry,
+x64 FRED entry and hard-lockup, and the aarch64/rv64 power idle ports,
+mapped to their acceptance-catalog keys and suites. Script execution is
+behaviorally pinned as `nice -n 10` through the shell discovered from the
+script; section 34), 17068 (USB video method-2 still capture: the camera
+family and wire protocol expose whether a streaming interface has the class
+still-image trigger and carry `captureStill` separately from ordinary
+replies. The driver reads the information byte once, negotiates through the
+still probe and commit controls, accepts only the running stream's own
+format and frame shape, triggers one capture, marks payload-header still
+frames and answers with the still frame's buffer number; a bus-lost still
+fails the capture and one never sent fails with the stream. Method-1
+dedicated-pipe capture and stills of another shape remain outside scope;
+section 19), 17069 (image-instance mappings prove complete code-extent
+geometry before any page-in: page-rounded object bytes, the image-relative
+end and the process-address end are all checked against arithmetic wrap at
+mapping construction, so a high fixed attachment cannot later turn a mapping
+failure into revocation or withdrawal at the low end of the address space;
+sections 7 and 13), 17070 (`platform-tests.sh` now includes user-mode
+client integration inside the Darwin gate: LibTessera's native surface runs
+against production kernel providers and wire transport, the namespace tests
+exercise Node, File and Watch calls over a mounted TRFS volume, and
+tarwin-task plus its lifecycle package exercise the real macOS task
+executable, transport, check-in example, memory-pressure standing and
+teardown composition. These are host user-mode integration points, not
+target boot acceptance; sections 10, 16, 20, 31 and 34), 17071 (object
+diagnostic names became non-blocking double publications, recorded centrally
+as OH-001: a serialized writer fills one of two fixed 64-byte buffers and
+publishes buffer, exact length and generation in one atomic edge, while an
+AnyContext reader snapshots the active complete publication, validates the
+generation before copying and retries only after another completed
+publication, never waiting behind an interrupted writer; sections 28 and
+31), 17074 (the repetition behavior this title names had already landed at
+17057; the residual landed delta only makes the pre-existing
+`executePoolCompressionBatch` call explicitly `unsafe` at its call site. It
+adds no new reclaim behavior beyond the compression/swap repetition audited
+at 17057, though it keeps the strict-memory contract honest; sections 8 and
+13), 17075 (virtio-input ownership became exact: configuration bitmaps are
+fixed 128-byte union members exposed after the final nonzero byte, invalid
+selector writes change nothing, complete input update sequences are bounded
+and dropped only as whole sequences, eventq buffers carry as many indivisible
+events as fit across descriptor boundaries without consuming empty credit,
+undersized buffers complete empty without losing input, and statusq batches
+are parsed once and either atomically accepted by the host or retained as an
+immutable device-owned snapshot for retry, with reset the cancellation point;
+section 24), 17078 (nested virtualization integration now runs through real
+guest radix tables rather than a flat test double: the outer coordinator uses
+hardware-shaped sv48x4, NPT and EPT tables over the atomic kernel direct map,
+mappings are deliberately non-identity, a reflected hypercall round trip,
+unmapped-inner-access faults, read-only-leaf store faults and data reaching
+machine memory are all proved through those tables; sections 23 and 34),
+17079 (network wake taps are shared exactly per device, recorded centrally
+as PW-140: one noncopyable `PacketWakeDeviceBinding` beside a device counts
+armed pattern registrations, attaches the worker filter and opens the watch
+for the first pattern, shares later patterns of the same device, closes only
+after the last disarm, refuses foreign-device/non-pattern/second-token or
+failed attachment without mutation, and preserves the attachment after an
+untap failure so registry recovery retries the same disarm; section 26),
+17080 (hosted observability conformance gained production performance-counter
+cases: `trace.counters-ownership` covers thread/process owner admission,
+Debug-resource system admission, owner-only programming, reading and
+stopping, saturating accumulation and destruction release, while
+`trace.counter-callchains` covers stopped-thread frame-chain walking,
+shadow-stack agreement, malformed-frame termination, owner/scope/session
+activity enforcement, sampled-instruction-led statistical records and exact
+canonical chains at the bound; sections 28 and 34), 17084 (TRFSBlock,
+TRFSKeys and TRFSCpuAes now compile with strict memory safety: unsafe pointer
+entry is centralized in small checked safe owners (`SubmissionTable` for
+pinned submissions and the view's channel cell), indexing built on them is
+safe code with stated invariants, CPU AES key use and kernel call/mount/file
+space annotations were corrected, and the namespace and volume core remain
+explicitly unconverted; sections 8 and 20), 17088 (the LibTessera target
+probe composes a launcher-style bootstrap: the kernel half creates a private
+bootstrap channel, publishes a read-only launch Memory through TarwinMM,
+moves the executable node and launch Memory into one kernel-authority
+startup write before the process starts, settles the launcher end, and the
+user half decodes `StartupMessage` and `processArguments` through the real
+channel, `Object.info` and `Memory.read` path. Validation was host-architecture
+typechecking of both probe halves; bare-metal QEMU remained unavailable on
+that machine because the installed toolchain lacked the embedded aarch64
+standard library; sections 10, 31 and 34), 17092 (the remaining system-call
+providers now copy Appendix A.3 argument tails through their own contexts:
+Channel.call, namespace, presence, stream, endpoint I/O and file I/O expose a
+fault-recoverable byte copy used word by word before invocation, with a
+fail-closed default for boundaries not yet wired rather than invoking with
+register prefixes alone. The tests exercise wide x64 calls through the same
+fault-recoverable user memory and prove exact arrival or pre-effect refusal;
+sections 10 and 16), 17095 (the aarch64 kernel shadow-stack probe gained a
+real EL0 thread using production user translation, initial control-stack,
+trap-frame, root-switch and vector-entry code: with user GCS enabled a
+checked call is live when its syscall traps, GCSPR_EL0 is captured and
+restored exactly across exception return, the checked user return completes,
+and a second syscall captures the initial end marker again. The probe was
+run under QEMU with `TARWIN_REQUIRE_GCS=1`; sections 18, 25 and 34), 17099
+(the aarch64 QEMU UEFI stand-in states its processors exactly: the device
+tree carries QEMU's processor topology and cache descriptions, cortex-a57
+compatible nodes with QEMU's reverse phandle allocation, the EL2 virtual
+timer interrupt, SMC conduit and 64-bit PSCI function identifiers, exact
+interrupt-controller/ITS/SMMU/GPIO phandles and console aliases. The strict
+host-side tree check and the kernel composition reader validate the same
+statement; sections 5 and 6), 17102 (handoff admission now requires the
+receiving kernel's approved train window inside `EarlyBootComposition`,
+recorded centrally as BO-123: the immutable producer train must appear in
+the caller-pinned ordered history ending at the receiving train, an outside
+producer is the unchanged `producerTrainOutsideWindow` evidence, and no
+ordering or composition state changes on refusal; sections 6 and 33), 17103
+(the Tarwin KMetal driver validates texture copies texel-exactly: explicit
+blit usage and private-texture evidence, exact mip/slice geometry, overlap
+refusal, commit-time revalidation, drain-gated texture lifetime accounting
+and capture of the frozen copy evidence; section 22), 17104 (ACPI DMAR PCI
+enumeration composed legacy x64 VT-d coverage into machine inventory,
+recorded centrally as DV-152: `FirmwareVtdSet` validates and indexes the
+complete immutable table once in the conservative single-DRHD shape, malformed
+tables answer malformed for every requester while enumeration continues,
+I/O APIC and HPET identifiers never become endpoint coverage, direct endpoint
+rows use binary search with duplication confined to exactly that requester,
+legacy translation creates no stream aliases, and uncovered or ambiguous
+members uncover their whole inseparable hardware group; section 19), 17105
+(TCP connection storage became owner-supplied end to end, recorded centrally
+as NET-111: every output, flight, reference-hold, segment-scratch, receive,
+multipath mapping and subflow-event slab attaches caller memory, primitive
+initializers take slab words/bytes plus an ownership flag sized against
+`TcpConnectionLayout` with the capacity-zero multipath receive plane inline,
+hosted allocation moved outside the kernel-profile list, creation failure
+touches nothing, and variadic/interpolated array machinery left the profile
+file. The documented residual is pre-DCE instantiation liveness in the
+`-no-allocations` compiler check, not evidence of a runtime allocation;
+sections 8 and 21), 17106 (`scale.massive`, the sustained-population massive
+scale conformance target, is registered in the host-suite `scale` suite and
+therefore selected by `--all`; the documentation still correctly marks these
+passes development evidence rather than QEMU-suite, §34 acceptance or §34.2
+performance evidence; section 34), 17107 (the physical-page role oracle now
+understands live file-pager leases: exact fixed reverse ownership is kept for
+file-cache leases across installation, private copying, eviction and backing
+replacement, every lease owner of a pager frame is combined, live file/clone
+cache memory is anonymous data, overlapping object-frame ownership is
+rejected and released leases fail closed, with independent file and clone
+leases sharing a frame, exact reverse-index cardinality and eviction erasing
+the role covered; sections 13 and 25), 17110 (train release metadata became
+canonical TRM1 version 2 carrying kernel architecture: emission verifies the
+archive, cross-checks signed-manifest boot-set, detached-signature, kernel
+member, image size and image digest claims against archived objects, reads
+the architecture from both boot-set kernels and refuses mixed A/B
+architectures or foreign boot objects, while decoding rejects unknown or
+omitted architecture bytes. Mirrors and devices can therefore avoid offering
+an update for the wrong kernel architecture before downloading the package;
+sections 29 and 33), 17112 (standard-installation user platform-key
+enrollment gained its canonical at-rest form, recorded centrally as SE-082:
+the `TPK1` record carries exactly the root certificate and hybrid public-key
+and proof-signature bytes, both proofs sign one domain-separated transcript,
+certified installations refuse before validation cost, every input is
+validated and proved disjoint before the first output byte, and every read
+revalidates canonical shape and both proofs so stored bytes are never
+evidence in themselves; section 25), 17114 (hosted kernel scheduler platforms
+can compose deep timer lanes: fixed per-CPU `DeepTimerLane` storage carries
+Monotonic and Boot queues, a deadline center and a stable scheduler source,
+the hosted counter/compare pair implements deep-timer hardware, scheduler
+wake programming publishes only the scheduler source into a composed center,
+and split comparator-interrupt begin/finish operations drain fixed output
+and reprogram one architectural compare from final center state. Owners
+without lanes keep the legacy direct-comparator behavior exactly; sections
+12 and 17), 17116 (`platform-tests.sh` now gates the loader's split embedded
+modules and host integration suites: linking, loader-memory and loader-kernel
+compile as Embedded Swift for all three kernel targets beside the complete
+loader-core gate, and the linking, loader-memory and W0 host suites run in
+the portable host boot-chain gate; sections 6, 7 and 34), 17117 (ELF image
+inspection validates PT_GNU_RELRO geometry before signature admission or
+loader-record consumption: ordering, overlap, load-segment coverage and
+file/virtual displacement are structural image facts, malformed headers fail
+the immutable image, and an empty range remains valid; sections 7 and 25),
+and 17120 (the TRFS strict-memory conversion received a narrow contract
+correction: caller-pinned submission storage is documented and initialized as
+uninitialized memory, so `SubmissionTable.initializeEmpty` initializes rather
+than overwrites it. The broader conversion had already landed at 17084 and
+this sequence changes no runtime behavior; sections 8 and 20).
+
+Sequences 17061, 17062, 17063, 17067, 17072, 17073, 17076, 17077, 17081,
+17082, 17086, 17089, 17090, 17091, 17094, 17096, 17097, 17098, 17101,
+17108, 17109, 17113, 17115 and 17119 are KiOS work with no Tarwin
+implementation change in their landed paths. Sequences 17059 and 17100 are
+shared KwiftDB storage work outside Tarwin. Sequences 17087, 17093, 17111
+and 17121 are continuous-integration, provenance or release/mirror
+automation and documentation; none changes Tarwin implementation. Sequences
+17083 and 17118 are this audit's own previous landings. Sequence 17085 is a
+merged rebase with an empty file delta because the nested-radix integration
+it carried had already landed at 17078. Sequences from 17122 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the implementation-
+decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: BO-122, BO-123, OH-001,
+PW-140, NET-111, SE-082 and DV-152 are copied or reconstructed from their
+package rows and implementation contracts. DV-151 is also recorded centrally:
+the IORT composition landed at 17039 inside the previous increment but its
+identifier was never copied into this ledger, and the same implementation
+contract is still present in `tarwin-device/README.md`. The tarwin-time TS
+numbering collision recorded in round 122 and distinct colliding identifiers
+AR-045, RC-014, SY-001 and SY-028 still require implementer renumbering.
+
 Round 137, first increment, at 17057: fold the Tarwin-affecting landed
 changes of 17024 to 17057. They are 17025 (deep clock transitions
 gained interrupt-safe forms, recorded centrally as TS-180 because the

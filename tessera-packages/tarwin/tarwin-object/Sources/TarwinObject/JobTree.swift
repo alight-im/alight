@@ -200,15 +200,17 @@ public struct JobTree: ~Copyable {
   private let members: PinnedSlab<JobMember>
   public let root: JobKey
 
-  /// The kernel memory ownership charge of one occupied registry slot. These
-  /// slabs are caller-pinned rather than dynamically allocated, but a slot is
-  /// held on behalf of exactly one object while occupied; charging it while
-  /// occupied is what makes object population consume the owner job's memory
-  /// ceiling instead of making kernel object creation free (§13.13). The root
-  /// job slot is kernel-owned and is never charged to a user job.
+  /// The kernel memory ownership charge of one child-job object at its
+  /// registration edge: the object header itself plus the occupied registry
+  /// slot that names it. The slab is caller-pinned rather than dynamically
+  /// allocated, but an occupied slot is held on behalf of exactly one object;
+  /// charging it and the header while the object exists is what makes object
+  /// population consume the owner job's memory ceiling instead of making
+  /// kernel object creation free (§§9.1, 13.13). The root job slot and its
+  /// header are kernel-owned and are never charged to a user job.
   private static var occupiedJobMemory: UInt64 {
     @_semantics("tarwin.context.any")
-    get { UInt64(MemoryLayout<JobNode>.stride) }
+    get { UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride) }
   }
   private static var occupiedMemberMemory: UInt64 {
     @_semantics("tarwin.context.any")
@@ -898,10 +900,11 @@ public struct JobTree: ~Copyable {
       jobs[job.slot].usage.footprint == 0
     else { return false }
     if let parent = jobs[job.slot].parent {
-      // The occupied child slot was charged to its owner parent at creation.
-      // Release exactly that charge at the destruction edge before unlinking,
-      // even when the parent is killed; the tree invariant that a parent with
-      // a live child cannot be removed makes the subtraction exact.
+      // The child object header and its occupied registry slot were charged
+      // to their owner parent at creation. Release exactly that charge at the
+      // destruction edge before unlinking, even when the parent is killed;
+      // the tree invariant that a parent with a live child cannot be removed
+      // makes the subtraction exact.
       _ = walk(parent) {
         jobs[$0].usage.kernelMemory -= Self.occupiedJobMemory
         return true

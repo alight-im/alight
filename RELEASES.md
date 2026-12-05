@@ -106,22 +106,28 @@ exists, an hourly scheduled batch (or a manual dispatch whose `full` input is
 false) diffs the newest successful scheduled or manual validation on the same
 branch to the current head. A failed checkpointed batch never becomes a
 checkpoint, so the next delta still contains that batch's range. Before the
-first checkpoint a batch bootstraps from the tested commit's parent; the weekly full
-matrix is the whole-tree backstop. A manual dispatch defaults to the full
-matrix. Pull requests still receive an independent verdict against their own
-base. When a main validation range dirties a package registered in
-`releaseProducts`, `ci.yml`'s `binaries-linux` jobs build its registered
-executable products release-mode and upload them as Actions artifacts for both
-Linux x86_64 and Linux aarch64. Those artifacts belong to the run that built
-them and expire after 30 days. The matrix groups a package's products by
-architecture into one build job so they share the checkout and incremental
-release object tree, but the distribution contract is unchanged: upload fans
-out into one `<product>-linux-<arch>` artifact per product. An incremental run
-does not carry artifacts for packages its range did not dirty, so the current
-binary for an undisturbed package is on the latest main validation run whose
-dirty closure included it and whose binary leg for that product succeeded, not
-automatically on the newest validation run. Mirror CI is deliberately
-Linux-only; macOS arm64 builds are the release workflow's job.
+first green checkpoint the chain restarts from the parent of the oldest
+scheduled or manual batch found in the bounded scan of GitHub's batch
+history, so a failed first batch remains inside every later range; only when
+no earlier batch is visible does a genuinely first batch bootstrap from the
+tested commit's parent. If that checkpoint scan cannot be completed,
+detection treats every package as dirty rather than risking an unvalidated
+gap. The weekly full matrix is the whole-tree backstop. A manual dispatch
+defaults to the full matrix. Pull requests still receive an independent
+verdict against their own base. When a main validation range dirties a package
+registered in `releaseProducts`, `ci.yml`'s `binaries-linux` jobs build its
+registered executable products release-mode and upload them as Actions
+artifacts for both Linux x86_64 and Linux aarch64. Those artifacts belong to
+the run that built them and expire after 30 days. The matrix groups a
+package's products by architecture into one build job so they share the
+checkout and incremental release object tree, but the distribution contract
+is unchanged: upload fans out into one `<product>-linux-<arch>` artifact per
+product. An incremental run does not carry artifacts for packages its range
+did not dirty, so the current binary for an undisturbed package is on the
+latest main validation run whose dirty closure included it and whose binary
+leg for that product succeeded, not automatically on the newest validation
+run. Mirror CI is deliberately Linux-only; macOS arm64 builds are the release
+workflow's job.
 
 Those binary jobs are incremental without being cache-trusting. SwiftPM object
 caches are keyed by toolchain, purpose, architecture and a fingerprint of the

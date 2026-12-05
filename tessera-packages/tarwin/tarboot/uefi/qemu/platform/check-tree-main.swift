@@ -105,6 +105,67 @@ func makeMemoryMap(_ map: UnsafeMutableRawPointer) -> Int {
   return cursor
 }
 
+typealias HostGetMemoryMap = @convention(c) (
+  UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer,
+  UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt32>
+) -> UInt
+
+/// The same synthetic memory map through the UEFI boot-services function
+/// shape machineTree consumes.
+func hostGetMemoryMap(
+  _ size: UnsafeMutablePointer<UInt>, _ map: UnsafeMutableRawPointer,
+  _ key: UnsafeMutablePointer<UInt>, _ stride: UnsafeMutablePointer<UInt>,
+  _ version: UnsafeMutablePointer<UInt32>
+) -> UInt {
+  var cursor = 0
+  func descriptor(_ type: UInt32, _ start: UInt64, _ pages: UInt64) {
+    write32le(map.advanced(by: cursor), type)
+    write64le(map.advanced(by: cursor + 8), start)
+    write64le(map.advanced(by: cursor + 24), pages)
+    cursor += 48
+  }
+  descriptor(0, 0x0, 0x100)
+  descriptor(7, 0x4000_0000, 0x8000)
+  descriptor(4, 0x4800_0000, 0x100)
+  descriptor(7, 0x4810_0000, 0x37f00)
+  size.pointee = UInt(cursor)
+  key.pointee = 1
+  stride.pointee = 48
+  version.pointee = 1
+  return 0
+}
+
+func write16le(_ at: UnsafeMutableRawPointer, _ value: UInt16) {
+  at.storeBytes(of: UInt8(truncatingIfNeeded: value), as: UInt8.self)
+  at.storeBytes(of: UInt8(truncatingIfNeeded: value >> 8), toByteOffset: 1, as: UInt8.self)
+}
+
+func writeGuidBytes(_ at: UnsafeMutableRawPointer, _ value: InlineArray<16, UInt8>) {
+  for index in 0..<16 { at.storeBytes(of: value[index], toByteOffset: index, as: UInt8.self) }
+}
+
+/// An SMBIOS 3 entry point and structure table holding one type-17 device of
+/// 2 GiB, followed by end-of-table. Returns the structure-table byte count.
+func makeSMBIOS3(_ entry: UnsafeMutableRawPointer, table: UnsafeMutableRawPointer) -> Int {
+  for i in 0..<32 { entry.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+  for i in 0..<128 { table.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+  for (index, byte) in [UInt8(0x5f), 0x53, 0x4d, 0x33, 0x5f].enumerated() {
+    entry.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+  }
+  entry.storeBytes(of: 0x18, toByteOffset: 6, as: UInt8.self)
+  write32le(entry.advanced(by: 0x0c), 0x30)
+  write64le(entry.advanced(by: 0x10), UInt64(UInt(bitPattern: table)))
+  table.storeBytes(of: 17, as: UInt8.self)
+  table.storeBytes(of: 0x28, toByteOffset: 1, as: UInt8.self)
+  write16le(table.advanced(by: 0x0c), 2048)  // 2 GiB in MiB units
+  table.storeBytes(of: 127, toByteOffset: 0x2a, as: UInt8.self)
+  table.storeBytes(of: 4, toByteOffset: 0x2b, as: UInt8.self)
+  var sum: UInt8 = 0
+  for index in 0..<0x18 { sum &+= entry.load(fromByteOffset: index, as: UInt8.self) }
+  entry.storeBytes(of: 0 &- sum, toByteOffset: 5, as: UInt8.self)
+  return 0x30
+}
+
 @main
 struct CheckTreeMain {
   static func main() {
@@ -177,23 +238,53 @@ struct CheckTreeMain {
     write32le(iort.advanced(by: 4), UInt32(iortBytes))
     write32le(iort.advanced(by: 36), 1)
 
-    let output = UnsafeMutableRawPointer.allocate(byteCount: 16384, alignment: 8)
-    for i in 0..<16384 { output.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
-    let strings = UnsafeMutableRawPointer.allocate(byteCount: 2048, alignment: 8)
-    let length = withUnsafePointer(to: mpidrs) { buffer in
-      buffer.withMemoryRebound(to: UInt64.self, capacity: 16) {
-        buildMachineTree(
-          output: output, capacity: 16384,
-          strings: strings, stringsCapacity: 2048,
-          memoryBase: 0x4000_0000, memoryBytes: memory,
-          processors: UnsafePointer($0), processorCount: facts.processorCount,
-          facts: facts, smmu: smmu)
-      }
-    }
+    // Drive the stand-in's own machineTree path: a boot-services table whose
+    // memory-map callback describes one conventional GiB, ACPI pointing at
+    // the synthetic MADT/IORT, and SMBIOS stating two installed GiB. The
+    // tree must use the installed-memory evidence rather than the smaller
+    // memory-map floor.
+    let boot = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 8)
+    for i in 0..<4096 { boot.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+    let callback: HostGetMemoryMap = hostGetMemoryMap
+    boot.advanced(by: 56).assumingMemoryBound(to: HostGetMemoryMap?.self).pointee = callback
+
+    let rsdp = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 8)
+    let xsdt = UnsafeMutableRawPointer.allocate(byteCount: 128, alignment: 8)
+    for i in 0..<64 { rsdp.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+    for i in 0..<128 { xsdt.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+    write32le(xsdt.advanced(by: 4), 52)
+    write64le(xsdt.advanced(by: 36), UInt64(UInt(bitPattern: madt)))
+    write64le(xsdt.advanced(by: 44), UInt64(UInt(bitPattern: iort)))
+    write64le(rsdp.advanced(by: 24), UInt64(UInt(bitPattern: xsdt)))
+
+    let smbiosEntry = UnsafeMutableRawPointer.allocate(byteCount: 32, alignment: 8)
+    let smbiosTable = UnsafeMutableRawPointer.allocate(byteCount: 128, alignment: 8)
+    _ = makeSMBIOS3(smbiosEntry, table: smbiosTable)
+    let configuration = UnsafeMutableRawPointer.allocate(byteCount: 48, alignment: 8)
+    for i in 0..<48 { configuration.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+    writeGuidBytes(
+      configuration,
+      guid(0x8868_e871, 0xe4f1, 0x11d3, (0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81)))
+    write64le(configuration.advanced(by: 16), UInt64(UInt(bitPattern: rsdp)))
+    writeGuidBytes(
+      configuration.advanced(by: 24),
+      guid(0xf2fd_1544, 0x9794, 0x4a2c, (0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94)))
+    write64le(configuration.advanced(by: 40), UInt64(UInt(bitPattern: smbiosEntry)))
+    let system = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 8)
+    for i in 0..<4096 { system.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+    write64le(system.advanced(by: 104), 2)
+    write64le(system.advanced(by: 112), UInt64(UInt(bitPattern: configuration)))
+
+    let output = UnsafeMutableRawPointer.allocate(byteCount: 32768, alignment: 8)
+    for i in 0..<32768 { output.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+    let scratch = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 8)
+    let length = machineTree(
+      UnsafeRawPointer(boot), system: UnsafeRawPointer(system), into: output, scratch: scratch)
     guard length != 0 else {
-      FileHandle.standardError.write(Data("buildMachineTree failed\n".utf8))
+      FileHandle.standardError.write(Data("machineTree failed\n".utf8))
       Foundation.exit(1)
     }
+    let strings = UnsafeMutableRawPointer.allocate(byteCount: 2048, alignment: 8)
     let data = Data(bytes: output, count: length)
     do {
       try data.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))

@@ -516,9 +516,10 @@ check "package missing from the checkout refused" 1 \
 
 # Exercise the complete reproducibility proof without two real compilation
 # runs: this fake SwiftPM driver writes the product byte stream according to
-# the fixture mode. A host-detail-sensitive stream must fail the proof, which
-# is what keeps the verifier from passing merely because both builds shared
-# one runner's HOME, user name, locale and timezone.
+# the fixture product name, so the scrubbed build environment cannot swallow
+# the harness control channel. A host-detail-sensitive stream must fail the
+# proof, which is what keeps the verifier from passing merely because both
+# builds shared one runner's HOME, user name, locale and timezone.
 reprobin="$work/reprobin"
 mkdir -p "$reprobin"
 cat > "$reprobin/swift" <<'EOF'
@@ -547,7 +548,7 @@ fi
 
 [ -n "$product" ] || exit 2
 mkdir -p .build/release
-case "${FAKE_BINARY_MODE:-constant}" in
+case "$product" in
     constant)
         printf 'reproducible fixture binary\n'
         ;;
@@ -561,6 +562,16 @@ case "${FAKE_BINARY_MODE:-constant}" in
     path)
         printf 'path=%s\n' "$PWD"
         ;;
+    pathvar)
+        printf 'pathvar=%s\n' "$PATH"
+        ;;
+    timestamp)
+        printf 'sde=%s zero=%s\n' \
+            "${SOURCE_DATE_EPOCH:-missing}" "${ZERO_AR_DATE:-missing}"
+        ;;
+    inherited)
+        printf 'inherited=%s\n' "${UNCONTROLLED_CI_VALUE:-missing}"
+        ;;
     *)
         exit 2
         ;;
@@ -572,9 +583,9 @@ run_repro() {
     mode=$1
     output=$2
     (cd "$repro" && PATH="$reprobin:$PATH" \
-        FAKE_BINARY_MODE="$mode" RELEASE_PATHS=some/pkg \
+        UNCONTROLLED_CI_VALUE=runner-detail RELEASE_PATHS=some/pkg \
         bash "$scripts/verify_reproducible_build.sh" \
-        some/pkg product "$output")
+        some/pkg "$mode" "$output")
 }
 
 check "constant independent builds accepted" 0 \
@@ -582,6 +593,17 @@ check "constant independent builds accepted" 0 \
 expect_in "accepted proof says reproducible" "is reproducible"
 check "verified binary copied to its output" 0 \
     test -f "$work/repro-constant"
+
+commit_time=$(git -C "$repro" show -s --format=%ct HEAD)
+check "timestamp-aware builds use the commit time" 0 \
+    run_repro timestamp "$work/repro-timestamp"
+check "commit time and archive timestamp control reach the build" 0 \
+    grep -Fx "sde=$commit_time zero=1" "$work/repro-timestamp"
+
+check "uncontrolled runner variables are scrubbed" 0 \
+    run_repro inherited "$work/repro-inherited"
+check "scrubbed runner variable does not reach the build" 0 \
+    grep -Fx "inherited=missing" "$work/repro-inherited"
 
 check "embedded home path rejected" 1 \
     run_repro home "$work/repro-home"
@@ -594,6 +616,10 @@ expect_in "environment refusal names reproducibility" "not reproducible"
 check "checkout-path embedding rejected" 1 \
     run_repro path "$work/repro-path"
 expect_in "path refusal names reproducibility" "not reproducible"
+
+check "inherited PATH embedding rejected" 1 \
+    run_repro pathvar "$work/repro-pathvar"
+expect_in "PATH refusal names reproducibility" "not reproducible"
 
 echo "== detect_dirty.swift --release-info =="
 

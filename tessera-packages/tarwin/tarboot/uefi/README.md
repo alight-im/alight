@@ -66,8 +66,10 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   BO-094), and the rv64 validation machines need a Secure Boot EDK II build
   QEMU does not ship.
   On aarch64 the stand-in's published device tree describes the machine
-  (`platform/DeviceTree.swift`): the RAM size from the memory map, every
-  processor and the GIC distributor, redistributor region and translation
+  (`platform/DeviceTree.swift`): installed RAM from the SMBIOS memory
+  devices with the memory map as its floor (firmware's framebuffer and
+  management reservations do not shrink the machine), every processor and
+  the GIC distributor, redistributor region and translation
   service from the machine's own MADT, the SMMUv3 base and interrupts from
   the machine's own IORT, the processor topology and cache description,
   the fixed PCIe host bridge with its MSI and IOMMU translation maps, the

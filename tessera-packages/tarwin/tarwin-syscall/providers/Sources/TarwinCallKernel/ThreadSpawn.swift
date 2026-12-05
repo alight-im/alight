@@ -72,15 +72,6 @@ struct ThreadRegionLayout: Equatable {
 }
 
 extension KernelTaskContext: ThreadSpawnContext where M: ThreadSpawnMachine {
-  // Invariant: `destination` is the provider's kernel scratch; the user
-  // address goes only to the machine's fault-recoverable accessors.
-  public mutating func readBytes(
-    from address: UInt64, into destination: UnsafeMutableRawBufferPointer
-  ) -> Bool {
-    unsafe copyBytesFromUser(
-      from: address, into: destination, range: machine.userRange, primitive: machine.copy)
-  }
-
   /// The fused `Thread.spawn`: the kernel reserves the guard, the stack and
   /// a zeroed thread control block, and the thread is admitted, named by its
   /// handle (unless detached) and runnable in one step. A class above the

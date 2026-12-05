@@ -295,6 +295,52 @@ final class PresenceForwardTests: XCTestCase {
     XCTAssertEqual(requests.map { $0.token[0] != 0 }, [false, false, false, true, true])
   }
 
+  /// x64 passes five of Grant.request's eight words in registers and the
+  /// other three in its Appendix A.3 block. The production task context copies
+  /// that block through the machine's fault-recoverable user access before the
+  /// provider proves or forwards anything.
+  func testGrantRequestDispatchesItsX64TailThroughTheMachineCopy() {
+    let world = PresenceWorld()
+    let words: [UInt64] = [
+      world.presence, world.node, TarwinRights.read | TarwinRights.write, 1, 0,
+      world.token, world.port, 77,
+    ]
+    let tailIndex = 160
+    let tailAt = Host.userBase + UInt64(tailIndex * 8)
+    for index in 0..<3 { world.host.words[tailIndex + index] = words[5 + index] }
+    var calls = PresenceCalls(context: world.host.taskContext(world.app))
+    var scratch = [UInt64](repeating: 0, count: words.count)
+    let registers = CallRegisters(words[0], words[1], words[2], words[3], words[4], tailAt)
+    let dispatched = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .x64, savedPC: 0x1002, libraryCode: 0x1000..<0x2000,
+        userRange: 0x1000..<0x1_0000_0000, number: TarwinCall.grantRequest,
+        registers: registers, scratch: storage, provider: &calls)
+    }
+    guard case .returned(let result) = dispatched else {
+      return XCTFail("the x64 grant request returns")
+    }
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(world.host.forwardedPresence().count, 1)
+    XCTAssertEqual(world.host.forwardedPresence()[0].words, words)
+
+    // Inside the architectural user range but outside the harness memory is
+    // still a user fault: the call is refused and nothing is forwarded.
+    let faultAt = Host.userBase + UInt64(world.host.wordCount * 8)
+    let faulted = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .x64, savedPC: 0x1002, libraryCode: 0x1000..<0x2000,
+        userRange: 0x1000..<0x1_0000_0000, number: TarwinCall.grantRequest,
+        registers: CallRegisters(words[0], words[1], words[2], words[3], words[4], faultAt),
+        scratch: storage, provider: &calls)
+    }
+    guard case .returned(let refusal) = faulted else {
+      return XCTFail("the faulting x64 grant request returns")
+    }
+    XCTAssertEqual(refusal.status, invalidArgument)
+    XCTAssertEqual(world.host.forwardedPresence().count, 1)
+  }
+
   /// With no Presence service connected, the service's answer is the
   /// caller's.
   func testTheServicesRefusalIsTheCallers() {

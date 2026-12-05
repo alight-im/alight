@@ -4,9 +4,14 @@
 # and compare the binary hashes. Building twice in one directory cannot catch
 # compiler or build-system output that embeds the checkout path, and copying
 # the original working tree can silently carry untracked state. The two builds
-# also run under deliberately different user-facing environments: identical
-# homes, user names, locales and timezones would let an embedded host detail
-# hash identically in both passes even though a rebuild elsewhere diverges.
+# run in scrubbed environments under deliberately different user-facing state:
+# identical homes, user names, locales and timezones — or uncontrolled CI and
+# runner variables inherited by both passes — would let an embedded host
+# detail hash identically in both passes even though a rebuild elsewhere
+# diverges. Timestamp-aware tools receive the commit time through
+# SOURCE_DATE_EPOCH, so reproducibility means rebuilding the commit, not
+# freezing whenever CI happened to run.
+#
 # A tagged release promises that anyone can rebuild the artifact from its
 # commit, and that promise is empty when the build embeds paths, host details,
 # timestamps, object ordering or other nondeterminism nobody checked — so a
@@ -54,6 +59,16 @@ commit=$(git rev-parse HEAD) || {
     echo "could not resolve the checkout's commit" >&2
     exit 1
 }
+source_date_epoch=$(git show -s --format=%ct "$commit") || {
+    echo "could not resolve the checkout's commit time" >&2
+    exit 1
+}
+case "$source_date_epoch" in
+    ''|*[!0-9]*)
+        echo "checkout commit time '$source_date_epoch' is not a Unix timestamp" >&2
+        exit 1
+        ;;
+esac
 
 if [ -z "${RELEASE_PATHS:-}" ]; then
     echo "RELEASE_PATHS must list the package and its local dependency closure" >&2
@@ -94,7 +109,7 @@ built_binary=
 build_in_export() {
     tree=$1
     variant=$2
-    mkdir -p "$tree" "$tree/home" "$tree/tmp"
+    mkdir -p "$tree" "$tree/home" "$tree/tmp" "$tree/path-padding"
     # Export exactly HEAD rather than copying the working tree. Publication is
     # a property of the tagged commit; untracked files, runner leftovers and
     # pre-existing .build directories must have no way into either pass. Only
@@ -107,12 +122,18 @@ build_in_export() {
         exit 1
     }
 
-    # The export paths already differ, but that alone cannot catch output that
-    # embeds a machine detail constant across both passes. Give each pass its
-    # own home and temporary directory and vary the user-facing environment
-    # that build tools most often bake into artifacts. HOME and TMPDIR are
-    # real directories inside the export; the other values are data passed to
-    # the compiler process rather than host state it can read back unchanged.
+    # The export paths already differ, but that alone cannot catch output
+    # that embeds a machine detail constant across both passes. Give each
+    # pass its own home and temporary directory, vary the user-facing state
+    # build tools most often bake into artifacts and scrub every other
+    # variable instead of inheriting the runner's environment. PATH keeps the
+    # host's tool lookup entries because it is how the compiler and linker are
+    # found, but gains an export-specific empty directory: a tool that embeds
+    # even that inherited search list cannot hash identically in both passes.
+    # HOME and TMPDIR are real directories inside the export.
+    # SOURCE_DATE_EPOCH is pinned to the commit timestamp in both passes,
+    # while ZERO_AR_DATE asks archivers to omit their own timestamps when a
+    # product links through an archive.
     case "$variant" in
         first)
             locale_name=C
@@ -124,6 +145,7 @@ build_in_export() {
             ;;
     esac
     build_environment=(
+        "PATH=$tree/path-padding:$PATH"
         "HOME=$tree/home"
         "TMPDIR=$tree/tmp"
         "USER=tarwin-release-$variant"
@@ -131,11 +153,13 @@ build_in_export() {
         "LANG=$locale_name"
         "LC_ALL=$locale_name"
         "TZ=$timezone"
+        "SOURCE_DATE_EPOCH=$source_date_epoch"
+        "ZERO_AR_DATE=1"
     )
 
-    (cd "$tree/$package" && env "${build_environment[@]}" \
+    (cd "$tree/$package" && env -i "${build_environment[@]}" \
         swift build -c release --product "$product" "${linker_args[@]}")
-    binpath=$(cd "$tree/$package" && env "${build_environment[@]}" \
+    binpath=$(cd "$tree/$package" && env -i "${build_environment[@]}" \
         swift build -c release --show-bin-path)
     bin="$binpath/$product"
     [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
