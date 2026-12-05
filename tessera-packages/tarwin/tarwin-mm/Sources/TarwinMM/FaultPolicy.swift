@@ -33,6 +33,20 @@ public func faultAction(_ backing: FaultBacking?, writable: Bool, executable: Bo
   }
 }
 
+/// Whether resolving a fault with this backing can consume a free ordinary
+/// frame. Demand-zero materialization, decompression and swap-in always do;
+/// copy-on-write and file backing do only for the write that privately
+/// materializes them. The predicate belongs to the fault policy so processor
+/// and device fault service make exactly the same reclamation-wait decision.
+public func faultNeedsMemoryFrame(_ backing: FaultBacking?, write: Bool) -> Bool {
+  guard let backing else { return false }
+  switch backing {
+  case .demandZero, .compressed, .swapped: return true
+  case .copyOnWrite, .file: return write
+  case .resident: return false
+  }
+}
+
 public enum FaultQoS: UInt8, Equatable, Sendable {
   case userInteractive = 0
   case userInitiated = 1
