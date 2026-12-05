@@ -391,11 +391,15 @@ every shard for suspend and resume.
 
 `KernelRingSignals` and `KernelRingTimers` are the `waitSignal` and
 `setTimer` halves of a machine's `PortRingBackend`: its ring backend calls
-them with what the interpreter hands it. A wait or timer armed this way is
-an observer of the observer space or an arming of the timer space like one
-armed by `Object.waitAsync` or `Timer.set`, completing in the ring's own
-port, and is delivered, rearmed, cancelled and dropped with its port through
-the same reports.
+them with what the interpreter hands it. `KernelObjectRingBackend` is the
+production composition of those two halves: a kernel machine gives it the
+pinned observer and timer spaces once per turn and injects its channel,
+namespace-one asynchronous-call and notification owners, so the native
+signal/timer behavior is not duplicated behind every machine. A wait or
+timer armed this way is an observer of the observer space or an arming of
+the timer space like one armed by `Object.waitAsync` or `Timer.set`,
+completing in the ring's own port, and is delivered, rearmed, cancelled and
+dropped with its port through the same reports.
 
 A ring turn holds the caller's handle table and the port, and an observer
 list or a timer shard is locked before a port everywhere else. So the turn

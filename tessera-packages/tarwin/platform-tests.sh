@@ -414,6 +414,12 @@ run_embedded_script "$root/tarwin-panic/recovery/check-kernel-profile.sh" aarch6
 run_embedded_script "$root/tarwin-device/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-gpu/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-hv/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+# The TRFS namespace and volume core is kernel-profile code of the same
+# family: section 8.1 context discipline, unsafe invariants, the
+# floating-point rule and the recursion bound on the strict-memory-safety
+# SIL and the kernel objects of all three targets, with the modules it
+# imports compiled only so TRFS type-checks as it does in the kernel.
+run_embedded_script "$root/trfs/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 
 # The loader, power-profile and security embedded compile gates: each script
 # compiles its package's production sources as Embedded Swift for all three

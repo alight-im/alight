@@ -52,7 +52,7 @@ private func words(_ bytes: UnsafeMutableRawBufferPointer, offset: Int = 0)
   return UnsafeBufferPointer(ring.bindMemory(to: Atomic<UInt32>.self))
 }
 
-private func sum(key: UInt64, _ a: UInt64, _ b: UInt64, call: UInt64 = RingBackend.sumCall)
+private func sum(key: UInt64, _ a: UInt64, _ b: UInt64, call: UInt64 = RingSumCalls.sumCall)
   -> RingRecord
 {
   PortSubmissionFrame(

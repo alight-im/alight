@@ -18,7 +18,7 @@ private struct PollServices: RingPollingPolicy {
 
 private func sum(key: UInt64, _ a: UInt64, _ b: UInt64) -> RingRecord {
   PortSubmissionFrame(
-    key: key, opcode: PortCallSubmission.opcode(call: RingBackend.sumCall)!, object: a,
+    key: key, opcode: PortCallSubmission.opcode(call: RingSumCalls.sumCall)!, object: a,
     deadline: 0, argument0: b
   ).record()
 }
