@@ -36,7 +36,11 @@
   /// per preauthorized surface; call on its serialized driver queue. The
   /// compositor retains exclusive scanout ownership until it returns release.
   public final class MetalSurfaceDevice {
-    private let grant: MosaicGrant, queue: any MTLCommandQueue, target: any MTLTexture
+    /// The trusted registration this device was constructed for. Internal so
+    /// the ring-attached device lane can prove endpoint negotiation binding;
+    /// it is registration metadata, never parsed wire bytes.
+    let grant: MosaicGrant
+    private let queue: any MTLCommandQueue, target: any MTLTexture
     private var issued: UInt64 = 0, submitted: MetalSurfaceCommand?, buffer: (any MTLCommandBuffer)?
     private var delivered = false, retired = false, composing = false
     public init?(grant: MosaicGrant, queue: any MTLCommandQueue, target: any MTLTexture) {

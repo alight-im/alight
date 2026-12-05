@@ -31,6 +31,10 @@ struct StaticLink {
   var extraSection: (name: String, flags: UInt64)? = nil
   var extraSectionType: UInt32 = 1
   var extraSectionContent: [UInt8]? = nil
+  /// Native dynamic export input sections. The linker input carries them as
+  /// allocated sections; the image converter retargets and unloads them.
+  var dynamicSymbolBytes: [UInt8]? = nil
+  var dynamicStringBytes: [UInt8]? = nil
   /// Where `extraSection` goes; after the dynamic-loader apparatus unless a
   /// test needs it inside a real protection class.
   var extraSectionAddress: UInt64? = nil
@@ -77,10 +81,11 @@ struct StaticLink {
     var file = [UInt8](repeating: 0, count: 64)
     var names: [UInt8] = [0]
     var headers: [[UInt8]] = [[UInt8](repeating: 0, count: 64)]
+    @discardableResult
     func add(
       _ name: String, type: UInt32, flags: UInt64, address: UInt64, content: [UInt8],
       size: UInt64? = nil, entrySize: UInt64 = 0, alignment: UInt64 = 8
-    ) {
+    ) -> Int {
       let nameAt = UInt32(names.count)
       names += Array(name.utf8) + [0]
       while file.count % 16 != 0 { file.append(0) }
@@ -90,6 +95,7 @@ struct StaticLink {
         le(nameAt) + le(type) + le(flags) + le(address) + le(offset)
           + le(size ?? UInt64(content.count)) + le(UInt32(0)) + le(UInt32(0)) + le(alignment)
           + le(entrySize))
+      return headers.count - 1
     }
     add(
       ".text", type: 1, flags: codeFlags, address: codeAt,
@@ -142,6 +148,27 @@ struct StaticLink {
     add(
       ".dynamic", type: 6, flags: 3, address: dynamicAt + page * 2,
       content: [UInt8](repeating: 0, count: 32), entrySize: 16)
+    var symbolHeader: Int?
+    if let dynamicSymbolBytes {
+      symbolHeader = add(
+        ".dynsym", type: 11, flags: 2, address: dynamicAt + page * 3,
+        content: dynamicSymbolBytes, entrySize: 24, alignment: 8)
+    }
+    if let dynamicStringBytes {
+      let stringsHeader = add(
+        ".dynstr", type: 3, flags: 2, address: dynamicAt + page * 4,
+        content: dynamicStringBytes, alignment: 1)
+      if let symbolHeader {
+        // ELF sh_link and sh_info of `.dynsym`: the linked string-table
+        // section and the first nonlocal symbol index.
+        var header = headers[symbolHeader]
+        for byte in 0..<4 {
+          header[40 + byte] = UInt8(truncatingIfNeeded: UInt32(stringsHeader) >> (byte * 8))
+          header[44 + byte] = UInt8(truncatingIfNeeded: UInt32(1) >> (byte * 8))
+        }
+        headers[symbolHeader] = header
+      }
+    }
     add(".comment", type: 1, flags: 0x30, address: 0, content: Array("linker".utf8))
     let namesAt = UInt32(names.count)
     names += Array(".shstrtab".utf8) + [0]

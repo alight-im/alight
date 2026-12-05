@@ -126,6 +126,26 @@ final class ConsoleTests: XCTestCase {
     XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 2)
   }
 
+  func testWaitingTransmitKeepsImmutableBytes() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = ConsoleBackend()
+    var device = try device()
+    backend.acceptsOutput = false
+    try publishReadable(memory, layout: layout, bytes: [65, 66])
+
+    XCTAssertEqual(
+      try device.processTransmit(port: 0, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    try memory.writeBytes(at: 0x4000, bytes: [67, 68])
+
+    backend.acceptsOutput = true
+    guard case .completed = try device.processTransmit(
+      port: 0, layout: layout, memory: memory, backend: backend)
+    else { return XCTFail("the retained byte snapshot is retried") }
+    XCTAssertEqual(backend.writes.map(\.1), [[65, 66]])
+  }
+
   func testRemovalRefusesDeviceOwnedOutput() throws {
     let memory = ByteMemory(size: 0x8000)
     let layout = layout()

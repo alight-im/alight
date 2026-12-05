@@ -154,6 +154,84 @@ private func initializerTable(_ records: [LinkTestInitializer]) -> [UInt8] {
   return table
 }
 
+private struct LinkTestDynamicSymbol {
+  var name: UInt32
+  var kind: UInt8
+  var section: UInt16
+  var value: UInt64
+  var size: UInt64
+}
+
+private func dynamicStrings(_ names: [String]) -> (bytes: [UInt8], offsets: [UInt32]) {
+  var bytes: [UInt8] = [0]
+  var offsets: [UInt32] = []
+  for name in names {
+    offsets.append(UInt32(bytes.count))
+    bytes += Array(name.utf8) + [0]
+  }
+  return (bytes, offsets)
+}
+
+private func dynamicSymbolTable(_ symbols: [LinkTestDynamicSymbol]) -> [UInt8] {
+  var table = [UInt8](repeating: 0, count: 24)
+  for symbol in symbols {
+    let at = table.count
+    table += [UInt8](repeating: 0, count: 24)
+    put32(symbol.name, into: &table, at: at)
+    table[at + 4] = symbol.kind
+    put16(symbol.section, into: &table, at: at + 6)
+    put64(symbol.value, into: &table, at: at + 8)
+    put64(symbol.size, into: &table, at: at + 16)
+  }
+  return table
+}
+
+private struct ELFSectionHeaderFields {
+  var index: Int
+  var type: UInt32
+  var flags: UInt64
+  var address: UInt64
+  var link: UInt32
+  var info: UInt32
+  var alignment: UInt64
+  var entrySize: UInt64
+}
+
+/// Read one section header from an ELF64 image by exact section name.
+private func sectionHeader(_ image: [UInt8], named wanted: String) -> ELFSectionHeaderFields? {
+  func u16(_ at: Int) -> UInt16 { UInt16(image[at]) | UInt16(image[at + 1]) << 8 }
+  func u32(_ at: Int) -> UInt32 {
+    (0..<4).reduce(0) { $0 | UInt32(image[at + $1]) << ($1 * 8) }
+  }
+  func u64(_ at: Int) -> UInt64 {
+    (0..<8).reduce(0) { $0 | UInt64(image[at + $1]) << ($1 * 8) }
+  }
+  let tableAt = Int(u64(40))
+  let count = Int(u16(60))
+  let namesIndex = Int(u16(62))
+  guard count > 0, namesIndex < count, tableAt <= image.count,
+    count <= (image.count - tableAt) / 64
+  else { return nil }
+  let namesHeader = tableAt + namesIndex * 64
+  let namesAt = Int(u64(namesHeader + 24))
+  let namesCount = Int(u64(namesHeader + 32))
+  guard namesAt <= image.count, namesCount <= image.count - namesAt else { return nil }
+  let wantedBytes = Array(wanted.utf8)
+  for index in 1..<count {
+    let at = tableAt + index * 64
+    let nameOffset = Int(u32(at))
+    guard nameOffset < namesCount else { continue }
+    let start = namesAt + nameOffset
+    var end = start
+    while end < namesAt + namesCount && image[end] != 0 { end += 1 }
+    guard end < namesAt + namesCount, Array(image[start..<end]) == wantedBytes else { continue }
+    return ELFSectionHeaderFields(
+      index: index, type: u32(at + 4), flags: u64(at + 8), address: u64(at + 16),
+      link: u32(at + 40), info: u32(at + 44), alignment: u64(at + 48), entrySize: u64(at + 56))
+  }
+  return nil
+}
+
 private func inputWithInitializers(
   _ architecture: KernelImageArchitecture, table: [UInt8], tags: [UInt32]
 ) -> StaticLink {
@@ -243,6 +321,126 @@ private func sectionBytes(_ image: [UInt8], named wanted: String) -> [UInt8]? {
         }
         #expect(!enterable)
       }
+    }
+  }
+
+  /// A framework's exported RIDL members survive the conversion as TVISA's
+  /// native dynamic symbol table. The producer unloads the ELF container,
+  /// retargets every section index to the image it emits, and keeps both
+  /// function and data-object exports distinct exactly as LD-065 requires.
+  @Test(arguments: architectures)
+  func frameworkDynamicExportsAreCarriedAsNonLoadedMetadata(
+    _ architecture: KernelImageArchitecture
+  ) throws {
+    var input = StaticLink(architecture: architecture)
+    let strings = dynamicStrings(["exportedFunction", "exportedObject"])
+    input.dynamicStringBytes = strings.bytes
+    input.dynamicSymbolBytes = dynamicSymbolTable([
+      LinkTestDynamicSymbol(
+        name: strings.offsets[0], kind: 0x12, section: 1,
+        value: input.codeAt + 16, size: 16),
+      LinkTestDynamicSymbol(
+        name: strings.offsets[1], kind: 0x11, section: 2,
+        value: input.readOnlyAt + 8, size: 8),
+    ])
+    var described = metadata(architecture)
+    described.role = .systemFramework
+    let image = try linkKernelImage(
+      input.bytes(), architecture: architecture, metadata: described)
+
+    let symbolHeader = try #require(sectionHeader(image.bytes, named: ".dynsym"))
+    let stringHeader = try #require(sectionHeader(image.bytes, named: ".dynstr"))
+    let textHeader = try #require(sectionHeader(image.bytes, named: ".text"))
+    let rodataHeader = try #require(sectionHeader(image.bytes, named: ".rodata"))
+    #expect(symbolHeader.type == 11 && symbolHeader.flags == 0 && symbolHeader.address == 0)
+    #expect(symbolHeader.link == UInt32(stringHeader.index) && symbolHeader.info == 1)
+    #expect(symbolHeader.alignment == 8 && symbolHeader.entrySize == 24)
+    #expect(stringHeader.type == 3 && stringHeader.flags == 0 && stringHeader.address == 0)
+    let symbols = try #require(sectionBytes(image.bytes, named: ".dynsym"))
+    #expect(symbols.count == 72)
+    #expect(sectionBytes(image.bytes, named: ".dynstr") == strings.bytes)
+    #expect(UInt16(symbols[24 + 6]) | UInt16(symbols[24 + 7]) << 8 == UInt16(textHeader.index))
+    #expect(UInt16(symbols[48 + 6]) | UInt16(symbols[48 + 7]) << 8 == UInt16(rodataHeader.index))
+  }
+
+  /// Empty input dynamic tables carry no export contract at all. They remain
+  /// linker apparatus the conversion drops, whether the role exports or not.
+  @Test func emptyDynamicTablesAreDropped() throws {
+    var input = StaticLink(architecture: .x64)
+    input.dynamicSymbolBytes = []
+    input.dynamicStringBytes = []
+    var described = metadata(.x64)
+    described.role = .systemFramework
+    let image = try linkKernelImage(input.bytes(), architecture: .x64, metadata: described)
+    #expect(sectionBytes(image.bytes, named: ".dynsym") == nil)
+    #expect(sectionBytes(image.bytes, named: ".dynstr") == nil)
+  }
+
+  /// A null-only input table is how an ordinary link spells "no exports":
+  /// its string table may be exactly the empty-string byte, and the output
+  /// simply omits the optional pair.
+  @Test func nullOnlyDynamicTableIsDropped() throws {
+    var input = StaticLink(architecture: .aarch64)
+    input.dynamicSymbolBytes = dynamicSymbolTable([])
+    input.dynamicStringBytes = [0]
+    var described = metadata(.aarch64)
+    described.role = .systemFramework
+    let image = try linkKernelImage(input.bytes(), architecture: .aarch64, metadata: described)
+    #expect(sectionBytes(image.bytes, named: ".dynsym") == nil)
+    #expect(sectionBytes(image.bytes, named: ".dynstr") == nil)
+  }
+
+  /// The kernel has no native export interface; its input dynamic table is
+  /// still the dynamic-loader apparatus IM-001 removes.
+  @Test func kernelDynamicSymbolsAreNotCarried() throws {
+    var input = StaticLink(architecture: .aarch64)
+    let strings = dynamicStrings(["kernelExport"])
+    input.dynamicStringBytes = strings.bytes
+    input.dynamicSymbolBytes = dynamicSymbolTable([
+      LinkTestDynamicSymbol(
+        name: strings.offsets[0], kind: 0x12, section: 1,
+        value: input.codeAt + 16, size: 16),
+    ])
+    let image = try link(input)
+    #expect(sectionBytes(image.bytes, named: ".dynsym") == nil)
+    #expect(sectionBytes(image.bytes, named: ".dynstr") == nil)
+  }
+
+  /// An undefined or otherwise non-exportable input symbol cannot silently
+  /// vanish from a framework contract: the producer refuses the link.
+  @Test func undefinedDynamicSymbolsRefuseNonKernelLinks() {
+    var input = StaticLink(architecture: .x64)
+    let strings = dynamicStrings(["missing"])
+    input.dynamicStringBytes = strings.bytes
+    input.dynamicSymbolBytes = dynamicSymbolTable([
+      LinkTestDynamicSymbol(
+        name: strings.offsets[0], kind: 0x12, section: 0,
+        value: 0, size: 0),
+    ])
+    var described = metadata(.x64)
+    described.role = .systemFramework
+    #expect(throws: KernelLinkError.metadata(".dynsym contains a symbol this image cannot export")) {
+      try linkKernelImage(input.bytes(), architecture: .x64, metadata: described)
+    }
+  }
+
+  /// TLS has a thread-block address, not one process-wide address, so it is
+  /// not an exportable data object even though the image may carry a template.
+  @Test func tlsDynamicExportsAreRefused() {
+    var input = StaticLink(architecture: .rv64)
+    input.tlsDataBytes = 16
+    let strings = dynamicStrings(["threadLocal"])
+    input.dynamicStringBytes = strings.bytes
+    let tlsStart = (input.zeroFillAt + input.zeroFillBytes + input.page - 1) / input.page * input.page
+    input.dynamicSymbolBytes = dynamicSymbolTable([
+      LinkTestDynamicSymbol(
+        name: strings.offsets[0], kind: 0x11, section: 6,
+        value: tlsStart, size: 8),
+    ])
+    var described = metadata(.rv64)
+    described.role = .systemFramework
+    #expect(throws: KernelLinkError.metadata(".dynsym contains a symbol this image cannot export")) {
+      try linkKernelImage(input.bytes(), architecture: .rv64, metadata: described)
     }
   }
 

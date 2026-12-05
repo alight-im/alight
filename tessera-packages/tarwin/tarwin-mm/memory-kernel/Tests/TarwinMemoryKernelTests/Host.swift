@@ -306,7 +306,7 @@ final class Host: @unchecked Sendable {
     objects objectCount: Int = 8, pages: Int = 32, pagesPerObject: Int = 8, processes: Int = 4,
     shares: Int = 64, mappingsPerSpace: Int = 16, threads: Int = 8, userWords: Int = 2048,
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
-    compressedSlots compressedSlotCount: Int = 4
+    compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1
   ) {
     tableFrames = TableFrames(frames: tableFrameCount)
     self.publishes = publishes
@@ -371,7 +371,8 @@ final class Host: @unchecked Sendable {
       to: MemoryComposition(
         objects: objects, bindings: slab(MemoryComposition.Binding.self, objectCount * 2),
         internalObjects: slab(MemoryComposition.InternalObject.self, objectCount),
-        backingProviders: backingProviders(compressedSlots: compressedSlotCount)))
+        backingProviders: backingProviders(
+          compressedSlots: compressedSlotCount, compressedShards: compressedShardCount)))
     let translationRecords = slab(AddressTranslationRecord.self, processes)
     translations = HostTranslations(
       format: PlainFormat(), frameBase: Host.frameBase, records: translationRecords,
@@ -405,10 +406,12 @@ final class Host: @unchecked Sendable {
 
   /// The compressed pool, swap ledger and scratch a fault resolves through:
   /// the production components over host memory.
-  private func backingProviders(compressedSlots compressedSlotCount: Int) -> MemoryBackingProviders {
+  private func backingProviders(
+    compressedSlots compressedSlotCount: Int, compressedShards compressedShardCount: Int
+  ) -> MemoryBackingProviders {
     let page = Int(Host.pageSize)
     let swapPages = 4
-    let poolBytes = slab(UInt8.self, page)
+    let poolBytes = slab(UInt8.self, page * compressedShardCount)
     poolBytes.initialize(repeating: 0)
     let compressedSlots = slab(CompressedSlot.self, compressedSlotCount)
     compressedSlots.initialize(repeating: CompressedSlot())
@@ -427,8 +430,20 @@ final class Host: @unchecked Sendable {
     let tableEntries = slab(UInt16.self, 4096)
     tableEntries.initialize(repeating: 0)
     let pool = slab(CompressedSegment.self, 1)
-    pool.baseAddress!.initialize(
-      to: CompressedSegment(identity: 41, storage: poolBytes, slots: compressedSlots)!)
+    if compressedShardCount == 1 {
+      pool.baseAddress!.initialize(
+        to: CompressedSegment(identity: 41, storage: poolBytes, slots: compressedSlots)!)
+    } else {
+      precondition(compressedSlotCount == compressedShardCount * 64)
+      let shards = slab(CompressedSegmentShard.self, compressedShardCount)
+      shards.initialize(repeating: CompressedSegmentShard())
+      let positions = slab(Int.self, compressedShardCount)
+      positions.initialize(repeating: 0)
+      pool.baseAddress!.initialize(
+        to: CompressedSegment(
+          identity: 41, storage: poolBytes, slots: compressedSlots,
+          shards: shards, shardPositions: positions)!)
+    }
     let ledger = slab(SwapLedger.self, 1)
     ledger.baseAddress!.initialize(to: SwapLedger(slots: swapSlots))
     let key = slab(BootSwapKey.self, 1)

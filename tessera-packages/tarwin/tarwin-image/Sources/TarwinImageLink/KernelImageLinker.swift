@@ -36,6 +36,7 @@ private enum SegmentClass: Int {
 }
 
 private struct InputSection {
+  var index: UInt64
   var name: String
   var type: UInt32
   var flags: UInt64
@@ -50,6 +51,23 @@ private struct InputSection {
 /// A non-loaded metadata section the conversion carries into the signed
 /// image bytes rather than into a memory protection class.
 private struct InputMetadataSection {
+  var offset: UInt64
+  var size: UInt64
+}
+
+/// The input link's native dynamic export table. The converter validates it
+/// and emits it as non-loaded metadata; the dynamic-loader tables beside it
+/// still never enter the image.
+private struct InputDynamicSymbolTable {
+  var index: UInt64
+  var offset: UInt64
+  var size: UInt64
+  var link: UInt32
+  var firstNonlocal: UInt32
+}
+
+private struct InputDynamicStringTable {
+  var index: UInt64
   var offset: UInt64
   var size: UInt64
 }
@@ -108,9 +126,10 @@ private func segmentClass(name: String, type: UInt32, flags: UInt64, role: Image
 }
 
 /// Allocated sections of a static-PIE link that exist only for a dynamic
-/// loader. The kernel image carries none of them.
+/// loader. No Tessera image carries them; `.dynsym` and `.dynstr` are not in
+/// this set because TVISA reuses those ELF containers for native exports.
 private let dynamicApparatus: Set<String> = [
-  ".rela.dyn", ".dynamic", ".dynsym", ".dynstr", ".hash", ".gnu.hash",
+  ".rela.dyn", ".dynamic", ".hash", ".gnu.hash",
 ]
 
 public struct KernelImageLayout: Equatable, Sendable {
@@ -290,6 +309,8 @@ public func linkKernelImage(
   // kernel inventory or dynamic-loader apparatus that is dropped.
   var sections: [InputSection] = []
   var initializers: InputMetadataSection?
+  var dynamicSymbols: InputDynamicSymbolTable?
+  var dynamicStrings: InputDynamicStringTable?
   var dropped: [Range<UInt64>] = []
   var relocationTables: [Range<UInt64>] = []
   for index in 1..<sectionCount {
@@ -317,6 +338,37 @@ public func linkKernelImage(
       }
       if size != 0 { relocationTables.append(offset..<(offset + size)) }
       if flags & 2 != 0 && size != 0 {
+        guard address <= UInt64.max - size else { throw .layout("section \(sectionName) wraps") }
+        dropped.append(address..<(address + size))
+      }
+      continue
+    }
+    if sectionName == ".dynsym" || sectionName == ".dynstr" {
+      // TVISA §6.3's native export table is not the dynamic loader's symbol
+      // resolution apparatus in a Tarwin image. It is carried for the roles
+      // that export RIDL members, but only after its exact ELF container and
+      // every export target validate.
+      guard r.has(offset, size), flags & ~2 == 0,
+        (flags == 0) == (address == 0)
+      else { throw .metadata("\(sectionName) is not a valid input dynamic-table section") }
+      if sectionName == ".dynsym" {
+        guard dynamicSymbols == nil, type == 11, size % 24 == 0,
+          r.u64(at + 48) == 8, r.u64(at + 56) == 24
+        else { throw .metadata(".dynsym is not an ELF64 dynamic symbol table") }
+        if size != 0 {
+          dynamicSymbols = InputDynamicSymbolTable(
+            index: index, offset: offset, size: size,
+            link: r.u32(at + 40), firstNonlocal: r.u32(at + 44))
+        }
+      } else {
+        guard dynamicStrings == nil, type == 3 else {
+          throw .metadata(".dynstr is not an ELF string table")
+        }
+        if size != 0 {
+          dynamicStrings = InputDynamicStringTable(index: index, offset: offset, size: size)
+        }
+      }
+      if flags & 2 != 0 {
         guard address <= UInt64.max - size else { throw .layout("section \(sectionName) wraps") }
         dropped.append(address..<(address + size))
       }
@@ -359,8 +411,8 @@ public func linkKernelImage(
     }
     sections.append(
       InputSection(
-        name: sectionName, type: type, flags: flags & 0x407, address: address, offset: offset,
-        size: size, alignment: alignment, segment: segment))
+        index: index, name: sectionName, type: type, flags: flags & 0x407, address: address,
+        offset: offset, size: size, alignment: alignment, segment: segment))
   }
   sections.sort { $0.address < $1.address }
 
@@ -430,6 +482,83 @@ public func linkKernelImage(
     }
     guard let firstTLS = tlsSections.first, firstTLS.address % tlsAlignment == 0 else {
       throw .layout("the TLS template does not start at its alignment")
+    }
+  }
+
+  // A non-kernel image's `.dynsym` is its native RIDL export table, not the
+  // dynamic loader apparatus the conversion removes. Carry it as non-loaded
+  // metadata only when it is exactly the export container the consumer
+  // admits: the first zero symbol, then global default-visibility function
+  // or object exports naming bytes of this same image. Undefined or local
+  // input symbols are not dropped into an image that would silently lose its
+  // contract; they refuse the link.
+  var exportedSymbols: [UInt8]?
+  var exportedStrings: [UInt8]?
+  // An empty input table is a linker implementation detail with no exports to
+  // preserve. A nonempty one is meaningful only as the pair TVISA defines.
+  if dynamicSymbols != nil {
+    guard let symbolTable = dynamicSymbols, let stringTable = dynamicStrings,
+      symbolTable.link == UInt32(stringTable.index), symbolTable.firstNonlocal == 1,
+      symbolTable.size >= 24
+    else { throw .metadata("the native dynamic symbol table is malformed") }
+    let symbolStart = Int(symbolTable.offset)
+    let symbolEnd = Int(symbolTable.offset + symbolTable.size)
+    let stringStart = Int(stringTable.offset)
+    let stringEnd = Int(stringTable.offset + stringTable.size)
+    let inputSymbols = Array(input[symbolStart..<symbolEnd])
+    let inputStrings = Array(input[stringStart..<stringEnd])
+    guard inputSymbols.count >= 24, inputSymbols[..<24].allSatisfy({ $0 == 0 })
+    else { throw .metadata("the native dynamic symbol table is malformed") }
+    if metadata.role != .kernel && inputSymbols.count > 24 {
+      guard inputStrings.count >= 2, inputStrings.first == 0, inputStrings.last == 0
+      else { throw .metadata("the native dynamic symbol table is malformed") }
+      let inputIndexByOutput = sections.enumerated().reduce(into: [UInt64: UInt16]()) {
+        $0[$1.element.index] = UInt16($1.offset + 1)
+      }
+      let sectionByInputIndex = sections.reduce(into: [UInt64: InputSection]()) {
+        $0[$1.index] = $1
+      }
+      var symbols = inputSymbols
+      func exportFailure() -> KernelLinkError {
+        .metadata(".dynsym contains a symbol this image cannot export")
+      }
+      for symbolAt in stride(from: 24, to: symbols.count, by: 24) {
+        let nameOffset = Int(
+          UInt32(symbols[symbolAt]) | UInt32(symbols[symbolAt + 1]) << 8
+            | UInt32(symbols[symbolAt + 2]) << 16 | UInt32(symbols[symbolAt + 3]) << 24)
+        let kind = symbols[symbolAt + 4]
+        let visibility = symbols[symbolAt + 5]
+        let inputIndex = UInt64(UInt16(symbols[symbolAt + 6]) | UInt16(symbols[symbolAt + 7]) << 8)
+        func word(_ at: Int) -> UInt64 {
+          (0..<8).reduce(0) { $0 | UInt64(symbols[at + $1]) << ($1 * 8) }
+        }
+        let value = word(symbolAt + 8)
+        let byteCount = word(symbolAt + 16)
+        guard kind == 0x12 || kind == 0x11, visibility == 0, inputIndex != 0,
+          let target = sectionByInputIndex[inputIndex],
+          let outputIndex = inputIndexByOutput[inputIndex],
+          nameOffset < inputStrings.count, inputStrings[nameOffset] != 0
+        else { throw exportFailure() }
+        var nameEnd = nameOffset
+        while nameEnd < inputStrings.count && inputStrings[nameEnd] != 0 { nameEnd += 1 }
+        guard nameEnd < inputStrings.count else { throw exportFailure() }
+        guard value >= target.address else { throw exportFailure() }
+        let displacement = value - target.address
+        guard displacement <= target.size, byteCount <= target.size - displacement
+        else { throw exportFailure() }
+        if kind == 0x12 {
+          guard target.segment == .code, value & 15 == 0 else { throw exportFailure() }
+        } else {
+          switch target.name {
+          case ".rodata", ".data.rel.ro", ".data", ".bss": break
+          default: throw exportFailure()
+          }
+        }
+        symbols[symbolAt + 6] = UInt8(truncatingIfNeeded: outputIndex)
+        symbols[symbolAt + 7] = UInt8(truncatingIfNeeded: outputIndex >> 8)
+      }
+      exportedSymbols = symbols
+      exportedStrings = inputStrings
     }
   }
 
@@ -647,6 +776,16 @@ public func linkKernelImage(
       codeStart: code.start, codeFileEnd: code.fileEnd)
     else { throw .metadata(".tirinit is not a canonical initializer table") }
   }
+  var dynamicExportOutput: (symbolsAt: Int, symbolsBytes: Int, stringsAt: Int, stringsBytes: Int)?
+  if let exportedSymbols, let exportedStrings {
+    while out.count % 8 != 0 { out.append(0) }
+    let symbolsAt = out.count
+    out += exportedSymbols
+    let stringsAt = out.count
+    out += exportedStrings
+    dynamicExportOutput = (
+      symbolsAt, exportedSymbols.count, stringsAt, exportedStrings.count)
+  }
   programs.append(
     Program(
       type: 4, flags: 4, offset: UInt64(notesAt), address: 0, fileBytes: UInt64(notes.count),
@@ -660,7 +799,10 @@ public func linkKernelImage(
     var address: UInt64
     var offset: UInt64
     var size: UInt64
+    var link: UInt32 = 0
+    var info: UInt32 = 0
     var alignment: UInt64
+    var entrySize: UInt64 = 0
   }
   func intern(_ text: String) -> UInt32 {
     let at = UInt32(names.count)
@@ -692,6 +834,21 @@ public func linkKernelImage(
         name: intern(".tirinit"), type: 1, flags: 0, address: 0,
         offset: UInt64(initializerOutput.at), size: initializerOutput.section.size, alignment: 1))
   }
+  if let dynamicExportOutput {
+    // Null section indexes are one ahead of `headers`; the string table is
+    // the section immediately after the symbol table here.
+    let stringTableIndex = UInt32(headers.count + 2)
+    headers.append(
+      Header(
+        name: intern(".dynsym"), type: 11, flags: 0, address: 0,
+        offset: UInt64(dynamicExportOutput.symbolsAt), size: UInt64(dynamicExportOutput.symbolsBytes),
+        link: stringTableIndex, info: 1, alignment: 8, entrySize: 24))
+    headers.append(
+      Header(
+        name: intern(".dynstr"), type: 3, flags: 0, address: 0,
+        offset: UInt64(dynamicExportOutput.stringsAt), size: UInt64(dynamicExportOutput.stringsBytes),
+        alignment: 1))
+  }
   let namesHeaderName = intern(".shstrtab")
   let namesFileAt = out.count
   out += names
@@ -704,8 +861,8 @@ public func linkKernelImage(
   out += [UInt8](repeating: 0, count: 64)
   for header in headers {
     out += le32(header.name) + le32(header.type) + le64(header.flags) + le64(header.address)
-    out += le64(header.offset) + le64(header.size) + le32(0) + le32(0)
-    out += le64(header.alignment) + le64(0)
+    out += le64(header.offset) + le64(header.size) + le32(header.link) + le32(header.info)
+    out += le64(header.alignment) + le64(header.entrySize)
   }
 
   // ELF header and program headers in the otherwise empty first page.

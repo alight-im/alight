@@ -134,15 +134,19 @@ public struct TvGpuLaneCounters: Equatable, Sendable {
     value == .max ? .max : value + 1
   }
 
-  mutating func recordSubmission() {
+  /// Lane-event recording is public so a device lane implementation in
+  /// another module (the hosted Metal lane in MosaicMetal) folds the same
+  /// exact events into its context-isolated state; the lane owner remains
+  /// the only caller, on its serialized device path.
+  public mutating func recordSubmission() {
     submissions = Self.incremented(submissions)
   }
 
-  mutating func recordCompletion() {
+  public mutating func recordCompletion() {
     completions = Self.incremented(completions)
   }
 
-  mutating func recordFault() {
+  public mutating func recordFault() {
     faults = Self.incremented(faults)
   }
 
