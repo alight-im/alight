@@ -74,7 +74,7 @@ final class MediatedQueueTests: XCTestCase {
           var queue = GpuMediatedQueue(
             queue: 71, context: proof, allocation: allocation, operation: operation,
             slotBytes: slotBytes, slots: storageBuffer, lengths: lengths,
-            priority: priority)
+            priority: priority, client: client, tree: tree)
         else {
           XCTFail("charged mediated queue rejected")
           return
@@ -91,7 +91,7 @@ final class MediatedQueueTests: XCTestCase {
       return
     }
     accounting(entitlements: render, executableEntitlements: render) {
-      client, driver, tree, _, _, _ in
+      client, driver, tree, child, _, _ in
       var contextStorage = [GpuContextSlot](repeating: GpuContextSlot(), count: 1)
       contextStorage.withUnsafeMutableBufferPointer { contextSlots in
         guard var registry = GpuContextRegistry(slots: contextSlots),
@@ -134,18 +134,21 @@ final class MediatedQueueTests: XCTestCase {
         let oddLengths = UnsafeMutableBufferPointer(start: lengthPointer, count: 3)
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
-          slotBytes: 64, slots: validStorage, lengths: oddLengths) {
+          slotBytes: 64, slots: validStorage, lengths: oddLengths,
+          client: client, tree: tree) {
           XCTFail("non-power-of-two private ring geometry accepted")
         }
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
-          slotBytes: 64, slots: shortStorage, lengths: validLengths) {
+          slotBytes: 64, slots: shortStorage, lengths: validLengths,
+          client: client, tree: tree) {
           XCTFail("short private slot storage accepted")
         }
         lengthPointer[0] = 1
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
-          slotBytes: 64, slots: validStorage, lengths: validLengths) {
+          slotBytes: 64, slots: validStorage, lengths: validLengths,
+          client: client, tree: tree) {
           XCTFail("dirty length metadata accepted")
         }
         lengthPointer[0] = 0
@@ -153,17 +156,20 @@ final class MediatedQueueTests: XCTestCase {
           start: storage.assumingMemoryBound(to: UInt16.self), count: 2)
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
-          slotBytes: 64, slots: validStorage, lengths: overlappingLengths) {
+          slotBytes: 64, slots: validStorage, lengths: overlappingLengths,
+          client: client, tree: tree) {
           XCTFail("length metadata overlapping command storage accepted")
         }
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render | GpuOperationClass.compute,
-          slotBytes: 64, slots: validStorage, lengths: validLengths) {
+          slotBytes: 64, slots: validStorage, lengths: validLengths,
+          client: client, tree: tree) {
           XCTFail("a queue with two engine classes accepted")
         }
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.compute,
-          slotBytes: 64, slots: validStorage, lengths: validLengths) {
+          slotBytes: 64, slots: validStorage, lengths: validLengths,
+          client: client, tree: tree) {
           XCTFail("a queue accepted an operation outside its context")
         }
         guard let uncharged = GpuAllocation(id: 92, bytes: 2 * 64, backing: .system)
@@ -173,14 +179,27 @@ final class MediatedQueueTests: XCTestCase {
         }
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: uncharged, operation: GpuOperationClass.render,
-          slotBytes: 64, slots: validStorage, lengths: validLengths) {
+          slotBytes: 64, slots: validStorage, lengths: validLengths,
+          client: client, tree: tree) {
           XCTFail("uncharged private queue storage accepted")
         }
         if case .some = GpuMediatedQueue(
           queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
           slotBytes: 64, slots: validStorage, lengths: validLengths,
-          priority: .realtime) {
+          priority: .realtime, client: client, tree: tree) {
           XCTFail("realtime queue created without realtime admission evidence")
+        }
+        guard var narrowed = tree.policy(child) else {
+          XCTFail("job policy missing")
+          return
+        }
+        narrowed.entitlements = 0
+        XCTAssertTrue(tree.tighten(child, to: narrowed))
+        if case .some = GpuMediatedQueue(
+          queue: 71, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
+          slotBytes: 64, slots: validStorage, lengths: validLengths,
+          client: client, tree: tree) {
+          XCTFail("queue creation kept proof-time operation authority")
         }
       }
     }
@@ -325,7 +344,7 @@ final class MediatedQueueTests: XCTestCase {
             slotBytes: 64,
             slots: UnsafeMutableRawBufferPointer(start: storage, count: 2 * 64),
             lengths: UnsafeMutableBufferPointer(start: lengthPointer, count: 2),
-            priority: .realtime)
+            priority: .realtime, client: client, tree: tree)
         else {
           XCTFail("valid mediated queue rejected")
           return
@@ -349,6 +368,21 @@ final class MediatedQueueTests: XCTestCase {
             client: client, tree: tree, contexts: registry, slotEpoch: 9,
             bytes: bytes, validate: validate),
           "realtime mediated submission kept creation-time realtime authority")
+        let replacementStorage = allocation(2 * 64)
+        let replacementLengthPointer = UnsafeMutablePointer<UInt16>.allocate(capacity: 2)
+        replacementLengthPointer.initialize(repeating: 0, count: 2)
+        defer {
+          replacementStorage.deallocate()
+          replacementLengthPointer.deallocate()
+        }
+        if case .some = GpuMediatedQueue(
+          queue: 72, context: proof, allocation: queueAllocation, operation: GpuOperationClass.render,
+          slotBytes: 64,
+          slots: UnsafeMutableRawBufferPointer(start: replacementStorage, count: 2 * 64),
+          lengths: UnsafeMutableBufferPointer(start: replacementLengthPointer, count: 2),
+          priority: .realtime, client: client, tree: tree) {
+          XCTFail("realtime queue creation kept proof-time realtime authority")
+        }
         narrowed.entitlements = 0
         XCTAssertTrue(tree.tighten(child, to: narrowed))
         XCTAssertNil(

@@ -74,7 +74,7 @@ final class GpuMediatedQueueScaleBenchmarkTests: XCTestCase {
             slots: UnsafeMutableRawBufferPointer(
               start: storage, count: capacity * slotBytes),
             lengths: UnsafeMutableBufferPointer(start: lengthPointer, count: capacity),
-            priority: .realtime)
+            priority: .realtime, client: client, tree: tree)
         else {
           XCTFail("valid mediated queue rejected")
           return

@@ -12,6 +12,7 @@ import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinSyscallEdge
 import TarwinUserCopy
 
 @_extern(c, "probe_finish") func finishStub(_ line: UnsafePointer<UInt8>, _ failed: UInt64)
@@ -468,7 +469,7 @@ public func trap(
   Layout.state.pointee.calls += 1
   #if arch(arm64)
     let gprs = UnsafeMutableBufferPointer(start: frame, count: 31)
-    switch dispatchArm64EL0(
+    switch dispatchExactArm64EL0(
       esr: cause, spsr: status, elr: pc, gprs: gprs, libraryCode: processLibraryCode(),
       userRange: range, scratch: Layout.state.pointee.scratch, provider: &provider)
     {
@@ -480,7 +481,7 @@ public func trap(
     }
   #elseif arch(riscv64)
     let gprs = UnsafeMutableBufferPointer(start: frame, count: 32)
-    switch dispatchRv64EL0(
+    switch dispatchExactRv64EL0(
       scause: cause, sstatus: status, sepc: pc, gprs: gprs, libraryCode: processLibraryCode(),
       userRange: range, scratch: Layout.state.pointee.scratch, provider: &provider)
     {
@@ -493,7 +494,7 @@ public func trap(
   #elseif arch(x86_64)
     // The entry body saves the registers in X64SyscallFrame's order.
     let saved = UnsafeMutableRawPointer(frame).assumingMemoryBound(to: X64SyscallFrame.self)
-    switch dispatchX64Syscall(
+    switch dispatchExactX64Syscall(
       frame: &saved.pointee, libraryCode: processLibraryCode(), userRange: range,
       scratch: Layout.state.pointee.scratch, provider: &provider)
     {

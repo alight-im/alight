@@ -4,8 +4,9 @@
 # architecture package. The ports are kernel code only, so a hosted build
 # compiles their decisions and not the ports; this does, and assembles the
 # rv64 firmware calls. It does not link or boot a kernel (the idle probes
-# under `Tests/` do that on every architecture, and `Tests/Rv64PerformanceProbe`
-# boots the rv64 CPPC performance boundary).
+# under `Tests/` do that on every architecture, `Tests/Rv64PerformanceProbe`
+# boots the rv64 CPPC performance boundary, and
+# `Tests/Aarch64PerformanceProbe` boots the memory-mapped performance port).
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)

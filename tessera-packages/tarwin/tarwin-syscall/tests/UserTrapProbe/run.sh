@@ -28,6 +28,7 @@ modules="
 tarwin-syscall/Sources/TarwinABI
 tarwin-syscall/Sources/TarwinSyscall
 kcore/Sources/KCore
+tarwin-syscall/edge/Sources/TarwinSyscallEdge
 tarwin-object/Sources/TarwinObject
 tarwin-sync/Sources/TarwinSync
 tarwin-syscall/providers/Sources/TarwinObjectCalls
