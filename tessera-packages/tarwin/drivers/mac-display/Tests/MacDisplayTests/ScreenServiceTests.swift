@@ -41,6 +41,44 @@ private final class ScreenProbe: MacDisplayTransport {
   func presentationFinished(_ result: HostedPresentation) {}
 }
 
+private final class ScanoutPowerProbe: MacDisplayScanoutPowerAssertions, @unchecked Sendable {
+  struct Failure: Error, Equatable {}
+
+  private let lock = NSLock()
+  private var activeValue = false
+  private var changeValues: [Bool] = []
+  private var failures: [Failure] = []
+
+  var active: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return activeValue
+  }
+
+  var changes: [Bool] {
+    lock.lock()
+    defer { lock.unlock() }
+    return changeValues
+  }
+
+  func failNextTransitions(_ count: Int) {
+    lock.lock()
+    failures = Array(repeating: Failure(), count: count)
+    lock.unlock()
+  }
+
+  func setScanoutPowerAssertionActive(_ active: Bool) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    if !failures.isEmpty {
+      failures.removeFirst()
+      throw Failure()
+    }
+    activeValue = active
+    changeValues.append(active)
+  }
+}
+
 final class MacDisplayScreenServiceTests: XCTestCase {
   @MainActor
   func testPhysicalScreensBindStableOutputsAndRemovalRetiresThem() async throws {
@@ -183,6 +221,81 @@ final class MacDisplayScreenServiceTests: XCTestCase {
 
     XCTAssertEqual(Set(service.outputs.keys), [63])
     XCTAssertEqual(service.rejectedScreenCount, 2)
+  }
+
+  @MainActor
+  func testScanoutPowerAssertionFollowsOutputLifetimeWithoutChurn() throws {
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let screen = FakeScreen(number: 83, frame: NSRect(x: 0, y: 0, width: 48, height: 32))
+    var inventory = [screen]
+    let probe = ScreenProbe()
+    let power = ScanoutPowerProbe()
+    let service = MacDisplayScreenService(
+      device: device, transport: probe, powerAssertions: power,
+      screenProvider: { inventory }, windowFactory: { _ in Self.invisibleWindow() })
+
+    service.start()
+    XCTAssertEqual(power.changes, [true])
+    XCTAssertTrue(power.active)
+    XCTAssertTrue(service.scanoutPowerAssertionActive)
+    XCTAssertEqual(service.scanoutPowerAssertionFailureCount, 0)
+
+    service.reconcileScreens()
+    XCTAssertEqual(power.changes, [true], "unchanged reconciliation churned the power assertion")
+
+    inventory.removeAll()
+    service.reconcileScreens()
+    XCTAssertEqual(power.changes, [true, false])
+    XCTAssertFalse(power.active)
+    XCTAssertFalse(service.scanoutPowerAssertionActive)
+
+    inventory.append(screen)
+    service.reconcileScreens()
+    XCTAssertEqual(power.changes, [true, false, true])
+    service.stop()
+    XCTAssertEqual(power.changes, [true, false, true, false])
+    XCTAssertFalse(power.active)
+    XCTAssertFalse(service.scanoutPowerAssertionActive)
+  }
+
+  @MainActor
+  func testScanoutPowerAssertionFailureRetriesExactTransition() throws {
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let screen = FakeScreen(number: 89, frame: NSRect(x: 0, y: 0, width: 48, height: 32))
+    var inventory = [screen]
+    let probe = ScreenProbe()
+    let power = ScanoutPowerProbe()
+    let service = MacDisplayScreenService(
+      device: device, transport: probe, powerAssertions: power,
+      screenProvider: { inventory }, windowFactory: { _ in Self.invisibleWindow() })
+
+    power.failNextTransitions(1)
+    service.start()
+    XCTAssertFalse(service.scanoutPowerAssertionActive)
+    XCTAssertEqual(service.scanoutPowerAssertionFailureCount, 1)
+    XCTAssertNotNil(service.lastScanoutPowerAssertionError)
+    XCTAssertTrue(power.changes.isEmpty)
+
+    service.reconcileScreens()
+    XCTAssertEqual(power.changes, [true])
+    XCTAssertTrue(service.scanoutPowerAssertionActive)
+    XCTAssertNil(service.lastScanoutPowerAssertionError)
+
+    power.failNextTransitions(1)
+    inventory.removeAll()
+    service.reconcileScreens()
+    XCTAssertTrue(service.scanoutPowerAssertionActive)
+    XCTAssertEqual(service.scanoutPowerAssertionFailureCount, 2)
+    XCTAssertEqual(power.changes, [true])
+
+    service.reconcileScreens()
+    XCTAssertEqual(power.changes, [true, false])
+    XCTAssertFalse(service.scanoutPowerAssertionActive)
+    XCTAssertNil(service.lastScanoutPowerAssertionError)
+    service.stop()
+    XCTAssertEqual(power.changes, [true, false])
   }
 
   @MainActor
