@@ -535,6 +535,7 @@ final class Host: @unchecked Sendable {
         translations.attach(slot: slot, tables: tables.take()!, largePages: largePages, memoryTagging: false)
       }
       precondition(root != nil)
+      precondition(memory.pointee.noteTranslationTableMemory(slot: slot, translations: translations))
     }
     return tasks.pointee.createProcess(
       in: tasks.pointee.rootJob, threads: slots, cells: slab(HandleCell.self, handles), salt: 5,

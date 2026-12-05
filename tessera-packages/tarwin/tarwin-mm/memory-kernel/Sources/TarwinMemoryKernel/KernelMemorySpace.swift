@@ -57,6 +57,11 @@ public struct AddressSpaceRecord: ~Copyable {
   /// Changed under the memory lock only.
   var footprintPages = 0
   var footprintCompressedBytes: UInt64 = 0
+  /// Page-table bytes charged to this address space (section 13.13). This
+  /// term is synchronized from the translation owner rather than derived
+  /// from backing state: tables grow when a fault publishes and can be
+  /// released when a revocation empties them.
+  var footprintTableBytes: UInt64 = 0
   /// The drain step that last charged this address space for a page, so a
   /// page mapped here through two objects is charged once.
   var footprintStamp: UInt64 = 0
@@ -405,6 +410,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     spaceRecords[slot].storage = storage
     spaceRecords[slot].footprintPages = 0
     spaceRecords[slot].footprintCompressedBytes = 0
+    spaceRecords[slot].footprintTableBytes = 0
     gate.lock()
     spaceRecords[slot].state = AddressSpaceRecord.live
     linkScanSpace(slot)
@@ -639,6 +645,16 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return (pages, compressedBytes)
   }
 
+  /// Queue an address space whose footprint changed for reporting. Inside
+  /// `serialized`.
+  @_semantics("tarwin.context.any")
+  private func noteFootprintChanged(_ space: Int) {
+    guard !spaceRecords[space].footprintChanged else { return }
+    spaceRecords[space].footprintChanged = true
+    spaceRecords[space].footprintChangedNext = footprintChangedHead.load(ordering: .relaxed)
+    footprintChangedHead.store(space, ordering: .releasing)
+  }
+
   /// Change what address space `space` is charged, and queue it for
   /// `takeFootprintChanges`.
   @_semantics("tarwin.context.any")
@@ -652,10 +668,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       compressedBytes < 0
       ? held - min(held, compressedBytes.magnitude)
       : held + min(UInt64.max - held, compressedBytes.magnitude)
-    guard !spaceRecords[space].footprintChanged else { return }
-    spaceRecords[space].footprintChanged = true
-    spaceRecords[space].footprintChangedNext = footprintChangedHead.load(ordering: .relaxed)
-    footprintChangedHead.store(space, ordering: .releasing)
+    noteFootprintChanged(space)
   }
 
   /// Carry every change of backing state since the last call to the
@@ -707,8 +720,49 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   private func footprintBytes(_ slot: Int) -> UInt64 {
     let size = UInt64(unsafe composition.pointee.objects.pageSize)
     let resident = UInt64(max(spaceRecords[slot].footprintPages, 0)).multipliedReportingOverflow(by: size)
-    let total = resident.partialValue.addingReportingOverflow(spaceRecords[slot].footprintCompressedBytes)
-    return resident.overflow || total.overflow ? UInt64.max : total.partialValue
+    let memory = resident.partialValue.addingReportingOverflow(spaceRecords[slot].footprintCompressedBytes)
+    let total = memory.partialValue.addingReportingOverflow(spaceRecords[slot].footprintTableBytes)
+    return resident.overflow || memory.overflow || total.overflow ? UInt64.max : total.partialValue
+  }
+
+  /// Synchronize the page-table term of one address space from its
+  /// translation owner. Inside `serialized`. Table storage changes outside
+  /// backing state — a fault can allocate intermediate tables for a shared
+  /// or file page, and a revocation can release empty ones — so every
+  /// translation-editing entry resynchronizes it rather than treating it as
+  /// part of the resident-page delta queue.
+  @_semantics("tarwin.context.any")
+  private func syncTranslationTableMemory<T: KernelAddressTranslations>(
+    slot: Int, translations: T
+  ) {
+    guard slot >= 0, slot < spaceRecords.count else { return }
+    let bytes = translations.tableBytes(slot: slot)
+    guard spaceRecords[slot].footprintTableBytes != bytes else { return }
+    spaceRecords[slot].footprintTableBytes = bytes
+    noteFootprintChanged(slot)
+  }
+
+  /// Publish the current page-table memory of the address space in `slot`.
+  /// The composing kernel calls this after attaching a process's tables;
+  /// later growth and release through faults, revocations and teardown is
+  /// synchronized by the memory space itself. False when the slot is not a
+  /// live or dying address space of this kernel, or the caller is not a
+  /// thread that may sleep.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public func noteTranslationTableMemory<T: KernelAddressTranslations>(
+    slot: Int, translations: T
+  ) -> Bool {
+    let noted: Bool? = serialized {
+      guard slot >= 0, slot < spaceRecords.count else { return false }
+      gate.lock()
+      let known = spaceRecords[slot].state != AddressSpaceRecord.free
+      gate.unlock()
+      guard known else { return false }
+      syncTranslationTableMemory(slot: slot, translations: translations)
+      return true
+    }
+    return noted ?? false
   }
 
   /// Visit each address space whose footprint changed since it was last
@@ -823,6 +877,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       revocation == .all
       ? translations.remove(slot: slot, base: base, size: size)
       : translations.revokeWrite(slot: slot, base: base, size: size)
+    // A removal can merge translations and return now-empty tables; even a
+    // refused partial edit can have released some. Republish the exact
+    // table-memory term before any device or backing decision consumes it.
+    syncTranslationTableMemory(slot: slot, translations: translations)
     let device = revokeDeviceTranslations(
       slot: slot, base: base, size: size, invalidate: invalidateDevice)
     return cpu && device
@@ -922,7 +980,12 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
         fileReadAhead: fileReadAhead)
-      return unsafe translations.settle(slot: slot, outcome, objects: composition.pointee.objects)
+      let disposition = unsafe translations.settle(slot: slot, outcome, objects: composition.pointee.objects)
+      // Publishing this fault may have allocated intermediate tables even
+      // when the backing was already resident or shared, a change no
+      // object-page footprint delta can represent.
+      syncTranslationTableMemory(slot: slot, translations: translations)
+      return disposition
     }
     // A fault taken where the scheduler cannot put the thread to sleep
     // (interrupts off, a spin lock held) cannot be resolved there.
@@ -1169,6 +1232,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       // memory's own and goes with them; detaching the PASID itself stays
       // the device layer's.
       machine.translations.addressSpaceEnded(slot: slot)
+      syncTranslationTableMemory(slot: slot, translations: machine.translations)
       let deviceBindingCount = unsafe deviceBindingStorage.count
       if deviceBindingCount != 0 {
         gate.lock()

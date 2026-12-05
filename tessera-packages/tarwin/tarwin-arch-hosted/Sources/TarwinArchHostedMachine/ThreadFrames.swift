@@ -164,6 +164,8 @@ final class HostedFrameTable: @unchecked Sendable {
   var frames: [UInt64: HostedThreadFrame] = [:]
   let faults = KernelAtomicUInt64(0)
   let lastFault = KernelAtomicUInt64(0)
+  /// Lazy-unit release calls the machine has taken, under `monitor`.
+  var extendedReleases: UInt64 = 0
 }
 
 extension HostedMachine {
@@ -274,6 +276,42 @@ extension HostedMachine {
   /// Counter ticks charged to a thread by closed accounting runs.
   public func cpuTicks(ofThread thread: UInt64) -> UInt64? {
     frameTable.monitor.withLock { frameTable.frames[thread]?.cpuTicks }
+  }
+
+  /// Releases every lazy-unit resource of a thread the scheduler has
+  /// removed for good (section 12.10 rule 3): the thread's used-unit mask,
+  /// saved unit state and vector lengths are dropped, which is what a
+  /// pinned-storage implementation hands back to its banks. The scheduler
+  /// never saves or restores the thread again, so nothing observably
+  /// changes for a correct kernel; the drop is what makes a resource leak
+  /// or a use after removal visible. The call is taken exactly once per
+  /// removal and is counted in `extendedUnitReleaseCount` whether or not
+  /// the thread ever used a unit, so a missing or doubled call is
+  /// evidence. Migration is not removal and never reaches here. A thread
+  /// still loaded on a CPU is a contract violation: the release is
+  /// counted as a frame fault and the live state is left alone, as it is
+  /// the thread's real state rather than a copy the machine may recycle.
+  public func releaseExtendedUnits(ofThread thread: UInt64) {
+    frameTable.monitor.withLock {
+      guard let frame = frameTable.frames[thread] else {
+        frameTable.extendedReleases &+= 1
+        return
+      }
+      guard frame.loadedOn < 0 else {
+        frameFault(.loadedElsewhere)
+        return
+      }
+      frame.usedUnits = 0
+      for index in frame.extended.indices { frame.extended[index] = nil }
+      for index in frame.unitBits.indices { frame.unitBits[index] = 0 }
+      frameTable.extendedReleases &+= 1
+    }
+  }
+
+  /// Lazy-unit release calls the machine has taken: one per permanent
+  /// thread removal, never one per migration.
+  public var extendedUnitReleaseCount: UInt64 {
+    frameTable.monitor.withLock { frameTable.extendedReleases }
   }
 
   /// The CPU a thread's frame is loaded on, or nil.
@@ -722,5 +760,8 @@ public struct HostedSchedulerMachine: Sendable {
   }
   public mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {
     machine.beginAccounting(executing: executing, charging: charging)
+  }
+  public mutating func releaseExtendedVectors(thread: UInt64) {
+    machine.releaseExtendedUnits(ofThread: thread)
   }
 }
