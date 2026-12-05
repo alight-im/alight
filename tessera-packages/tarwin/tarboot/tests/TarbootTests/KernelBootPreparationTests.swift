@@ -324,6 +324,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
   let archiveLength = (UInt64(fixture.archive.data.count) + page - 1) & ~(page - 1)
   var events: [String] = []
   var memory: [UInt8] = []
+  var handoffPublished = false
 
   withPreparedKernelResult(
     fixture, physicalBase: kernelBase, events: &events, memory: &memory,
@@ -353,10 +354,8 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
               handoffPhysicalBase: 2 * page,
               archive: KernelPhysicalAllocation(base: 8 * page, length: archiveLength),
               kernel: KernelPhysicalAllocation(base: kernelBase, length: 0x3000))
-          else {
-            Issue.record("expected measured handoff publication; events=\(events)")
-            return
-          }
+          else { return }
+          handoffPublished = true
 
           #expect(published.tbibPhysical == 2 * page)
           #expect(published.entryPhysical == kernelBase + 2)
@@ -389,6 +388,11 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       }
     })
 
+  if !handoffPublished {
+    // `events` is passed inout for the preparation call, so its final value can
+    // be read only after that access has ended.
+    Issue.record("expected measured handoff publication; events=\(events)")
+  }
   #expect(events == ["signature", "measure", "reserve", "kernel"])
 }
 
@@ -535,6 +539,7 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
   let archiveLength = (UInt64(fixture.archive.data.count) + page - 1) & ~(page - 1)
   var events: [String] = []
   var memory: [UInt8] = []
+  var handoffPublished = false
 
   withPreparedKernelResult(
     fixture, physicalBase: kernelBase, events: &events, memory: &memory,
@@ -560,10 +565,8 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
             handoffPhysicalBase: 2 * page,
             archive: KernelPhysicalAllocation(base: 8 * page, length: archiveLength),
             kernel: KernelPhysicalAllocation(base: kernelBase, length: 0x3000))
-          else {
-            Issue.record("expected measured handoff publication; events=\(events)")
-            return
-          }
+          else { return }
+          handoffPublished = true
 
           let physical = transferIdentityMemory()
           func evidence(rdi: UInt64, globalPaging: Bool = false) -> X64KernelEntryEvidence {
@@ -606,6 +609,9 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
         }
       }
     })
+  if !handoffPublished {
+    Issue.record("expected measured handoff publication; events=\(events)")
+  }
 }
 
 // Decision BO-081: the panic record region on a UEFI machine.

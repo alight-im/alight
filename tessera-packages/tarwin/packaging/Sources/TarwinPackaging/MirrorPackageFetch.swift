@@ -38,6 +38,8 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
   case invalidArguments(String)
   /// The output path already exists; reconstruction never replaces output.
   case outputConflict(String)
+  /// The output's parent cannot carry the reconstructed archive.
+  case unwritable(String)
   /// The fetched objects authenticate as a train, but not the train the
   /// served metadata describes.
   case metadataMismatch(String)
@@ -51,6 +53,7 @@ public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
     switch self {
     case .invalidArguments(let detail): return "invalid mirror fetch arguments: \(detail)"
     case .outputConflict(let path): return "mirror fetch output exists: \(path)"
+    case .unwritable(let path): return "cannot write mirror fetch output: \(path)"
     case .metadataMismatch(let detail):
       return "fetched train disagrees with the served metadata: \(detail)"
     case .packageMismatch(let detail):
@@ -198,6 +201,42 @@ private func fetchMirrorObject<Connection: TrainConnection>(
   return written
 }
 
+/// Decode one slot-A manifest of the authenticated staging tree. The
+/// publication proof has already established its signature and proven the
+/// image object matches the size and digest it carries, so these fields are
+/// the edition identity without another pass over the image bytes.
+private func fetchedManifest(_ staging: URL, path: String) throws -> TrainManifest {
+  let url = staging.appendingPathComponent(path)
+  guard let data = FileManager.default.contents(atPath: url.path),
+    data.count == trainManifestBytes,
+    let manifest = data.withUnsafeBytes({ TrainManifest(decoding: $0) })
+  else { throw TrainMirrorFetchError.metadataMismatch(path) }
+  return manifest
+}
+
+/// The exact canonical edition inventory the authenticated staging tree
+/// carries: whole image first, then delta base roots in byte order.
+private func fetchedEditionInventory(
+  _ staging: URL, rootManifest: TrainManifest, deltaBases: [Digest256]
+) throws -> [TrainReleaseEdition] {
+  var editions: [TrainReleaseEdition] = [
+    TrainReleaseEdition(
+      baseRoot: .zero, imageSize: rootManifest.deltaSize,
+      imageDigest: rootManifest.deltaDigest)
+  ]
+  for base in deltaBases {
+    let manifest = try fetchedManifest(
+      staging, path: editionDirectoryName(base) + "/TRAIN-A.MAN")
+    guard manifest.baseRoot == base else {
+      throw TrainMirrorFetchError.metadataMismatch("delta base root")
+    }
+    editions.append(
+      TrainReleaseEdition(
+        baseRoot: base, imageSize: manifest.deltaSize, imageDigest: manifest.deltaDigest))
+  }
+  return editions
+}
+
 /// Reconstruct the canonical train package archive of one release from the
 /// objects and metadata a mirror serves, validating the assembled
 /// publication with the caller's validation closure. Internal: tests drive
@@ -308,6 +347,20 @@ func fetchTrainMirrorPackage(
   guard deltaBases == report.deltaBases else {
     throw TrainMirrorFetchError.metadataMismatch("delta editions")
   }
+  let rootManifest = try fetchedManifest(staging, path: "TRAIN-A.MAN")
+  guard metadata.systemCallTable == rootManifest.systemCallTable else {
+    throw TrainMirrorFetchError.metadataMismatch("system call table")
+  }
+  // The edition records are discovery evidence too: size and digest of every
+  // image must be exactly what the authenticated objects carry, including
+  // the whole-image edition. The package digest check below binds the
+  // archive, but it must not excuse metadata that misdescribes how a device
+  // selects or verifies an edition.
+  let fetchedEditions = try fetchedEditionInventory(
+    staging, rootManifest: rootManifest, deltaBases: deltaBases)
+  guard metadata.editions == fetchedEditions else {
+    throw TrainMirrorFetchError.metadataMismatch("edition inventory")
+  }
 
   // Reproduce the canonical archive. TPK1 packing is deterministic, so the
   // authenticated tree packs to exactly the bytes release automation
@@ -317,17 +370,33 @@ func fetchTrainMirrorPackage(
   // canonical spellings remain implementable.
   var reproduced: TrainPackageContents?
   var formatVersion: UInt64 = 0
+  let finalOutput = URL(fileURLWithPath: output)
   for version in [UInt64(2), UInt64(1)] {
+    // A candidate archive is not evidence until its digest and size prove it
+    // is the package the metadata binds. Pack therefore publishes only to a
+    // private sibling; the operator-visible output appears in one rename
+    // after that proof, never for the mismatched spelling tried first.
+    let candidate = atomicStagingURL(for: finalOutput)
+    var keepCandidate = false
+    defer { if !keepCandidate { try? FileManager.default.removeItem(at: candidate) } }
     let contents = try packTrainPublication(
-      directory: staging.path, output: output, formatVersion: version)
-    if contents.packageDigest == metadata.packageDigest,
+      directory: staging.path, output: candidate.path, formatVersion: version)
+    guard contents.packageDigest == metadata.packageDigest,
       contents.packageBytes == metadata.packageBytes
-    {
-      reproduced = contents
-      formatVersion = version
-      break
+    else { continue }
+    guard !FileManager.default.fileExists(atPath: output) else {
+      throw TrainMirrorFetchError.outputConflict(output)
     }
-    try? FileManager.default.removeItem(atPath: output)
+    guard moveAtomicOutputIntoPlace(staging: candidate, final: finalOutput) else {
+      if FileManager.default.fileExists(atPath: output) {
+        throw TrainMirrorFetchError.outputConflict(output)
+      }
+      throw TrainMirrorFetchError.unwritable(output)
+    }
+    keepCandidate = true
+    reproduced = contents
+    formatVersion = version
+    break
   }
   guard let contents = reproduced else {
     throw TrainMirrorFetchError.packageMismatch(

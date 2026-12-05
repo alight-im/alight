@@ -35,8 +35,9 @@ func armRootRegisterAddress(_ physicalRoot: UInt64) -> UInt64 {
 /// Complete stage-one translation-control state for the fixed Tarwin EL2&0
 /// layout: 48-bit input addresses (see `format` for the kernel half under
 /// FEAT_LPA2), 16 KiB granule in both halves, inner-shareable
-/// write-back/write-allocate table walks, software access evidence unless
-/// machine-wide FEAT_HAFDBS evidence selects hardware access-flag update,
+/// write-back/write-allocate table walks, software access and dirty evidence unless
+/// machine-wide FEAT_HAFDBS evidence selects the hardware updates (dirty only
+/// in the direct permission layout, whose DBM bit is not a permission index),
 /// no top-byte ignore until machine-wide MTE evidence selects the exact
 /// data-only tagged-pointer controls, and the 48-bit descriptor format unless
 /// `format` selects the other.
@@ -66,6 +67,7 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
   public let userPermissionIndirection: UInt64?
   public let physicalOutputBits: UInt8
   public let hardwareAccessUpdate: Bool
+  public let hardwareDirtyUpdate: Bool
 
   @_semantics("tarwin.context.any")
   public init?(
@@ -93,6 +95,16 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     default: return nil
     }
 
+    // FEAT_HAFDBS dirty-state implementations also implement access-flag
+    // update. A machine-wide evidence set with only the first bit is not a
+    // partial mode Tarwin may invent; it is malformed admission evidence.
+    if machineWideFeatures.contains(.hardwareDirtyState),
+      !machineWideFeatures.contains(.hardwareAccessFlag)
+    {
+      return nil
+    }
+    let dirtyUpdate =
+      layout == .direct && machineWideFeatures.contains(.hardwareDirtyState)
     let tcr2Implemented = machineWideFeatures.contains(.translationControl2)
     let pieImplemented = machineWideFeatures.contains(.stage1PermissionIndirection)
     // Section 25.2's protected-data mechanism is the permission overlay where
@@ -141,7 +153,8 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
       tcr = armMTETranslationControlWrite(current: tcr)
     }
     tcr = armHardwareAccessFlagUpdateWrite(
-      current: tcr, enabled: machineWideFeatures.contains(.hardwareAccessFlag))
+      current: tcr, enabled: machineWideFeatures.contains(.hardwareAccessFlag),
+      dirtyEnabled: dirtyUpdate)
 
     translationControl = tcr
     translationControl2 = tcr2
@@ -150,6 +163,7 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     userPermissionIndirection = pire0
     physicalOutputBits = outputBits
     hardwareAccessUpdate = machineWideFeatures.contains(.hardwareAccessFlag)
+    hardwareDirtyUpdate = dirtyUpdate
     self.format = format
     kernelInputBits = format == .bits52 ? 52 : 48
   }

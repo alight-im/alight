@@ -827,18 +827,101 @@ func testTargetBlocks(in manifest: String) -> [String] {
     callBlocks(named: ".testTarget", in: manifest)
 }
 
+func swiftIdentifierStart(_ byte: UInt8) -> Bool {
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+func swiftIdentifierContinue(_ byte: UInt8) -> Bool {
+    swiftIdentifierStart(byte) || (byte >= 48 && byte <= 57)
+}
+
+// Read type declarations from test source without treating comment or string
+// contents as declarations. This uses the same lexical trivia and string
+// understanding as the manifest scan: a commented-out suite or a string that
+// merely spells `struct SomeTests` must not satisfy a release-validation
+// filter, because the validation job would discover the phantom only after
+// the plan had succeeded. The scan remains lexical rather than semantic — it
+// cannot know whether a real helper type is a test suite — but only source
+// structure may satisfy the identifier promise here; the validation job's
+// executed-test count remains the behavioral evidence.
+func swiftTypeDeclarations(in source: String) -> Set<String> {
+    var lexer = SwiftManifestLexer(bytes: Array(source.utf8))
+    let bytes = lexer.bytes
+    var declarations: Set<String> = []
+    var cursor = 0
+    while cursor < lexer.count {
+        if let end = lexer.skippedCommentEnd(at: cursor) {
+            cursor = end
+            continue
+        }
+        if lexer.stringStart(at: cursor) != nil {
+            guard let end = lexer.skipString(startingAt: cursor) else { break }
+            cursor = end
+            continue
+        }
+        guard swiftIdentifierStart(bytes[cursor]) else {
+            cursor += 1
+            continue
+        }
+        let wordStart = cursor
+        cursor += 1
+        while cursor < lexer.count && swiftIdentifierContinue(bytes[cursor]) {
+            cursor += 1
+        }
+        let word = String(decoding: bytes[wordStart..<cursor], as: UTF8.self)
+        guard word == "class" || word == "struct" || word == "enum" ||
+            word == "actor" else {
+            continue
+        }
+        var nameCursor = lexer.skippedTriviaEnd(at: cursor, limit: lexer.count)
+        guard nameCursor < lexer.count,
+              swiftIdentifierStart(bytes[nameCursor]) else { continue }
+        let nameStart = nameCursor
+        nameCursor += 1
+        while nameCursor < lexer.count &&
+                swiftIdentifierContinue(bytes[nameCursor]) {
+            nameCursor += 1
+        }
+        declarations.insert(String(
+            decoding: bytes[nameStart..<nameCursor], as: UTF8.self))
+    }
+    return declarations
+}
+
 // The test identifiers a release-validation filter may name: whole test
 // targets plus the suite types declared inside their source directories.
 // Validation filters deliberately do not name individual methods: a release
-// must run a complete suite rather than one convenient case from it.
+// must run a complete suite rather than one convenient case from it. Target
+// names and custom paths are read through the same lexical argument parser
+// as the provenance boundary: labels inside comments, strings or computed
+// expressions are data, never a target identity the plan may rely on.
 func releaseTestIdentifiers(package: String, checkoutRoot: String,
-                            manifest: String) -> Set<String> {
+                            manifest: String)
+    -> (identifiers: Set<String>, errors: [String]) {
     var identifiers: Set<String> = []
+    var errors: [String] = []
     for block in testTargetBlocks(in: manifest) {
-        guard let target = groups("name:\\s*\"([^\"]+)\"", in: block).first
-        else { continue }
+        guard let arguments = callArguments(in: block) else {
+            errors.append("a test target whose arguments are not statically scannable")
+            continue
+        }
+        guard let nameExpression = arguments["name"],
+              let target = ordinaryStringLiteralSpelling(nameExpression),
+              !target.contains("\\") else {
+            errors.append("a test target whose name is not statically scannable")
+            continue
+        }
         identifiers.insert(target)
-        let explicitPath = groups("path:\\s*\"([^\"]+)\"", in: block).first
+        var explicitPath: String?
+        if let pathExpression = arguments["path"] {
+            guard let literalPath = ordinaryStringLiteralSpelling(pathExpression),
+                  !literalPath.contains("\\") else {
+                errors.append(
+                    "test target \(target) has a path that is not statically scannable")
+                continue
+            }
+            explicitPath = literalPath
+        }
         let testPath = resolvePath(package, explicitPath ?? "Tests/\(target)")
         let absolutePath = (checkoutRoot as NSString)
             .appendingPathComponent(testPath)
@@ -849,12 +932,10 @@ func releaseTestIdentifiers(package: String, checkoutRoot: String,
             let filePath = (absolutePath as NSString).appendingPathComponent(item)
             guard let source = try? String(contentsOfFile: filePath,
                                            encoding: .utf8) else { continue }
-            identifiers.formUnion(groups(
-                "(?:class|struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-                in: source))
+            identifiers.formUnion(swiftTypeDeclarations(in: source))
         }
     }
-    return identifiers
+    return (identifiers: identifiers, errors: errors)
 }
 
 // --- main -------------------------------------------------------------------
@@ -1249,11 +1330,19 @@ func planRelease(releaseInfo: String, tag: String?, linuxOnly: Bool,
     // discover after the plan has succeeded: resolve every registration
     // against the tagged checkout before any matrix starts.
     let validationFilters = releaseValidationFilters[releaseInfo] ?? []
-    let testIdentifiers = releaseTestIdentifiers(
-        package: releaseInfo, checkoutRoot: root,
-        manifest: manifests[releaseInfo] ?? "")
-    let unknownValidationFilters = validationFilters.filter {
-        !testIdentifiers.contains($0)
+    var unknownValidationFilters: [String] = []
+    if !validationFilters.isEmpty {
+        let validationIdentifierScan = releaseTestIdentifiers(
+            package: releaseInfo, checkoutRoot: root,
+            manifest: manifests[releaseInfo] ?? "")
+        if !validationIdentifierScan.errors.isEmpty {
+            releaseError("\(releaseInfo) has validation test-target structure that " +
+                "is not statically scannable: " +
+                validationIdentifierScan.errors.joined(separator: ", "))
+        }
+        unknownValidationFilters = validationFilters.filter {
+            !validationIdentifierScan.identifiers.contains($0)
+        }
     }
     if !unknownValidationFilters.isEmpty {
         releaseError("\(releaseInfo) has release validation filters that " +

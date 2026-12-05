@@ -2162,6 +2162,7 @@ EOF
     # before validation jobs start rather than rediscover the phantom filter
     # there.
     manifest="$mirror/tessera-packages/tarwin/packaging/Package.swift"
+    cp "$manifest" "$work/packaging-Package.original"
     sed 's/name: "TarwinPackagingTests"/name: "RenamedPackagingTests"/' \
         "$manifest" > "$work/Package.swift"
     mv "$work/Package.swift" "$manifest"
@@ -2184,6 +2185,91 @@ EOF
     expect_in "missing validation explains the resolution failure" \
         "name no test target or suite type"
 
+    # A label inside a comment is trivia to SwiftPM. It must not satisfy the
+    # validation registry when the real target has been renamed; otherwise a
+    # phantom filter would survive planning and be discovered only after the
+    # release jobs had started.
+    awk '
+        /name: "RenamedPackagingTests"/ {
+            print "            // name: \"TarwinPackagingTests\""
+        }
+        { print }
+    ' "$manifest" > "$work/Package.swift"
+    mv "$work/Package.swift" "$manifest"
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-comment-validation" \
+        "${detect_dirty_runner[@]}" \
+        --release-info tessera-packages/tarwin/packaging \
+        --tag packaging-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   commented-out validation target name refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL commented-out validation target name refused (status $status)"
+    fi
+    expect_in "commented target refusal names the phantom filter" \
+        "TarwinPackagingTests"
+
+    # A computed custom test path is equally outside the static plan. The
+    # planner may not evaluate Swift concatenation and then pretend it knows
+    # which suite sources the filter resolution inspected.
+    cp "$work/packaging-Package.original" "$manifest"
+    sed 's|path: "tests/TarwinPackagingTests"|path: "tests/" + "TarwinPackagingTests"|' \
+        "$manifest" > "$work/Package.swift"
+    mv "$work/Package.swift" "$manifest"
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-dynamic-validation-path" \
+        "${detect_dirty_runner[@]}" \
+        --release-info tessera-packages/tarwin/packaging \
+        --tag packaging-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   dynamic validation target path refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL dynamic validation target path refused (status $status)"
+    fi
+    expect_in "dynamic path refusal explains the static boundary" \
+        "not statically scannable"
+    expect_in "dynamic path refusal names the target" \
+        "TarwinPackagingTests"
+
+    # Suite-type evidence is lexical source structure too. A commented-out or
+    # string-spelled declaration cannot make tarboot's archive-producer filter
+    # real when no suite type is declared in test source.
+    cp "$work/packaging-Package.original" "$manifest"
+    bootset_suite="$mirror/tessera-packages/tarwin/tarboot/tests/TarbootTests/BootSetArchiveTests.swift"
+    cp "$bootset_suite" "$work/BootSetArchiveTests.swift"
+    cat > "$bootset_suite" <<'EOF'
+// struct BootSetArchiveTests {}
+/*
+struct BootSetArchiveTests {}
+*/
+let spelledSuite = "struct BootSetArchiveTests {}"
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-commented-suite" \
+        "${detect_dirty_runner[@]}" \
+        --release-info tessera-packages/tarwin/tarboot \
+        --tag tarboot-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    mv "$work/BootSetArchiveTests.swift" "$bootset_suite"
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   comment- or string-spelled validation suite refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL comment- or string-spelled validation suite refused (status $status)"
+    fi
+    expect_in "commented suite refusal names the phantom suite" \
+        "BootSetArchiveTests"
+
     # The smoke mode is what push validation applies to the real mirror: it
     # must plan every source-containable Linux registration, not merely the
     # one package a fixture happened to exercise above. Restore the packaging
@@ -2192,9 +2278,7 @@ EOF
     # dependency its real manifest carries; the rest of the checkout-shaped
     # fixture already carries every registered Linux release package and its
     # validation inputs.
-    sed 's/name: "RenamedPackagingTests"/name: "TarwinPackagingTests"/' \
-        "$manifest" > "$work/Package.swift"
-    mv "$work/Package.swift" "$manifest"
+    cp "$work/packaging-Package.original" "$manifest"
     cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
 // swift-tools-version: 6.0
 import PackageDescription
