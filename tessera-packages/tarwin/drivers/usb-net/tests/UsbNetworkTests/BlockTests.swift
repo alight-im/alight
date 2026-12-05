@@ -70,15 +70,76 @@ final class BlockTests: XCTestCase {
     XCTAssertLessThanOrEqual(full.finish(sequence: 0).count, 2048)
   }
 
-  func testUnusableParametersAreRefused() {
+  func testUnusableParametersAreRefused() throws {
     XCTAssertNotNil(NetworkBlockParameters(parameters()))
+    XCTAssertEqual(try XCTUnwrap(NetworkBlockParameters(parameters(formats: 2))).preferredFormat, .thirtyTwo)
+    XCTAssertEqual(try XCTUnwrap(NetworkBlockParameters(parameters(formats: 3))).preferredFormat, .sixteen)
     XCTAssertNil(NetworkBlockParameters(Array(parameters().dropLast())))
-    XCTAssertNil(NetworkBlockParameters(parameters(formats: 2)))  // no 16-bit format
+    XCTAssertNil(NetworkBlockParameters(parameters(formats: 0)))
     XCTAssertNil(NetworkBlockParameters(parameters(divisor: 0)))
     XCTAssertNil(NetworkBlockParameters(parameters(divisor: 4, remainder: 4)))
     XCTAssertNil(NetworkBlockParameters(parameters(alignment: 6)))
     XCTAssertNil(NetworkBlockParameters(parameters(alignment: 2)))
     XCTAssertNil(NetworkBlockParameters(parameters(out: 512)))
+  }
+
+  func testThirtyTwoBitBlocksRoundTrip() throws {
+    let parsed = try XCTUnwrap(NetworkBlockParameters(parameters(formats: 3)))
+    var writer = NetworkBlockWriter(
+      parameters: parsed, limit: 16384, packetBytes: 512, format: .thirtyTwo)
+    let frames = (0..<12).map { frame(60 + $0 * 7, seed: 500 + $0) }
+    for frame in frames { XCTAssertTrue(writer.append(frame)) }
+    let block = writer.finish(sequence: 0x1234)
+    XCTAssertEqual(Array(block[0..<4]), Array("ncmh".utf8))
+    XCTAssertEqual(Int(block[4]) | Int(block[5]) << 8, 16)
+    XCTAssertEqual(
+      Int(block[8]) | Int(block[9]) << 8 | Int(block[10]) << 16 | Int(block[11]) << 24, block.count)
+    let table = Int(block[12]) | Int(block[13]) << 8 | Int(block[14]) << 16 | Int(block[15]) << 24
+    XCTAssertEqual(table % 4, 0)
+    XCTAssertEqual(Array(block[table..<table + 4]), Array("ncm0".utf8))
+    XCTAssertNil(networkBlockFrames(block, maximumFrameBytes: 1514, expectedFormat: .sixteen))
+    let ranges = try XCTUnwrap(
+      networkBlockFrames(block, maximumFrameBytes: 1514, expectedFormat: .thirtyTwo))
+    XCTAssertEqual(ranges.map { Array(block[$0]) }, frames)
+  }
+
+  func testMalformedThirtyTwoBitBlocksYieldNothing() throws {
+    let parsed = try XCTUnwrap(NetworkBlockParameters(parameters(formats: 3)))
+    var writer = NetworkBlockWriter(
+      parameters: parsed, limit: 16384, packetBytes: 512, format: .thirtyTwo)
+    XCTAssertTrue(writer.append(frame(100, seed: 1)))
+    XCTAssertTrue(writer.append(frame(200, seed: 2)))
+    let good = writer.finish(sequence: 3)
+    XCTAssertEqual(networkBlockFrames(good, maximumFrameBytes: 1514)?.count, 2)
+    let table = Int(good[12]) | Int(good[13]) << 8 | Int(good[14]) << 16 | Int(good[15]) << 24
+    func broken(_ change: (inout [UInt8]) -> Void) -> [Range<Int>]? {
+      var block = good
+      change(&block)
+      return networkBlockFrames(block, maximumFrameBytes: 1514)
+    }
+    XCTAssertNil(broken { $0[0] = 0 })
+    XCTAssertNil(broken { $0[4] = 12 })
+    XCTAssertNil(broken { $0[11] = 0xff })  // longer than what arrived
+    XCTAssertNil(broken { $0[12] = 0xfc; $0[15] = 0xff })  // table outside
+    XCTAssertNil(broken { $0[12] = 4; $0[13] = 0; $0[14] = 0; $0[15] = 0 })
+    XCTAssertNil(broken { $0[table] = 0 })
+    XCTAssertNil(broken { $0[table + 4] = 0xf0 })  // table larger than the block
+    XCTAssertNil(broken { $0[table + 4] = 16 })  // too small for an entry and terminator
+    XCTAssertNil(broken {
+      let offset = good.count - 13
+      $0[table + 16] = UInt8(offset & 0xff)
+      $0[table + 17] = UInt8((offset >> 8) & 0xff)
+      $0[table + 18] = 0
+      $0[table + 19] = 0
+    })  // frame outside the block
+    XCTAssertNil(broken { $0[table + 20] = 0xff; $0[table + 21] = 0x7f })  // frame too long
+    XCTAssertNil(broken { $0[table + 20] = 4; $0[table + 21] = 0 })  // shorter than a header
+    XCTAssertNil(broken { $0[table + 16] = 4; $0[table + 17] = 0 })  // frame over the header
+    XCTAssertNil(broken {
+      $0[table + 8] = UInt8(table & 0xff)
+      $0[table + 9] = UInt8(table >> 8 & 0xff)
+    })  // a table that names itself as the next one
+    XCTAssertEqual(broken { $0[12] = 0; $0[13] = 0; $0[14] = 0; $0[15] = 0 }, [])
   }
 
   /// A block a hostile device could send: every one is dropped whole.

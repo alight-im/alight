@@ -323,6 +323,19 @@ private func validSoCBootLayout(
       }
 
       let kernel = SoCMemorySpan(base: reservation.physicalBase, length: geometry.bytes)
+      var info = bootInfoForMeasuredKernel(
+        initialBootInfo, measured: measured,
+        virtualBase: reservation.virtualBase, physicalBase: reservation.physicalBase)
+      // Section 25.5 rule 2: the class of the signature the set was admitted under.
+      info.security = (info.security & ~UInt8(8)) | (standardInstallation() ? 8 : 0)
+      info.bootSet = layout.bootSet.base
+      info.bootSetSize = UInt64(archive.count)
+      // The fields naming physical objects are ownership evidence. Prove the
+      // produced set before the memory map's first output byte can overwrite
+      // or republish any object it names.
+      guard validProducedSoCHandoffObjects(info, layout: layout, kernel: kernel)
+      else { return false }
+
       let map = UnsafeMutableRawBufferPointer(
         start: handoffBase.advanced(by: 4096), count: handoff.count - 4096)
       guard let mapCount = writeSoCMemoryMap(
@@ -338,13 +351,6 @@ private func validSoCBootLayout(
         output: map)
       else { return false }
 
-      var info = bootInfoForMeasuredKernel(
-        initialBootInfo, measured: measured,
-        virtualBase: reservation.virtualBase, physicalBase: reservation.physicalBase)
-      // Section 25.5 rule 2: the class of the signature the set was admitted under.
-      info.security = (info.security & ~UInt8(8)) | (standardInstallation() ? 8 : 0)
-      info.bootSet = layout.bootSet.base
-      info.bootSetSize = UInt64(archive.count)
       info.mapAddress = layout.bootInformation.base + 4096
       info.mapCount = UInt64(mapCount)
       guard validBootInfo(info) else { return false }

@@ -14,6 +14,7 @@ let package = Package(
   products: [.library(name: "TarwinPowerKernel", targets: ["TarwinPowerKernel"])],
   dependencies: [
     .package(name: "tarwin-power", path: ".."),
+    .package(name: "TarwinThermal", path: "../thermal"),
     .package(path: "../../tarwin-device"),
     .package(name: "TarwinIPC", path: "../../tarwin-ipc"),
     .package(name: "TarwinSyscall", path: "../../tarwin-syscall"),
@@ -28,6 +29,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerPolicy", package: "tarwin-power"),
+        .product(name: "TarwinThermal", package: "TarwinThermal"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "TarwinIPC"),
         .product(name: "TarwinIPCObservers", package: "TarwinIPC"),
@@ -46,6 +48,7 @@ let package = Package(
         "TarwinPowerKernel",
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerPolicy", package: "tarwin-power"),
+        .product(name: "TarwinThermal", package: "TarwinThermal"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "TarwinIPC"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),

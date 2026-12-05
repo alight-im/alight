@@ -1820,18 +1820,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     board.setOnline(slot: Int(cpuSlot[cpu]), false)
 
     var report = SchedulerEvacuationReport()
-    var scanned = 0
-    unsafe cpus[cpu].heart.pointee.forEachOccupiedSlot { id in
-      guard scanned < storage.count else {
-        report.scanIncomplete = true
-        return
-      }
-      unsafe storage[scanned] = id
-      scanned += 1
-    }
+    let scan = unsafe cpus[cpu].heart.pointee.copyOccupiedSlotIDs(into: storage)
+    report.scanIncomplete = scan.incomplete
 
     let sourceCapacity = unsafe ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0
-    for position in 0..<scanned {
+    for position in 0..<scan.copied {
       let thread = unsafe storage[position]
       let residence = unsafe cpus[cpu].heart.pointee.residence(of: thread)
       guard residence != .absent else { continue }

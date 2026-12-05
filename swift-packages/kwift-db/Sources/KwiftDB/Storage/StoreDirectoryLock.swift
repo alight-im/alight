@@ -6,15 +6,40 @@ import Darwin
 import Glibc
 #endif
 
-/// Holds an exclusive operating-system lock for one database directory.
+/// Holds exclusive use of one database directory.
 /// The lock file is intentionally left in place after closing: removing it
 /// could let another opener lock a new file while a waiter still holds the old one.
 internal final class StoreDirectoryLock {
+  /// Same-process openers. Linux's portable cross-process lock is an `fcntl`
+  /// record lock, but record locks do not conflict inside their own process.
+  /// The registry supplies that half while the operating-system lock covers
+  /// other processes; it is keyed by the lock file itself, not by a spelling
+  /// of the directory's path, so aliases cannot bypass it.
+  private final class OpenDirectories: @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: Set<String> = []
+
+    func claim(_ key: String) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return keys.insert(key).inserted
+    }
+
+    func release(_ key: String) {
+      lock.lock()
+      keys.remove(key)
+      lock.unlock()
+    }
+  }
+
+  private static let openDirectories = OpenDirectories()
+  private var directoryKey: String?
   private var descriptor: Int32?
 
   init(directory: URL) throws {
+    let lockURL = directory.appendingPathComponent(".kwiftdb.lock", isDirectory: false)
+    var openedDescriptor: Int32?
     #if canImport(Darwin)
-      let lockURL = directory.appendingPathComponent(".kwiftdb.lock", isDirectory: false)
       let descriptor = lockURL.path.withCString {
         Self.open($0, O_CREAT | O_RDWR | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, mode_t(0o600))
       }
@@ -25,9 +50,8 @@ internal final class StoreDirectoryLock {
         }
         throw Self.failure("open", path: lockURL.path, code: code)
       }
-      self.descriptor = descriptor
+      openedDescriptor = descriptor
     #elseif canImport(Glibc)
-      let lockURL = directory.appendingPathComponent(".kwiftdb.lock", isDirectory: false)
       let descriptor = lockURL.path.withCString {
         Self.open($0, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
       }
@@ -42,15 +66,25 @@ internal final class StoreDirectoryLock {
         }
         throw Self.failure("lock", path: lockURL.path, code: code)
       }
-      self.descriptor = descriptor
-    #else
-      // Targets without POSIX file locks in this package's support matrix have
-      // no separate processes that can share this local database directory.
-      self.descriptor = nil
+      openedDescriptor = descriptor
     #endif
+
+    let directoryKey = Self.key(lockURL: lockURL, directory: directory)
+    guard Self.openDirectories.claim(directoryKey) else {
+      #if canImport(Darwin) || canImport(Glibc)
+        if let openedDescriptor { _ = Self.close(openedDescriptor) }
+      #endif
+      throw KwiftDBError.io("database directory is already open: \(directory.path)")
+    }
+    self.directoryKey = directoryKey
+    self.descriptor = openedDescriptor
   }
 
   func close() throws {
+    if let directoryKey {
+      self.directoryKey = nil
+      Self.openDirectories.release(directoryKey)
+    }
     guard let descriptor else { return }
     self.descriptor = nil
     #if canImport(Darwin)
@@ -69,6 +103,23 @@ internal final class StoreDirectoryLock {
 
   deinit { try? close() }
 
+  /// The process-local identity of the lock file. File numbers keep aliased
+  /// directory spellings together; the canonical path is the fallback for a
+  /// file system that does not report them.
+  private static func key(lockURL: URL, directory: URL) -> String {
+    do {
+      let attributes = try FileManager.default.attributesOfItem(atPath: lockURL.path)
+      if let device = attributes[.systemNumber] as? NSNumber,
+         let file = attributes[.systemFileNumber] as? NSNumber {
+        return "\(device):\(file)"
+      }
+    } catch {
+      // The registry is process-local, so the canonical path remains a useful
+      // identity when this file system cannot report file numbers.
+    }
+    return directory.resolvingSymlinksInPath().standardizedFileURL.path
+  }
+
   #if canImport(Darwin)
     private static func open(_ path: UnsafePointer<CChar>, _ flags: Int32, _ mode: mode_t) -> Int32 {
       Darwin.open(path, flags, mode)
@@ -85,12 +136,12 @@ internal final class StoreDirectoryLock {
     }
 
     private static func lock(_ descriptor: Int32, operation: Int32) -> Int32 {
-      var lock = Glibc.flock()
-      lock.l_type = Int16(operation & LOCK_UN != 0 ? F_UNLCK : F_WRLCK)
-      lock.l_whence = Int16(SEEK_SET)
-      lock.l_start = 0
-      lock.l_len = 0
-      return Glibc.fcntl(descriptor, operation & LOCK_NB != 0 ? F_SETLK : F_SETLKW, &lock)
+      // `fcntl` record locks belong to the whole process, so a second opener
+      // in the same process would not conflict with the first. `flock` locks
+      // one open file description instead, which is the exclusion the store
+      // documents and the behaviour `O_EXLOCK` has on Darwin. The C function
+      // shares its name with the lock structure, so it is called unqualified.
+      flock(descriptor, operation)
     }
 
     private static func close(_ descriptor: Int32) -> Int32 { Glibc.close(descriptor) }

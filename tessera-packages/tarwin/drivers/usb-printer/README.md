@@ -32,14 +32,19 @@ Decisions PD-098 to PD-104 record what the specifications leave open.
   off the bus, the printer's buffers are flushed with a soft reset, and the
   client reads `restarted` where the next exchange begins. `suspend` takes
   the transfers off the bus and `resume` puts them back, bytes that were
-  under way first.
+  under way first. A printer that resumes itself by remote wakeup is put
+  back on the bus as soon as the USB core reports it, with bytes that
+  waited while it slept following in order.
 - `UsbPrinterNodeDriver` is the DeviceKit driver of the interface's node:
   probe, start within a bring-up budget, the registered `Printer` endpoint,
-  stop, suspend, resume and removal.
+  stop, suspend, resume and removal. The node is wake-capable when the
+  printer's configuration advertises remote wakeup, and the driver declares
+  the printer wake event.
 - `UsbPrinterSimulation` is a Swift model of such a printer for
   `UsbSimulation`'s controller: several channels, optionally behind an
   older setting and a scanner's interface; it checks every class request
-  against the class's rules and can stall, hold its output and burst input.
+  against the class's rules and can stall, hold its output, burst input and
+  wake itself when its configuration advertises remote wakeup.
 
 The USB core's ring session (`drivers/usb`, `UsbDeviceRing`) lets an
 interface's driver send the printer class's GET_DEVICE_ID, whose index
@@ -62,4 +67,3 @@ start.
 - The older printer protocols (unidirectional, bidirectional, IEEE
   1284.4): they need a driver for each printer's language, which Tessera
   does not have; a printer without an IPP over USB setting gets no driver.
-- Remote wake: the printer is suspended with no wake armed.

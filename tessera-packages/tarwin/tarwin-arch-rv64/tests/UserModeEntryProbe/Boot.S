@@ -2,11 +2,13 @@
  *
  * The measured objects are the real tarwin_rv64_sret_frame and
  * tarwin_rv64_trap_entry paths in Entry.S. The harness enters one complete
- * user frame, makes an ecall with a distinct value in every integer register,
- * validates the supervisor frame and per-CPU transition exactly, clobbers the
- * kernel-side registers before returning, and then verifies in user mode that
- * every integer register and the program counter resume exactly. Firmware.S
- * supplies only the platform's machine-mode boundary.
+ * user frame, makes an ecall with a distinct value in every integer and
+ * floating-point register, exact FP control state, the vector CSRs and every
+ * vector register. It validates the supervisor frame and per-CPU transition
+ * exactly, clobbers the kernel-side integer and scalar FP state before
+ * returning, and then verifies in user mode that the complete ordinary
+ * execution state and the program counter resume exactly. Firmware.S supplies only the platform's
+ * machine-mode boundary.
  */
 
 .equ UART, 0x10000000
@@ -45,7 +47,9 @@
 .equ FRAME_SSTATUS, 256
 .equ FRAME_SCAUSE, 264
 .equ FRAME_STVAL, 272
+.equ FRAME_FCSR, 280
 .equ FRAME_FROM_USER, 288
+.equ FRAME_F0, 296
 .equ FRAME_USER_SSP, 552
 .equ FRAME_ALLOC, 560
 .equ PERCPU_EXCEPTION_TOP, 0
@@ -59,7 +63,21 @@
 .equ USER_PASS_CALL, 0x5454
 .equ USER_FAIL_CALL, 0x5555
 
-.option arch, +zicfiss, +zicfilp
+/* RvInitialState's first-entry sstatus: user mode, SPIE set, FS/VS Initial,
+   UXL64. Executing the FP and vector instructions below must dirty both
+   state fields before the syscall trap frame is sampled. */
+.equ USER_INITIAL_SSTATUS, 0x200002220
+.equ SSTATUS_FS_VS_DIRTY, 0x6600
+.equ SSTATUS_SPIE, 0x20
+.equ USER_STORE_FCSR, 248
+.equ USER_STORE_F0, 256
+.equ USER_STORE_VCSR, 512
+.equ USER_STORE_VSTART, 520
+.equ USER_STORE_VL, 528
+.equ USER_STORE_VTYPE, 536
+.equ USER_STORE_VECTOR, 576
+
+.option arch, +zicfiss, +zicfilp, +v
 
 .macro CLOBBER_KERNEL_REGISTERS
     li ra, 0x6666
@@ -128,13 +146,14 @@ tarwin_kernel_bootstrap:
     /* First user entry through the real primitive. .bss has zeroed every
        floating-point, vector-control, scratch and cause field in the frame. */
     la t0, user_frame
-    la t1, user_stack_top - 512
+    la t1, user_stack_top - 8192
     sd t1, FRAME_SP(t0)
     li t1, 0x1104
     sd t1, FRAME_TP(t0)
     la t1, user_code
     sd t1, FRAME_SEPC(t0)
-    sd zero, FRAME_SSTATUS(t0)       /* U-mode, interrupts stay masked */
+    li t1, USER_INITIAL_SSTATUS
+    sd t1, FRAME_SSTATUS(t0)
     la t1, user_shadow_stack_top
     sd t1, FRAME_USER_SSP(t0)
     la a1, exception_stack_top
@@ -142,11 +161,89 @@ tarwin_kernel_bootstrap:
     call tarwin_rv64_sret_frame
     j fail
 
-/* User mode: put one distinct value in every integer register, syscall, then
- * store the returned register image before using any register as scratch.
- * sp itself is the storage base; the stores do not modify it. */
+/* User mode. First prove the initial zero FP/vector state without changing
+ * it: the frame carries zero FP state and the entry primitive initializes the
+ * vector file and vector CSRs itself. Then fill every piece of ordinary
+ * execution state with distinct nonzero evidence, syscall, and capture that
+ * state before using any register as scratch. sp itself is the storage base;
+ * the stores do not modify it. */
 .balign 4
 user_code:
+    frcsr t0
+    bnez t0, user_verify_failed
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmv.x.d t0, f\n
+    bnez t0, user_verify_failed
+.endr
+    csrr t0, vstart
+    bnez t0, user_verify_failed
+    csrr t0, vcsr
+    bnez t0, user_verify_failed
+    csrr t0, vl
+    bnez t0, user_verify_failed
+    csrr t0, vtype
+    bnez t0, user_verify_failed
+
+    /* Store the four architectural eight-register groups and prove every
+       vector byte zero. vlenb is bytes in one register, so 32 registers are
+       32 * vlenb bytes. Whole-register stores do not depend on vl/vtype. */
+    csrr t3, vlenb
+    slli t4, t3, 3                  /* bytes in one eight-register group */
+    addi t5, sp, USER_STORE_VECTOR
+    vs8r.v v0, (t5)
+    add t5, t5, t4
+    vs8r.v v8, (t5)
+    add t5, t5, t4
+    vs8r.v v16, (t5)
+    add t5, t5, t4
+    vs8r.v v24, (t5)
+    slli t2, t3, 5                  /* all 32 registers, in bytes */
+    li t1, 0
+1:
+    add t3, sp, t1
+    ld t4, USER_STORE_VECTOR(t3)
+    bnez t4, user_verify_failed
+    addi t1, t1, 8
+    bne t1, t2, 1b
+
+    /* Fill the same vector-file image with position-dependent qwords, load
+       it into v0...v31 and give the vector CSRs exact nonzero legal state. */
+    li t1, 0
+    li t4, 0x5300
+    li t5, 0
+2:
+    add t3, sp, t1
+    add t6, t4, t5
+    sd t6, USER_STORE_VECTOR(t3)
+    addi t1, t1, 8
+    addi t5, t5, 1
+    bne t1, t2, 2b
+    csrr t3, vlenb
+    slli t4, t3, 3
+    addi t5, sp, USER_STORE_VECTOR
+    vl8re8.v v0, (t5)
+    add t5, t5, t4
+    vl8re8.v v8, (t5)
+    add t5, t5, t4
+    vl8re8.v v16, (t5)
+    add t5, t5, t4
+    vl8re8.v v24, (t5)
+    li t0, 1
+    li t1, 0xc8                     /* e16/m1, tail and mask agnostic */
+    vsetvl x0, t0, t1               /* vl=1, vtype=0xc8 */
+    csrw vstart, t0
+    li t0, 3                        /* vxrm=1, vxsat=1 */
+    csrw vcsr, t0
+
+    /* Distinct nonzero bit patterns in all 32 scalar FP registers, with a
+       legal nonzero rounding mode and every accrued exception flag set. */
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    li t0, 0x6200 + \n
+    fmv.d.x f\n, t0
+.endr
+    li t0, 0x7f                     /* RUP plus all accrued flags */
+    fscsr t0
+
     li ra, 0x1101
     li gp, 0x1103
     li t0, 0x1105
@@ -210,6 +307,30 @@ user_first_ecall:
     sd t5, 232(sp)
     sd t6, 240(sp)
 
+    frcsr t0
+    sd t0, USER_STORE_FCSR(sp)
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fsd f\n, USER_STORE_F0 + 8*\n(sp)
+.endr
+    csrr t0, vcsr
+    sd t0, USER_STORE_VCSR(sp)
+    csrr t0, vstart
+    sd t0, USER_STORE_VSTART(sp)
+    csrr t0, vl
+    sd t0, USER_STORE_VL(sp)
+    csrr t0, vtype
+    sd t0, USER_STORE_VTYPE(sp)
+    csrr t0, vlenb
+    slli t1, t0, 3
+    addi t2, sp, USER_STORE_VECTOR
+    vs8r.v v0, (t2)
+    add t2, t2, t1
+    vs8r.v v8, (t2)
+    add t2, t2, t1
+    vs8r.v v16, (t2)
+    add t2, t2, t1
+    vs8r.v v24, (t2)
+
     la t0, expected_user_registers
     li t1, 0
     li t2, 248
@@ -221,6 +342,49 @@ user_first_ecall:
     bne t4, t5, user_verify_failed
     addi t1, t1, 8
     bne t1, t2, 1b
+
+    ld t0, USER_STORE_FCSR(sp)
+    li t1, 0x7f
+    bne t0, t1, user_verify_failed
+    li t1, 0
+    li t2, 256
+2:
+    add t3, sp, t1
+    ld t4, USER_STORE_F0(t3)
+    srli t5, t1, 3
+    li t6, 0x6200
+    add t5, t5, t6
+    bne t4, t5, user_verify_failed
+    addi t1, t1, 8
+    bne t1, t2, 2b
+
+    ld t0, USER_STORE_VCSR(sp)
+    li t1, 3
+    bne t0, t1, user_verify_failed
+    ld t0, USER_STORE_VSTART(sp)
+    li t1, 1
+    bne t0, t1, user_verify_failed
+    ld t0, USER_STORE_VL(sp)
+    li t1, 1
+    bne t0, t1, user_verify_failed
+    ld t0, USER_STORE_VTYPE(sp)
+    li t1, 0xc8
+    bne t0, t1, user_verify_failed
+
+    csrr t0, vlenb
+    slli t2, t0, 5
+    li t1, 0
+    li t4, 0x5300
+    li t5, 0
+3:
+    add t3, sp, t1
+    ld t6, USER_STORE_VECTOR(t3)
+    add t0, t4, t5
+    bne t6, t0, user_verify_failed
+    addi t1, t1, 8
+    addi t5, t5, 1
+    bne t1, t2, 3b
+
     li a7, USER_PASS_CALL
     ecall
 
@@ -249,13 +413,19 @@ tarwin_rv64_exception_dispatch:
     li t1, 1
     bne t0, t1, fail
     ld t0, FRAME_SSTATUS(a0)
-    andi t0, t0, 0x100              /* SPP: previous privilege user */
-    bnez t0, fail
+    andi t1, t0, 0x100              /* SPP: previous privilege user */
+    bnez t1, fail
+    li t1, SSTATUS_FS_VS_DIRTY
+    and t2, t0, t1                  /* the user instructions dirtied FS/VS */
+    bne t2, t1, fail
+    andi t1, t0, SSTATUS_SPIE       /* initial SPIE survived into the trap */
+    beqz t1, fail
     csrr t0, sscratch
     bnez t0, fail
     la t0, percpu
     bne tp, t0, fail
-    bne sp, a0, fail
+    addi t0, sp, 16                 /* dispatch borrowed one call frame */
+    bne t0, a0, fail
     addi t0, a0, FRAME_ALLOC
     la t1, exception_stack_top
     bne t0, t1, fail
@@ -294,6 +464,16 @@ tarwin_rv64_exception_dispatch:
     addi t0, t0, 4
     sd t0, FRAME_SEPC(a0)
     CLOBBER_KERNEL_REGISTERS
+    /* Scalar FP state belongs to the trap frame: destroy the live kernel-side
+       registers and control state too, so the user round trip proves the
+       restore rather than mere nonuse. Vector state is deliberately live
+       ordinary state in this primitive and is covered by exact preservation. */
+    li t0, 0x7700
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmv.d.x f\n, t0
+.endr
+    li t0, 0x40                     /* RDN, no accrued flags */
+    fscsr t0
     ld ra, 8(sp)
     addi sp, sp, 16
     ret
@@ -370,7 +550,7 @@ trap_fail_message: .asciz "RV64-USER-MODE-ENTRY-FAIL trap frame\n"
 .balign 8
 expected_user_registers:
     .quad 0x1101                    /* ra */
-    .quad user_stack_top - 512      /* sp */
+    .quad user_stack_top - 8192     /* sp */
     .quad 0x1103                    /* gp */
     .quad 0x1104                    /* tp */
     .quad 0x1105, 0x1106, 0x1107    /* t0...t2 */

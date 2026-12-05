@@ -186,10 +186,29 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   /// not a reader-writer lock fast path: callers use it only after the retry
   /// bound or inside an implementation of that bound, and the body remains a
   /// short non-sleeping copy.
+  ///
+  /// Use this unmasked form only when no interrupt context on the same CPU can
+  /// write this lock or take its reader fallback. Where one can, the fallback
+  /// must use `withReaderExclusionInterrupts` just as the writer uses
+  /// `writeBeginInterrupts`: entering the gate unmasked would let an interrupt
+  /// spin on a lock its interrupted victim already holds.
   @_semantics("tarwin.context.any")
   public borrowing func withReaderExclusion<R: ~Copyable>(_ body: () -> R) -> R {
     writerGate.lock()
     defer { writerGate.unlock() }
+    return body()
+  }
+
+  /// Interrupt-masking reader-exclusion entry. `mask` runs before the gate is
+  /// taken and the matching `restore` runs after it is released, exactly as in
+  /// the writer forms. The sequence fast path does not use this operation
+  /// because it never takes the writer gate; only the starvation fallback does.
+  @_semantics("tarwin.context.any")
+  public borrowing func withReaderExclusionInterrupts<R: ~Copyable>(
+    mask: () -> UInt64, restore: (UInt64) -> Void, _ body: () -> R
+  ) -> R {
+    let ticket = writerGate.lockInterrupts(mask: mask)
+    defer { writerGate.unlockInterrupts(ticket, restore: restore) }
     return body()
   }
 
@@ -220,6 +239,72 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
       assert(begin & 1 == 0)
       let value = body()
       // Same invariant: no writer can enter while this fallback holds the gate.
+      assert(readValidate(begin))
+      return SeqLockRead(value: value, path: .locked, retries: retries)
+    }
+  }
+
+  /// Copy under the sequence protocol with an interrupt-masked starvation
+  /// fallback. The fast path is identical to `read(retryLimit:copy:)` and
+  /// neither masks interrupts nor touches the writer gate. Only when the retry
+  /// bound is exhausted does this form mask interrupts before excluding
+  /// writers, closing the same-CPU interrupt deadlock window for a lock whose
+  /// writers or fallback readers can run at interrupt level.
+  @_semantics("tarwin.context.any")
+  public borrowing func readInterrupts<Value: Sendable>(
+    retryLimit: UInt32,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    copy body: () -> Value
+  ) -> SeqLockRead<Value> {
+    var retries: UInt32 = 0
+    while retries < retryLimit {
+      if let begin = readBegin() {
+        let value = body()
+        if readValidate(begin) {
+          return SeqLockRead(value: value, path: .sequence, retries: retries)
+        }
+      }
+      retries &+= 1
+    }
+
+    return withReaderExclusionInterrupts(mask: mask, restore: restore) {
+      let begin = sequence.load(ordering: .acquiring)
+      assert(begin & 1 == 0)
+      let value = body()
+      assert(readValidate(begin))
+      return SeqLockRead(value: value, path: .locked, retries: retries)
+    }
+  }
+
+  /// The interrupt-masked fallback form with architecture-supplied backoff
+  /// between lost sequence attempts. Backoff is still outside the writer gate;
+  /// `mask` runs only if the bounded sequence protocol loses every permitted
+  /// attempt and the fallback is needed.
+  @_semantics("tarwin.context.any")
+  public borrowing func readInterrupts<Value: Sendable>(
+    retryLimit: UInt32,
+    backoff maximumInvocations: UInt32,
+    pause: (UInt32) -> Void,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    copy body: () -> Value
+  ) -> SeqLockRead<Value> {
+    var retries: UInt32 = 0
+    var backoff = SeqLockRetryBackoff(maximumInvocations: maximumInvocations)
+    while retries < retryLimit {
+      if let begin = readBegin() {
+        let value = body()
+        if readValidate(begin) {
+          return SeqLockRead(value: value, path: .sequence, retries: retries)
+        }
+      }
+      retries &+= 1
+      if retries < retryLimit { backoff.pause(pause) }
+    }
+
+    return withReaderExclusionInterrupts(mask: mask, restore: restore) {
+      let begin = sequence.load(ordering: .acquiring)
+      assert(begin & 1 == 0)
+      let value = body()
       assert(readValidate(begin))
       return SeqLockRead(value: value, path: .locked, retries: retries)
     }

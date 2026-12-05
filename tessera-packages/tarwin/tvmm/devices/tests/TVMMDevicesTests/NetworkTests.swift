@@ -25,20 +25,21 @@ final class NetworkTests: XCTestCase {
       bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(flags) + bytesLE16(next))
   }
 
-  private func device(pairs: Int = 2) throws -> VirtioNetworkDevice {
+  private func device(pairs: Int = 2, mergeable: Bool = false) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
       mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
     try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
-    try device.selectFeatures(
-      VirtioFeature.version1 | VirtioNetworkFeature.checksum
-        | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.mtu
-        | VirtioNetworkFeature.mac | VirtioNetworkFeature.status
-        | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
-        | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
-        | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.multiQueue
-        | VirtioNetworkFeature.controlMACAddress)
+    var accepted = VirtioFeature.version1 | VirtioNetworkFeature.checksum
+      | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.mtu
+      | VirtioNetworkFeature.mac | VirtioNetworkFeature.status
+      | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
+      | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
+      | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.multiQueue
+      | VirtioNetworkFeature.controlMACAddress
+    if mergeable { accepted |= VirtioNetworkFeature.mergeableReceiveBuffers }
+    try device.selectFeatures(accepted)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
         | VirtioDeviceStatus.featuresOK.rawValue)
@@ -102,6 +103,60 @@ final class NetworkTests: XCTestCase {
     XCTAssertEqual(Array(written[0..<12])[10], 1)
     XCTAssertEqual(Array(written.dropFirst(12)), frame)
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), UInt32(12 + frame.count))
+  }
+
+  func testReceiveWithoutMergeableBuffersUsesOneScatteredBuffer() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device()
+    let frame = frame()
+    device.enqueueReceive(VirtioNetworkRxPacket(frame: frame), queuePair: 0)
+    try descriptor(memory, index: 0, address: 0x5000, length: 20, flags: 3, next: 1)
+    try descriptor(memory, index: 1, address: 0x6000, length: 1600, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let first = try memory.readBytes(at: 0x5000, count: 20)
+    let rest = try memory.readBytes(at: 0x6000, count: 12 + frame.count - 20)
+    let written = first + rest
+    XCTAssertEqual(Array(written[0..<12])[10], 1)
+    XCTAssertEqual(Array(written.dropFirst(12)), frame)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), UInt32(12 + frame.count))
+  }
+
+  func testMergeableReceiveHoldsPartialBuffersThenPublishesOneAtomicPacket() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(mergeable: true)
+    let frame = frame()
+    device.enqueueReceive(VirtioNetworkRxPacket(frame: frame, checksumValid: true), queuePair: 0)
+    try descriptor(memory, index: 0, address: 0x5000, length: 24, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+
+    XCTAssertNil(try device.processReceive(queuePair: 0, layout: layout, memory: memory))
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    try descriptor(memory, index: 1, address: 0x6000, length: 32, flags: 2)
+    try descriptor(memory, index: 2, address: 0x7000, length: 24, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 1)
+    try memory.writeUInt16(at: layout.availableRingAddress(2), value: 2)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 3)
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let first = try memory.readBytes(at: 0x5000, count: 24)
+    let second = try memory.readBytes(at: 0x6000, count: 32)
+    let third = try memory.readBytes(at: 0x7000, count: 16)
+    XCTAssertEqual(Array(first[0..<12])[0], 2)
+    XCTAssertEqual(Array(first[0..<12])[10], 3)
+    XCTAssertEqual(Array(first[0..<12])[11], 0)
+    XCTAssertEqual(Array(first.dropFirst(12)) + second + third, frame)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 3)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 24)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(1) + 4), 32)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(2) + 4), 16)
   }
 
   func testControlEnablesSecondQueuePairAndMacFilterDropsOtherUnicast() throws {

@@ -26,6 +26,8 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
     public var remainder: UInt16 = 2
     public var alignment: UInt16 = 4
     public var maxDatagrams: UInt16 = 0
+    /// `bmNtbFormatsSupported`: bit zero NTB-16, bit one NTB-32.
+    public var formats: UInt16 = 1
     /// Whether the control interface has a notification endpoint.
     public var notifies = true
     /// Whether the data interface has a setting without endpoints.
@@ -44,6 +46,10 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
   /// The block size the host asked the adapter to keep to.
   public private(set) var inputBytes: UInt32
   public private(set) var datagramBytes: UInt16
+  /// Whether the host selected the 32-bit transfer-block format.
+  public private(set) var blockFormat32 = false
+  /// Every SET_NTB_FORMAT value the host sent since the function was last reset.
+  public private(set) var formatSelections: [UInt16] = []
   /// Frames an NCM adapter puts in one block at most.
   public var framesPerBlock = 8
   /// Answer the next transfer on this endpoint with a stall.
@@ -132,6 +138,8 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
   private func restoreDefaults() {
     inputBytes = options.inMaxBytes
     datagramBytes = options.maxSegmentBytes
+    blockFormat32 = false
+    formatSelections = []
     partial = []
     terminatorOwed = false
     lastSequence = nil
@@ -186,12 +194,16 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
       func two(_ value: UInt16) -> [UInt8] { [UInt8(value & 0xff), UInt8(value >> 8)] }
       func four(_ value: UInt32) -> [UInt8] { two(UInt16(value & 0xffff)) + two(UInt16(value >> 16)) }
       return .data(
-        two(28) + two(1) + four(options.inMaxBytes) + two(4) + two(0) + two(4) + two(0)
+        two(28) + two(options.formats) + four(options.inMaxBytes) + two(4) + two(0) + two(4) + two(0)
           + four(options.outMaxBytes) + two(options.divisor) + two(options.remainder)
           + two(options.alignment) + two(options.maxDatagrams))
     case 0x84 where !input && ncm:
       guard parameterChange() else { return .stall }
-      guard setup.value == 0 else { return .stall }  // only the 16-bit format
+      guard setup.value == 0 && options.formats & 1 != 0
+        || setup.value == 1 && options.formats & 2 != 0
+      else { return .stall }
+      blockFormat32 = setup.value == 1
+      formatSelections.append(setup.value)
       return .ack
     case 0x86 where !input && ncm:
       guard parameterChange() else { return .stall }
@@ -262,39 +274,52 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
 
   private func take(block: [UInt8]) {
     func two(_ at: Int) -> Int { Int(block[at]) | Int(block[at + 1]) << 8 }
+    func four(_ at: Int) -> Int {
+      Int(block[at]) | Int(block[at + 1]) << 8 | Int(block[at + 2]) << 16 | Int(block[at + 3]) << 24
+    }
     func bad(_ reason: String) { noteProtocolError("block: \(reason)") }
     guard block.count <= Int(options.outMaxBytes) else { return bad("larger than the adapter takes") }
-    guard block.count >= 12, Array(block[0..<4]) == Array("NCMH".utf8), two(4) == 12 else {
+    let wide: Bool
+    if block.count >= 12, Array(block[0..<4]) == Array("NCMH".utf8), two(4) == 12 {
+      wide = false
+    } else if block.count >= 16, Array(block[0..<4]) == Array("ncmh".utf8), two(4) == 16 {
+      wide = true
+    } else {
       return bad("no header")
     }
-    let length = two(8)
+    guard wide == blockFormat32 else { return bad(wide ? "32-bit block before selection" : "16-bit block after selection") }
+    let header = wide ? 16 : 12
+    let length = wide ? four(8) : two(8)
     guard length == block.count else { return bad("length \(length) in \(block.count) bytes") }
     let sequence = UInt16(two(6))
     if let lastSequence, sequence != lastSequence &+ 1 { bad("sequence \(sequence) out of order") }
     lastSequence = sequence
-    var table = two(10)
+    var table = wide ? four(12) : two(10)
     var count = 0
     var tables = 0
     while table != 0 {
       tables += 1
       guard tables <= 64 else { return bad("a table chain without end") }
       guard table % Int(options.alignment) == 0 else { return bad("table at \(table) misaligned") }
-      guard table >= 12, table + 16 <= length, Array(block[table..<table + 4]) == Array("NCM0".utf8)
-      else { return bad("no table at \(table)") }
+      let minimum = wide ? 32 : 16
+      guard table >= header, table + minimum <= length else { return bad("table outside at \(table)") }
+      let signature = wide ? Array("ncm0".utf8) : Array("NCM0".utf8)
+      guard Array(block[table..<table + 4]) == signature else { return bad("no table at \(table)") }
       let size = two(table + 4)
-      guard size >= 16, size % 4 == 0, table + size <= length else { return bad("table size \(size)") }
-      var entry = table + 8
+      guard size >= minimum, size % 4 == 0, table + size <= length else { return bad("table size \(size)") }
+      var entry = table + (wide ? 16 : 8)
       var terminated = false
-      while entry + 4 <= table + size {
-        let offset = two(entry)
-        let bytes = two(entry + 2)
-        entry += 4
+      let entryBytes = wide ? 8 : 4
+      while entry + entryBytes <= table + size {
+        let offset = wide ? four(entry) : two(entry)
+        let bytes = wide ? four(entry + 4) : two(entry + 2)
+        entry += entryBytes
         if offset == 0 || bytes == 0 {
           if offset != 0 || bytes != 0 { bad("a half-zero entry") }
           terminated = true
           break
         }
-        guard offset >= 12, offset + bytes <= length else { return bad("frame outside the block") }
+        guard offset >= header, offset + bytes <= length else { return bad("frame outside the block") }
         guard bytes >= 14, bytes <= Int(datagramBytes) else { return bad("frame of \(bytes) bytes") }
         guard (offset + 14) % Int(options.divisor) == Int(options.remainder) else {
           return bad("frame payload at \(offset + 14) misaligned")
@@ -303,7 +328,7 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
         sent.append(Array(block[offset..<offset + bytes]))
       }
       guard terminated else { return bad("table without terminator") }
-      table = two(table + 6)
+      table = wide ? four(table + 8) : two(table + 6)
     }
     if count == 0 { bad("no frames") }
     if options.maxDatagrams != 0, count > Int(options.maxDatagrams) { bad("\(count) frames") }
@@ -363,10 +388,14 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
   /// One block with as many waiting frames as fit, laid out the other way
   /// round from most hosts: the pointer table first, then the frames.
   private func nextBlock() -> [UInt8] {
+    let wide = blockFormat32
+    let header = wide ? 16 : 12
+    let tableHeader = wide ? 16 : 8
+    let entryBytes = wide ? 8 : 4
     var chosen: [[UInt8]] = []
-    var size = 12
+    var size = header
     func layout(_ frames: [[UInt8]]) -> (offsets: [Int], total: Int) {
-      var at = 12 + 8 + 4 * (frames.count + 1)
+      var at = header + tableHeader + entryBytes * (frames.count + 1)
       var offsets: [Int] = []
       for frame in frames {
         // The driver's side of the alignment is the host's to choose; the
@@ -386,21 +415,37 @@ public final class SimulatedNetworkAdapter: SimulatedUsbDevice {
     }
     let (offsets, total) = layout(chosen)
     var block = [UInt8](repeating: 0, count: max(total, size))
-    func put(_ at: Int, _ value: Int) {
+    func put16(_ at: Int, _ value: Int) {
       block[at] = UInt8(value & 0xff)
       block[at + 1] = UInt8(value >> 8 & 0xff)
     }
-    block.replaceSubrange(0..<4, with: Array("NCMH".utf8))
-    put(4, 12)
-    put(6, Int(sequence))
+    func put32(_ at: Int, _ value: Int) {
+      for shift in stride(from: 0, to: 32, by: 8) {
+        block[at + shift / 8] = UInt8(truncatingIfNeeded: value >> shift)
+      }
+    }
+    block.replaceSubrange(0..<4, with: Array((wide ? "ncmh" : "NCMH").utf8))
+    put16(4, header)
+    put16(6, Int(sequence))
     sequence &+= 1
-    put(8, block.count)
-    put(10, 12)
-    block.replaceSubrange(12..<16, with: Array("NCM0".utf8))
-    put(16, 8 + 4 * (chosen.count + 1))
+    if wide {
+      put32(8, block.count)
+      put32(12, header)
+    } else {
+      put16(8, block.count)
+      put16(10, header)
+    }
+    block.replaceSubrange(header..<header + 4, with: Array((wide ? "ncm0" : "NCM0").utf8))
+    put16(header + 4, tableHeader + entryBytes * (chosen.count + 1))
     for (index, frame) in chosen.enumerated() {
-      put(20 + 4 * index, offsets[index])
-      put(22 + 4 * index, frame.count)
+      let entry = header + tableHeader + entryBytes * index
+      if wide {
+        put32(entry, offsets[index])
+        put32(entry + 4, frame.count)
+      } else {
+        put16(entry, offsets[index])
+        put16(entry + 2, frame.count)
+      }
       block.replaceSubrange(offsets[index]..<offsets[index] + frame.count, with: frame)
     }
     return block

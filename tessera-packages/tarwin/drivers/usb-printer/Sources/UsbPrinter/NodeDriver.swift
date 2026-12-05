@@ -374,6 +374,9 @@ public final class UsbPrinterNodeDriver: Driver {
     let endpoint = UsbPrinterChannelEndpoint(
       core: core,
       description: PrinterChannelDescription(identity: identity, channel: function.interface))
+    if usb.device.configuration.remoteWakeup {
+      context.setProperty(key: "power.wakeCapable", value: .bool(true))
+    }
     if case .failure(let error) = context.register(
       node: own, implementation: endpoint, as: PrinterFamily.self)
     {

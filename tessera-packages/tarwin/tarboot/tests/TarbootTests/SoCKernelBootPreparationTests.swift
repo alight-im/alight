@@ -322,6 +322,23 @@ private func statusOverlay(path: String, status: String) -> [UInt8] {
   #expect(memory[0x26000..<0x29000].allSatisfy { $0 == 0xa5 })
 }
 
+@Test func soCKernelBootRefusesATreeOutsideTheLoaderOwnedHandoffCopyBeforeWriting() {
+  let fixture = SoCPreparationFixture()
+  var info = soCInitialBootInfo()
+  info.deviceTree = 0x20000
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var handoffRefused = false
+  withSoCKernelBootResult(fixture, initialBootInfo: info, events: &events, memory: &memory) { result in
+    if case .handoffPreparationRefused = result { handoffRefused = true }
+  }
+  #expect(handoffRefused)
+  #expect(events == [
+    "signature", "floor", "measure", "entropyVirtual", "entropyPhysical",
+  ])
+  #expect(memory[0x22000..<0x29000].allSatisfy { $0 == 0xa5 })
+}
+
 @Test func soCKernelBootRefusesNonNativeEarlyImageBeforeMeasurement() {
   let fixture = SoCPreparationFixture(
     nativeMembers: bootSetNativeImageMembers(initProcess: [1, 2, 3]))

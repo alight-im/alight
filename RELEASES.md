@@ -61,6 +61,13 @@ neither replaces the other.
 **Do not bump `package.kira` versions to rotate release notes.** Release-note
 rotation never changes a package manifest and never publishes anything.
 
+Day-to-day binaries do not come from tagged releases: every push to the
+mirror already builds the registered packages' executable products
+release-mode in `ci.yml`'s `binaries-linux` jobs and uploads them as Actions
+artifacts, so the latest Linux binaries always sit on the newest main run.
+Mirror CI is deliberately Linux-only; macOS builds are the release
+workflow's job.
+
 The open-source mirror publishes binary releases only through the manual
 `.github/workflows/release.yml` workflow. The person running it supplies a
 package path registered in `.github/scripts/detect_dirty.swift`'s
@@ -68,7 +75,11 @@ package path registered in `.github/scripts/detect_dirty.swift`'s
 `<package>-<major>.<minor>[.patch]`. The plan refuses unknown or unmirrored
 packages, malformed or conflicting tags, missing executable products and any
 local dependency absent from the mirror checkout. Registered Tarwin packages
-run their release validation suites before the build matrix starts.
+run their release validation suites on Linux and macOS before the build
+matrix starts, and a suite is evidence, not just a zero exit status: a
+filter that matches no test, a skipped test or a known issue each fail the
+validation, so release tooling is never published merely because it
+compiled.
 
 Before the first build the workflow removes any pre-existing build directory.
 Every release product is then built twice from scratch in the same checkout

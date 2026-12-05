@@ -305,6 +305,19 @@ final class NodeDriverTests: XCTestCase {
     }
   }
 
+  func testRemoteWakeCapabilityIsPublished() async throws {
+    var options = SimulatedPrinter.Options()
+    options.remoteWake = true
+    let wake = try Bench(options)
+    guard case .success = await wake.start() else { return XCTFail("did not start") }
+    XCTAssertEqual(wake.manager.properties["power.wakeCapable"], .bool(true))
+    XCTAssertEqual(UsbPrinterNodeDriver.manifestEntry.power.wakeEvents, ["printer"])
+
+    let plain = try Bench()
+    guard case .success = await plain.start() else { return XCTFail("did not start") }
+    XCTAssertNil(plain.manager.properties["power.wakeCapable"])
+  }
+
   func testBytesStatusAndAbortGoThroughTheRegisteredChannel() async throws {
     var options = SimulatedPrinter.Options()
     options.scanner = true

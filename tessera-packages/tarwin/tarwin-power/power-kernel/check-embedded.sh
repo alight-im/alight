@@ -46,6 +46,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinCallKernel tarwin-syscall/providers/Sources/TarwinCallKernel
     compile_module TarwinPower tarwin-power/Sources/TarwinPower
     compile_module TarwinPowerPolicy tarwin-power/Sources/TarwinPowerPolicy
+    compile_module TarwinThermal tarwin-power/thermal/Sources/TarwinThermal
     compile_module TarwinPowerKernel tarwin-power/power-kernel/Sources/TarwinPowerKernel
     echo "Compiled TarwinPowerKernel: $target"
 done

@@ -2,12 +2,14 @@
 # Execute first user entry and syscall return through the real rv64 entry
 # object on a hart with Zicfilp and Zicfiss. The probe validates the user
 # trap frame, kernel/user tp and SSP transitions, exception-stack switch,
-# syscall sepc completion and exact integer-register restoration.
+# syscall sepc completion and exact integer, floating-point and vector state
+# preservation.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
+clang=${RV64_CLANG:-clang}
 cpu=rv64,v=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
@@ -35,7 +37,7 @@ for source in \
   "$root/tests/ControlFlowProbe/Firmware.S" \
   "$here/Boot.S" \
   "$root/Sources/TarwinArchRv64Asm/Entry.S"; do
-  clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+  "$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
     -menable-experimental-extensions -c "$source" \
     -o "$out/$(basename "$source" .S).o"
 done
@@ -71,4 +73,4 @@ if grep -Fq 'RV64-USER-MODE-ENTRY-FAIL' "$out/qemu.log"; then
   exit 1
 fi
 
-echo "rv64 user-mode entry: syscall trap facts, tp/SSP transitions and exact integer-register restoration passed"
+echo "rv64 user-mode entry: syscall trap facts, tp/SSP transitions and exact integer, FP and vector state preservation passed"

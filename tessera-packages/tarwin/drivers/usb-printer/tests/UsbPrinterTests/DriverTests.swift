@@ -574,6 +574,36 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testRemoteWakePutsTheChannelBackOnTheBus() throws {
+    var options = SimulatedPrinter.Options()
+    options.remoteWake = true
+    let rig = try Rig(options)
+    XCTAssertNotNil(try rig.start())
+    rig.collect(rig.driver.suspend())
+    XCTAssertTrue(try rig.run { rig.session.outstanding == 0 })
+    XCTAssertTrue(try rig.controller.suspend(slot: rig.info.slot, remoteWakeup: true).get())
+    XCTAssertTrue(rig.adapter.suspended && rig.adapter.remoteWakeArmed)
+
+    // Bytes and the drain behind them wait while the printer sleeps. Its
+    // own resume, not a later host resume, puts the pipes back and carries them.
+    rig.client.send([4, 5, 6])
+    XCTAssertTrue(rig.client.request(.drain(tag: 7)))
+    for _ in 0..<20 { try rig.turn() }
+    XCTAssertEqual(rig.sent, [])
+    XCTAssertNil(rig.client.replies[7])
+    XCTAssertTrue(rig.adapter.signalWake())
+    XCTAssertTrue(
+      try rig.run {
+        rig.events.contains(.wokeUp) && rig.driver.state == .running && rig.sent == [4, 5, 6]
+          && rig.client.replies[7] != nil
+      })
+    XCTAssertFalse(rig.adapter.remoteWakeArmed)
+    XCTAssertEqual(rig.client.replies[7], .done)
+    XCTAssertEqual(rig.driver.counters.bytesDiscarded, 0)
+    XCTAssertEqual(rig.client.lost, 0)
+    rig.assertClean()
+  }
+
   // MARK: Trouble
 
   func testAHaltedEndpointIsRecovered() throws {

@@ -1,12 +1,32 @@
 // NCM transfer blocks (CDC NCM 1.0, section 3). A block (NTB) is a header
 // (NTH), one or more datagram pointer tables (NDP) and the Ethernet frames
-// the tables point at. This driver speaks the 16-bit format, which every
-// NCM function has to support, without frame check sequences.
+// the tables point at. The driver speaks both the 16-bit format every NCM
+// function has to support and the 32-bit format functions use for larger
+// blocks, without frame check sequences.
 
 private func word(_ bytes: [UInt8], _ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
 private func long(_ bytes: [UInt8], _ at: Int) -> UInt32 {
   UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16
     | UInt32(bytes[at + 3]) << 24
+}
+private func longAt(_ bytes: [UInt8], _ at: Int) -> Int {
+  let value = long(bytes, at)
+  return UInt64(value) <= UInt64(Int.max) ? Int(value) : Int.max
+}
+
+/// The transfer-block format a function and a block use.
+public enum NetworkBlockFormat: Equatable, Sendable {
+  /// NTH16/NDP16: sixteen-bit block lengths, table offsets and frame pointers.
+  case sixteen
+  /// NTH32/NDP32: thirty-two-bit lengths, offsets and pointers.
+  case thirtyTwo
+
+  /// The value SET_NTB_FORMAT takes (NCM 1.0, 6.2.5).
+  public var selection: UInt16 { self == .sixteen ? 0 : 1 }
+  var headerBytes: Int { self == .sixteen ? 12 : 16 }
+  var tableHeaderBytes: Int { self == .sixteen ? 8 : 16 }
+  var entryBytes: Int { self == .sixteen ? 4 : 8 }
+  var maximumBlockBytes: UInt64 { self == .sixteen ? 0xffff : 0xffff_ffff }
 }
 
 /// What GET_NTB_PARAMETERS answers (NCM 1.0, table 6-3).
@@ -23,26 +43,40 @@ public struct NetworkBlockParameters: Equatable, Sendable {
   public let outAlignment: Int
   /// Most frames in one block; zero when the function sets no limit.
   public let outMaxDatagrams: Int
+  /// `bmNtbFormatsSupported`: bit zero NTB-16, bit one NTB-32.
+  public let formats: UInt16
 
-  /// Nil when the answer is short, lacks the 16-bit format, or gives an
-  /// alignment no block could satisfy.
+  /// Nil when the answer is short, supports neither transfer-block format,
+  /// or gives an alignment no block could satisfy.
   public init?(_ bytes: [UInt8]) {
-    guard bytes.count >= 28, word(bytes, 0) >= 28, word(bytes, 2) & 1 != 0 else { return nil }
+    guard bytes.count >= 28, word(bytes, 0) >= 28 else { return nil }
+    formats = UInt16(word(bytes, 2))
     inMaxBytes = long(bytes, 4)
     outMaxBytes = long(bytes, 16)
     outDivisor = word(bytes, 20)
     outRemainder = word(bytes, 22)
     outAlignment = word(bytes, 24)
     outMaxDatagrams = word(bytes, 26)
-    guard inMaxBytes >= 2048, outMaxBytes >= 2048, outDivisor > 0, outRemainder < outDivisor,
-      outAlignment >= 4, outAlignment & (outAlignment - 1) == 0
+    guard formats & 3 != 0, inMaxBytes >= 2048, outMaxBytes >= 2048, outDivisor > 0,
+      outRemainder < outDivisor, outAlignment >= 4, outAlignment & (outAlignment - 1) == 0
     else { return nil }
+  }
+
+  public var supports16BitBlocks: Bool { formats & 1 != 0 }
+  public var supports32BitBlocks: Bool { formats & 2 != 0 }
+
+  /// The format this host prefers. NTB-16 is the interoperable initial
+  /// format and reaches every block size this driver puts in a lane, so the
+  /// wider format is selected only for a function without NTB-16.
+  public var preferredFormat: NetworkBlockFormat {
+    supports16BitBlocks ? .sixteen : .thirtyTwo
   }
 }
 
 /// Builds one block for the function from frames, as many as fit.
 public struct NetworkBlockWriter {
   private let parameters: NetworkBlockParameters
+  private let format: NetworkBlockFormat
   private let capacity: Int
   private let packetBytes: Int
   private var body: [UInt8]
@@ -50,20 +84,30 @@ public struct NetworkBlockWriter {
 
   /// `limit` is the most bytes the caller can send in one transfer and
   /// `packetBytes` the bulk endpoint's packet size.
-  public init(parameters: NetworkBlockParameters, limit: Int, packetBytes: Int) {
+  public init(
+    parameters: NetworkBlockParameters, limit: Int, packetBytes: Int,
+    format: NetworkBlockFormat = .sixteen
+  ) {
     self.parameters = parameters
+    self.format = format
     self.packetBytes = max(1, packetBytes)
-    let most = min(limit, Int(min(parameters.outMaxBytes, 0xffff)))
+    let wireLimit = min(UInt64(parameters.outMaxBytes), format.maximumBlockBytes)
+    let most = min(UInt64(max(0, limit)), wireLimit)
     // A block shorter than the function's largest ends with a short
     // packet; one byte is kept so a block that would end on a packet
     // boundary can be made one longer.
-    capacity = most < Int(parameters.outMaxBytes) ? most - 1 : most
-    body = [UInt8](repeating: 0, count: 12)
-    body.reserveCapacity(max(12, capacity))
+    let bounded = most < UInt64(parameters.outMaxBytes) && most != 0 ? most - 1 : most
+    capacity = Int(min(bounded, UInt64(Int.max)))
+    body = [UInt8](repeating: 0, count: format.headerBytes)
+    body.reserveCapacity(max(format.headerBytes, min(capacity, 1 << 20)))
   }
 
   public var isEmpty: Bool { entries.isEmpty }
   public var frameCount: Int { entries.count }
+
+  private func tableBytes(entryCount: Int) -> Int {
+    format.tableHeaderBytes + format.entryBytes * (entryCount + 1)
+  }
 
   private func placement(_ length: Int) -> (offset: Int, total: Int)? {
     if parameters.outMaxDatagrams != 0, entries.count >= parameters.outMaxDatagrams { return nil }
@@ -73,7 +117,7 @@ public struct NetworkBlockWriter {
     let offset = body.count + ((wanted - body.count % divisor) % divisor + divisor) % divisor
     let end = offset + length
     let table = (end + parameters.outAlignment - 1) & ~(parameters.outAlignment - 1)
-    let total = table + 8 + 4 * (entries.count + 2)
+    let total = table + tableBytes(entryCount: entries.count + 1)
     return total <= capacity ? (offset, total) : nil
   }
 
@@ -94,75 +138,129 @@ public struct NetworkBlockWriter {
     var block = body
     let table = (block.count + parameters.outAlignment - 1) & ~(parameters.outAlignment - 1)
     block.append(contentsOf: repeatElement(0, count: table - block.count))
-    func put(_ value: Int) {
-      block.append(UInt8(truncatingIfNeeded: value))
-      block.append(UInt8(truncatingIfNeeded: value >> 8))
+    func put16(_ value: Int) {
+      block.append(UInt8(value & 0xff))
+      block.append(UInt8((value >> 8) & 0xff))
     }
-    block.append(contentsOf: [0x4e, 0x43, 0x4d, 0x30])  // "NCM0"
-    put(8 + 4 * (entries.count + 1))
-    put(0)
-    for entry in entries {
-      put(entry.offset)
-      put(entry.length)
+    func put32(_ value: Int) {
+      for shift in stride(from: 0, to: 32, by: 8) {
+        block.append(UInt8((value >> shift) & 0xff))
+      }
     }
-    put(0)
-    put(0)
+    switch format {
+    case .sixteen:
+      block.append(contentsOf: [0x4e, 0x43, 0x4d, 0x30])  // "NCM0"
+      put16(tableBytes(entryCount: entries.count))
+      put16(0)
+      for entry in entries {
+        put16(entry.offset)
+        put16(entry.length)
+      }
+      put16(0)
+      put16(0)
+    case .thirtyTwo:
+      block.append(contentsOf: [0x6e, 0x63, 0x6d, 0x30])  // "ncm0"
+      put16(tableBytes(entryCount: entries.count))
+      put16(0)  // wReserved6
+      put32(0)  // dwNextNdpIndex
+      put32(0)  // dwReserved12
+      for entry in entries {
+        put32(entry.offset)
+        put32(entry.length)
+      }
+      put32(0)
+      put32(0)
+    }
     if block.count < Int(parameters.outMaxBytes), block.count % packetBytes == 0 { block.append(0) }
-    block[0] = 0x4e  // "NCMH"
-    block[1] = 0x43
-    block[2] = 0x4d
-    block[3] = 0x48
-    block[4] = 12
-    block[6] = UInt8(truncatingIfNeeded: sequence)
-    block[7] = UInt8(truncatingIfNeeded: sequence >> 8)
-    block[8] = UInt8(truncatingIfNeeded: block.count)
-    block[9] = UInt8(truncatingIfNeeded: block.count >> 8)
-    block[10] = UInt8(truncatingIfNeeded: table)
-    block[11] = UInt8(truncatingIfNeeded: table >> 8)
+    func store16(_ at: Int, _ value: Int) {
+      block[at] = UInt8(value & 0xff)
+      block[at + 1] = UInt8((value >> 8) & 0xff)
+    }
+    func store32(_ at: Int, _ value: Int) {
+      for shift in stride(from: 0, to: 32, by: 8) {
+        block[at + shift / 8] = UInt8((value >> shift) & 0xff)
+      }
+    }
+    switch format {
+    case .sixteen:
+      block[0] = 0x4e  // "NCMH"
+      block[1] = 0x43
+      block[2] = 0x4d
+      block[3] = 0x48
+      store16(4, 12)
+      store16(6, Int(sequence))
+      store16(8, block.count)
+      store16(10, table)
+    case .thirtyTwo:
+      block[0] = 0x6e  // "ncmh"
+      block[1] = 0x63
+      block[2] = 0x6d
+      block[3] = 0x68
+      store16(4, 16)
+      store16(6, Int(sequence))
+      store32(8, block.count)
+      store32(12, table)
+    }
     return block
   }
 }
 
 /// Where the frames of a received block are. The function is not trusted:
 /// nil for a block whose header, tables or pointers are not what the
-/// format allows, and nothing of such a block is delivered.
-public func networkBlockFrames(_ block: [UInt8], maximumFrameBytes: Int) -> [Range<Int>]? {
-  guard block.count >= 12, block[0] == 0x4e, block[1] == 0x43, block[2] == 0x4d, block[3] == 0x48,
-    word(block, 4) == 12
-  else { return nil }
+/// format allows, and nothing of such a block is delivered. Both NTB-16
+/// and NTB-32 are recognised from their signatures.
+public func networkBlockFrames(
+  _ block: [UInt8], maximumFrameBytes: Int, expectedFormat: NetworkBlockFormat? = nil
+) -> [Range<Int>]? {
+  guard block.count >= 12 else { return nil }
+  let format: NetworkBlockFormat
+  if block[0] == 0x4e, block[1] == 0x43, block[2] == 0x4d, block[3] == 0x48 {
+    guard word(block, 4) == 12 else { return nil }
+    format = .sixteen
+  } else if block[0] == 0x6e, block[1] == 0x63, block[2] == 0x6d, block[3] == 0x68 {
+    guard block.count >= 16, word(block, 4) == 16 else { return nil }
+    format = .thirtyTwo
+  } else {
+    return nil
+  }
+  if let expectedFormat, format != expectedFormat { return nil }
   // A zero block length means the transfer's own length.
-  let declared = word(block, 8)
+  let declared = format == .sixteen ? word(block, 8) : longAt(block, 8)
   let length = declared == 0 ? block.count : declared
-  guard length >= 12, length <= block.count else { return nil }
+  guard length >= format.headerBytes, length <= block.count else { return nil }
   var frames: [Range<Int>] = []
-  var table = word(block, 10)
+  var table = format == .sixteen ? word(block, 10) : longAt(block, 12)
   // Each table holds at least one entry and its terminator, so a block has
   // room for only so many: a chain that loops runs out of them.
-  var tablesLeft = length / 16
+  let minimumTable = format == .sixteen ? 16 : 32
+  var tablesLeft = length / minimumTable
   while table != 0 {
-    guard tablesLeft > 0, table >= 12, table % 4 == 0, table + 16 <= length,
-      block[table] == 0x4e, block[table + 1] == 0x43, block[table + 2] == 0x4d,
-      block[table + 3] == 0x30
+    guard tablesLeft > 0, table >= format.headerBytes, table % 4 == 0,
+      table + minimumTable <= length
     else { return nil }
     tablesLeft -= 1
+    let tableSignature: [UInt8] = format == .sixteen ? [0x4e, 0x43, 0x4d, 0x30] : [0x6e, 0x63, 0x6d, 0x30]
+    guard Array(block[table..<table + 4]) == tableSignature else { return nil }
     let size = word(block, table + 4)
-    guard size >= 16, size % 4 == 0, table + size <= length else { return nil }
-    var entry = table + 8
+    guard size >= minimumTable, size % 4 == 0, table + size <= length else { return nil }
+    var entry = table + format.tableHeaderBytes
     var terminated = false
-    while entry + 4 <= table + size {
-      let offset = word(block, entry)
-      let bytes = word(block, entry + 2)
-      entry += 4
+    while entry + format.entryBytes <= table + size {
+      let offset = format == .sixteen ? word(block, entry) : longAt(block, entry)
+      let bytes = format == .sixteen ? word(block, entry + 2) : longAt(block, entry + 4)
+      entry += format.entryBytes
       if offset == 0 || bytes == 0 {
+        guard offset == 0, bytes == 0 else { return nil }
         terminated = true
         break
       }
-      guard offset >= 12, bytes >= 14, bytes <= maximumFrameBytes, offset + bytes <= length
+      guard offset >= format.headerBytes, bytes >= 14, bytes <= maximumFrameBytes,
+        offset <= length, bytes <= length - offset
       else { return nil }
       frames.append(offset..<offset + bytes)
     }
     guard terminated else { return nil }
-    table = word(block, table + 6)
+    table = format == .sixteen ? word(block, table + 6) : longAt(block, table + 8)
   }
   return frames
 }

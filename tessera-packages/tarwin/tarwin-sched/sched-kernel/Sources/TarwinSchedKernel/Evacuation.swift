@@ -143,9 +143,9 @@ extension KernelScheduler {
       timerBudget -= 1
       notify(resident, from: here)
     }
-    var left = 0
-    unsafe timers(cpu).pointee.forEachActiveCookie { _ in left += 1 }
-    result.remainingTimers = left
+    // The queue already accounts its occupied slots exactly; counting them
+    // by audit would make a bounded pass cost every timer left behind.
+    result.remainingTimers = unsafe timers(cpu).pointee.count
 
     settle(here)
     leave(mask)

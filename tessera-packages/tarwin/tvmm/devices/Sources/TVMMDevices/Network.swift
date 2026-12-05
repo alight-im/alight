@@ -4,6 +4,7 @@ public enum VirtioNetworkFeature {
   public static let guestChecksum: UInt64 = 1 << 1
   public static let mtu: UInt64 = 1 << 3
   public static let mac: UInt64 = 1 << 5
+  public static let mergeableReceiveBuffers: UInt64 = 1 << 15
   public static let status: UInt64 = 1 << 16
   public static let controlQueue: UInt64 = 1 << 17
   public static let controlReceive: UInt64 = 1 << 18
@@ -23,7 +24,6 @@ public enum VirtioNetworkError: Error, Equatable, Sendable {
   case transmitChecksumOffsetInvalid
   case receiveContainsReadableBuffer
   case receiveBufferTooSmall
-  case receiveBufferNotSingleDescriptor
   case controlContainsWritableData
   case controlMissingAck
   case controlMalformed
@@ -53,10 +53,11 @@ public struct VirtioNetworkRxPacket: Equatable, Sendable {
 
 /// virtio-net device ID 1. This reference configuration implements modern
 /// 12-byte headers, transmit checksum completion, receive checksum validation
-/// signalling, multi-queue automatic steering, status/announce, MAC/RX/VLAN
-/// filtering and speed/duplex reporting. It deliberately does not offer GSO,
-/// mergeable receive buffers, RSS or notification coalescing; frames needing
-/// segmentation are segmented by the host link before entering this model.
+/// signalling, mergeable receive buffers, multi-queue automatic steering,
+/// status/announce, MAC/RX/VLAN filtering and speed/duplex reporting. It
+/// deliberately does not offer GSO, RSS or notification coalescing; frames
+/// needing segmentation are segmented by the host link before entering this
+/// model.
 public struct VirtioNetworkDevice: Equatable, Sendable {
   public static let deviceID: UInt16 = 1
 
@@ -83,6 +84,11 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   public private(set) var multicastFilter: [[UInt8]] = []
   public private(set) var vlanFilter: Set<UInt16> = []
   private var pendingReceive: [[VirtioNetworkRxPacket]]
+  /// Receive buffers already taken from the driver for the packet at the
+  /// head of `pendingReceive`, held unpublished until enough buffers exist
+  /// to complete the whole packet together. Each chain is one virtio receive
+  /// buffer; the descriptor elements inside it are that buffer's scatterlist.
+  private var pendingReceiveBuffers: [[VirtioDescriptorChain]]
 
   public init(
     mac: [UInt8], maximumQueuePairs: Int = 1, mtu: UInt16 = 1500,
@@ -93,7 +99,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     precondition(maximumQueuePairs >= 1 && maximumQueuePairs <= 0x8000)
     var features = commonFeatures | VirtioNetworkFeature.checksum
       | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.mtu
-      | VirtioNetworkFeature.mac | VirtioNetworkFeature.status
+      | VirtioNetworkFeature.mac | VirtioNetworkFeature.mergeableReceiveBuffers
+      | VirtioNetworkFeature.status
       | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
       | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
       | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.controlMACAddress
@@ -112,6 +119,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     self.speed = speed
     self.duplex = duplex
     pendingReceive = [[VirtioNetworkRxPacket]](repeating: [], count: maximumQueuePairs)
+    pendingReceiveBuffers = [[VirtioDescriptorChain]](repeating: [], count: maximumQueuePairs)
   }
 
   public mutating func reset() {
@@ -125,6 +133,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     unicastFilter = []; multicastFilter = []; vlanFilter = []
     announceRequested = false
     for i in pendingReceive.indices { pendingReceive[i] = [] }
+    for i in pendingReceiveBuffers.indices { pendingReceiveBuffers[i] = [] }
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {
@@ -287,9 +296,13 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     pendingReceive[queuePair].append(packet)
   }
 
-  /// Fill one receive buffer. Because mergeable receive buffers are not
-  /// offered, virtio requires the device to use exactly one descriptor and to
-  /// write num_buffers=1.
+  /// Fill receive buffers with the packet at the head of the host link.
+  /// One available chain is one virtio receive buffer, however many
+  /// descriptor elements that buffer is scattered over. Without
+  /// MERGE_RXBUF the packet must fit that one buffer. With MERGE_RXBUF the
+  /// device may hold consumed buffers privately until enough exist, but it
+  /// publishes every buffer of one packet together: the driver never sees a
+  /// partial packet as completed receive work.
   @discardableResult
   public mutating func processReceive(
     queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory
@@ -297,30 +310,90 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     guard queuePair >= 0 && queuePair < activeQueuePairs else {
       throw VirtioNetworkError.invalidQueuePair
     }
-    guard !pendingReceive[queuePair].isEmpty else { return nil }
-    guard let chain = try receiveQueues[queuePair].pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
-    guard chain.readableBytes == 0 else {
-      throw VirtioNetworkError.receiveContainsReadableBuffer
-    }
-    guard chain.segments.count == 1 else {
-      throw VirtioNetworkError.receiveBufferNotSingleDescriptor
-    }
-    let packet = pendingReceive[queuePair].removeFirst()
+    guard let packet = pendingReceive[queuePair].first else { return nil }
     let needed = 12 + packet.frame.count
-    guard UInt64(needed) <= chain.writableBytes else {
-      throw VirtioNetworkError.receiveBufferTooSmall
+    let mergeable = state.acceptedFeatures & VirtioNetworkFeature.mergeableReceiveBuffers != 0
+
+    func validatedBuffer(_ chain: VirtioDescriptorChain) throws {
+      guard chain.readableBytes == 0 else {
+        throw VirtioNetworkError.receiveContainsReadableBuffer
+      }
+      // With mergeable buffers the driver architectural minimum is one
+      // virtio_net_hdr per buffer, even though only the first carries it.
+      if mergeable, chain.writableBytes < 12 {
+        throw VirtioNetworkError.receiveBufferTooSmall
+      }
     }
+
+    if !mergeable {
+      guard let chain = try receiveQueues[queuePair].pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return nil }
+      try validatedBuffer(chain)
+      guard UInt64(needed) <= chain.writableBytes else {
+        throw VirtioNetworkError.receiveBufferTooSmall
+      }
+      var header = [UInt8](repeating: 0, count: 12)
+      if packet.checksumValid,
+        state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
+      { header[0] = 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
+      header[10] = 1
+      try writeWritableBytes(header + packet.frame, at: 0, into: chain, memory: memory)
+      _ = pendingReceive[queuePair].removeFirst()
+      return try receiveQueues[queuePair].complete(
+        chain, bytesWritten: UInt64(needed), layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+    }
+
+    var buffers = pendingReceiveBuffers[queuePair]
+    var capacity = buffers.reduce(UInt64(0)) { $0 + $1.writableBytes }
+    while capacity < UInt64(needed) {
+      guard let chain = try receiveQueues[queuePair].pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else {
+        pendingReceiveBuffers[queuePair] = buffers
+        return nil
+      }
+      try validatedBuffer(chain)
+      buffers.append(chain)
+      capacity += chain.writableBytes
+    }
+    guard let first = buffers.first else { throw VirtioNetworkError.receiveBufferTooSmall }
+
     var header = [UInt8](repeating: 0, count: 12)
     if packet.checksumValid,
       state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
     { header[0] = 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
-    header[10] = 1
-    try writeWritableBytes(header + packet.frame, at: 0, into: chain, memory: memory)
-    return try receiveQueues[queuePair].complete(
-      chain, bytesWritten: UInt64(needed), layout: layout, memory: memory,
-      features: state.acceptedFeatures)
+    header[10] = UInt8(buffers.count & 0xff)
+    header[11] = UInt8((buffers.count >> 8) & 0xff)
+
+    var completions: [(chain: VirtioDescriptorChain, bytesWritten: UInt64)] = []
+    completions.reserveCapacity(buffers.count)
+    let firstPayloadCount = Int(min(UInt64(packet.frame.count), first.writableBytes - 12))
+    try writeWritableBytes(
+      header + Array(packet.frame.prefix(firstPayloadCount)), at: 0, into: first,
+      memory: memory)
+    completions.append((chain: first, bytesWritten: UInt64(12 + firstPayloadCount)))
+
+    var frameOffset = firstPayloadCount
+    for chain in buffers.dropFirst() {
+      let count = Int(
+        min(UInt64(packet.frame.count - frameOffset), chain.writableBytes))
+      try writeWritableBytes(
+        Array(packet.frame[frameOffset..<(frameOffset + count)]), at: 0,
+        into: chain, memory: memory)
+      completions.append((chain: chain, bytesWritten: UInt64(count)))
+      frameOffset += count
+    }
+    guard frameOffset == packet.frame.count else {
+      throw VirtioNetworkError.receiveBufferTooSmall
+    }
+
+    let interrupt = try receiveQueues[queuePair].completeAll(
+      completions, layout: layout, memory: memory, features: state.acceptedFeatures)
+    _ = pendingReceive[queuePair].removeFirst()
+    pendingReceiveBuffers[queuePair] = []
+    return interrupt
   }
 
   private func controlBoolean(_ data: [UInt8]) -> Bool? {

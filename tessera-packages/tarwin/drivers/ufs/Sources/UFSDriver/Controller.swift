@@ -1,14 +1,15 @@
 import TarwinBlockWire
 import TarwinIPC
 
-func unitLimits(_ descriptor: [UInt8], _ lun: UInt8, mode: UInt8 = 0, discard: Bool = false) throws
-  -> BlockLimits
-{
+func unitLimits(
+  _ descriptor: [UInt8], _ lun: UInt8, mode: UInt8 = 0, discard: Bool = false,
+  zero: Bool = false
+) throws -> BlockLimits {
   guard descriptor.count >= 19, Int(descriptor[0]) == descriptor.count, descriptor[1] == 2,
     descriptor[2] == lun, descriptor[3] == 1, (9...12).contains(descriptor[10]), descriptor[5] <= 2,
     let limits = BlockLimits(
       capacity: descriptor.be(11, 8), blockBytes: 1 << descriptor[10], maxVectors: 32,
-      flush: true, fua: mode & 0x10 != 0, discard: discard, zero: false,
+      flush: true, fua: mode & 0x10 != 0, discard: discard, zero: zero,
       readOnly: descriptor[5] != 0 || mode & 0x80 != 0)
   else { throw UFSError.configuration }
   return limits
@@ -28,15 +29,73 @@ func unmapPayload(lba: UInt64, blocks: UInt32) -> (cdb: [UInt8], list: [UInt8]) 
   return (cdb, list)
 }
 
-/// Discard is advertised only when READ CAPACITY(16) reports LBPME and the
-/// Block Limits VPD page reports nonzero UNMAP maxima. A successful INQUIRY
-/// returning another page is device evidence that cannot be trusted.
-func provisioningLimit(_ data: [UInt8]) throws -> UInt32 {
-  guard data.count == 64, data[1] == 0xb0, data.be(2, 2) >= 20 else { throw UFSError.malformed }
-  let lbaCount = data.be(16, 4)
-  let descriptors = data.be(20, 4)
-  guard lbaCount != 0, descriptors != 0 else { return 0 }
-  return UInt32(lbaCount)
+/// WRITE SAME(16) with NDOB set: the device writes zeros and no data-out
+/// buffer crosses the transport at all.
+func writeSameZeroCommand(lba: UInt64, blocks: UInt32) -> [UInt8] {
+  var cdb = [UInt8](repeating: 0, count: 16)
+  cdb[0] = 0x93
+  cdb[1] = 1  // NDOB: no data-out buffer; the written logical block is zeros.
+  cdb.field(2, lba, 8, big: true)
+  cdb.field(10, UInt64(blocks), 4, big: true)
+  return cdb
+}
+
+struct ProvisioningLimits: Equatable {
+  var unmapBlocks: UInt32 = 0
+  var writeSameBlocks: UInt32 = 0
+}
+
+/// The Block Limits VPD page bounds one UNMAP descriptor's LBA count and
+/// one WRITE SAME command. Offsets include the four-byte VPD header: UNMAP
+/// maxima are at bytes 20 and 24, and the eight-byte WRITE SAME maximum at
+/// byte 36. A successful INQUIRY returning another page is device evidence
+/// that cannot be trusted.
+func provisioningLimits(_ data: [UInt8]) throws -> ProvisioningLimits {
+  guard data.count >= 4, data[1] == 0xb0 else { throw UFSError.malformed }
+  let length = data.be(2, 2)
+  guard length + 4 <= UInt64(data.count) else { throw UFSError.malformed }
+  var limits = ProvisioningLimits()
+  if length >= 24 {
+    let lbaCount = data.be(20, 4)
+    let descriptors = data.be(24, 4)
+    if lbaCount != 0, descriptors != 0 { limits.unmapBlocks = UInt32(lbaCount) }
+  }
+  if length >= 40 {
+    limits.writeSameBlocks = UInt32(min(data.be(36, 8), UInt64(UInt32.max)))
+  }
+  return limits
+}
+
+/// Whether the Logical Block Provisioning VPD page says WRITE SAME(16)
+/// with UNMAP is implemented. That is exact evidence that WRITE SAME(16)
+/// exists; the zeroing command here does not set its UNMAP bit.
+func provisioningWriteSame16(_ data: [UInt8]) throws -> Bool {
+  guard data.count >= 4, data[1] == 0xb2, data.be(2, 2) >= 4,
+    data.be(2, 2) + 4 <= UInt64(data.count)
+  else {
+    throw UFSError.malformed
+  }
+  return data[5] & 0x40 != 0
+}
+
+/// REPORT SUPPORTED OPERATION CODES, one-command form, for WRITE SAME(16).
+func reportWriteSame16Command() -> [UInt8] {
+  var cdb = [UInt8](repeating: 0, count: 16)
+  cdb[0] = 0xa3  // MAINTENANCE IN
+  cdb[1] = 0x0c  // REPORT SUPPORTED OPERATION CODES
+  cdb[2] = 1  // one command, opcode only
+  cdb[3] = 0x93
+  cdb.field(6, 20, 4, big: true)
+  return cdb
+}
+
+/// Whether a one-command report is exact evidence of WRITE SAME(16). The
+/// sixteen-byte CDB usage mask follows the four-byte header when supported.
+func writeSame16Reported(_ data: [UInt8]) throws -> Bool {
+  guard data.count >= 4 else { throw UFSError.malformed }
+  guard data[1] & 3 == 3 else { return false }
+  guard data.be(2, 2) == 16, data[4] == 0x93 else { throw UFSError.malformed }
+  return true
 }
 
 private func query(_ t: Transfer, op: UInt8, id: UInt8, index: UInt8 = 0) throws -> [UInt8] {
@@ -93,8 +152,22 @@ func diskCommand(_ r: BlockRequest) throws -> [UInt8] {
   return cdb
 }
 
+func scsiSuccess(_ r: [UInt8]) -> Bool {
+  r[6] == 0 && r[7] == 0 && r[1] & 0x40 == 0
+}
+
 func exactSCSISuccess(_ r: [UInt8]) -> Bool {
-  r[6] == 0 && r[7] == 0 && r[1] & 0x60 == 0 && r.be(12, 4) == 0
+  scsiSuccess(r) && r.be(12, 4) == 0
+}
+
+/// Bytes actually returned by a successful variable-length data-in command.
+/// Underflow is normal for INQUIRY pages and one-command operation reports;
+/// bytes outside the transferred prefix are transport padding and must not be
+/// interpreted as device data.
+func transferredSCSIData(_ r: [UInt8], _ data: [UInt8]) throws -> [UInt8] {
+  let residual = r.be(12, 4)
+  guard residual <= UInt64(data.count) else { throw UFSError.malformed }
+  return Array(data.prefix(data.count - Int(residual)))
 }
 private func senseKey(_ r: [UInt8]) -> UInt8? {
   guard r[7] == 2, r.be(32, 2) >= 3, r.be(10, 2) >= r.be(32, 2) + 2 else { return nil }
@@ -117,16 +190,21 @@ public final class UFSController {
   /// Blocks per single-range UNMAP command, from the Block Limits VPD page.
   /// Zero when provisioning is not advertised. Split larger requests above.
   public let maxDiscardBlocks: UInt32
+  /// Blocks per WRITE SAME(16) zero command, from the Block Limits VPD page.
+  /// Zero when WRITE SAME is not advertised. Split larger requests above.
+  public let maxZeroBlocks: UInt32
   private let transfer: Transfer
   private var token: UInt64?
   private init(
-    _ transfer: Transfer, _ limits: BlockLimits, _ epoch: UInt64, _ lun: UInt8, discard: UInt32
+    _ transfer: Transfer, _ limits: BlockLimits, _ epoch: UInt64, _ lun: UInt8, discard: UInt32,
+    zero: UInt32
   ) {
     self.transfer = transfer
     self.limits = limits
     self.epoch = epoch
     self.lun = lun
     maxDiscardBlocks = discard
+    maxZeroBlocks = zero
   }
   public static func start(
     _ io: any UFSAccess, pages: UFSPages, lun: UInt8, epoch: UInt64, timeoutNs: UInt64
@@ -209,24 +287,68 @@ public final class UFSController {
       throw UFSError.command
     }
     var maxDiscard: UInt32 = 0
-    if capacity.data[14] & 0x80 != 0 {
-      // LBPME: logical block provisioning management is enabled. INQUIRY
-      // EVPD Block Limits bounds one descriptor's LBA count.
-      cdb = [UInt8](repeating: 0, count: 16)
-      cdb[0] = 0x12
-      cdb[1] = 1
-      cdb[2] = 0xb0
-      cdb.field(3, 64, 2, big: true)
-      let vpd = try t.readControl(lun: lun, cdb: cdb, bytes: 64)
-      if exactSCSISuccess(vpd.response) {
-        maxDiscard = try provisioningLimit(vpd.data)
-      } else if senseKey(vpd.response) != 5 {
-        throw UFSError.command
+    var maxZero: UInt32 = 0
+    // INQUIRY EVPD Block Limits bounds UNMAP and WRITE SAME. WRITE SAME is
+    // ordinary block zeroing rather than provisioning, so the page is read
+    // whether or not READ CAPACITY(16) reports LBPME. A target that rejects
+    // the page with illegal request advertises neither bound.
+    cdb = [UInt8](repeating: 0, count: 16)
+    cdb[0] = 0x12
+    cdb[1] = 1
+    cdb[2] = 0xb0
+    cdb.field(3, 64, 2, big: true)
+    let vpd = try t.readControl(lun: lun, cdb: cdb, bytes: 64)
+    if scsiSuccess(vpd.response) {
+      let provisioning = try provisioningLimits(transferredSCSIData(vpd.response, vpd.data))
+      if capacity.data[14] & 0x80 != 0 { maxDiscard = provisioning.unmapBlocks }
+      maxZero = provisioning.writeSameBlocks
+      if maxZero == 0 {
+        // A zero maximum is not a refusal: it is the absence of a reported
+        // bound. Use explicit command evidence before advertising it. The
+        // provisioning page can say WRITE SAME(16) exists; when it cannot,
+        // REPORT SUPPORTED OPERATION CODES answers for the opcode itself.
+        var evidenced = false
+        if capacity.data[14] & 0x80 != 0 {
+          cdb = [UInt8](repeating: 0, count: 16)
+          cdb[0] = 0x12
+          cdb[1] = 1
+          cdb[2] = 0xb2
+          cdb.field(3, 8, 2, big: true)
+          let logicalBlockProvisioning = try t.readControl(lun: lun, cdb: cdb, bytes: 8)
+          if scsiSuccess(logicalBlockProvisioning.response) {
+            evidenced = try provisioningWriteSame16(
+              transferredSCSIData(
+                logicalBlockProvisioning.response, logicalBlockProvisioning.data))
+          } else if senseKey(logicalBlockProvisioning.response) != 5 {
+            throw UFSError.command
+          }
+        }
+        if !evidenced {
+          let report = try t.readControl(
+            lun: lun, cdb: reportWriteSame16Command(), bytes: 20)
+          if scsiSuccess(report.response) {
+            // Unsupported commands commonly return only the four-byte header,
+            // leaving a residual. A positive answer must include the whole
+            // sixteen-byte CDB usage mask; otherwise the reply is malformed.
+            evidenced = try writeSame16Reported(
+              transferredSCSIData(report.response, report.data))
+          } else if senseKey(report.response) != 5 {
+            throw UFSError.command
+          }
+        }
+        // Devices have existed whose WRITE SAME(16) implementation cannot
+        // cross 0xffff blocks even when the SCSI length field is wider. When
+        // no explicit bound is reported, use that interoperable cap.
+        if evidenced { maxZero = 0xffff }
       }
+    } else if senseKey(vpd.response) != 5 {
+      throw UFSError.command
     }
     return UFSController(
-      t, try unitLimits(unit, lun, mode: flags, discard: maxDiscard != 0), epoch, lun,
-      discard: maxDiscard)
+      t,
+      try unitLimits(
+        unit, lun, mode: flags, discard: maxDiscard != 0, zero: maxZero != 0),
+      epoch, lun, discard: maxDiscard, zero: maxZero)
   }
   public func submit(
     _ record: borrowing RingRecord, allows: (UInt64, UInt64, Bool) -> Bool,
@@ -243,6 +365,18 @@ public final class UFSController {
       }
       let unmap = unmapPayload(lba: r.lba, blocks: UInt32(r.blocks))
       try transfer.submitControl(lun: lun, cdb: unmap.cdb, dataOut: unmap.list)
+      token = r.id
+      return
+    }
+    if r.op == .zero {
+      // NDOB carries no data at all: the device itself writes zero blocks.
+      guard r.blocks <= UInt64(maxZeroBlocks), r.blocks <= UInt32.max else {
+        throw UFSError.configuration
+      }
+      try transfer.submit(
+        scsiRequest(
+          lun: lun, cdb: writeSameZeroCommand(lba: r.lba, blocks: UInt32(r.blocks))),
+        expect: 0x21)
       token = r.id
       return
     }

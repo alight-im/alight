@@ -453,6 +453,26 @@ public struct BootstrapCPU: ~Copyable {
     }
   }
 
+  /// Copy occupied thread ids in resident order, bounded exactly by the
+  /// caller's storage. `incomplete` means residents remain uncopied. Unlike
+  /// `forEachOccupiedSlot`, which is an audit of the whole queue, this scan
+  /// stops at the output bound: a hotplug or migration pass over fixed
+  /// storage never pays for residents it has not yet reached.
+  // Invariant: as `forEachOccupiedSlot`; writes only below `output.count`.
+  @_semantics("tarwin.context.any")
+  public func copyOccupiedSlotIDs(
+    into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> (copied: Int, incomplete: Bool) {
+    let limit = min(output.count, residentCount)
+    for position in 0..<limit {
+      let i = unsafe position < 64
+        ? Int(inlinePermutation[position])
+        : Int(slots.extended.unsafelyUnwrapped[position - 64].permutation)
+      unsafe output[position] = slots.residentID(i)
+    }
+    return (limit, limit != residentCount)
+  }
+
   /// Instantaneous runnable load used only as a model-relative balancing
   /// tiebreak. Sleeping, suspended, receiving and donated-server slots are
   /// not independently runnable and therefore contribute nothing.

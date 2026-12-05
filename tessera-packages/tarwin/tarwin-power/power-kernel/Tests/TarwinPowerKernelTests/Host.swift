@@ -13,6 +13,7 @@ import TarwinPowerPolicy
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinThermal
 import TarwinTime
 import XCTest
 
@@ -30,6 +31,7 @@ final class Host: @unchecked Sendable {
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let power: UnsafeMutablePointer<KernelPowerSpace>
   let thermal: UnsafeMutablePointer<KernelThermalSpace>
+  let thermalPropagation: UnsafeMutablePointer<ThermalPropagationTable>
   let powerPolicy: UnsafeMutablePointer<KernelPowerPolicySpace>
   let wakeSources: UnsafeMutablePointer<KernelWakeSourceSpace>
   let energy: UnsafeMutablePointer<KernelEnergySpace>
@@ -70,6 +72,10 @@ final class Host: @unchecked Sendable {
   var systemServices: Set<UInt64> = []
   var admitWakeSources = true
   var refuseFrequencyActuator = false
+  /// Positive frequency-enforcement evidence the host's synchronous actuator
+  /// normally has; a test clears it to model hardware that accepted a write
+  /// without evidence that the ceiling is in force.
+  var frequencyEnforcementEvidence = true
   var refuseShutdownDevice = -1
   var refusePlatformShutdown = false
   var unresumableDevice = -1
@@ -92,6 +98,12 @@ final class Host: @unchecked Sendable {
   private(set) var powerEvents: [PowerStateEvent] = []
   private(set) var sleepFollowUps: [SleepFollowUp] = []
   private(set) var programmedMaximums: [Int: UInt64] = [:]
+  enum ThermalStep: Equatable {
+    case program(UInt32)
+    case enforce(UInt32)
+  }
+  private(set) var thermalSteps: [ThermalStep] = []
+  private(set) var thermalEnforcements: [UInt32: ThermalPressureDecision] = [:]
   var firmwareTemperatures: [UInt64: Int] = [:]
   var firmwareTemperature: Int?
   private(set) var firmwareSensorReads: [(zone: UInt64, owner: UInt64)] = []
@@ -160,6 +172,7 @@ final class Host: @unchecked Sendable {
     tasks = .allocate(capacity: 1)
     power = .allocate(capacity: 1)
     thermal = .allocate(capacity: 1)
+    thermalPropagation = .allocate(capacity: 1)
     powerPolicy = .allocate(capacity: 1)
     wakeSources = .allocate(capacity: 1)
     energy = .allocate(capacity: 1)
@@ -271,7 +284,20 @@ final class Host: @unchecked Sendable {
         zones: ThermalZones(slots: zoneSlots, ownerBuckets: owners)!,
         polls: ThermalPoll(
           slots: pollSlots, zoneBuckets: pollZoneBuckets, ownerBuckets: pollOwnerBuckets)!))
-    thermal.initialize(to: KernelThermalSpace(state: zones, form: form))
+    let propagationSlots = slab(ThermalPropagationSlot.self, clusterCount)
+    propagationSlots.initialize(repeating: ThermalPropagationSlot())
+    guard var propagation = ThermalPropagationTable(slots: propagationSlots) else {
+      preconditionFailure("fresh propagation slots were rejected")
+    }
+    for cluster in 0..<clusterCount {
+      precondition(
+        propagation.register(cluster: UInt32(cluster), limits: Host.frequencyLimits),
+        "a compact test cluster was rejected")
+    }
+    storage.append(UnsafeMutableRawPointer(thermalPropagation))
+    thermalPropagation.initialize(to: propagation)
+    thermal.initialize(
+      to: KernelThermalSpace(state: zones, form: form, propagation: thermalPropagation))
 
     let allowanceSlots = slab(PollingAllowanceSlot.self, cpus)
     allowanceSlots.initialize(repeating: PollingAllowanceSlot())
@@ -669,12 +695,32 @@ final class Host: @unchecked Sendable {
       }
       return applied ? .applied : .actuatorRefused
     }
-    func powerApplyThermalState(_ evaluation: ThermalZoneEvaluation) {
-      for index in 0..<host.frequencyClusters.count {
-        _ = host.frequencyClusters[index].refresh(evaluation: evaluation) { hz in
-          guard !host.read({ $0.refuseFrequencyActuator }) else { return false }
-          host.record { $0.programmedMaximums[index] = hz }
-          return true
+    func powerThermalProgramFrequency(
+      cluster: UInt32, evaluation: ThermalZoneEvaluation,
+      apply: (inout ClusterGovernor, (UInt64) -> Bool) -> ThermalFrequencyApplication
+    ) -> ThermalFrequencyApplication? {
+      guard Int(cluster) < host.frequencyClusters.count else { return nil }
+      let index = Int(cluster)
+      return apply(&host.frequencyClusters[index]) { hz in
+        host.record {
+          if $0.recording {
+            $0.thermalSteps.append(.program(cluster))
+            $0.programmedMaximums[index] = hz
+          }
+        }
+        return !host.read { $0.refuseFrequencyActuator }
+      }
+    }
+    func powerThermalFrequencyKept(
+      cluster: UInt32, application: ThermalFrequencyApplication
+    ) -> Bool {
+      application.actuatorAccepted && host.read { $0.frequencyEnforcementEvidence }
+    }
+    func powerThermalEnforce(cluster: UInt32, decision: ThermalPressureDecision) {
+      host.record {
+        if $0.recording {
+          $0.thermalSteps.append(.enforce(cluster))
+          $0.thermalEnforcements[cluster] = decision
         }
       }
     }

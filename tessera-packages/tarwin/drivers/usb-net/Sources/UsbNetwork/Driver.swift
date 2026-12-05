@@ -169,7 +169,7 @@ public final class UsbNetworkDriver {
   private var outboxHead = 0
 
   private enum Purpose {
-    case languages, address, parameters, inputSize, datagramSize, multicastFilters, packetFilter
+    case languages, address, parameters, format, inputSize, datagramSize, multicastFilters, packetFilter
   }
   private struct Control {
     let setup: UsbSetup
@@ -184,6 +184,7 @@ public final class UsbNetworkDriver {
   // MARK: Function state
 
   private var parameters: NetworkBlockParameters?
+  private var blockFormat: NetworkBlockFormat = .sixteen
   private var address: [UInt8] = []
   private var maximumFrame = 0
   private var receiveBytes = 0
@@ -477,19 +478,36 @@ public final class UsbNetworkDriver {
       guard ok, let parameters = NetworkBlockParameters(data) else {
         return broken("the function's block parameters are unusable")
       }
+      let preferred = parameters.preferredFormat
       self.parameters = parameters
+      blockFormat = preferred
       receiveBytes = Int(min(parameters.inMaxBytes, UInt32(configuration.blockBytes)))
-      if UInt32(receiveBytes) != parameters.inMaxBytes {
-        let size = UInt32(receiveBytes)
+      if parameters.supports32BitBlocks {
+        // A function with a wider format leaves no doubt which one is in
+        // use: select the preferred one explicitly before either direction
+        // can carry a block. NTB-32 is never the function's initial format.
         enqueue(
           Control(
             setup: UsbSetup(
-              requestType: 0x21, request: 0x86, value: 0, index: UInt16(function.controlInterface)),
-            output: [UInt8(size & 0xff), UInt8(size >> 8 & 0xff), UInt8(size >> 16 & 0xff), UInt8(size >> 24)],
-            inputLength: 0, purpose: .inputSize))
+              requestType: 0x21, request: 0x84, value: preferred.selection,
+              index: UInt16(function.controlInterface)),
+            output: [], inputLength: 0, purpose: .format))
       } else {
-        datagramSize(&result)
+        blockInputSize(&result)
       }
+    case .format:
+      guard let parameters else { return broken("the block format answered out of order") }
+      guard ok || refused else { return broken("setting the block format failed") }
+      if refused {
+        // A function may implement NTB-32 on the wire while not taking the
+        // selection request. NTB-16 remains a correct format when it has it;
+        // without it the parameters were unusable after all.
+        guard parameters.supports16BitBlocks else {
+          return broken("the function refused its only block format")
+        }
+        blockFormat = .sixteen
+      }
+      blockInputSize(&result)
     case .inputSize:
       // Without it the function may send blocks larger than a lane.
       guard ok else { return broken("the function refused the block size") }
@@ -537,11 +555,29 @@ public final class UsbNetworkDriver {
     }
   }
 
+  /// Tells the function the largest block it may send when a lane is
+  /// smaller than its own maximum, then continues bring-up.
+  private func blockInputSize(_ result: inout UsbNetworkService) {
+    guard let parameters else { return }
+    if UInt32(receiveBytes) != parameters.inMaxBytes {
+      let size = UInt32(receiveBytes)
+      enqueue(
+        Control(
+          setup: UsbSetup(
+            requestType: 0x21, request: 0x86, value: 0, index: UInt16(function.controlInterface)),
+          output: [UInt8(size & 0xff), UInt8(size >> 8 & 0xff), UInt8(size >> 16 & 0xff), UInt8(size >> 24)],
+          inputLength: 0, purpose: .inputSize))
+    } else {
+      datagramSize(&result)
+    }
+  }
+
   private func datagramSize(_ result: inout UsbNetworkService) {
     guard let parameters else { return }
     transmitBytes = configuration.blockBytes
     let probe = NetworkBlockWriter(
-      parameters: parameters, limit: transmitBytes, packetBytes: Int(function.bulkOut.maxPacketBytes))
+      parameters: parameters, limit: transmitBytes, packetBytes: Int(function.bulkOut.maxPacketBytes),
+      format: blockFormat)
     guard probe.fits(maximumFrame) else {
       return fail(.unsupported("the function's blocks cannot hold a whole frame"), &result)
     }
@@ -734,7 +770,7 @@ public final class UsbNetworkDriver {
       case .ethernetControl:
         if count >= 14, count <= maximumFrame { frames = [0..<count] } else { statistics.receiveErrors += 1 }
       case .networkControl:
-        if let found = networkBlockFrames(bytes, maximumFrameBytes: maximumFrame) {
+        if let found = networkBlockFrames(bytes, maximumFrameBytes: maximumFrame, expectedFormat: blockFormat) {
           frames = found
         } else {
           statistics.receiveErrors += 1
@@ -877,7 +913,7 @@ public final class UsbNetworkDriver {
         guard let parameters else { return }
         var writer = NetworkBlockWriter(
           parameters: parameters, limit: transmitBytes,
-          packetBytes: Int(function.bulkOut.maxPacketBytes))
+          packetBytes: Int(function.bulkOut.maxPacketBytes), format: blockFormat)
         var frames: [NetFrame] = []
         while waitingHead < waiting.count {
           guard writer.fits(Int(waiting[waitingHead].bytes)) else {
