@@ -24,6 +24,8 @@ struct FlatState {
   var draining = false
   var points: UnsafeMutableBufferPointer<FrequencyPoint>?
   var frequencyRequests = 0
+  var programWakes = 0
+  var publishWakes = 0
   /// Per-processor section 12.11 meters, plus one aggregate at index `cpus`.
   var targetMeterWords: UnsafeMutablePointer<UInt64>?
   var targetMeterHandles: UnsafeMutablePointer<SchedulerTargetMeter>?
@@ -43,6 +45,31 @@ enum FlatPlatform: KernelSchedulerPlatform {
   static func enableInterrupts() {}
   static func currentCPU() -> Int { state.cpu }
   static func setDeadline(_ monotonic: UInt64?) -> Bool { true }
+
+  private static func directWakeResult(
+    _ schedulerWake: SchedulerWakeProgramming
+  ) -> KernelSchedulerWakeResult {
+    switch schedulerWake {
+    case .none: return .programmed(nil)
+    case .atMonotonic(let deadline): return .programmed(deadline)
+    case .unavailable: return .unavailable
+    }
+  }
+
+  static func programWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    state.programWakes += 1
+    return directWakeResult(schedulerWake)
+  }
+
+  static func publishWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    state.publishWakes += 1
+    return directWakeResult(schedulerWake)
+  }
+
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {}
   static func sendReschedule(to cpu: Int) -> Bool {
     if !state.pending[cpu] { state.pendingOrder.append(cpu) }
@@ -159,6 +186,23 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     clocks?.deallocate()
     memory = nil
     clocks = nil
+  }
+
+  /// A split comparator interrupt performs the same scheduler thread work as
+  /// the normal path but publishes its coalesced wake; only the normal entry
+  /// programs through the direct platform hook.
+  func testSplitComparatorThreadWorkPublishesRatherThanPrograms() {
+    let scheduler = filled()
+    FlatPlatform.state.programWakes = 0
+    FlatPlatform.state.publishWakes = 0
+
+    scheduler.splitComparatorInterruptThreadWork()
+    XCTAssertEqual(FlatPlatform.state.publishWakes, 1)
+    XCTAssertEqual(FlatPlatform.state.programWakes, 0)
+
+    scheduler.interruptThreadWork()
+    XCTAssertEqual(FlatPlatform.state.publishWakes, 1)
+    XCTAssertEqual(FlatPlatform.state.programWakes, 1)
   }
 
   /// Wake a thread onto whichever processor placement gives it, let that

@@ -249,6 +249,55 @@ public enum SensorHubFixture {
     return d.bytes
   }
 
+  public static let inclinometerReport: UInt8 = 10
+  public static let motionReport: UInt8 = 11
+
+  /// A three-axis inclinometer and a motion detector. The inclinometer
+  /// (report 10) carries tilt about X, Y and Z in tenths of a degree, as
+  /// HID Sensor Usages writes it; the motion detector (report 11) carries
+  /// the one-bit motion state of usage 0x451. Neither has properties.
+  public static func motionOrientation() -> [UInt8] {
+    var d = HIDDescriptorWriter()
+    d.usagePage(0x20)
+    d.usage(0x01)
+    d.collection(0x01)
+
+    d.reportID(Int64(inclinometerReport))
+    d.usage(0x86)
+    d.collection(0x00)
+    d.usage(0x47f)
+    d.usage(0x480)
+    d.usage(0x481)
+    d.range(-1800, 1800)
+    d.size(16, count: 3)
+    d.unit(0x14, exponent: -1)
+    d.input()
+    d.end()
+
+    d.reportID(Int64(motionReport))
+    d.usage(0x77)
+    d.collection(0x00)
+    d.usage(0x451)
+    d.range(0, 1)
+    d.size(1)
+    d.unit(0)
+    d.input()
+    d.size(7)
+    d.input(0x01)
+    d.end()
+
+    d.end()
+    return d.bytes
+  }
+
+  /// An inclinometer input report, in tenths of a degree.
+  public static func tilt(_ x: Int, _ y: Int, _ z: Int) -> [UInt8] {
+    [inclinometerReport] + little(x, bytes: 2) + little(y, bytes: 2) + little(z, bytes: 2)
+  }
+
+  /// A motion-detector input report.
+  public static func motion(_ moving: Bool) -> [UInt8] { [motionReport, moving ? 1 : 0] }
+
   public static func little(_ value: Int, bytes count: Int) -> [UInt8] {
     (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
   }

@@ -61,16 +61,6 @@ private func signerName(_ signer: BootSetNativeImageSignerClass) -> String {
   }
 }
 
-private func bootSignerClass(named name: String) -> BootSignerClass? {
-  switch name {
-  case "release": return .tesseraRelease
-  case "device": return .device
-  case "developer": return .developer
-  case "user-platform": return .userPlatform
-  default: return nil
-  }
-}
-
 private func loaderSignerClass(named name: String) -> LoaderSignerClass? {
   switch name {
   case "release": return .tesseraRelease
@@ -86,6 +76,25 @@ private func enrolledRootParts(_ argument: String) -> (className: String, path: 
   let className = String(argument[..<equals])
   let path = String(argument[argument.index(after: equals)...])
   return className.isEmpty || path.isEmpty ? nil : (className, path)
+}
+
+private func bootSetAuthenticationInputFailure(
+  _ rejection: BootSetArchiveAuthenticationEvidenceRejection
+) -> TarwinImageVerifyFailure {
+  switch rejection {
+  case .unreadableFile(let path):
+    return commandFailure("cannot read \(path)")
+  case .missingRevocations:
+    return commandFailure("--signature needs --revocations")
+  case .invalidAuthenticationTime:
+    return commandFailure("--signature needs --at as a decimal trusted Unix time")
+  case .noEnrolledRoots:
+    return commandFailure("--signature needs at least one --enrolled-root")
+  case .malformedEnrolledRoot:
+    return commandFailure("--enrolled-root needs <class>=<der-file>")
+  case .unknownEnrolledRootClass(let className):
+    return commandFailure("unknown enrolled-root class \(className)")
+  }
 }
 
 /// Run the complete verifier command except for writing its report to the
@@ -189,31 +198,21 @@ public func runTarwinImageVerify(
     var authenticatedSigner: BootSignerClass?
     var nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput?
     if let signaturePath {
-      guard let revocationsPath else { throw commandFailure("--signature needs --revocations") }
-      guard let authenticationTimeText, let authenticationTime = Int64(authenticationTimeText)
-      else { throw commandFailure("--signature needs --at as a decimal trusted Unix time") }
-      guard !enrolledRootArguments.isEmpty else {
-        throw commandFailure("--signature needs at least one --enrolled-root")
-      }
-      var enrolledRoots: [BootSetEnrolledRoot] = []
-      for argument in enrolledRootArguments {
-        guard let parts = enrolledRootParts(argument) else {
-          throw commandFailure("--enrolled-root needs <class>=<der-file>")
-        }
-        guard let signerClass = bootSignerClass(named: parts.className) else {
-          throw commandFailure("unknown enrolled-root class \(parts.className)")
-        }
-        enrolledRoots.append(
-          BootSetEnrolledRoot(certificate: try readFile(parts.path), signerClass: signerClass))
+      let evidence: BootSetArchiveAuthenticationEvidence
+      do {
+        evidence = try loadBootSetArchiveAuthenticationEvidence(
+          signaturePath: signaturePath, revocationsPath: revocationsPath,
+          authenticationTimeText: authenticationTimeText,
+          enrolledRootArguments: enrolledRootArguments)
+      } catch let rejection {
+        throw bootSetAuthenticationInputFailure(rejection)
       }
       let archiveSigner: BootSignerClass
-      let revocationBytes = try readFile(revocationsPath)
-      let envelopeBytes = try readFile(signaturePath)
       do {
         archiveSigner = try verifyBootSetDetachedSignature(
-          archive: archive, envelope: envelopeBytes,
-          revocations: revocationBytes, at: authenticationTime,
-          enrolledRoots: enrolledRoots)
+          archive: archive, envelope: evidence.envelope,
+          revocations: evidence.revocations, at: evidence.at,
+          enrolledRoots: evidence.enrolledRoots)
       } catch let rejection {
         if archive.failed { throw commandFailure("cannot read \(positional[0])") }
         throw commandFailure("boot-set detached signature does not authenticate: \(rejection)")
@@ -223,8 +222,8 @@ public func runTarwinImageVerify(
       do {
         kernelSigner = try verifyBootKernelImageSignature(
           archive: archive, architecture: architecture,
-          revocations: revocationBytes, at: authenticationTime,
-          enrolledRoots: enrolledRoots)
+          revocations: evidence.revocations, at: evidence.at,
+          enrolledRoots: evidence.enrolledRoots)
       } catch let rejection {
         if archive.failed { throw commandFailure("cannot read \(positional[0])") }
         throw commandFailure("kernel image signature does not authenticate: \(rejection)")
@@ -236,7 +235,8 @@ public func runTarwinImageVerify(
             + signerName(archiveSigner))
       }
       nonKernelImageAuthentication = BootSetNonKernelImageAuthenticationInput(
-        revocations: revocationBytes, at: authenticationTime, enrolledRoots: enrolledRoots)
+        revocations: evidence.revocations, at: evidence.at,
+        enrolledRoots: evidence.enrolledRoots)
       authenticatedSigner = archiveSigner
     } else {
       guard revocationsPath == nil, authenticationTimeText == nil, enrolledRootArguments.isEmpty

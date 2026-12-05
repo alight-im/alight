@@ -712,6 +712,27 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
     return .programmed(programmed)
   }
 
+  /// The split-interrupt form of wake publication. In a deadline-center
+  /// composition this publishes only the scheduler source and computes the
+  /// center's idle evidence; the comparator write is reserved for
+  /// `finishDeepTimerInterrupt`, so scheduler thread work cannot multiply
+  /// architectural timer writes inside one bounded interrupt window. A
+  /// composition without a lane has no split pass and keeps the direct
+  /// programming behavior.
+  public static func publishWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    if let lane = Owner.deepTimerLane(on: cpu),
+      let source = Owner.deepTimerSchedulerSource(on: cpu),
+      let clocks = Owner.deepTimerClocks()
+    {
+      return publishKernelSchedulerWakeResult(
+        lane: &lane.pointee, source: source, schedulerWake: schedulerWake,
+        clock: clocks.pointee, counter: counterTicks()) ?? .refused
+    }
+    return programWake(on: cpu, schedulerWake: schedulerWake, at: now)
+  }
+
   /// Begin service of the deep comparator interrupt on `cpu`, draining one
   /// bounded batch into caller-owned fixed output. The pre-drain center root
   /// in the result is the routing evidence the kernel uses to decide whether

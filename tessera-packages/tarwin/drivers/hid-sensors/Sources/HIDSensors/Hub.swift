@@ -380,7 +380,16 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
       return .failure(.notReady)
     }
     var values = InlineArray<4, Float>(repeating: 0)
-    if let stepType = sensor.stepType {
+    if let motionState = sensor.motionState {
+      // Significant motion is a trigger, not the continuing state the HID
+      // flag carries: only a true report is a sample, and false reports of
+      // motion subsiding stay inside the driver.
+      guard let moving = motionState.value(in: bytes, base: base), moving != 0 else {
+        counters.ignored += 1
+        return .failure(.noValue)
+      }
+      values[0] = 1
+    } else if let stepType = sensor.stepType {
       // A step detector's reading is the kind of footstep, not a count:
       // every type the device can name, including unknown, is one detected
       // step. The service's sample carries the detection itself.

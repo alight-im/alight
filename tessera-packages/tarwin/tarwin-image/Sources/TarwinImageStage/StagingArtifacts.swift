@@ -184,14 +184,26 @@ public struct VerifiedStagedBootSet: Sendable {
   /// Admit one archive byte source. Verification and staging admission both
   /// read this same source, so the hosted boundary can use a bounded file
   /// window while small in-memory artifacts use the convenience form below.
+  /// When the archive's detached TSG1 proof has already authenticated,
+  /// `authenticatedSigner` is the enrolled signer it returned and
+  /// `nonKernelImageAuthentication` carries that proof's independent
+  /// revocations, trusted instant and enrolled roots. The archive verification
+  /// then uses the exact signer class's configuration allowance and
+  /// authenticates every non-kernel embedded native-image proof during the
+  /// same inventory pass, exactly as tarboot's production admission composes
+  /// them. Leaving both nil remains internal bring-up artifact evidence, not
+  /// boot authority.
   public init<S: ByteSource>(
     archive: S, kernelImage: [UInt8], architecture: KernelImageArchitecture,
-    driverNames: [String]
+    driverNames: [String], authenticatedSigner: BootSignerClass? = nil,
+    nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil
   ) throws(StagedBootSetRejection) {
     let verified: BootSetVerification
     do {
       verified = try verifyBootSetArtifact(
-        archive, architecture: architecture, driverNames: driverNames)
+        archive, architecture: architecture, driverNames: driverNames,
+        authenticatedSigner: authenticatedSigner,
+        nonKernelImageAuthentication: nonKernelImageAuthentication)
     } catch let rejection {
       throw .verification(rejection)
     }
@@ -201,11 +213,14 @@ public struct VerifiedStagedBootSet: Sendable {
 
   public init(
     archive: [UInt8], kernelImage: [UInt8], architecture: KernelImageArchitecture,
-    driverNames: [String]
+    driverNames: [String], authenticatedSigner: BootSignerClass? = nil,
+    nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput? = nil
   ) throws(StagedBootSetRejection) {
     try self.init(
       archive: StagedArrayBytes(bytes: archive), kernelImage: kernelImage,
-      architecture: architecture, driverNames: driverNames)
+      architecture: architecture, driverNames: driverNames,
+      authenticatedSigner: authenticatedSigner,
+      nonKernelImageAuthentication: nonKernelImageAuthentication)
   }
 }
 

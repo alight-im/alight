@@ -133,6 +133,10 @@ public struct HIDSensorLayout: Sendable {
     /// The footstep type of a step detector: every valid type is one
     /// detected step, whether the device knows how the user was moving.
     let stepType: SelectorSlot?
+    /// The motion flag of a significant-motion detector. Only its true
+    /// reports are samples: the service's kind is the trigger, not the
+    /// continuing presence or absence of motion.
+    let motionState: ReportSlot?
 
     /// Times are in microseconds per count.
     let interval: ScaledSlot?
@@ -190,6 +194,9 @@ public struct HIDSensorLayout: Sendable {
     /// The reading is the footstep-type named array of a step detector,
     /// not a number.
     var stepEvent = false
+    /// The reading is the boolean motion state of a motion detector, of
+    /// which only true is the significant-motion trigger.
+    var motionEvent = false
   }
 
   private enum Quantity {
@@ -272,6 +279,11 @@ public struct HIDSensorLayout: Sendable {
     case SensorUsage.linearAccelerometer:
       let x = SensorUsage.accelerationX
       return Recipe(kind: .linearAcceleration, data: [x, x + 1, x + 2], quantity: .acceleration)
+    case SensorUsage.motionDetector:
+      return Recipe(kind: .significant, data: [], quantity: .none, motionEvent: true)
+    case SensorUsage.inclinometer3D, SensorUsage.inclinometer:
+      let x = SensorUsage.tiltX
+      return Recipe(kind: .orientation, data: [x, x + 1, x + 2], quantity: .angle)
     case SensorUsage.pedometer:
       return Recipe(kind: .stepCounter, data: [SensorUsage.stepCount], quantity: .count)
     case SensorUsage.stepDetection:
@@ -392,6 +404,7 @@ public struct HIDSensorLayout: Sendable {
     // that says what kind of footstep was detected.
     var channels: [ScaledSlot] = []
     var stepType: SelectorSlot?
+    var motionState: ReportSlot?
     var report: UInt8?
     func channel(_ field: HIDField, _ element: Int) -> Result<Void, Reason> {
       guard field.bitSize <= 64 else { return .failure(Reason(text: "a reading is too wide")) }
@@ -408,7 +421,19 @@ public struct HIDSensorLayout: Sendable {
           offset: factor.offset))
       return .success(())
     }
-    if recipe.stepEvent {
+    if recipe.motionEvent {
+      for field in input where !field.isArray && field.bitSize <= 64 {
+        guard let element = element(of: SensorUsage.motionState, in: field) else { continue }
+        guard motionState == nil else {
+          return .failure(Reason(text: "a reading the kind needs is ambiguous"))
+        }
+        motionState = ReportSlot(field, element: element)
+        report = field.reportID
+      }
+      guard motionState != nil else {
+        return .failure(Reason(text: "a reading the kind needs is missing"))
+      }
+    } else if recipe.stepEvent {
       for field in input where field.isArray && field.count == 1 && field.bitSize <= 64 {
         let collection = descriptor.collections[field.collection].usage
         guard collection.page == SensorUsage.page, collection.id == SensorUsage.stepType else {
@@ -527,8 +552,8 @@ public struct HIDSensorLayout: Sendable {
         Sensor(
           kind: recipe.kind, type: type, inputReportID: inputReportID, featureReportID: nil,
           channels: channels, binary: recipe.quantity == .none && recipe.kind == .proximity,
-          state: state, timestamp: timestamp, stepType: stepType, interval: nil,
-          minimumInterval: nil, latency: nil,
+          state: state, timestamp: timestamp, stepType: stepType, motionState: motionState,
+          interval: nil, minimumInterval: nil, latency: nil,
           reporting: nil, power: nil, sensitivities: [], rangeMaximum: nil, rangeMinimum: nil,
           resolution: nil))
     }
@@ -551,7 +576,7 @@ public struct HIDSensorLayout: Sendable {
         kind: recipe.kind, type: type, inputReportID: inputReportID,
         featureReportID: featureReportID, channels: channels,
         binary: recipe.quantity == .none && recipe.kind == .proximity, state: state,
-        timestamp: timestamp, stepType: stepType,
+        timestamp: timestamp, stepType: stepType, motionState: motionState,
         interval: time(feature, SensorUsage.reportInterval, report: featureReportID),
         minimumInterval: time(
           feature, SensorUsage.minimumReportInterval, report: featureReportID),

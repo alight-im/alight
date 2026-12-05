@@ -1581,6 +1581,12 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LiveTran
 # itself on the next read or write rather than raising the access-flag
 # fault, and that the update is access-driven rather than speculative.
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/HardwareAccessProbe/run.sh" aarch64-none-none-elf
+# The hardware dirty-state probe completes the walker half of that matrix:
+# with the access flag already proven above, the same production translation
+# control must program HD beside HA, a clean dirty-tracked leaf must survive
+# reads unchanged, and the first write must publish the exact dirty DBM
+# encoding through QEMU's walker before software consumes and re-arms it.
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/HardwareDirtyProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MTEProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEStateProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEFirstUseProbe/run.sh"
