@@ -14,6 +14,12 @@ public enum KMetalCommandKind: UInt8 {
   /// Run a render pipeline whose vertices the device reads through a
   /// validated index buffer.
   case indexedDraw = 6
+  /// Run a render pipeline whose draw geometry the device reads from a
+  /// validated indirect-arguments buffer when execution reaches the command.
+  case indirectDraw = 7
+  /// Run a render pipeline whose indices and draw geometry the device reads
+  /// from validated index and indirect-arguments buffers at execution time.
+  case indirectIndexedDraw = 8
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -201,6 +207,33 @@ public struct KMetalRecordedIndirectDispatch: Equatable {
   public let pipeline: KMetalRecordedPipeline
 }
 
+/// One indirect draw. `arguments` is the validated 16-byte device-read range
+/// the device reads the draw's vertex count, instance count, vertex start and
+/// base instance from when execution reaches the command; those bytes are
+/// deliberately not copied or trusted at encode time. Vertex buffer bindings,
+/// render targets, family state and hardware limits remain the family
+/// backend's command validation.
+public struct KMetalRecordedIndirectDraw: Equatable {
+  public let primitive: KMetalPrimitiveKind
+  public let arguments: KMetalBufferRange
+  public let pipeline: KMetalRecordedPipeline
+}
+
+/// One indirect indexed draw. `arguments` is the validated 20-byte
+/// device-read range the device reads the draw's index count, instance count,
+/// first index, signed base vertex and base instance from when execution
+/// reaches the command. `indices` is the validated device-read extent the
+/// client declared for the index buffer; which prefix of it the device reads
+/// is execution-time data. Neither memory range's contents are copied or
+/// trusted at encode time.
+public struct KMetalRecordedIndirectIndexedDraw: Equatable {
+  public let primitive: KMetalPrimitiveKind
+  public let index: KMetalIndexKind
+  public let indices: KMetalBufferRange
+  public let arguments: KMetalBufferRange
+  public let pipeline: KMetalRecordedPipeline
+}
+
 /// One recorded command, validated and copied into private storage when it
 /// was encoded (Tarwin.md section 22.5 rule 3: validation happens on private
 /// copies). What it carries is the driver's evidence — the local object
@@ -224,6 +257,10 @@ public struct KMetalRecordedCommand: Equatable {
   public let draw: KMetalRecordedDraw?
   /// The frozen indexed draw; nil for every other command.
   public let indexedDraw: KMetalRecordedIndexedDraw?
+  /// The frozen indirect draw; nil for every other command.
+  public let indirectDraw: KMetalRecordedIndirectDraw?
+  /// The frozen indirect indexed draw; nil for every other command.
+  public let indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
 }
 
 /// Caller-owned storage of one command.
@@ -238,6 +275,8 @@ public struct KMetalCommandSlot {
   internal var indirectDispatch: KMetalRecordedIndirectDispatch?
   internal var draw: KMetalRecordedDraw?
   internal var indexedDraw: KMetalRecordedIndexedDraw?
+  internal var indirectDraw: KMetalRecordedIndirectDraw?
+  internal var indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
 
   public init() {}
 }
@@ -306,7 +345,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     return KMetalRecordedCommand(
       kind: slot.kind, destination: slot.destination, source: slot.source, value: slot.value,
       dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch,
-      draw: slot.draw, indexedDraw: slot.indexedDraw)
+      draw: slot.draw, indexedDraw: slot.indexedDraw,
+      indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -321,7 +361,9 @@ public struct KMetalCommandBuffer: ~Copyable {
     kind: KMetalCommandKind, destination: KMetalBufferRange, source: KMetalBufferRange?,
     value: UInt8, dispatch: KMetalRecordedDispatch? = nil,
     indirectDispatch: KMetalRecordedIndirectDispatch? = nil,
-    draw: KMetalRecordedDraw? = nil, indexedDraw: KMetalRecordedIndexedDraw? = nil
+    draw: KMetalRecordedDraw? = nil, indexedDraw: KMetalRecordedIndexedDraw? = nil,
+    indirectDraw: KMetalRecordedIndirectDraw? = nil,
+    indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -333,6 +375,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].indirectDispatch = indirectDispatch
     slots[count].draw = draw
     slots[count].indexedDraw = indexedDraw
+    slots[count].indirectDraw = indirectDraw
+    slots[count].indirectIndexedDraw = indirectIndexedDraw
     count += 1
     return nil
   }
@@ -637,7 +681,8 @@ public struct KMetalCommandBuffer: ~Copyable {
 
   private static func isPipelineWork(_ kind: KMetalCommandKind) -> Bool {
     switch kind {
-    case .dispatch, .indirectDispatch, .draw, .indexedDraw: return true
+    case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
+      return true
     case .fill, .copy: return false
     }
   }
@@ -727,6 +772,142 @@ public struct KMetalCommandBuffer: ~Copyable {
       kind: .indexedDraw, destination: Self.emptyRange(), source: nil, value: 0, indexedDraw: draw)
   }
 
+  private mutating func recordIndirectDraw(
+    pipeline: KMetalPipeline, description: KMetalPipelineDescription,
+    primitive: KMetalPrimitiveKind, arguments: KMetalBufferRange
+  ) -> KMetalCommandRefusal? {
+    guard arguments.address & 3 == 0 else { return .invalidDraw }
+    let draw = KMetalRecordedIndirectDraw(
+      primitive: primitive, arguments: arguments,
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description))
+    return record(
+      kind: .indirectDraw, destination: Self.emptyRange(), source: nil, value: 0,
+      indirectDraw: draw)
+  }
+
+  /// Record an indirect draw. When execution reaches the command the device
+  /// reads four unsigned 32-bit values from `indirectOffset` of
+  /// `indirectBuffer`: vertex count, instance count, vertex start and base
+  /// instance. Those bytes are execution-time data and are neither copied nor
+  /// trusted here. Encoding validates the live context, the render operation
+  /// class, the render pipeline of the same context, and a naturally aligned
+  /// 16-byte device-read range of one buffer of that context. Family state,
+  /// vertex bindings, render targets and hardware limits remain the family
+  /// backend's validation.
+  public mutating func drawPrimitives(
+    pipeline: KMetalPipeline, primitive: KMetalPrimitiveKind,
+    indirectBuffer: KMetalBuffer, indirectOffset: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = renderPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard
+      let range = buffers.range(
+        of: indirectBuffer, offset: indirectOffset, bytes: 16,
+        access: KMetalBufferAccess.deviceRead, context: context)
+    else { return .invalidRange }
+    return recordIndirectDraw(
+      pipeline: pipeline, description: description, primitive: primitive, arguments: range)
+  }
+
+  /// Record an indirect draw, naming its arguments by GPU address as
+  /// KMetal's encoder does. The whole 16-byte range must resolve inside one
+  /// device-read buffer of the asking context's address space, and its first
+  /// GPU address must be 4-byte aligned.
+  public mutating func drawPrimitives(
+    pipeline: KMetalPipeline, primitive: KMetalPrimitiveKind, indirectAddress: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    space: borrowing KMetalAddressAllocator, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = renderPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard
+      let range = buffers.range(
+        at: indirectAddress, bytes: 16,
+        access: KMetalBufferAccess.deviceRead, context: context, space: space)
+    else { return .invalidRange }
+    return recordIndirectDraw(
+      pipeline: pipeline, description: description, primitive: primitive, arguments: range)
+  }
+
+  private mutating func recordIndirectIndexedDraw(
+    pipeline: KMetalPipeline, description: KMetalPipelineDescription,
+    primitive: KMetalPrimitiveKind, index: KMetalIndexKind,
+    indices: KMetalBufferRange, arguments: KMetalBufferRange
+  ) -> KMetalCommandRefusal? {
+    guard arguments.address & 3 == 0 else { return .invalidDraw }
+    let draw = KMetalRecordedIndirectIndexedDraw(
+      primitive: primitive, index: index, indices: indices, arguments: arguments,
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description))
+    return record(
+      kind: .indirectIndexedDraw, destination: Self.emptyRange(), source: nil, value: 0,
+      indirectIndexedDraw: draw)
+  }
+
+  /// Record an indirect indexed draw. `indexBufferOffset` and
+  /// `indexBufferBytes` declare the device-read extent of the index buffer;
+  /// how much of it the device reads is the execution-time index count in
+  /// the indirect arguments. The first index byte is naturally aligned to
+  /// the index width. When execution reaches the command the device reads
+  /// five 32-bit values from `indirectOffset` of `indirectBuffer`: unsigned
+  /// index count, unsigned instance count, unsigned first index, signed base
+  /// vertex and unsigned base instance. Encoding validates the context,
+  /// pipeline and both exact memory ranges, never their contents.
+  public mutating func drawIndexedPrimitives(
+    pipeline: KMetalPipeline, primitive: KMetalPrimitiveKind, index: KMetalIndexKind,
+    indexBuffer: KMetalBuffer, indexBufferOffset: UInt64, indexBufferBytes: UInt64,
+    indirectBuffer: KMetalBuffer, indirectOffset: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = renderPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard indexBufferOffset % index.bytes == 0 else { return .invalidDraw }
+    guard
+      let indices = buffers.range(
+        of: indexBuffer, offset: indexBufferOffset, bytes: indexBufferBytes,
+        access: KMetalBufferAccess.deviceRead, context: context),
+      let arguments = buffers.range(
+        of: indirectBuffer, offset: indirectOffset, bytes: 20,
+        access: KMetalBufferAccess.deviceRead, context: context)
+    else { return .invalidRange }
+    return recordIndirectIndexedDraw(
+      pipeline: pipeline, description: description, primitive: primitive, index: index,
+      indices: indices, arguments: arguments)
+  }
+
+  /// Record an indirect indexed draw, naming the index buffer and indirect
+  /// arguments by GPU address as KMetal's encoder does. Both whole ranges
+  /// must resolve inside device-read buffers of the asking context's address
+  /// space; the first index address is naturally aligned to the index width
+  /// and the first indirect-arguments address is 4-byte aligned.
+  public mutating func drawIndexedPrimitives(
+    pipeline: KMetalPipeline, primitive: KMetalPrimitiveKind, index: KMetalIndexKind,
+    indexAddress: UInt64, indexBufferBytes: UInt64, indirectAddress: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    space: borrowing KMetalAddressAllocator, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = renderPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard indexAddress % index.bytes == 0 else { return .invalidDraw }
+    guard
+      let indices = buffers.range(
+        at: indexAddress, bytes: indexBufferBytes,
+        access: KMetalBufferAccess.deviceRead, context: context, space: space),
+      let arguments = buffers.range(
+        at: indirectAddress, bytes: 20,
+        access: KMetalBufferAccess.deviceRead, context: context, space: space)
+    else { return .invalidRange }
+    return recordIndirectIndexedDraw(
+      pipeline: pipeline, description: description, primitive: primitive, index: index,
+      indices: indices, arguments: arguments)
+  }
+
   private static func validateBufferUses(
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: borrowing KMetalBufferTable
@@ -742,6 +923,15 @@ public struct KMetalCommandBuffer: ~Copyable {
       guard let draw = slot.indexedDraw else { return false }
       if draw.indices.bytes == 0 { return true }
       return buffers.resolve(draw.indices.buffer, context: context) != nil
+    }
+    if slot.kind == .indirectDraw {
+      guard let draw = slot.indirectDraw else { return false }
+      return buffers.resolve(draw.arguments.buffer, context: context) != nil
+    }
+    if slot.kind == .indirectIndexedDraw {
+      guard let draw = slot.indirectIndexedDraw else { return false }
+      return buffers.resolve(draw.indices.buffer, context: context) != nil
+        && buffers.resolve(draw.arguments.buffer, context: context) != nil
     }
     guard buffers.resolve(slot.destination.buffer, context: context) != nil else { return false }
     if let source = slot.source, buffers.resolve(source.buffer, context: context) == nil {
@@ -768,6 +958,12 @@ public struct KMetalCommandBuffer: ~Copyable {
       render = true
     case .indexedDraw:
       pipeline = slot.indexedDraw?.pipeline
+      render = true
+    case .indirectDraw:
+      pipeline = slot.indirectDraw?.pipeline
+      render = true
+    case .indirectIndexedDraw:
+      pipeline = slot.indirectIndexedDraw?.pipeline
       render = true
     case .fill, .copy:
       return true
@@ -800,6 +996,19 @@ public struct KMetalCommandBuffer: ~Copyable {
       if draw.indices.bytes == 0 { return true }
       return buffers.beginUse(draw.indices.buffer, context: context)
     }
+    if slot.kind == .indirectDraw {
+      guard let draw = slot.indirectDraw else { return false }
+      return buffers.beginUse(draw.arguments.buffer, context: context)
+    }
+    if slot.kind == .indirectIndexedDraw {
+      guard let draw = slot.indirectIndexedDraw else { return false }
+      guard buffers.beginUse(draw.indices.buffer, context: context) else { return false }
+      guard buffers.beginUse(draw.arguments.buffer, context: context) else {
+        buffers.endUse(draw.indices.buffer)
+        return false
+      }
+      return true
+    }
     guard buffers.beginUse(slot.destination.buffer, context: context) else { return false }
     if let source = slot.source, !buffers.beginUse(source.buffer, context: context) {
       buffers.endUse(slot.destination.buffer)
@@ -822,6 +1031,17 @@ public struct KMetalCommandBuffer: ~Copyable {
       }
       return
     }
+    if slot.kind == .indirectDraw {
+      if let draw = slot.indirectDraw { buffers.endUse(draw.arguments.buffer) }
+      return
+    }
+    if slot.kind == .indirectIndexedDraw {
+      if let draw = slot.indirectIndexedDraw {
+        buffers.endUse(draw.indices.buffer)
+        buffers.endUse(draw.arguments.buffer)
+      }
+      return
+    }
     buffers.endUse(slot.destination.buffer)
     if let source = slot.source { buffers.endUse(source.buffer) }
   }
@@ -840,6 +1060,10 @@ public struct KMetalCommandBuffer: ~Copyable {
       ticket = slot.draw?.pipeline.ticket
     case .indexedDraw:
       ticket = slot.indexedDraw?.pipeline.ticket
+    case .indirectDraw:
+      ticket = slot.indirectDraw?.pipeline.ticket
+    case .indirectIndexedDraw:
+      ticket = slot.indirectIndexedDraw?.pipeline.ticket
     case .fill, .copy:
       return true
     }
@@ -857,6 +1081,10 @@ public struct KMetalCommandBuffer: ~Copyable {
     } else if slot.kind == .draw, let draw = slot.draw {
       pipelines.endUse(draw.pipeline.ticket)
     } else if slot.kind == .indexedDraw, let draw = slot.indexedDraw {
+      pipelines.endUse(draw.pipeline.ticket)
+    } else if slot.kind == .indirectDraw, let draw = slot.indirectDraw {
+      pipelines.endUse(draw.pipeline.ticket)
+    } else if slot.kind == .indirectIndexedDraw, let draw = slot.indirectIndexedDraw {
       pipelines.endUse(draw.pipeline.ticket)
     }
   }

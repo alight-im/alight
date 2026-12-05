@@ -9,10 +9,11 @@ let package = Package(
     .library(name: "PlatformBuses", targets: ["PlatformBuses"]),
     .library(name: "PlatformGPIO", targets: ["PlatformGPIO"]),
     .library(name: "PlatformPower", targets: ["PlatformPower"]),
+    .library(name: "PlatformPins", targets: ["PlatformPins"]),
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../rtc"), .package(path: "../../kcore"),
-    .package(path: "../gpio"), .package(path: "../i2c-hid"),
+    .package(path: "../gpio"), .package(path: "../i2c-hid"), .package(path: "../scmi"),
   ],
   targets: [
     .target(
@@ -27,6 +28,12 @@ let package = Package(
     .target(
       name: "PlatformPower",
       dependencies: ["PlatformDevices"]),
+    .target(
+      name: "PlatformPins",
+      dependencies: [
+        "PlatformDevices", .product(name: "PlatformServices", package: "scmi"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+      ]),
     .target(
       name: "PlatformClocks",
       dependencies: [
@@ -44,10 +51,12 @@ let package = Package(
       name: "PlatformDevicesTests",
       dependencies: [
         "PlatformDevices", "PlatformClocks", "PlatformBuses", "PlatformGPIO", "PlatformPower",
+        "PlatformPins",
         .product(name: "GPIOBus", package: "gpio"), .product(name: "PL061GPIO", package: "gpio"),
         .product(name: "PL061Simulation", package: "gpio"),
         .product(name: "DesignWareGPIO", package: "gpio"),
         .product(name: "I2CBus", package: "i2c-hid"), .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        .product(name: "PlatformServices", package: "scmi"),
         .product(name: "RealTimeClockDriver", package: "rtc"),
         // The kernel's own enumeration, for parity with this package's.
         .product(name: "TarwinFirmware", package: "tarwin-device"),

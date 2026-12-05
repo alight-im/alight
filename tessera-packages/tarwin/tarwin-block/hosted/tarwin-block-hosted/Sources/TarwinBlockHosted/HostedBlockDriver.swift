@@ -1,24 +1,49 @@
 import TarwinBlockWire
 import TarwinIPC
 
+/// The device-DMA interface a hosted composition wires beneath the block
+/// driver. `deviceRead` copies client memory at an I/O virtual address into
+/// the supplied buffer (a transfer toward the device); `deviceWrite` copies
+/// the supplied bytes into client memory (a transfer from the device). Each
+/// returns the bytes moved, ending short at the first translation or access
+/// refusal. The driver requires the whole requested count before it treats a
+/// vector as present.
+public struct HostedBlockDma {
+  public typealias Read = (UInt64, UnsafeMutableRawBufferPointer) -> Int
+  public typealias Write = (UInt64, UnsafeRawBufferPointer) -> Int
+
+  public let deviceRead: Read
+  public let deviceWrite: Write
+
+  public init(deviceRead: @escaping Read, deviceWrite: @escaping Write) {
+    self.deviceRead = deviceRead
+    self.deviceWrite = deviceWrite
+  }
+}
+
 /// Serves the Tarwin block driver protocol against a hosted disk image.
 /// tarwind gives it each request and the private snapshot of its DMA vector
 /// list; `map` turns one granted range (address, bytes, deviceWrites),
 /// including the vector list itself, into host memory already pinned for
 /// that direction, or nil to refuse. The driver still validates the complete
 /// wire shape before touching memory: a kernel boundary and a device must
-/// each be able to stand behind the same refusal.
+/// each be able to stand behind the same refusal. Where `dma` is supplied,
+/// client-memory movement itself goes through that device-DMA unit rather
+/// than dereferencing the validation evidence, so exact IOMMU direction and
+/// invalidation behaviour is part of the served request.
 public final class HostedBlockDriver: @unchecked Sendable {
   public let device: HostedBlockDevice
   public let limits: BlockLimits
+  public let dma: HostedBlockDma?
   public typealias Map = (UInt64, UInt64, Bool) -> UnsafeMutableRawBufferPointer?
 
   private enum TransferResult {
     case ok, unsupported, media
   }
 
-  public init(device: HostedBlockDevice, maxVectors: UInt32 = 256) {
+  public init(device: HostedBlockDevice, maxVectors: UInt32 = 256, dma: HostedBlockDma? = nil) {
     self.device = device
+    self.dma = dma
     limits = BlockLimits(
       capacity: device.blocks, blockBytes: UInt32(HostedBlockDevice.blockBytes),
       maxVectors: maxVectors, flush: true, fua: true, discard: !device.readOnly,
@@ -97,9 +122,19 @@ public final class HostedBlockDriver: @unchecked Sendable {
     let listBytes64 = UInt64(request.payload.vectors) * 16
     guard listBytes64 <= UInt64(Int.max) else { return nil }
     let listBytes = Int(listBytes64)
-    guard let memory = map(request.payload.list, listBytes64, false), memory.count == listBytes
-    else { return nil }
-    let wire = Array(UnsafeRawBufferPointer(memory))
+    let wire: [UInt8]
+    if let dma {
+      var copied = [UInt8](repeating: 0, count: listBytes)
+      let moved = copied.withUnsafeMutableBytes {
+        dma.deviceRead(request.payload.list, $0)
+      }
+      guard moved == listBytes else { return nil }
+      wire = copied
+    } else {
+      guard let memory = map(request.payload.list, listBytes64, false), memory.count == listBytes
+      else { return nil }
+      wire = Array(UnsafeRawBufferPointer(memory))
+    }
     var vectors: [BlockDmaVector] = []
     vectors.reserveCapacity(Int(request.payload.vectors))
     for index in 0..<Int(request.payload.vectors) {
@@ -153,25 +188,36 @@ public final class HostedBlockDriver: @unchecked Sendable {
     guard let stageBase = stage.baseAddress else { return .unsupported }
     var done = 0
     for vector in vectors {
-      guard let memory = map(vector.address, UInt64(vector.bytes), false),
-        memory.count == Int(vector.bytes), let memoryBase = memory.baseAddress
-      else { return .unsupported }
-      UnsafeMutableRawBufferPointer(start: stageBase + done, count: Int(vector.bytes))
-        .copyMemory(from: UnsafeRawBufferPointer(start: memoryBase, count: Int(vector.bytes)))
-      done += Int(vector.bytes)
+      let count = Int(vector.bytes)
+      if let dma {
+        let moved = dma.deviceRead(
+          vector.address,
+          UnsafeMutableRawBufferPointer(start: stageBase + done, count: count))
+        guard moved == count else { return .unsupported }
+      } else {
+        guard let memory = map(vector.address, UInt64(vector.bytes), false),
+          memory.count == count, let memoryBase = memory.baseAddress
+        else { return .unsupported }
+        UnsafeMutableRawBufferPointer(start: stageBase + done, count: count)
+          .copyMemory(from: UnsafeRawBufferPointer(start: memoryBase, count: count))
+      }
+      done += count
     }
     guard done == total else { return .unsupported }
     return device.writeAtomic(r.lba, from: .init(stage)) ? .ok : .media
   }
 
   /// Fast path for the ordinary kernel submission, whose vector boundaries
-  /// already fall on blocks. Each vector then names a contiguous run of the
-  /// image and no staging copy is needed.
+  /// already fall on blocks. Without a DMA unit each vector names a
+  /// contiguous run of the image and no staging copy is needed. Through a
+  /// unit, one bounded staging run still moves whole blocks at a time while
+  /// the unit performs every client-memory access.
   private func transferWholeBlocks(
     _ r: BlockRequest, _ vectors: UnsafeBufferPointer<BlockDmaVector>, _ map: Map
   ) -> TransferResult {
     let blockBytes = UInt64(HostedBlockDevice.blockBytes)
     var lba = r.lba
+    if dma != nil { return transferDmaWholeBlocks(r, vectors) }
     for vector in vectors {
       guard let memory = map(vector.address, UInt64(vector.bytes), r.op == .read),
         memory.count == Int(vector.bytes)
@@ -181,6 +227,47 @@ public final class HostedBlockDriver: @unchecked Sendable {
         ? device.read(lba, into: memory) : device.write(lba, from: .init(memory))
       guard ok else { return .media }
       lba += UInt64(vector.bytes) / blockBytes
+    }
+    return .ok
+  }
+
+  /// Whole-block transfer through the composition's DMA unit. The staging
+  /// buffer is bounded independently of request size and always a whole
+  /// number of image blocks; vector validation has already proved the total
+  /// shape, so each chunk is exactly filled before the media access it
+  /// feeds or drains.
+  private func transferDmaWholeBlocks(
+    _ r: BlockRequest, _ vectors: UnsafeBufferPointer<BlockDmaVector>
+  ) -> TransferResult {
+    guard let dma else { return .unsupported }
+    let blockBytes = HostedBlockDevice.blockBytes
+    var largestVector = 0
+    for vector in vectors { largestVector = max(largestVector, Int(vector.bytes)) }
+    let chunkBytes = min(1 << 20, largestVector)
+    guard chunkBytes > 0 else { return .unsupported }
+    let stage = UnsafeMutableRawBufferPointer.allocate(byteCount: chunkBytes, alignment: 4096)
+    defer { stage.deallocate() }
+    guard let stageBase = stage.baseAddress else { return .unsupported }
+    var lba = r.lba
+    for vector in vectors {
+      var done = 0
+      while done < Int(vector.bytes) {
+        let amount = min(chunkBytes, Int(vector.bytes) - done)
+        guard amount % blockBytes == 0 else { return .unsupported }
+        let address = vector.address + UInt64(done)
+        let chunk = UnsafeMutableRawBufferPointer(start: stageBase, count: amount)
+        if r.op == .read {
+          guard device.read(lba, into: chunk) else { return .media }
+          let moved = dma.deviceWrite(address, UnsafeRawBufferPointer(chunk))
+          guard moved == amount else { return .unsupported }
+        } else {
+          let moved = dma.deviceRead(address, chunk)
+          guard moved == amount else { return .unsupported }
+          guard device.write(lba, from: UnsafeRawBufferPointer(chunk)) else { return .media }
+        }
+        done += amount
+        lba += UInt64(amount / blockBytes)
+      }
     }
     return .ok
   }
@@ -214,20 +301,33 @@ public final class HostedBlockDriver: @unchecked Sendable {
         }
         guard vectorIndex < vectors.count else { return .unsupported }
         let vector = vectors[vectorIndex]
-        if current == nil {
+        if dma == nil, current == nil {
           guard let memory = map(vector.address, UInt64(vector.bytes), r.op == .read),
             memory.count == Int(vector.bytes)
           else { return .unsupported }
           current = memory
         }
-        guard let memory = current, let memoryBase = memory.baseAddress else { return .unsupported }
         let amount = min(Int(vector.bytes) - vectorOffset, blockBytes - done)
-        if r.op == .read {
-          UnsafeMutableRawBufferPointer(start: memoryBase + vectorOffset, count: amount)
-            .copyMemory(from: UnsafeRawBufferPointer(start: stageBase + done, count: amount))
+        if let dma {
+          let address = vector.address + UInt64(vectorOffset)
+          if r.op == .read {
+            let moved = dma.deviceWrite(
+              address, UnsafeRawBufferPointer(start: stageBase + done, count: amount))
+            guard moved == amount else { return .unsupported }
+          } else {
+            let moved = dma.deviceRead(
+              address, UnsafeMutableRawBufferPointer(start: stageBase + done, count: amount))
+            guard moved == amount else { return .unsupported }
+          }
         } else {
-          UnsafeMutableRawBufferPointer(start: stageBase + done, count: amount)
-            .copyMemory(from: UnsafeRawBufferPointer(start: memoryBase + vectorOffset, count: amount))
+          guard let memory = current, let memoryBase = memory.baseAddress else { return .unsupported }
+          if r.op == .read {
+            UnsafeMutableRawBufferPointer(start: memoryBase + vectorOffset, count: amount)
+              .copyMemory(from: UnsafeRawBufferPointer(start: stageBase + done, count: amount))
+          } else {
+            UnsafeMutableRawBufferPointer(start: stageBase + done, count: amount)
+              .copyMemory(from: UnsafeRawBufferPointer(start: memoryBase + vectorOffset, count: amount))
+          }
         }
         vectorOffset += amount
         done += amount

@@ -408,4 +408,321 @@ final class KMetalDrawTests: XCTestCase {
         pipelines.close(pipeline, programs: &programs, translationDrained: { true }), .released)
     }
   }
+
+  func testIndirectDrawsRecordExactMemoryAndFrozenPipelineFacts() {
+    withDraw { pipelines, programs, buffers, space, context, adapter, commands in
+      guard
+        let pipeline = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 73, bytes: 0x1000, access: drawRead),
+        let indices = buffers.create(
+          context: context, space: &space, binding: 74, bytes: 0x1000, access: drawRead),
+        let argumentBase = buffers.resolve(arguments, context: context)?.address,
+        let indexBase = buffers.resolve(indices, context: context)?.address,
+        var batch = KMetalCommandBuffer(context: context, slots: commands)
+      else { return XCTFail() }
+
+      XCTAssertNil(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .triangle,
+          indirectBuffer: arguments, indirectOffset: 0x20,
+          context: context, buffers: buffers, pipelines: pipelines))
+      XCTAssertNil(
+        batch.drawIndexedPrimitives(
+          pipeline: pipeline, primitive: .triangleStrip, index: .uint32,
+          indexBuffer: indices, indexBufferOffset: 0x40, indexBufferBytes: 0x300,
+          indirectBuffer: arguments, indirectOffset: 0x60,
+          context: context, buffers: buffers, pipelines: pipelines))
+      XCTAssertEqual(batch.commandCount, 2)
+
+      guard
+        let draw = batch.command(0)?.indirectDraw,
+        let indexed = batch.command(1)?.indirectIndexedDraw
+      else { return XCTFail("indirect draw facts missing") }
+      XCTAssertEqual(batch.command(0)?.kind, .indirectDraw)
+      XCTAssertEqual(draw.primitive, .triangle)
+      XCTAssertEqual(draw.arguments.buffer, arguments)
+      XCTAssertEqual(draw.arguments.binding, 73)
+      XCTAssertEqual(draw.arguments.offset, 0x20)
+      XCTAssertEqual(draw.arguments.address, argumentBase + 0x20)
+      XCTAssertEqual(draw.arguments.bytes, 16)
+      XCTAssertEqual(draw.pipeline.ticket, pipeline)
+      XCTAssertEqual(draw.pipeline.operation, KMetalOperation.render)
+      XCTAssertEqual(draw.pipeline.engine, 4)
+      XCTAssertEqual(draw.pipeline.state, 0x5eed)
+      XCTAssertEqual(draw.pipeline.stage0?.digest, KMetalProgramDigest(7, 8, 9, 10))
+
+      XCTAssertEqual(batch.command(1)?.kind, .indirectIndexedDraw)
+      XCTAssertEqual(indexed.primitive, .triangleStrip)
+      XCTAssertEqual(indexed.index, .uint32)
+      XCTAssertEqual(indexed.indices.buffer, indices)
+      XCTAssertEqual(indexed.indices.offset, 0x40)
+      XCTAssertEqual(indexed.indices.address, indexBase + 0x40)
+      XCTAssertEqual(indexed.indices.bytes, 0x300)
+      XCTAssertEqual(indexed.arguments.buffer, arguments)
+      XCTAssertEqual(indexed.arguments.address, argumentBase + 0x60)
+      XCTAssertEqual(indexed.arguments.bytes, 20)
+      XCTAssertEqual(indexed.pipeline.ticket, pipeline)
+      XCTAssertNil(batch.command(0)?.draw)
+      XCTAssertNil(batch.command(1)?.indexedDraw)
+    }
+  }
+
+  func testIndirectDrawsResolveGPUAddressesIntoTheBuffersTheyName() {
+    withDraw { pipelines, programs, buffers, space, context, adapter, commands in
+      guard
+        let pipeline = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 75, bytes: 0x1000, access: drawRead),
+        let indices = buffers.create(
+          context: context, space: &space, binding: 76, bytes: 0x1000, access: drawRead),
+        let argumentBase = buffers.resolve(arguments, context: context)?.address,
+        let indexBase = buffers.resolve(indices, context: context)?.address,
+        var batch = KMetalCommandBuffer(context: context, slots: commands)
+      else { return XCTFail() }
+
+      XCTAssertNil(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .line, indirectAddress: argumentBase + 0x80,
+          context: context, buffers: buffers, space: space, pipelines: pipelines))
+      XCTAssertNil(
+        batch.drawIndexedPrimitives(
+          pipeline: pipeline, primitive: .triangle, index: .uint16,
+          indexAddress: indexBase + 0x80, indexBufferBytes: 0x200,
+          indirectAddress: argumentBase + 0xa0,
+          context: context, buffers: buffers, space: space, pipelines: pipelines))
+
+      XCTAssertEqual(batch.command(0)?.indirectDraw?.arguments.buffer, arguments)
+      XCTAssertEqual(batch.command(0)?.indirectDraw?.arguments.address, argumentBase + 0x80)
+      XCTAssertEqual(batch.command(1)?.indirectIndexedDraw?.indices.buffer, indices)
+      XCTAssertEqual(
+        batch.command(1)?.indirectIndexedDraw?.indices.address, indexBase + 0x80)
+      XCTAssertEqual(batch.command(1)?.indirectIndexedDraw?.arguments.buffer, arguments)
+      XCTAssertEqual(
+        batch.command(1)?.indirectIndexedDraw?.arguments.address, argumentBase + 0xa0)
+
+      // An address outside every admitted buffer, bytes crossing out of the
+      // one holding their start, or a misaligned execution-time structure is
+      // not command evidence.
+      XCTAssertEqual(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .line, indirectAddress: argumentBase + 0x8000,
+          context: context, buffers: buffers, space: space, pipelines: pipelines),
+        .invalidRange)
+      XCTAssertEqual(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .line, indirectAddress: argumentBase + 0xff8,
+          context: context, buffers: buffers, space: space, pipelines: pipelines),
+        .invalidRange)
+      XCTAssertEqual(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .line, indirectAddress: argumentBase + 2,
+          context: context, buffers: buffers, space: space, pipelines: pipelines),
+        .invalidDraw)
+      XCTAssertEqual(batch.commandCount, 2)
+    }
+  }
+
+  func testIndirectDrawRefusesBadMemoryGeometryAndAuthority() {
+    withDraw { pipelines, programs, buffers, space, context, adapter, commands in
+      guard
+        let pipeline = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 77, bytes: 0x1000, access: drawRead),
+        let indices = buffers.create(
+          context: context, space: &space, binding: 78, bytes: 0x1000, access: drawRead),
+        let writeOnly = buffers.create(
+          context: context, space: &space, binding: 79, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceWrite),
+        var batch = KMetalCommandBuffer(context: context, slots: commands)
+      else { return XCTFail() }
+
+      XCTAssertEqual(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .triangle,
+          indirectBuffer: writeOnly, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .invalidRange)
+      XCTAssertEqual(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .triangle,
+          indirectBuffer: arguments, indirectOffset: 2,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .invalidDraw)
+      XCTAssertEqual(
+        batch.drawIndexedPrimitives(
+          pipeline: pipeline, primitive: .triangle, index: .uint32,
+          indexBuffer: indices, indexBufferOffset: 2, indexBufferBytes: 0x100,
+          indirectBuffer: arguments, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .invalidDraw)
+      XCTAssertEqual(
+        batch.drawIndexedPrimitives(
+          pipeline: pipeline, primitive: .triangle, index: .uint32,
+          indexBuffer: indices, indexBufferOffset: 0, indexBufferBytes: 0,
+          indirectBuffer: arguments, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .invalidRange)
+      XCTAssertEqual(
+        batch.drawIndexedPrimitives(
+          pipeline: pipeline, primitive: .triangle, index: .uint32,
+          indexBuffer: indices, indexBufferOffset: 0, indexBufferBytes: 0x1001,
+          indirectBuffer: arguments, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .invalidRange)
+      XCTAssertEqual(
+        batch.drawIndexedPrimitives(
+          pipeline: pipeline, primitive: .triangle, index: .uint16,
+          indexBuffer: writeOnly, indexBufferOffset: 0, indexBufferBytes: 0x100,
+          indirectBuffer: arguments, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .invalidRange)
+
+      guard
+        let compute = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter,
+          operation: KMetalOperation.compute, engine: 8, binding: 80)
+      else { return XCTFail() }
+      XCTAssertEqual(
+        batch.drawPrimitives(
+          pipeline: compute, primitive: .triangle,
+          indirectBuffer: arguments, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .invalidPipeline)
+      XCTAssertEqual(batch.commandCount, 0)
+    }
+  }
+
+  func testIndirectDrawNeedsTheRenderClassEvenWhenThePipelineIsValidSomewhere() {
+    withDraw(operations: KMetalOperation.compute) {
+      pipelines, programs, buffers, space, context, adapter, commands in
+      guard
+        let renderContext = KMetalContext(
+          process: 6, adapter: 31, id: 45, epoch: 7,
+          operations: KMetalOperation.render | KMetalOperation.compute),
+        let pipeline = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: renderContext,
+          adapter: adapter),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 81, bytes: 0x1000, access: drawRead),
+        var batch = KMetalCommandBuffer(context: context, slots: commands)
+      else { return XCTFail() }
+      XCTAssertEqual(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .triangle,
+          indirectBuffer: arguments, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines),
+        .missingOperationClass)
+      XCTAssertEqual(batch.commandCount, 0)
+    }
+  }
+
+  func testIndirectDrawMemoryDrainsBehindACommittedIndexedDraw() {
+    withDraw { pipelines, programs, buffers, space, context, adapter, commands in
+      guard
+        let pipeline = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 82, bytes: 0x1000, access: drawRead),
+        let indices = buffers.create(
+          context: context, space: &space, binding: 83, bytes: 0x1000, access: drawRead),
+        var batch = KMetalCommandBuffer(context: context, slots: commands)
+      else { return XCTFail() }
+      XCTAssertNil(
+        batch.drawIndexedPrimitives(
+          pipeline: pipeline, primitive: .triangle, index: .uint32,
+          indexBuffer: indices, indexBufferOffset: 0, indexBufferBytes: 0x200,
+          indirectBuffer: arguments, indirectOffset: 0x20,
+          context: context, buffers: buffers, pipelines: pipelines))
+
+      XCTAssertFalse(batch.commit(context: context, buffers: &buffers))
+      XCTAssertFalse(buffers.inUse(arguments))
+      XCTAssertFalse(buffers.inUse(indices))
+      XCTAssertTrue(batch.commit(context: context, buffers: &buffers, pipelines: &pipelines))
+      XCTAssertTrue(buffers.inUse(arguments))
+      XCTAssertTrue(buffers.inUse(indices))
+      XCTAssertTrue(pipelines.inUse(pipeline))
+
+      XCTAssertEqual(
+        buffers.close(arguments, space: &space, drained: { true }, invalidated: { true }),
+        .draining)
+      XCTAssertEqual(
+        buffers.close(indices, space: &space, drained: { true }, invalidated: { true }),
+        .draining)
+      XCTAssertEqual(
+        pipelines.close(pipeline, programs: &programs, translationDrained: { true }), .draining)
+      XCTAssertFalse(batch.finish(buffers: &buffers))
+      XCTAssertTrue(buffers.inUse(arguments))
+      XCTAssertTrue(buffers.inUse(indices))
+      XCTAssertTrue(pipelines.inUse(pipeline))
+      XCTAssertTrue(batch.finish(buffers: &buffers, pipelines: &pipelines))
+      XCTAssertFalse(buffers.inUse(arguments))
+      XCTAssertFalse(buffers.inUse(indices))
+      XCTAssertFalse(pipelines.inUse(pipeline))
+      XCTAssertEqual(
+        buffers.close(arguments, space: &space, drained: { true }, invalidated: { true }),
+        .released)
+      XCTAssertEqual(
+        buffers.close(indices, space: &space, drained: { true }, invalidated: { true }),
+        .released)
+      XCTAssertEqual(
+        pipelines.close(pipeline, programs: &programs, translationDrained: { true }), .released)
+    }
+  }
+
+  func testClosingIndirectDrawMemoryBeforeSubmissionRefusesTheWholeBatch() {
+    withDraw { pipelines, programs, buffers, space, context, adapter, commands in
+      guard
+        let pipeline = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 84, bytes: 0x1000, access: drawRead),
+        var batch = KMetalCommandBuffer(context: context, slots: commands)
+      else { return XCTFail() }
+      XCTAssertNil(
+        batch.drawPrimitives(
+          pipeline: pipeline, primitive: .triangle,
+          indirectBuffer: arguments, indirectOffset: 0,
+          context: context, buffers: buffers, pipelines: pipelines))
+      XCTAssertEqual(
+        buffers.close(arguments, space: &space, drained: { true }, invalidated: { true }),
+        .released)
+      XCTAssertFalse(batch.commit(context: context, buffers: &buffers, pipelines: &pipelines))
+      XCTAssertFalse(buffers.inUse(arguments))
+      XCTAssertFalse(pipelines.inUse(pipeline))
+      XCTAssertFalse(batch.committed)
+    }
+  }
+}
+
+/// Indirect draw encoding, submission and completion stay direct-indexed
+/// beside thousands of retired batches.
+final class KMetalIndirectDrawScaleBenchmarkTests: XCTestCase {
+  func testIndirectDrawLifecycleCostDoesNotGrowWithHistory() {
+    withDraw(commandSlots: 2) { pipelines, programs, buffers, space, context, adapter, commands in
+      guard
+        let pipeline = renderPipeline(
+          &pipelines, &programs, &buffers, space: &space, context: context, adapter: adapter),
+        let arguments = buffers.create(
+          context: context, space: &space, binding: 85, bytes: 0x1000, access: drawRead),
+        let indices = buffers.create(
+          context: context, space: &space, binding: 86, bytes: 0x1000, access: drawRead)
+      else { return XCTFail() }
+      flat("kmetal indirect draw encode+commit+finish", iterations: 18_000, batch: 3000) { _ in
+        guard var batch = KMetalCommandBuffer(context: context, slots: commands),
+          batch.drawIndexedPrimitives(
+            pipeline: pipeline, primitive: .triangle, index: .uint32,
+            indexBuffer: indices, indexBufferOffset: 0, indexBufferBytes: 0x200,
+            indirectBuffer: arguments, indirectOffset: 0x20,
+            context: context, buffers: buffers, pipelines: pipelines) == nil,
+          batch.commit(context: context, buffers: &buffers, pipelines: &pipelines),
+          batch.finish(buffers: &buffers, pipelines: &pipelines)
+        else { return false }
+        return true
+      }
+    }
+  }
 }

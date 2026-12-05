@@ -151,25 +151,16 @@ probe_feature:
 
 /* void probe_enable_protections(root): the probe's tables, with the kernel
  * unable to execute or touch user pages and unable to write read-only ones
- * (CR0.WP is already set), and with supervisor protection keys where the CPU
- * has them. */
+ * (CR0.WP is already set). Supervisor protection keys are deliberately not
+ * enabled here: X64ProtectionKey.install performs that ordered activation
+ * under test. */
 .globl probe_enable_protections
 probe_enable_protections:
     mov %rdi, %cr3
     mov %cr4, %rax
     or $0x300000, %rax            /* SMEP and SMAP */
     mov %rax, %cr4
-    push %rbx
-    mov $7, %eax
-    xor %ecx, %ecx
-    cpuid
-    pop %rbx
-    bt $31, %ecx
-    jnc 1f
-    mov %cr4, %rax
-    or $0x1000000, %rax           /* PKS: the key in a supervisor leaf counts */
-    mov %rax, %cr4
-1:  clac
+    clac
     ret
 
 /* void probe_flush_translation(void) */

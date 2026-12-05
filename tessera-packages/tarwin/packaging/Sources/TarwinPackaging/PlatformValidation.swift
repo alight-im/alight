@@ -2,6 +2,7 @@ import Foundation
 import KCore
 import Tarboot
 import TarwinBoot
+import TarwinImage
 import TarwinSecurity
 import TarwinUpdate
 import TarwinUpdateAuthority
@@ -204,7 +205,8 @@ public func validateTrainPublication(
     options: options, train: train, signatureBytes: maximumSignatureBytes(root)
   ) { authority in
     try validateTrainPublication(
-      directory: root, authority: authority, securityFloor: options.securityFloor)
+      directory: root, authority: authority, securityFloor: options.securityFloor,
+      artifactDrivers: options.bootDrivers)
   }
 }
 
@@ -358,12 +360,26 @@ func authenticateRecoveryBootSet(
             throw TrainRecoveryMediaError.invalidRecoveryBootSet("kernel signer")
           }
 
+          // The kernel is already held to its own signature above. The
+          // complete artifact proof also covers the early executables,
+          // LibTessera and every policy-selected driver, so media cannot
+          // stage a boot set whose other native images tarboot cannot use.
+          let recoveryArchitecture: KernelImageArchitecture
+          switch checkBootSetArtifact(
+            archiveBytes, driverNames: options.bootDrivers, label: "recovery")
+          {
+          case .success(let architecture): recoveryArchitecture = architecture
+          case .failure(let failure):
+            throw TrainRecoveryMediaError.invalidRecoveryBootSet(failure.detail)
+          }
+
           var root = bootSet.inventory.systemImageRootHash
           let systemRoot = withUnsafeBytes(of: &root) { Digest256($0, at: 0) }
           return RecoveryBootSetReport(
             securityVersion: bootSet.configuration.securityVersion, systemRoot: systemRoot,
             kernelDigest: kernel, kernelOptions: bootSet.configuration.kernelOptions,
-            debugImage: bootSet.configuration.flags & debugImageBootFlag != 0)
+            debugImage: bootSet.configuration.flags & debugImageBootFlag != 0,
+            kernelArchitecture: recoveryArchitecture)
         }
       }
     }

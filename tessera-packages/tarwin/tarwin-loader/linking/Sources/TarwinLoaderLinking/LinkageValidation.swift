@@ -147,7 +147,21 @@ public func resolveLinkedImageImports(
   _ image: LinkValidatedImage, modules: inout ImageModuleTable,
   addresses: UnsafeMutableBufferPointer<UInt64>
 ) -> ImageImportResolution {
-  modules.resolve(image.directory, section: image.section, addresses: addresses)
+  // `ImageModuleTable.resolve` clears the output as part of every refusal.
+  // That rollback is valid only after the output itself is known not to
+  // overlap the immutable image evidence: prove the memory contract before
+  // handing the table a buffer whose zeroing could rewrite the evidence it
+  // is resolving from.
+  guard addresses.count == Int(image.directory[.imports].count),
+    addresses.count <= Int.max / MemoryLayout<UInt64>.stride,
+    let fileExtent = validationRawExtent(image.file),
+    let sectionExtent = validationRawExtent(image.section),
+    let addressExtent = validationExtent(
+      UnsafeRawPointer(addresses.baseAddress), addresses.count * MemoryLayout<UInt64>.stride),
+    !fileExtent.overlaps(addressExtent), !sectionExtent.overlaps(addressExtent),
+    LoaderImportCursor(image.directory, section: image.section) != nil
+  else { return .invalid }
+  return modules.resolve(image.directory, section: image.section, addresses: addresses)
 }
 
 private func validatedReservationMatches(

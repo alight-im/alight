@@ -1,6 +1,6 @@
 import Foundation
-import TarbootSet
 import TarwinBoot
+import TarwinImage
 import TarwinUpdate
 import TarwinUpdateAuthority
 import XCTest
@@ -51,10 +51,6 @@ private func sha256(_ bytes: [UInt8]) -> Digest256 {
   bytes.withUnsafeBytes { SHA256.hash($0) }
 }
 
-private func digestBytes(_ digest: Digest256) -> [UInt8] {
-  (0..<32).map { digest.byte($0) }
-}
-
 private func digestHex(_ digest: Digest256) -> String {
   var text = ""
   for index in 0..<32 {
@@ -89,17 +85,7 @@ private func makeDelta(
 }
 
 private func makeBootSet(slot: String, targetRoot: Digest256) throws -> [UInt8] {
-  let configuration = Array(
-    "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":7,\"slot\":\"\(slot)\"}".utf8)
-  return try packBootSetArchive([
-    BootSetMember(path: "kernel", bytes: [1, 2, 3, 4]),
-    BootSetMember(path: "boot.json", bytes: configuration),
-    BootSetMember(path: "tessera.init", bytes: [2]),
-    BootSetMember(path: "devicekit.manager", bytes: [3]),
-    BootSetMember(path: "LibTessera", bytes: [4]),
-    BootSetMember(path: "system.trfs.root", bytes: digestBytes(targetRoot)),
-    BootSetMember(path: "drivers/nvme", bytes: [5]),
-  ])
+  try packagingCompleteBootSet(slot: slot, targetRoot: targetRoot)
 }
 
 private func write(_ root: URL, _ path: String, _ bytes: [UInt8]) throws {
@@ -135,7 +121,9 @@ private struct PublicationFixture {
   var reportLine: String
 }
 
-private func preparePublication(includeDeltaEdition: Bool = true) throws -> PublicationFixture {
+private func preparePublication(
+  includeDeltaEdition: Bool = true, slotBArchitecture: KernelImageArchitecture = .aarch64
+) throws -> PublicationFixture {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
@@ -153,7 +141,8 @@ private func preparePublication(includeDeltaEdition: Bool = true) throws -> Publ
     sectors: [3: head])
 
   let bootA = try makeBootSet(slot: "A", targetRoot: targetRoot)
-  let bootB = try makeBootSet(slot: "B", targetRoot: targetRoot)
+  let bootB = try packagingCompleteBootSet(
+    slot: "B", targetRoot: targetRoot, architecture: slotBArchitecture)
   let bootSignature = [UInt8]([11, 12, 13, 14])
   let manifestSignature = [UInt8]([21, 22, 23, 24])
   let kernelDigest = try XCTUnwrap(bootA.withUnsafeBytes { kernelImageDigest(ofBootSet: $0) })
@@ -247,11 +236,42 @@ final class PublicationValidationTests: XCTestCase {
   func testACompletePublicationValidates() throws {
     let fixture = try preparePublication()
     defer { remove(fixture.root) }
-    let report = try validateTrainPublication(directory: fixture.root, authority: fixture.authority)
+    let report = try validateTrainPublication(
+      directory: fixture.root, authority: fixture.authority,
+      artifactDrivers: [packagingBootDriverPath])
     let line = "\(report.train.year).\(report.train.month).\(report.train.week) "
       + "\(digestHex(report.systemRoot)) \(report.securityVersion) \(report.wholeImageBytes) "
       + "\(report.deltaBases.count)"
     XCTAssertEqual(line, fixture.reportLine)
+    XCTAssertEqual(report.kernelArchitecture, .aarch64)
+  }
+
+  func testAAndBKernelArchitecturesMustMatch() throws {
+    let fixture = try preparePublication(includeDeltaEdition: false, slotBArchitecture: .x64)
+    defer { remove(fixture.root) }
+    XCTAssertThrowsError(
+      try validateTrainPublication(
+        directory: fixture.root, authority: fixture.authority,
+        artifactDrivers: [packagingBootDriverPath])
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainPublicationValidationError,
+        .bootSetMismatch("A and B kernel architectures differ"))
+    }
+  }
+
+  func testAWrongDriverImageRoleIsRejected() throws {
+    let root = [UInt8](repeating: 1, count: 32).withUnsafeBytes { Digest256($0, at: 0) }
+    let archive = try packagingCompleteBootSet(
+      slot: "A", targetRoot: root, driver: packagingBootSetImage(.systemExecutable))
+    switch checkBootSetArtifact(
+      archive, driverNames: [packagingBootDriverPath], label: "test")
+    {
+    case .success:
+      XCTFail("a system executable must not verify as the boot driver")
+    case .failure:
+      break
+    }
   }
 
   func testASecurityFloorAboveTheTrainIsRejected() throws {

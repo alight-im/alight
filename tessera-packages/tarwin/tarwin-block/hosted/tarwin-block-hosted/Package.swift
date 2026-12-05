@@ -24,6 +24,7 @@ let package = Package(
   dependencies: [
     .package(path: "../.."), .package(path: "../../qos"),
     .package(path: "../../../tarwin-ipc"), .package(path: "../../../tarwin-device"),
+    .package(path: "../../../tarwin-arch-hosted"),
   ],
   targets: [
     blockTarget,
@@ -35,6 +36,7 @@ let package = Package(
         .product(name: "TarwinBlockQos", package: "qos"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
       ], path: "tests/TarwinBlockHostedTests"),
   ] + extraTargets
 )

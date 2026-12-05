@@ -26,6 +26,8 @@ public enum Usb4Registers {
   public static let ringInterruptBase: UInt64 = 0x38200
   public static let capabilities: UInt64 = 0x39640
   public static let reset: UInt64 = 0x39898
+  /// Raw frames carry their CRC and use no hardware EOF/SOF interpretation.
+  public static let ringRaw: UInt32 = 1 << 30
   public static let ringEnable: UInt32 = 1 << 31
   public static let hostRouterReset: UInt32 = 1
   /// Bits 23:16 of the capabilities register; version 2 is encoded 0x40.
@@ -81,7 +83,7 @@ struct RingDescriptor {
     descriptor.phys = phys
     descriptor.fields =
       UInt32(length & 0xfff) | (eof & 0xf) << 12 | (sof & 0xf) << 16
-      | (RingDescFlags.posted & 0xfff) << 20
+      | ((RingDescFlags.posted | RingDescFlags.interrupt) & 0xfff) << 20
     return descriptor
   }
 }
@@ -222,9 +224,22 @@ public final class Usb4ControlChannel {
       if case let .success(address) = memory.allocate(bytes: bytes) { return address }
       return nil
     }
-    guard let txd = allocate(ControlRing.size * 16), let rxd = allocate(ControlRing.size * 16),
-      let txf = allocate(4096), let rxf = allocate(4096)
-    else { return nil }
+    guard let txd = allocate(ControlRing.size * 16) else { return nil }
+    guard let rxd = allocate(ControlRing.size * 16) else {
+      memory.release(txd, bytes: ControlRing.size * 16)
+      return nil
+    }
+    guard let txf = allocate(4096) else {
+      memory.release(txd, bytes: ControlRing.size * 16)
+      memory.release(rxd, bytes: ControlRing.size * 16)
+      return nil
+    }
+    guard let rxf = allocate(4096) else {
+      memory.release(txd, bytes: ControlRing.size * 16)
+      memory.release(rxd, bytes: ControlRing.size * 16)
+      memory.release(txf, bytes: 4096)
+      return nil
+    }
     txDescriptors = txd
     rxDescriptors = rxd
     txFramesBase = txf
@@ -249,12 +264,17 @@ public final class Usb4ControlChannel {
   public func start() throws(DriverError) {
     for ring in [tx, rx] {
       try writeRingEntry(ring)
-      if !ring.isTx {
+      if ring.isTx {
+        registers.write32(ring.optionsBase + 4, 0)
+      } else {
         // Maximum frame size of the receive ring: anything longer is not
-        // delivered.
+        // delivered. Raw mode ignores the EOF/SOF mask; the control channel
+        // nevertheless programs the all-protocols mask the interface expects
+        // there.
         registers.write32(ring.entryBase + 12, UInt32(ControlRing.size) | UInt32(256) << 16)
+        registers.write32(ring.optionsBase + 4, 0xffff_ffff)
       }
-      registers.write32(ring.optionsBase, Usb4Registers.ringEnable)
+      registers.write32(ring.optionsBase, Usb4Registers.ringEnable | Usb4Registers.ringRaw)
     }
     // Post every receive frame.
     for slot in 0..<16 {

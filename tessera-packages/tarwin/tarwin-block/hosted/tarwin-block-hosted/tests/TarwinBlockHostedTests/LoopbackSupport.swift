@@ -76,7 +76,8 @@ struct LoopbackRings: ~Copyable {
 func schedulerLimits(_ device: HostedBlockDevice) -> BlockLimits {
   BlockLimits(
     capacity: device.blocks, blockBytes: UInt32(HostedBlockDevice.blockBytes),
-    maxVectors: 256, flush: true, fua: true, discard: true, zero: true, readOnly: false)!
+    maxVectors: 256, flush: true, fua: true, discard: true, zero: true, readOnly: false,
+    atomicUnit: device.atomicUnit)!
 }
 
 func makeSlots(_ count: Int) -> UnsafeMutableBufferPointer<BlockSlot> {

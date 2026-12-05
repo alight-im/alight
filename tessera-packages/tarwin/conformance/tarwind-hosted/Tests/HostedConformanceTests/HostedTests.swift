@@ -64,6 +64,30 @@ final class HostedTests: XCTestCase {
     XCTFail("continuation did not complete")
     return nil
   }
+  private func outcome(_ kernel: Tarwind, _ process: TarwindProcessID, _ number: UInt64,
+    _ words: UInt64...) -> CallOutcome {
+    var args = CallRegisters()
+    for (i, word) in words.enumerated() { args[i] = word }
+    var registers = TarwinCallRegisters(number: number, arguments: args)
+    return kernel.gate.call(process: process, registers: &registers)
+  }
+  private func mappedWord(_ kernel: Tarwind, _ process: TarwindProcessID,
+    value: UInt64 = 0, hint: UInt64) throws -> (memory: UInt64, address: UInt64) {
+    let page: UInt64 = 16384
+    let memory = call(kernel, process, TarwinCall.memoryCreate, page, 0).first
+    XCTAssertNotEqual(memory, 0)
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    input.withUnsafeMutableBytes { bytes in
+      for i in 0..<8 { bytes[i] = UInt8((value >> UInt64(i * 8)) & 0xff) }
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      memory, 0, input.address, 8).code, 0)
+    let mapped = call(kernel, process, TarwinCall.memoryMap,
+      memory, 0, page, 3, 0, hint)
+    XCTAssertEqual(mapped.code, 0)
+    XCTAssertNotEqual(mapped.first, 0)
+    return (memory, mapped.first)
+  }
   func testObjectsHandlesRightsAndNamespaceIsolation() throws {
     let (kernel, _, process) = try boot()
     defer { kernel.shutdown() }
@@ -160,6 +184,71 @@ final class HostedTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.channelRead, pair.second, 4096, 2, 8192, 1).code, 1)
     XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, pair.first).code, 0)
     XCTAssertEqual(call(kernel, process, TarwinCall.channelPeek, pair.second).code, 27)
+  }
+  func testSynchronizationComparisonValidationAndDeadline() throws {
+    let (kernel, _, process) = try boot()
+    defer { kernel.shutdown() }
+    let (_, address) = try mappedWord(kernel, process, value: 7, hint: UInt64(1) << 43)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait32, address, 3, .max).code, 23)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait64, address, 3, .max).code, 23)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait32, address + 1, 0, .max).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait64, address + 4, 0, .max).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait32, 0, 0, .max).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait32,
+      UInt64(1) << 40, 0, .max).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait32,
+      address, UInt64(1) << 32, .max).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait32, address, 7, 1).code, 25)
+  }
+  func testSynchronizationWakeConnectsAcrossMappingsOfOneObject() throws {
+    let (kernel, _, process) = try boot()
+    defer { kernel.shutdown() }
+    let (memory, first) = try mappedWord(kernel, process, hint: UInt64(1) << 43)
+    let second = call(kernel, process, TarwinCall.memoryMap,
+      memory, 0, 16384, 3, 0, UInt64(2) << 43)
+    XCTAssertEqual(second.code, 0)
+    guard case .blocked(let token) = outcome(kernel, process, TarwinCall.syncWait32,
+      first, 0, .max)
+    else { return XCTFail("matching wait must block") }
+    let wake = call(kernel, process, TarwinCall.syncWake, second.first, 1)
+    XCTAssertEqual(wake.code, 0)
+    XCTAssertEqual(wake.first, 1)
+    XCTAssertEqual(completion(kernel, token)?.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWake, first, 1).first, 0)
+  }
+  func testSynchronizationRequeueMovesWaiterToTargetBacking() throws {
+    let (kernel, _, process) = try boot()
+    defer { kernel.shutdown() }
+    let (_, source) = try mappedWord(kernel, process, hint: UInt64(1) << 43)
+    let (_, target) = try mappedWord(kernel, process, hint: UInt64(2) << 43)
+    guard case .blocked(let token) = outcome(kernel, process, TarwinCall.syncWait32,
+      source, 0, .max)
+    else { return XCTFail("matching wait must block") }
+    let moved = call(kernel, process, TarwinCall.syncRequeue, source, 0, target, 1)
+    XCTAssertEqual(moved.code, 0)
+    XCTAssertEqual(moved.first, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWake, source, 1).first, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWake, target, 1).first, 1)
+    XCTAssertEqual(completion(kernel, token)?.code, 0)
+  }
+  func testSynchronizationWait64AndCancellation() throws {
+    let (kernel, _, process) = try boot()
+    defer { kernel.shutdown() }
+    let wide: UInt64 = 0xfedc_ba98_7654_3210
+    let (_, address) = try mappedWord(kernel, process, value: wide, hint: UInt64(1) << 43)
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWait64,
+      address, wide &+ 1, .max).code, 23)
+    guard case .blocked(let waiting) = outcome(kernel, process, TarwinCall.syncWait64,
+      address, wide, .max)
+    else { return XCTFail("matching wide wait must block") }
+    XCTAssertTrue(kernel.gate.cancel(waiting))
+    XCTAssertEqual(completion(kernel, waiting)?.code, 26)
+    XCTAssertFalse(kernel.gate.cancel(waiting))
+    guard case .blocked(let woken) = outcome(kernel, process, TarwinCall.syncWait64,
+      address, wide, .max)
+    else { return XCTFail("matching wide wait must block again") }
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWake, address, 1).first, 1)
+    XCTAssertEqual(completion(kernel, woken)?.code, 0)
   }
   func testMonotonicTimeAndSplitAddressWait() throws {
     let (kernel, _, process) = try boot()

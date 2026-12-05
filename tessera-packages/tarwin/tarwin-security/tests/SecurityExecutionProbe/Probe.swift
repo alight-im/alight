@@ -30,8 +30,8 @@ func symbol(_ index: UInt64) -> UInt64
 @_extern(c, "probe_feature")
 func feature(_ index: UInt64) -> UInt64
 
-/// Translation on through `root`, with every section 25.2 protection the
-/// machine has.
+/// Translation on through `root`, with the baseline section 25.2 controls.
+/// Optional key and overlay mechanisms are activated by their ports below.
 @_extern(c, "probe_enable_protections")
 func enableProtections(_ root: UInt64)
 
@@ -972,8 +972,19 @@ func protectedData(_ report: inout Report) {
   }
   guard let keys = X64ProtectionKey(cpus: ProbeCPUs(), key: Machine.protectionKey),
     let open = pinned.take(Int.self, 1),
-    let keyed = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.keyed)),
-    x64WriteSupervisorProtectionKeys(keys.closedKeys(x64ReadSupervisorProtectionKeys())),
+    let keyed = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.keyed))
+  else {
+    report.check(suite, "key-port", "built", false)
+    return
+  }
+  let installed = keys.install()
+  // IA32_PKRS exists only once installation has enabled the mechanism.
+  let keyClosed = installed && (X64SupervisorProtectionKeys.pkrsPair(
+    x64ReadSupervisorProtectionKeys(), key: Machine.protectionKey)?.writeDisabled ?? false)
+  report.check(
+    suite, "key-install", "closed",
+    installed && (x64ReadControl4() & X64CR4.pks) != 0 && keyClosed)
+  guard installed,
     let keyedPort = KeyedProtectedMemoryPort(
       hardware: keys, words: keyed, pageWordCount: pageWords, pageCount: 3, open: open)
   else {

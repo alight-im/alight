@@ -1,5 +1,6 @@
 import Foundation
 import TarwinBoot
+import TarwinImage
 import TarwinUpdate
 
 // Carried-media layout. Recovery reads a train from the FAT volume's
@@ -48,16 +49,22 @@ public struct RecoveryBootSetReport: Equatable {
   public var kernelDigest: Digest256
   public var kernelOptions: UInt64
   public var debugImage: Bool
+  /// The kernel architecture the complete recovery artifact verified as.
+  /// Caller-supplied test authentication boundaries may leave this nil;
+  /// production recovery authentication always establishes it.
+  public var kernelArchitecture: KernelImageArchitecture?
 
   public init(
     securityVersion: UInt64, systemRoot: Digest256, kernelDigest: Digest256,
-    kernelOptions: UInt64, debugImage: Bool
+    kernelOptions: UInt64, debugImage: Bool,
+    kernelArchitecture: KernelImageArchitecture? = nil
   ) {
     self.securityVersion = securityVersion
     self.systemRoot = systemRoot
     self.kernelDigest = kernelDigest
     self.kernelOptions = kernelOptions
     self.debugImage = debugImage
+    self.kernelArchitecture = kernelArchitecture
   }
 }
 
@@ -456,6 +463,18 @@ typealias RecoveryBootSetAuthentication =
   (_ archive: [UInt8], _ signature: [UInt8], _ train: TarwinTrainVersion) throws
     -> RecoveryBootSetReport
 
+/// Bootable media is one machine's train and recovery boot set. Production
+/// validation proves both architectures; a cross-architecture pair would be
+/// an artifact that either cannot boot recovery or cannot install its train.
+func requireMatchingRecoveryArchitecture(
+  train: TrainPublicationReport, bootSet: RecoveryBootSetReport
+) throws {
+  guard let trainArchitecture = train.kernelArchitecture,
+    let recoveryArchitecture = bootSet.kernelArchitecture,
+    trainArchitecture == recoveryArchitecture
+  else { throw TrainRecoveryMediaError.invalidRecoveryBootSet("kernel architecture") }
+}
+
 /// Stage a validated train package as carried media. `output` becomes the
 /// root of a directory tree whose `EFI/TARWIN/TRAIN` contents may be copied
 /// onto FAT media; it must not already exist. The archive authenticates end
@@ -498,6 +517,7 @@ public func stageBootableRecoveryMedia(
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
       archive: input.archive, signature: input.signature, options: options, train: report.train)
+    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
     try stageMediaTree(
       from: extraction, output: output,
       recoveryBootSet: input)
@@ -519,6 +539,7 @@ public func validateBootableRecoveryMedia(
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
       archive: input.archive, signature: input.signature, options: options, train: report.train)
+    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
     try checkBootableMediaTree(
       URL(fileURLWithPath: media, isDirectory: true), against: extraction,
       recoveryArchive: input.archive, recoverySignature: input.signature)
