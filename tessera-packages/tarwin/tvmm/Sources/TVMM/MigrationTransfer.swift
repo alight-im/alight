@@ -12,7 +12,9 @@
 /// already accepted remain valid independent records, positions advance only
 /// for them, and the operation can be retried. Dirty bitmaps supplied after a
 /// failure must remain cumulative since the last successful pass; clearing
-/// them then can lose a page that was never copied.
+/// them then can lose a page that was never copied. Cancellation closures are
+/// called synchronously from the emission operation; a cancel request made
+/// from another thread needs the caller's own thread-safe token.
 public struct MigrationSourceTransfer: Sendable {
   public let epoch: UInt64
   public let memoryBytes: UInt64
@@ -154,18 +156,6 @@ public struct MigrationSourceTransfer: Sendable {
     return true
   }
 
-  private mutating func finishMemory(
-    emit: (MigrationFrame, [UInt8]) -> Bool
-  ) -> Bool {
-    guard !memoryFinished else { return true }
-    let frame = MigrationFrame(
-      epoch: epoch, sequence: memorySequence, pageShift: pageShift, content: .finish)
-    guard let wire = encodeMigrationFrame(frame), emit(frame, wire) else { return false }
-    memorySequence += 1
-    memoryFinished = true
-    return true
-  }
-
   /// Stop the machine, copy the final dirty bitmap, terminate memory, and emit
   /// every stopped CPU/device record. The machine-side stop evidence is the
   /// caller's; this operation enters Checkpoint's stopped phase before copying
@@ -212,16 +202,6 @@ public struct MigrationSourceTransfer: Sendable {
     defer {
       if memoryCancelHit || stateCancelHit { cancelled = true }
     }
-    let emittingMemory = { (frame: MigrationFrame, wire: [UInt8]) in
-      if !memoryCancelHit, cancellation() { memoryCancelHit = true }
-      guard !memoryCancelHit else { return false }
-      return emitMemory(frame, wire)
-    }
-    let emittingState = { (frame: MigrationStateFrame, wire: [UInt8]) in
-      if !stateCancelHit, cancellation() { stateCancelHit = true }
-      guard !stateCancelHit else { return false }
-      return emitState(frame, wire)
-    }
     if checkpoint.phase == .precopy {
       guard checkpoint.stopped(cpusExited, dmaDrained, inputsFrozen) else { return false }
     }
@@ -237,12 +217,22 @@ public struct MigrationSourceTransfer: Sendable {
         pageShift: pageShift,
         read: readMemory
       ) { frame, wire in
-        guard emittingMemory(frame, wire) else { return false }
+        if !memoryCancelHit, cancellation() { memoryCancelHit = true }
+        guard !memoryCancelHit, emitMemory(frame, wire) else { return false }
         acceptedMemory += 1
         return true
       }
       memorySequence += acceptedMemory
-      guard dirtyEmitted, finishMemory(emit: emittingMemory) else { return false }
+      guard dirtyEmitted else { return false }
+      if !memoryCancelHit, cancellation() { memoryCancelHit = true }
+      guard !memoryCancelHit else { return false }
+      let finish = MigrationFrame(
+        epoch: epoch, sequence: memorySequence, pageShift: pageShift, content: .finish)
+      guard let wire = encodeMigrationFrame(finish), emitMemory(finish, wire) else {
+        return false
+      }
+      memorySequence += 1
+      memoryFinished = true
     }
 
     var staged = checkpoint
@@ -266,7 +256,8 @@ public struct MigrationSourceTransfer: Sendable {
       case .finish:
         break
       }
-      guard emittingState(frame, wire) else { return false }
+      if !stateCancelHit, cancellation() { stateCancelHit = true }
+      guard !stateCancelHit, emitState(frame, wire) else { return false }
       staged = recorded
       acceptedObjects += 1
       nextStateSequence = frame.sequence + 1

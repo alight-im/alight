@@ -41,7 +41,7 @@ public func perfettoEvent(
   _ uuid: UInt64, _ monotonicNs: UInt64, _ kind: TrackType, _ category: String,
   _ name: String, _ counterBits: UInt64, subject: UInt64? = nil, value: UInt64? = nil,
   flow: UInt64? = nil, terminateFlow: Bool = false, argsHex: String? = nil,
-  annotations: [(String, UInt64)] = []
+  annotations: [(String, UInt64)] = [], textAnnotations: [(String, String)] = []
 ) -> [UInt8] {
   let t: UInt64 =
     switch kind {
@@ -68,6 +68,12 @@ public func perfettoEvent(
     var arg: [UInt8] = []
     dataField(&arg, 10, Array(label.utf8))  // DebugAnnotation.name
     integerField(&arg, 3, number)  // uint_value
+    dataField(&event, 4, arg)
+  }
+  for (label, text) in textAnnotations {
+    var arg: [UInt8] = []
+    dataField(&arg, 10, Array(label.utf8))  // DebugAnnotation.name
+    dataField(&arg, 6, Array(text.utf8))  // string_value
     dataField(&event, 4, arg)
   }
   if let argsHex {

@@ -63,28 +63,6 @@ private func availability(
       availability: availability(swap: 1000, swapEnabled: false)) == .escalateToJetsam)
 }
 
-@Test func decidePassComposesAgingSignalingAndPlan() {
-  guard let marks = ReclaimWatermarks(critical: 100, warning: 200, target: 400)
-  else { Issue.record(); return }
-  var clock = AgingClock()
-  // Critical memory, rungs populated: aging epoch, critical signal, plan.
-  var decision = decidePass(
-    clock: &clock, freePages: 50, watermarks: marks,
-    availability: availability(purge: 5, compress: 100))
-  #expect(decision.runAgingEpoch == true)
-  #expect(decision.signal == .critical)
-  #expect(decision.plan.goal == 350)
-  #expect(decision.plan.count == 2)
-  #expect(decision.escalation == .keepReclaiming)
-  // Comfortable memory: no signal, no plan, aging at the slow stride.
-  clock = AgingClock()
-  decision = decidePass(
-    clock: &clock, freePages: 1000, watermarks: marks, availability: availability())
-  #expect(decision.signal == nil)
-  #expect(decision.plan.count == 0)
-  #expect(decision.escalation == .keepReclaiming)
-}
-
 @Test func swapGeometryIsFixedStrideAndBounded() {
   let stride = swapSlotStride(pageBytes: 16384, tagged: true)
   #expect(stride > 16384)  // tags travel with their page

@@ -1,4 +1,56 @@
 # Tarwin specification audit
+Round 119, first increment, at 16312: fold the Tarwin-affecting landed
+changes of 16283 to 16312. They are 16283 (KMetal hardware performance
+counters as exclusive device resources, with the counter-authority
+decision recorded centrally as GP-086; sections 22 and 28), 16284
+(hosted user-mode kernel conformance execution wired into macOS platform
+tests; section 34), 16285 (the PL2303 twelve-megabit direct rate and TB
+exponent encoding corrected; section 19), 16286 (tarboot ownership
+coverage made piecewise across sorted adjacent firmware descriptors,
+implementing BO-101 in the producer; section 6), 16287 (terminal stream
+service completion made an explicit machine responsibility; section 19),
+16288 (hosted Mach memory-entry mappings given the protection-mask form
+the kernel interface requires while the entry still clips access;
+section 13), 16291 (NVMe Write Zeroes support and its hard ceiling read
+exactly from WZSL, including a nonzero WZSL with the ONCS bit clear;
+section 20), 16292 (the x64 kernel floating-point probe held to the
+24 KiB stack budget; sections 8 and 34), 16293 (SuperSpeed UAS tagged
+data streams posted before the command, with READ_READY and WRITE_READY
+gating only streamless pipes; sections 19 and 20), 16296 (production
+boot entropy transfer evidenced through the hosted machine instruction,
+including off-CPU and partial-fill refusal; sections 5 and 34), 16298
+(hosted Metal presentation validation wired into platform tests;
+sections 22 and 34), 16299 (terminal job standings projected as
+terminating policy and attributed as the jobKilled death claimant,
+TA-005; section 11), 16301 (streamless restart machines kept
+source-compatible through an explicitly empty terminal-completion
+default while stream-service machines still implement it themselves;
+section 19), 16302 (the loader execution probe binds signed image
+records, proves rollback of a missing import resolution and applies
+relocated, authenticated and function-import writes; sections 7, 25 and
+34), 16304 (lowering a memory-footprint limit starts a bounded victim-
+order scan that terminates existing over-limit processes without waiting
+for their footprints to change; sections 13 and 14) and 16307 (the
+Objects/IPC, Scheduling and Time kernel conformance guests wired into
+platform tests; section 34). Sequence 16289 is a merged repetition of
+the volatile-purge implementation already folded at 16270 and lists no
+landed file change. Sequence 16303 repairs noncopyable benchmark
+captures and changes no rule. Sequence 16308 is this audit's round-118
+increment landing and has no implementation change. Sequences 16290,
+16294, 16295, 16297, 16300, 16305, 16306 and 16309 to 16312 have no
+Tarwin implementation change in their landed paths. Sequences from 16313
+remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: the KMetal counter
+README introduced its adapter-wide profiling-authority choice without a
+train identifier; it is recorded centrally as GP-086. TA-004 is updated
+to the package row's current exact lifecycle-publication text after
+16299 added the in-flight publication-bit rule, and TA-005 is copied
+from `tarwin-task/decisions.md`. Distinct colliding identifiers AR-045,
+RC-014 and SY-001 still require implementer renumbering.
+
 Round 118, first increment, at 16282: fold the Tarwin-affecting landed
 changes of 16205 to 16282. They are 16205 (image-instance attachment
 ownership in loader memory; sections 7, 13 and 25), 16206 (tvmm fails

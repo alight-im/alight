@@ -190,6 +190,7 @@ public final class UsbCcidDriver {
 
   private enum Stage: Equatable {
     case powerOn
+    case pps
     case parameters(asked: Bool)
     case fieldSize
     case powerOff
@@ -216,6 +217,11 @@ public final class UsbCcidDriver {
     var voltages: [UInt8] = []
     var atr: [UInt8] = []
     var answer: SmartCardAnswerToReset?
+    // Protocol negotiation: the selection offered to the card and the
+    // protocol and speed it puts in force when the card takes it.
+    var ppsRequest: [UInt8] = []
+    var ppsProtocol: SmartCardProtocol = .t0
+    var ppsSpeed: UInt8 = 0x11
     // Exchange.
     var apdu: [UInt8] = []
     var command: SmartCardCommand?
@@ -983,6 +989,25 @@ public final class UsbCcidDriver {
 
   // MARK: Steps
 
+  /// The SetParameters command that puts the reader on the protocol and
+  /// speed the card is spoken to with.
+  private func parametersCommand(
+    _ answer: SmartCardAnswerToReset, link: SmartCardProtocol, speed: UInt8
+  ) -> Command {
+    let convention: UInt8 = answer.inverseConvention ? 2 : 0
+    var data: [UInt8]
+    switch link {
+    case .t0:
+      data = [speed, convention, answer.guardTime, answer.waitingInteger, 0]
+    case .t1:
+      data = [
+        speed, 0x10 | convention | (answer.usesCRC ? 1 : 0), answer.guardTime,
+        answer.waitingIntegers, 0, answer.informationFieldSize, 0,
+      ]
+    }
+    return Command(kind: .setParameters, specific: (link.rawValue, 0, 0), data: data)
+  }
+
   private func step(
     _ index: Int, _ work: Work, _ message: UsbCcidMessage, _ result: inout UsbCcidService
   ) {
@@ -1015,7 +1040,7 @@ public final class UsbCcidDriver {
         slots[index].work = work
         return
       }
-      guard let link = answer.initialProtocol, function.protocols.contains(link) else {
+      guard let initial = answer.initialProtocol, function.protocols.contains(initial) else {
         slots[index].work = work
         endWithoutPower(index, .unsupported)
         return
@@ -1024,19 +1049,55 @@ public final class UsbCcidDriver {
       // first protocol offered at the default speed, or what a card in
       // specific mode names.
       let speed = answer.specificMode.map { $0 & 0x10 == 0 } == true ? answer.speed : 0x11
-      let convention: UInt8 = answer.inverseConvention ? 2 : 0
-      var data: [UInt8]
-      switch link {
-      case .t0:
-        data = [speed, convention, answer.guardTime, answer.waitingInteger, 0]
-      case .t1:
-        data = [
-          speed, 0x10 | convention | (answer.usesCRC ? 1 : 0), answer.guardTime,
-          answer.waitingIntegers, 0, answer.informationFieldSize, 0,
-        ]
+      if answer.specificMode == nil {
+        // A card in negotiable mode takes one protocol and parameters
+        // selection (ISO/IEC 7816-3 section 9): T=1 where the card
+        // offers it and the reader speaks it, at the fastest speed the
+        // card's TA1 names, when either improves on what the reset left
+        // in force. The reader carries the exchange's characters as it
+        // does the protocol's own.
+        var proposed = initial
+        if answer.offered.contains(.t1), function.protocols.contains(.t1) { proposed = .t1 }
+        if proposed != initial || answer.speed != 0x11 {
+          var request: [UInt8] = [0xff, proposed.rawValue]
+          if answer.speed != 0x11 {
+            request[1] |= 0x10
+            request.append(answer.speed)
+          }
+          request.append(request.reduce(0, ^))
+          work.stage = .pps
+          work.ppsRequest = request
+          work.ppsProtocol = proposed
+          work.ppsSpeed = answer.speed
+          work.pending = Command(kind: .transferBlock, data: request)
+          slots[index].work = work
+          return
+        }
       }
       work.stage = .parameters(asked: false)
-      work.pending = Command(kind: .setParameters, specific: (link.rawValue, 0, 0), data: data)
+      work.pending = parametersCommand(answer, link: initial, speed: speed)
+      slots[index].work = work
+
+    case .pps:
+      guard let answer = work.answer else { return }
+      if failure == .cardRemoved {
+        end(index, failure, &result)
+        return
+      }
+      // The card took the offer when it answered with the request's
+      // echo. Any other outcome — the card is mute, the reader could
+      // not carry the exchange, the echo is not the request — leaves
+      // the card as the reset left it, and it is spoken to with that.
+      let agreed = failure == nil && kind == .dataBlock && message.data == work.ppsRequest
+      guard let initial = answer.initialProtocol, function.protocols.contains(initial) else {
+        slots[index].work = work
+        endWithoutPower(index, .unsupported)
+        return
+      }
+      work.stage = .parameters(asked: false)
+      work.pending = parametersCommand(
+        answer, link: agreed ? work.ppsProtocol : initial,
+        speed: agreed ? work.ppsSpeed : 0x11)
       slots[index].work = work
 
     case .parameters(let asked):

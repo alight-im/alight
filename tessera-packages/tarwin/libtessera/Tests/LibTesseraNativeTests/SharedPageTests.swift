@@ -89,6 +89,71 @@ final class GenerationPublisher: @unchecked Sendable {
   }
 }
 
+@Test func theGenerationPageWriterMakesRestoreUnavailableBeforeRepublishing() throws {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+  defer { storage.deallocate() }
+  guard let writer = GenerationPageWriter(freshPage: storage) else {
+    Issue.record("the writer refused a fresh page")
+    return
+  }
+  let page = try #require(GenerationPage(page: UnsafeRawBufferPointer(storage)))
+
+  // The initial all-zero page is unpublished, and a publication outside the
+  // replacement protocol is refused rather than inventing a first generation.
+  #expect(page.current() == nil)
+  #expect(!writer.publish(low: 7, high: 9))
+
+  // The restore window is explicit: the old generation cannot be observed
+  // while fresh entropy and the replacement generation are being prepared.
+  #expect(writer.invalidate())
+  #expect(page.current() == nil)
+  #expect(!writer.invalidate())
+  #expect(writer.publish(low: 7, high: 9))
+  #expect(page.current() == .virtualMachine(low: 7, high: 9))
+
+  // When the replacement is already known, one convenience operation still
+  // passes through the unavailable state before readers can observe it.
+  #expect(writer.replace(low: 0, high: 0))
+  #expect(page.current() == .physical)
+}
+
+@Test func generationPageWriterRefusesWrongStorageAndExhaustion() throws {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0xAA)
+  let whole = UnsafeMutableRawBufferPointer(storage)
+  func writerAccepted(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
+    guard let writer = GenerationPageWriter(freshPage: bytes) else { return false }
+    return writer.invalidate()
+  }
+  #expect(!writerAccepted(UnsafeMutableRawBufferPointer(rebasing: whole[8...])))
+  #expect(!writerAccepted(UnsafeMutableRawBufferPointer(rebasing: whole[..<64])))
+  #expect(!writerAccepted(UnsafeMutableRawBufferPointer(start: nil, count: 0)))
+
+  guard let writer = GenerationPageWriter(freshPage: storage) else {
+    Issue.record("the writer refused a fresh page")
+    return
+  }
+  // A writer takes a fresh page: no bytes of the former memory survive.
+  #expect(storage.allSatisfy { $0 == 0 })
+
+  let words = storage.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
+  words[GenerationPageLayout.sequence].store(UInt64.max - 3, ordering: .sequentiallyConsistent)
+  #expect(writer.invalidate())
+  #expect(writer.publish(low: 1, high: 2))
+  let page = try #require(GenerationPage(page: UnsafeRawBufferPointer(storage)))
+  #expect(page.current() == .virtualMachine(low: 1, high: 2))
+
+  // The next replacement could not complete without wrapping the publication
+  // sequence. Refuse before opening it, preserving the last complete state.
+  #expect(!writer.invalidate())
+  #expect(page.current() == .virtualMachine(low: 1, high: 2))
+
+  words[GenerationPageLayout.sequence].store(UInt64.max, ordering: .sequentiallyConsistent)
+  #expect(!writer.publish(low: 3, high: 4))
+  #expect(page.current() == nil)
+}
+
 @Test func theGenerationPageSaysWhichMachineThisIs() throws {
   let kernel = GenerationPublisher()
   let page = try #require(kernel.reader)

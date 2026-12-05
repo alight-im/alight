@@ -463,8 +463,10 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       pageSize: serviceTransfers.pageSize)
     // A payload carried copy-on-write is not first copied into capture
     // storage. Its wire header alone is read for routing, exactly as the
-    // asynchronous call path does; the pages themselves are captured by the
-    // transfer owner inside the channel write.
+    // asynchronous call path does. The capture itself may revoke translations
+    // or copy fallback bytes inside the memory manager, so prepare it before
+    // the CPU, handle-table, service and channel work below; the channel
+    // commit consumes that one prepared token.
     var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
     if copyOnWrite {
       let read = withUnsafeMutableBytes(of: &head) { raw in
@@ -475,6 +477,8 @@ extension KernelServiceContext: BlockingChannelCallCaller {
         settle()
         return .failed(code: 1)
       }
+      serviceTransfers.prepareChannelCapture(
+        address: parameters.requestAddress, byteCount: requestByteCount)
     }
     let captured = unsafe memory.withCaptured(
       names: parameters.requestHandlesAddress..<parameters.requestHandlesAddress
@@ -547,6 +551,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
         return done()
       }
     }
+    if copyOnWrite { serviceTransfers.finishChannelCapture() }
     if captured == nil { start = .failed(code: 1) }
     settle()
     return start

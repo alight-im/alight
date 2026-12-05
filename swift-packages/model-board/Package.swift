@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 import PackageDescription
 
 /// ModelBoard's release version. CI releases it when it names the current
@@ -10,7 +10,7 @@ let errorCheck: [Target.PluginUsage] = [.plugin(name: "SwallowedErrorCheck", pac
 
 let package = Package(
   name: "ModelBoard",
-  platforms: [.macOS(.v13), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
+  platforms: [.macOS(.v26), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
   products: [.library(name: "ModelBoard", targets: ["ModelBoard"])],
   dependencies: [.package(path: "../swallowed-error-check")],
   targets: [

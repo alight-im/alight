@@ -68,6 +68,10 @@ Implemented suites so far:
 | `allocator.type-isolation` | Exact type-keyed heap zones: a freed slot is never reissued to another type, while the owning type can reuse it after quarantine |
 | `allocator.zero-tag-quarantine` | Allocation zero-fill, synchronous memory-tag issue/free/reuse access behavior, and the untagged heap's quarantine grace interval |
 | `allocator.failure` | Invalid-shape refusal, clean exhaustion without phantom charging, single-attempt contexts and externally driven reclamation retry |
+| `security.speculation-cpu-model` | Train-versioned CPU mitigation-table admission, mandatory per-model mitigation completeness, sibling-job confinement and cross-job predictor-barrier policy |
+| `security.capability-only` | Capability-only sandbox authority: every ambient-authority form refused, malformed/missing/escaped capabilities rejected and exact family/right admission |
+| `security.cpu-admission` | Mandatory aarch64, x64 and rv64 feature admission, exact virtualization-backend alternatives, cross-architecture refusal and whole-SMP-set rejection |
+| `security.key-isolation` | Sealed-boot, user and file-system key state isolation, exact measurement/reference proof binding, relock, retirement and backend zeroization ownership |
 | `power.10000-cycles` | The production suspend-cycle suite at its full 10,000-cycle count over real hosted-CPU parking, memory self-refresh, device-plane ordering and wake-alarm interruption |
 | `power.connected-standby` | Connected-standby admission, maintenance wake handling and return to Running over the same production suspend path |
 | `power.wake` | Wake-source ownership and authority, fixed network-pattern validation, sleep arming rollback and deferred process teardown |

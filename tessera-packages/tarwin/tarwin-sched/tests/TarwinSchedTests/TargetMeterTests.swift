@@ -289,7 +289,7 @@ final class TargetMeterTests: XCTestCase {
       storage.meter.recordWake(qos: SchedClass.interactive, nanoseconds: value >> 40)
     }
     var missed: UInt8 = 0
-    measure {
+    measureOperations {
       for round in 0..<4_096 {
         value = value &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
         storage.meter.recordWake(qos: SchedClass.interactive, nanoseconds: value >> 40)
@@ -316,7 +316,7 @@ final class TargetMeterTests: XCTestCase {
     }
     var now: UInt64 = 1_000
     var woken: UInt64 = 0
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         now += 1_000
         inner.clock = now

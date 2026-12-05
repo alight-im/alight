@@ -19,3 +19,4 @@ frame probe_exception 72
 # them lead to its failure exit, the symbol the link gives the kernel upcalls.
 calls tarwin_x64_thread_entry probe_fail
 calls tarwin_x64_ap64_common probe_fail
+calls tarwin_x64_secondary_high_half_entry probe_fail

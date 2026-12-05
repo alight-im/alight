@@ -286,7 +286,11 @@ table, so the handles of a direct message leave the sender's table at the
 switch and wait in the receiving thread's area in transit; that thread
 installs them in its own table when it runs (IP-080). A message of up to
 128 bytes and 4 handles therefore switches directly, with no copy through
-a channel's kernel buffers; a larger one goes through the channel.
+a channel's kernel buffers; a larger one goes through the channel. In the
+copy-on-write size range the sleeping capture of a blocking call's request
+is prepared before the CPU, handle-table, service and channel commit work;
+the commit consumes that one preparation, and a refusal before the commit
+releases it unused.
 
 When the table of the thread that runs has no room for the handles, a
 `Channel.call` fails with `TooManyHandles` and the reply's handles are

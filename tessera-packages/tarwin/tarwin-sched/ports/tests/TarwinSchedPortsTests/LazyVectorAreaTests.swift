@@ -301,7 +301,7 @@ final class LazyVectorAreaTests: XCTestCase {
     }
     var released = true
     var reassigned = true
-    measure {
+    measureOperations {
       for _ in 0..<32 {
         for thread in UInt64(1)...UInt64(count) {
           released = released && bank.release(thread: thread)
@@ -324,7 +324,7 @@ final class LazyVectorAreaTests: XCTestCase {
       XCTAssertNotNil(bank.prepareArea(thread: thread))
     }
     var observed: UInt64 = 0
-    measure {
+    measureOperations {
       for round in UInt64(0)..<UInt64(64) {
         for thread in UInt64(1)...UInt64(count) {
           observed &+= bank.area(thread: thread)?.address ?? round
