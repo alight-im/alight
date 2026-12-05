@@ -518,3 +518,58 @@ private func tarwinRoot() -> URL {
   // What a test prints is not the framework's line.
   #expect(!swiftTestHasKnownIssues(in: "the list of known issues is empty"))
 }
+
+
+private func writeExecutable(_ text: String, at url: URL) throws {
+  try text.write(to: url, atomically: true, encoding: .utf8)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+}
+
+@Test func swiftqDiscoveryUsesPathAndOverrideWithoutFallingBackToDirectCompilation() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let bin = root.appendingPathComponent("bin")
+  try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let swiftq = bin.appendingPathComponent("swiftq")
+  let custom = bin.appendingPathComponent("customq")
+  for file in [swiftq, custom] { try writeExecutable("#!/bin/sh\nexit 0\n", at: file) }
+
+  #expect(hostSwiftQCommand(environment: ["PATH": bin.path]) == swiftq.path)
+  #expect(hostSwiftQCommand(environment: ["PATH": bin.path, "TARWIN_SWIFTQ": "customq"]) == custom.path)
+  #expect(hostSwiftQCommand(environment: ["TARWIN_SWIFTQ": custom.path]) == custom.path)
+  #expect(hostSwiftQCommand(environment: ["PATH": bin.path, "TARWIN_SWIFTQ": "missingq"]) == nil)
+  #expect(hostSwiftQCommand(environment: ["PATH": root.appendingPathComponent("empty").path]) == nil)
+}
+
+@Test func swiftTestsAreSubmittedThroughTheQueueRatherThanExecutedDirectly() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let nice = root.appendingPathComponent("nice")
+  let swiftq = root.appendingPathComponent("swiftq")
+  try writeExecutable("""
+    #!/bin/sh
+    shift 2
+    exec "$@"
+    """, at: nice)
+  try writeExecutable("""
+    #!/bin/sh
+    printf '%s\n' "$@" >"$CAPTURE/arguments"
+    printf '%s\n' '✔ Test run with 1 tests in 0 suites passed after 0.001 seconds.'
+    """, at: swiftq)
+
+  let entry = HostSuiteEntry(
+    "queue.fake", suite: "objects-ipc", package: "conformance", filter: "FakeTests",
+    relatedCases: ["ipc.ring"])
+  let result = runSwiftTest(
+    entry: entry, package: "/package-under-test", output: root,
+    swiftq: swiftq.path, swift: "/swift-under-test", nice: nice.path,
+    environment: ["CAPTURE": root.path])
+  #expect(result.status == .pass)
+  let arguments = try String(contentsOf: root.appendingPathComponent("arguments"), encoding: .utf8)
+    .split(separator: "\n").map(String.init)
+  #expect(arguments == [
+    "run", "/swift-under-test", "test", "--package-path", "/package-under-test",
+    "--filter", "FakeTests", "-j", "2",
+  ])
+}

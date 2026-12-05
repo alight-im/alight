@@ -214,7 +214,11 @@ probe_trap:
     sret
 
 .section .rodata,"a",@progbits
+#ifdef RV64_SV57_PROBE
+pass_message: .asciz "RV64-SV57-TRANSLATION\n"
+#else
 pass_message: .asciz "RV64-LIVE-TRANSLATION\n"
+#endif
 asid_message: .asciz "RV64-ASID-SWITCHES\n"
 fail_message: .asciz "FAIL "
 

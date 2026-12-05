@@ -70,6 +70,11 @@ public enum MutexUnlockResult: Equatable {
 /// successful handoff transfers ownership before the wake is reported, so no
 /// race can relock the mutex ahead of the awakened owner. Thread identifiers
 /// are nonzero scheduler identifiers and must fit in 32 bits.
+///
+/// Acquisition is a thread-context operation, but its timeout or cancellation
+/// can be interrupt-driven. Where interrupt context can enter the same mutex,
+/// use the `Interrupts` forms of every gate-protected operation; the unmasked
+/// forms are for callers that already hold outer interrupt exclusion.
 public struct KernelMutex: ~Copyable {
   private let ownerWord = Atomic<UInt64>(0)
   private let ownerBaseContext = Atomic<UInt64>(0)
@@ -150,45 +155,28 @@ public struct KernelMutex: ~Copyable {
     return true
   }
 
-  @_semantics("tarwin.context.any")
-  public borrowing func lock(
-    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool
-  ) -> MutexAcquireResult {
-    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
-    if owner() == thread { return .invalid }
-    #if TARWIN_LOCK_ORDER
-      // A sleeping wait is an ordering edge too: the opposite order in
-      // another thread would be a deadlock even though this thread has not
-      // been handed ownership yet. The acquisition therefore enters the
-      // validator before the adaptive spin, stays in the sleeping thread's
-      // held stack while it is queued, and is removed by cancellation only
-      // after the queue gate proves no handoff happened.
-      let orderContext = LockOrderDebug.acquire(lockClass)
-      var releaseAcquisition = true
-    #endif
-    // Ownership and inherited scheduling state are one linearizable state.
-    // Spin while the lock is occupied, but serialize the acquisition attempt
-    // with unlock, handoff and cancellation: a lock-word CAS alone cannot
-    // carry the owner's context pair, and a half-published inheritance state
-    // is a correctness bug rather than a performance optimization.
-    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
-    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
-      spins -= 1
+  #if TARWIN_LOCK_ORDER
+    @_semantics("tarwin.context.any")
+    private static func keepsOrderAcquisition(_ result: MutexAcquireResult) -> Bool {
+      switch result {
+      case .acquired, .queued: return true
+      case .full, .invalid: return false
+      }
     }
+  #endif
 
-    gate.lock()
-    defer {
-      gate.unlock()
-      #if TARWIN_LOCK_ORDER
-        if releaseAcquisition { LockOrderDebug.release(lockClass, context: orderContext) }
-      #endif
-    }
+  // Caller holds the gate. Ownership and inherited scheduling state are one
+  // linearizable state: serialize the acquisition attempt with unlock,
+  // handoff and cancellation because a lock-word CAS alone cannot carry the
+  // owner's context pair, and a half-published inheritance state is a
+  // correctness bug rather than a performance optimization.
+  @_semantics("tarwin.context.any")
+  private borrowing func lockCritical(
+    thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int
+  ) -> MutexAcquireResult {
     waitForPublication()
     if owner() == thread { return .invalid }
     if tryAcquire(thread: thread, context: context, precedence: precedence) {
-      #if TARWIN_LOCK_ORDER
-        releaseAcquisition = false
-      #endif
       return .acquired
     }
     // A thread that receives .queued is owned by the scheduler until wake,
@@ -204,7 +192,6 @@ public struct KernelMutex: ~Copyable {
     waiters[slot].queued = true
     #if TARWIN_LOCK_ORDER
       waiters[slot].orderContext = orderContext
-      releaseAcquisition = false
     #endif
     append(slot)
     heapInsert(slot)
@@ -216,6 +203,75 @@ public struct KernelMutex: ~Copyable {
       donation = MutexDonation(owner: owner(), context: context, precedence: precedence)
     }
     return .queued(MutexTicket(slot: slot, serial: waiters[slot].serial), donation: donation)
+  }
+
+  @_semantics("tarwin.context.any")
+  public borrowing func lock(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool
+  ) -> MutexAcquireResult {
+    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
+    if owner() == thread { return .invalid }
+    var orderContext = -1
+    #if TARWIN_LOCK_ORDER
+      // A sleeping wait is an ordering edge too: the opposite order in
+      // another thread would be a deadlock even though this thread has not
+      // been handed ownership yet. The acquisition therefore enters the
+      // validator before the adaptive spin, stays in the sleeping thread's
+      // held stack while it is queued, and is removed by cancellation only
+      // after the queue gate proves no handoff happened.
+      orderContext = LockOrderDebug.acquire(lockClass)
+    #endif
+    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
+    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
+      spins -= 1
+    }
+
+    gate.lock()
+    let result = lockCritical(
+      thread: thread, context: context, precedence: precedence, orderContext: orderContext)
+    gate.unlock()
+    #if TARWIN_LOCK_ORDER
+      if !Self.keepsOrderAcquisition(result) {
+        LockOrderDebug.release(lockClass, context: orderContext)
+      }
+    #endif
+    return result
+  }
+
+  /// Interrupt-safe acquisition. The architecture mask starts immediately
+  /// before the queue gate is taken and the exact caller token is restored
+  /// only after that gate is released. Admission, ownership publication,
+  /// inheritance mutation and ticket evidence keep `lock`'s exact ordering
+  /// inside the masked section. The adaptive spin needs no mask because it
+  /// holds no gate; a sleeping acquisition itself remains a thread-context
+  /// operation even though timer cancellation of its ticket can be driven
+  /// from interrupt context.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> MutexAcquireResult {
+    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
+    if owner() == thread { return .invalid }
+    var orderContext = -1
+    #if TARWIN_LOCK_ORDER
+      orderContext = LockOrderDebug.acquire(lockClass)
+    #endif
+    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
+    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
+      spins -= 1
+    }
+
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let result = lockCritical(
+      thread: thread, context: context, precedence: precedence, orderContext: orderContext)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    #if TARWIN_LOCK_ORDER
+      if !Self.keepsOrderAcquisition(result) {
+        LockOrderDebug.release(lockClass, context: orderContext)
+      }
+    #endif
+    return result
   }
 
   @_semantics("tarwin.context.any")
@@ -358,12 +414,9 @@ public struct KernelMutex: ~Copyable {
     inheritedContext.store(context, ordering: .releasing)
   }
 
-  /// Stale tickets fail without disturbing a later use of the same slot.
+  // Caller holds the gate.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: MutexTicket) -> Bool {
-    guard waiters.indices.contains(ticket.slot) else { return false }
-    gate.lock()
-    defer { gate.unlock() }
+  private borrowing func cancelLocked(_ ticket: MutexTicket) -> Bool {
     waitForPublication()
     guard waiters[ticket.slot].queued, waiters[ticket.slot].serial == ticket.serial else {
       return false
@@ -382,10 +435,36 @@ public struct KernelMutex: ~Copyable {
     return true
   }
 
+  /// Stale tickets fail without disturbing a later use of the same slot.
   @_semantics("tarwin.context.any")
-  public borrowing func unlock(thread: UInt64) -> MutexUnlockResult {
+  public borrowing func cancel(_ ticket: MutexTicket) -> Bool {
+    guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
-    defer { gate.unlock() }
+    let cancelled = cancelLocked(ticket)
+    gate.unlock()
+    return cancelled
+  }
+
+  /// Interrupt-safe cancellation for a timeout or scheduler cancellation
+  /// running in interrupt context. Generation validation, waiter removal,
+  /// inheritance recomputation and lock-order retraction stay inside the
+  /// masked gate critical section, and the caller's exact interrupt token is
+  /// restored only after the gate is released.
+  @_semantics("tarwin.context.any")
+  public borrowing func cancelInterrupts(
+    _ ticket: MutexTicket,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> Bool {
+    guard waiters.indices.contains(ticket.slot) else { return false }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let cancelled = cancelLocked(ticket)
+    gate.unlockInterrupts(interruptTicket, restore: restore)
+    return cancelled
+  }
+
+  // Caller holds the gate.
+  @_semantics("tarwin.context.any")
+  private borrowing func unlockLocked(thread: UInt64) -> MutexUnlockResult {
     guard ownerWord.load(ordering: .acquiring) == Self.word(thread) else { return .invalid }
     if queue.pointee.head == -1 {
       ownerWord.store(Self.word(thread, publishing: true), ordering: .releasing)
@@ -417,6 +496,29 @@ public struct KernelMutex: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
+  public borrowing func unlock(thread: UInt64) -> MutexUnlockResult {
+    gate.lock()
+    let result = unlockLocked(thread: thread)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe release. Ownership transfer or handoff publication is
+  /// exactly `unlock`'s; the mask covers the complete gate critical section
+  /// so an interrupt-driven cancellation cannot spin on the gate held by the
+  /// interrupted owner on the same CPU.
+  @_semantics("tarwin.context.any")
+  public borrowing func unlockInterrupts(
+    thread: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> MutexUnlockResult {
+    let ticket = gate.lockInterrupts(mask: mask)
+    let result = unlockLocked(thread: thread)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  @_semantics("tarwin.context.any")
   public borrowing func currentOwner() -> UInt64 {
     owner()
   }
@@ -429,6 +531,20 @@ public struct KernelMutex: ~Copyable {
     return inheritedContext.load(ordering: .acquiring)
   }
 
+  /// Interrupt-safe inherited-context snapshot. The gate and publication
+  /// wait are inside the mask because the value is mutable ownership state,
+  /// not a single atomic word.
+  @_semantics("tarwin.context.any")
+  public borrowing func currentInheritedContextInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> UInt64 {
+    let ticket = gate.lockInterrupts(mask: mask)
+    waitForPublication()
+    let context = inheritedContext.load(ordering: .acquiring)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return context
+  }
+
   /// Snapshot of the precedence currently inherited by the owner. Waiter
   /// cancellation recomputes this value before the scheduler applies it.
   @_semantics("tarwin.context.any")
@@ -437,5 +553,18 @@ public struct KernelMutex: ~Copyable {
     defer { gate.unlock() }
     waitForPublication()
     return inheritedPrecedence.load(ordering: .acquiring)
+  }
+
+  /// Interrupt-safe inherited-precedence snapshot with the same masked
+  /// publication discipline as `currentInheritedContextInterrupts`.
+  @_semantics("tarwin.context.any")
+  public borrowing func currentInheritedPrecedenceInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> UInt32 {
+    let ticket = gate.lockInterrupts(mask: mask)
+    waitForPublication()
+    let precedence = inheritedPrecedence.load(ordering: .acquiring)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return precedence
   }
 }

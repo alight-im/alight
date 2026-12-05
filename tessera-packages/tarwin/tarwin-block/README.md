@@ -37,8 +37,14 @@ linked oldest-first, so the drain needs no caller-held IDs or slab scan.
 `SchedulerModelTests` holds the ordering rule written as a full rescan and
 checks, on random workloads over several queues, depths and class mixes with
 restarts and cancellations, that the scheduler issues exactly what the rule
-issues. `QueueScaleBenchmarkTests` compares one accept, issue and completion
-behind 64 and behind 32,768 standing operations.
+issues. `PortBlockModelTests` holds the port-backed lifecycle the same way:
+on random interleavings of submissions, publications, valid and forged
+replies, cancellations, in-order and out-of-order releases, restarts and
+removal, every operation drains in exactly the order it became terminal,
+produces exactly one completion packet, cancelled, successful or failed as
+the operation's own end requires, and returns its port credit, across
+driver restarts and device removal. `QueueScaleBenchmarkTests` compares one
+accept, issue and completion behind 64 and behind 32,768 standing operations.
 
 ## Ordering rule
 

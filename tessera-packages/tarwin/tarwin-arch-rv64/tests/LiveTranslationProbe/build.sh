@@ -10,14 +10,18 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$1
+clang=${RV64_CLANG:-clang}
 
-clang --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -march=rv64imac_zicsr_zicfilp1p0 \
   -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
+  -menable-experimental-extensions -march=rv64imac_zicsr_zicfilp1p0 \
+  -DRV64_SV57_PROBE -c "$here/Boot.S" -o "$out/BootSv57.o"
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Memory.S" -o "$out/Memory.o"
 
@@ -38,6 +42,7 @@ object TarwinArchRv64 -I "$out" -emit-module \
   -emit-module-path "$out/TarwinArchRv64.swiftmodule" \
   "$root"/Sources/TarwinArchRv64/*.swift
 object LiveTranslationProbe -I "$out" "$here/Probe.swift"
+object LiveTranslationProbeSv57 -I "$out" -D RV64_SV57_PROBE "$here/Probe.swift"
 
 # Linked in the upper half, loaded at physical addresses (section 6.6): the
 # entry point is the physical address of _start. Text, constants and data
@@ -70,3 +75,9 @@ ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/LiveTranslationProb
   --defsym=tarwin_rv64_exception_dispatch=probe_fail \
   --defsym=tarwin_rv64_thread_work=probe_fail \
   -o "$out/live-translation-probe.elf"
+ld.lld --gc-sections -T "$out/layout.ld" "$out/BootSv57.o" "$out/LiveTranslationProbeSv57.o" \
+  "$out/TarwinArchRv64.o" "$out/KCore.o" "$out/Entry.o" "$out/Memory.o" \
+  --defsym=tarwin_kernel_bootstrap=probe_fail \
+  --defsym=tarwin_rv64_exception_dispatch=probe_fail \
+  --defsym=tarwin_rv64_thread_work=probe_fail \
+  -o "$out/live-translation-probe-sv57.elf"

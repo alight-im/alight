@@ -1,3 +1,5 @@
+import TarwinHVNested
+
 // §23.2, AArch64: normal guest RAM only, 16 KiB granules, L2/L3,
 // 36-bit IPA, 40-bit output, no LPA2, hardware dirty update or block leaves.
 public struct ArmStageTwo: ~Copyable {
@@ -106,5 +108,107 @@ public struct ArmStageTwo: ~Copyable {
     }
     for p in first..<end { words[subtree(p >> 11) * 2048 + p % 2048] = 0 }
     return true
+  }
+}
+
+/// A live, copyable stage-two translation view over one AArch64 table arena.
+/// The view owns neither the arena nor the table builder: the caller keeps
+/// both pinned and serialized exactly as it already must for the hardware
+/// walker. Every lookup walks the published memory again, so a detach or a
+/// changed leaf is visible after the composition's invalidation rather than
+/// being cached here.
+public struct ArmNestedStageTwoView: NestedStageTwoSpace {
+  public let rootPA: UInt64
+  private let tableWords: UnsafePointer<UInt64>
+  private let frameCount: Int
+
+  init(rootPA: UInt64, tableWords: UnsafePointer<UInt64>, frameCount: Int) {
+    self.rootPA = rootPA
+    self.tableWords = tableWords
+    self.frameCount = frameCount
+  }
+
+  private func tableFrame(_ descriptor: UInt64) -> Int {
+    if descriptor == 0 { return 0 }
+    let pageSize = ArmStageTwo.pageSize
+    guard descriptor % pageSize == 3 else { return -1 }
+    let address = descriptor - 3
+    guard address >= rootPA + pageSize,
+      address < rootPA + UInt64(frameCount) * pageSize
+    else { return -1 }
+    return Int((address - rootPA) / pageSize)
+  }
+
+  private func leafDescriptor(_ intermediateAddress: UInt64) -> UInt64? {
+    guard intermediateAddress < ArmStageTwo.ipaLimit else { return nil }
+    let page = intermediateAddress / ArmStageTwo.pageSize
+    let table = tableFrame(tableWords[Int(page >> 11)])
+    guard table > 0 else { return nil }
+    let value = tableWords[table * 2048 + Int(page & 2047)]
+    return value == 0 ? nil : value
+  }
+
+  /// Decode the exact leaf shape the builder publishes. Bits outside the
+  /// normal-WB, inner-shareable, accessed leaf encoding are corruption rather
+  /// than a different mapping: this stage-two format admits no block leaves,
+  /// write-only HAP encoding, read-write-execute leaf or hardware-updated
+  /// dirty state.
+  private func leafTranslation(_ descriptor: UInt64) -> (
+    physicalAddress: UInt64, permissions: NestedPermissions
+  )? {
+    let xn = UInt64(1) << 54
+    let outputMask = ArmStageTwo.outputLimit - 1
+    guard descriptor & 3 == 3,
+      descriptor & ~(outputMask | xn) == 0,
+      descriptor & 0x3000 == 0
+    else { return nil }
+    let low = descriptor & 0xfff
+    let access = low & 0xc0
+    guard low & ~UInt64(0xc0) == 0x73f,
+      access == 0x40 || access == 0xc0,
+      access != 0xc0 || descriptor & xn != 0
+    else { return nil }
+    let physical = descriptor & outputMask & ~(ArmStageTwo.pageSize - 1)
+    var permissions: NestedPermissions = []
+    if access & 0x40 != 0 { permissions.insert(.read) }
+    if access & 0x80 != 0 { permissions.insert(.write) }
+    if descriptor & xn == 0 { permissions.insert(.execute) }
+    return (physical, permissions)
+  }
+
+  /// Translate one intermediate-physical byte address through the same leaf
+  /// format the hardware walker consumes. Corrupt table contents fail closed
+  /// as missing, matching the builder's read-back contract: nothing outside
+  /// the private serialized lane may publish them in a well-formed table.
+  public func translate(
+    intermediateAddress: UInt64,
+    operation: NestedMemoryOperation
+  ) -> NestedStageTwoOutcome {
+    guard let leaf = leafDescriptor(intermediateAddress),
+      let translated = leafTranslation(leaf)
+    else { return .missing(intermediateAddress: intermediateAddress) }
+
+    let required: NestedPermissions
+    switch operation {
+    case .read: required = .read
+    case .write: required = .write
+    case .execute: required = .execute
+    }
+    guard translated.permissions.contains(required) else {
+      return .permission(intermediateAddress: intermediateAddress, operation: operation)
+    }
+    return .translated(
+      hostAddress: translated.physicalAddress + intermediateAddress % ArmStageTwo.pageSize,
+      permissions: translated.permissions)
+  }
+}
+
+extension ArmStageTwo {
+  /// Make a copyable live view for the nested engine. The arena has the same
+  /// owner and lifetime as the tables themselves; copying the view copies no
+  /// translation, only where the published table memory is.
+  public func makeNestedStageTwoView() -> ArmNestedStageTwoView {
+    ArmNestedStageTwoView(
+      rootPA: rootPA, tableWords: words.baseAddress!, frameCount: pages)
   }
 }

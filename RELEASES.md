@@ -180,6 +180,29 @@ the existing release and clobbering upload rather than being hidden as a
 false release verdict. A tag already pointing at the same commit resumes
 publication; the same tag at any other commit is a conflict.
 
+The release workflow is also its own regression harness. Pushes and pull
+requests touching `release.yml` or `.github/scripts/` run the release
+automation's fixture regression suite without entering the publication path,
+so a validator that stopped refusing bad input is caught where it lands
+rather than at the next tag; the manual plan job reruns the same suite before
+planning, because a release must never be published merely because the
+workflow itself still parses. Only a manual dispatch can enter the release
+path, write permission is confined to the final publication job while every
+compile and test step runs read-only, and every job carries a bounded timeout
+so one hung compile or upload cannot occupy a runner for the default hours.
+Dispatch inputs reach validation through the environment rather than shell
+interpolation, so a malformed tag is data to refuse, never script source.
+
+Binaries are staged from SwiftPM's own `--show-bin-path`, never by searching
+`.build`, so a stale or wrong-architecture artifact cannot be picked up; an
+empty staging directory is an error, and because the artifact round trip does
+not preserve executable bits every file is chmodded back before publishing.
+Reproducibility is enforced at the linker as well as at comparison time:
+debug symbols carrying object paths are stripped at link time and macOS links
+omit the otherwise random `LC_UUID`, so the two independent scratch exports
+can differ only through a genuine nondeterminism defect rather than through
+metadata nobody checked.
+
 Tarwin packages carry no manifest version: the numeric version in their tag
 must have a nonempty train section in
 `tessera-packages/tarwin/TARWIN-CHANGES.md`, and the GitHub release cites that

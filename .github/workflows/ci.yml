@@ -94,6 +94,11 @@ name: CI
 #   means this push deleted or renamed the dependency — or the export itself
 #   is inconsistent — and filtering the broken dependents out of every matrix
 #   would let that push pass green, so detection fails the run instead.
+# - Matrix filtering fails closed rather than converting detector or wiring
+#   defects into no-work passes: absent matrix outputs, malformed entries and
+#   a matrix package whose own manifest is missing are detection failures.
+#   Duplicate Linux artifact names are refused before upload retries can
+#   overwrite one published binary with another.
 
 on:
   push:
@@ -459,7 +464,9 @@ jobs:
           func matrix(_ environmentName: String) -> [[String: Any]] {
               guard let text = ProcessInfo.processInfo.environment[environmentName],
                     !text.isEmpty
-              else { return [] }
+              else {
+                  fatalError("\(environmentName) was missing; detection did not emit a matrix")
+              }
               guard let data = text.data(using: .utf8),
                     let object = try? JSONSerialization.jsonObject(with: data),
                     let entries = object as? [[String: Any]]
@@ -467,6 +474,43 @@ jobs:
                   fatalError("\(environmentName) was not a JSON object array")
               }
               return entries
+          }
+
+          func requiredString(_ entry: [String: Any], _ key: String,
+                              _ matrixName: String, _ index: Int) -> String {
+              guard let value = entry[key] as? String, !value.isEmpty else {
+                  fatalError("\(matrixName) matrix entry \(index) has no non-empty \(key)")
+              }
+              return value
+          }
+
+          // Detection owns the matrix schema. A missing or mistyped field is
+          // never a no-work verdict: in particular a missing `tests` boolean
+          // would otherwise make the test step silently disappear from a leg
+          // that still compiled green. Validate before any filtering so a
+          // detector regression fails the run at the boundary it crossed.
+          func validateMatrix(_ matrixName: String, _ entries: [[String: Any]],
+                              requiresProduct: Bool) {
+              var artifactOwners: [String: String] = [:]
+              for (index, entry) in entries.enumerated() {
+                  for key in ["name", "path", "slug", "runner", "arch"] {
+                      _ = requiredString(entry, key, matrixName, index)
+                  }
+                  guard entry["tests"] is Bool else {
+                      fatalError("\(matrixName) matrix entry \(index) has no boolean tests")
+                  }
+                  if requiresProduct {
+                      let product = requiredString(
+                          entry, "product", matrixName, index)
+                      let path = requiredString(entry, "path", matrixName, index)
+                      let arch = requiredString(entry, "arch", matrixName, index)
+                      let artifact = product + "-linux-" + arch
+                      if let owner = artifactOwners[artifact] {
+                          fatalError("\(matrixName) matrix publishes \(artifact) from both \(owner) and \(path)")
+                      }
+                      artifactOwners[artifact] = path
+                  }
+              }
           }
 
           func compactJSON(_ entries: [[String: Any]]) -> String {
@@ -556,6 +600,8 @@ jobs:
           var broken: [String: [String]] = [:]
           let allowList = mirrorAllowList()
           for input in inputs {
+              validateMatrix(input.name, input.entries,
+                             requiresProduct: input.name == "binaries-linux")
               var complete: [[String: Any]] = []
               for entry in input.entries {
                   let path = entry["path"] as? String ?? ""
@@ -565,8 +611,12 @@ jobs:
                       completeEntry["cacheKey"] = cacheKey(for: path)
                       complete.append(completeEntry)
                   } else {
+                      // Detection scans this checkout, so the matrix entry's
+                      // own manifest is never a mirror-boundary omission: its
+                      // absence means the detector or export is inconsistent
+                      // even when the path lies outside the allow-list.
                       let mirrored = missing.filter {
-                          insideMirror($0, allowList: allowList)
+                          $0 == path || insideMirror($0, allowList: allowList)
                       }
                       if mirrored.isEmpty {
                           omitted[path] = missing
@@ -584,8 +634,9 @@ jobs:
               var lines = [
                   "## Broken local dependencies inside the mirror",
                   "",
-                  "These packages declare `.package(path:)` dependencies on trees the",
-                  "mirror publishes, but the dependency is absent from this checkout.",
+                  "These packages are absent themselves or declare `.package(path:)`",
+                  "dependencies on trees the mirror publishes, but the dependency is",
+                  "absent from this checkout.",
                   "SwiftPM cannot even resolve these packages, so the push that removed",
                   "or renamed the dependency — or the mirror export that dropped it — is",
                   "a failure, not a mirror-boundary omission. Omitting the packages from",

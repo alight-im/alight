@@ -218,6 +218,32 @@ final class TrainPackageArchiveTests: XCTestCase {
     }
   }
 
+  func testOverflowingIndexedObjectSizeIsRejected() throws {
+    var bytes = [UInt8](
+      repeating: 0,
+      count: trainPackageHeaderBytes + trainPackageRecordBytes + trainPackageTrailerBytes)
+    bytes[0] = 0x54
+    bytes[1] = 0x50
+    bytes[2] = 0x4B
+    bytes[3] = 0x31
+    bytes[4] = 1
+    bytes[8] = 1
+    bytes[16] = 26
+    bytes[17] = 11
+    bytes[18] = 1
+    let record = trainPackageHeaderBytes
+    for index in 0..<8 { bytes[record + index] = 0xFF }
+    bytes[record + 48] = 1
+    bytes[record + 50] = 0x41
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try Data(bytes).write(to: URL(fileURLWithPath: archive), options: .atomic)
+    XCTAssertThrowsError(try verifyTrainPackage(path: archive)) { error in
+      XCTAssertEqual(error as? TrainPackageArchiveError, .malformedArchive("size"))
+    }
+  }
+
   func testPartialObjectRefusesPacking() throws {
     let (root, _) = try makePublication()
     defer { try? FileManager.default.removeItem(at: root) }
