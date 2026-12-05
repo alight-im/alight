@@ -136,8 +136,8 @@ private func inventoryResult(
   var output = Array(repeating: FirmwareProcessor.empty, count: capacity)
   return output.withUnsafeMutableBufferPointer { storage in
     switch admitACPIProcessors(memory, rsdp: ACPIFixture.rsdp, family: .x64, into: storage) {
-    case .success(let count):
-      let processors = Array(storage.prefix(count))
+    case .success(let evidence):
+      let processors = Array(storage.prefix(evidence.processorCount))
       return .success(DiscoveredInventory(
         hardwareIDs: processors.map(\.hardwareID), acpiUIDs: processors.map(\.acpiUID)))
     case .failure(let failure): return .failure(failure)

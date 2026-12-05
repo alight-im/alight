@@ -60,6 +60,23 @@ public struct ArmPerCPUControl {
     guard machineWideFeatures.contains(.gcs), exceptionNesting == 0 else { return nil }
     return current | ArmPerCPUExceptionLayout.userGCSActive
   }
+
+  /// The optional-state word after user permission-overlay state publication,
+  /// or nil when the machine evidence or CPU state cannot admit it. This is
+  /// the save/restore gate for user-writable POR_EL0, not permission to use
+  /// overlay-indexed translations: TCR2_EL2's POE/E0POE controls remain the
+  /// translation configuration's separate policy. Publication preserves every
+  /// existing bit and is refused inside an exception because a frame captured
+  /// before the gate does not hold resumable POR_EL0 state.
+  @_semantics("tarwin.context.any")
+  public static func userPermissionOverlayPublicationWord(
+    current: UInt64, machineWideFeatures: ArmOptionalProcessorFeatures,
+    exceptionNesting: UInt64
+  ) -> UInt64? {
+    guard machineWideFeatures.contains(.stage1PermissionOverlay), exceptionNesting == 0
+    else { return nil }
+    return current | ArmPerCPUExceptionLayout.userPermissionOverlayActive
+  }
 }
 
 /// The aarch64 kernel's per-CPU block (Tarwin §8.4): a kcore per-CPU section

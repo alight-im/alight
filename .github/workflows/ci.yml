@@ -67,6 +67,9 @@ name: CI
 #   with several executables pays one container, checkout and incremental
 #   release compile per chunk rather than one per product, while the upload
 #   fanout still publishes one `<product>-linux-<arch>` artifact per product.
+#   The fanout is deliberately wider than the registered release sets, so
+#   those sets stay in one chunk instead of paying a second shared dependency
+#   compile merely because their artifact uploads are static workflow steps.
 # - SwiftPM caches are split per purpose and keyed with a content
 #   fingerprint of the compiler, linker, Swift runtime modules and clang
 #   resources plus the system package inventory. `swift:` image tags are
@@ -1383,6 +1386,44 @@ jobs:
               }
           }
 
+          // Workflow steps cannot be generated dynamically, so the upload
+          // fanout below has this fixed width. Keep it wider than the registered
+          // release sets: once a set crosses the width its next chunk starts
+          // another job and recompiles the package's shared dependency tree for
+          // what is usually only one more executable. A wider fixed fanout costs
+          // inert YAML while a narrow one costs a whole release compile on every
+          // uncancelled validation run.
+          let uploadFanout = 10
+
+          // The width above is meaningful only when the workflow really carries
+          // a first upload and a retry wired to that upload's failure for every
+          // slot. Check the workflow text structurally rather than trusting the
+          // two hand-maintained sides to stay in step: an omitted slot would
+          // build its product green and then silently publish no artifact.
+          func enforceUploadFanout() {
+              guard let workflow = try? String(
+                  contentsOfFile: ".github/workflows/ci.yml", encoding: .utf8)
+              else {
+                  fatalError("cannot inspect the workflow upload fanout")
+              }
+              let lines = workflow.split(
+                  separator: "\n", omittingEmptySubsequences: false).map(String.init)
+              for index in 1...uploadFanout {
+                  let idLine = "      - id: upload-first-\(index)"
+                  guard lines.contains(idLine) else {
+                      fatalError("workflow has no upload slot \(index) for the release fanout")
+                  }
+                  let outcome =
+                      "steps.upload-first-\(index).outcome == 'failure'"
+                  let retryReferences = lines.filter {
+                      $0.hasPrefix("      - if: ") && $0.contains(outcome)
+                  }.count
+                  guard retryReferences >= 2 else {
+                      fatalError("workflow upload slot \(index) is not wired through the backoff and retry")
+                  }
+              }
+          }
+
           // Release products of one package on one runner share the package's
           // object tree. Fanning them out as one job per product would pay the
           // same container startup, checkout and dependency compile once for
@@ -1390,6 +1431,7 @@ jobs:
           // against one `.build` tree. The per-product fields remain because
           // the published artifacts stay one `<product>-linux-<arch>` each.
           func groupedReleaseProducts(_ entries: [[String: Any]]) -> [[String: Any]] {
+              enforceUploadFanout()
               var order: [String] = []
               var grouped: [String: [String: Any]] = [:]
               var products: [String: [String]] = [:]
@@ -1416,17 +1458,16 @@ jobs:
               for key in order {
                   guard let base = grouped[key], let list = products[key]
                   else { continue }
-                  // Workflow steps cannot be generated dynamically, so the
-                  // upload fanout below has a fixed width. Chunk a larger
-                  // product set into another matrix row instead of refusing
-                  // it: each chunk fits the upload slots, and every chunk
-                  // uses the package's shared cache namespace so green chunks
-                  // leave object trees later validation can reuse.
-                  let batchCount = (list.count + 4) / 5
-                  for start in stride(from: 0, to: list.count, by: 5) {
-                      let end = min(start + 5, list.count)
+                  // Chunk a product set larger than the fixed fanout into
+                  // another matrix row instead of refusing it: each chunk fits
+                  // the upload slots, and every chunk uses the package's shared
+                  // cache namespace so green chunks leave object trees later
+                  // validation can reuse.
+                  let batchCount = (list.count + uploadFanout - 1) / uploadFanout
+                  for start in stride(from: 0, to: list.count, by: uploadFanout) {
+                      let end = min(start + uploadFanout, list.count)
                       let batch = Array(list[start..<end])
-                      let batchNumber = start / 5 + 1
+                      let batchNumber = start / uploadFanout + 1
                       var entry = base
                       entry["products"] = batch.joined(separator: " ")
                       entry["batch"] = batchNumber
@@ -1436,7 +1477,7 @@ jobs:
                           entry["batchLabel"] =
                               " batch \(batchNumber) of \(batchCount)"
                       }
-                      for index in 0..<5 {
+                      for index in 0..<uploadFanout {
                           entry["product\(index + 1)"] =
                               index < batch.count ? batch[index] : ""
                       }
@@ -2013,7 +2054,47 @@ jobs:
           name: ${{ matrix.bin.product5 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product5 }}
           retention-days: 30
-      - if: steps.upload-first-1.outcome == 'failure' || steps.upload-first-2.outcome == 'failure' || steps.upload-first-3.outcome == 'failure' || steps.upload-first-4.outcome == 'failure' || steps.upload-first-5.outcome == 'failure'
+      - id: upload-first-6
+        if: matrix.bin.product6 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product6 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product6 }}
+          retention-days: 30
+      - id: upload-first-7
+        if: matrix.bin.product7 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product7 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product7 }}
+          retention-days: 30
+      - id: upload-first-8
+        if: matrix.bin.product8 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product8 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product8 }}
+          retention-days: 30
+      - id: upload-first-9
+        if: matrix.bin.product9 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product9 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product9 }}
+          retention-days: 30
+      - id: upload-first-10
+        if: matrix.bin.product10 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product10 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product10 }}
+          retention-days: 30
+      - if: steps.upload-first-1.outcome == 'failure' || steps.upload-first-2.outcome == 'failure' || steps.upload-first-3.outcome == 'failure' || steps.upload-first-4.outcome == 'failure' || steps.upload-first-5.outcome == 'failure' || steps.upload-first-6.outcome == 'failure' || steps.upload-first-7.outcome == 'failure' || steps.upload-first-8.outcome == 'failure' || steps.upload-first-9.outcome == 'failure' || steps.upload-first-10.outcome == 'failure'
         run: sleep 15
       - if: steps.upload-first-1.outcome == 'failure'
         uses: actions/upload-artifact@v7
@@ -2051,6 +2132,41 @@ jobs:
         with:
           name: ${{ matrix.bin.product5 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product5 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-6.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product6 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product6 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-7.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product7 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product7 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-8.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product8 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product8 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-9.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product9 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product9 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-10.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product10 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product10 }}
           retention-days: 30
           overwrite: true
 

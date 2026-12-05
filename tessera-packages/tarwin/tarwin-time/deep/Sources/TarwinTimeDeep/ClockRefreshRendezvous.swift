@@ -138,6 +138,41 @@ public enum DeepClockRefreshStart: Equatable, Sendable {
   case failed
 }
 
+/// Start of a rendezvous whose publication cannot be rewound or usefully
+/// republished as the same transition, such as the one suspend publication of
+/// a sleep cycle. Unlike `DeepClockRefreshStart.failed`, a refused delivery
+/// leaves the exact generation active so the machine owner can retry delivery
+/// instead of losing the only evidence that can ever satisfy it.
+public enum DeepClockRefreshIrreversibleStart: Equatable, Sendable {
+  /// Every target CPU has already acknowledged. The ticket is complete.
+  case complete(UInt64)
+  /// The generation is active and every accepted delivery has been arranged;
+  /// one or more acknowledgments are still owed.
+  case pending(UInt64)
+  /// The publication and mailbox requests are visible, but arranging delivery
+  /// to `cpu` was refused. The generation remains active under `ticket` and
+  /// `retryDelivery` can arrange the same exact service later.
+  case deliveryRefused(ticket: UInt64, cpu: Int)
+  /// Another clock refresh has not completed or been abandoned.
+  case busy
+  /// The CPU references, initiating CPU or target list are malformed.
+  case invalid
+  /// The publication itself was refused. No mailbox was requested.
+  case rejected
+  /// The ticket space is exhausted before a well-defined generation exists.
+  case exhausted
+}
+
+/// Result of arranging delivery for the incomplete targets of the active
+/// generation. Delivery acceptance is not completion evidence; completion
+/// still comes only from the exact per-CPU acknowledgments.
+public enum DeepClockRefreshDelivery: Equatable, Sendable {
+  case idle
+  case complete(UInt64)
+  case pending(UInt64)
+  case deliveryRefused(ticket: UInt64, cpu: Int)
+}
+
 public enum DeepClockRefreshCompletion: Equatable, Sendable {
   case idle
   case pending(UInt64)
@@ -158,16 +193,18 @@ public enum DeepClockRefreshAbandonment: Equatable, Sendable {
   case abandoned(ticket: UInt64, unacknowledged: Int)
 }
 
-/// Machine-wide rendezvous for awake clock publications such as a UTC step,
-/// slew or leap-smear change. This type owns no time-page writing, lane
-/// refresh, IPI mechanism, CPU-online policy or blocking primitive: the time
-/// and platform composers supply those operations. Its exact contract is the
-/// ordering and evidence — validate and capture targets, publish the clock
-/// first, publish per-CPU requests second, refresh the local target and only
-/// then accept remote deliveries. Completion is never reported before every
+/// Machine-wide rendezvous for clock publications such as a UTC step, slew,
+/// leap-smear change or system-suspend transition. This type owns no
+/// time-page writing, lane refresh, IPI mechanism, CPU-online policy or
+/// blocking primitive: the time and platform composers supply those
+/// operations. Its exact contract is the ordering and evidence — validate
+/// and capture targets, publish the clock first, publish per-CPU requests
+/// second, refresh the local target and only then accept remote deliveries.
+/// Completion is never reported before every
 /// captured target mailbox has acknowledged the same ticket.
 ///
-/// `beginAfterPublication`, `abandon` and `completion` are coordinator
+/// `beginAfterPublication`, `beginIrreversibleAfterPublication`,
+/// `retryDelivery`, `abandon` and `completion` are coordinator
 /// operations and are serialized by the machine clock-transition lock that
 /// already serializes the underlying time-page update. Per-CPU `requestedRefresh`
 /// and `acknowledgeRefresh` run concurrently on their target CPUs and touch
@@ -182,12 +219,17 @@ public enum DeepClockRefreshAbandonment: Equatable, Sendable {
 /// by each captured entry.
 @safe
 public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
-  // Bit zero: refresh in flight. The odd value itself is its ticket. This
-  // word is published only after every mailbox request and accepted delivery
-  // is visible; a poller must never see an empty active generation.
+  // Bit zero: refresh in flight. The odd value itself is its ticket. In the
+  // repairable form this word is published only after every mailbox request
+  // and accepted delivery is visible; in the irreversible form it is published
+  // after every mailbox request and before delivery attempts so a refused
+  // delivery remains retrievable exact evidence. Either way a poller must
+  // never see an empty active generation.
   private let state = Atomic<UInt64>(0)
   // Same ticket space, used only to serialize preparation. A refused or
-  // failed start skips a ticket rather than exposing it as active evidence.
+  // failed repairable start skips a ticket rather than exposing it as active
+  // evidence; an irreversible start keeps its ticket active when only delivery
+  // was refused.
   private let reservation = Atomic<UInt64>(0)
   private let publishedTargetCount = Atomic<Int>(0)
   private let cpus: UnsafeBufferPointer<DeepClockRefreshCpuReference>
@@ -383,6 +425,114 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     case .complete: return .complete(ticket)
     case .pending: return .pending(ticket)
     case .idle: return .failed
+    }
+  }
+
+  /// Publish one irreversible clock transition and keep its rendezvous
+  /// active even when initial delivery cannot be arranged. This form exists
+  /// for transitions such as system-suspend publication: once accepted, there
+  /// is no second publication of the same transition with which a skipped
+  /// retry could be correlated, so treating delivery refusal as generation
+  /// failure would strand the machine with unproven comparator state forever.
+  ///
+  /// The ordering is otherwise the rendezvous ordering: capture targets,
+  /// publish first, publish every mailbox request second, perform the
+  /// initiating CPU's infallible local transition half, activate the generation
+  /// and only then accept remote delivery. Because activation precedes the
+  /// delivery loop, a refusal is explicit pending evidence rather than a
+  /// half-visible or skipped generation. `refreshLocal` is infallible at this
+  /// boundary: a caller whose local half can fail must use the repairable
+  /// awake-transition form and its explicit failure semantics instead.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func beginIrreversibleAfterPublication(
+    initiatingCpu: Int,
+    targets: UnsafeBufferPointer<Int>,
+    publish: () -> Bool,
+    refreshLocal: (UInt64) -> Void,
+    kick: (Int, UInt64) -> Bool
+  ) -> DeepClockRefreshIrreversibleStart {
+    let cpuCount = unsafe cpus.count
+    guard initiatingCpu >= 0, initiatingCpu < cpuCount,
+      unsafe explicitTargetsValid(targets)
+    else { return .invalid }
+    let ticket: UInt64
+    switch reserveTicket() {
+    case .reserved(let reserved): ticket = reserved
+    case .busy: return .busy
+    case .exhausted: return .exhausted
+    }
+
+    let targetCount = unsafe copyExplicitTargets(targets)
+    guard publish() else {
+      abandonUnpublished(ticket)
+      return .rejected
+    }
+
+    var initiatingTarget = false
+    for position in 0..<targetCount {
+      let cpu = unsafe targetScratch[position]
+      unsafe cpus[cpu].request(ticket)
+      if cpu == initiatingCpu { initiatingTarget = true }
+    }
+
+    if targetCount == 0 {
+      abandonUnpublished(ticket)
+      return .complete(ticket)
+    }
+
+    if initiatingTarget {
+      refreshLocal(ticket)
+      // The mailbox was already published, so this acknowledgment cannot be
+      // mistaken for a stray or future one.
+      _ = unsafe cpus[initiatingCpu].acknowledge(ticket)
+    }
+
+    // The generation is now well-defined and visible even if no delivery can
+    // yet be arranged. Every mailbox request above is part of its evidence.
+    publishActive(ticket: ticket, targetCount: targetCount)
+    for position in 0..<targetCount {
+      let cpu = unsafe targetScratch[position]
+      guard cpu != initiatingCpu else { continue }
+      let requested = unsafe cpus[cpu].requestedTicket()
+      let completed = unsafe cpus[cpu].completedTicket()
+      guard requested == ticket, completed < ticket else { continue }
+      guard kick(cpu, ticket) else {
+        return .deliveryRefused(ticket: ticket, cpu: cpu)
+      }
+    }
+
+    switch completion() {
+    case .complete: return .complete(ticket)
+    case .pending: return .pending(ticket)
+    case .idle: return .exhausted
+    }
+  }
+
+  /// Arrange delivery again for exactly the incomplete targets of the active
+  /// generation. Re-delivery is safe because target service is idempotent for
+  /// one ticket: it samples the mailbox, performs that ticket's CPU-local
+  /// transition half and acknowledges only the newest exact request. The scan
+  /// is the captured target list, never unrelated CPUs.
+  @_semantics("tarwin.context.any")
+  public borrowing func retryDelivery(
+    kick: (Int, UInt64) -> Bool
+  ) -> DeepClockRefreshDelivery {
+    let ticket = state.load(ordering: .sequentiallyConsistent)
+    guard ticket & 1 == 1 else { return .idle }
+    let count = publishedTargetCount.load(ordering: .acquiring)
+    for position in 0..<count {
+      let cpu = unsafe targetScratch[position]
+      let requested = unsafe cpus[cpu].requestedTicket()
+      let completed = unsafe cpus[cpu].completedTicket()
+      guard requested == ticket, completed < ticket else { continue }
+      guard kick(cpu, ticket) else {
+        return .deliveryRefused(ticket: ticket, cpu: cpu)
+      }
+    }
+    switch completion() {
+    case .idle: return .idle
+    case .pending(let pending): return .pending(pending)
+    case .complete(let complete): return .complete(complete)
     }
   }
 
