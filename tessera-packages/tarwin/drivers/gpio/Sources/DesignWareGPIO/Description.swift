@@ -1,7 +1,7 @@
-// What a device tree says about a DesignWare GPIO controller
-// (`snps,dw-apb-gpio`): one node below it per port
-// (`snps,dw-apb-gpio-port`), with the port's index in `reg` and its number
-// of lines in `ngpios`, or `snps,nr-gpios` in older trees.
+// What firmware says about a DesignWare GPIO controller: one node below it
+// per port (`snps,dw-apb-gpio-port` in a device tree, a child device with
+// `_DSD` properties in ACPI), with the port's index in `reg` and its number
+// of lines in `ngpios`, or `snps,nr-gpios` in older descriptions.
 
 public enum DesignWareGPIORefusal: Error, Equatable, Sendable {
   case notADeviceTree
@@ -15,6 +15,64 @@ public enum DesignWareGPIORefusal: Error, Equatable, Sendable {
   case badPort(String, String)
   /// No enabled port below the controller.
   case noPorts
+}
+
+/// The integer properties of one ACPI port child. A property is tri-state:
+/// absent, present and an integer, or present in another shape. `lines` and
+/// `legacyLines` are absent when firmware did not name the port's width,
+/// which means a full 32-line port.
+public struct DesignWareGPIOACPIPort: Equatable, Sendable {
+  public let name: String
+  public let index: UInt32??
+  public let lines: UInt32??
+  public let legacyLines: UInt32??
+
+  public init(name: String, index: UInt32??, lines: UInt32??, legacyLines: UInt32??) {
+    self.name = name
+    self.index = index
+    self.lines = lines
+    self.legacyLines = legacyLines
+  }
+}
+
+private typealias PortFacts = (
+  name: String, index: UInt32??, lines: UInt32??, legacyLines: UInt32??
+)
+
+private func validatedDesignWareGPIODescription(
+  _ ports: [PortFacts]
+) -> Result<DesignWareGPIODescription, DesignWareGPIORefusal> {
+  var widths = [Int](repeating: 0, count: DesignWareGPIODescription.portCount)
+  for port in ports {
+    guard case .some(.some(let index)) = port.index, index < UInt32(widths.count) else {
+      return .failure(.badPort(port.name, "reg is not a port's index"))
+    }
+    guard widths[Int(index)] == 0 else {
+      return .failure(.badPort(port.name, "port is described twice"))
+    }
+    var lines = UInt32(DesignWareGPIODescription.linesPerPort)
+    if let stated = port.lines ?? port.legacyLines {
+      guard let stated, stated >= 1, stated <= lines else {
+        return .failure(.badPort(port.name, "not a number of lines a port can have"))
+      }
+      lines = stated
+    }
+    widths[Int(index)] = Int(lines)
+  }
+  guard let description = DesignWareGPIODescription(widths: widths) else {
+    return .failure(.noPorts)
+  }
+  return .success(description)
+}
+
+/// Reads the controller's ACPI port children after the platform package has
+/// decoded their `_DSD` device properties. Anything out of shape is refused,
+/// never guessed; a missing width means the hardware's full 32 lines.
+public func designWareGPIODescription(
+  acpiPorts: [DesignWareGPIOACPIPort]
+) -> Result<DesignWareGPIODescription, DesignWareGPIORefusal> {
+  validatedDesignWareGPIODescription(
+    acpiPorts.map { ($0.name, $0.index, $0.lines, $0.legacyLines) })
 }
 
 /// Reads the controller at `path` (`/soc/gpio@20000`) out of a flattened
@@ -148,25 +206,8 @@ public func designWareGPIODescription(
   }
 
   guard isController else { return .failure(.notAController) }
-  var widths = [Int](repeating: 0, count: DesignWareGPIODescription.portCount)
-  for port in ports where port.isPort && port.enabled {
-    guard case .some(.some(let index)) = port.index, index < UInt32(widths.count) else {
-      return .failure(.badPort(port.name, "reg is not a port's index"))
-    }
-    guard widths[Int(index)] == 0 else {
-      return .failure(.badPort(port.name, "port is described twice"))
-    }
-    var lines = UInt32(DesignWareGPIODescription.linesPerPort)
-    if let stated = port.lines ?? port.oldLines {
-      guard let stated, stated >= 1, stated <= lines else {
-        return .failure(.badPort(port.name, "not a number of lines a port can have"))
-      }
-      lines = stated
-    }
-    widths[Int(index)] = Int(lines)
-  }
-  guard let description = DesignWareGPIODescription(widths: widths) else {
-    return .failure(.noPorts)
-  }
-  return .success(description)
+  return validatedDesignWareGPIODescription(
+    ports.filter { $0.isPort && $0.enabled }.map {
+      ($0.name, $0.index, $0.lines, $0.oldLines)
+    })
 }

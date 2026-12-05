@@ -49,6 +49,8 @@ card-detect switch) gets it through this family.
   interrupt for port A or one per line, and otherwise behaves as
   `PL061Driver` does. `designWareGPIODescription(deviceTree:path:)` reads
   the ports and their widths from a device tree;
+  `designWareGPIODescription(acpiPorts:)` validates the same properties
+  after ACPI `_DSD` decoding (`drivers/platform` performs that decoding);
   `DesignWareGPIOEnvironment` is what the driver needs from its process.
 - `DesignWareGPIOSimulation` is the register-level model of both layouts,
   with and without both-edge detection, with the pins' other side, moves
@@ -79,8 +81,6 @@ on `PATH` (or named by `TARWIN_QEMU_AARCH64`).
 
 - Other controllers (Intel and AMD pad controllers, I2C expanders), pin
   multiplexing, pull resistors, debounce and wake configuration.
-- Reading the DesignWare controller's ports from ACPI (`_DSD` of its
-  port children); the device tree reader is the only one.
 - A conformer of `PL061Environment` or `DesignWareGPIOEnvironment`, and the manager code that builds a
   `GPIOScopedLine` from a node's GPIO resource: the driver runtime does
   not exist yet.

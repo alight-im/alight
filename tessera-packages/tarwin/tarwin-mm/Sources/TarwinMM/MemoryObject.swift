@@ -59,6 +59,68 @@ public struct ResidentPage: Equatable, Sendable {
   fileprivate let frame: Int
 }
 
+/// The exact backing storage one logical object page resolves to (section
+/// 13.5, MM-245). This is coordination evidence rather than a fault action:
+/// two entries reporting the same storage generation share backing exactly,
+/// and a generation that has been reclaimed and reissued never compares
+/// equal to the one it replaced. `tagged` is the logical memory-tag state
+/// the backing layer preserves: compressed and swap storage carry it with
+/// the page, while for resident frames and file leases the tag state is a
+/// property of the mapping's heap policy rather than of backing storage, so
+/// it is reported false here and supplied by the integrator.
+public struct MemoryBackingIdentity: Equatable, Sendable {
+  public enum Storage: UInt8, Equatable, Sendable {
+    /// An anonymous hole the fault fills with zeroed memory.
+    case demandZero = 1
+    /// A file-backed hole whose bytes the pager has not supplied.
+    case fileHole = 2
+    /// One frame slot of the object space's frame memory.
+    case residentFrame = 3
+    /// One compressed block, exact by segment identity, mutation serial and
+    /// slot inside `compressed`.
+    case compressedBlock = 4
+    /// One swap generation: a slot is reused after reclamation, so the nonce
+    /// is part of the identity.
+    case swapSlot = 5
+    /// One pinned file-cache lease.
+    case fileLease = 6
+  }
+  public let storage: Storage
+  /// Frame slot of `.residentFrame` storage; -1 otherwise. `exclusive` is
+  /// true when this entry is the frame's only owner: a write may then use
+  /// the frame without a copy even if it once arrived through a clone.
+  public let frame: Int
+  public let exclusive: Bool
+  /// Exact compressed-block reference of `.compressedBlock` storage.
+  public let compressed: CompressedPage?
+  public let swapSlot: Int
+  public let swapNonce: UInt64
+  public let leaseToken: UInt64
+  public let leasePhysical: UInt64
+  public let leaseWritable: Bool
+  public let leaseDirty: Bool
+  public let tagged: Bool
+
+  public init(
+    storage: Storage, frame: Int, exclusive: Bool, compressed: CompressedPage?,
+    swapSlot: Int, swapNonce: UInt64,
+    leaseToken: UInt64, leasePhysical: UInt64, leaseWritable: Bool, leaseDirty: Bool,
+    tagged: Bool
+  ) {
+    self.storage = storage
+    self.frame = frame
+    self.exclusive = exclusive
+    self.compressed = compressed
+    self.swapSlot = swapSlot
+    self.swapNonce = swapNonce
+    self.leaseToken = leaseToken
+    self.leasePhysical = leasePhysical
+    self.leaseWritable = leaseWritable
+    self.leaseDirty = leaseDirty
+    self.tagged = tagged
+  }
+}
+
 public struct MemoryObjectRecord {
   fileprivate var kind = MemoryObjectKind.empty
   fileprivate var pages = 0
@@ -4070,6 +4132,60 @@ public struct MemoryObjectSpace: ~Copyable {
       return fileBacked(location.object) && !entry.privateZero ? .file : .demandZero
     }
     return pages[entry.page].references > 1 ? .copyOnWrite : .resident
+  }
+
+  /// Exact backing-storage identity of one logical object page, as the
+  /// fault-path coordination of section 13.5 needs it (MM-245). Where
+  /// `faultBacking` is the instantaneous classification the fault action
+  /// is chosen from, this is the storage evidence behind it: which frame,
+  /// compressed block, swap generation or pager lease the entry's bytes are,
+  /// exact enough that two object entries sharing one storage generation
+  /// report equal identities and two generations of one slot never do.
+  /// Shared-slice aliases resolve to the backing entry that owns the
+  /// storage, so the answer is backing truth rather than view shape.
+  public borrowing func backingIdentity(of handle: MemoryObjectHandle, page: Int)
+    -> MemoryBackingIdentity?
+  {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return nil
+    }
+    guard let location = backingLocation(object, page: page) else { return nil }
+    let entry = entries[location.index]
+    if let compressed = entry.compressed {
+      return MemoryBackingIdentity(
+        storage: .compressedBlock, frame: -1, exclusive: false,
+        compressed: compressed, swapSlot: -1, swapNonce: 0,
+        leaseToken: 0, leasePhysical: 0, leaseWritable: false, leaseDirty: false,
+        tagged: entry.compressedTagged)
+    }
+    if entry.swapSlot >= 0 {
+      return MemoryBackingIdentity(
+        storage: .swapSlot, frame: -1, exclusive: false,
+        compressed: nil, swapSlot: entry.swapSlot, swapNonce: entry.swapNonce,
+        leaseToken: 0, leasePhysical: 0, leaseWritable: false, leaseDirty: false,
+        tagged: entry.compressedTagged)
+    }
+    if entry.fileLease != 0 {
+      return MemoryBackingIdentity(
+        storage: .fileLease, frame: -1, exclusive: false,
+        compressed: nil, swapSlot: -1, swapNonce: 0,
+        leaseToken: entry.fileLease, leasePhysical: entry.leasePhysical,
+        leaseWritable: entry.leaseWritable, leaseDirty: entry.leaseDirty,
+        tagged: false)
+    }
+    guard entry.page >= 0 else {
+      let fileHole = fileBacked(location.object) && !entry.privateZero
+      return MemoryBackingIdentity(
+        storage: fileHole ? .fileHole : .demandZero, frame: -1, exclusive: false,
+        compressed: nil, swapSlot: -1, swapNonce: 0,
+        leaseToken: 0, leasePhysical: 0, leaseWritable: false, leaseDirty: false,
+        tagged: false)
+    }
+    return MemoryBackingIdentity(
+      storage: .residentFrame, frame: entry.page, exclusive: pages[entry.page].references == 1,
+      compressed: nil, swapSlot: -1, swapNonce: 0,
+      leaseToken: 0, leasePhysical: 0, leaseWritable: false, leaseDirty: false,
+      tagged: false)
   }
 
   /// Whether every page in the range is resident in one aligned, consecutive

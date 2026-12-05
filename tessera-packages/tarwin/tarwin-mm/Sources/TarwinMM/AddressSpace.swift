@@ -122,6 +122,14 @@ public struct UserAddressSpaceIndex {
   /// Active nodes visited by the most recent teardown. Teardown must be
   /// proportional to mappings that exist, never to provisioned empty slots.
   public fileprivate(set) var lastDrainMappingVisits = 0
+  /// Generation of the mapping tree's shape and protection state (section
+  /// 13.5, MM-245): every successful map, split, removal or protection
+  /// change advances it. A fault whose backing I/O left the memory owner's
+  /// serialization validates the generation again before publication, so a
+  /// translation is never published into a mapping that was unmapped,
+  /// protected or split while the operation was outstanding. Zero is never
+  /// a live generation.
+  public fileprivate(set) var mappingEpoch: UInt64 = 1
   public init() {}
 }
 
@@ -245,6 +253,14 @@ public struct UserAddressSpace: ~Copyable {
     mappings[slot].indexNext = index.pointee.mappingFreeHead
     index.pointee.mappingFreeHead = slot
     index.pointee.freeMappings += 1
+    noteMappingMutation()
+  }
+
+  /// Advance the mapping generation, never producing zero: an in-flight
+  /// fault snapshot taken before this mutation can no longer validate.
+  private func noteMappingMutation() {
+    index.pointee.mappingEpoch &+= 1
+    if index.pointee.mappingEpoch == 0 { index.pointee.mappingEpoch = 1 }
   }
 
   private func height(_ slot: Int) -> Int {
@@ -1051,6 +1067,7 @@ public struct UserAddressSpace: ~Copyable {
     mappings[slot].guardBefore = guardBefore
     mappings[slot].guardAfter = guardAfter
     insertIndex(slot)
+    noteMappingMutation()
     return base
   }
 
@@ -1207,6 +1224,7 @@ public struct UserAddressSpace: ~Copyable {
     mappings[slot].options &= ~UInt32(MemoryCallConstants.mapGuardAbove)
     mappings[tail].options &= ~UInt32(MemoryCallConstants.mapGuardBelow)
     insertIndex(tail)
+    noteMappingMutation()
     return tail
   }
 
@@ -1400,6 +1418,7 @@ public struct UserAddressSpace: ~Copyable {
     forEachOverlappingMapping(base: base, size: size) { slot in
       mappings[slot].protection = protection
     }
+    noteMappingMutation()
     return true
   }
 
@@ -1473,6 +1492,12 @@ public struct UserAddressSpace: ~Copyable {
       executeRight: mappings[i].executeRight,
       object: mappings[i].object)
   }
+
+  /// Generation of the mapping tree's shape and protection state (MM-245).
+  /// Fault coordination snapshots take this with the mapping evidence and
+  /// validate it again before publication; every successful mutation of a
+  /// mapping's extent, split or protection advances it.
+  public var mappingEpoch: UInt64 { index.pointee.mappingEpoch }
 
   /// Whether `address` lies in a guard extent of a live mapping, and on
   /// which side. Guards are unmapped by construction (§13.4.2), so a guard

@@ -111,11 +111,19 @@ genuine compile errors match no corruption signature, fail once and stay red.
 Registration alone does not make a package buildable in the mirror. Before
 matrix creation the workflow omits a package whose transitive local
 dependency closure is absent from the public checkout and reports that
-omission in the run summary. This currently keeps Cairn out of the Linux
-build and binary-artifact matrices even though its source is published, and
-the release planner refuses a tagged Cairn release for the same reason. No
-current Cairn binary is published by the mirror until its public dependency
-split is complete.
+omission in the run summary. The omission is a mirror boundary verdict only
+while the missing tree is one the mirror never published: detection
+classifies each absent dependency against `GITHUB_MIRROR_ALLOW_LIST.txt`,
+and a dependency missing under an allow-listed tree means the push deleted
+or renamed it, or the mirror export itself is inconsistent. That push must
+not pass green through the omission of its broken dependents, so detection
+fails the run and names the package and the missing dependency instead. The
+allow list rather than the push diff is the oracle, so the verdict holds on
+the everything-dirty fallback paths where no diff exists. This currently
+keeps Cairn out of the Linux build and binary-artifact matrices even though
+its source is published, and the release planner refuses a tagged Cairn
+release for the same reason. No current Cairn binary is published by the
+mirror until its public dependency split is complete.
 
 The high-frequency workflow runs on main pushes, pull requests, manual
 dispatches and a weekly schedule. Push and pull-request runs use the event

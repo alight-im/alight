@@ -21,13 +21,21 @@ Files at the top:
   the Linux matrix. Only a package whose transitive local dependency closure
   is present in the mirror enters that matrix; one outside the closure is
   omitted and reported in the run summary rather than failing later in
-  SwiftPM resolution. Build and release-binary legs restore SwiftPM object
-  caches keyed by toolchain, purpose, architecture and a fingerprint of the
-  package's local dependency closure. An unchanged input reuses its newest
-  generation without saving a duplicate; a changed input may seed from the
-  newest generation for the same package and toolchain. When external
-  dependency resolution is not pinned in the checkout, or a manifest
-  interpolates a local dependency path the static graph cannot fingerprint,
+  SwiftPM resolution. The omission is a mirror boundary verdict only while
+  the missing tree is one the mirror never published: detection classifies
+  each absent dependency against `GITHUB_MIRROR_ALLOW_LIST.txt`, and a
+  dependency missing under an allow-listed tree means the push deleted or
+  renamed it, or the export itself is inconsistent, so detection fails the
+  run and names the package and the missing dependency rather than letting
+  the broken dependents pass green by omission. The allow list rather than
+  the push diff is the oracle, so the verdict holds on the everything-dirty
+  fallback paths where no diff exists. Build and release-binary legs restore
+  SwiftPM object caches keyed by toolchain, purpose, architecture and a
+  fingerprint of the package's local dependency closure. An unchanged input
+  reuses its newest generation without saving a duplicate; a changed input
+  may seed from the newest generation for the same package and toolchain.
+  When external dependency resolution is not pinned in the checkout, or a
+  manifest interpolates a local dependency path the static graph cannot fingerprint,
   same-input reuse is disabled so an invisible input cannot hide in the cache.
   Cache restore and save failures never decide the push's verdict, and a compile
   failure with incremental-cache corruption signatures is rebuilt once from

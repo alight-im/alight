@@ -171,11 +171,18 @@ struct HostedCPUSpeculationState {
 
 extension HostedMachine {
   /// Gives the machine's CPUs another processor model. It takes effect on
-  /// a CPU when that CPU next comes online or is admitted.
+  /// a CPU when that CPU next comes online or is admitted — and at once on
+  /// the calling CPU when that CPU has not been admitted: nothing it has
+  /// resolved depends on the model it came online with yet, and the hardware
+  /// a test reconfigures is what its already-online unadmitted CPUs are.
   public func installProcessorModel(_ model: HostedProcessorModel) {
     speculationConfig.monitor.lock()
     speculationConfig.model = model
     speculationConfig.monitor.unlock()
+    if let cpu = current(), cpu.speculation.control == nil {
+      cpu.speculation.model = model
+      cpu.siblingLeak.storeSeqCst(model.leaksAcrossThreads ? 2 : 1)
+    }
   }
 
   /// Resolves and installs the calling CPU's mitigations, as each CPU does

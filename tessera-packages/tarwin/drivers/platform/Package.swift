@@ -15,7 +15,10 @@ let package = Package(
   targets: [
     .target(
       name: "PlatformDevices",
-      dependencies: [.product(name: "TarwinDeviceKit", package: "tarwin-device")]),
+      dependencies: [
+        .product(name: "DesignWareGPIO", package: "gpio"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+      ]),
     .target(
       name: "PlatformClocks",
       dependencies: [
@@ -35,6 +38,7 @@ let package = Package(
         "PlatformDevices", "PlatformClocks", "PlatformBuses",
         .product(name: "GPIOBus", package: "gpio"), .product(name: "PL061GPIO", package: "gpio"),
         .product(name: "PL061Simulation", package: "gpio"),
+        .product(name: "DesignWareGPIO", package: "gpio"),
         .product(name: "I2CBus", package: "i2c-hid"), .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "RealTimeClockDriver", package: "rtc"),
         // The kernel's own enumeration, for parity with this package's.

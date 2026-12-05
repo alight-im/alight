@@ -49,13 +49,25 @@ public struct CompressedSegmentShard {
 /// segment identity, even when reinitializing the same physical frame.
 /// Equality is the deduplication key for footprint accounting: clone-shared
 /// blocks count once per process no matter how many entries reference them.
-public struct CompressedPage: Equatable {
+public struct CompressedPage: Equatable, Sendable {
   /// Segment, serial and slot are module-internal index key material. They
   /// are deliberately not public handle interface: callers treat the value as
   /// opaque while owner lookup hashes the exact identity inside TarwinMM.
+  /// The read-only accessors below exist for exact backing-coordination
+  /// keys, which must distinguish one compressed block from every other
+  /// storage generation; they expose identity, never mutation.
   let segment, serial: UInt64
   let slot: Int
   public let storedBytes: UInt64
+
+  /// Identity of the compressed segment that issued this block. Never
+  /// reused, even when the same physical frame is reinitialized.
+  public var segmentIdentity: UInt64 { segment }
+  /// Mutation serial of the block inside its segment: reuse of a slot after
+  /// reclamation or movement is a different generation of storage.
+  public var mutationSerial: UInt64 { serial }
+  /// Stable slot the segment issued the block into.
+  public var slotIndex: Int { slot }
 }
 
 @safe

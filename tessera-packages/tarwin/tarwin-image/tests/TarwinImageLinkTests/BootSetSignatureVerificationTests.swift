@@ -4,12 +4,6 @@ import Tarboot
 import TarwinImageLink
 import Testing
 
-private struct SigningArchiveBytes: ByteSource {
-  let bytes: UnsafeRawBufferPointer
-  func byteCount() -> UInt64 { UInt64(bytes.count) }
-  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
-}
-
 private func emptyRevocations() -> [UInt8] {
   // Canonical TRV1 wire header: train 26.11.1, no build or serial entries.
   var bytes = [UInt8](repeating: 0, count: 20)
@@ -28,19 +22,15 @@ private func signingRoot() throws -> [UInt8] {
   return [UInt8](root)
 }
 
+/// The detached envelope of the boot-set signature producer itself, so the
+/// verification tests prove the producer's wire output rather than a second
+/// hand-rolled encoding of the same format.
 private func detachedBootSetSignature(_ archive: [UInt8]) throws -> [UInt8] {
-  var scratch = BootBlake3Scratch()
-  let archiveDigest = archive.withUnsafeBytes {
-    bootBlake3(SigningArchiveBytes(bytes: $0), offset: 0, length: UInt64($0.count), scratch: &scratch)
-  }
-  let digest = try #require(archiveDigest)
-  var message = Array("Tarwin boot set v1".utf8) + [0]
-  for index in 0..<32 { message.append(digest[index]) }
   let chain = try testChain().chain
-  let proof = testSignatures(message)
-  var envelope = Array("TSG1".utf8)
-  for shift in 0..<4 { envelope.append(UInt8(truncatingIfNeeded: chain.count >> (shift * 8))) }
-  return envelope + chain + proof.ed25519 + proof.mldsa65
+  let prepared = try prepareBootSetDetachedSignature(archive: archive, chain: chain)
+  let proof = testSignatures(prepared.message)
+  return try completeBootSetDetachedSignature(
+    prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
 }
 
 private func enrolledFixtureRoot() throws -> [BootSetEnrolledRoot] {
