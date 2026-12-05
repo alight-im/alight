@@ -1,0 +1,242 @@
+import XCTest
+@testable import TVMMDevices
+
+private final class RTCTimeBackend: VirtioRTCTimeBackend, @unchecked Sendable {
+  var readings: [UInt16: UInt64] = [0: 100, 1: 50]
+  var cross: VirtioRTCCrossTimestamp? = VirtioRTCCrossTimestamp(clockReading: 100, counterCycles: 77)
+  var answer: VirtioRTCAlarmAnswer = .armed
+  var alarms: [(time: UInt64, enabled: Bool, generation: UInt64)] = []
+
+  func clockReading(clockID: UInt16, clock: VirtioRTCClock) -> UInt64? {
+    readings[clockID]
+  }
+
+  func crossTimestamp(
+    clockID: UInt16, clock: VirtioRTCClock, counter: VirtioRTCCounter
+  ) -> VirtioRTCCrossTimestamp? {
+    cross
+  }
+
+  func setAlarm(
+    clockID: UInt16, clock: VirtioRTCClock, time: UInt64, enabled: Bool,
+    generation: UInt64
+  ) -> VirtioRTCAlarmAnswer {
+    if answer != .failure { alarms.append((time, enabled, generation)) }
+    return answer
+  }
+}
+
+private final class RTCHarness {
+  let memory = ByteMemory(size: 0x10000)
+  let layout: SplitVirtqueueLayout
+  let alarmLayout: SplitVirtqueueLayout
+  let backend = RTCTimeBackend()
+  var device: VirtioRTCDevice
+  private var nextAvailable: UInt16 = 0
+  private var nextAlarmAvailable: UInt16 = 0
+
+  init() throws {
+    guard let layout = SplitVirtqueueLayout(
+      queueSize: 4, descriptorTable: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { throw NSError(domain: "RTCHarness", code: 1) }
+    self.layout = layout
+    guard let alarmLayout = SplitVirtqueueLayout(
+      queueSize: 4, descriptorTable: 0x1800, driverArea: 0x2800, deviceArea: 0x3800)
+    else { throw NSError(domain: "RTCHarness", code: 1) }
+    self.alarmLayout = alarmLayout
+    let utc = try XCTUnwrap(VirtioRTCClock(kind: .utc, alarm: true, crossCounters: [.x86Tsc]))
+    let monotonic = try XCTUnwrap(
+      VirtioRTCClock(kind: .monotonic, alarm: false, crossCounters: []))
+    device = try XCTUnwrap(VirtioRTCDevice(clocks: [utc, monotonic]))
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioRTCFeature.alarm | VirtioFeature.ringIndirectDescriptor)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+  }
+
+  private func descriptor(
+    _ index: Int, address: UInt64, length: UInt32, flags: UInt16, next: UInt16 = 0,
+    table: UInt64? = nil
+  ) throws {
+    try memory.writeBytes(
+      at: (table ?? layout.descriptorTable) + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(flags) + bytesLE16(next))
+  }
+
+  @discardableResult
+  func offer(request: [UInt8], responseCapacity: Int = 24) throws -> Bool? {
+    try memory.writeBytes(at: 0x4000, bytes: request)
+    try descriptor(0, address: 0x4000, length: UInt32(request.count), flags: 1, next: 1)
+    try descriptor(1, address: 0x5000, length: UInt32(responseCapacity), flags: 2)
+    let slot = Int(nextAvailable) % layout.queueSize
+    try memory.writeUInt16(at: layout.availableRingAddress(slot), value: 0)
+    nextAvailable &+= 1
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: nextAvailable)
+    return try device.processRequest(layout: layout, memory: memory, backend: backend)
+  }
+
+  @discardableResult
+  func offerAlarmBuffer(capacity: Int = 16) throws -> Bool? {
+    try descriptor(0, address: 0x6000, length: UInt32(capacity), flags: 2, table: alarmLayout.descriptorTable)
+    let slot = Int(nextAlarmAvailable) % layout.queueSize
+    try memory.writeUInt16(at: alarmLayout.availableRingAddress(slot), value: 0)
+    nextAlarmAvailable &+= 1
+    try memory.writeUInt16(at: alarmLayout.availableIndexAddress, value: nextAlarmAvailable)
+    return try device.processAlarm(layout: alarmLayout, memory: memory)
+  }
+
+  func response(_ count: Int) throws -> [UInt8] {
+    try memory.readBytes(at: 0x5000, count: count)
+  }
+}
+
+private func rtcCommand(_ type: UInt16, length: Int, fill: (inout [UInt8]) -> Void = { _ in }) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: length)
+  bytes[0] = UInt8(truncatingIfNeeded: type)
+  bytes[1] = UInt8(truncatingIfNeeded: type >> 8)
+  fill(&bytes)
+  return bytes
+}
+
+final class RTCTests: XCTestCase {
+  func testConfigurationClockReadCapabilitiesAndCrossTimestamp() throws {
+    let harness = try RTCHarness()
+
+    try harness.offer(request: rtcCommand(0x1000, length: 8), responseCapacity: 16)
+    var response = try harness.response(16)
+    XCTAssertEqual(response[0], VirtioRTCStatus.ok.rawValue)
+    XCTAssertEqual(le16(response[8..<10]), 2)
+
+    try harness.offer(request: rtcCommand(1, length: 16) { $0[8] = 0 }, responseCapacity: 16)
+    response = try harness.response(16)
+    XCTAssertEqual(response[0], VirtioRTCStatus.ok.rawValue)
+    XCTAssertEqual(le64(response[8..<16]), 100)
+
+    try harness.offer(request: rtcCommand(0x1001, length: 16) { $0[8] = 0 }, responseCapacity: 16)
+    response = try harness.response(16)
+    XCTAssertEqual(response[8], VirtioRTCClockKind.utc.rawValue)
+    XCTAssertEqual(response[10], 1)
+
+    try harness.offer(request: rtcCommand(0x1002, length: 16) {
+      $0[8] = 0
+      $0[10] = VirtioRTCCounter.x86Tsc.rawValue
+    }, responseCapacity: 16)
+    response = try harness.response(16)
+    XCTAssertEqual(response[8], 1)
+
+    try harness.offer(request: rtcCommand(0x1002, length: 16) {
+      $0[8] = 0
+      $0[10] = VirtioRTCCounter.armVirtualCount.rawValue
+    }, responseCapacity: 16)
+    response = try harness.response(16)
+    XCTAssertEqual(response[0], VirtioRTCStatus.ok.rawValue)
+    XCTAssertEqual(response[8], 0)
+
+    try harness.offer(request: rtcCommand(2, length: 16) {
+      $0[8] = 0
+      $0[10] = VirtioRTCCounter.x86Tsc.rawValue
+    }, responseCapacity: 24)
+    response = try harness.response(24)
+    XCTAssertEqual(le64(response[8..<16]), 100)
+    XCTAssertEqual(le64(response[16..<24]), 77)
+  }
+
+  func testMalformedUnsupportedAndUnknownClockRequestsFailInBand() throws {
+    let harness = try RTCHarness()
+
+    try harness.offer(request: rtcCommand(1, length: 16) { $0[7] = 1 }, responseCapacity: 16)
+    XCTAssertEqual(try harness.response(1), [VirtioRTCStatus.invalid.rawValue])
+
+    try harness.offer(request: rtcCommand(0x55aa, length: 8), responseCapacity: 8)
+    XCTAssertEqual(try harness.response(8)[0], VirtioRTCStatus.unsupported.rawValue)
+
+    try harness.offer(request: rtcCommand(1, length: 16) { $0[8] = 8 }, responseCapacity: 16)
+    XCTAssertEqual(try harness.response(16)[0], VirtioRTCStatus.noDevice.rawValue)
+
+    try harness.offer(request: rtcCommand(1, length: 16), responseCapacity: 4)
+    XCTAssertEqual(try harness.response(1), [VirtioRTCStatus.invalid.rawValue])
+  }
+
+  func testAlarmExpirationUsesTheHeldBufferExactlyOnce() throws {
+    let harness = try RTCHarness()
+    try harness.offer(request: rtcCommand(0x1004, length: 24) {
+      for index in 0..<8 { $0[8 + index] = UInt8(200 >> (index * 8)) }
+      $0[16] = 0
+      $0[18] = 1
+    }, responseCapacity: 8)
+    XCTAssertEqual(try harness.response(8)[0], VirtioRTCStatus.ok.rawValue)
+    XCTAssertEqual(harness.backend.alarms.last?.generation, 1)
+
+    XCTAssertNil(try harness.offerAlarmBuffer())
+    XCTAssertTrue(harness.device.alarmBufferHeld)
+    XCTAssertFalse(harness.device.alarmFired(clockID: 0, generation: 0, backend: harness.backend))
+    XCTAssertFalse(harness.device.alarmFired(clockID: 0, generation: 1, backend: harness.backend))
+
+    harness.backend.readings[0] = 250
+    XCTAssertTrue(harness.device.alarmFired(clockID: 0, generation: 1, backend: harness.backend))
+    XCTAssertTrue(harness.device.hasPendingAlarmNotification)
+    XCTAssertEqual(try harness.device.processAlarm(layout: harness.alarmLayout, memory: harness.memory), true)
+    XCTAssertFalse(harness.device.alarmBufferHeld)
+
+    let notification = try harness.memory.readBytes(at: 0x6000, count: 16)
+    XCTAssertEqual(le16(notification[0..<2]), 0x2000)
+    XCTAssertEqual(le16(notification[8..<10]), 0)
+    XCTAssertEqual(
+      try harness.memory.readUInt32(at: harness.alarmLayout.usedRingAddress(0) + 4), 16)
+  }
+
+  func testReplacementDisableAndResetCancelStaleAlarmGenerations() throws {
+    let harness = try RTCHarness()
+    func setAlarm(_ time: UInt64) throws {
+      try harness.offer(request: rtcCommand(0x1004, length: 24) {
+        for index in 0..<8 { $0[8 + index] = UInt8(truncatingIfNeeded: time >> (index * 8)) }
+        $0[16] = 0
+        $0[18] = 1
+      }, responseCapacity: 8)
+    }
+
+    try setAlarm(200)
+    try harness.offer(request: rtcCommand(0x1005, length: 16) {
+      $0[8] = 0
+      $0[10] = 0
+    }, responseCapacity: 8)
+    harness.backend.answer = .disabled
+    // Repeat the disable with the answer the operation requires; the first
+    // incoherent host answer above must have failed in band without commit.
+    try harness.offer(request: rtcCommand(0x1005, length: 16) {
+      $0[8] = 0
+      $0[10] = 0
+    }, responseCapacity: 8)
+    XCTAssertEqual(try harness.response(8)[0], VirtioRTCStatus.ok.rawValue)
+    harness.backend.readings[0] = 250
+    XCTAssertFalse(harness.device.alarmFired(clockID: 0, generation: 1, backend: harness.backend))
+    XCTAssertFalse(harness.device.alarmFired(clockID: 0, generation: 2, backend: harness.backend))
+
+    harness.backend.answer = .armed
+    try setAlarm(200)
+    XCTAssertTrue(harness.device.alarmFired(clockID: 0, generation: 3, backend: harness.backend))
+    harness.device.reset()
+    XCTAssertFalse(harness.device.alarmFired(clockID: 0, generation: 3, backend: harness.backend))
+    XCTAssertFalse(harness.device.hasPendingAlarmNotification)
+  }
+
+  func testIncoherentHostAlarmAnswerCommitsNothing() throws {
+    let harness = try RTCHarness()
+    harness.backend.answer = .disabled
+    try harness.offer(request: rtcCommand(0x1004, length: 24) {
+      for index in 0..<8 { $0[8 + index] = UInt8(200 >> (index * 8)) }
+      $0[16] = 0
+      $0[18] = 1
+    }, responseCapacity: 8)
+    XCTAssertEqual(try harness.response(8)[0], VirtioRTCStatus.ioError.rawValue)
+    harness.backend.readings[0] = 250
+    XCTAssertFalse(harness.device.alarmFired(clockID: 0, generation: 1, backend: harness.backend))
+  }
+}

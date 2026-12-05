@@ -1,0 +1,283 @@
+import KCore
+import TarwinCallKernel
+import TarwinMemoryKernel
+import TarwinMM
+import TarwinObject
+import TarwinObjectCalls
+import TarwinSync
+import TarwinSyncCalls
+import TarwinSyscall
+import XCTest
+
+@testable import TarwinTaskLifecycle
+
+private struct AdmissionLock: KernelSleepLockBackend {
+  func currentOwnerToken() -> UInt32? { 1 }
+  func ownerCanSpin(_ ownerToken: UInt32) -> Bool { false }
+  func spinPause() {}
+  func wait32(wordAddress: UInt, expected: UInt32, ownerToken: UInt32) -> Bool { true }
+  func wait64(wordAddress: UInt, expected: UInt64) -> Bool { true }
+  func wake(wordAddress: UInt, count: UInt32) -> UInt32 { 0 }
+}
+
+private struct AdmissionCopy: UserCopyPrimitive {
+  func loadUserByte(from address: UInt64) -> UInt8? { nil }
+  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool { false }
+}
+
+private struct AdmissionWaitWord: PinnedWaitWord {
+  var physical: WaitAddress { WaitAddress(frame: 0, offset: 0) }
+  func load() -> UInt64? { nil }
+}
+
+/// A CallMachine sufficient for process construction. None of its event edges
+/// runs in these admissions; construction only needs the generic machine type.
+private struct AdmissionMachine: CallMachine {
+  var copy: AdmissionCopy { AdmissionCopy() }
+  var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
+  var cpuSlot: Int { 0 }
+  var threadSlot: Int { 0 }
+
+  func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (AdmissionWaitWord) -> R) -> R? {
+    nil
+  }
+  func critical<R>(_ body: () -> R) -> R { body() }
+  func monotonic() -> UInt64 { 0 }
+  func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
+  func schedule(_ event: AddressChange, deadline: UInt64) {}
+  func park(_ ticket: SleepTicket) -> WaitEnd { .cancelled }
+  func destroy(_ header: UnsafePointer<ObjectHeader>) {}
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+    bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome { .unsupported }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {}
+  func invalidated(process: UInt64, name: UInt64) {}
+  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
+  func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func exitCurrentThread(code: Int64) {}
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func prepareThread(
+    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadPreparation { .invalidArgument }
+  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func apply(
+    _ policy: ThreadPolicy, toThread thread: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadApplyResult { .unsupported }
+}
+
+/// Minimal pinned kernel task/object storage over which a real task space
+/// creates real process objects. The memory-space pointer is never dereferenced:
+/// these processes have no initial address space and pressure admission does
+/// not reclaim. Keeping the fixture narrow is what lets the test measure the
+/// lifecycle/job accounting edge rather than unrelated memory-manager work.
+private final class AdmissionFixture {
+  let koids: UnsafeMutablePointer<KoidSource>
+  let objectSpace: UnsafeMutablePointer<KernelObjectSpace>
+  let tasks: UnsafeMutablePointer<KernelTaskSpace>
+  let memory: UnsafeMutablePointer<KernelMemorySpace<AdmissionLock>>
+  let pressure: UnsafeMutablePointer<KernelMemoryPressure<AdmissionLock>>
+  private var allocations: [UnsafeMutableRawPointer] = []
+
+  private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
+    let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
+    allocations.append(UnsafeMutableRawPointer(buffer.baseAddress!))
+    return buffer
+  }
+
+  private func pin<T: ~Copyable>(_ type: T.Type) -> UnsafeMutablePointer<T> {
+    let pointer = UnsafeMutablePointer<T>.allocate(capacity: 1)
+    allocations.append(UnsafeMutableRawPointer(pointer))
+    return pointer
+  }
+
+  init(footprintLimit: UInt64, pressureCapacity: Int, processCapacity: Int = 4) {
+    let koidPointer = UnsafeMutablePointer<KoidSource>.allocate(capacity: 1)
+    let objectPointer = UnsafeMutablePointer<KernelObjectSpace>.allocate(capacity: 1)
+    let taskPointer = UnsafeMutablePointer<KernelTaskSpace>.allocate(capacity: 1)
+    let memoryPointer = UnsafeMutablePointer<KernelMemorySpace<AdmissionLock>>.allocate(capacity: 1)
+    let pressurePointer = UnsafeMutablePointer<KernelMemoryPressure<AdmissionLock>>.allocate(capacity: 1)
+    koids = koidPointer
+    objectSpace = objectPointer
+    tasks = taskPointer
+    memory = memoryPointer
+    pressure = pressurePointer
+    allocations.append(contentsOf: [
+      UnsafeMutableRawPointer(koidPointer), UnsafeMutableRawPointer(objectPointer),
+      UnsafeMutableRawPointer(taskPointer), UnsafeMutableRawPointer(memoryPointer),
+      UnsafeMutableRawPointer(pressurePointer),
+    ])
+    koids.initialize(to: KoidSource())
+
+    func queue() -> UnsafePointer<AddressQueue> {
+      let buckets = slab(AddressBucket.self, 1)
+      buckets.initializeElement(at: 0, to: AddressBucket())
+      let sleepers = slab(AddressSleeper.self, 1)
+      sleepers.initializeElement(at: 0, to: AddressSleeper())
+      let queue = UnsafeMutablePointer<AddressQueue>.allocate(capacity: 1)
+      allocations.append(UnsafeMutableRawPointer(queue))
+      queue.initialize(to: AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096)!)
+      return UnsafePointer(queue)
+    }
+
+    let readers = slab(EpochReaderSlot.self, 1)
+    readers.initializeElement(at: 0, to: EpochReaderSlot())
+    objectSpace.initialize(
+      to: KernelObjectSpace(
+        koids: UnsafePointer(koids), readers: readers,
+        addressWaits: queue(), objectWaits: queue(),
+        eventSlots: slab(EventSlot.self, 1), eventHeaders: slab(ObjectHeader.self, 2),
+        eventRecords: slab(EventEndpoints.self, 1), eventIndex: slab(Int.self, 1),
+        waitPins: slab(WaitPin.self, 1), pinIndex: slab(Int.self, 1))!)
+
+    let rootLimits = JobLimits(
+      processes: 16, threadsPerProcess: 8, handlesPerProcess: 16,
+      footprint: footprintLimit, cpuShare: 100, maxQos: 5, jetsamBand: 6,
+      ioRank: 0, entitlements: .max, denials: 0, killOnClose: false)
+    let nodes = slab(JobNode.self, 2)
+    nodes.initialize(repeating: JobNode())
+    let members = slab(JobMember.self, processCapacity)
+    members.initialize(repeating: JobMember())
+    tasks.initialize(
+      to: KernelTaskSpace(
+        space: UnsafePointer(objectSpace), rootLimits: rootLimits,
+        jobNodes: nodes, jobMembers: members,
+        jobSlots: slab(JobSlot.self, 2), jobHeaders: slab(ObjectHeader.self, 2),
+        jobOfNode: slab(Int.self, 2), processSlots: slab(ProcessSlot.self, processCapacity),
+        processHeaders: slab(ObjectHeader.self, processCapacity),
+        processStates: slab(ProcessCallState.self, processCapacity),
+        processOfMember: slab(Int.self, processCapacity))!)
+    objectSpace.pointee.bind(tasks: tasks)
+
+    let victimSlots = slab(PressureVictimSlot.self, pressureCapacity)
+    victimSlots.initialize(repeating: PressureVictimSlot())
+    let events = slab(JetsamEvent.self, 1)
+    events.initialize(repeating: JetsamEvent())
+    let state = pin(KernelMemoryPressureState.self)
+    state.initialize(
+      to: KernelMemoryPressureState(
+        thresholds: MemoryPressureThresholds(warning: 1 << 20, critical: 512 << 10, relief: 1)!,
+        victimSlots: victimSlots, events: events))
+    let records = slab(PressureProcessRecord.self, pressureCapacity)
+    pressure.initialize(
+      to: KernelMemoryPressure(
+        memory: memory, state: state, records: records, device: .server,
+        coldThreshold: 1, backend: AdmissionLock())!)
+  }
+
+  deinit {
+    for allocation in allocations { allocation.deallocate() }
+  }
+
+  func makeProcess() -> UnsafeMutablePointer<ProcessCallState> {
+    let threads = slab(ThreadSlot.self, 1)
+    threads.initialize(repeating: ThreadSlot())
+    let cells = slab(HandleCell.self, 1)
+    return tasks.pointee.createProcess(
+      in: tasks.pointee.rootJob, threads: threads, cells: cells, salt: 3,
+      machine: AdmissionMachine())!
+  }
+
+  func withRegistry<Result>(
+    capacity: Int = 4, _ body: (inout TaskLifecycleRegistry<AdmissionLock>) throws -> Result
+  ) rethrows -> Result {
+    let records = slab(LifecycleProcessRecord.self, capacity)
+    records.initialize(repeating: LifecycleProcessRecord())
+    let addressNodes = slab(LifecycleAddressNode.self, capacity)
+    addressNodes.initialize(repeating: LifecycleAddressNode())
+    let memorySlotNodes = slab(LifecycleAddressNode.self, capacity)
+    memorySlotNodes.initialize(repeating: LifecycleAddressNode())
+    var registry = TaskLifecycleRegistry(
+      memory: memory, pressure: pressure, records: records,
+      addressNodes: addressNodes, memorySlotNodes: memorySlotNodes,
+      backend: AdmissionLock())!
+    return try body(&registry)
+  }
+}
+
+final class LifecycleAdmissionTests: XCTestCase {
+  func testInitialImageFootprintConsumesTheJobCeilingAtAdmission() {
+    let fixture = AdmissionFixture(footprintLimit: 10_000, pressureCapacity: 4)
+    fixture.withRegistry { registry in
+      let first = fixture.makeProcess()
+      switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
+      case .success: break
+      case .failure(let failure): XCTFail("first admission failed: \(failure)")
+      }
+      let second = fixture.makeProcess()
+      switch registry.admitCreated(process: second, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
+      case .success: break
+      case .failure(let failure): XCTFail("second admission failed: \(failure)")
+      }
+      let third = fixture.makeProcess()
+      switch registry.admitCreated(process: third, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
+      case .success:
+        XCTFail("memory beyond the job ceiling was admitted")
+      case .failure(let failure):
+        XCTAssertEqual(failure, .jobMemoryLimit)
+      }
+    }
+  }
+
+  func testDuplicateAdmissionKeepsTheLiveProcessCharge() {
+    let fixture = AdmissionFixture(footprintLimit: 10_000, pressureCapacity: 3)
+    fixture.withRegistry { registry in
+      let first = fixture.makeProcess()
+      switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 6_000) {
+      case .success: break
+      case .failure(let failure): XCTFail("first admission failed: \(failure)")
+      }
+
+      switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 6_000) {
+      case .success:
+        XCTFail("a duplicate lifecycle admission succeeded")
+      case .failure(let failure):
+        XCTAssertEqual(failure, .duplicate)
+      }
+
+      // The failed duplicate must not roll back the live process's charge:
+      // with it intact, a second 6000-byte image cannot fit under the ceiling.
+      let second = fixture.makeProcess()
+      switch registry.admitCreated(process: second, tasks: fixture.tasks, initialMemoryFootprint: 6_000) {
+      case .success:
+        XCTFail("memory beyond the job ceiling was admitted")
+      case .failure(let failure):
+        XCTAssertEqual(failure, .jobMemoryLimit)
+      }
+    }
+  }
+
+  func testRefusedLifecycleAdmissionRollsBackTheInitialJobCharge() {
+    let fixture = AdmissionFixture(footprintLimit: 10_000, pressureCapacity: 1)
+    fixture.withRegistry { registry in
+      let first = fixture.makeProcess()
+      switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
+      case .success: break
+      case .failure(let failure): XCTFail("first admission failed: \(failure)")
+      }
+
+      // The only pressure record is occupied, so lifecycle admission fails
+      // after the initial job-memory charge has been proved admissible. Its
+      // rollback, not pressure capacity, decides what the next process meets.
+      let second = fixture.makeProcess()
+      switch registry.admitCreated(process: second, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
+      case .success:
+        XCTFail("admission unexpectedly succeeded with no pressure record")
+      case .failure(let failure):
+        XCTAssertEqual(failure, .pressureFull)
+      }
+
+      let third = fixture.makeProcess()
+      switch registry.admitCreated(process: third, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
+      case .success:
+        XCTFail("admission unexpectedly succeeded with no pressure record")
+      case .failure(let failure):
+        XCTAssertEqual(failure, .pressureFull, "a rolled-back charge still consumes the ceiling")
+      }
+    }
+  }
+}

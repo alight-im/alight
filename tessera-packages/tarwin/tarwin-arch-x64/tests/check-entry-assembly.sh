@@ -7,11 +7,26 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
+llvm_tool() {
+  if command -v "$1" >/dev/null 2>&1; then
+    command -v "$1"
+    return
+  fi
+  if command -v xcrun >/dev/null 2>&1 && xcrun -f "$1" >/dev/null 2>&1; then
+    xcrun -f "$1"
+    return
+  fi
+  echo "check-entry-assembly: missing $1" >&2
+  exit 1
+}
+llvm_nm=$(llvm_tool llvm-nm)
+llvm_objdump=$(llvm_tool llvm-objdump)
+
 clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
 
 defined="$out/defined"
-llvm-nm --defined-only "$out/Entry.o" >"$defined"
+"$llvm_nm" --defined-only "$out/Entry.o" >"$defined"
 for symbol in \
   tarwin_x64_kernel_entry \
   tarwin_x64_activate_shadow_stack \
@@ -128,7 +143,7 @@ for symbol in \
 done
 
 undefined="$out/undefined"
-llvm-nm -u "$out/Entry.o" | awk '{print $2}' | sort >"$undefined"
+"$llvm_nm" -u "$out/Entry.o" | awk '{print $2}' | sort >"$undefined"
 cat >"$out/expected-undefined" <<'EOT'
 tarwin_kernel_bootstrap
 tarwin_kernel_thread_exit
@@ -154,7 +169,7 @@ PY
 
 # Every fixed-stride trampoline is exactly sixteen bytes: base+0x10 lands on
 # the second trampoline, and the first private stub is after all 256 entries.
-llvm-objdump -d "$out/Entry.o" >"$out/disassembly"
+"$llvm_objdump" -d "$out/Entry.o" >"$out/disassembly"
 python3 - "$defined" <<'PY'
 import sys
 symbols = {}
@@ -285,7 +300,7 @@ else:
     raise SystemExit('context-switch RSTORSSP and SAVEPREVSSP are not adjacent')
 PY
 # The AP template is copied byte-for-byte, so it must contain no relocations.
-if llvm-objdump -r "$out/Entry.o" | grep -q 'RELOCATION RECORDS FOR \[\.text\.tarwin_x64_ap_trampoline\]'; then
+if "$llvm_objdump" -r "$out/Entry.o" | grep -q 'RELOCATION RECORDS FOR \[\.text\.tarwin_x64_ap_trampoline\]'; then
   echo 'AP trampoline template contains relocations' >&2
   exit 1
 fi
@@ -312,11 +327,11 @@ PY
 # the offsets X64FiveLevelSwitch publishes them at, one page at most, a
 # landing pad at each of its three entries, and no store to its own page
 # (the roots map it read-execute).
-if llvm-objdump -r "$out/Entry.o" | grep -q 'RELOCATION RECORDS FOR \[\.text\.tarwin_x64_five_level_switch\]'; then
+if "$llvm_objdump" -r "$out/Entry.o" | grep -q 'RELOCATION RECORDS FOR \[\.text\.tarwin_x64_five_level_switch\]'; then
   echo 'five-level switch template contains relocations' >&2
   exit 1
 fi
-llvm-objdump -d --no-show-raw-insn --section=.text.tarwin_x64_five_level_switch \
+"$llvm_objdump" -d --no-show-raw-insn --section=.text.tarwin_x64_five_level_switch \
   "$out/Entry.o" >"$out/five"
 python3 - "$defined" "$out/five" "$root/Sources/TarwinArchX64/PagingModeSwitch.swift" <<'PY'
 import re, sys
@@ -396,7 +411,7 @@ PY
 # The labels inside a routine are lines of their own in the disassembly; the
 # checks below read instructions only.
 routine() {
-  llvm-objdump -d --no-show-raw-insn "$out/Entry.o" |
+  "$llvm_objdump" -d --no-show-raw-insn "$out/Entry.o" |
     sed -n "/<$1>:/,/<$2>:/p" | grep -v '>:$' | awk 'NF {print $2}'
 }
 routine tarwin_x64_monitor_wait tarwin_x64_halt_wait >"$out/wait"
@@ -419,7 +434,7 @@ grep -q '^in' "$out/port"
 
 # The labels the exception entry compares a saved RIP with are the wait
 # instructions themselves and the instructions directly after them.
-llvm-objdump -d --no-show-raw-insn "$out/Entry.o" >"$out/all"
+"$llvm_objdump" -d --no-show-raw-insn "$out/Entry.o" >"$out/all"
 grep -A1 '<tarwin_x64_halt_wait_halt>:$' "$out/all" | tail -n 1 | awk '{print $2}' | grep -qx hlt
 grep -A1 '<tarwin_x64_monitor_wait_taken>:$' "$out/all" | tail -n 1 | awk '{print $2}' | grep -qx mwait
 grep -A1 '<tarwin_x64_halt_wait_resume>:$' "$out/all" | tail -n 1 | awk '{print $2}' | grep -qx cli
@@ -429,4 +444,43 @@ grep -A1 '<tarwin_x64_monitor_wait_resume>:$' "$out/all" | tail -n 1 | awk '{pri
 routine tarwin_x64_exception_common tarwin_x64_entry_speculation >"$out/common"
 grep -q '^rdsspq' "$out/common"
 grep -q '^wrssq' "$out/common"
+
+# User control-flow state is per-thread trap-frame state: both MSRs are read
+# after the interrupted integer state is complete but before the ordinary
+# XSAVE image, both are written back before XRSTOR and the architectural user
+# transition, and first user entry arms Tarwin's mandatory user CET controls
+# before publishing the first user shadow-stack pointer.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" "$root/Sources/TarwinArchX64/TrapFrame.swift" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+swift = open(sys.argv[2]).read()
+for offset in ('userCET = 224', 'userSSP = 232'):
+    if offset not in swift:
+        raise SystemExit('trap-frame layout is missing ' + offset)
+for equ in ('.equ TARWIN_X64_FRAME_USER_CET, 224', '.equ TARWIN_X64_FRAME_USER_SSP, 232'):
+    if equ not in text:
+        raise SystemExit('entry assembly is missing ' + equ)
+start = text.index('tarwin_x64_exception_common:')
+end = text.index('tarwin_x64_entry_speculation:', start)
+common = text[start:end]
+capture_u = common.index('mov $TARWIN_X64_MSR_U_CET, %ecx\n    rdmsr')
+capture_ssp = common.index('mov $TARWIN_X64_MSR_PL3_SSP, %ecx\n    rdmsr')
+xsave = common.index('xsave64 TARWIN_X64_FRAME_XSAVE(%rsp)')
+if not capture_u < capture_ssp < xsave:
+    raise SystemExit('user CET capture is not complete before trap-frame XSAVE')
+restore_u = common.index('mov TARWIN_X64_FRAME_USER_CET(%rsp), %rax')
+restore_ssp = common.index('mov TARWIN_X64_FRAME_USER_SSP(%rsp), %rax')
+xrstor = common.index('xrstor64 TARWIN_X64_FRAME_XSAVE(%rsp)')
+if not restore_u < restore_ssp < xrstor:
+    raise SystemExit('user CET restore is not complete before trap-frame XRSTOR')
+if common[restore_u:xrstor].count('wrmsr') != 2:
+    raise SystemExit('user return does not write exactly both control-flow MSRs')
+first = text.index('tarwin_x64_iret_frame:')
+first_end = text.index('/* Descriptor-table and task-register primitives.', first)
+initial = text[first:first_end]
+arm = initial.index('mov $TARWIN_X64_USER_CET_TARWIN, %eax')
+publish = initial.index('mov $TARWIN_X64_MSR_PL3_SSP, %ecx')
+if not arm < publish:
+    raise SystemExit('first user entry does not arm IA32_U_CET before IA32_PL3_SSP')
+PY
 echo "x64 entry assembly: cross-assembled and link boundary checked"

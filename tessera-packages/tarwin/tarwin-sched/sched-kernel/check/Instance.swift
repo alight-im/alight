@@ -161,6 +161,10 @@ public func checkSchedulerInstance(
   if scheduler.sleep(until: 1, tolerance: .strict) == .deadline { seen += 1 }
   if scheduler.sleep(until: 1) == .deadline { seen += 1 }
   if scheduler.block(1) { seen += 1 }
+  if scheduler.stopAtUserReturn(1) { seen += 1 }
+  if scheduler.isStoppedAtUserReturn(1) == true { seen += 1 }
+  if scheduler.releaseFromUserReturnStop(1) { seen += 1 }
+  if scheduler.isStoppedAtUserReturn(1) == false { seen += 1 }
   if case .reclassified = scheduler.reclassify(1, qos: SchedClass.background) { seen += 1 }
   if case .reclassified = scheduler.reclassifyDeadline(
     1, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000)

@@ -52,6 +52,13 @@
 .equ TARWIN_X64_FRAME_FRED_EVENT_INFO, 200
 .equ TARWIN_X64_FRAME_FRED_EVENT_DATA, 208
 .equ TARWIN_X64_FRAME_FRED_CS, 216
+/* IA32_U_CET and IA32_PL3_SSP of a user entry. These are per-thread machine
+ * state, not per-CPU policy: preserving them with the frame is what lets one
+ * CPU leave one user thread in the kernel and later return to another with
+ * each thread's own control-flow state.
+ */
+.equ TARWIN_X64_FRAME_USER_CET, 224
+.equ TARWIN_X64_FRAME_USER_SSP, 232
 .equ TARWIN_X64_FRAME_XSAVE, 256
 .equ TARWIN_X64_FRAME_IRET, 1280
 .equ TARWIN_X64_FRAME_ALLOC, 1408
@@ -102,6 +109,13 @@
 .endm
 
 .equ TARWIN_X64_SYSCALL_VECTOR, 256
+
+.equ TARWIN_X64_MSR_U_CET, 0x6a0
+.equ TARWIN_X64_MSR_PL3_SSP, 0x6a7
+/* X64UserCET.tarwinUser: shadow stacks and indirect-branch tracking, with
+ * WRSS, legacy interworking and NOTRACK all clear.
+ */
+.equ TARWIN_X64_USER_CET_TARWIN, 5
 
 .section .bss.tarwin_x64_boot_stack, "aw", @nobits
 .balign 4096
@@ -1842,6 +1856,31 @@ tarwin_x64_exception_common:
     mov 0(%r12), %rax
     mov %rax, TARWIN_X64_FRAME_RAX(%rsp)
 
+    /* Capture the user control-flow MSRs before any kernel path can replace
+     * them for another thread. The MSRs exist whenever CR4.CET is active;
+     * without CET there is no architectural user control-flow state to carry
+     * and both frame words remain zero. Kernel entries never overwrite the
+     * interrupted kernel thread's unrelated user facts.
+     */
+    movq $0, TARWIN_X64_FRAME_USER_CET(%rsp)
+    movq $0, TARWIN_X64_FRAME_USER_SSP(%rsp)
+    cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
+    je 52f
+    mov %cr4, %rax
+    test $0x800000, %eax              /* CR4.CET */
+    je 52f
+    mov $TARWIN_X64_MSR_U_CET, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, TARWIN_X64_FRAME_USER_CET(%rsp)
+    mov $TARWIN_X64_MSR_PL3_SSP, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, TARWIN_X64_FRAME_USER_SSP(%rsp)
+52:
+
     /* Save eager ordinary x87/SSE/AVX state.  The frame base is 64-byte
      * aligned and the xsave offset is 256, satisfying XSAVE alignment.
      */
@@ -1974,7 +2013,26 @@ tarwin_x64_exception_common:
 
     cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
     je 4f
-    TARWIN_X64_SPECULATION_EXIT
+    /* Restore this thread's control-flow state before the architected user
+     * transition. Another thread may have run on this CPU while this frame
+     * slept; IA32_U_CET and IA32_PL3_SSP are therefore frame state exactly
+     * like the interrupted integer and vector registers. The writes are
+     * skipped in the pre-CET boot window, where entry captured zeros.
+     */
+    mov %cr4, %rax
+    test $0x800000, %eax              /* CR4.CET */
+    je 3f
+    mov TARWIN_X64_FRAME_USER_CET(%rsp), %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    mov $TARWIN_X64_MSR_U_CET, %ecx
+    wrmsr
+    mov TARWIN_X64_FRAME_USER_SSP(%rsp), %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    mov $TARWIN_X64_MSR_PL3_SSP, %ecx
+    wrmsr
+3:  TARWIN_X64_SPECULATION_EXIT
 4:
     mov $7, %eax
     xor %edx, %edx
@@ -2193,7 +2251,11 @@ tarwin_x64_iret_frame:
     rdsspq %rax
     cmp $1, %rax
     je 0f
-    mov $0x6a7, %ecx                /* IA32_PL3_SSP */
+    mov $TARWIN_X64_MSR_U_CET, %ecx
+    mov $TARWIN_X64_USER_CET_TARWIN, %eax
+    xor %edx, %edx
+    wrmsr
+    mov $TARWIN_X64_MSR_PL3_SSP, %ecx
     mov %r9, %rax
     mov %r9, %rdx
     shr $32, %rdx

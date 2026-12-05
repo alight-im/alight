@@ -188,6 +188,11 @@ public final class Usb4ControlChannel {
   private var pendingOrder: [UInt8] = []
   /// Request ids wait for a free sequence slot in order.
   private var waiting: [(id: UInt16, packet: Usb4Packet)] = []
+  /// Plug-event acknowledgements waiting for a transmit frame. They are
+  /// fire-and-forget: nothing answers them, so they must never enter the
+  /// request machinery, whose sequence slots and retransmissions exist for
+  /// packets that expect an answer.
+  private var acknowledgements: [Usb4Packet] = []
   private var nextId: UInt16 = 1
   private var nextSeq: UInt8 = 0
   /// Transmit frame slots in flight, by ring order.
@@ -388,6 +393,7 @@ public final class Usb4ControlChannel {
       pendingOrder.append(seq)
     }
     pumpTransmit()
+    pumpAcknowledgements()
 
     retireTransmitted()
     result.dropped += receive(into: &result, now: now)
@@ -539,11 +545,29 @@ public final class Usb4ControlChannel {
   }
 
   /// Tells the router the plug event was seen (a shaped error packet).
+  /// The ack is queued apart from the requests: it is transmitted once
+  /// and forgotten, since a router never answers an acknowledgement, and
+  /// one unacknowledged event per port is all the fabric raises, which
+  /// bounds the queue by the fabric's size.
   private func acknowledgePlug(route: Usb4Route, port: UInt8, unplug: Bool) {
     let ack = Usb4Packet.error(
       route: route, error: .ackPlugEvent, port: port, pg: unplug ? 3 : 2)
-    if waiting.count + pending.count < 256 {
-      waiting.append((0, ack))
+    if acknowledgements.count < 256 {
+      acknowledgements.append(ack)
+    }
+  }
+
+  /// Transmits queued acknowledgements into whatever frames the requests
+  /// leave, first come first served. An acknowledgement that does not fit
+  /// this round waits for the next; it is never retransmitted and never
+  /// expires, because it expects no answer.
+  private func pumpAcknowledgements() {
+    while !acknowledgements.isEmpty {
+      guard let first = acknowledgements.first else { return }
+      let item = Pending(
+        id: 0, packet: first, seq: 0, deadline: 0, retriesLeft: 0, frameSlot: -1)
+      guard let sent = try? transmit(item), sent else { return }
+      acknowledgements.removeFirst()
     }
   }
 

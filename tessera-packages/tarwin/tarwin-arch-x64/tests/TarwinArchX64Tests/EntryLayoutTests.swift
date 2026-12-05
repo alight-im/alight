@@ -107,6 +107,63 @@ import Testing
   #expect(!rejectedResults)
 }
 
+@Test func trapFrameCarriesValidatedUserControlFlowState() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0)
+  guard var frame = X64TrapFrame(bytes: storage) else {
+    Issue.record("frame init")
+    return
+  }
+  let absentControl = frame.userControlFlow
+  let absentSSP = frame.userShadowStackPointer
+  #expect(absentControl == nil)
+  #expect(absentSSP == nil)
+  storage.baseAddress!.storeBytes(of: UInt64(1), toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
+
+  let control = X64UserCET.tarwinUser | X64UserCET.suppressDisable
+  let shadow = UInt64(0x1_0000_8000)
+  #expect(X64UserCET.validTarwinState(control))
+  #expect(!X64UserCET.validTarwinState(control | X64UserCET.noTrackEnable))
+  #expect(!X64UserCET.validTarwinState(control | X64UserCET.legacyInterworkEnable))
+  #expect(!X64UserCET.validTarwinState(control | X64UserCET.shadowStackWriteEnable))
+  #expect(!X64UserCET.validTarwinState(control & ~X64UserCET.shadowStackEnable))
+  #expect(X64UserCET.validTarwinState(control | X64UserCET.suppress))
+  #expect(X64UserCET.validTarwinState(control | X64UserCET.waitForEndBranch))
+  #expect(!X64UserCET.validTarwinState(control | (UInt64(1) << 9)))
+  #expect(!X64UserCET.validTarwinState(control | (UInt64(1) << 12)))
+
+  let installed = frame.setUserControlFlow(control: control, shadowStackPointer: shadow, la57: false)
+  let readControl = frame.userControlFlow
+  let readSSP = frame.userShadowStackPointer
+  let valid = frame.validUserControlFlow(la57: false)
+  #expect(installed)
+  #expect(readControl == control)
+  #expect(readSSP == shadow)
+  #expect(valid)
+
+  let bypassRejected = frame.setUserControlFlow(
+    control: control | X64UserCET.noTrackEnable, shadowStackPointer: shadow, la57: false)
+  let misalignedRejected = frame.setUserControlFlow(
+    control: control, shadowStackPointer: shadow + 4, la57: false)
+  let kernelRejected = frame.setUserControlFlow(
+    control: control, shadowStackPointer: 0xffff_8000_0000_8000, la57: false)
+  let unchangedControl = frame.userControlFlow
+  let unchangedSSP = frame.userShadowStackPointer
+  #expect(!bypassRejected)
+  #expect(!misalignedRejected)
+  #expect(!kernelRejected)
+  #expect(unchangedControl == control)
+  #expect(unchangedSSP == shadow)
+
+  storage.baseAddress!.storeBytes(of: UInt64(0), toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
+  let kernelFrameWrite = frame.setUserControlFlow(control: control, shadowStackPointer: shadow, la57: false)
+  let kernelFrameControl = frame.userControlFlow
+  #expect(!kernelFrameWrite)
+  #expect(kernelFrameControl == nil)
+}
+
 @Test func trapFramePreservesDeliveredFREDEventEvidence() {
   let storage = UnsafeMutableRawBufferPointer.allocate(
     byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment)

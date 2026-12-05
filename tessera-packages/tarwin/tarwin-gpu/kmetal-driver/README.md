@@ -24,7 +24,8 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   device-program admission (sections 22.5, 22.7 and 22.11), pipeline
   admission over those programs (sections 22.5, 22.6 and 22.7), explicit
   video session admission (sections 22.6 and 22.11), performance counters
-  as device resources and ordered logging control (section 22.10).
+  as device resources, ordered logging control and frame capture
+  (section 22.10).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
   for Embedded Swift. It also holds the driver's allocator of a GPU address
@@ -35,9 +36,9 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   with the profile's exact uncompressed linear BGRA8 source texture admitted
   before publication.
 
-Capture is not implemented here, and no KMetal family in `kios/KMetal` uses
-these modules yet: KMetal has no `tessera.tvgpu` family, so nothing here has
-run beneath KMetal's `MTL4Driver`.
+No KMetal family in `kios/KMetal` uses these modules yet: KMetal has no
+`tessera.tvgpu` family, so nothing here has run beneath KMetal's
+`MTL4Driver`.
 
 ## Evidence
 
@@ -104,6 +105,32 @@ direct and indirect dispatch geometry, frozen pipeline evidence, GPU-address
 resolution, pipeline-aware lifetime drain of both pipeline and indirect
 arguments memory, and flat dispatch cost. Run
 `nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch"`.
+
+## Capture
+
+`KMetalCaptureTable` is the frame-capture boundary of Tarwin.md section
+22.10 rules 4 and 5. A session is bound at `begin` to one live context's
+exact process, context and epoch, and one session is live at a time, as a
+capture manager serializes capture on the device; `begin` refuses while one
+is, so a later capture never overwrites evidence an earlier one still
+serves. Recording copies the validated private command copies of a
+committed, unfinished batch — GPU addresses, bindings, exact dispatch
+geometry and frozen pipeline facts — into fixed caller-owned record storage
+in exact submission order, batch ordinal and command index included; an
+uncommitted or finished batch and work of any other context, process or
+epoch are definite refusals, so a capture never discloses another process's
+command payload or memory. Payload bytes enter only through
+`recordPayload`: the range must resolve as device-read memory of the
+capturing context itself, the byte count must be the range's exact extent,
+and the composition must evidence the memory is not protected, since
+protected memory leaves through no capture path. The fixed record and byte
+storage is never half written: the first saturation marks the capture an
+honest prefix in `saturated` and refuses. When the context's epoch ends,
+recording stops and what was captured stays readable until `end`, which
+releases the whole session and its storage. `KMetalCaptureTests` checks
+exact command and payload recording, every refusal, the one-at-a-time rule,
+saturation honesty and epoch-end behaviour. Run
+`nice -n 10 swift test -j 2 --filter KMetalCapture`.
 
 ## Verified programs
 

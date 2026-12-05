@@ -26,7 +26,8 @@ root as its only trust anchor.
   runtime-entry, dispatch and TLS slots and one CPU feature byte, file and
   zero-filled TLS storage described by a small PT_TLS template, the
   loader-record directory for those slots, dispatch candidates, TLS record
-  and feature byte, and the machine's baseline target note) and
+  and feature byte, two canonical-order native initializer records and the
+  machine's baseline target note) and
   signs it with the kernel's own
   Ed25519 and ML-DSA-65 code under a probe-only root (decision LD-128). It
   writes nothing unless the loader admits the image on the host.
@@ -39,6 +40,7 @@ root as its only trust anchor.
 | `loader-page` | page verified at page-in; outside the segment; altered after load (code and padding); image stays invalid afterwards |
 | `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS and feature records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
 | `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; after the initial layout closes its 64 KiB surplus, a late block gets a distinct signed TP-relative offset and initializes both existing thread blocks, while overlapping thread blocks are refused before any write |
+| `loader-initializers` | on x64/rv64 the signed `.tirinit` plan emits nothing before its one-way seal, then emits exactly the signed canonical `(priority, function index)` order rather than text order |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -71,5 +73,6 @@ count of admission, a refusal, one page-in and each relocation pass
   implementation is `TarwinProcessKeys.ArmProcessKeySigner` over the security
   ports' process-IA leaf; this probe still uses its own boot-key signer so the
   loader records are exercised without the process-creation composition.
-- The probe calls the loader entry points directly. Process creation calling
-  them in the booted kernel is not covered here.
+- The probe proves the loader's sealed initializer invocation plan directly;
+  process creation and the user-thread handoff that consumes those records in
+  the booted kernel are not covered here.
