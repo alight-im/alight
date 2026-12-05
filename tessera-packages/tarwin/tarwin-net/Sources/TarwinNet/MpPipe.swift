@@ -79,9 +79,10 @@ public struct MpPipe {
   /// pipe creation (decision NET-127). One entry exists exactly while its
   /// subflow is registered, so the facts of a session are memory geometry
   /// like the integrity registry itself rather than lazily grown
-  /// dictionaries. The hosted event FIFOs below remain hosted: control
-  /// events and address echoes are typed wire-order data for the
-  /// composition, not per-subflow mechanism state.
+  /// dictionaries. The wire-order event FIFOs below are fixed memory too
+  /// (decision NET-128): control events and address echoes are typed data
+  /// for the composition, not per-subflow mechanism state, and their full
+  /// rings are composition backpressure rather than growth.
   private var facts: MpSubflowFacts
   /// Hosted owner of the facts table's storage, exactly as
   /// `integrityStore` owns the registry's.
@@ -100,8 +101,11 @@ public struct MpPipe {
   /// closes with its activity generation attached so a valid response
   /// arriving before publication still cancels closure.
   ///
-  /// Valid peer advertisements awaiting their ADD_ADDR echo.
-  private var addressEchoes: [[UInt8]] = []
+  /// Valid peer advertisements awaiting their ADD_ADDR echo, deduplicated
+  /// in a fixed owner-memory FIFO. Publication removes an echo only after
+  /// the subflow accepts it, so egress refusal is retry rather than loss.
+  private var addressEchoes: MpAddressEchoQueue
+  private let addressEchoStore: MpAddressEchoStore
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address with a validated HMAC, or echoes one
@@ -119,7 +123,51 @@ public struct MpPipe {
     /// transient ones surface for composition policy.
     case subflowReset(id: UInt64, transient: Bool, reason: UInt8)
   }
-  private(set) var controlEvents: [ControlEvent] = []
+  /// Render one fixed-memory event in the hosted endpoint surface's array
+  /// form. The queue remains the ordering authority; rendering happens only
+  /// when composition drains it.
+  private func hostedControlEvent(_ event: MpControlEvent) -> ControlEvent {
+    switch event.kind {
+    case .addressAdded:
+      var address: [UInt8] = []
+      var index = 0
+      while index < event.address.count {
+        address.append(event.address[index])
+        index += 1
+      }
+      return .addressAdded(id: event.addressId, address: address, port: event.port, echo: event.echo)
+    case .addressRemoved:
+      var ids: [UInt8] = []
+      var index = 0
+      while index < event.removed.count {
+        ids.append(event.removed[index])
+        index += 1
+      }
+      return .addressRemoved(ids: ids)
+    case .priority:
+      return .priority(backup: event.backup)
+    case .fastClose:
+      return .fastClose
+    case .fail:
+      return .fail
+    case .subflowReset:
+      return .subflowReset(id: event.subflow, transient: event.transient, reason: event.reason)
+    }
+  }
+
+  /// Surface one control fact after the input admission proof has reserved
+  /// its slot. A refusal here is therefore owner-memory corruption, not a
+  /// wire-pressure condition the pipe may silently drop.
+  private func publishControl(_ event: MpControlEvent) {
+    precondition(controlEvents.append(event))
+  }
+
+  /// The same events in fixed owner memory before the hosted drain API
+  /// renders them into arrays. A full ring is memory geometry: input stops
+  /// taking further control evidence from subflow rings until composition
+  /// drains the surface, so peer ordering is never silently rewritten.
+  private var controlEvents: MpControlQueue
+  private let controlEventStore: MpControlEventStore
 
   public init(session: MpSession, receiveBufferLimit: Int = 1 << 20) {
     precondition((1...1_048_576).contains(receiveBufferLimit))
@@ -141,6 +189,14 @@ public struct MpPipe {
     let factStore = MpFactsStore()
     factsStore = factStore
     facts = MpSubflowFacts(formatting: factStore.words, capacity: MpFactsStore.subflows)!
+    let events = MpControlEventStore()
+    controlEventStore = events
+    controlEvents = MpControlQueue(
+      formatting: events.words, capacity: MpControlEventStore.events)!
+    let echoes = MpAddressEchoStore()
+    addressEchoStore = echoes
+    addressEchoes = MpAddressEchoQueue(
+      formatting: echoes.words, capacity: MpAddressEchoStore.echoes)!
     self.session = session
     self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpPipeScheduler(idsn: session.localIdsn &+ 1)
@@ -330,6 +386,10 @@ public struct MpPipe {
     infiniteFallbackSubflow = id
     infiniteFallbackSession = true
     initialMappingRequired = false
+    // ADD_ADDR echo is multipath address signaling; the infinite mapping
+    // has ended that operation. Clearing it here keeps one now-unpublishable
+    // obligation from head-of-line blocking every later service obligation.
+    addressEchoes.removeAll()
     // Once the infinite mapping speaks, only one subflow may carry data.
     // Remove every other path from scheduling immediately, return its
     // unacknowledged connection data to the survivor's schedulable set, and
@@ -346,7 +406,7 @@ public struct MpPipe {
   }
 
   private mutating func scheduleInterferenceReset(_ id: UInt64) {
-    controlEvents.append(.subflowReset(id: id, transient: false, reason: 6))
+    publishControl(.subflowReset(id: id, transient: false, reason: 6))
     _ = pending.remove(id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
@@ -596,12 +656,15 @@ public struct MpPipe {
         return 0
       }
     }
-    if let echo = addressEchoes.first {
-      let sent = echo.withPacketBytes {
-        connection.sendMultipathControl(body: $0, at: now, emit: emit)
+    if !addressEchoes.isEmpty {
+      var echo = [UInt8](repeating: 0, count: MpAddressEchoQueue.bodyLimit)
+      let sent = echo.withUnsafeMutableBytes { room in
+        var writer = PacketWriter(room)
+        guard addressEchoes.peek(into: &writer) else { return false }
+        return connection.sendMultipathControl(body: writer.written, at: now, emit: emit)
       }
       guard sent else { return 0 }
-      addressEchoes.removeFirst()
+      addressEchoes.dropFirst()
       return 0
     }
     if facts.marked(id, .withdrawalClosure), !pending.contains(id) {
@@ -701,8 +764,12 @@ public struct MpPipe {
     }
     if connection.multipathProtocolResetPending {
       if !facts.marked(id, .protocolReset) {
+        // This is generated wire evidence too: leave the subflow ring and
+        // its protocol-reset latch undisturbed until the composition
+        // surface has room, rather than dropping the truth destructively.
+        guard !controlEvents.isFull else { return }
         _ = facts.mark(id, .protocolReset)
-        controlEvents.append(.subflowReset(id: id, transient: false, reason: 1))
+        publishControl(.subflowReset(id: id, transient: false, reason: 1))
         _ = pending.remove(id)
         _ = facts.setFailAck(id, .none)
         _ = facts.clearFailReset(id)
@@ -758,7 +825,31 @@ public struct MpPipe {
       }
       if completed { finDelivered = true }
     }
-    for event in connection.drainMultipathControl() {
+    // Fixed-memory admission is atomic before any destructive drain: every
+    // queued control/reset/integrity fact can surface at most one control
+    // event, and every queued control option conservatively reserves one
+    // echo slot. When composition has not drained those surfaces, the wire
+    // evidence remains in the subflow's own bounded rings. That is the
+    // backpressure the fixed layout means; it is never silent reordering
+    // or growth.
+    let surfaceNeeded = connection.multipathSurfaceEventUpperBound + 1
+    let echoReserve = connection.multipathControlEventCount
+    guard controlEvents.freeCount >= surfaceNeeded,
+      addressEchoes.freeCount >= echoReserve
+    else {
+      connection.overrideDataAck(plane.dataAck)
+      return
+    }
+    while true {
+      var controlBody = [UInt8](repeating: 0, count: MpSubflowEvents.controlBodyLimit)
+      let taken: (subtype: UInt8, count: Int)? = controlBody.withUnsafeMutableBytes { room in
+        var writer = PacketWriter(room)
+        guard let subtype = connection.takeMultipathControl(into: &writer) else { return nil }
+        return (subtype, writer.count)
+      }
+      guard let taken else { break }
+      controlBody.removeLast(controlBody.count - taken.count)
+      let event = (subtype: taken.subtype, body: controlBody)
       switch event.subtype {
       case 3:
         if let decoded = MpAddAddr.decode(event.body[...]) {
@@ -773,20 +864,30 @@ public struct MpPipe {
             let echo = MpAddAddr(
               echoing: true, addressId: decoded.addressId, address: decoded.netAddress,
               port: decoded.port, mac: MpTruncatedMac()).encode()
-            if !addressEchoes.contains(echo) { addressEchoes.append(echo) }
+            precondition(echo.withUnsafeBytes { addressEchoes.append(PacketBytes($0)) })
             guard session.recordPeerAdvertisement(
               id: decoded.addressId, address: decoded.address, port: decoded.port,
               sourcePort: connection.path.remotePort)
             else { break }
           }
-          controlEvents.append(
+          publishControl(
             .addressAdded(
-              id: decoded.addressId, address: decoded.address, port: decoded.port,
+              id: decoded.addressId, address: decoded.netAddress, port: decoded.port,
               echo: decoded.echoing))
         }
       case 4:
         if let decoded = MpRemoveAddr.decode(event.body[...]) {
-          let removed = decoded.addressIds.filter { session.withdrawPeerAddress(id: $0) }
+          var removedEvent = MpRemoveAddr()
+          var removed: [UInt8] = []
+          var removeIndex = 0
+          while removeIndex < decoded.count {
+            let addressId = decoded[removeIndex]
+            if session.withdrawPeerAddress(id: addressId) {
+              removed.append(addressId)
+              precondition(removedEvent.append(addressId))
+            }
+            removeIndex += 1
+          }
           if !removed.isEmpty {
             let ids = Set(removed)
             // Collect before mutating: the scan reads the facts table
@@ -798,7 +899,7 @@ public struct MpPipe {
               }
             }
             for subflow in probeSubflows { _ = facts.setProbe(subflow, .owed) }
-            controlEvents.append(.addressRemoved(ids: removed))
+            publishControl(.addressRemoved(removedEvent))
           }
         }
       case 5:
@@ -808,7 +909,7 @@ public struct MpPipe {
           // (RFC 8684 §3.3.4 — absent an address id, the option speaks
           // for its own subflow). Surfacing stays for observability.
           scheduler.setBackup(id, decoded.backup)
-          controlEvents.append(.priority(backup: decoded.backup))
+          publishControl(.priority(backup: decoded.backup))
         }
       case 6:
         if MpFail.decode(event.body[...]) != nil {
@@ -832,7 +933,7 @@ public struct MpPipe {
           if integrity.count == 1 {
             beginInfiniteFallback(id, reverseFail: !expectingReverse)
           }
-          controlEvents.append(.fail)
+          publishControl(.fail)
         }
       case 7:
         // The option carries the key WE declared — a forged key never
@@ -842,10 +943,11 @@ public struct MpPipe {
         {
           fastClosed = true
           readable.removeAll()
+          addressEchoes.removeAll()
           var live: [UInt64] = []
           integrity.forEach { live.append($0) }
           for subflow in live { _ = facts.mark(subflow, .fastCloseReset) }
-          controlEvents.append(.fastClose)
+          publishControl(.fastClose)
         }
       default: break
       }
@@ -860,10 +962,10 @@ public struct MpPipe {
         case .none, .dssConfirmed:
           break
         case .infiniteMappingFallback:
-          controlEvents.append(.fail)
+          publishControl(.fail)
           _ = facts.setFailAck(id, .owed(dsn: failure))
         case .sendFail(let dataSequence):
-          controlEvents.append(.fail)
+          publishControl(.fail)
           _ = facts.setFailReset(id, dsn: dataSequence)
         case .resetMiddleboxInterference:
           scheduleInterferenceReset(id)
@@ -880,12 +982,12 @@ public struct MpPipe {
             // Option stripping before any join permits regular-TCP fallback:
             // arm the sole subflow's infinite mapping rather than dying.
             beginInfiniteFallback(id, reverseFail: false)
-            controlEvents.append(.fail)
+            publishControl(.fail)
           }
         case .resetMiddleboxInterference:
           scheduleInterferenceReset(id)
         case .sendFail:
-          controlEvents.append(.fail)
+          publishControl(.fail)
         }
       }
       integrity.store(machine, for: id)
@@ -893,7 +995,7 @@ public struct MpPipe {
       while connection.takeMultipathAckFact() != nil {}
     }
     while let rst = connection.takeTcpRst() {
-      controlEvents.append(.subflowReset(id: id, transient: rst.transient, reason: rst.reason))
+      publishControl(.subflowReset(id: id, transient: rst.transient, reason: rst.reason))
       if !rst.transient {
         // Dead at multipath level: stop scheduling onto it. Any pending
         // assignment is invalid — the peer will never map it.
@@ -935,8 +1037,8 @@ public struct MpPipe {
   /// Drain typed control events. Composition decides policy — joining
   /// new addresses, acting on fast-close — the pipe only surfaces truth.
   public mutating func drainControl() -> [ControlEvent] {
-    let out = controlEvents
-    controlEvents.removeAll()
+    var out: [ControlEvent] = []
+    while let event = controlEvents.take() { out.append(hostedControlEvent(event)) }
     return out
   }
 
@@ -960,6 +1062,46 @@ public struct MpPipe {
   public func coupledCwnd(_ id: UInt64) -> UInt64? { scheduler.coupledCwnd(id) }
   public var bufferedBytes: Int { scheduler.bufferedBytes }
   public var dataAckPosition: UInt64 { plane.dataAck }
+}
+
+/// Hosted owner of one pipe's wire-order control-event storage (decision
+/// NET-128). 128 events cover several undrained input passes across the
+/// fixed per-subflow event rings; when composition does not drain even
+/// that surface, pipe input leaves further evidence in those subflow rings
+/// instead of growing memory.
+final class MpControlEventStore {
+  static var events: Int { 128 }
+  let words: UnsafeMutableBufferPointer<UInt64>
+
+  init() {
+    let count = MpControlQueue.storageWords(capacity: Self.events)!
+    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    words.initialize(repeating: 0)
+  }
+
+  deinit {
+    words.deinitialize()
+    words.deallocate()
+  }
+}
+
+/// Hosted owner of one pipe's ADD_ADDR echo obligations. Thirty-two echo
+/// slots match the pipe's fixed subflow/address scale; publication service
+/// drains them, and a full queue backpressures further control input.
+final class MpAddressEchoStore {
+  static var echoes: Int { 32 }
+  let words: UnsafeMutableBufferPointer<UInt64>
+
+  init() {
+    let count = MpAddressEchoQueue.storageWords(capacity: Self.echoes)!
+    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    words.initialize(repeating: 0)
+  }
+
+  deinit {
+    words.deinitialize()
+    words.deallocate()
+  }
 }
 
 /// Hosted owner of one pipe's pending-assignment table storage (decision
