@@ -864,6 +864,7 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/tests/Mwai
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorAdmissionProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh" riscv64-none-none-eabi

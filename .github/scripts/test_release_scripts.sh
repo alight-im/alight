@@ -2201,6 +2201,9 @@ for script in "$extracted_scripts"/script-*.sh; do
     if grep -Fq '${{ inputs' "$script"; then
         structural_error "$(basename "$script") interpolates dispatch inputs into shell source"
     fi
+    if grep -Fq '${{ matrix' "$script"; then
+        structural_error "$(basename "$script") interpolates matrix values into shell source"
+    fi
 done
 
 job_table="$work/release-job-table"

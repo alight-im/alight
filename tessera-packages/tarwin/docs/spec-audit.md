@@ -1,4 +1,123 @@
 # Tarwin specification audit
+Round 158, first increment, at 17899: fold the Tarwin-affecting landed
+changes of 17880 to 17899. They are 17880 (served-mirror validation now
+closes the discovery-document half of release distribution: the package is
+still authenticated end to end under installation trust first, the canonical
+TRM1 metadata is derived from that authenticated extraction, `train.trm` and
+the mirror root's `catalog.trc` are fetched as bounded whole documents over
+the same plain HTTP/1.1 transport, a transfer coding, bad status, false
+framing, truncation or oversize is exact failure evidence, the served
+metadata must reproduce the canonical bytes exactly, and the canonical TRC1
+catalog entry for the release prefix must carry the authenticated train,
+security version, kernel architecture, system root, package size and digest
+while its metadata size and SHA-256 bind the exact metadata bytes the mirror
+served; sections 33 and 36),
+17881 (the kernel block-port test oracle now models object lifetime exactly:
+closing the closeable handle consumes its object reference while a block
+retention keeps the header live, new retainment is refused after close, an
+I/O reservation retains the exact port and wakes through the machine, the
+final release is the destruction edge and the fixture deinitializes port,
+header and slot storage in reverse ownership order rather than leaking or
+releasing storage beneath live objects; sections 20 and 34),
+17883 (terminal wake-lock endings are observable at the exact serialized
+power-state transition, recorded centrally as PW-150: expiry and revocation
+call the composition's `powerWakeLockEnded` machine hook with the attributed
+holder and terminal state under the power lock before PEER_CLOSED is
+published, a later service pass does not end the same lock again, and
+`TarwinPowerKernelLog` turns that same hook value into the §28.1 wake-lock
+entry while an active state writes nothing; sections 26 and 28),
+17884 (`RevokingHandleTable.takeForKernel` is the revocation-propagating
+form of HT-006's exact single-handle kernel move, recorded centrally as
+RV-005: successful removal of the source name reports `handleTransferred`
+exactly once, wrong-object or missing-right refusal leaves the handle,
+publication and revocation evidence untouched, exact-name revalidation ends
+later admissions through the old name, and already admitted operations keep
+their original completion ownership rather than being close-cancelled;
+section 9),
+17885 (host-suite path validation now resolves `.` and `..` lexically before
+checking every real path component with exact case, so a case-insensitive
+macOS volume cannot hide registry wiring that is broken on case-sensitive
+validation systems; section 34),
+17886 (the platform gate was wired to include `drivers/rtc`, `drivers/usb`
+and the nested KMetal address/fence suites as host driver-integration
+evidence; section 34),
+17887 (x64 multiprocessor-wakeup discovery now binds the complete ACPI root
+chain to immutable memory ownership before firmware evidence exists,
+recorded centrally as BO-134: discovery carries the exact checksum-covered
+RSDP, XSDT and MADT extents, early-boot admission revalidates the immutable
+memory-map bytes and refuses allocator overlap or missing non-allocator
+backing as `wakeupMailboxACPIOwnership` before accepting either a present
+mailbox or an absent-mechanism answer, and only then does the existing
+mailbox-page acpiNVS and first-use binding run; sections 5 and 6),
+17890 (UDP endpoint mailboxes are converted to fixed owner memory, recorded
+centrally as NET-120: `UdpMailboxCore` formats receive messages,
+direct-fill metadata, complete egress packets, multicast membership and
+MSG_MORE cork state in words and bytes fixed before binding, direct fills
+carry only tokens and outcomes while the owner supplies the memory write
+when input selects one, receive and send buffer options are budgets inside
+memory geometry rather than authority to grow it, pre-bind values size the
+hosted allocation, a live increase beyond memory is refused when set,
+hosted object/array facades, direct-write closures and packet copies move
+outside the kernel profile, and the network worker sizes new mailboxes from
+the configured pre-bind buffers; section 21),
+17892 (non-kernel image conversion consumes DISPATCH64 source-field fixups
+exactly: relocation type `0x54000001` carries addend zero and no explicit
+type tag, the fixup offset is the field RVA, the field must lie wholly in
+file-backed `.data.rel.ro`, its immutable word must be the featureless
+fallback entry of exactly one input dispatch set, the ELF symbol index is
+static-link bookkeeping rather than authority, fields are emitted in
+canonical sorted order in a generated TLD1 v2 dispatch-field table without
+rewriting the field, malformed placement, duplicate fields, ambiguous
+fallbacks, nonzero addends, competition with an already formed input table
+and kernel-role use are refusals, and relative relocations remain the sole
+source of the output RELR table; sections 7 and 16),
+17893 (the aarch64, x64 and rv64 SMP scheduling probes now use the production
+deep-timer composition: one `DeepTimerLane` per processor owns its Monotonic
+and Boot queues, the scheduler source is registered with token 3 exactly as
+the hosted composition does, every scheduler wake goes through
+`programKernelSchedulerWake` so the center chooses the earliest window across
+registrations, each architecture exposes its raw compare-word operation with
+its signed-wraparound, nonzero-word and exact-word arming rules, and timer
+entry notes the consumed one-shot compare before replanning; sections 12 and
+34),
+17895 (the platform gate corrects the driver wiring of 17886 and adds the
+entropy gate: `drivers/rtc`, `drivers/usb` and the nested KMetal
+address/fence packages are outside the driver loops again because their test
+graphs pull NativeDriverKit and LibTesseraTarwin packages whose macOS 15
+floor conflicts with the train's macOS 26 products, while
+`tarwin-security/random/check-arch-entropy-embedded.sh` now compiles the
+architectural entropy leaves for aarch64, x64 and rv64 beside the portable
+security-core objects; sections 31 and 34), and
+17898 (loader page-in memory ownership now includes immutable image evidence:
+the writable frame and witness scratch are proved disjoint from the immutable
+image file, while frame, witness scratch and page-index storage keep their
+established pairwise disjointness, all before the first witness or storage
+read, because a frame or witness overlapping the file could rewrite the
+evidence the same fault verifies; upfront population reports caller-invalid
+geometry as `.invalid`, while the fault path reports it as `.unavailable`
+rather than misreporting a caller violation as a signature failure; sections
+7 and 13).
+
+Sequences 17882, 17888, 17896 and 17899 are KiOS implementation work with no
+Tarwin implementation change in their landed paths. Sequences 17889, 17891
+and 17894 are release or continuous-integration automation with no Tarwin
+implementation change. Sequence 17897 is the previous Tarwin documentation
+audit fold itself. Sequences after 17899 remain unaudited. Run here: nothing;
+every fold is read-only source evidence. No status word changed. No
+specification text changed; the coverage evidence update and the
+implementation-decision copies are recorded in their own files.
+
+Decision-log integrity repaired in this increment: PW-150 is copied verbatim
+from `tarwin-power/decisions.md` and RV-005 verbatim from
+`tarwin-object/decisions.md`; BO-134 is recast from the tarwin-boot bullet as
+a central table row. NET-120, cited by `tarwin-net/README.md`,
+`tarwin-net/AUDIT.md` and `tarwin-net/WORKER.md` but never before written
+into this log, is composed here from the landed UDP mailbox implementation.
+The pre-existing gap that NET-118 and NET-119 had landed without
+central-ledger copies is repaired in the same fold from
+`tarwin-net/WORKER.md`. The central ledger's remaining duplicate
+identifiers AR-045, RC-014 and SY-001 still require implementer renumbering.
+
 Round 157, first increment, at 17879: fold the Tarwin-affecting landed
 changes of 17865 to 17879. They are 17865 (incomplete volatile-purge
 backing transfers no longer strand live users behind an object discard that

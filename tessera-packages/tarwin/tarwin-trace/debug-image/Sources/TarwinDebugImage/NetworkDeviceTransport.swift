@@ -74,7 +74,11 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
   selectRunThread: (UInt64) -> Bool = { _ in true },
   textOffset: UInt64? = nil,
-  dataOffset: UInt64? = nil
+  dataOffset: UInt64? = nil,
+  memoryMapRegionCount: UInt64 = 0,
+  memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
+    _ in nil
+  }
 ) -> DebugNetworkDevicePollResult {
   var transmissionFailed = false
   var interruptRequested = false
@@ -126,6 +130,8 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
         selectRunThread: selectRunThread,
         textOffset: textOffset,
         dataOffset: dataOffset,
+        memoryMapRegionCount: memoryMapRegionCount,
+        memoryMapRegion: memoryMapRegion,
         emitFrame: { length, byte in
           if !device.transmitFrame(length: length, byte: byte) {
             transmissionFailed = true
