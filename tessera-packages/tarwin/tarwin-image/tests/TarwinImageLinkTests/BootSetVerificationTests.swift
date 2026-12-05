@@ -26,6 +26,24 @@ private struct VerificationArchiveBytes: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
+private final class BulkCountingArchiveBytes: BulkByteSource {
+  let bytes: [UInt8]
+  private(set) var extentCopies = 0
+
+  init(bytes: [UInt8]) { self.bytes = bytes }
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+
+  func bytesAt(_ offset: UInt64, count: Int) -> [UInt8]? {
+    guard offset <= UInt64(bytes.count), count >= 0, UInt64(count) <= UInt64(bytes.count) - offset
+    else { return nil }
+    extentCopies += 1
+    return Array(bytes[Int(offset)..<(Int(offset) + count)])
+  }
+}
+
 func kernelOffset(in archive: [UInt8]) -> Int? {
   let member = archive.withUnsafeBytes { raw in
     Array("kernel".utf8).withUnsafeBytes { name in
@@ -81,6 +99,18 @@ func verificationBootSet(
     let buffered = try verifyBootSetArtifact(
       fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
     #expect(streamed == buffered)
+  }
+
+  /// A source with bulk extents uses them for every native-image member,
+  /// while the proof remains the same inventory and signature evidence.
+  @Test func bulkByteSourcesSupplyEveryNativeImageExtent() throws {
+    let fixture = try verificationBootSet()
+    let source = BulkCountingArchiveBytes(bytes: fixture.archive)
+    let streamed = try verifyBootSetArtifact(
+      source, architecture: .aarch64, driverNames: [bootDriverPath])
+    let buffered = try verifyBootSetArtifact(
+      fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    #expect(streamed == buffered && source.extentCopies == 5)
   }
 
   /// Changing a member after packing is the exact member-digest refusal of

@@ -323,6 +323,23 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.receiveBufferLimit, 32)
   }
 
+  func testAdoptedReceiveCapacityBoundsFixedReassemblyWindow() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = MpPipe(
+      session: MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1))
+    XCTAssertTrue(pipe.adoptReceiveBufferLimit(64))
+    pipe.addSubflow(1, mss: 1000)
+    // Positions 40..71 do not fit the adopted 64-position reassembly
+    // window, even though their 32 payload bytes would fit its byte budget.
+    // Fixed creation memory must not silently widen that window.
+    feedInbound(&c, seq: 71, dsn: serverIdsn &+ 40, payload: [UInt8](repeating: 4, count: 32), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    feedInbound(&c, seq: 103, dsn: serverIdsn, payload: [UInt8](repeating: 3, count: 40), at: 6)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 40)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 40)
+  }
+
   func testReceiveBufferBackpressuresWholeMappingsUntilRead() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = MpPipe(

@@ -364,17 +364,15 @@ and read and a writable-executable request is the kernel's policy refusal
 in both `Memory.protect` and `Memory.map` with the mapping unchanged, a
 second fixed mapping over the first is already occupied, unmapping one page
 splits the mapping so the tail keeps its base with the object offset moved,
-a mapping and a reservation the process gives no address for are the
-kernel's drawn placement inside the ordinary region of Appendix A.2 (the
-probe machine's deterministic generator answers `drawPlacementEntropy`;
-MM-191), a private fixed mapping queries as the original object rather than
-the copy-on-write clone the kernel owns, a reservation's query record is
+a mapping and a reservation the process gives only a floor for land exactly
+at it, the first gap of the ordinary region of Appendix A.2 at or above the
+floor being empty (section 13.9), a private fixed mapping queries as the
+original object rather than the copy-on-write clone the kernel owns, a
+reservation's query record is
 base and length with no object and no protection until its unmap releases
 it, and commit and decommit move the query record's committed count exactly
 (nothing of a fresh object, 8192 after two pages commit, 4096 after one
-decommits, a commit into a hole refused as not found). The clone's
-creation and destruction are counted against each other in the kernel
-half's final account, as the user objects' are. It reads the handle to its own job that it
+decommits, a commit into a hole refused as not found). It reads the handle to its own job that it
 was started with, makes a job beneath it, sees a looser policy refused at
 creation and afterwards, a tighter one taken once, a job call refused
 without `Manage` or on a process, `Process.current` name the process the

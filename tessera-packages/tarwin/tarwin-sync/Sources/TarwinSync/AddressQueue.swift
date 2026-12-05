@@ -1,13 +1,18 @@
 import Synchronization
 
 public struct AddressBucket: ~Copyable {
-  fileprivate let locked = Atomic<Bool>(false)
+  private let gate = TicketSpin()
   fileprivate var first = -1, last = -1
   @_semantics("tarwin.context.any")
   public init() {}
 
+  // Diagnostic ticket evidence for the same deterministic fairness tests as
+  // `KernelSpinLock`; the two loads do not form a synchronized pair.
   @_semantics("tarwin.context.any")
-  fileprivate borrowing func acquire(second: Bool = false) {
+  var ticketSnapshot: (owner: UInt64, next: UInt64) { gate.ticketSnapshot }
+
+  @_semantics("tarwin.context.any")
+  borrowing func acquire(second: Bool = false) {
     #if TARWIN_LOCK_ORDER
       // Two buckets nest only in `requeue`, lower index first, which orders
       // them inside the class; the class is validated against the others
@@ -18,17 +23,11 @@ public struct AddressBucket: ~Copyable {
         LockOrderDebug.acquire(LockClass.waitBucket.raw)
       }
     #endif
-    while true {
-      if !locked.load(ordering: .relaxed),
-        locked.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged
-      {
-        return
-      }
-    }
+    gate.lock()
   }
   @_semantics("tarwin.context.any")
-  fileprivate borrowing func release() {
-    locked.store(false, ordering: .releasing)
+  borrowing func release() {
+    gate.unlock()
     #if TARWIN_LOCK_ORDER
       LockOrderDebug.release(LockClass.waitBucket.raw)
     #endif
