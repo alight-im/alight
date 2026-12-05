@@ -287,14 +287,26 @@ public struct MpSubflowEvents {
     return true
   }
 
-  /// The oldest mapping, removed.
-  public func takeInbound() -> MpInboundMapping? {
-    guard let at = first(.inbound) else { return nil }
+  private func inbound(_ at: Int) -> MpInboundMapping {
     let packed = words[at + 1]
-    pop(.inbound)
     return MpInboundMapping(
       dsn: words[at], ssn: UInt32(truncatingIfNeeded: packed >> 32),
       length: UInt16(truncatingIfNeeded: packed), fin: packed & Self.finBit != 0)
+  }
+
+  /// The oldest mapping, still queued. Session flow control uses this to
+  /// admit a complete mapping only when its bytes fit the receive plane.
+  public func peekInbound() -> MpInboundMapping? {
+    guard let at = first(.inbound) else { return nil }
+    return inbound(at)
+  }
+
+  /// The oldest mapping, removed.
+  public func takeInbound() -> MpInboundMapping? {
+    guard let at = first(.inbound) else { return nil }
+    let mapping = inbound(at)
+    pop(.inbound)
+    return mapping
   }
 
   /// Hold the body of a control option of `subtype` as it was on the wire.

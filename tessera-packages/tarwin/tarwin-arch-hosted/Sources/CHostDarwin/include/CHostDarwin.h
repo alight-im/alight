@@ -65,6 +65,10 @@ size_t th_mach_ool_descriptor_bytes(void);
 size_t th_mach_guarded_port_descriptor_bytes(void);
 uint8_t th_mach_descriptor_type(const void *);
 int th_mach_receive_guarded_option(void);
+kern_return_t th_mach_port_construct_receive(mach_port_t *, mach_port_context_t,
+    uint32_t, mach_port_msgcount_t);
+kern_return_t th_mach_port_set_queue_limit(mach_port_t, mach_port_msgcount_t);
+kern_return_t th_mach_port_queue_limit(mach_port_t, mach_port_msgcount_t *);
 
 /// The public subject identity extracted through the audit-system routines.
 /// The token itself remains opaque; the process number and version together

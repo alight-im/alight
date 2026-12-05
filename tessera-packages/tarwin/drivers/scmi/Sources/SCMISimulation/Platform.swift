@@ -1,7 +1,8 @@
 // A Swift model of an SCMI platform at the level of its channel
 // (DeviceKit.md section 20.3): the shared memory area as both sides see it,
 // the doorbell, the completion interrupt, and behind them a platform with
-// clocks, regulators, resets and power domains that does what it is asked.
+// clocks, regulators, resets, power domains and pins that does what it is
+// asked.
 // It is also the oracle: `findings` records what a platform would not
 // forgive (the area written while the platform holds it, a doorbell with
 // no command, a command that is not one).

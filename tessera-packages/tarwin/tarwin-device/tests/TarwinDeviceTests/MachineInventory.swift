@@ -411,6 +411,54 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(inventory.pciSvaDiscoveryRejections[pci(0, 1)])
   }
 
+  /// Hot-plug slot facts are evidence of the enumerating probe, indexed at
+  /// the port they belong to; endpoints below the slot have no entry of
+  /// their own and composition never rescans the capability list.
+  func testInventoryCarriesHotPlugSlotFactsByPortLocation() throws {
+    var sim = SimMachine()
+    var port = SimFunction(device: 0x000c, classCode: 0x060400, header: 1)
+      .bridge(primary: 0, secondary: 1, subordinate: 1).express(4)
+    port.words[0x40 / 4] |= 0x100 << 16
+    port.words[0x4c / 4] = 1 << 20
+    port.words[0x54 / 4] = 0x40 | 0x01 | 0x02 | 0x08 | 0x10 | 1 << 18 | 7 << 19
+    sim.add(port, bus: 0, device: 5)
+    sim.add(endpoint(), bus: 1, device: 0)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.pciHotPlugSlotFacts,
+      [
+        pci(0, 5): PciHotPlugSlotFacts(
+          express: 0x40, attentionButton: true, powerController: true,
+          attentionIndicator: true, powerIndicator: true, noCommandCompleted: true,
+          linkActiveReporting: true, physicalSlot: 7)
+      ])
+  }
+
+  /// Slot-shaped register evidence does not make an endpoint, upstream port
+  /// or non-hot-plug port into a hot-plug controller.
+  func testProbeAdmitsOnlyRootAndDownstreamHotPlugCapableSlots() {
+    func probe(_ type: UInt32, slotBits: UInt32) -> PciHotPlugSlotFacts? {
+      var sim = SimMachine()
+      var function = SimFunction(device: 0x000c, classCode: 0x060400, header: 1)
+        .bridge(primary: 0, secondary: 1, subordinate: 1).express(type)
+      function.words[0x40 / 4] |= 0x100 << 16
+      function.words[0x54 / 4] = slotBits | 7 << 19
+      sim.add(function, bus: 0, device: 6)
+      let words = sim.functions[SimMachine.key(0, 0, 6, 0)]!.words
+      return probePciFunction(
+        PciFunction(
+          bus: 0, device: 6, functionNumber: 0, identity: words[0], classRevision: words[2],
+          parent: -1), segment: 0, access: &sim).hotplugSlotFacts
+    }
+    XCTAssertEqual(
+      [
+        probe(0, slotBits: 0x40) != nil, probe(5, slotBits: 0x40) != nil,
+        probe(4, slotBits: 0) != nil, probe(6, slotBits: 0x40) != nil,
+      ],
+      [false, false, false, true])
+  }
+
   // MARK: Groups
 
   private func host(_ firmware: UInt64? = nil, windows: [MachinePciWindow] = []) -> MachinePciHost {

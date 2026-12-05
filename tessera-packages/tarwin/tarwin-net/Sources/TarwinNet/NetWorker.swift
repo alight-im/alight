@@ -2913,10 +2913,13 @@ public final class NetWorker {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return nil }
     if receive {
       if let configured = streamReceiveBuffers[koid] { return configured }
-      if case .stream(let connection, _)? = endpoints[koid],
-        let bytes = pump.withConnectionAccess(connection, { $0.receiveBufferBytes })
-      {
-        return UInt32(bytes)
+      if case .stream(let connection, let session)? = endpoints[koid] {
+        if let session, let bytes = pump.sessionReceiveBufferLimit(session) {
+          return UInt32(bytes)
+        }
+        if session == nil, let bytes = pump.withConnectionAccess(connection, { $0.receiveBufferBytes }) {
+          return UInt32(bytes)
+        }
       }
       return 65_536
     }

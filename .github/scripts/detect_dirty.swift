@@ -390,6 +390,17 @@ func callBlocks(named needle: String, in manifest: String) -> [String] {
     return blocks
 }
 
+// Extract a path argument only when the argument is exactly one ordinary
+// string literal. A regex that accepts the first literal without checking
+// where it ends mistakes `path: "mirrored" + "/../private"` for the static
+// mirrored prefix even though SwiftPM evaluates the concatenated path when
+// it runs the manifest. The closing comma or parenthesis is part of the
+// match, so every computed expression falls back to the caller's dynamic-
+// path refusal instead of being partially interpreted.
+func staticPathArgument(in block: String) -> String? {
+    groups("path\\s*:\\s*\"([^\"]+)\"\\s*[,)]", in: block).first
+}
+
 func testTargetBlocks(in manifest: String) -> [String] {
     callBlocks(named: ".testTarget", in: manifest)
 }
@@ -469,8 +480,7 @@ for (package, manifest) in manifests {
     for block in packageDependencyBlocks(in: manifest) {
         let declaresLocalPath = !groups("path\\s*:", in: block).isEmpty
         if declaresLocalPath {
-            if let relative = groups("path\\s*:\\s*\"([^\"]+)\"",
-                                     in: block).first {
+            if let relative = staticPathArgument(in: block) {
                 if relative.contains("\\") {
                     nonExportable.insert(
                         "dynamic local dependency path \(relative)")
@@ -502,17 +512,17 @@ for (package, manifest) in manifests {
     for block in callBlocks(named: ".binaryTarget", in: manifest) {
         if let url = groups("url\\s*:\\s*\"([^\"]+)\"", in: block).first {
             nonExportable.insert("remote binary target \(url)")
-        } else if let relative = groups("path\\s*:\\s*\"([^\"]+)\"",
-                                        in: block).first {
-            if relative.contains("\\") {
-                nonExportable.insert("a dynamic binary target path")
-            } else {
+        } else if !groups("path\\s*:", in: block).isEmpty {
+            if let relative = staticPathArgument(in: block),
+               !relative.contains("\\") {
                 let resolved = resolvePath(package, relative)
                 if relative.hasPrefix("/") ||
                     (resolved != package && !resolved.hasPrefix(package + "/")) {
                     nonExportable.insert(
                         "binary target path \(relative) outside its package")
                 }
+            } else {
+                nonExportable.insert("a dynamic binary target path")
             }
         } else {
             nonExportable.insert("a binary target without a static local path")

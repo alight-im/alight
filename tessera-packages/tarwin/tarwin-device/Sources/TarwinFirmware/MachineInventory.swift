@@ -617,6 +617,12 @@ public struct MachineInventory: Equatable {
   /// conventional functions or functions with no extended space.
   public let pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts]
   public let pciSvaDiscoveryRejections: [DeviceLocation: PciSvaDiscoveryRejection]
+  /// Native hot-plug slot evidence of root and downstream ports, by the
+  /// port's own location. The slot owner uses this long-lived enumeration
+  /// evidence to construct `PciHotPlugSlot` controllers rather than
+  /// rescanning configuration space a device or hot-plug event may have
+  /// changed since the inventory transaction.
+  public let pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts]
   /// Every valid MMIO range enumeration knows the kernel owns: the caller's
   /// reserved ranges, kernel-owned firmware devices and the register windows
   /// of validated translation units carried by the PCI hosts. The memory-map
@@ -717,6 +723,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var iommuTranslations: [DeviceLocation: MachineIommuTranslation] = [:]
   var pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts] = [:]
   var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
+  var pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts] = [:]
   func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
     -> UInt64
   {
@@ -834,6 +841,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       let location = DeviceLocation.pci(segment: item.segment, requester: item.requester)
       if let facts = item.svaFacts { pciSvaFacts[location] = facts }
       if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
+      if let facts = item.hotplugSlotFacts { pciHotPlugSlotFacts[location] = facts }
       functions.append(item)
       functionHost.append(hostIndex)
       functionParent.append(item.function.parent >= 0 ? base + item.function.parent : -1)
@@ -1226,5 +1234,6 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     devices: devices, interrupts: interrupts, companions: companions,
     matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
     pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
+    pciHotPlugSlotFacts: pciHotPlugSlotFacts,
     kernelRanges: kernelRanges, withheld: withheld)
 }

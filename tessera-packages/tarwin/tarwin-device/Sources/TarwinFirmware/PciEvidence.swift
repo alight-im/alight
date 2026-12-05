@@ -98,6 +98,10 @@ public struct PciFunctionEvidence: Equatable {
   /// `svaDiscoveryRejection` is the exact chain or body decode failure.
   public let svaFacts: PciSvaConfigurationFacts?
   public let svaDiscoveryRejection: PciSvaDiscoveryRejection?
+  /// The root or downstream port's native hot-plug slot evidence, decoded
+  /// during the same capability-list scan. Nil for endpoints, ports without
+  /// a hot-plug capable implemented slot and conventional functions.
+  public let hotplugSlotFacts: PciHotPlugSlotFacts?
 
   public init(
     function: PciFunction, segment: UInt16, subsystem: UInt32 = 0, isBridge: Bool = false,
@@ -107,7 +111,8 @@ public struct PciFunctionEvidence: Equatable {
     acsControl: UInt16 = 0,
     securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList(),
     svaFacts: PciSvaConfigurationFacts? = nil,
-    svaDiscoveryRejection: PciSvaDiscoveryRejection? = nil
+    svaDiscoveryRejection: PciSvaDiscoveryRejection? = nil,
+    hotplugSlotFacts: PciHotPlugSlotFacts? = nil
   ) {
     self.function = function
     self.segment = segment
@@ -125,6 +130,7 @@ public struct PciFunctionEvidence: Equatable {
     self.securityCapabilities = securityCapabilities
     self.svaFacts = svaFacts
     self.svaDiscoveryRejection = svaDiscoveryRejection
+    self.hotplugSlotFacts = hotplugSlotFacts
   }
 
   public var requester: UInt16 {
@@ -226,6 +232,7 @@ public func probePciFunction<A: PciEnumerationAccess>(
   let powerStates = powerFacts?.busSupported ?? DevicePowerState.d0.bit
   let wake = powerFacts.map { $0.pmeSupport != 0 } ?? false
   var portType = PciPortType.conventional
+  var hotplugSlotFacts: PciHotPlugSlotFacts?
   if status & 0x10 != 0, status != 0xffff {
     var pointer = read(&access, 0x34) & 0xfc
     var steps = 0
@@ -233,7 +240,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
       let word = read(&access, pointer)
       if word == 0xffff_ffff { break }
       if word & 0xff == 0x10 {
-        switch (word >> 20) & 0xf {
+        let capabilities = word >> 16
+        switch (capabilities >> 4) & 0xf {
         case 0: portType = .endpoint
         case 1: portType = .legacyEndpoint
         case 4: portType = .rootPort
@@ -243,6 +251,17 @@ public func probePciFunction<A: PciEnumerationAccess>(
         case 8: portType = .pciToPcieBridge
         case 9: portType = .rootComplexEndpoint
         default: portType = .other
+        }
+        if capabilities & 0x100 != 0, pointer <= 0xe4 {
+          let link = read(&access, pointer + 0x0c)
+          let slot = read(&access, pointer + 0x14)
+          // All ones is the faulted/absent configuration answer of the
+          // enumeration contract, never slot evidence.
+          if link != 0xffff_ffff, slot != 0xffff_ffff {
+            hotplugSlotFacts = PciHotPlugSlotFacts(
+              express: UInt8(pointer), expressCapabilities: capabilities,
+              linkCapabilities: link, slotCapabilities: slot)
+          }
         }
       }
       pointer = (word >> 8) & 0xfc
@@ -302,7 +321,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
     secondaryBus: secondary, portType: portType, bars: bars, interruptPin: pin,
     powerStates: powerStates, powerFacts: powerFacts, wakeCapable: wake,
     acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security,
-    svaFacts: svaFacts, svaDiscoveryRejection: svaRejection)
+    svaFacts: svaFacts, svaDiscoveryRejection: svaRejection,
+    hotplugSlotFacts: hotplugSlotFacts)
 }
 
 /// The IOMMU groups of one host bridge's functions (section 19.2: a slot is

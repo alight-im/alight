@@ -48,6 +48,30 @@ public struct PciHotPlugSlotFacts: Equatable, Sendable {
     self.physicalSlot = physicalSlot
   }
 
+  /// Decode the PCI Express, Link Capabilities and Slot Capabilities
+  /// registers of one capability at `express`. Nil unless the function is a
+  /// root or downstream port with an implemented hot-plug capable slot whose
+  /// Slot Control register lies inside the function's configuration space.
+  /// Enumeration uses this one decoder whether the capability was found by
+  /// this type's own scan or by the wider function probe.
+  public init?(
+    express: UInt8, expressCapabilities: UInt32, linkCapabilities: UInt32,
+    slotCapabilities: UInt32
+  ) {
+    let type = expressCapabilities >> 4 & 0xf
+    guard type == 4 || type == 6, expressCapabilities & 0x100 != 0, express <= 0xe4,
+      slotCapabilities & 0x40 != 0
+    else { return nil }
+    self.init(
+      express: express, attentionButton: slotCapabilities & 0x01 != 0,
+      powerController: slotCapabilities & 0x02 != 0,
+      attentionIndicator: slotCapabilities & 0x08 != 0,
+      powerIndicator: slotCapabilities & 0x10 != 0,
+      noCommandCompleted: slotCapabilities & (1 << 18) != 0,
+      linkActiveReporting: linkCapabilities & (1 << 20) != 0,
+      physicalSlot: UInt16(truncatingIfNeeded: slotCapabilities >> 19))
+  }
+
   /// Read the port's capability list. `read` is a mediated read of an
   /// aligned dword of the port, nil when it did not answer. Nil unless the
   /// function is a root or downstream port whose slot is implemented and
@@ -63,18 +87,11 @@ public struct PciHotPlugSlotFacts: Equatable, Sendable {
       guard at >= 0x40, budget > 0, let head = read(at) else { return nil }
       budget -= 1
       if head & 0xff == 0x10 {
-        // PCI Express Capabilities: port type in bits 4...7, slot
-        // implemented in bit 8.
-        let capabilities = head >> 16
-        let type = capabilities >> 4 & 0xf
-        guard type == 4 || type == 6, capabilities & 0x100 != 0, at <= 0xe4,
-          let link = read(at &+ 0x0c), let slot = read(at &+ 0x14), slot & 0x40 != 0
+        guard at <= 0xe4, let link = read(at &+ 0x0c), let slot = read(at &+ 0x14)
         else { return nil }
         return PciHotPlugSlotFacts(
-          express: UInt8(at), attentionButton: slot & 0x01 != 0, powerController: slot & 0x02 != 0,
-          attentionIndicator: slot & 0x08 != 0, powerIndicator: slot & 0x10 != 0,
-          noCommandCompleted: slot & (1 << 18) != 0, linkActiveReporting: link & (1 << 20) != 0,
-          physicalSlot: UInt16(truncatingIfNeeded: slot >> 19))
+          express: UInt8(at), expressCapabilities: head >> 16,
+          linkCapabilities: link, slotCapabilities: slot)
       }
       at = head >> 8 & 0xfc
     }

@@ -1362,6 +1362,43 @@ EOF
     expect_in "escaped dependency refusal names the escaped path" \
         'dynamic local dependency path \u{2e}\u{2e}/swift-packages/privatecrypto'
 
+    # Concatenation is computed even when its first piece is a literal that
+    # resolves to a mirrored package. The planner must not mistake that piece
+    # for the whole dependency and miss the private tree the evaluated path
+    # can reach.
+    mkdir -p "$mirror/swift-packages/kten"
+    cat > "$mirror/swift-packages/kten/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "kten", targets: [])
+EOF
+    printf 'infrastructure\nlanguages/kmir\nswift-packages/kten\n' \
+        > "$mirror/GITHUB_MIRROR_ALLOW_LIST.txt"
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [.package(path: "../../swift-packages/kten" + "/../privatecrypto")],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-concatenated-dependency" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   concatenated transitive dependency path refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL concatenated transitive dependency path refused (status $status)"
+    fi
+    expect_in "concatenated dependency refusal names the dynamic path" \
+        "dynamic local dependency path"
+
     # Binary targets and host-provided build inputs are the same provenance
     # boundary as package dependencies: anything the tagged export does not
     # statically carry, or whose meaning depends on the build host, must fail
@@ -1416,6 +1453,22 @@ let package = Package(
 )
 EOF
     refuse_kmir_input "dynamic binary target path refused" \
+        "dynamic binary target path"
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(name: "kmir"),
+        .binaryTarget(
+            name: "blob",
+            path: "Vendor/embedded.xcframework" + "/../escape"),
+    ]
+)
+EOF
+    refuse_kmir_input "concatenated binary target path refused" \
         "dynamic binary target path"
 
     cat > "$mirror/languages/kmir/Package.swift" <<'EOF'

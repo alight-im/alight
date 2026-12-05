@@ -70,7 +70,8 @@ final class FamilyTests: XCTestCase {
     XCTAssertEqual(
       try pins.configuration(pin: 1).get(),
       PinConfiguration(bias: .pullUp, driveStrength: 5))
-    XCTAssertTrue(bench.model.pinGroups[0].requested)
+    XCTAssertTrue(bench.model.pins[0].requested)
+    XCTAssertTrue(bench.model.pins[1].requested)
 
     // Another user of the group's pins cannot take them, except as the
     // atomic replacement of the state that holds them.
@@ -83,7 +84,8 @@ final class FamilyTests: XCTestCase {
 
     try pins.release(state: 2).get()
     XCTAssertEqual(try pins.holder(pin: 0).get(), nil)
-    XCTAssertFalse(bench.model.pinGroups[0].requested)
+    XCTAssertFalse(bench.model.pins[0].requested)
+    XCTAssertFalse(bench.model.pins[1].requested)
     try pins.select(state: 1, replacing: nil).get()
     XCTAssertEqual(try pins.holder(pin: 2).get(), 1)
     XCTAssertEqual(try pins.multiplexer(pin: 2).get(), 1)
@@ -97,6 +99,36 @@ final class FamilyTests: XCTestCase {
     XCTAssertEqual(try bench.pins.holder(pin: 1).get(), 0)
     try bench.pins.release(state: 0).get()
     XCTAssertEqual(try bench.pins.holder(pin: 1).get(), nil)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testPinStateReplacementCrossesGroupAndPinOwnership() async throws {
+    var configuration = board()
+    configuration.pinGroups.append(SimulatedSCMIPinGroup(name: "uart-tx-alone", pins: [1]))
+    let bench = Bench(configuration)
+    bench.environment.pinDescription = SCMIPinControlDescription(states: [
+      SCMIPinControlStateDescription(name: "uart-pair", firmwareHandle: 0x91, groups: [0]),
+      SCMIPinControlStateDescription(name: "uart-tx-pin", firmwareHandle: 0x92, pins: [1]),
+      SCMIPinControlStateDescription(name: "uart-tx-group", firmwareHandle: 0x93, groups: [2]),
+    ])
+    try await bench.start().get()
+    let pins = try bench.pins
+    try pins.select(state: 0, replacing: nil).get()
+    XCTAssertTrue(bench.model.pins[0].requested)
+    XCTAssertTrue(bench.model.pins[1].requested)
+
+    // The pin the replacement keeps is never released; the pin it drops is.
+    try pins.select(state: 1, replacing: 0).get()
+    XCTAssertFalse(bench.model.pins[0].requested)
+    XCTAssertTrue(bench.model.pins[1].requested)
+    XCTAssertEqual(try pins.holder(pin: 1).get(), 1)
+
+    // The opposite boundary crossing is the same ownership transfer.
+    try pins.select(state: 2, replacing: 1).get()
+    XCTAssertTrue(bench.model.pins[1].requested)
+    XCTAssertEqual(try pins.holder(pin: 1).get(), 2)
+    try pins.release(state: 2).get()
+    XCTAssertFalse(bench.model.pins[1].requested)
     XCTAssertEqual(bench.model.findings, [])
   }
 

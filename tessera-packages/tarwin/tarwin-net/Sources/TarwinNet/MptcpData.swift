@@ -601,6 +601,60 @@ public struct MpReceiveStream {
   /// The cumulative data acknowledgment for the next outgoing DSS option.
   public var dataAck: UInt64 { tip }
 
+  /// Payload bytes currently held out of order. The owner passes the same
+  /// run storage every other operation uses; this never scans the ring.
+  public func heldBytes(runs: UnsafeMutableBufferPointer<UInt64>) -> Int {
+    check(capacity, runs.count)
+    var total = 0
+    var index = 0
+    while index < runCount {
+      total += Self.upper(runs[index]) - Self.lower(runs[index])
+      index += 1
+    }
+    return total
+  }
+
+  /// True when this mapping carries the byte at the next expected position.
+  /// Such a mapping is the only forward-progress imperative; data held past
+  /// it is discretionary reassembly memory and may be discarded unacked under
+  /// pressure for the peer to retransmit at data level.
+  public func coversTip(dsn: UInt64, length: Int) -> Bool {
+    guard length > 0 else { return false }
+    let start = dsnDelta(dsn, tip)
+    return start <= 0 && start + Int64(length) > 0
+  }
+
+  /// Payload bytes in one mapping not already settled or held. Receive
+  /// admission uses this exact memory delta, so retransmitted overlap can
+  /// pass even when the endpoint surface is otherwise full. No storage is
+  /// mutated and the bounded run table is the only state inspected.
+  public func uncoveredPayloadBytes(
+    dsn: UInt64, length: Int, runs: UnsafeMutableBufferPointer<UInt64>
+  ) -> Int {
+    check(capacity, runs.count)
+    guard length > 0, !finReceived else { return 0 }
+    var start = dsnDelta(dsn, tip)
+    var remaining = length
+    if start < 0 {
+      let settled = start < -Int64(remaining) ? remaining : Int(-start)
+      remaining -= settled
+      start += Int64(settled)
+    }
+    guard remaining > 0 else { return 0 }
+    if fin >= 0, start > Int64(fin) - Int64(remaining) { return 0 }
+    let lower = max(start, 0)
+    let upper = start + Int64(remaining)
+    var uncovered = remaining
+    var index = 0
+    while index < runCount {
+      let run = runs[index]
+      let overlap = min(upper, Int64(Self.upper(run))) - max(lower, Int64(Self.lower(run)))
+      if overlap > 0 { uncovered -= Int(overlap) }
+      index += 1
+    }
+    return uncovered
+  }
+
   private func check(_ ring: Int, _ runs: Int) {
     precondition(ring >= capacity && runs >= maxRuns)
   }

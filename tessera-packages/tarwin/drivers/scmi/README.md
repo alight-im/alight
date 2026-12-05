@@ -33,7 +33,11 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   associations, which may come in several answers) is asked when first
   wanted and kept; pin-group membership is inverted once for per-pin
   answers, and a state's firmware handle is indexed rather than found by
-  scanning the states. Statuses become
+  scanning the states. Ownership is requested pin by pin even for a state
+  made of groups, so replacing a state can carry a pin across the boundary
+  between one state that names a group and another that names the pin
+  directly without dropping it.
+  Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
 - `SCMIDriver` is the DeviceKit `Driver`: it matches `arm,scmi` and
