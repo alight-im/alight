@@ -589,6 +589,37 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertNil(tables.kernelSchedulerCPUs(features: [3], efficiency: [true, true, false]))
   }
 
+  /// A hosted machine that exposes no frequency clusters is still a valid
+  /// scheduling machine: its virtual CPUs are homogeneous machine-reference
+  /// CPUs, boot gets exact topology descriptions, and the frequency governor
+  /// simply has no domain to actuate. Only a partially described frequency
+  /// machine is contradictory firmware evidence.
+  func testHostedTablesComposeMachineWithoutFrequencyClusters() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2, counter: .manual(start: 0)))
+    XCTAssertTrue(machine.installIdleStates([.architectural], cpus: 0..<2))
+    let boost = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
+    let tables = try XCTUnwrap(HostedKernelSchedulerTables(
+      machine: machine, frequencyBoost: boost, idlePower: [[1], [1]],
+      idleLatencyPolicy: IdleLatencyPolicy(
+        background: .max, utility: .max, normal: .max, initiated: .max,
+        interactive: .max, deadline: .max)))
+
+    XCTAssertEqual(tables.capacityModels.map(\.capacityPpb), [1_000_000_000, 1_000_000_000])
+    XCTAssertEqual(tables.capacityModels.map(\.nominalCapacityPpb), [1_000_000_000, 1_000_000_000])
+    XCTAssertEqual(tables.staticEnergyModels.map(\.energyMicrowattsPerReferenceCPU), [0, 0])
+    XCTAssertNil(tables.frequencyDomain(cluster: 0))
+    XCTAssertEqual(tables.topologyCapacity(ofCPU: 0), 1_000_000_000)
+    XCTAssertEqual(tables.topologyCapacity(ofCPU: 1), 1_000_000_000)
+
+    let cpus = try XCTUnwrap(tables.kernelSchedulerCPUs(
+      features: [3, 3], efficiency: [false, false]))
+    XCTAssertEqual(cpus.map(\.cluster), [0, 0])
+    XCTAssertEqual(cpus.map(\.capacity), [1_000_000_000, 1_000_000_000])
+    XCTAssertEqual(cpus.map(\.energy), [0, 0])
+    XCTAssertEqual(cpus.map(\.core), [0, 1])
+  }
+
   /// Equal-capacity operating points remain separate frequency choices: the
   /// governor can pick the one with the lower exact energy cost instead of
   /// the table conversion rejecting or collapsing hosted firmware evidence.

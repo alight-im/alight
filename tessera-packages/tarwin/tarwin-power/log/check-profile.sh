@@ -3,13 +3,14 @@
 # non-allocating Embedded Swift for the three ISAs, against the kernel log.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../swiftq.sh"
 root=$(CDPATH='' cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
   mkdir "$out/$target"
   module() {
-    nice -n 10 "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \
+    tarwin_power_swiftq "${SWIFTC:-swiftc}" -I "$out/$target" -target "$target" -O -wmo \
       -enable-experimental-feature Embedded -enable-experimental-feature RawLayout \
       -no-allocations -parse-as-library \
       -module-name "$1" -emit-module -emit-module-path "$out/$target/$1.swiftmodule" \
