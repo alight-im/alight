@@ -47,6 +47,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     mkdir "$dir"
     compile_module KCore kcore/Sources/KCore
     compile_module TarwinTime tarwin-time/Sources/TarwinTime
+    compile_module TarwinTimeDeep tarwin-time/deep/Sources/TarwinTimeDeep
     compile_module TarwinSched tarwin-sched/Sources/TarwinSched
     compile_module TarwinSchedKernel tarwin-sched/sched-kernel/Sources/TarwinSchedKernel \
         -strict-memory-safety

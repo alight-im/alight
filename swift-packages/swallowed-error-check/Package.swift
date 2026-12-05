@@ -1,6 +1,10 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
+/// SwallowedErrorCheck's release version. CI releases it when it names the current
+/// release week (RELEASES.md).
+let version: String = "26.10.4"
+
 /// A build plugin that fails a build on a swallowed error: every `try?` and
 /// every empty `catch`. The AI SDK and ModelBoard apply it to all their
 /// targets. It stands alone so open-source packages need nothing from an app.

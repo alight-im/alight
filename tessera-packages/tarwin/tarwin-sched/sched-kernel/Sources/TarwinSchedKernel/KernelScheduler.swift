@@ -464,19 +464,17 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     if let pass = clusterPassDeadline(cpu, busy: to != 0, switched: from != to, now: now.monotonic) {
       event = event.map { min($0, pass) } ?? pass
     }
-    let plan = unsafe combinedWakeProgramming(
+    let schedulerWake = unsafe combinedWakeProgramming(
       schedulerSliceEnd: event,
       timerWake: timers(cpu).pointee.nextWake(
-        clock: clocks.pointee, counter: counter, preparingSleep: false
-      ).including(Platform.timerObjectsWake(on: cpu, at: now)),
+        clock: clocks.pointee, counter: counter, preparingSleep: false),
       at: now)
-    switch plan {
-    case .none:
-      guard Platform.setDeadline(nil) else { Platform.fault(.timerRefused) }
-      unsafe processor(cpu).pointee.programmedDeadline = nil
-    case .atMonotonic(let deadline):
-      guard Platform.setDeadline(deadline) else { Platform.fault(.timerRefused) }
+    switch Platform.programWake(on: cpu, schedulerWake: schedulerWake, at: now)
+    {
+    case .programmed(let deadline):
       unsafe processor(cpu).pointee.programmedDeadline = deadline
+    case .refused:
+      Platform.fault(.timerRefused)
     case .unavailable:
       Platform.fault(.timerUnrepresentable)
     }

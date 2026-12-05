@@ -2,6 +2,7 @@ import KCore
 import TarwinSched
 import TarwinSchedKernel
 import TarwinTime
+import TarwinTimeDeep
 
 // `KernelScheduler` is generic over its platform, so compiling the module
 // alone proves nothing about the code a kernel gets. This instantiates
@@ -56,6 +57,31 @@ enum CheckPlatform: KernelSchedulerPlatform {
   static func fault(_ fault: KernelSchedulerFault) -> Never {
     checkFault(fault.rawValue)
     while true { checkPause() }
+  }
+}
+
+struct CheckDeepHardware: DeepDeadlineTimerHardware {
+  var counter: UInt64 = 0
+  mutating func readCounter() -> UInt64 { counter }
+  mutating func programDeadline(_ counter: UInt64) -> Bool { checkDeadline(true, counter) }
+  mutating func cancelDeadline() { _ = checkDeadline(false, 0) }
+}
+
+// Instantiate the deep timer composition over the same external hardware
+// boundary; kernels using a deadline center cannot leave this generic helper
+// uncompiled until link time.
+public func checkDeepSchedulerWakeInstance(
+  _ lane: UnsafeMutablePointer<DeepTimerLane>, _ source: DeepDeadlineKey,
+  _ wake: SchedulerWakeProgramming, _ clocks: UnsafePointer<SystemClocks>
+) -> UInt64 {
+  var hardware = CheckDeepHardware()
+  switch unsafe programKernelSchedulerWake(
+    lane: &lane.pointee, source: source, schedulerWake: wake,
+    clock: clocks.pointee, hardware: &hardware)
+  {
+  case .programmed(let deadline): return deadline ?? 0
+  case .unavailable: return UInt64.max - 1
+  case .refused: return UInt64.max
   }
 }
 

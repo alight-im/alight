@@ -354,10 +354,23 @@ import Testing
     }
     let extend: HashLogExtend = { _, flags, base, size, event in
       let pcr = event.load(fromByteOffset: 10, as: UInt8.self)
-      precondition(
-        flags == 0 && size == 1
-          && UnsafeRawPointer(bitPattern: UInt(base))!.load(as: UInt8.self) == pcr)
-      let label = pcr == 8 ? "Tarwin boot set" : "Tarwin boot configuration"
+      let developerMode = "Tarwin developer mode"
+      let label: String
+      if size == 1 {
+        // The archive and configuration fixtures are one byte holding their PCR.
+        precondition(
+          flags == 0
+            && UnsafeRawPointer(bitPattern: UInt(base))!.load(as: UInt8.self) == pcr)
+        label = pcr == 8 ? "Tarwin boot set" : "Tarwin boot configuration"
+      } else {
+        // The developer-mode statement is its own measured data (BO-077).
+        precondition(
+          flags == 0 && pcr == 9 && size == UInt64(developerMode.utf8.count)
+            && UnsafeRawBufferPointer(
+              start: UnsafeRawPointer(bitPattern: UInt(base)), count: developerMode.utf8.count
+            ).elementsEqual(developerMode.utf8))
+        label = developerMode
+      }
       precondition(event.loadUnaligned(as: UInt32.self) == 18 + label.utf8.count)
       precondition(event.loadUnaligned(fromByteOffset: 4, as: UInt32.self) == 14)
       precondition(event.loadUnaligned(fromByteOffset: 8, as: UInt16.self) == 1)

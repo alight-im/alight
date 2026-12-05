@@ -131,10 +131,25 @@ public enum QueueNotify: Equatable {
   case invalid
   case offset(UInt64)
 }
+/// `vector` is the queue's MSI-X binding (virtio 1.3 §4.1.4.3
+/// `queue_msix_vector` at 0x1A), already allocated out of the MSI-X table by
+/// the caller; the table itself is PCI-capability programming, never the
+/// common configuration's. The vector is written after the queue's memory is
+/// published and before the queue is enabled: a queue whose interrupt would
+/// target no live vector is never made live. 0xFFFF is the architected
+/// unassigned sentinel, not a binding, so it is refused here — a device that
+/// silently drops the write is equally refused by readback, with the queue
+/// left disabled (only a device reset makes it forget the published memory,
+/// exactly the failure path a composition that could not establish its plan
+/// already takes). Nil means no MSI-X binding: the queue falls back to the
+/// device's shared interrupt or polling, the only possibility over MMIO and
+/// the single-queue PCI default.
 public func setupPciQueue(
   _ index: UInt16, _ memory: QueueMemory, _ transport: TransportWindows,
-  _ read: (UInt32, UInt32) -> UInt32, _ write: (UInt32, UInt32, UInt32) -> Void
+  _ read: (UInt32, UInt32) -> UInt32, _ write: (UInt32, UInt32, UInt32) -> Void,
+  vector: UInt16? = nil
 ) -> QueueNotify {
+  if vector == 0xffff { return .invalid }
   if read(20, 1) != 11 || UInt32(index) >= read(18, 2) || !splitMemoryValid(memory) {
     return .invalid
   }
@@ -151,6 +166,10 @@ public func setupPciQueue(
   write(44, 4, UInt32(memory.available >> 32))
   write(48, 4, UInt32(memory.used & 0xffff_ffff))
   write(52, 4, UInt32(memory.used >> 32))
+  if let vector {
+    write(26, 2, UInt32(vector))
+    if read(26, 2) != UInt32(vector) { return .invalid }
+  }
   write(28, 2, 1)
   if read(28, 2) != 1 { return .invalid }
   return .offset(transport.notify.offset + doorbell)

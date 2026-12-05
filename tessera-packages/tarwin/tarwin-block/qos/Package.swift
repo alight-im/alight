@@ -35,5 +35,5 @@ let package = Package(
         .product(name: "TarwinBlockWire", package: "TarwinBlock"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
-      ], path: "Tests/TarwinBlockQosTests"),
+      ], path: "tests/TarwinBlockQosTests"),
   ])

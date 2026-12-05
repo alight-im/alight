@@ -20,14 +20,20 @@ run of the same key.
 ```sh
 swift run --package-path tarwin-arch-hosted/conformance tarwin-hosted-conformance --list
 swift run --package-path tarwin-arch-hosted/conformance tarwin-hosted-conformance \
-  --output /new/output-dir [--build <id>] [--suite scheduling] [--case objects.handle-lifetime]
+  --output /new/output-dir [--build <id>] [--suite scheduling] [--case objects.handle-lifetime] \
+  [--timeout <seconds>] [--in-process]
 ```
 
 `--list` emits the machine-readable wiring (key, suite, CPU count, title).
 A run executes the selected cases sequentially, each on a freshly booted
-machine with a manual counter, writes `<key>.log` captures plus the
-`hosted-conformance.tsv` index into the output directory (which must not
-already exist) and exits 0 only when every executed case passed.
+machine with a manual counter and inside a child copy of the executable.
+That isolation is validation infrastructure, not part of the measurement:
+a crash or hang in one kernel path becomes that case's failed capture and
+cannot destroy or prevent the remaining evidence. `--timeout` is the
+per-case wall-clock bound; `--in-process` remains for a debugger that
+deliberately wants direct execution. The driver writes `<key>.log` captures
+plus the `hosted-conformance.tsv` index into the output directory (which
+must not already exist) and exits 0 only when every executed case passed.
 
 Implemented suites so far:
 
