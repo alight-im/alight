@@ -95,19 +95,26 @@ public struct TrfsFileInfo: Equatable {
 /// when the namespace is created. Object 1 (the volume root) is protected even
 /// when it is not present in the pinned table; the table itself contains only
 /// additional composition-protected objects.
+@safe
 public struct TrfsProtectedObjects {
   private let objects: UnsafeBufferPointer<UInt64>
 
   /// Zero is never a valid object number. The referenced bytes must remain
   /// pinned and immutable until every namespace using this view is destroyed.
-  public init?(pinned objects: UnsafeBufferPointer<UInt64>) {
-    for object in objects where object == 0 { return nil }
-    self.objects = objects
+  @unsafe public init?(pinned objects: UnsafeBufferPointer<UInt64>) {
+    var objectIterator = unsafe objects.makeIterator()
+    while let object = unsafe objectIterator.next() {
+      if object == 0 { return nil }
+    }
+    unsafe self.objects = objects
   }
 
   public func contains(_ object: UInt64) -> Bool {
     if object == 1 { return true }
-    for protected in objects where protected == object { return true }
+    var protectedIterator = unsafe objects.makeIterator()
+    while let protected = unsafe protectedIterator.next() {
+      if protected == object { return true }
+    }
     return false
   }
 }
@@ -131,7 +138,7 @@ public struct TrfsNamespace {
   /// namespace's lifetime. Object 1 is protected even when not listed.
   public init?(volume: UInt64, mount: UInt64, protectedObjects: UnsafeBufferPointer<UInt64>) {
     guard volume != 0, mount != 0,
-      let protected = TrfsProtectedObjects(pinned: protectedObjects)
+      let protected = unsafe TrfsProtectedObjects(pinned: protectedObjects)
     else { return nil }
     self.volume = volume
     self.mount = mount
@@ -168,37 +175,43 @@ public struct TrfsNamespace {
     volumeIO.lastFailure == .spaceExhausted ? .noSpace : .operationFailed
   }
   func componentBytes(_ name: UnsafeRawBufferPointer) -> Bool {
-    guard !name.isEmpty, name.count <= 255 else { return false }
+    guard unsafe !name.isEmpty, name.count <= 255 else { return false }
     if name.count <= 2 {
       var dotsOnly = true
-      for byte in name where byte != 46 { dotsOnly = false }
+      var dotIterator = unsafe name.makeIterator()
+      while let byte = unsafe dotIterator.next() {
+        if byte != 46 { dotsOnly = false }
+      }
       if dotsOnly { return false }
     }
-    for byte in name where byte < 32 || byte == 47 { return false }
+    var byteIterator = unsafe name.makeIterator()
+    while let byte = unsafe byteIterator.next() {
+      if byte < 32 || byte == 47 { return false }
+    }
     return true
   }
   private func component(_ name: [UInt8]) -> Bool {
-    name.withUnsafeBytes { componentBytes($0) }
+    name.withUnsafeBytes { unsafe componentBytes($0) }
   }
   /// Validate the public relative-path grammar without materializing its
   /// components. The resolver consumes the original byte string; namespace
   /// admission needs only the component count and first-component length.
   func pathFactsBytes(_ bytes: UnsafeRawBufferPointer) -> (components: Int, firstLength: Int)? {
-    if bytes.isEmpty { return (0, 0) }
+    if unsafe bytes.isEmpty { return (0, 0) }
     guard bytes.count <= 4096 else { return nil }
     var components = 0
     var length = 0
     var firstLength = 0
     var dotsOnly = true
     for index in 0...bytes.count {
-      if index == bytes.count || bytes[index] == 47 {
+      if unsafe index == bytes.count || bytes[index] == 47 {
         guard length > 0, length <= 255, !(length <= 2 && dotsOnly) else { return nil }
         components += 1
         if components == 1 { firstLength = length }
         length = 0
         dotsOnly = true
       } else {
-        let byte = bytes[index]
+        let byte = unsafe bytes[index]
         guard byte >= 32 else { return nil }
         length += 1
         if byte != 46 { dotsOnly = false }
@@ -207,7 +220,7 @@ public struct TrfsNamespace {
     return (components, firstLength)
   }
   private func pathFacts(_ bytes: [UInt8]) -> (components: Int, firstLength: Int)? {
-    bytes.withUnsafeBytes { pathFactsBytes($0) }
+    bytes.withUnsafeBytes { unsafe pathFactsBytes($0) }
   }
   func effectiveRights(_ requested: UInt64, base: UInt64) -> UInt64? {
     let rights = requested == .max ? base : requested
@@ -245,7 +258,7 @@ public struct TrfsNamespace {
     guard let rights = effectiveRights(requested, base: base.rights) else {
       return .failure(.accessDenied)
     }
-    guard let facts = pathFactsBytes(bytes) else { return .failure(.invalidPath) }
+    guard let facts = unsafe pathFactsBytes(bytes) else { return .failure(.invalidPath) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
     if facts.components > 1, base.rights & TrfsRights.traverse == 0 {
       return .failure(.accessDenied)
@@ -254,13 +267,13 @@ public struct TrfsNamespace {
       volumeIO.kind(of: base.object, in: snapshot) == .directory
     {
       guard let address = bytes.baseAddress else { return .failure(.damaged) }
-      let terminal = volumeIO.lookup(
+      let terminal = unsafe volumeIO.lookup(
         base.object,
         nameBytes: UnsafeRawBufferPointer(start: address, count: facts.firstLength),
         in: snapshot)
       if case .symlink = terminal { return .failure(.accessDenied) }
     }
-    switch volumeIO.resolveBytes(
+    switch unsafe volumeIO.resolveBytes(
       from: base.object, relative: bytes, followLinks: followLinks, storage: storage, in: snapshot)
     {
     case .found(let object):
@@ -281,7 +294,7 @@ public struct TrfsNamespace {
     storage: TrfsWalkStorage, rights requested: UInt64, followLinks: Bool = true
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     bytes.withUnsafeBytes { raw in
-      lookupBytes(
+      unsafe lookupBytes(
         in: volumeIO, base: base, path: raw, storage: storage, rights: requested,
         followLinks: followLinks)
     }
@@ -302,7 +315,7 @@ public struct TrfsNamespace {
     guard volumeIO.kind(of: directory.object, in: snapshot) == .directory else {
       return .notDirectory
     }
-    guard let completed = volumeIO.forEachEntry(of: directory.object, in: snapshot, body: body)
+    guard let completed = unsafe volumeIO.forEachEntry(of: directory.object, in: snapshot, body: body)
     else { return .damaged }
     _ = completed
     return nil
@@ -322,7 +335,7 @@ public struct TrfsNamespace {
       return .failure(.notDirectory)
     }
     guard
-      let completed = volumeIO.forEachEntry(
+      let completed = unsafe volumeIO.forEachEntry(
         of: directory.object, in: snapshot, from: cursor, body: body)
     else { return .failure(.damaged) }
     return .success(completed)
@@ -358,12 +371,12 @@ public struct TrfsNamespace {
     openExisting: Bool = false
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: directory) { return .failure(error) }
-    guard kind == .file || kind == .directory, componentBytes(name),
+    guard kind == .file || kind == .directory, unsafe componentBytes(name),
       let rights = effectiveRights(requested, base: directory.rights)
     else { return .failure(.invalidArgument) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
-    switch volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
+    switch unsafe volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
     case .damaged: return .failure(.damaged)
     case .absent: break
     case .file(let object):
@@ -372,7 +385,7 @@ public struct TrfsNamespace {
       return .success(capability(object: object, rights: rights))
     case .directory, .symlink: return .failure(.alreadyExists)
     }
-    guard let object = volumeIO.create(directory.object, nameBytes: name, kind: kind) else {
+    guard let object = unsafe volumeIO.create(directory.object, nameBytes: name, kind: kind) else {
       return .failure(mutationError(volumeIO))
     }
     return .success(capability(object: object, rights: rights))
@@ -384,7 +397,7 @@ public struct TrfsNamespace {
     openExisting: Bool = false
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     name.withUnsafeBytes {
-      create(
+      unsafe create(
         in: &volumeIO, directory: directory, nameBytes: $0, kind: kind, rights: requested,
         exclusive: exclusive, openExisting: openExisting)
     }
@@ -399,18 +412,18 @@ public struct TrfsNamespace {
     rights requested: UInt64
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: directory) { return .failure(error) }
-    guard componentBytes(name),
-      TrfsVolume<M>.validLinkTargetBytes(target),
+    guard unsafe componentBytes(name),
+      unsafe TrfsVolume<M>.validLinkTargetBytes(target),
       let rights = effectiveRights(requested, base: directory.rights)
     else { return .failure(.invalidArgument) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
-    switch volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
+    switch unsafe volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
     case .damaged: return .failure(.damaged)
     case .absent: break
     case .file, .directory, .symlink: return .failure(.alreadyExists)
     }
-    guard let object = volumeIO.createSymlink(
+    guard let object = unsafe volumeIO.createSymlink(
         directory.object, nameBytes: name, targetBytes: target)
     else { return .failure(mutationError(volumeIO)) }
     return .success(capability(object: object, rights: rights))
@@ -422,7 +435,7 @@ public struct TrfsNamespace {
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     name.withUnsafeBytes { n in
       target.withUnsafeBytes {
-        createSymlink(
+        unsafe createSymlink(
           in: &volumeIO, directory: directory, nameBytes: n, targetBytes: $0, rights: requested)
       }
     }
@@ -445,7 +458,7 @@ public struct TrfsNamespace {
     case .symlink: break
     case .file, .directory, nil: return .failure(.invalidArgument)
     }
-    guard let count = volumeIO.readLinkBytes(node.object, in: snapshot, into: output) else {
+    guard let count = unsafe volumeIO.readLinkBytes(node.object, in: snapshot, into: output) else {
       return .failure(.damaged)
     }
     return .success(count)
@@ -457,7 +470,7 @@ public struct TrfsNamespace {
   ) -> Result<[UInt8], TrfsNamespaceError> {
     var output = [UInt8](repeating: 0, count: 4096)
     let result = output.withUnsafeMutableBufferPointer { buffer in
-      readLinkBytes(in: volumeIO, node: node, into: buffer)
+      unsafe readLinkBytes(in: volumeIO, node: node, into: buffer)
     }
     switch result {
     case .success(let count):
@@ -495,7 +508,7 @@ public struct TrfsNamespace {
     case nil:
       return .failure(.notFound)
     }
-    guard let watch = TrfsWatch(
+    guard let watch = unsafe TrfsWatch(
       volume: volume, mount: mount, object: node.object, mask: mask, storage: storage)
     else { return .failure(.invalidArgument) }
     return .success(watch)
@@ -506,19 +519,19 @@ public struct TrfsNamespace {
     nameBytes name: UnsafeRawBufferPointer, recursive: Bool = false
   ) -> TrfsNamespaceError? {
     if let error = valid(node: directory) { return error }
-    guard componentBytes(name) else { return .invalidPath }
+    guard unsafe componentBytes(name) else { return .invalidPath }
     guard directory.rights & TrfsRights.delete != 0 else { return .accessDenied }
     guard let snapshot = volumeIO.snapshot else { return .damaged }
-    switch volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
+    switch unsafe volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
     case .damaged: return .damaged
     case .absent: return .notFound
     case .file(let object), .symlink(let object):
       guard !isProtected(object) else { return .protectedNode }
-      return volumeIO.unlinkFile(directory.object, nameBytes: name) ? nil : mutationError(volumeIO)
+      return unsafe volumeIO.unlinkFile(directory.object, nameBytes: name) ? nil : mutationError(volumeIO)
     case .directory(let object):
       guard !isProtected(object) else { return .protectedNode }
       if recursive, directory.rights & TrfsRights.traverse == 0 { return .accessDenied }
-      return volumeIO.unlinkDirectory(directory.object, nameBytes: name, recursive: recursive)
+      return unsafe volumeIO.unlinkDirectory(directory.object, nameBytes: name, recursive: recursive)
         ? nil : mutationError(volumeIO)
     }
   }
@@ -533,18 +546,18 @@ public struct TrfsNamespace {
   ) -> TrfsNamespaceError? {
     if let error = valid(node: fromDirectory) { return error }
     if let error = valid(node: toDirectory) { return error }
-    guard componentBytes(fromName), componentBytes(toName) else { return .invalidPath }
+    guard unsafe componentBytes(fromName), unsafe componentBytes(toName) else { return .invalidPath }
     guard fromDirectory.rights & TrfsRights.delete != 0,
       toDirectory.rights & TrfsRights.create != 0
     else { return .accessDenied }
-    let sameName = fromDirectory.object == toDirectory.object 
+    let sameName = unsafe fromDirectory.object == toDirectory.object 
       && TrfsVolume<M>.sameBytes(fromName, toName)
     guard let snapshot = volumeIO.snapshot else { return .damaged }
     guard volumeIO.kind(of: fromDirectory.object, in: snapshot) == .directory,
       volumeIO.kind(of: toDirectory.object, in: snapshot) == .directory
     else { return .notDirectory }
 
-    let source = volumeIO.lookup(fromDirectory.object, nameBytes: fromName, in: snapshot)
+    let source = unsafe volumeIO.lookup(fromDirectory.object, nameBytes: fromName, in: snapshot)
     let sourceObject: UInt64
     let sourceKind: TrfsNodeKind
     switch source {
@@ -563,7 +576,7 @@ public struct TrfsNamespace {
     guard !isProtected(sourceObject) else { return .protectedNode }
     if sameName { return mode == .noReplace ? .alreadyExists : nil }
 
-    let destination = volumeIO.lookup(toDirectory.object, nameBytes: toName, in: snapshot)
+    let destination = unsafe volumeIO.lookup(toDirectory.object, nameBytes: toName, in: snapshot)
     switch destination {
     case .damaged: return .damaged
     case .absent:
@@ -581,11 +594,11 @@ public struct TrfsNamespace {
 
     if sourceKind == .directory {
       guard mode != .exchange, case .absent = destination else { return .unsupported }
-      return volumeIO.moveDirectory(
+      return unsafe volumeIO.moveDirectory(
         fromDirectory.object, nameBytes: fromName, to: toDirectory.object, asBytes: toName)
         ? nil : mutationError(volumeIO)
     }
-    return volumeIO.moveFile(
+    return unsafe volumeIO.moveFile(
       fromDirectory.object, nameBytes: fromName, to: toDirectory.object, asBytes: toName,
       mode: mode)
       ? nil : mutationError(volumeIO)
@@ -596,7 +609,7 @@ public struct TrfsNamespace {
     recursive: Bool = false
   ) -> TrfsNamespaceError? {
     name.withUnsafeBytes {
-      delete(in: &volumeIO, directory: directory, nameBytes: $0, recursive: recursive)
+      unsafe delete(in: &volumeIO, directory: directory, nameBytes: $0, recursive: recursive)
     }
   }
   public func rename<M: TrfsMedia>(
@@ -605,7 +618,7 @@ public struct TrfsNamespace {
   ) -> TrfsNamespaceError? {
     fromName.withUnsafeBytes { from in
       toName.withUnsafeBytes {
-        rename(
+        unsafe rename(
           in: &volumeIO, fromDirectory: fromDirectory, fromNameBytes: from,
           toDirectory: toDirectory, toNameBytes: $0, mode: mode)
       }
@@ -663,7 +676,7 @@ public struct TrfsNamespace {
     if let error = valid(file: file) { return .failure(error) }
     guard file.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot,
-      let count = TrfsFileData.read(
+      let count = unsafe TrfsFileData.read(
         volume: volumeIO, file: file.object, offset: offset, into: bytes,
         mergePage: mergePage, in: snapshot)
     else { return .failure(.damaged) }
@@ -681,7 +694,7 @@ public struct TrfsNamespace {
     if let error = valid(file: file) { return .failure(error) }
     guard file.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot,
-      let count = TrfsFileData.read(
+      let count = unsafe TrfsFileData.read(
         volume: volumeIO, file: file.object, offset: offset, buffers: buffers,
         mergePage: mergePage, in: snapshot)
     else { return .failure(.damaged) }
@@ -701,7 +714,7 @@ public struct TrfsNamespace {
     let start = offset == .max ? size : offset
     guard UInt64(bytes.count) <= UInt64.max - start, start + UInt64(bytes.count) <= limit
     else { return .failure(.outOfRange) }
-    guard let count = TrfsFileData.write(
+    guard let count = unsafe TrfsFileData.write(
       volume: &volumeIO, file: file.object, offset: offset, bytes: bytes, mergePage: mergePage),
       count == bytes.count
     else { return .failure(mutationError(volumeIO)) }
@@ -721,7 +734,8 @@ public struct TrfsNamespace {
     guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
     if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
     var total: UInt64 = 0
-    for bytes in buffers {
+    var bufferIterator = unsafe buffers.makeIterator()
+    while let bytes = unsafe bufferIterator.next() {
       let (sum, overflow) = total.addingReportingOverflow(UInt64(bytes.count))
       guard !overflow else { return .failure(.outOfRange) }
       total = sum
@@ -731,7 +745,7 @@ public struct TrfsNamespace {
     let start = offset == .max ? size : offset
     guard total <= UInt64.max - start, start + total <= limit
     else { return .failure(.outOfRange) }
-    guard let count = TrfsFileData.write(
+    guard let count = unsafe TrfsFileData.write(
       volume: &volumeIO, file: file.object, offset: offset, buffers: buffers,
       mergePage: mergePage), UInt64(count) == total
     else { return .failure(mutationError(volumeIO)) }
@@ -757,7 +771,7 @@ public struct TrfsNamespace {
     if length != 0 {
       guard length <= UInt64.max - offset, offset + length <= limit else { return .outOfRange }
     }
-    return TrfsFileData.allocate(
+    return unsafe TrfsFileData.allocate(
       volume: &volumeIO, file: file.object, offset: offset, length: length,
       options: options, mergePage: mergePage)
       ? nil : mutationError(volumeIO)

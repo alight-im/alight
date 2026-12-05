@@ -28,6 +28,7 @@ struct TrfsIndexKey: Equatable {
 }
 
 /// One leaf entry to store. `name` is borrowed from outside the scratch page.
+@safe
 struct TrfsIndexEntry {
   var key: TrfsIndexKey
   var subtype: UInt8 = 0
@@ -35,8 +36,8 @@ struct TrfsIndexEntry {
   var blob: TrfsSnapshot = .empty
   var parent: UInt64 = 0
   var parentKey: UInt64 = 0
-  var name = UnsafeRawBufferPointer(start: nil, count: 0)
-  var size: Int { 32 + (key.tag == 1 ? (name.count + 7) & ~7 : 40) }
+  var name = unsafe UnsafeRawBufferPointer(start: nil, count: 0)
+  var size: Int { unsafe 32 + (key.tag == 1 ? (name.count + 7) & ~7 : 40) }
 }
 
 /// The internal nodes from the root down to one leaf, with the child slot
@@ -73,37 +74,37 @@ extension TrfsVolume {
   /// A truncate barrier (4) removes entries and leaves none.
   static func indexTag(_ tag: UInt8) -> Bool { (1...3).contains(tag) || tag == 5 }
 
-  var indexCount: Int { Int(page[10]) | Int(page[11]) << 8 }
-  var indexUsed: Int { Int(page[12]) | Int(page[13]) << 8 }
+  var indexCount: Int { unsafe Int(page[10]) | Int(page[11]) << 8 }
+  var indexUsed: Int { unsafe Int(page[12]) | Int(page[13]) << 8 }
   func setIndexCount(_ n: Int) {
-    page[10] = UInt8(truncatingIfNeeded: n)
-    page[11] = UInt8(truncatingIfNeeded: n >> 8)
+    unsafe page[10] = UInt8(truncatingIfNeeded: n)
+    unsafe page[11] = UInt8(truncatingIfNeeded: n >> 8)
   }
   func setIndexUsed(_ n: Int) {
-    page[12] = UInt8(truncatingIfNeeded: n)
-    page[13] = UInt8(truncatingIfNeeded: n >> 8)
+    unsafe page[12] = UInt8(truncatingIfNeeded: n)
+    unsafe page[13] = UInt8(truncatingIfNeeded: n >> 8)
   }
-  func indexKey(_ o: Int) -> TrfsIndexKey { .init(p.word(o), page[o + 16], p.word(o + 8)) }
-  func leafSize(_ o: Int) -> Int { 32 + (page[o + 16] == 1 ? (Int(page[o + 18]) + 7) & ~7 : 40) }
+  func indexKey(_ o: Int) -> TrfsIndexKey { unsafe .init(p.word(o), page[o + 16], p.word(o + 8)) }
+  func leafSize(_ o: Int) -> Int { unsafe 32 + (page[o + 16] == 1 ? (Int(page[o + 18]) + 7) & ~7 : 40) }
   func slotOffset(_ i: Int) -> Int { 32 + 64 * i }
   func zero(_ from: Int, _ to: Int) {
-    if to > from { for i in from..<to { page[i] = 0 } }
+    if to > from { for i in from..<to { unsafe page[i] = 0 } }
   }
   func move(_ from: Int, to: Int, count: Int) {
-    guard count > 0, from != to, let base = page.baseAddress else { return }
-    (base + to).copyMemory(from: base + from, byteCount: count)
+    guard count > 0, from != to, let base = unsafe page.baseAddress else { return }
+    unsafe (base + to).copyMemory(from: base + from, byteCount: count)
   }
   func startIndexNode(level: Int) {
     clear()
-    page.put(0, Self.indexMagic)
-    page[8] = UInt8(level)
+    unsafe page.put(0, Self.indexMagic)
+    unsafe page[8] = UInt8(level)
   }
 
   /// Read and check one node; on success it is in the scratch page. A node is
   /// malformed, never partly usable: every offset used later is proved here.
   func indexNode(_ r: TrfsSnapshot, level: Int?) -> Bool {
-    guard read(r), p.word(0) == Self.indexMagic, page[9] == 0, blank(14, 32) else { return false }
-    let lv = Int(page[8]), n = indexCount, used = indexUsed
+    guard read(r), unsafe p.word(0) == Self.indexMagic, unsafe page[9] == 0, blank(14, 32) else { return false }
+    let lv = unsafe Int(page[8]), n = indexCount, used = indexUsed
     if let level, level != lv { return false }
     if lv == 0 {
       guard used <= Self.indexLeafBytes, blank(32 + used, 4096) else { return false }
@@ -116,14 +117,14 @@ extension TrfsVolume {
         guard Self.indexTag(k.tag), k.object != 0, blank(o + 19, o + 24), o + size <= end
         else { return false }
         if let prev, !prev.precedes(k) { return false }
-        let value = p.word(o + 24), kind = page[o + 17], count = Int(page[o + 18])
+        let value = unsafe p.word(o + 24), kind = unsafe page[o + 17], count = unsafe Int(page[o + 18])
         switch k.tag {
         case 1:
           if value == 0 {
             guard kind == 0, count == 0 else { return false }
           } else {
             guard (1...3).contains(kind), blank(o + 32 + count, o + size),
-              Self.validName(.init(rebasing: p[(o + 32)..<(o + 32 + count)]))
+              unsafe Self.validName(.init(rebasing: p[(o + 32)..<(o + 32 + count)]))
             else { return false }
           }
         case 2:
@@ -132,17 +133,17 @@ extension TrfsVolume {
           case 1: guard blank(o + 32, o + 72) else { return false }
           case 2: guard value == 0, blank(o + 48, o + 72) else { return false }
           case 3:
-            let blob = TrfsSnapshot(p, o + 32)
+            let blob = unsafe TrfsSnapshot(p, o + 32)
             guard (1...4096).contains(value), blob.block >= 2, blob.digest != .zero
             else { return false }
           default: return false
           }
         case 3:
-          let blob = TrfsSnapshot(p, o + 32)
+          let blob = unsafe TrfsSnapshot(p, o + 32)
           guard kind == 0, count == 0, value == 0, blob.block >= 2, blob.digest != .zero
           else { return false }
         default:
-          let first = p.word(o + 32)
+          let first = unsafe p.word(o + 32)
           guard k.key == 0, kind == 0, count == 0, k.object > 1, value != 0, first >= 2,
             value <= UInt64.max - first, blank(o + 40, o + 72)
           else { return false }
@@ -156,7 +157,7 @@ extension TrfsVolume {
     else { return false }
     var prev = TrfsIndexKey(0, 0, 0)
     for i in 0..<n {
-      let o = slotOffset(i), k = indexKey(o), child = TrfsSnapshot(p, o + 24)
+      let o = slotOffset(i), k = indexKey(o), child = unsafe TrfsSnapshot(p, o + 24)
       guard blank(o + 17, o + 24), child.block >= 2, child.digest != .zero else { return false }
       if i == 0 {
         guard k == prev else { return false }
@@ -170,7 +171,7 @@ extension TrfsVolume {
   /// The checked node in the scratch page keeps to the bounds its parents set.
   private func indexWithin(_ lower: TrfsIndexKey?, _ upper: TrfsIndexKey?) -> Bool {
     let n = indexCount
-    if page[8] == 0 {
+    if unsafe page[8] == 0 {
       guard n > 0 else { return true }
       if let lower, indexKey(32).precedes(lower) { return false }
       guard let upper else { return true }
@@ -211,7 +212,7 @@ extension TrfsVolume {
     var level: Int?
     while true {
       guard indexNode(r, level: level), indexWithin(path.lower, path.upper) else { return false }
-      let lv = Int(page[8])
+      let lv = unsafe Int(page[8])
       if lv == 0 {
         path.leaf = r
         return true
@@ -223,7 +224,7 @@ extension TrfsVolume {
       path.refs[path.depth] = r
       path.slots[path.depth] = slot
       path.depth += 1
-      r = TrfsSnapshot(p, slotOffset(slot) + 24)
+      r = unsafe TrfsSnapshot(p, slotOffset(slot) + 24)
       level = lv - 1
     }
   }
@@ -256,10 +257,10 @@ extension TrfsVolume {
   /// A node written earlier in this transaction is in no snapshot yet, so it
   /// is rewritten where it is; a committed node is never touched.
   mutating func writeIndexNode(over old: TrfsSnapshot?) -> TrfsSnapshot? {
-    guard let old, old.block >= txStart, old.block < next else { return appendPage(p) }
-    let r = TrfsSnapshot(old.block, TrfsSHA256.hash(p))
+    guard let old, old.block >= txStart, old.block < next else { return unsafe appendPage(p) }
+    let r = unsafe TrfsSnapshot(old.block, TrfsSHA256.hash(p))
     guard r.digest != .zero else { return nil }
-    guard io.write(old.block, from: p) else {
+    guard unsafe io.write(old.block, from: p) else {
       noteFailure(.media)
       return nil
     }
@@ -267,19 +268,20 @@ extension TrfsVolume {
   }
   private func encode(_ e: TrfsIndexEntry, at o: Int) {
     zero(o, o + e.size)
-    page.put(o, e.key.object)
-    page.put(o + 8, e.key.key)
-    page[o + 16] = e.key.tag
-    page[o + 17] = e.subtype
-    page.put(o + 24, e.value)
+    unsafe page.put(o, e.key.object)
+    unsafe page.put(o + 8, e.key.key)
+    unsafe page[o + 16] = e.key.tag
+    unsafe page[o + 17] = e.subtype
+    unsafe page.put(o + 24, e.value)
     if e.key.tag == 1 {
-      page[o + 18] = UInt8(e.name.count)
-      for i in 0..<e.name.count { page[o + 32 + i] = e.name[i] }
+      unsafe page[o + 18] = UInt8(e.name.count)
+      let nameBytes = unsafe e.name.count
+      for i in 0..<nameBytes { unsafe page[o + 32 + i] = e.name[i] }
     } else if e.key.tag == 2 && e.subtype == 2 {
-      page.put(o + 32, e.parent)
-      page.put(o + 40, e.parentKey)
+      unsafe page.put(o + 32, e.parent)
+      unsafe page.put(o + 40, e.parentKey)
     } else {
-      e.blob.put(page, o + 32)
+      unsafe e.blob.put(page, o + 32)
     }
   }
   /// Put `e` at offset `o` of the leaf in the scratch page, over `old` bytes
@@ -324,10 +326,10 @@ extension TrfsVolume {
     let o = slotOffset(i)
     move(o, to: o + 64, count: 64 * (n - i))
     zero(o, o + 64)
-    page.put(o, k.object)
-    page.put(o + 8, k.key)
-    page[o + 16] = k.tag
-    child.put(page, o + 24)
+    unsafe page.put(o, k.object)
+    unsafe page.put(o + 8, k.key)
+    unsafe page[o + 16] = k.tag
+    unsafe child.put(page, o + 24)
   }
   /// Remove slots `a..<b` of `n`; the first slot of a node carries no key.
   private func slotCut(_ a: Int, _ b: Int, count n: Int) {
@@ -354,14 +356,14 @@ extension TrfsVolume {
       guard slot < n else { return nil }
       switch up {
       case .replace(let child):
-        child.put(page, slotOffset(slot) + 24)
+        unsafe child.put(page, slotOffset(slot) + 24)
       case .drop:
         if n == 1 { continue }
         slotCut(slot, slot + 1, count: n)
-        if d == 0 && n == 2 { return TrfsSnapshot(p, 32 + 24) }
+        if d == 0 && n == 2 { return unsafe TrfsSnapshot(p, 32 + 24) }
       case .split(let left, let k, let right):
         if n < Self.indexFanout {
-          left.put(page, slotOffset(slot) + 24)
+          unsafe left.put(page, slotOffset(slot) + 24)
           slotInsert(slot + 1, k, right, count: n)
           setIndexCount(n + 1)
         } else {
@@ -369,7 +371,7 @@ extension TrfsVolume {
           // full, so keys that only ever grow fill every node they leave.
           let new = slot + 1, s = new == n ? n : (n + 1) / 2
           let kept = s <= new ? s : s - 1
-          left.put(page, slotOffset(slot) + 24)
+          unsafe left.put(page, slotOffset(slot) + 24)
           move(slotOffset(kept), to: 32, count: 64 * (n - kept))
           zero(slotOffset(n - kept), slotOffset(n))
           var count = n - kept
@@ -380,8 +382,8 @@ extension TrfsVolume {
           let upKey = indexKey(32)
           zero(32, 32 + 24)
           setIndexCount(count)
-          guard let second = appendPage(p), indexNode(ref, level: level) else { return nil }
-          left.put(page, slotOffset(slot) + 24)
+          guard let second = unsafe appendPage(p), indexNode(ref, level: level) else { return nil }
+          unsafe left.put(page, slotOffset(slot) + 24)
           zero(slotOffset(kept), slotOffset(n))
           count = kept
           if new < s {
@@ -401,14 +403,14 @@ extension TrfsVolume {
     case .replace(let root): return root
     case .drop:
       startIndexNode(level: 0)
-      return appendPage(p)
+      return unsafe appendPage(p)
     case .split(let left, let k, let right):
       guard level < 15 else { return nil }
       startIndexNode(level: level + 1)
       slotInsert(0, .init(0, 0, 0), left, count: 0)
       slotInsert(1, k, right, count: 1)
       setIndexCount(2)
-      return appendPage(p)
+      return unsafe appendPage(p)
     }
   }
 
@@ -418,16 +420,16 @@ extension TrfsVolume {
     if root == .empty {
       startIndexNode(level: 0)
       leafStore(e, at: 32, over: 0)
-      return appendPage(p)
+      return unsafe appendPage(p)
     }
     var path = TrfsIndexPath()
     guard indexDescend(root, e.key, &path) else { return nil }
     let (o, found) = leafSeek(e.key)
     let old = found ? leafSize(o) : 0, used = indexUsed, end = 32 + used
-    if found && e.key.tag != 1 && page[o + 17] == e.subtype && p.word(o + 24) == e.value {
+    if unsafe found && e.key.tag != 1 && page[o + 17] == e.subtype && p.word(o + 24) == e.value {
       // Rewriting an unchanged inode or mapping would only spend sectors.
       let same =
-        e.key.tag == 2 && e.subtype == 2
+        unsafe e.key.tag == 2 && e.subtype == 2
         ? p.word(o + 32) == e.parent && p.word(o + 40) == e.parentKey
         : TrfsSnapshot(p, o + 32) == e.blob
       if same { return root }
@@ -471,7 +473,7 @@ extension TrfsVolume {
       let (at, there) = leafSeek(e.key)
       leafStore(e, at: at, over: there ? leafSize(at) : 0)
     }
-    guard let second = appendPage(p), indexNode(path.leaf, level: 0) else { return nil }
+    guard let second = unsafe appendPage(p), indexNode(path.leaf, level: 0) else { return nil }
     leafKeep(32, leafSeek(splitKey).0)
     if e.key.precedes(splitKey) {
       let (at, there) = leafSeek(e.key)
@@ -511,7 +513,7 @@ extension TrfsVolume {
       var level: Int?
       while true {
         guard indexNode(r, level: level), indexWithin(path.lower, path.upper) else { return nil }
-        let lv = Int(page[8]), n = indexCount
+        let lv = unsafe Int(page[8]), n = indexCount
         if lv == 0 {
           let a = leafSeek(lo).0, b = leafSeek(end).0, stop = 32 + indexUsed
           if b > a {
@@ -550,7 +552,7 @@ extension TrfsVolume {
           if last - first < n {
             slotCut(first, last, count: n)
             if path.depth == 0 && indexCount == 1 {
-              root = TrfsSnapshot(p, 32 + 24)
+              root = unsafe TrfsSnapshot(p, 32 + 24)
               continue pass
             }
             guard let node = writeIndexNode(over: r) else { return nil }
@@ -567,7 +569,7 @@ extension TrfsVolume {
         path.refs[path.depth] = r
         path.slots[path.depth] = slot
         path.depth += 1
-        r = TrfsSnapshot(p, slotOffset(slot) + 24)
+        r = unsafe TrfsSnapshot(p, slotOffset(slot) + 24)
         level = lv - 1
       }
     }
@@ -579,12 +581,12 @@ extension TrfsVolume {
   // entry that others were placed after stays as a gap marker.
 
   func nameKey(_ name: UnsafeRawBufferPointer) -> UInt64 {
-    TrfsSHA256.hash(name).a & nameKeyMask
+    unsafe TrfsSHA256.hash(name).a & nameKeyMask
   }
   func indexDirent(_ root: TrfsSnapshot, _ parent: UInt64, _ name: UnsafeRawBufferPointer)
     -> TrfsDirentFind
   {
-    var k = nameKey(name)
+    var k = unsafe nameKey(name)
     var free: UInt64?
     // A run of colliding names longer than this is not something a writer
     // produces; it is treated as damage instead of an unbounded walk.
@@ -593,16 +595,16 @@ extension TrfsVolume {
       case .failed: return .failed
       case .absent: return .absent(free: free ?? k)
       case .at(let o):
-        let child = p.word(o + 24), count = Int(page[o + 18])
+        let child = unsafe p.word(o + 24), count = unsafe Int(page[o + 18])
         if child == 0 {
           if free == nil { free = k }
         } else if count == name.count {
           var same = true
-          for i in 0..<count where page[o + 32 + i] != name[i] {
+          for i in 0..<count where unsafe page[o + 32 + i] != name[i] {
             same = false
             break
           }
-          if same { return .found(key: k, child: child, kind: page[o + 17]) }
+          if same { return unsafe .found(key: k, child: child, kind: page[o + 17]) }
         }
       }
       k &+= 1
@@ -616,7 +618,7 @@ extension TrfsVolume {
   {
     switch indexFind(root, .init(parent, 1, key &+ 1)) {
     case .failed: return nil
-    case .at: return indexPut(root, .init(key: .init(parent, 1, key)))
+    case .at: return unsafe indexPut(root, .init(key: .init(parent, 1, key)))
     case .absent: break
     }
     guard var root = indexRemove(root, .init(parent, 1, key)) else { return nil }
@@ -626,7 +628,7 @@ extension TrfsVolume {
       case .failed: return nil
       case .absent: return root
       case .at(let o):
-        guard p.word(o + 24) == 0 else { return root }
+        guard unsafe p.word(o + 24) == 0 else { return root }
         guard let changed = indexRemove(root, .init(parent, 1, k)) else { return nil }
         root = changed
         k &-= 1

@@ -36,13 +36,13 @@ extension XtsCipher where Self: ~Copyable {
     else { return false }
     var i = 0
     while i < src.count {
-      let b = CipherBlock(
+      let b = unsafe CipherBlock(
         low: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: i, as: UInt64.self)),
         high: UInt64(littleEndian: src.loadUnaligned(fromByteOffset: i + 8, as: UInt64.self)))
       guard let transformed = data(b.xor(tweak), decrypt: decrypt) else { return false }
       let out = transformed.xor(tweak)
-      dst.storeBytes(of: out.low.littleEndian, toByteOffset: i, as: UInt64.self)
-      dst.storeBytes(of: out.high.littleEndian, toByteOffset: i + 8, as: UInt64.self)
+      unsafe dst.storeBytes(of: out.low.littleEndian, toByteOffset: i, as: UInt64.self)
+      unsafe dst.storeBytes(of: out.high.littleEndian, toByteOffset: i + 8, as: UInt64.self)
       tweak = tweak.nextTweak
       i += 16
     }
@@ -51,15 +51,16 @@ extension XtsCipher where Self: ~Copyable {
 }
 
 /// Allocator-verified contiguous physical range and its private CPU mapping.
+@safe
 public struct SectorPin {
   public let physical: UInt64, bytes: UnsafeMutableRawBufferPointer
-  public init?(physical: UInt64, bytes: UnsafeMutableRawBufferPointer) {
-    guard bytes.baseAddress != nil, bytes.count >= 16, bytes.count <= 16 * 1024 * 1024,
+  @unsafe public init?(physical: UInt64, bytes: UnsafeMutableRawBufferPointer) {
+    guard unsafe bytes.baseAddress != nil, bytes.count >= 16, bytes.count <= 16 * 1024 * 1024,
       bytes.count % 16 == 0,
       physical <= UInt64.max - UInt64(bytes.count - 1)
     else { return nil }
     self.physical = physical
-    self.bytes = bytes
+    unsafe self.bytes = bytes
   }
 }
 public enum SectorResult: Equatable { case waiting, completed, failed, inactive }
@@ -77,9 +78,9 @@ public struct XtsSector: ~Copyable {
     func separate(_ a: UInt64, _ b: UInt64, _ n: Int) -> Bool {
       (a > b ? a - b : b - a) >= UInt64(n)
     }
-    guard unit.keyObject != 0, cache.bytes.count == staging.bytes.count,
-      separate(cache.physical, staging.physical, cache.bytes.count),
-      separate(
+    guard unit.keyObject != 0, unsafe cache.bytes.count == staging.bytes.count,
+      unsafe separate(cache.physical, staging.physical, cache.bytes.count),
+      unsafe separate(
         UInt64(UInt(bitPattern: cache.bytes.baseAddress)),
         UInt64(UInt(bitPattern: staging.bytes.baseAddress)), cache.bytes.count)
     else { return nil }
@@ -89,7 +90,7 @@ public struct XtsSector: ~Copyable {
   }
   private func transform<C: XtsCipher & ~Copyable>(decrypt: Bool, cipher: inout C) -> Bool {
     guard cipher.keyObject == unit.keyObject else { return false }
-    return cipher.unit(
+    return unsafe cipher.unit(
       from: UnsafeRawBufferPointer((decrypt ? stage : cache).bytes),
       to: (decrypt ? cache : stage).bytes, tweak: unit.tweak, decrypt: decrypt)
   }
@@ -100,19 +101,19 @@ public struct XtsSector: ~Copyable {
     guard phase == .fresh else { return false }
     phase = .finished
     guard cipher.keyObject == unit.keyObject else {
-      erase(stage.bytes)
-      if read { erase(cache.bytes) }
+      unsafe erase(stage.bytes)
+      if read { unsafe erase(cache.bytes) }
       return false
     }
     if read {
-      erase(stage.bytes)
+      unsafe erase(stage.bytes)
     } else if !transform(decrypt: false, cipher: &cipher) {
-      erase(stage.bytes)
+      unsafe erase(stage.bytes)
       return false
     }
-    guard issue(unit.block, stage.physical, stage.bytes.count, read) else {
-      if read { erase(cache.bytes) }
-      erase(stage.bytes)
+    guard unsafe issue(unit.block, stage.physical, stage.bytes.count, read) else {
+      if read { unsafe erase(cache.bytes) }
+      unsafe erase(stage.bytes)
       return false
     }
     phase = read ? .reading : .writing
@@ -126,14 +127,14 @@ public struct XtsSector: ~Copyable {
     drain: () -> Bool, erase: (UnsafeMutableRawBufferPointer) -> Void
   ) -> SectorResult {
     guard phase == .reading || phase == .writing else { return .inactive }
-    if completion == nil { completion = transferred == stage.bytes.count }
+    if completion == nil { completion = unsafe transferred == stage.bytes.count }
     guard drain() else { return .waiting }
     var ok = completion == true
     if phase == .reading {
       ok = ok && transform(decrypt: true, cipher: &cipher)
-      if !ok { erase(cache.bytes) }
+      if !ok { unsafe erase(cache.bytes) }
     }
-    erase(stage.bytes)
+    unsafe erase(stage.bytes)
     phase = .finished
     return ok ? .completed : .failed
   }

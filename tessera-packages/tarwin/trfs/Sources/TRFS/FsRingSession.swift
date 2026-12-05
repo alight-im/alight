@@ -47,7 +47,7 @@ public struct FsRingSession: ~Copyable {
     replies: consuming RingEndpoint
   ) {
     guard volume != 0, epoch != 0,
-      let channel = FsChannel(volume: volume, epoch: epoch, slots: slots)
+      let channel = unsafe FsChannel(volume: volume, epoch: epoch, slots: slots)
     else { return nil }
     self.channel = channel
     self.requests = requests

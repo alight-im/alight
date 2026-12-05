@@ -5,17 +5,18 @@ import TarwinIPC
 /// the share the server is granted for one request at a time, and the
 /// kernel's own view of the same bytes. The VM keeps both valid until the
 /// operation that holds the stage has ended.
+@safe
 public struct FsStage {
   public let id: UInt64, backing: UInt64, offset: UInt64
   public let bytes: UnsafeMutableRawBufferPointer
-  public init?(id: UInt64, backing: UInt64, offset: UInt64, bytes: UnsafeMutableRawBufferPointer) {
-    guard id != 0, backing != 0, bytes.baseAddress != nil, bytes.count > 0,
+  @unsafe public init?(id: UInt64, backing: UInt64, offset: UInt64, bytes: UnsafeMutableRawBufferPointer) {
+    guard id != 0, backing != 0, unsafe bytes.baseAddress != nil, bytes.count > 0,
       bytes.count <= Int(UInt32.max), UInt64(bytes.count - 1) <= UInt64.max - offset
     else { return nil }
     self.id = id
     self.backing = backing
     self.offset = offset
-    self.bytes = bytes
+    unsafe self.bytes = bytes
   }
   /// The grant of the first `length` bytes for one request.
   func share(volume: UInt64, length: UInt32, writable: Bool) -> FsShare {
@@ -95,14 +96,14 @@ public struct MountedLookup {
     volume: UInt64, epoch: UInt64, root: UInt64, relative: UnsafeRawBufferPointer,
     followLinks: Bool, storage: TrfsWalkStorage, input: FsStage, output: FsStage
   ) {
-    guard volume != 0, epoch != 0, root != 0, input.bytes.count >= Self.inputBytes,
-      output.bytes.count >= Self.outputBytes, input.id != output.id
+    guard volume != 0, epoch != 0, root != 0, unsafe input.bytes.count >= Self.inputBytes,
+      unsafe output.bytes.count >= Self.outputBytes, input.id != output.id
     else { return nil }
     self.volume = volume
     self.epoch = epoch
     self.input = input
     self.output = output
-    walk = ScopedWalk(root: root, relative: relative, followLinks: followLinks, storage: storage)
+    walk = unsafe ScopedWalk(root: root, relative: relative, followLinks: followLinks, storage: storage)
     self.followLinks = followLinks
   }
 
@@ -147,8 +148,8 @@ public struct MountedLookup {
     case .idle: return .rejected
     case .lookup:
       guard case .lookup(let parent) = walk.next() else { return .rejected }
-      let name = walk.name
-      for index in 0..<name.count { input.bytes[index] = name[index] }
+      let name = unsafe walk.name
+      for index in 0..<name.count { unsafe input.bytes[index] = name[index] }
       op = .lookup
       node = parent
       named = UInt32(name.count)
@@ -205,7 +206,7 @@ public struct MountedLookup {
       case .ok:
         var id: UInt64 = 0
         if count == Int(Self.lookupBytes) {
-          for index in 0..<8 { id |= UInt64(output.bytes[index]) << (UInt64(index) * 8) }
+          for index in 0..<8 { unsafe id |= UInt64(output.bytes[index]) << (UInt64(index) * 8) }
         }
         if id == 0 { result = .damaged } else { phase = .attributes(id) }
       case .notFound:
@@ -219,8 +220,8 @@ public struct MountedLookup {
         result = status == .notFound ? .notFound : .failed(status)
         return true
       }
-      guard count >= 24, count <= output.bytes.count,
-        let entry = FsEntry(
+      guard count >= 24, unsafe count <= output.bytes.count,
+        let entry = unsafe FsEntry(
           bytes: UnsafeBufferPointer(
             start: output.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: count)),
         entry.id == id
@@ -256,12 +257,12 @@ public struct MountedLookup {
         result = .failed(status)
         return true
       }
-      let target = walk.target
-      guard count > 0, count <= target.count, count <= output.bytes.count else {
+      let target = unsafe walk.target
+      guard count > 0, count <= target.count, unsafe count <= output.bytes.count else {
         result = .damaged
         return true
       }
-      for index in 0..<count { target[index] = output.bytes[index] }
+      for index in 0..<count { unsafe target[index] = output.bytes[index] }
       walk.answer(.symlink(id, count))
       phase = .idle
     }

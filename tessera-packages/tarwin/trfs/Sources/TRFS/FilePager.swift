@@ -40,6 +40,7 @@ public struct FileLeaseRecord {
 
 /// All copies of the VM's FilePager view share one serialized state. The
 /// caller owns the initialized slabs and store until shutdown() succeeds.
+@safe
 public struct TrfsPagerState<Store: TrfsPageStore>: ~Copyable {
   fileprivate var store: Store
   fileprivate let pages: UnsafeMutableBufferPointer<CachedFilePage>
@@ -50,15 +51,15 @@ public struct TrfsPagerState<Store: TrfsPageStore>: ~Copyable {
   fileprivate var oldest: UInt32 = 0, newest: UInt32 = 0
   fileprivate var freshLease = 0, freeLease: UInt32 = 0
   fileprivate var outstanding = 0
-  public init(
+  @unsafe public init(
     store: Store, pages: UnsafeMutableBufferPointer<CachedFilePage>,
     leases: UnsafeMutableBufferPointer<FileLeaseRecord>
   ) {
     self.store = store
     // A link is 32 bits; a longer slab is used up to that.
     let most = Int(UInt32.max) - 1
-    self.pages = pages.count > most ? .init(rebasing: pages[0..<most]) : pages
-    self.leases = leases.count > most ? .init(rebasing: leases[0..<most]) : leases
+    unsafe self.pages = pages.count > most ? .init(rebasing: pages[0..<most]) : pages
+    unsafe self.leases = leases.count > most ? .init(rebasing: leases[0..<most]) : leases
   }
 }
 
@@ -68,11 +69,12 @@ private let watchedMember: UInt8 = 1, watchedLeader: UInt8 = 2
 /// reaches its page, lease or object through an index in the slab: a fault,
 /// a release, an eviction and a flush cost the same whatever the cache
 /// holds.
+@safe
 public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   private let state: UnsafeMutablePointer<TrfsPagerState<Store>>
-  public init(state: UnsafeMutablePointer<TrfsPagerState<Store>>) { self.state = state }
+  @unsafe public init(state: UnsafeMutablePointer<TrfsPagerState<Store>>) { unsafe self.state = state }
 
-  private var pages: UnsafeMutableBufferPointer<CachedFilePage> { state.pointee.pages }
+  private var pages: UnsafeMutableBufferPointer<CachedFilePage> { unsafe state.pointee.pages }
 
   private func bucket(_ object: UInt64, _ offset: UInt64) -> Int {
     var mixed = object &* 0x9e37_79b9_7f4a_7c15
@@ -80,150 +82,150 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     mixed ^= mixed >> 29
     mixed = mixed &* 0xbf58_476d_1ce4_e5b9
     mixed ^= mixed >> 32
-    return Int(mixed % UInt64(pages.count))
+    return unsafe Int(mixed % UInt64(pages.count))
   }
 
   private func find(_ object: UInt64, _ offset: UInt64) -> Int? {
-    let pages = self.pages
+    let pages = unsafe self.pages
     guard pages.count > 0 else { return nil }
-    var at = pages[bucket(object, offset)].chain
+    var at = unsafe pages[bucket(object, offset)].chain
     while at != 0 {
       let index = Int(at) - 1
-      if pages[index].object == object && pages[index].offset == offset { return index }
-      at = pages[index].chainNext
+      if unsafe pages[index].object == object && pages[index].offset == offset { return index }
+      at = unsafe pages[index].chainNext
     }
     return nil
   }
 
   private func link(_ index: Int) {
-    let pages = self.pages
-    let head = bucket(pages[index].object, pages[index].offset)
-    let first = pages[head].chain
-    pages[index].chainNext = first
-    pages[index].chainPrev = 0
-    if first != 0 { pages[Int(first) - 1].chainPrev = UInt32(index + 1) }
-    pages[head].chain = UInt32(index + 1)
+    let pages = unsafe self.pages
+    let head = unsafe bucket(pages[index].object, pages[index].offset)
+    let first = unsafe pages[head].chain
+    unsafe pages[index].chainNext = first
+    unsafe pages[index].chainPrev = 0
+    if first != 0 { unsafe pages[Int(first) - 1].chainPrev = UInt32(index + 1) }
+    unsafe pages[head].chain = UInt32(index + 1)
   }
 
   private func unlink(_ index: Int) {
-    let pages = self.pages
-    let next = pages[index].chainNext, previous = pages[index].chainPrev
+    let pages = unsafe self.pages
+    let next = unsafe pages[index].chainNext, previous = unsafe pages[index].chainPrev
     if previous != 0 {
-      pages[Int(previous) - 1].chainNext = next
+      unsafe pages[Int(previous) - 1].chainNext = next
     } else {
-      pages[bucket(pages[index].object, pages[index].offset)].chain = next
+      unsafe pages[bucket(pages[index].object, pages[index].offset)].chain = next
     }
-    if next != 0 { pages[Int(next) - 1].chainPrev = previous }
-    pages[index].chainNext = 0
-    pages[index].chainPrev = 0
+    if next != 0 { unsafe pages[Int(next) - 1].chainPrev = previous }
+    unsafe pages[index].chainNext = 0
+    unsafe pages[index].chainPrev = 0
   }
 
   private func rest(_ index: Int) {
-    let pages = self.pages
-    let last = state.pointee.newest
-    pages[index].idlePrev = last
-    pages[index].idleNext = 0
-    pages[index].idle = true
-    if last != 0 { pages[Int(last) - 1].idleNext = UInt32(index + 1) } else {
-      state.pointee.oldest = UInt32(index + 1)
+    let pages = unsafe self.pages
+    let last = unsafe state.pointee.newest
+    unsafe pages[index].idlePrev = last
+    unsafe pages[index].idleNext = 0
+    unsafe pages[index].idle = true
+    if last != 0 { unsafe pages[Int(last) - 1].idleNext = UInt32(index + 1) } else {
+      unsafe state.pointee.oldest = UInt32(index + 1)
     }
-    state.pointee.newest = UInt32(index + 1)
+    unsafe state.pointee.newest = UInt32(index + 1)
   }
 
   private func rouse(_ index: Int) {
-    let pages = self.pages
-    let next = pages[index].idleNext, previous = pages[index].idlePrev
-    if previous != 0 { pages[Int(previous) - 1].idleNext = next } else {
-      state.pointee.oldest = next
+    let pages = unsafe self.pages
+    let next = unsafe pages[index].idleNext, previous = unsafe pages[index].idlePrev
+    if previous != 0 { unsafe pages[Int(previous) - 1].idleNext = next } else {
+      unsafe state.pointee.oldest = next
     }
-    if next != 0 { pages[Int(next) - 1].idlePrev = previous } else {
-      state.pointee.newest = previous
+    if next != 0 { unsafe pages[Int(next) - 1].idlePrev = previous } else {
+      unsafe state.pointee.newest = previous
     }
-    pages[index].idleNext = 0
-    pages[index].idlePrev = 0
-    pages[index].idle = false
+    unsafe pages[index].idleNext = 0
+    unsafe pages[index].idlePrev = 0
+    unsafe pages[index].idle = false
   }
 
   private func group(_ object: UInt64) -> Int {
     var mixed = object &* 0xd6e8_feb8_6659_fd93
     mixed ^= mixed >> 32
-    return Int(mixed % UInt64(pages.count))
+    return unsafe Int(mixed % UInt64(pages.count))
   }
 
   /// The object's leader among the pages that are dirty or being written.
   private func leader(of object: UInt64) -> Int? {
-    let pages = self.pages
+    let pages = unsafe self.pages
     guard pages.count > 0 else { return nil }
-    var at = pages[group(object)].owners
+    var at = unsafe pages[group(object)].owners
     while at != 0 {
       let index = Int(at) - 1
-      if pages[index].object == object { return index }
-      at = pages[index].leaderNext
+      if unsafe pages[index].object == object { return index }
+      at = unsafe pages[index].leaderNext
     }
     return nil
   }
 
   private func watch(_ index: Int) {
-    let pages = self.pages
+    let pages = unsafe self.pages
     let own = UInt32(index + 1)
-    if let leader = leader(of: pages[index].object) {
-      let after = pages[leader].ringNext
-      pages[index].ringPrev = UInt32(leader + 1)
-      pages[index].ringNext = after
-      pages[Int(after) - 1].ringPrev = own
-      pages[leader].ringNext = own
-      pages[index].watched = watchedMember
+    if let leader = unsafe leader(of: pages[index].object) {
+      let after = unsafe pages[leader].ringNext
+      unsafe pages[index].ringPrev = UInt32(leader + 1)
+      unsafe pages[index].ringNext = after
+      unsafe pages[Int(after) - 1].ringPrev = own
+      unsafe pages[leader].ringNext = own
+      unsafe pages[index].watched = watchedMember
       return
     }
-    let head = group(pages[index].object)
-    let first = pages[head].owners
-    pages[index].leaderNext = first
-    pages[index].leaderPrev = 0
-    if first != 0 { pages[Int(first) - 1].leaderPrev = own }
-    pages[head].owners = own
-    pages[index].ringNext = own
-    pages[index].ringPrev = own
-    pages[index].watched = watchedLeader
+    let head = unsafe group(pages[index].object)
+    let first = unsafe pages[head].owners
+    unsafe pages[index].leaderNext = first
+    unsafe pages[index].leaderPrev = 0
+    if first != 0 { unsafe pages[Int(first) - 1].leaderPrev = own }
+    unsafe pages[head].owners = own
+    unsafe pages[index].ringNext = own
+    unsafe pages[index].ringPrev = own
+    unsafe pages[index].watched = watchedLeader
   }
 
   private func unwatch(_ index: Int) {
-    let pages = self.pages
+    let pages = unsafe self.pages
     let own = UInt32(index + 1)
-    let next = pages[index].ringNext, previous = pages[index].ringPrev
-    if pages[index].watched == watchedLeader {
-      let after = pages[index].leaderNext, before = pages[index].leaderPrev
+    let next = unsafe pages[index].ringNext, previous = unsafe pages[index].ringPrev
+    if unsafe pages[index].watched == watchedLeader {
+      let after = unsafe pages[index].leaderNext, before = unsafe pages[index].leaderPrev
       // The next page of the ring leads in this one's place, or the object
       // leaves its bucket.
       let heir: UInt32 = next == own ? 0 : next
       if heir != 0 {
-        pages[Int(heir) - 1].leaderNext = after
-        pages[Int(heir) - 1].leaderPrev = before
-        pages[Int(heir) - 1].watched = watchedLeader
+        unsafe pages[Int(heir) - 1].leaderNext = after
+        unsafe pages[Int(heir) - 1].leaderPrev = before
+        unsafe pages[Int(heir) - 1].watched = watchedLeader
       }
       let follows = heir != 0 ? heir : after
-      if before != 0 { pages[Int(before) - 1].leaderNext = follows } else {
-        pages[group(pages[index].object)].owners = follows
+      if before != 0 { unsafe pages[Int(before) - 1].leaderNext = follows } else {
+        unsafe pages[group(pages[index].object)].owners = follows
       }
       if heir != 0 {
-        if after != 0 { pages[Int(after) - 1].leaderPrev = heir }
+        if after != 0 { unsafe pages[Int(after) - 1].leaderPrev = heir }
       } else if after != 0 {
-        pages[Int(after) - 1].leaderPrev = before
+        unsafe pages[Int(after) - 1].leaderPrev = before
       }
     }
     if next != own {
-      pages[Int(previous) - 1].ringNext = next
-      pages[Int(next) - 1].ringPrev = previous
+      unsafe pages[Int(previous) - 1].ringNext = next
+      unsafe pages[Int(next) - 1].ringPrev = previous
     }
-    pages[index].ringNext = 0
-    pages[index].ringPrev = 0
-    pages[index].leaderNext = 0
-    pages[index].leaderPrev = 0
-    pages[index].watched = 0
+    unsafe pages[index].ringNext = 0
+    unsafe pages[index].ringPrev = 0
+    unsafe pages[index].leaderNext = 0
+    unsafe pages[index].leaderPrev = 0
+    unsafe pages[index].watched = 0
   }
 
   /// Put a cached page on the lists its state calls for.
   private func settle(_ index: Int) {
-    let page = pages[index]
+    let page = unsafe pages[index]
     let attention = page.writer || page.dirty
     if attention != (page.watched != 0) {
       if attention { watch(index) } else { unwatch(index) }
@@ -237,51 +239,51 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   /// Give a cached page's frame and slot back. The bucket heads the slot
   /// holds for other pages stay.
   private func drop(_ index: Int) {
-    let pages = self.pages
-    if pages[index].watched != 0 { unwatch(index) }
-    if pages[index].idle { rouse(index) }
+    let pages = unsafe self.pages
+    if unsafe pages[index].watched != 0 { unwatch(index) }
+    if unsafe pages[index].idle { rouse(index) }
     unlink(index)
-    state.pointee.store.releaseFrame(pages[index].frame, bytes: pages[index].size)
+    unsafe state.pointee.store.releaseFrame(pages[index].frame, bytes: pages[index].size)
     vacate(index)
   }
 
   private func vacate(_ index: Int) {
-    let pages = self.pages
-    pages[index].object = 0
-    pages[index].offset = 0
-    pages[index].frame = 0
-    pages[index].valid = 0
-    pages[index].size = 0
-    pages[index].references = 0
-    pages[index].writer = false
-    pages[index].dirty = false
-    pages[index].idleNext = state.pointee.free
-    state.pointee.free = UInt32(index + 1)
+    let pages = unsafe self.pages
+    unsafe pages[index].object = 0
+    unsafe pages[index].offset = 0
+    unsafe pages[index].frame = 0
+    unsafe pages[index].valid = 0
+    unsafe pages[index].size = 0
+    unsafe pages[index].references = 0
+    unsafe pages[index].writer = false
+    unsafe pages[index].dirty = false
+    unsafe pages[index].idleNext = state.pointee.free
+    unsafe state.pointee.free = UInt32(index + 1)
   }
 
   /// A slot for a new page: one never used or given back, else the clean
   /// page that has gone unused longest.
   private func claim() -> Int? {
-    let pages = self.pages
-    if state.pointee.free == 0 {
-      if state.pointee.fresh < pages.count {
-        state.pointee.fresh += 1
-        return state.pointee.fresh - 1
+    let pages = unsafe self.pages
+    if unsafe state.pointee.free == 0 {
+      if unsafe state.pointee.fresh < pages.count {
+        unsafe state.pointee.fresh += 1
+        return unsafe state.pointee.fresh - 1
       }
-      guard state.pointee.oldest != 0 else { return nil }
-      drop(Int(state.pointee.oldest) - 1)
+      guard unsafe state.pointee.oldest != 0 else { return nil }
+      unsafe drop(Int(state.pointee.oldest) - 1)
     }
-    let index = Int(state.pointee.free) - 1
-    state.pointee.free = pages[index].idleNext
-    pages[index].idleNext = 0
+    let index = unsafe Int(state.pointee.free) - 1
+    unsafe state.pointee.free = pages[index].idleNext
+    unsafe pages[index].idleNext = 0
     return index
   }
 
   private func lease(_ token: UInt64) -> Int? {
-    let leases = state.pointee.leases
+    let leases = unsafe state.pointee.leases
     guard token != 0, leases.count > 0 else { return nil }
     let index = Int((token - 1) % UInt64(leases.count))
-    return leases[index].token == token ? index : nil
+    return unsafe leases[index].token == token ? index : nil
   }
 
   public mutating func pinFilePage(
@@ -289,65 +291,65 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     pageSize: UInt64, write: Bool
   ) -> FilePageLease {
     let none = FilePageLease(token: 0, physical: 0)
-    let pages = self.pages
-    let leases = state.pointee.leases
+    let pages = unsafe self.pages
+    let leases = unsafe state.pointee.leases
     guard object != 0, pageSize == 4096 || pageSize == 16384, offset % pageSize == 0,
       validBytes > 0, validBytes <= pageSize,
       offset <= UInt64.max - (validBytes - 1), leases.count > 0,
-      state.pointee.issued < UInt64.max / UInt64(leases.count) - 1,
-      state.pointee.freeLease != 0 || state.pointee.freshLease < leases.count,
-      state.pointee.store.mayFault(object: object, write: write)
+      unsafe state.pointee.issued < UInt64.max / UInt64(leases.count) - 1,
+      unsafe state.pointee.freeLease != 0 || state.pointee.freshLease < leases.count,
+      unsafe state.pointee.store.mayFault(object: object, write: write)
     else { return none }
     let index: Int
     if let existing = find(object, offset) {
-      guard pages[existing].size == pageSize, pages[existing].valid == validBytes,
-        !pages[existing].writer, !write || pages[existing].references == 0
+      guard unsafe pages[existing].size == pageSize, unsafe pages[existing].valid == validBytes,
+        unsafe !pages[existing].writer, unsafe !write || pages[existing].references == 0
       else { return none }
       index = existing
     } else {
       guard let available = claim() else { return none }
       index = available
-      guard let frame = state.pointee.store.acquireFrame(bytes: pageSize) else {
+      guard let frame = unsafe state.pointee.store.acquireFrame(bytes: pageSize) else {
         vacate(index)
         return none
       }
       guard frame % pageSize == 0, frame <= .max - (pageSize - 1),
-        state.pointee.store.load(object: object, offset: offset, valid: validBytes, into: frame)
+        unsafe state.pointee.store.load(object: object, offset: offset, valid: validBytes, into: frame)
       else {
         // Allocator owns frame validity; releaseFrame must scrub even after failed I/O.
-        state.pointee.store.releaseFrame(frame, bytes: pageSize)
+        unsafe state.pointee.store.releaseFrame(frame, bytes: pageSize)
         vacate(index)
         return none
       }
-      state.pointee.store.clear(frame: frame, from: validBytes, to: pageSize)
-      pages[index].object = object
-      pages[index].offset = offset
-      pages[index].frame = frame
-      pages[index].size = pageSize
-      pages[index].valid = validBytes
+      unsafe state.pointee.store.clear(frame: frame, from: validBytes, to: pageSize)
+      unsafe pages[index].object = object
+      unsafe pages[index].offset = offset
+      unsafe pages[index].frame = frame
+      unsafe pages[index].size = pageSize
+      unsafe pages[index].valid = validBytes
       link(index)
     }
     let slot: Int
-    if state.pointee.freeLease != 0 {
-      slot = Int(state.pointee.freeLease) - 1
-      state.pointee.freeLease = leases[slot].next
+    if unsafe state.pointee.freeLease != 0 {
+      slot = unsafe Int(state.pointee.freeLease) - 1
+      unsafe state.pointee.freeLease = leases[slot].next
     } else {
-      slot = state.pointee.freshLease
-      state.pointee.freshLease += 1
+      slot = unsafe state.pointee.freshLease
+      unsafe state.pointee.freshLease += 1
     }
     // The slot is the token's remainder, so a release finds its lease
     // without a search and a token is never issued twice.
-    state.pointee.issued += 1
-    let token = state.pointee.issued * UInt64(leases.count) + UInt64(slot) + 1
-    leases[slot].token = token
-    leases[slot].page = index
-    leases[slot].writable = write
-    leases[slot].next = 0
-    state.pointee.outstanding += 1
-    pages[index].references += 1
-    pages[index].writer = write
+    unsafe state.pointee.issued += 1
+    let token = unsafe state.pointee.issued * UInt64(leases.count) + UInt64(slot) + 1
+    unsafe leases[slot].token = token
+    unsafe leases[slot].page = index
+    unsafe leases[slot].writable = write
+    unsafe leases[slot].next = 0
+    unsafe state.pointee.outstanding += 1
+    unsafe pages[index].references += 1
+    unsafe pages[index].writer = write
     settle(index)
-    return FilePageLease(token: token, physical: pages[index].frame)
+    return unsafe FilePageLease(token: token, physical: pages[index].frame)
   }
 
   /// Atomically upgrade the sole read lease on a cached page to its exclusive
@@ -357,50 +359,50 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   /// exclusion and fails the upgrade.
   public mutating func upgradeFilePage(_ token: UInt64) -> FilePageLease {
     let none = FilePageLease(token: 0, physical: 0)
-    let pages = self.pages
-    let leases = state.pointee.leases
+    let pages = unsafe self.pages
+    let leases = unsafe state.pointee.leases
     guard let lease = lease(token) else { return none }
-    let index = leases[lease].page
-    guard !leases[lease].writable, pages[index].references == 1, !pages[index].writer,
-      state.pointee.store.mayFault(object: pages[index].object, write: true)
+    let index = unsafe leases[lease].page
+    guard unsafe !leases[lease].writable, unsafe pages[index].references == 1, unsafe !pages[index].writer,
+      unsafe state.pointee.store.mayFault(object: pages[index].object, write: true)
     else { return none }
-    leases[lease].writable = true
-    pages[index].writer = true
+    unsafe leases[lease].writable = true
+    unsafe pages[index].writer = true
     settle(index)
-    return FilePageLease(token: token, physical: pages[index].frame)
+    return unsafe FilePageLease(token: token, physical: pages[index].frame)
   }
 
   public mutating func unpinFilePage(_ token: UInt64, dirty: Bool) {
-    let pages = self.pages
-    let leases = state.pointee.leases
+    let pages = unsafe self.pages
+    let leases = unsafe state.pointee.leases
     guard let i = lease(token) else { return }
-    let index = leases[i].page
-    if leases[i].writable {
-      pages[index].writer = false
-      pages[index].dirty = pages[index].dirty || dirty
+    let index = unsafe leases[i].page
+    if unsafe leases[i].writable {
+      unsafe pages[index].writer = false
+      unsafe pages[index].dirty = pages[index].dirty || dirty
       // A writable PTE covers the entire last page, including bytes past EOF.
-      state.pointee.store.clear(
+      unsafe state.pointee.store.clear(
         frame: pages[index].frame, from: pages[index].valid, to: pages[index].size)
     }
-    pages[index].references -= 1
-    leases[i] = FileLeaseRecord()
-    leases[i].next = state.pointee.freeLease
-    state.pointee.freeLease = UInt32(i + 1)
-    state.pointee.outstanding -= 1
+    unsafe pages[index].references -= 1
+    unsafe leases[i] = FileLeaseRecord()
+    unsafe leases[i].next = state.pointee.freeLease
+    unsafe state.pointee.freeLease = UInt32(i + 1)
+    unsafe state.pointee.outstanding -= 1
     settle(index)
   }
 
   /// Write the object's dirty pages back. False when one has a writer or
   /// could not be stored; that page and the ones not reached stay dirty.
   public mutating func flush(object: UInt64) -> Bool {
-    let pages = self.pages
+    let pages = unsafe self.pages
     while let index = leader(of: object) {
-      let page = pages[index]
+      let page = unsafe pages[index]
       guard !page.writer,
-        state.pointee.store.store(
+        unsafe state.pointee.store.store(
           object: object, offset: page.offset, valid: page.valid, from: page.frame)
       else { return false }
-      pages[index].dirty = false
+      unsafe pages[index].dirty = false
       settle(index)
     }
     return true
@@ -410,14 +412,14 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   /// file version nothing can write back any more), so they do not hold
   /// cache slots for ever. A page somebody still holds stays; false then.
   public mutating func abandon(object: UInt64) -> Bool {
-    let pages = self.pages
+    let pages = unsafe self.pages
     guard var index = leader(of: object) else { return true }
     // One turn of the ring: a page is dropped or, held, stays where it is;
     // the walk ends at the first page that stayed.
     var stop = -1
     while true {
-      let next = Int(pages[index].ringNext) - 1
-      if pages[index].references == 0 { drop(index) } else if stop < 0 { stop = index }
+      let next = unsafe Int(pages[index].ringNext) - 1
+      if unsafe pages[index].references == 0 { drop(index) } else if stop < 0 { stop = index }
       if next == index || next == stop { break }
       index = next
     }
@@ -427,16 +429,17 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
   /// VM must unmap and synchronize CPU TLBs before dropping its final lease.
   /// A failed writeback or an outstanding lease keeps the slab alive.
   public mutating func shutdown() -> Bool {
-    let pages = self.pages
-    guard state.pointee.outstanding == 0 else { return false }
-    for index in 0..<state.pointee.fresh where pages[index].object != 0 {
-      if pages[index].dirty {
-        let page = pages[index]
+    let pages = unsafe self.pages
+    guard unsafe state.pointee.outstanding == 0 else { return false }
+    let freshPages = unsafe state.pointee.fresh
+    for index in 0..<freshPages where unsafe pages[index].object != 0 {
+      if unsafe pages[index].dirty {
+        let page = unsafe pages[index]
         guard
-          state.pointee.store.store(
+          unsafe state.pointee.store.store(
             object: page.object, offset: page.offset, valid: page.valid, from: page.frame)
         else { return false }
-        pages[index].dirty = false
+        unsafe pages[index].dirty = false
       }
       drop(index)
     }

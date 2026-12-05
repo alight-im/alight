@@ -73,12 +73,12 @@ extension ServerVolume {
     guard let rights = rules.effectiveRights(requested, base: base.rights) else {
       return .failure(.accessDenied)
     }
-    guard let facts = rules.pathFactsBytes(path) else { return .failure(.invalidPath) }
+    guard let facts = unsafe rules.pathFactsBytes(path) else { return .failure(.invalidPath) }
     let traverse = base.rights & TrfsRights.traverse != 0
     if facts.components > 1, !traverse { return .failure(.accessDenied) }
     // Without Traverse a name is taken as it is: what a link at the end
     // would lead to is not this handle's to reach.
-    switch walked(lookup(from: base.object, relative: path, followLinks: followLinks && traverse)) {
+    switch unsafe walked(lookup(from: base.object, relative: path, followLinks: followLinks && traverse)) {
     case .failure(let error): return .failure(error)
     case .success(let found):
       if followLinks, !traverse, found.type == .symlink { return .failure(.accessDenied) }
@@ -117,7 +117,7 @@ extension ServerVolume {
       case .success(let entry?):
         guard index < .max else { return .failure(.damaged) }
         let found = ServerEntry(node: entry.id, size: entry.size, kind: kind(entry.type))
-        let more = entry.withNameBytes { visit(found, UnsafeRawBufferPointer($0), index + 1) }
+        let more = unsafe entry.withNameBytes { unsafe visit(found, UnsafeRawBufferPointer($0), index + 1) }
         guard more else { return .success(false) }
         index += 1
       }
@@ -128,7 +128,7 @@ extension ServerVolume {
   private mutating func child(_ directory: UInt64, _ name: UnsafeRawBufferPointer)
     -> Result<MountedNode?, TrfsNamespaceError>
   {
-    switch lookup(from: directory, relative: name, followLinks: false) {
+    switch unsafe lookup(from: directory, relative: name, followLinks: false) {
     case .found(let node): return .success(node)
     case .notFound: return .success(nil)
     case let other:
@@ -144,11 +144,11 @@ extension ServerVolume {
     rights requested: UInt64, exclusive: Bool = false, openExisting: Bool = false
   ) -> Result<(node: TrfsNodeCapability, existed: Bool), TrfsNamespaceError> {
     if let error = rules.valid(node: directory) { return .failure(error) }
-    guard kind == .file || kind == .directory, rules.componentBytes(name),
+    guard kind == .file || kind == .directory, unsafe rules.componentBytes(name),
       let rights = rules.effectiveRights(requested, base: directory.rights)
     else { return .failure(.invalidArgument) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
-    switch child(directory.object, name) {
+    switch unsafe child(directory.object, name) {
     case .failure(let error): return .failure(error)
     case .success(let found?):
       guard found.type == .file, openExisting, !exclusive else { return .failure(.alreadyExists) }
@@ -157,7 +157,7 @@ extension ServerVolume {
         (TrfsNodeCapability(volume: volume, mount: epoch, object: found.node, rights: rights), true))
     case .success(nil): break
     }
-    switch create(in: directory.object, name: name, directory: kind == .directory) {
+    switch unsafe create(in: directory.object, name: name, directory: kind == .directory) {
     case .failure(let failure): return .failure(error(failure))
     case .success(let made):
       return .success(
@@ -184,8 +184,8 @@ extension ServerVolume {
           guard depth + 1 < 64 else { return .damaged }
           if let failure = removeTree(found.id, depth: depth + 1) { return failure }
         }
-        let failure = found.withNameBytes {
-          remove(from: directory, name: UnsafeRawBufferPointer($0))
+        let failure = unsafe found.withNameBytes {
+          unsafe remove(from: directory, name: UnsafeRawBufferPointer($0))
         }
         if let failure { return error(failure) }
       }
@@ -200,10 +200,10 @@ extension ServerVolume {
     directory: TrfsNodeCapability, name: UnsafeRawBufferPointer, recursive: Bool = false
   ) -> Result<UInt64, TrfsNamespaceError> {
     if let error = rules.valid(node: directory) { return .failure(error) }
-    guard rules.componentBytes(name) else { return .failure(.invalidPath) }
+    guard unsafe rules.componentBytes(name) else { return .failure(.invalidPath) }
     guard directory.rights & TrfsRights.delete != 0 else { return .failure(.accessDenied) }
     let gone: MountedNode
-    switch child(directory.object, name) {
+    switch unsafe child(directory.object, name) {
     case .failure(let error): return .failure(error)
     case .success(nil): return .failure(.notFound)
     case .success(let found?): gone = found
@@ -215,7 +215,7 @@ extension ServerVolume {
     if gone.type == .directory, recursive, let failure = removeTree(gone.node, depth: 1) {
       return .failure(failure)
     }
-    if let failure = remove(from: directory.object, name: name) {
+    if let failure = unsafe remove(from: directory.object, name: name) {
       return .failure(error(failure))
     }
     return .success(gone.node)
@@ -232,14 +232,14 @@ extension ServerVolume {
   ) -> Result<UInt64, TrfsNamespaceError> {
     if let error = rules.valid(node: fromDirectory) { return .failure(error) }
     if let error = rules.valid(node: toDirectory) { return .failure(error) }
-    guard rules.componentBytes(fromName), rules.componentBytes(toName) else {
+    guard unsafe rules.componentBytes(fromName), unsafe rules.componentBytes(toName) else {
       return .failure(.invalidPath)
     }
     guard fromDirectory.rights & TrfsRights.delete != 0,
       toDirectory.rights & TrfsRights.create != 0
     else { return .failure(.accessDenied) }
     let source: MountedNode
-    switch child(fromDirectory.object, fromName) {
+    switch unsafe child(fromDirectory.object, fromName) {
     case .failure(let error): return .failure(error)
     case .success(nil): return .failure(.notFound)
     case .success(let found?): source = found
@@ -247,10 +247,10 @@ extension ServerVolume {
     guard source.node != root else { return .failure(.protectedNode) }
     var same = fromDirectory.object == toDirectory.object && fromName.count == toName.count
     if same {
-      for index in 0..<fromName.count where fromName[index] != toName[index] { same = false }
+      for index in 0..<fromName.count where unsafe fromName[index] != toName[index] { same = false }
     }
     if same { return mode == .noReplace ? .failure(.alreadyExists) : .success(source.node) }
-    switch child(toDirectory.object, toName) {
+    switch unsafe child(toDirectory.object, toName) {
     case .failure(let error): return .failure(error)
     case .success(nil):
       if mode == .exchange { return .failure(.notFound) }
@@ -264,7 +264,7 @@ extension ServerVolume {
         return .failure(.unsupported)
       }
     }
-    if let failure = rename(
+    if let failure = unsafe rename(
       from: fromDirectory.object, name: fromName, to: toDirectory.object, newName: toName,
       mode: mode)
     {
@@ -318,7 +318,7 @@ extension ServerVolume {
     if let error = rules.valid(file: file) { return .failure(error) }
     guard file.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
     guard offset != .max else { return .failure(.invalidArgument) }
-    switch read(file.object, at: offset, into: bytes) {
+    switch unsafe read(file.object, at: offset, into: bytes) {
     case .failure(let failure): return .failure(error(failure))
     case .success(let count): return .success(count)
     }
@@ -334,7 +334,7 @@ extension ServerVolume {
     if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
     // An append is one request so that it lands in one piece.
     guard offset != .max || bytes.count <= transferBytes else { return .failure(.outOfRange) }
-    switch write(file.object, at: offset, from: bytes) {
+    switch unsafe write(file.object, at: offset, from: bytes) {
     case .failure(let failure): return .failure(error(failure))
     case .success(let count):
       if file.mode & TrfsOpenMode.sync != 0, let failure = sync(file.object) {
@@ -438,7 +438,7 @@ extension ServerVolume {
       }
     }
     guard
-      let watch = TrfsWatch(
+      let watch = unsafe TrfsWatch(
         volume: volume, mount: epoch, object: node.object, mask: mask, storage: storage)
     else { return .failure(.invalidArgument) }
     _ = armServerWatch()

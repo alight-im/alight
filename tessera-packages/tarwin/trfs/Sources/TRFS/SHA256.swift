@@ -24,7 +24,7 @@ public struct TrfsSHA256 {
     var index = 0
     if fill != 0 {
       let n = min(64 - fill, bytes.count)
-      for i in 0..<n { block[fill + i] = bytes[i] }
+      for i in 0..<n { block[fill + i] = unsafe bytes[i] }
       fill += n
       index += n
       total &+= UInt64(n)
@@ -35,7 +35,7 @@ public struct TrfsSHA256 {
     }
     while bytes.count - index >= 64 {
       withUnsafeMutableBytes(of: &block) { output in
-        output.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[index..<(index + 64)]))
+        unsafe output.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[index..<(index + 64)]))
       }
       compress()
       total &+= 64
@@ -43,7 +43,7 @@ public struct TrfsSHA256 {
     }
     if index < bytes.count {
       let n = bytes.count - index
-      for i in 0..<n { block[i] = bytes[index + i] }
+      for i in 0..<n { block[i] = unsafe bytes[index + i] }
       fill = n
       total &+= UInt64(n)
     }
@@ -85,11 +85,11 @@ public struct TrfsSHA256 {
   /// is identical on encrypted, inline-encrypted and unencrypted media.
   public static func hash(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest {
     var state = TrfsSHA256()
-    _ = state.add(bytes)
+    _ = unsafe state.add(bytes)
     var digest = state.finishTerminal()
     return withUnsafeBytes(of: &digest) { output in
       // The fixed-width InlineArray is exactly the 32-byte digest by construction.
-      TrfsDigest(output)!
+      unsafe TrfsDigest(output)!
     }
   }
 

@@ -18,7 +18,7 @@ public enum TrfsFileData {
   private static func disjoint(
     _ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer
   ) -> Bool {
-    guard let ab = a.baseAddress, let bb = b.baseAddress else { return a.isEmpty || b.isEmpty }
+    guard let ab = a.baseAddress, let bb = b.baseAddress else { return unsafe a.isEmpty || b.isEmpty }
     let x = UInt64(UInt(bitPattern: ab)), y = UInt64(UInt(bitPattern: bb))
     if x <= y { return y - x >= UInt64(a.count) }
     return x - y >= UInt64(b.count)
@@ -31,11 +31,11 @@ public enum TrfsFileData {
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64,
     bytes: UnsafeRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer
   ) -> Int? {
-    guard mergePage.count == 4096, mergePage.baseAddress != nil,
-      disjoint(bytes, .init(mergePage)), let root = volume.snapshot,
+    guard mergePage.count == 4096, unsafe mergePage.baseAddress != nil,
+      unsafe disjoint(bytes, .init(mergePage)), let root = volume.snapshot,
       let size = volume.length(file, in: root)
     else { return nil }
-    if bytes.isEmpty { return 0 }
+    if unsafe bytes.isEmpty { return 0 }
     // Publication-failure classification belongs to this attempted mutation,
     // even if a read-modify-write merge fails before its first copy-on-write page.
     volume.beginMutation()
@@ -45,10 +45,10 @@ public enum TrfsFileData {
     let start = offset == .max ? size : offset
     guard UInt64(bytes.count) <= UInt64.max - start else { return nil }
     guard
-      volume.writeRange(
+      unsafe volume.writeRange(
         file, start: start, count: bytes.count, mergePage: mergePage,
         fill: { offset, page in
-          page.copyMemory(
+          unsafe page.copyMemory(
             from: UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + page.count)]))
         })
     else { return nil }
@@ -63,12 +63,13 @@ public enum TrfsFileData {
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64,
     buffers: UnsafeBufferPointer<UnsafeRawBufferPointer>, mergePage: UnsafeMutableRawBufferPointer
   ) -> Int? {
-    guard mergePage.count == 4096, mergePage.baseAddress != nil, let root = volume.snapshot,
+    guard mergePage.count == 4096, unsafe mergePage.baseAddress != nil, let root = volume.snapshot,
       let size = volume.length(file, in: root)
     else { return nil }
     var total = 0
-    for bytes in buffers {
-      guard disjoint(bytes, .init(mergePage)), bytes.count <= Int.max - total else { return nil }
+    var inputIterator = unsafe buffers.makeIterator()
+    while let bytes = unsafe inputIterator.next() {
+      guard unsafe disjoint(bytes, .init(mergePage)), bytes.count <= Int.max - total else { return nil }
       total += bytes.count
     }
     if total == 0 { return 0 }
@@ -79,17 +80,17 @@ public enum TrfsFileData {
     var buffer = 0
     var consumed = 0
     guard
-      volume.writeRange(
+      unsafe volume.writeRange(
         file, start: start, count: total, mergePage: mergePage,
         fill: { _, page in
           var filled = 0
           while filled < page.count {
-            while consumed == buffers[buffer].count {
+            while unsafe consumed == buffers[buffer].count {
               buffer += 1
               consumed = 0
             }
-            let n = min(page.count - filled, buffers[buffer].count - consumed)
-            UnsafeMutableRawBufferPointer(rebasing: page[filled..<(filled + n)]).copyMemory(
+            let n = unsafe min(page.count - filled, buffers[buffer].count - consumed)
+            unsafe UnsafeMutableRawBufferPointer(rebasing: page[filled..<(filled + n)]).copyMemory(
               from: UnsafeRawBufferPointer(rebasing: buffers[buffer][consumed..<(consumed + n)]))
             filled += n
             consumed += n
@@ -109,7 +110,7 @@ public enum TrfsFileData {
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64, length: UInt64,
     options: UInt32, mergePage: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard mergePage.count == 4096, mergePage.baseAddress != nil,
+    guard mergePage.count == 4096, unsafe mergePage.baseAddress != nil,
       options & ~TrfsAllocateOptions.mask == 0,
       options & TrfsAllocateOptions.punchHole == 0
         || options & TrfsAllocateOptions.zeroRange == 0,
@@ -130,7 +131,7 @@ public enum TrfsFileData {
     // of the zeroed range.
     guard offset < size else { return true }
     let zeroEnd = min(end, size)
-    return volume.zeroRange(
+    return unsafe volume.zeroRange(
       file, start: offset, count: zeroEnd - offset, mergePage: mergePage)
   }
 
@@ -142,10 +143,10 @@ public enum TrfsFileData {
     into bytes: UnsafeMutableRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer,
     in root: TrfsSnapshot
   ) -> Int? {
-    guard mergePage.count == 4096, mergePage.baseAddress != nil,
-      disjoint(.init(bytes), .init(mergePage)), let size = volume.length(file, in: root)
+    guard mergePage.count == 4096, unsafe mergePage.baseAddress != nil,
+      unsafe disjoint(.init(bytes), .init(mergePage)), let size = volume.length(file, in: root)
     else { return nil }
-    if bytes.isEmpty || offset >= size { return 0 }
+    if unsafe bytes.isEmpty || offset >= size { return 0 }
     let available = min(UInt64(bytes.count), size - offset)
     var done = 0
     while UInt64(done) < available {
@@ -153,10 +154,10 @@ public enum TrfsFileData {
       let index = position / 4096
       let interior = Int(position % 4096)
       let count = min(4096 - interior, Int(available) - done)
-      guard volume.readPage(file, index: index, in: root, into: mergePage) != nil else {
+      guard unsafe volume.readPage(file, index: index, in: root, into: mergePage) != nil else {
         return nil
       }
-      UnsafeMutableRawBufferPointer(rebasing: bytes[done..<(done + count)])
+      unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[done..<(done + count)])
         .copyMemory(
           from: UnsafeRawBufferPointer(rebasing: mergePage[interior..<(interior + count)]))
       done += count
@@ -173,10 +174,11 @@ public enum TrfsFileData {
     mergePage: UnsafeMutableRawBufferPointer, in root: TrfsSnapshot
   ) -> Int? {
     var total = 0
-    for bytes in buffers {
+    var outputIterator = unsafe buffers.makeIterator()
+    while let bytes = unsafe outputIterator.next() {
       guard UInt64(total) <= UInt64.max - offset else { return nil }
       let position = offset + UInt64(total)
-      guard let n = read(
+      guard let n = unsafe read(
         volume: volume, file: file, offset: position, into: bytes, mergePage: mergePage,
         in: root), n <= Int.max - total
       else { return nil }

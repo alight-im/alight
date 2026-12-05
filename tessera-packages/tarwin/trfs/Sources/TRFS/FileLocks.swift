@@ -63,18 +63,19 @@ public struct TrfsLockWaiter {
   }
 }
 
+@safe
 public struct TrfsFileLockTable {
   private let segments: UnsafeMutableBufferPointer<TrfsLockSegment>
   private let waiters: UnsafeMutableBufferPointer<TrfsLockWaiter>
   private var segmentCount = 0, nextTicket: UInt64 = 1
 
-  public init?(
+  @unsafe public init?(
     segments: UnsafeMutableBufferPointer<TrfsLockSegment>,
     waiters: UnsafeMutableBufferPointer<TrfsLockWaiter>
   ) {
     guard !segments.isEmpty, !waiters.isEmpty else { return nil }
-    self.segments = segments
-    self.waiters = waiters
+    unsafe self.segments = segments
+    unsafe self.waiters = waiters
   }
 
   private func range(_ offset: UInt64, _ length: UInt64) -> (UInt64, UInt64)? {
@@ -93,31 +94,31 @@ public struct TrfsFileLockTable {
     a.start < end && start < a.end
   }
   private mutating func removeSegment(_ at: Int) {
-    for i in (at + 1)..<segmentCount { segments[i - 1] = segments[i] }
+    for i in (at + 1)..<segmentCount { unsafe segments[i - 1] = segments[i] }
     segmentCount -= 1
-    segments[segmentCount] = TrfsLockSegment()
+    unsafe segments[segmentCount] = TrfsLockSegment()
   }
   private mutating func insertSegment(_ segment: TrfsLockSegment) -> Bool {
-    guard segmentCount < segments.count else { return false }
-    segments[segmentCount] = segment
+    guard unsafe segmentCount < segments.count else { return false }
+    unsafe segments[segmentCount] = segment
     segmentCount += 1
     return true
   }
 
   private func ownerSegmentCount(_ file: UInt64) -> Int {
     var result = 0
-    for index in 0..<segmentCount where segments[index].file == file { result += 1 }
+    for index in 0..<segmentCount where unsafe segments[index].file == file { result += 1 }
     return result
   }
 
   private func freeWaiterIndex() -> Int? {
-    for index in waiters.indices where waiters[index].ticket == 0 { return index }
+    for index in unsafe waiters.indices where unsafe waiters[index].ticket == 0 { return index }
     return nil
   }
 
   private func waiterIndex(ticket: UInt64, waitingOnly: Bool) -> Int? {
-    for index in waiters.indices
-      where waiters[index].ticket == ticket && (!waitingOnly || !waiters[index].acquired)
+    for index in unsafe waiters.indices
+      where unsafe waiters[index].ticket == ticket && (!waitingOnly || !waiters[index].acquired)
     {
       return index
     }
@@ -138,7 +139,7 @@ public struct TrfsFileLockTable {
     guard mode != 0 else { return (start, end) }
     var mergedStart = start, mergedEnd = end
     for i in 0..<segmentCount {
-      let s = segments[i]
+      let s = unsafe segments[i]
       guard s.file == file, s.mode == mode else { continue }
       let overlapping = s.start < end && start < s.end
       let touching = s.end == start || s.start == end
@@ -162,7 +163,7 @@ public struct TrfsFileLockTable {
       ? mergedRange(file: file, start: start, end: end, mode: mode) : (start, end)
     var result = inserting ? 1 : 0
     for i in 0..<segmentCount {
-      let s = segments[i]
+      let s = unsafe segments[i]
       guard s.file == file else { continue }
       if s.start >= overlayStart, s.end <= overlayEnd { continue }
       if overlaps(s, overlayStart, overlayEnd) {
@@ -187,7 +188,7 @@ public struct TrfsFileLockTable {
 
     var i = 0
     while i < segmentCount {
-      let s = segments[i]
+      let s = unsafe segments[i]
       if s.file == file, s.start >= overlayStart, s.end <= overlayEnd {
         removeSegment(i)
       } else {
@@ -197,7 +198,7 @@ public struct TrfsFileLockTable {
 
     i = 0
     while i < segmentCount {
-      let s = segments[i]
+      let s = unsafe segments[i]
       if s.file != file || !overlaps(s, overlayStart, overlayEnd) {
         i += 1
         continue
@@ -207,7 +208,7 @@ public struct TrfsFileLockTable {
       let right = s.end > overlayEnd
         ? TrfsLockSegment(file: file, start: overlayEnd, end: s.end, mode: s.mode) : nil
       if let left {
-        segments[i] = left
+        unsafe segments[i] = left
         if let right {
           // A different-mode partial segment is split in place. Exact capacity
           // projection accounts for both surviving pieces; failure here would
@@ -216,7 +217,7 @@ public struct TrfsFileLockTable {
         }
         i += 1
       } else if let right {
-        segments[i] = right
+        unsafe segments[i] = right
         i += 1
       } else {
         removeSegment(i)
@@ -233,7 +234,7 @@ public struct TrfsFileLockTable {
 
   private func conflicts(file: UInt64, start: UInt64, end: UInt64, mode: UInt8) -> Bool {
     for i in 0..<segmentCount {
-      let s = segments[i]
+      let s = unsafe segments[i]
       guard s.file != file, overlaps(s, start, end) else { continue }
       if s.mode == TrfsFileLockMode.exclusive.stored || mode == TrfsFileLockMode.exclusive.stored {
         return true
@@ -254,14 +255,14 @@ public struct TrfsFileLockTable {
       else { return .full }
       let ticket = nextTicket
       nextTicket += 1
-      waiters[free] = TrfsLockWaiter(
+      unsafe waiters[free] = TrfsLockWaiter(
         ticket: ticket, file: file, start: start, end: end, mode: mode.stored)
       return .waiting(ticket)
     }
     let projected = projectedSegments(
       file: file, start: start, end: end, inserting: true, mode: mode.stored)
     let otherOwners = segmentCount - ownerSegmentCount(file)
-    guard otherOwners + projected <= segments.count else { return .full }
+    guard unsafe otherOwners + projected <= segments.count else { return .full }
     overlay(file: file, start: start, end: end, mode: mode.stored)
     return .acquired
   }
@@ -273,7 +274,7 @@ public struct TrfsFileLockTable {
     guard file != 0, let (start, end) = range(offset, length) else { return .invalid }
     let projected = projectedSegments(file: file, start: start, end: end, inserting: false, mode: 0)
     let otherOwners = segmentCount - ownerSegmentCount(file)
-    guard otherOwners + projected <= segments.count else { return .full }
+    guard unsafe otherOwners + projected <= segments.count else { return .full }
     overlay(file: file, start: start, end: end, mode: 0)
     promoteWaiters()
     return .ok
@@ -285,10 +286,10 @@ public struct TrfsFileLockTable {
   public mutating func close(file: UInt64) {
     var i = 0
     while i < segmentCount {
-      if segments[i].file == file { removeSegment(i) } else { i += 1 }
+      if unsafe segments[i].file == file { removeSegment(i) } else { i += 1 }
     }
-    for w in waiters.indices where waiters[w].file == file {
-      waiters[w] = TrfsLockWaiter()
+    for w in unsafe waiters.indices where unsafe waiters[w].file == file {
+      unsafe waiters[w] = TrfsLockWaiter()
     }
     promoteWaiters()
   }
@@ -300,11 +301,11 @@ public struct TrfsFileLockTable {
     var lastTicket: UInt64 = 0
     while true {
       var candidate: Int? = nil
-      for i in waiters.indices where waiters[i].ticket > lastTicket && !waiters[i].acquired {
-        if candidate == nil || waiters[i].ticket < waiters[candidate!].ticket { candidate = i }
+      for i in unsafe waiters.indices where unsafe waiters[i].ticket > lastTicket && !waiters[i].acquired {
+        if unsafe candidate == nil || waiters[i].ticket < waiters[candidate!].ticket { candidate = i }
       }
       guard let w = candidate else { return }
-      let waiter = waiters[w]
+      let waiter = unsafe waiters[w]
       lastTicket = waiter.ticket
       guard !conflicts(file: waiter.file, start: waiter.start, end: waiter.end, mode: waiter.mode)
       else { continue }
@@ -312,9 +313,9 @@ public struct TrfsFileLockTable {
         file: waiter.file, start: waiter.start, end: waiter.end, inserting: true,
         mode: waiter.mode)
       let ownerCount = ownerSegmentCount(waiter.file)
-      guard segmentCount - ownerCount + projected <= segments.count else { continue }
+      guard unsafe segmentCount - ownerCount + projected <= segments.count else { continue }
       overlay(file: waiter.file, start: waiter.start, end: waiter.end, mode: waiter.mode)
-      waiters[w].acquired = true
+      unsafe waiters[w].acquired = true
     }
   }
 
@@ -325,7 +326,7 @@ public struct TrfsFileLockTable {
   public mutating func cancel(_ ticket: UInt64) -> Bool {
     guard ticket != 0, let i = waiterIndex(ticket: ticket, waitingOnly: true)
     else { return false }
-    waiters[i] = TrfsLockWaiter()
+    unsafe waiters[i] = TrfsLockWaiter()
     return true
   }
 
@@ -335,8 +336,8 @@ public struct TrfsFileLockTable {
   public mutating func poll(_ ticket: UInt64) -> TrfsLockPoll {
     guard ticket != 0, let i = waiterIndex(ticket: ticket, waitingOnly: false)
     else { return .invalid }
-    if !waiters[i].acquired { return .waiting }
-    waiters[i] = TrfsLockWaiter()
+    if unsafe !waiters[i].acquired { return .waiting }
+    unsafe waiters[i] = TrfsLockWaiter()
     return .acquired
   }
 
@@ -344,7 +345,10 @@ public struct TrfsFileLockTable {
   /// another file.
   public var isEmpty: Bool {
     guard segmentCount == 0 else { return false }
-    for waiter in waiters where waiter.ticket != 0 { return false }
+    var waiterIterator = unsafe waiters.makeIterator()
+    while let waiter = unsafe waiterIterator.next() {
+      if waiter.ticket != 0 { return false }
+    }
     return true
   }
 
