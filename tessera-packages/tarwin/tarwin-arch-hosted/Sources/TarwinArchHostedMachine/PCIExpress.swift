@@ -1111,10 +1111,11 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         return
       }
       guard register + width <= target.config.count else { return }
+      let writesSlotControl =
+        register < PCIOffset.slotControl + 2 && PCIOffset.slotControl < register + width
       let before = (
         command: target.config[PCIOffset.command], power: target.powerState,
-        inReset: target.secondaryInReset, powered: target.slotPowered,
-        slotControl: target.word(PCIOffset.slotControl)
+        inReset: target.secondaryInReset, powered: target.slotPowered
       )
       var changed = false
       var startReset = false
@@ -1136,15 +1137,17 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         target.readyAt = now &+ timing.resetRecoveryTicks
         return
       }
-      guard changed else { return }
+      // A store to slot control is a hot-plug command even when it leaves
+      // the register's value unchanged; every other unchanged store is inert.
+      guard changed || writesSlotControl else { return }
       settle(target, register: register, width: width, before: before, now: now)
     }
   }
 
-  /// What a store that changed something sets in motion.
+  /// What a store sets in motion.
   private func settle(
     _ target: HostedPCIFunction, register: Int, width: Int,
-    before: (command: UInt8, power: UInt8, inReset: Bool, powered: Bool, slotControl: UInt16),
+    before: (command: UInt8, power: UInt8, inReset: Bool, powered: Bool),
     now: UInt64
   ) {
     func touches(_ offset: Int, _ count: Int) -> Bool {
@@ -1176,7 +1179,6 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
       }
       if target.kind.hasSlot {
         if touches(PCIOffset.slotControl, 2), target.hotPlug,
-          target.word(PCIOffset.slotControl) != before.slotControl,
           !target.slotFeatures.noCommandCompleted
         {
           target.slotCommandCompletionAt = now &+ timing.slotCommandTicks

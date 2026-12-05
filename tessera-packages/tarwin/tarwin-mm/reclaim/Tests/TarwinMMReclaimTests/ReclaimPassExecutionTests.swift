@@ -86,6 +86,37 @@ private func passWatermarks() -> ReclaimWatermarks? {
   #expect(report.outcome.produced == 350)
 }
 
+@Test func measuredReclaimPassStopsAfterAtomicVolatileOvershoot() {
+  guard let marks = passWatermarks() else {
+    Issue.record("watermark ordering")
+    return
+  }
+  var clock = AgingClock()
+  var compressionCalls = 0
+
+  let report = executeMeasuredReclaimPass(
+    clock: &clock, freePages: 390, watermarks: marks,
+    availability: { passAvailability(purge: 12, compress: 400) },
+    runAgingEpoch: {},
+    measureFreePages: { 400 },
+    step: { rung, pages in
+      if rung == .compressAnonymous { compressionCalls += 1 }
+      guard rung == .purgeVolatile else {
+        return RungStepResult(produced: pages)
+      }
+      // The assignment is ten pages, but the volatile object that crosses it
+      // contains twelve. All of its frames are genuinely gone, so the pass is
+      // already above goal and must not spend compression work for nothing.
+      return RungStepResult(produced: 12, atomicOvershoot: 2)
+    })
+
+  #expect(report.plan.goal == 10)
+  #expect(report.outcome.purged == 12)
+  #expect(report.outcome.compressed == 0)
+  #expect(report.outcome.produced == 12)
+  #expect(compressionCalls == 0)
+}
+
 @Test func reclaimPassWithNoProductiveRungsDoesNotRemeasureUnchangedMemory() {
   guard let marks = passWatermarks() else {
     Issue.record("watermark ordering")

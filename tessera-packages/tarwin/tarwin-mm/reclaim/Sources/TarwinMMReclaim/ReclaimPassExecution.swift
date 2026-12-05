@@ -75,14 +75,14 @@ public struct ReclaimPassReport: Sendable {
 /// runs when the clock opens an epoch, because coldness must continue to
 /// decay for memory that already exists, but a machine above its target owes
 /// no reclamation and section 13.10's idle state otherwise pays nothing.
-public func executeReclaimPass(
+public func executeMeasuredReclaimPass(
   clock: inout AgingClock,
   freePages: UInt64,
   watermarks: ReclaimWatermarks,
   availability: () -> ReclaimAvailability,
   runAgingEpoch: () -> Void,
   measureFreePages: () -> UInt64,
-  step: RungStep
+  step: RungMeasuredStep
 ) -> ReclaimPassReport {
   let aged = clock.advance(freePages: freePages, watermarks: watermarks)
   if aged { runAgingEpoch() }
@@ -100,7 +100,7 @@ public func executeReclaimPass(
   var freePagesAfter = freePages
   var escalationAvailability = passAvailability
   if plan.count != 0 {
-    outcome = executePlan(plan: plan, step: step)
+    outcome = executeMeasuredPlan(plan: plan, step: step)
     freePagesAfter = measureFreePages()
     if freePagesAfter <= watermarks.critical {
       escalationAvailability = availability()
@@ -111,4 +111,27 @@ public func executeReclaimPass(
   return ReclaimPassReport(
     ranAgingEpoch: aged, signal: signal, plan: plan, outcome: outcome,
     freePagesAfter: freePagesAfter, escalation: escalation)
+}
+
+/// Execute one complete pressure-thread pass whose mechanisms answer only
+/// page counts. The measured form is the production composition for volatile
+/// purge because object-granular discard can truthfully cross a page
+/// assignment; this compatibility form keeps uncertified production clamped
+/// to that assignment.
+public func executeReclaimPass(
+  clock: inout AgingClock,
+  freePages: UInt64,
+  watermarks: ReclaimWatermarks,
+  availability: () -> ReclaimAvailability,
+  runAgingEpoch: () -> Void,
+  measureFreePages: () -> UInt64,
+  step: RungStep
+) -> ReclaimPassReport {
+  executeMeasuredReclaimPass(
+    clock: &clock, freePages: freePages, watermarks: watermarks,
+    availability: availability, runAgingEpoch: runAgingEpoch,
+    measureFreePages: measureFreePages
+  ) { rung, pages in
+    RungStepResult(produced: step(rung, pages))
+  }
 }

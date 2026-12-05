@@ -2,6 +2,7 @@ import Foundation
 import Tarboot
 import TarwinBoot
 import TarwinImage
+import TarwinImageHost
 import TarwinImageLink
 import TarwinImageStage
 
@@ -46,12 +47,13 @@ import TarwinImageStage
 // evidence the block names a zeroed stand-in page which holds no table and
 // is reserved as a bring-up compatibility artifact.
 //
-// --boot-set copies one TIRA archive into the handoff and publishes its exact
-// byte count. The archive must verify as a complete section 6.3 boot set for
-// the target under the installation's ordered --driver policy, and its kernel
-// member must be exactly the kernel image being staged. Its admitted
-// configuration supplies the TBIB slot, kernel options and debug-image bit,
-// as tarboot's measured handoff does. The archive and that exact canonical
+// --boot-set streams one TIRA archive into the sparse handoff image and
+// publishes its exact byte count. The archive must verify as a complete
+// section 6.3 boot set for the target under the installation's ordered
+// --driver policy, and its kernel member must be exactly the kernel image
+// being staged. Its admitted configuration supplies the TBIB slot, kernel
+// options and debug-image bit, as tarboot's measured handoff does. The
+// archive and that exact canonical
 // configuration are recorded in PCR 8 then PCR 9 order in the handed-off TCG
 // event log; --developer-mode adds the measured developer-mode statement and
 // its security-state bit. The staging tool does not enroll chains or
@@ -95,6 +97,26 @@ func fail(_ message: String) -> Never {
 func number(_ text: String) -> UInt64? {
   text.hasPrefix("0x") ? UInt64(text.dropFirst(2), radix: 16) : UInt64(text)
 }
+
+func put64(_ value: UInt64, at offset: Int, into bytes: inout [UInt8]) {
+  for byte in 0..<8 { bytes[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
+}
+
+func put32(_ value: UInt32, at offset: Int, into bytes: inout [UInt8]) {
+  for byte in 0..<4 { bytes[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
+}
+
+func writeBytes(_ bytes: [UInt8], at offset: UInt64, to output: FileHandle) -> Bool {
+  guard !bytes.isEmpty else { return true }
+  do {
+    try output.seek(toOffset: offset)
+    try output.write(contentsOf: Data(bytes))
+    return true
+  } catch {
+    return false
+  }
+}
+
 
 var positional: [String] = []
 var options: [String: String] = [:]
@@ -211,24 +233,25 @@ guard let file = FileManager.default.contents(atPath: positional[1]) else {
 let fileBytes = [UInt8](file)
 
 // Without an archive the historical staged boot set is one zero page. With
-// --boot-set the archive is verified against the exact kernel bytes and the
-// installation's driver policy before anything is laid out: the handoff
-// never pairs one kernel with another boot set's measurement or copies
-// configuration a malformed native-image set could not authenticate.
-var bootSetArchive = [UInt8](repeating: 0, count: Int(page))
+// --boot-set the archive is verified through a bounded file window against
+// the exact kernel bytes and the installation's driver policy before anything
+// is laid out: the handoff never pairs one kernel with another boot set's
+// measurement or copies configuration a malformed native-image set could not
+// authenticate. Admission retains member extents and proofs, never an
+// archive-sized array.
 var bootSetExactBytes = page
 var verifiedBootSet: VerifiedStagedBootSet?
 if let path = options["boot-set"] {
-  guard let contents = FileManager.default.contents(atPath: path), !contents.isEmpty else {
+  guard let source = ArchiveFileByteSource.open(path), source.byteCount() != 0 else {
     fail("cannot read \(path)")
   }
   do {
     let admitted = try VerifiedStagedBootSet(
-      archive: [UInt8](contents), kernelImage: fileBytes, architecture: architecture,
+      archive: source, kernelImage: fileBytes, architecture: architecture,
       driverNames: driverNames)
+    guard !source.failed else { fail("cannot read \(path)") }
     verifiedBootSet = admitted
-    bootSetArchive = admitted.staged.archive
-    bootSetExactBytes = UInt64(admitted.staged.archive.count)
+    bootSetExactBytes = admitted.staged.archiveBytes
   } catch {
     fail("\(path) cannot be staged with this kernel: \(error)")
   }
@@ -243,18 +266,14 @@ if debugConsole, let verifiedBootSet,
 // log format and exact PCR 8/9 measurement order tarboot publishes. There is
 // no TPM behind this firmware stand-in, so the log is the measurement
 // evidence rather than proof of a live register. --developer-mode explicitly
-// stages that protected platform state and adds its measured statement.
+// stages that protected platform state and adds its measured statement. The
+// log's size is fixed before its digests are known, so layout does not need
+// the measurements that the streamed copy later produces.
 let developerMode = options["developer-mode"] != nil
 guard !developerMode || verifiedBootSet != nil else {
   fail("--developer-mode needs --boot-set")
 }
-var bootEventLog: [UInt8] = []
-if let verifiedBootSet {
-  guard let log = stagedBootEventLog(verifiedBootSet, developerMode: developerMode) else {
-    fail("the boot set's event log cannot be produced")
-  }
-  bootEventLog = log
-}
+let bootEventLogBytes = verifiedBootSet == nil ? 0 : socBootEventLogBytes(developerMode: developerMode)
 
 // Placement (§7.6). The draws come from a host generator, not from the seed
 // handed to the kernel, exactly as tarboot's own draws are not derivable
@@ -317,7 +336,7 @@ let needsFirmwareStandin = deviceTree.isEmpty && externalFirmwareTable == nil
 guard
   let layout = StagedHandoffLayout(
     architecture: architecture, pageBytes: page, bootSetBytes: bootSetExactBytes,
-    eventLogBytes: UInt64(bootEventLog.count), deviceTreeBytes: UInt64(deviceTree.count),
+    eventLogBytes: bootEventLogBytes, deviceTreeBytes: UInt64(deviceTree.count),
     dedicatedFirmwareStandin: needsFirmwareStandin),
   load <= UInt64.max - layout.bytes
 else { fail("the staged handoff layout is not representable") }
@@ -403,9 +422,9 @@ guard UInt64(map.count) * 32 <= page else { fail("the memory map does not fit it
 info.mapCount = UInt64(map.count)
 info.bootSet = bootSetBase
 info.bootSetSize = bootSetExactBytes
-if !bootEventLog.isEmpty {
+if bootEventLogBytes != 0 {
   info.logAddress = load + layout.eventLogOffset
-  info.logSize = UInt64(bootEventLog.count)
+  info.logSize = bootEventLogBytes
 }
 let zeroFirmwarePage = layout.firmwareStandinOffset.map { load + $0 } ?? 0
 if architecture == .x64 {
@@ -441,33 +460,24 @@ if debugConsole {
 }
 guard validBootInfo(info) else { fail("the boot information block is not valid") }
 
-var image = [UInt8](repeating: 0, count: Int(staged.physicalBase - load))
-@MainActor func put64(_ value: UInt64, at offset: Int) {
+let memoryImageBytes = (staged.physicalBase - load) + UInt64(staged.memory.count)
 
-  for byte in 0..<8 { image[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
-}
-@MainActor func put32(_ value: UInt32, at offset: Int) {
-  for byte in 0..<4 { image[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
-}
-for offset in 0..<4096 { image[Int(page) + offset] = bootInfoByte(info, offset: UInt64(offset)) }
+// Serialize the fixed handoff pages independently of the output file. They
+// are small and are re-admitted before any artifact exists; everything large
+// behind them streams.
+var blockPage = [UInt8](repeating: 0, count: Int(page))
+for offset in 0..<4096 { blockPage[offset] = bootInfoByte(info, offset: UInt64(offset)) }
+var mapPage = [UInt8](repeating: 0, count: Int(page))
 for (index, entry) in map.enumerated() {
-  put64(entry.base, at: Int(2 * page) + index * 32)
-  put64(entry.bytes, at: Int(2 * page) + index * 32 + 8)
-  put32(entry.kind, at: Int(2 * page) + index * 32 + 16)
+  put64(entry.base, at: index * 32, into: &mapPage)
+  put64(entry.bytes, at: index * 32 + 8, into: &mapPage)
+  put32(entry.kind, at: index * 32 + 16, into: &mapPage)
 }
-for (index, byte) in bootSetArchive.enumerated() {
-  image[Int(layout.bootSetOffset) + index] = byte
-}
-for (index, byte) in bootEventLog.enumerated() {
-  image[Int(layout.eventLogOffset) + index] = byte
-}
-for (index, byte) in deviceTree.enumerated() {
-  image[Int(layout.deviceTreeOffset) + index] = byte
-}
-image.append(contentsOf: staged.memory)
 
 // Entry code. Data, not source: the handoff register and one jump.
 let block = load + page
+var entryPage = [UInt8](repeating: 0, count: Int(page))
+var x64IdentityTableBytes: [UInt8]?
 switch architecture {
 case .rv64:
   // The supervisor's entry: a1 = the block, then one jump to the kernel
@@ -493,26 +503,26 @@ case .rv64:
     supervisorEntry(&code)
     words = code.resolved()
   }
-  for (index, word) in words.enumerated() { put32(word, at: index * 4) }
+  for (index, word) in words.enumerated() { put32(word, at: index * 4, into: &entryPage) }
 case .aarch64:
   // ldr x0, block; ldr x1, entry; br x1
-  put32(0x5800_0080, at: 0)
-  put32(0x5800_00a1, at: 4)
-  put32(0xd61f_0020, at: 8)
-  put64(block, at: 16)
-  put64(staged.entry, at: 24)
+  put32(0x5800_0080, at: 0, into: &entryPage)
+  put32(0x5800_00a1, at: 4, into: &entryPage)
+  put32(0xd61f_0020, at: 8, into: &entryPage)
+  put64(block, at: 16, into: &entryPage)
+  put64(staged.entry, at: 24, into: &entryPage)
 case .x64:
-  guard load + UInt64(image.count) <= 1 << 32 else { fail("x64 staging needs --ram below 4 GiB") }
+  guard load + memoryImageBytes <= 1 << 32 else { fail("x64 staging needs --ram below 4 GiB") }
   let base = UInt32(load)
   // Multiboot header with explicit load addresses; the entry is 32-bit.
-  put32(0x1bad_b002, at: 0)
-  put32(0x0001_0000, at: 4)
-  put32(0 &- 0x1bad_b002 &- 0x0001_0000, at: 8)
-  put32(base, at: 12)
-  put32(base, at: 16)
-  put32(base + UInt32(image.count), at: 20)
-  put32(0, at: 24)
-  put32(base + 0x40, at: 28)
+  put32(0x1bad_b002, at: 0, into: &entryPage)
+  put32(0x0001_0000, at: 4, into: &entryPage)
+  put32(0 &- 0x1bad_b002 &- 0x0001_0000, at: 8, into: &entryPage)
+  put32(base, at: 12, into: &entryPage)
+  put32(base, at: 16, into: &entryPage)
+  put32(base + UInt32(memoryImageBytes), at: 20, into: &entryPage)
+  put32(0, at: 24, into: &entryPage)
+  put32(base + 0x40, at: 28, into: &entryPage)
   // Identity tables: only the handoff objects and the kernel extent
   // translate. Large pages cover aligned blocks wholly inside one extent;
   // edge blocks use small pages, so no rounded-out hole is mapped.
@@ -522,12 +532,12 @@ case .x64:
     tableBase: load + tableOffset,
     handoff: load..<handoffEnd, kernel: staged.physicalBase..<kernelEnd)
   else { fail("x64 staging cannot build an exact identity map") }
-  for (index, byte) in identityTables.bytes.enumerated() { image[tables + index] = byte }
+  x64IdentityTableBytes = identityTables.bytes
   // Flat 64-bit code and data descriptors and their pseudo-descriptor.
-  put64(0x0020_9a00_0000_0000, at: 0x108)
-  put64(0x0000_9200_0000_0000, at: 0x110)
-  image[0x118] = 0x17
-  put32(base + 0x100, at: 0x11a)
+  put64(0x0020_9a00_0000_0000, at: 0x108, into: &entryPage)
+  put64(0x0000_9200_0000_0000, at: 0x110, into: &entryPage)
+  entryPage[0x118] = 0x17
+  put32(base + 0x100, at: 0x11a, into: &entryPage)
   // 32-bit: cli; cr3 = tables; cr4 |= PAE and SSE; EFER |= LME; cr0 |= PG with
   // write protection and the coprocessor enabled, as firmware leaves it; lgdt; far jump.
   var code: [UInt8] = [0xfa, 0xb8]
@@ -542,25 +552,24 @@ case .x64:
   code.append(0xea)
   append32(base + 0x200)
   code += [0x08, 0x00]
-  for (index, byte) in code.enumerated() { image[0x40 + index] = byte }
+  for (index, byte) in code.enumerated() { entryPage[0x40 + index] = byte }
   // 64-bit: movabs rdi, block; movabs rax, entry; jmp rax
-  image[0x200] = 0x48
-  image[0x201] = 0xbf
-  put64(block, at: 0x202)
-  image[0x20a] = 0x48
-  image[0x20b] = 0xb8
-  put64(staged.entry, at: 0x20c)
-  image[0x214] = 0xff
-  image[0x215] = 0xe0
+  entryPage[0x200] = 0x48
+  entryPage[0x201] = 0xbf
+  put64(block, at: 0x202, into: &entryPage)
+  entryPage[0x20a] = 0x48
+  entryPage[0x20b] = 0xb8
+  put64(staged.entry, at: 0x20c, into: &entryPage)
+  entryPage[0x214] = 0xff
+  entryPage[0x215] = 0xe0
 }
 
 // The writer is not the verifier. Re-admit the exact serialized block and
 // memory map through tarboot's ownership proof before the artifact exists;
 // a handoff whose ownership is malformed never leaves the staging tool.
-let serializedBlock = Array(image[Int(page)..<Int(2 * page)])
 let mapBytes = map.count * 32
-let serializedMap = Array(image[Int(2 * page)..<Int(2 * page) + mapBytes])
-let admission: Result<BootInfo, HandoffAdmissionFailure> = serializedBlock.withUnsafeBytes {
+let serializedMap = Array(mapPage[0..<mapBytes])
+let admission: Result<BootInfo, HandoffAdmissionFailure> = blockPage.withUnsafeBytes {
   blockRaw in
   serializedMap.withUnsafeBytes { mapRaw in
     admitHandoffOwnership(
@@ -575,11 +584,91 @@ case .failure(let failure):
   fail("the staged handoff does not admit: \(failure)")
 }
 
-guard FileManager.default.createFile(atPath: positional[2], contents: Data(image)) else {
-  fail("cannot write \(positional[2])")
+// Write the flat image as a sparse file. Unwritten holes are exactly the zero
+// padding and unused placement gap the previous resident image materialized;
+// member bytes, measurements and the kernel stream through bounded or
+// kernel-sized memory instead of one archive-sized staging array. Install the
+// result only after every byte and measurement is complete.
+let outputPath = positional[2]
+let temporaryOutput = outputPath + ".stage." + UUID().uuidString
+let fileManager = FileManager.default
+guard fileManager.createFile(atPath: temporaryOutput, contents: nil),
+  let output = FileHandle(forWritingAtPath: temporaryOutput)
+else { fail("cannot write \(outputPath)") }
+var outputInstalled = false
+func outputFailure(_ message: String) -> Never {
+  try? output.close()
+  if !outputInstalled { try? fileManager.removeItem(atPath: temporaryOutput) }
+  fail(message)
 }
+guard writeBytes(entryPage, at: 0, to: output),
+  writeBytes(blockPage, at: page, to: output),
+  writeBytes(mapPage, at: 2 * page, to: output)
+else { outputFailure("cannot write \(outputPath)") }
+
+var bootEventLog: [UInt8] = []
+if let verifiedBootSet, let bootSetPath = options["boot-set"] {
+  let measurements: BootSetArchiveCopyMeasurements
+  do {
+    measurements = try copyBootSetArchiveFile(
+      at: bootSetPath, byteCount: verifiedBootSet.staged.archiveBytes,
+      configuration: verifiedBootSet.staged.configuration,
+      expectedBLAKE3: verifiedBootSet.verification.archiveBLAKE3Digest,
+      to: output, at: layout.bootSetOffset)
+  } catch let rejection {
+    switch rejection {
+    case .unreadableArchive:
+      outputFailure("cannot read \(bootSetPath) while staging it")
+    case .unwritableOutput:
+      outputFailure("cannot write \(outputPath)")
+    case .archiveChanged:
+      outputFailure("\(bootSetPath) changed while it was being staged")
+    case .unmeasurable:
+      outputFailure("the boot set's measurement cannot be produced")
+    }
+  }
+  guard let log = stagedBootEventLog(
+    archiveDigest: measurements.archiveSHA256,
+    configurationDigest: measurements.configurationSHA256, developerMode: developerMode)
+  else { outputFailure("the boot set's event log cannot be produced") }
+  bootEventLog = log
+}
+guard writeBytes(bootEventLog, at: layout.eventLogOffset, to: output),
+  writeBytes(deviceTree, at: layout.deviceTreeOffset, to: output)
+else { outputFailure("cannot write \(outputPath)") }
+if let tableBytes = x64IdentityTableBytes, let tableOffset = layout.architectureTableOffset {
+  guard writeBytes(tableBytes, at: tableOffset, to: output) else {
+    outputFailure("cannot write \(outputPath)")
+  }
+}
+guard writeBytes(staged.memory, at: staged.physicalBase - load, to: output) else {
+  outputFailure("cannot write \(outputPath)")
+}
+do {
+  guard try output.seekToEnd() == memoryImageBytes else {
+    outputFailure("the staged memory image is incomplete")
+  }
+  try output.close()
+} catch {
+  outputFailure("cannot write \(outputPath)")
+}
+
+let temporaryURL = URL(fileURLWithPath: temporaryOutput)
+let destinationURL = URL(fileURLWithPath: outputPath)
+do {
+  if fileManager.fileExists(atPath: outputPath) {
+    _ = try fileManager.replaceItemAt(destinationURL, withItemAt: temporaryURL)
+  } else {
+    try fileManager.moveItem(at: temporaryURL, to: destinationURL)
+  }
+  outputInstalled = true
+} catch {
+  try? fileManager.removeItem(atPath: temporaryOutput)
+  fail("cannot write \(outputPath)")
+}
+
 func hex(_ value: UInt64) -> String { String(value, radix: 16) }
-print("staged \(positional[0]): \(image.count) bytes at \(hex(load))")
+print("staged \(positional[0]): \(memoryImageBytes) bytes at \(hex(load))")
 print("  block \(hex(block)) entry \(hex(staged.entry))")
 if !bootEventLog.isEmpty { print("  event-log \(hex(info.logAddress)) bytes \(hex(info.logSize))") }
 if panicBytes != 0 { print("  panic-record \(hex(panicBase)) bytes \(hex(panicBytes))") }

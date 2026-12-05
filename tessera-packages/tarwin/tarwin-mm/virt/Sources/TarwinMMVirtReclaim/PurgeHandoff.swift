@@ -467,3 +467,15 @@ public func executeVirtVolatilePurgeBatch(
     directory: &directory, segmentIndex: poolSegment, segment: pool)
   return report
 }
+
+/// Convert one virt-joined volatile-purge batch into measured rung
+/// production. As with the unjoined batch, the executor never starts another
+/// object after crossing the assignment, so every page above `ask` is part of
+/// the indivisible object whose discard crossed it rather than mechanism
+/// overreporting.
+public func virtVolatilePurgeStepResult(
+  _ report: VirtVolatilePurgeBatchReport, ask: UInt64
+) -> RungStepResult {
+  let overshoot = report.pagesDiscarded > ask ? report.pagesDiscarded - ask : 0
+  return RungStepResult(produced: report.pagesDiscarded, atomicOvershoot: overshoot)
+}

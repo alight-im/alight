@@ -34,8 +34,9 @@ func armRootRegisterAddress(_ physicalRoot: UInt64) -> UInt64 {
 
 /// Complete stage-one translation-control state for the fixed Tarwin EL2&0
 /// layout: 48-bit input addresses (see `format` for the kernel half under
-/// FEAT_LPA2), 16 KiB granule in both halves, inner-
-/// shareable write-back/write-allocate table walks, no hardware dirty state,
+/// FEAT_LPA2), 16 KiB granule in both halves, inner-shareable
+/// write-back/write-allocate table walks, software access evidence unless
+/// machine-wide FEAT_HAFDBS evidence selects hardware access-flag update,
 /// no top-byte ignore until machine-wide MTE evidence selects the exact
 /// data-only tagged-pointer controls, and the 48-bit descriptor format unless
 /// `format` selects the other.
@@ -64,6 +65,7 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
   public let permissionIndirection: UInt64?
   public let userPermissionIndirection: UInt64?
   public let physicalOutputBits: UInt8
+  public let hardwareAccessUpdate: Bool
 
   @_semantics("tarwin.context.any")
   public init?(
@@ -125,6 +127,8 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     if machineWideFeatures.contains(.mte2) {
       tcr = armMTETranslationControlWrite(current: tcr)
     }
+    tcr = armHardwareAccessFlagUpdateWrite(
+      current: tcr, enabled: machineWideFeatures.contains(.hardwareAccessFlag))
 
     translationControl = tcr
     translationControl2 = tcr2
@@ -132,6 +136,7 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
     permissionIndirection = pir
     userPermissionIndirection = pire0
     physicalOutputBits = outputBits
+    hardwareAccessUpdate = machineWideFeatures.contains(.hardwareAccessFlag)
     self.format = format
     kernelInputBits = format == .bits52 ? 52 : 48
   }

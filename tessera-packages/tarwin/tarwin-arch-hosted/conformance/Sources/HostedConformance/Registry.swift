@@ -69,8 +69,9 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.limits,
       cases: [
         makeRingEntryLimitCase(), makeChannelByteLimitCase(), makeChannelHandleLimitCase(),
-        makeHandleDefaultLimitCase(), makeChannelQueueDefaultLimitCase(),
-        makeChannelQueueOptionLimitCase(), makePortPacketLimitCase(), makeTimerLimitCase(),
+        makeHandleDefaultLimitCase(), makeHandlePolicyLimitCase(),
+        makeChannelQueueDefaultLimitCase(), makeChannelQueueOptionLimitCase(),
+        makePortPacketLimitCase(), makeTimerLimitCase(),
       ]),
     HostedSuite(
       name: HostedSuiteName.trace,

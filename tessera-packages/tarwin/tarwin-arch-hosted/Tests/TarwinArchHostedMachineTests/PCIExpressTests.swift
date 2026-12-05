@@ -909,12 +909,15 @@ final class PCIExpressTests: XCTestCase {
       XCTAssertEqual(seen.values, [vector, vector])
       kernel.write(p, 0x9A, 0x10, width: 2)
 
-      // A write that changes nothing is no command at all.
+      // Writing the same value is still a command: the write itself is
+      // what the slot executes.
       kernel.write(p, 0x98, lit, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0)
       machine.advanceCounter(by: bridge.timing.slotCommandTicks)
-      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0, "nothing was commanded")
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0x10, "even an unchanged write completes")
       machine.pollInterrupts()
-      XCTAssertEqual(seen.count, 2)
+      XCTAssertEqual(seen.values, [vector, vector, vector])
+      kernel.write(p, 0x9A, 0x10, width: 2)
 
       // A slot without command-completion support never latches the event.
       let q = quiet.address!

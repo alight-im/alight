@@ -21,6 +21,17 @@ private struct StagedBytes: ByteSource {
   }
 }
 
+private struct StagedArrayBytes: ByteSource {
+  let bytes: [UInt8]
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    precondition(offset < UInt64(bytes.count))
+    return bytes[Int(offset)]
+  }
+}
+
 /// Why a boot-set archive cannot be staged as the one tarboot measured.
 public enum StagedBootSetRejection: Error, Equatable, Sendable {
   /// The archive is not one structurally valid TIRA archive.
@@ -47,24 +58,28 @@ private func stagedMemberName(_ path: StaticString) -> StagedBytes {
       start: path.utf8Start, count: path.utf8CodeUnitCount))
 }
 
-private func stagedRequiredMember(
-  _ archive: StagedBytes, bytes: UnsafeRawBufferPointer, path: StaticString,
-  scratch: inout BootBlake3Scratch
+private func stagedRequiredMember<S: ByteSource>(
+  _ archive: S, path: StaticString, scratch: inout BootBlake3Scratch
 ) -> Result<BootMember, StagedBootSetRejection> {
   let name = String(describing: path)
   let member = findBootMember(archive, name: stagedMemberName(path))
   guard member.validArchive else { return .failure(.invalidArchive) }
   guard member.found else { return .failure(.missingMember(name)) }
   guard member.compression == 0 else { return .failure(.compressedMember(name)) }
-  guard member.digestAt <= UInt64(bytes.count), UInt64(bytes.count) - member.digestAt >= 32,
-    member.offset <= UInt64(bytes.count), member.size <= UInt64(bytes.count) - member.offset
+  let archiveBytes = archive.byteCount()
+  guard member.digestAt <= archiveBytes, archiveBytes - member.digestAt >= 32,
+    member.offset <= archiveBytes, member.size <= archiveBytes - member.offset
   else { return .failure(.invalidArchive) }
-  let digestAt = Int(member.digestAt)
-  let expected = UnsafeRawBufferPointer(rebasing: bytes[digestAt..<digestAt + 32])
-  guard bootMemberDigestMatches(
-    archive, offset: member.offset, length: member.size,
-    expected: expected, scratch: &scratch)
-  else { return .failure(.digestInvalid(name)) }
+  var expectedBytes = [UInt8](repeating: 0, count: 32)
+  for index in 0..<32 {
+    expectedBytes[index] = archive.byteAt(member.digestAt + UInt64(index))
+  }
+  let digestMatches = expectedBytes.withUnsafeBytes { expected in
+    bootMemberDigestMatches(
+      archive, offset: member.offset, length: member.size,
+      expected: expected, scratch: &scratch)
+  }
+  guard digestMatches else { return .failure(.digestInvalid(name)) }
   return .success(member)
 }
 
@@ -79,65 +94,64 @@ private func stagedRequiredMember(
 /// set failing those facts could not be the measured source of this staged
 /// kernel on any boot chain.
 public struct StagedBootSet: Sendable {
-  /// The exact archive bytes. `BootInfo.bootSetSize` carries this count,
+  /// The exact archive byte count. `BootInfo.bootSetSize` carries this count,
   /// while the memory map owns the whole pages the bytes are copied into.
-  public let archive: [UInt8]
-  /// Where the kernel member sits in `archive`.
-  public let kernel: Range<Int>
+  public let archiveBytes: UInt64
+  /// Where the kernel member sits in the archive.
+  public let kernel: Range<UInt64>
   /// Where the canonical boot configuration member measured into PCR 9 sits
-  /// in `archive`.
-  public let configuration: Range<Int>
+  /// in the archive.
+  public let configuration: Range<UInt64>
 
-  public init(archive: [UInt8], kernelImage: [UInt8]) throws(StagedBootSetRejection) {
-    guard !archive.isEmpty, !kernelImage.isEmpty else { throw .invalidArchive }
+  /// Admit one archive exposed as a byte source without retaining or copying
+  /// the archive itself. The fixed-member scan and digest proofs stream over
+  /// the source; the kernel-member comparison is direct evidence that the
+  /// measured member is the image being installed.
+  public init<S: ByteSource>(
+    archive: S, kernelImage: [UInt8]
+  ) throws(StagedBootSetRejection) {
+    guard archive.byteCount() != 0, !kernelImage.isEmpty else { throw .invalidArchive }
     var scratch = BootBlake3Scratch()
-    let members: Result<(kernel: Range<Int>, configuration: Range<Int>), StagedBootSetRejection> =
-      archive.withUnsafeBytes { raw in
-        let source = StagedBytes(bytes: raw)
-        var kernelMember: BootMember?
-        var configurationMember: BootMember?
-        var index = 0
-        for path: StaticString in [
-          "kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
-          "system.trfs.root",
-        ] {
-          switch stagedRequiredMember(source, bytes: raw, path: path, scratch: &scratch) {
-          case .success(let member):
-            if index == 0 { kernelMember = member }
-            if index == 1 { configurationMember = member }
-          case .failure(let rejection):
-            return .failure(rejection)
-          }
-          index += 1
-        }
-        func extent(_ member: BootMember) -> Range<Int>? {
-          guard member.size <= UInt64(Int.max), member.offset <= UInt64(Int.max),
-            member.size <= UInt64(Int.max) - member.offset
-          else { return nil }
-          let lower = Int(member.offset)
-          let upper = lower + Int(member.size)
-          return upper <= archive.count ? lower..<upper : nil
-        }
-        guard let kernelMember, let configurationMember,
-          let kernel = extent(kernelMember), let configuration = extent(configurationMember)
-        else { return .failure(.invalidArchive) }
-        return .success((kernel: kernel, configuration: configuration))
+    var kernelMember: BootMember?
+    var configurationMember: BootMember?
+    var index = 0
+    for path: StaticString in [
+      "kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
+      "system.trfs.root",
+    ] {
+      switch stagedRequiredMember(archive, path: path, scratch: &scratch) {
+      case .success(let member):
+        if index == 0 { kernelMember = member }
+        if index == 1 { configurationMember = member }
+      case .failure(let rejection):
+        throw rejection
       }
-    let kernel: Range<Int>
-    let configuration: Range<Int>
-    switch members {
-    case .success(let ranges):
-      kernel = ranges.kernel
-      configuration = ranges.configuration
-    case .failure(let rejection):
-      throw rejection
+      index += 1
     }
-    guard archive[kernel].count == kernelImage.count,
-      archive[kernel].elementsEqual(kernelImage)
-    else { throw .kernelMismatch }
-    self.archive = archive
+    guard let kernelMember, let configurationMember,
+      kernelMember.size <= UInt64.max - kernelMember.offset,
+      configurationMember.size <= UInt64.max - configurationMember.offset,
+      kernelMember.offset + kernelMember.size <= archive.byteCount(),
+      configurationMember.offset + configurationMember.size <= archive.byteCount()
+    else { throw .invalidArchive }
+    let kernel = kernelMember.offset..<(kernelMember.offset + kernelMember.size)
+    let configuration =
+      configurationMember.offset..<(configurationMember.offset + configurationMember.size)
+    guard kernelMember.size == UInt64(kernelImage.count) else { throw .kernelMismatch }
+    for index in 0..<kernelImage.count
+    where archive.byteAt(kernelMember.offset + UInt64(index)) != kernelImage[index] {
+      throw .kernelMismatch
+    }
+    archiveBytes = archive.byteCount()
     self.kernel = kernel
     self.configuration = configuration
+  }
+
+  /// The in-memory convenience form of byte-source staging admission, kept
+  /// for tests and small artifact producers. It carries out exactly the same
+  /// proof rather than a separate memory-only admission path.
+  public init(archive: [UInt8], kernelImage: [UInt8]) throws(StagedBootSetRejection) {
+    try self.init(archive: StagedArrayBytes(bytes: archive), kernelImage: kernelImage)
   }
 }
 
@@ -149,8 +163,11 @@ public struct VerifiedStagedBootSet: Sendable {
   public let staged: StagedBootSet
   public let verification: BootSetVerification
 
-  public init(
-    archive: [UInt8], kernelImage: [UInt8], architecture: KernelImageArchitecture,
+  /// Admit one archive byte source. Verification and staging admission both
+  /// read this same source, so the hosted boundary can use a bounded file
+  /// window while small in-memory artifacts use the convenience form below.
+  public init<S: ByteSource>(
+    archive: S, kernelImage: [UInt8], architecture: KernelImageArchitecture,
     driverNames: [String]
   ) throws(StagedBootSetRejection) {
     let verified: BootSetVerification
@@ -162,6 +179,15 @@ public struct VerifiedStagedBootSet: Sendable {
     }
     staged = try StagedBootSet(archive: archive, kernelImage: kernelImage)
     verification = verified
+  }
+
+  public init(
+    archive: [UInt8], kernelImage: [UInt8], architecture: KernelImageArchitecture,
+    driverNames: [String]
+  ) throws(StagedBootSetRejection) {
+    try self.init(
+      archive: StagedArrayBytes(bytes: archive), kernelImage: kernelImage,
+      architecture: architecture, driverNames: driverNames)
   }
 }
 
@@ -197,53 +223,49 @@ private struct StagedMeasurementLabel: ByteSource {
 ///
 /// A real boot chain extends PCR 8 with the whole archive and PCR 9 with the
 /// canonical configuration member, then records the developer-mode statement
-/// when the protected platform state has it enabled. The staging tool has no
-/// TPM behind it, but the handoff still carries the same TCG log format and
-/// exact measurements so the kernel's event-log evidence is complete rather
-/// than a fabricated omission. In developer mode the statement is included
-/// only because the invoker explicitly staged that platform state.
+/// when the protected platform state has it enabled. The digests are inputs
+/// rather than archive bytes so the staging writer can measure the exact
+/// stream it copies without holding that archive resident. In developer mode
+/// the statement is included only because the invoker explicitly staged that
+/// platform state.
 @available(macOS 26, *)
 public func stagedBootEventLog(
-  _ bootSet: VerifiedStagedBootSet, developerMode: Bool = false
+  archiveDigest: borrowing InlineArray<32, UInt8>,
+  configurationDigest: borrowing InlineArray<32, UInt8>, developerMode: Bool = false
 ) -> [UInt8]? {
   let capacity = Int(socBootEventLogBytes(developerMode: developerMode))
   var bytes = [UInt8](repeating: 0, count: capacity)
   var complete = false
   bytes.withUnsafeMutableBytes { storage in
     guard var state = beginSoCEventLog(storage) else { return }
-    complete = bootSet.staged.archive.withUnsafeBytes { archive in
-      let configuration = UnsafeRawBufferPointer(
-        rebasing: archive[bootSet.staged.configuration])
-      guard var archiveDigest = bootMeasurementSHA256(archive),
-        var configurationDigest = bootMeasurementSHA256(configuration)
-      else { return false }
-      var window = RawByteWindow(storage)
-      let archiveRecorded = withUnsafeBytes(of: &archiveDigest) { digest in
-        recordMeasurement(
-          state: &state, log: &window, pcr: 8,
-          digest: StagedBytes(bytes: digest),
-          event: StagedMeasurementLabel(text: "Tarwin boot set"))
-      }
-      guard archiveRecorded else { return false }
-      let configurationRecorded = withUnsafeBytes(of: &configurationDigest) { digest in
+    var archiveDigestCopy = archiveDigest
+    var configurationDigestCopy = configurationDigest
+    var window = RawByteWindow(storage)
+    let archiveRecorded = withUnsafeBytes(of: &archiveDigestCopy) { digest in
+      recordMeasurement(
+        state: &state, log: &window, pcr: 8,
+        digest: StagedBytes(bytes: digest),
+        event: StagedMeasurementLabel(text: "Tarwin boot set"))
+    }
+    guard archiveRecorded else { return }
+    let configurationRecorded = withUnsafeBytes(of: &configurationDigestCopy) { digest in
+      recordMeasurement(
+        state: &state, log: &window, pcr: 9,
+        digest: StagedBytes(bytes: digest),
+        event: StagedMeasurementLabel(text: "Tarwin boot configuration"))
+    }
+    guard configurationRecorded else { return }
+    if developerMode {
+      guard var statementDigest = developerModeMeasurementDigest() else { return }
+      let statementRecorded = withUnsafeBytes(of: &statementDigest) { digest in
         recordMeasurement(
           state: &state, log: &window, pcr: 9,
           digest: StagedBytes(bytes: digest),
-          event: StagedMeasurementLabel(text: "Tarwin boot configuration"))
+          event: StagedMeasurementLabel(text: developerModeMeasurementLabel))
       }
-      guard configurationRecorded else { return false }
-      if developerMode {
-        guard var statementDigest = developerModeMeasurementDigest() else { return false }
-        let statementRecorded = withUnsafeBytes(of: &statementDigest) { digest in
-          recordMeasurement(
-            state: &state, log: &window, pcr: 9,
-            digest: StagedBytes(bytes: digest),
-            event: StagedMeasurementLabel(text: developerModeMeasurementLabel))
-        }
-        guard statementRecorded else { return false }
-      }
-      return !state.stopped && state.used == UInt64(capacity)
+      guard statementRecorded else { return }
     }
+    complete = !state.stopped && state.used == UInt64(capacity)
   }
   return complete ? bytes : nil
 }

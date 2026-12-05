@@ -289,6 +289,39 @@ final class CoreTopologyTests: XCTestCase {
     XCTAssertEqual(ran.count, fixture.count * 4, "every thread got the processor")
   }
 
+  /// Boot composition validates the section 32 CPU ceiling without comparing
+  /// heart pointers pairwise, finds a duplicate however far apart the pair
+  /// sits, and leaves the reusable output storage valid for another pass.
+  func testMaximumScaleCompositionDuplicateValidation() {
+    let cores = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs / 8
+    let fixture = TopologyFixture(cores: cores, threads: 8)
+    let topology = fixture.topology()
+    XCTAssertEqual(topology.cpuCount, SchedulerSMPCoordinator<SMPMachine>.maximumCPUs)
+    XCTAssertEqual(topology.isolatedCoreCount, cores)
+
+    let duplicate = TopologyFixture(cores: cores, threads: 8)
+    let last = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs - 1
+    duplicate.pointers[last] = duplicate.pointers[0]
+    XCTAssertEqual(duplicate.refusal(), .duplicateQueue(cpu: last))
+    duplicate.pointers[last] = duplicate.hearts.advanced(by: last)
+    XCTAssertNil(duplicate.refusal(), "the same scratch storage composes after correction")
+  }
+
+  /// Machine composition, including its duplicate-heart validation, at the
+  /// CPU ceiling. `required: false` leaves the queues unattached, so the
+  /// measured iterations repeat the complete boot layout over the same
+  /// pinned output storage rather than only the first accepted pass.
+  func testMaximumScaleCompositionBenchmark() {
+    let fixture = TopologyFixture(
+      cores: SchedulerSMPCoordinator<SMPMachine>.maximumCPUs / 8, threads: 8)
+    XCTAssertNil(fixture.refusal(required: false))
+    measure {
+      for _ in 0..<4 {
+        XCTAssertNil(fixture.refusal(required: false))
+      }
+    }
+  }
+
   /// Settling a core and reading its sibling state cost the same on a
   /// two-core machine and on one with the section 32 CPU ceiling.
   func testPerCoreOperationsAreIndependentOfMachineSize() {

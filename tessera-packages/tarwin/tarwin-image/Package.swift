@@ -53,14 +53,15 @@ let package = Package(
         "TarwinImage", "TarwinImageHost", "TarwinImageLink",
         .product(name: "TarbootSet", package: "tarboot"),
       ]),
-    // Hosted artifact-file access shared by the signing, composition and
-    // verification commands. The proof libraries stay independent of
-    // file-system IO; this target is the file boundary over them.
+    // Hosted artifact-file access shared by the signing, composition,
+    // verification and staging commands. The proof libraries stay independent
+    // of file-system IO; this target is the file boundary over them.
     .target(
       name: "TarwinImageHost",
       dependencies: [
-        "TarwinImage", "TarwinImageLink",
+        "TarwinImage", "TarwinImageLink", "TarwinImageStage",
         .product(name: "KCore", package: "kcore"),
+        .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarbootSet", package: "tarboot"),
       ]),
     // Hosted verifier command implementation, separated from process entry so
@@ -91,7 +92,7 @@ let package = Package(
     .executableTarget(
       name: "tarwin-image-stage",
       dependencies: [
-        "TarwinImage", "TarwinImageLink", "TarwinImageStage",
+        "TarwinImage", "TarwinImageHost", "TarwinImageLink", "TarwinImageStage",
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),

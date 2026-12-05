@@ -90,6 +90,14 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.rows.contains { $0 == "limit-behavior\thandles-default\tcompleted-passed" })
   }
 
+  func testHandlePolicyLimitHolds() {
+    let result = run("limits.handles-policy")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "policy handle limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\thandles-policy\tcompleted-passed" })
+  }
+
   func testChannelQueueDefaultLimitHolds() {
     let result = run("limits.queue-default")
     XCTAssertEqual(
