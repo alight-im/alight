@@ -158,6 +158,21 @@ the view or output generation has already died, reconciliation retires the
 remains before creating a fresh output. The transport object is weakly
 referenced, as with `MacDisplayOutput`, so the host must retain it.
 
+While at least one physical hosted output exists, `MacDisplayScreenService`
+holds the host's user-idle display sleep power assertion through the narrow
+`MacDisplayScanoutPowerAssertions` boundary. Pass the shared
+`MacPowerHost.assertions` controller when the host composition has one;
+otherwise the service owns a `MacPowerAssertionController` for this purpose.
+The display assertion also prevents user-idle system sleep but never blocks
+lid close, explicit user sleep, low-battery sleep or thermal sleep. It is
+acquired only after a real output exists, released after the last output is
+retired, and unchanged reconciliation never churns IOKit power state. Creation
+or release failure is reported through `lastScanoutPowerAssertionError` and
+`scanoutPowerAssertionFailureCount`; because mac-power transitions are
+all-or-nothing, the unchanged active state makes the next reconciliation or
+`stop()` retry the exact transition instead of dropping or duplicating an
+assertion.
+
 Run `swift test` on macOS 26 or later in a logged-in window session with a
 Metal device, or `swift run mac-display-demo` for the standalone Mosaic
 sample. The demo uses local quota and fence adapters; it does not run Tarwin.
@@ -165,3 +180,6 @@ sample. The demo uses local quota and fence adapters; it does not run Tarwin.
 generation-invalidation discard, XPC wire encode/decode and rejection, stale
 frame validation and unchanged-mode refresh across one hundred thousand
 iterations each and rejects any cost growth with frame history.
+`MacDisplayScreenServiceTests` covers physical-identity reconciliation and the
+scanout power assertion's exact acquire/release, no-churn and failure-retry
+lifecycle with an injected all-or-nothing power boundary.

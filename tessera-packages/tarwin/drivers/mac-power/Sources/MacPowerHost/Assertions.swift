@@ -16,8 +16,8 @@ public enum MacPowerAssertionKind: CaseIterable, Equatable, Sendable {
 
   var assertionType: CFString {
     switch self {
-    case .userIdleSystemSleep: kIOPMAssertPreventUserIdleSystemSleep
-    case .userIdleDisplaySleep: kIOPMAssertPreventUserIdleDisplaySleep
+    case .userIdleSystemSleep: kIOPMAssertPreventUserIdleSystemSleep as CFString
+    case .userIdleDisplaySleep: kIOPMAssertPreventUserIdleDisplaySleep as CFString
     }
   }
 
