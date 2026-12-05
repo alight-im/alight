@@ -99,6 +99,12 @@ name: CI
 #   a matrix package whose own manifest is missing are detection failures.
 #   Duplicate Linux artifact names are refused before upload retries can
 #   overwrite one published binary with another.
+# - Deleting or renaming a package manifest removes the current-checkout
+#   graph node whose files would otherwise map the deletion back to that
+#   package. Detection cannot know which dependents the removed node used to
+#   reverse-close over, so such a push deliberately falls back to the
+#   everything-dirty matrix rather than risking a green run that exercises
+#   none of the dependents it broke.
 
 on:
   push:
@@ -199,10 +205,24 @@ jobs:
           # still exercises the build, test, binary and upload steps it defines.
           all="$RUNNER_TEMP/all-changed-files"
           files="$RUNNER_TEMP/changed-files"
+          deleted="$RUNNER_TEMP/deleted-files"
           if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             git diff --name-only --diff-filter=ACMRD "$BEFORE" "$AFTER" > "$all"
+            git diff --no-renames --name-only --diff-filter=D \
+              "$BEFORE" "$AFTER" > "$deleted"
             awk '$0 !~ /^\.github\//' "$all" > "$files"
-            if grep -q '^\.github/' "$all"; then
+            if grep -qE '(^|/)Package\.swift$' "$deleted"; then
+              # The detector scans the checkout after the push. Once a
+              # package's manifest is gone, the files deleted with it belong
+              # to no package node there, so the reverse dependency closure
+              # never reaches the dependents this push broke. Package removal
+              # is rare; pay the complete matrix rather than let that shape
+              # of deletion pass as no work.
+              echo "a deleted or renamed package manifest removes its" \
+                "dependency-graph node; detection falls back to every" \
+                "package dirty"
+              swift .github/scripts/detect_dirty.swift
+            elif grep -q '^\.github/' "$all"; then
               # The smoke input must name a package this checkout actually
               # carries: one that does not exist belongs to no package, so
               # detection would find nothing dirty and an infrastructure

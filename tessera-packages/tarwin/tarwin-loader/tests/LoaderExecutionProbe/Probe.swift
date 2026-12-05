@@ -612,6 +612,7 @@ public func probeMain(
   var initialTLSBlockInitialized = false
   var lateTLSBlocksInitialized = false
   var lateTLSOverlapRefused = false
+  var initializersSealedInOrder = false
   var reservationBytes: UInt64 = 0
   let probePage = imagePage(ownMachine)
   header = inspected.programHeaders.lowerBound
@@ -884,6 +885,31 @@ public func probeMain(
   probe.record(
     "loader-tls", "overlapping-late-blocks", "refused-before-any-write",
     lateTLSOverlapRefused)
+
+  // Native initializers are part of the same authenticated image. Their plan
+  // emits nothing while the load is unsealed; after the one-way seal it emits
+  // the signed canonical `(priority, function index)` order, not text order.
+  if var plan = inspectImageInitializers(
+    inspected, file: pristine, machine: ownMachine, context: .processMainThread)
+  {
+    let quietBeforeSeal = plan.next() == nil
+    let sealed = plan.sealForExecution()
+    let first = plan.next()
+    let second = plan.next()
+    let exhausted = plan.next() == nil && plan.complete
+    if let first, let second {
+      initializersSealedInOrder = plan.context == .processMainThread && plan.count == 2
+        && quietBeforeSeal && sealed && !plan.sealForExecution()
+        && first.imageOffset == inspected.entry + 0x30
+        && first.typeTag == 0xd441_5060 && first.priority == 4 && first.functionIndex == 9
+        && second.imageOffset == inspected.entry + 0x10
+        && second.typeTag == 0xd441_5060 && second.priority == 4 && second.functionIndex == 11
+        && exhausted
+    }
+  }
+  probe.record(
+    "loader-initializers", "signed-image-plan", "sealed-then-canonical-order",
+    initializersSealedInOrder)
   #endif
 
   // --- Every relocation kind (section 7.3). --------------------------------

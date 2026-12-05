@@ -18,11 +18,18 @@ public struct CompressedSegmentAgingReport: Equatable, Sendable {
   public var liveBytes: UInt32
   public var pageCount: UInt32
   public var coldestAge: UInt8
+  /// Coldest live reclaim-path LZ4 block age, 255 when the segment holds no
+  /// LZ4 block. zstd blocks still count in `coldestAge` for swap but must
+  /// never make the background compactor believe recompression work exists.
+  public var coldestLZ4Age: UInt8
 
-  public init(liveBytes: UInt32, pageCount: UInt32, coldestAge: UInt8) {
+  public init(
+    liveBytes: UInt32, pageCount: UInt32, coldestAge: UInt8, coldestLZ4Age: UInt8 = 255
+  ) {
     self.liveBytes = liveBytes
     self.pageCount = pageCount
     self.coldestAge = coldestAge
+    self.coldestLZ4Age = coldestLZ4Age
   }
 }
 
@@ -34,6 +41,21 @@ public func compressedSegmentColdestAge(
   _ segment: borrowing CompressedSegment
 ) -> UInt8 {
   guard let candidate = segment.swapCandidate(coldThreshold: 255),
+    let age = segment.accessAge(candidate)
+  else { return 255 }
+  return age
+}
+
+/// The coldest live reclaim-path LZ4 block age of one compressed segment,
+/// read through the codec-specific recompression index. This is the summary
+/// the pool directory needs for background recompression victim selection:
+/// zstd blocks remain compressed memory and swap candidates, but they are
+/// not recompression candidates again. An empty or zstd-only segment reports
+/// 255.
+public func compressedSegmentColdestLZ4Age(
+  _ segment: borrowing CompressedSegment
+) -> UInt8 {
+  guard let candidate = segment.recompressCandidate(coldThreshold: 255),
     let age = segment.accessAge(candidate)
   else { return 255 }
   return age
@@ -66,12 +88,14 @@ public func executeCompressedSegmentAgingEpoch(
   _ = noteCompressedSegmentAccounting(
     directory: &directory, segmentIndex: segmentIndex, segment: segment)
   let coldest = compressedSegmentColdestAge(segment)
+  let coldestLZ4 = compressedSegmentColdestLZ4Age(segment)
   directory.noteColdestAge(segmentIndex, age: coldest)
+  directory.noteColdestLZ4Age(segmentIndex, age: coldestLZ4)
   let record = directory.record(segmentIndex)
   return CompressedSegmentAgingReport(
     liveBytes: record?.liveBytes ?? 0,
     pageCount: record?.pageCount ?? 0,
-    coldestAge: coldest)
+    coldestAge: coldest, coldestLZ4Age: coldestLZ4)
 }
 
 /// Execute one complete aging epoch for one memory object space and one
@@ -112,6 +136,9 @@ public struct PoolCompressedAgingReport: Equatable, Sendable {
   public var compressedPagesAged: UInt64 = 0
   /// The coldest live block age across all aged segments, 255 when none aged.
   public var coldestAge: UInt8 = 255
+  /// The coldest live reclaim-path LZ4 block age across all aged segments,
+  /// 255 when none aged or no aged segment holds LZ4 storage.
+  public var coldestLZ4Age: UInt8 = 255
   /// A selected directory record named no live segment in the composition.
   /// Aging cannot be rolled back, so segments already aged remain aged; the
   /// epoch stops here because later records can no longer be trusted to form
@@ -166,6 +193,9 @@ public func executeCompressedPoolAgingEpoch(
     report.segmentsAged += 1
     report.compressedPagesAged += UInt64(aged.pageCount)
     if aged.coldestAge < report.coldestAge { report.coldestAge = aged.coldestAge }
+    if aged.coldestLZ4Age < report.coldestLZ4Age {
+      report.coldestLZ4Age = aged.coldestLZ4Age
+    }
   }
   return report
 }

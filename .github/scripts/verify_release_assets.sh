@@ -1,0 +1,61 @@
+#!/bin/bash
+# Verify a published release round-trips: every asset GitHub serves must
+# download byte-identical to what was built, and the release must carry
+# exactly the dist set — no missing, differing or unplanned assets. A failed
+# or partial upload that gh did not flag surfaces here instead of in a
+# user's broken download.
+#
+# Usage: verify_release_assets.sh <tag> <dist-dir> <verify-dir>
+# Requires gh on PATH authenticated through GH_TOKEN. The retry backoff in
+# seconds is RELEASE_RETRY_BACKOFF (default 15). The verify directory is
+# scratch space this script may empty.
+set -euo pipefail
+
+if [ "$#" -ne 3 ]; then
+    echo "usage: verify_release_assets.sh <tag> <dist-dir> <verify-dir>" >&2
+    exit 2
+fi
+
+tag=$1
+dist=$2
+verify=$3
+
+if [ ! -d "$dist" ]; then
+    echo "dist directory $dist does not exist" >&2
+    exit 2
+fi
+
+mkdir -p "$verify"
+if ! gh release download "$tag" --dir "$verify" --skip-existing; then
+    # A partial download is not a clean base for --skip-existing: retrying
+    # over it could preserve a truncated file and condemn an otherwise good
+    # upload. Discard it before the one retry.
+    echo "asset download failed; discarding partial files and retrying once" >&2
+    sleep "${RELEASE_RETRY_BACKOFF:-15}"
+    rm -rf "$verify"
+    mkdir -p "$verify"
+    gh release download "$tag" --dir "$verify" --skip-existing
+fi
+
+failed=0
+for f in "$dist"/*; do
+    name=$(basename "$f")
+    if [ ! -f "$verify/$name" ]; then
+        echo "published release is missing asset $name" >&2
+        failed=1
+        continue
+    fi
+    if ! cmp -s "$f" "$verify/$name"; then
+        echo "published asset $name differs from the built binary" >&2
+        failed=1
+    fi
+done
+for f in "$verify"/*; do
+    name=$(basename "$f")
+    if [ ! -f "$dist/$name" ]; then
+        echo "published release carries unplanned asset $name" >&2
+        failed=1
+    fi
+done
+[ "$failed" -eq 0 ] || exit 1
+echo "all published assets verified byte-identical"

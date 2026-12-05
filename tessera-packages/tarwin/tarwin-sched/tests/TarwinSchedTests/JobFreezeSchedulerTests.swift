@@ -27,6 +27,21 @@ final class JobFreezeSchedulerTests: XCTestCase {
     XCTAssertEqual(heart.runnableLoad, 1)
   }
 
+  func testStateUserReturnStopMutatesWithoutMachineSwitch() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: FreezeMachine())
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+
+    XCTAssertTrue(heart.stateUserReturnStop(1, stopped: true, now: 10))
+    XCTAssertEqual(heart.isStoppedAtUserReturn(1), true)
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(heart.dispatch(now: 10), .enteredIdle(from: 1))
+
+    XCTAssertTrue(heart.stateUserReturnStop(1, stopped: false, now: 20))
+    XCTAssertEqual(heart.running, 0)
+    XCTAssertEqual(heart.dispatch(now: 20), .leftIdle(to: 1))
+  }
+
   func testMigrationPreservesUserReturnStopAndPullSkipsFrozenWork() {
     var source = BootstrapCPU(now: 0, identity: 1)
     XCTAssertTrue(source.create(id: 7, qos: SchedClass.normal))

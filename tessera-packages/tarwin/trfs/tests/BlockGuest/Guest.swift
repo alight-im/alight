@@ -20,8 +20,17 @@ import TarwinSecurity
 //   3  mount what the second boot left and check it
 //   4  the control: the same writes on a volume stored in the clear, which
 //      the driver and the disk do see
+//   5  the power-loss writer: format a fresh encrypted volume, then write one
+//      numbered page per transaction to a stream file, acknowledging each on
+//      the serial line only after the write's anchor is durable, until the
+//      check script kills the virtual machine with SIGKILL
+//   6  the power-loss verifier: mount what the killed boot left, require the
+//      stream to be a prefix of the numbered writes with every page intact,
+//      and report how many pages the durable state holds
 //
-// The check script searches the disk for the plaintext between boots.
+// The check script searches the disk for the plaintext between boots, waits
+// for the writer's ready line before a random kill delay, and requires every
+// acknowledged write to be present in the verifier's count.
 
 private let pages = 36
 private func tag(_ text: StaticString) -> UnsafeRawBufferPointer {
@@ -275,6 +284,80 @@ private func third<M: TrfsMedia>(_ media: M, _ memory: Memory) -> UInt64 {
   return 0
 }
 
+// The power-loss stream: 600 numbered one-page writes, each its own anchor
+// transaction. Under emulation a transaction costs far more processor time
+// than the kill window leaves, so the machine is always killed mid-stream.
+private let streamChunks: UInt64 = 600
+
+private func streamByte(_ index: UInt64, _ at: Int) -> UInt8 {
+  if at < 8 { return UInt8(truncatingIfNeeded: index &>> UInt64(at * 8)) }
+  return UInt8(truncatingIfNeeded: index &* 131 &+ UInt64(at / 256) &+ 17)
+}
+
+private func printHexLine(_ prefix: StaticString, _ value: UInt64) {
+  print(prefix)
+  var shift = 60
+  while shift >= 0 {
+    let nibble = UInt8(truncatingIfNeeded: value &>> UInt64(shift)) & 0xf
+    console(nibble + (nibble < 10 ? 0x30 : 0x57))
+    shift -= 4
+  }
+  console(0x0a)
+}
+
+private func crashWrite<M: TrfsMedia>(_ media: M, _ memory: Memory) -> UInt64 {
+  for i in 0..<4096 { memory.output[i] = 0 }
+  // Provision the blank anchors as plaintext zeros, then format.
+  guard media.write(0, from: .init(memory.output)), media.write(1, from: .init(memory.output)),
+    var volume = TrfsVolume(media: media, scratch: memory.scratch), volume.formatBlank()
+  else { return 60 }
+  guard let file = volume.create(1, nameBytes: tag("stream"), kind: .file) else { return 61 }
+  // The script kills the machine only after this line, so the verifier boot
+  // always has a formatted volume with the stream file in it.
+  print("BLOCKGUEST READY ")
+  console(0x0a)
+  let page = UnsafeMutableRawBufferPointer(rebasing: memory.source[0..<4096])
+  var index = UInt64(0)
+  while index < streamChunks {
+    for i in 0..<4096 { page[i] = streamByte(index, i) }
+    guard
+      TrfsFileData.write(
+        volume: &volume, file: file, offset: index * 4096, bytes: .init(page),
+        mergePage: memory.merge) == 4096
+    else { return 62 }
+    // The write returned, so its anchor is durable: the write is acknowledged.
+    printHexLine("ACK ", index)
+    index += 1
+  }
+  return 0
+}
+
+private func crashVerify<M: TrfsMedia>(_ media: M, _ memory: Memory) -> UInt64 {
+  guard var volume = TrfsVolume(media: media, scratch: memory.scratch), volume.mount(),
+    let root = volume.snapshot
+  else { return 70 }
+  guard case .file(let file) = volume.lookup(1, nameBytes: tag("stream"), in: root)
+  else { return 71 }
+  // Every write was one whole page at the end of the file in one transaction,
+  // so a correct length is a whole number of pages, and the pages are a
+  // prefix of the numbered stream: no gaps, no tears, no partial contents.
+  guard let length = volume.length(file, in: root), length % 4096 == 0 else { return 72 }
+  let count = length / 4096
+  var index = UInt64(0)
+  while index < count {
+    guard volume.readPage(file, index: index, in: root, into: memory.output) == 4096
+    else { return 73 }
+    var i = 0
+    while i < 4096 {
+      guard memory.output[i] == streamByte(index, i) else { return 74 }
+      i += 1
+    }
+    index += 1
+  }
+  printHexLine("STREAM ", count)
+  return 0
+}
+
 private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt64) {
   let memory = Memory(base: base)
   for i in 0..<(pages * 4096) { (base + i).storeBytes(of: 0, as: UInt8.self) }
@@ -347,6 +430,8 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
     case 1: step = first(media, memory, swaps: true)
     case 2: step = second(media, memory)
     case 3: step = third(media, memory)
+    case 5: step = crashWrite(media, memory)
+    case 6: step = crashVerify(media, memory)
     default: step = 10
     }
     if step == 0, channel.pointee.link.plaintext != 0 { step = 51 }
@@ -357,8 +442,9 @@ private func run(_ base: UnsafeMutableRawPointer) -> (stage: UInt64, step: UInt6
   let link = channel.pointee.link.served
   // Stage 1 formats (one whole-volume discard) and starts swap (one extent
   // discard), stage 2 starts swap on the existing extent, stage 4 formats
-  // the clear control, and stage 3 issues no discard.
-  let expectedDiscards: UInt64 = stage == 1 ? 2 : stage == 2 || stage == 4 ? 1 : 0
+  // the clear control, stage 5 formats the power-loss volume, and stages 3
+  // and 6 issue no discard.
+  let expectedDiscards: UInt64 = stage == 1 ? 2 : stage == 2 || stage == 4 || stage == 5 ? 1 : 0
   guard link > before, channel.pointee.link.refused == 0,
     channel.pointee.link.discards == expectedDiscards,
     channel.pointee.link.lowest >= firstLBA,

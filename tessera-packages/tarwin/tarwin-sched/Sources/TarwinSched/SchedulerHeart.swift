@@ -507,6 +507,17 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   @_semantics("tarwin.context.any")
   public var thermalThrottlePolicy: ThermalThrottlePolicy? { cpu.thermalThrottlePolicy }
 
+  /// Install or clear the job-freeze user-return veto without choosing
+  /// again: the form for a CPU other than the one this heart runs on, whose
+  /// registers only it can switch. True means the thread exists and carries
+  /// the requested state; the caller follows a change with the CPU's
+  /// reschedule interrupt, where `dispatch` applies it.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func stateUserReturnStop(_ id: UInt64, stopped: Bool, now: UInt64) -> Bool {
+    cpu.setStoppedAtUserReturn(id, stopped: stopped, now: now)
+  }
+
   /// Mark a thread stopped at its user-return boundary and redispatch. The
   /// job/first-entry composer calls this only after its own freeze gate has
   /// committed the stop; the heart then performs the machine switch instead
@@ -514,7 +525,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func stopAtUserReturn(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
-    guard cpu.setStoppedAtUserReturn(id, stopped: true, now: now) else { return nil }
+    guard stateUserReturnStop(id, stopped: true, now: now) else { return nil }
     return dispatch(now: now)
   }
 
@@ -524,7 +535,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func releaseFromUserReturnStop(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
-    guard cpu.setStoppedAtUserReturn(id, stopped: false, now: now) else { return nil }
+    guard stateUserReturnStop(id, stopped: false, now: now) else { return nil }
     return dispatch(now: now)
   }
 

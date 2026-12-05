@@ -21,6 +21,14 @@ public enum X64UserCET {
   public static let legacyInterworkEnable: UInt64 = 1 << 3
   public static let noTrackEnable: UInt64 = 1 << 4
   public static let suppressDisable: UInt64 = 1 << 5
+  /// Bits ten and eleven are not configuration bypasses: they are the
+  /// indirect-branch tracking machine's SUPPRESS and WAIT_ENDBR state, which
+  /// must survive exactly across a thread migration just like the control bits.
+  public static let suppress: UInt64 = 1 << 10
+  public static let waitForEndBranch: UInt64 = 1 << 11
+  public static let architecturalMask: UInt64 = shadowStackEnable | shadowStackWriteEnable
+    | indirectBranchTrackingEnable | legacyInterworkEnable | noTrackEnable | suppressDisable
+    | suppress | waitForEndBranch
 
   /// Backward-edge and forward-edge integrity active for user code. WRUSS
   /// remains available to privileged construction code through supervisor
@@ -28,6 +36,33 @@ public enum X64UserCET {
   /// Legacy interworking and NOTRACK are clear because Tarwin user images are
   /// built with ENDBR coverage and must not carry an IBT bypass.
   public static let tarwinUser = shadowStackEnable | indirectBranchTrackingEnable
+
+  /// Whether a captured or replacement control word is one Tarwin may return
+  /// to ring three. Shadow-stack and IBT enforcement are mandatory; WRSS,
+  /// legacy interworking and NOTRACK are architectural bypasses Tarwin never
+  /// grants; reserved bits must be zero. SUPPRESS_DISABLE remains admitted
+  /// image policy, while SUPPRESS and WAIT_ENDBR are the execution state a
+  /// captured frame must be able to carry exactly.
+  @_semantics("tarwin.context.any")
+  public static func validTarwinState(_ value: UInt64) -> Bool {
+    value & ~architecturalMask == 0
+      && value & shadowStackEnable != 0
+      && value & indirectBranchTrackingEnable != 0
+      && value & (shadowStackWriteEnable | legacyInterworkEnable | noTrackEnable) == 0
+  }
+}
+
+/// Validate the control-flow state an x64 frame carries for user return. The
+/// shadow-stack pointer is architectural thread state and therefore must be
+/// an aligned canonical user address; proving that it names the thread's own
+/// live shadow-stack page remains memory-composition work.
+@_semantics("tarwin.context.any")
+public func x64ValidUserControlFlowState(
+  control: UInt64, shadowStackPointer: UInt64, la57: Bool = false
+) -> Bool {
+  X64UserCET.validTarwinState(control)
+    && shadowStackPointer & 7 == 0
+    && x64CanonicalUserAddress(shadowStackPointer, la57: la57)
 }
 
 /// Final 4 KiB user shadow-stack leaf.  Intel requires Write=0 and Dirty=1

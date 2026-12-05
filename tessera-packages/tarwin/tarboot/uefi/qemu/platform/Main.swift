@@ -3,8 +3,9 @@
 // 6.3 FADT, so tarboot rightly refuses the machine (TARWIN-B0004) before it
 // does anything else. This program is what firmware starts instead: it
 // raises the two reported versions to UEFI 2.10 and ACPI 6.5, keeping the
-// system table's CRC and the FADT's checksum valid, and publishes a small
-// supplemental flattened device tree as conforming firmware may. It then
+// system table's CRC and the FADT's checksum valid, and publishes a
+// supplemental flattened device tree as conforming firmware may — on
+// aarch64 one describing the machine itself (DeviceTree.swift). It then
 // loads and starts `\EFI\TARWIN\TARBOOT.EFI` from the volume it came from,
 // through firmware's own LoadImage, so Secure Boot still decides whether
 // tarboot runs. The tree makes the QEMU runner prove decision BO-098's UEFI
@@ -38,10 +39,18 @@ func guid(
 
 /// A version-17 flattened tree holding only the empty root node. QEMU's
 /// machine description remains ACPI; this is the supplemental tree section
-/// 6.3's overlays may alter. One loader-data page carries it, and the page is
-/// deliberately never freed: the tree must remain owned and resident after
-/// tarboot exits boot services.
-func installPlatformDeviceTree(_ boot: UnsafeRawPointer) -> Bool {
+/// 6.3's overlays may alter. The pages carrying it are deliberately never
+/// freed: the tree must remain owned and resident until tarboot has copied
+/// it into its own loader-owned backing (decision BO-098).
+///
+/// On aarch64 the tree describes the machine: memory, processors, the GIC
+/// the MADT states, the timer, PSCI, the console UART and the firmware
+/// configuration device (`DeviceTree.swift`), so a kernel reading its
+/// interrupt controller from the device tree finds the machine it runs on.
+/// What the machine cannot tell — no MADT or no GIC in it, no conventional
+/// memory at the RAM base — leaves the tree the empty root node it always
+/// was, as it stays on x64 and rv64 where ACPI is the whole description.
+func installPlatformDeviceTree(_ boot: UnsafeRawPointer, system: UnsafeRawPointer) -> Bool {
   typealias AllocatePages =
     @convention(c) (UInt32, UInt32, UInt, UnsafeMutablePointer<UInt64>) -> Status
   typealias InstallConfigurationTable =
@@ -49,6 +58,32 @@ func installPlatformDeviceTree(_ boot: UnsafeRawPointer) -> Bool {
   guard let allocatePages = boot.load(fromByteOffset: 40, as: AllocatePages?.self),
     let installTable = boot.load(fromByteOffset: 184, as: InstallConfigurationTable?.self)
   else { return false }
+  var address: UInt64 = 0
+  #if arch(arm64)
+    // Eight loader-data pages: four for the tree, one of strings scratch
+    // and three the memory map is read into first.
+    guard allocatePages(0, 2, 8, &address) == 0,
+      let base = UnsafeMutableRawPointer(bitPattern: UInt(address))
+    else { return false }
+    for index in 0..<(8 * 4096) { base.storeBytes(of: 0, toByteOffset: index, as: UInt8.self) }
+    let treeBytes = machineTree(
+      boot, system: system, into: base, scratch: base.advanced(by: 4 * 4096))
+    if treeBytes == 0 {
+      installEmptyTree(into: base)
+    }
+  #else
+    guard allocatePages(0, 2, 1, &address) == 0,
+      let base = UnsafeMutableRawPointer(bitPattern: UInt(address))
+    else { return false }
+    installEmptyTree(into: base)
+  #endif
+  var deviceTreeTable = guid(
+    0xb1b6_21d5, 0xf19c, 0x41a5, (0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0))
+  return withUnsafePointer(to: &deviceTreeTable) { installTable($0, UnsafeRawPointer(base)) == 0 }
+}
+
+/// A version-17 flattened tree holding only the empty root node.
+func installEmptyTree(into base: UnsafeMutableRawPointer) {
   let tree: InlineArray<72, UInt8> = [
     0xd0, 0x0d, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x48,
     0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x48,
@@ -60,18 +95,63 @@ func installPlatformDeviceTree(_ boot: UnsafeRawPointer) -> Bool {
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x09,
   ]
-  var address: UInt64 = 0
-  // AllocateAnyPages, EfiLoaderData, one page.
-  guard allocatePages(0, 2, 1, &address) == 0,
-    let base = UnsafeMutableRawPointer(bitPattern: UInt(address))
-  else { return false }
   for index in 0..<tree.count {
     base.storeBytes(of: tree[index], toByteOffset: index, as: UInt8.self)
   }
-  var deviceTreeTable = guid(
-    0xb1b6_21d5, 0xf19c, 0x41a5, (0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0))
-  return withUnsafePointer(to: &deviceTreeTable) { installTable($0, UnsafeRawPointer(base)) == 0 }
 }
+
+#if arch(arm64)
+  /// Builds the machine's device tree into `output` (four zeroed pages)
+  /// with `scratch` (one page, reused after the memory map is read) for the
+  /// strings block. Returns the tree's length, or zero when the machine's
+  /// evidence does not describe one.
+  func machineTree(
+    _ boot: UnsafeRawPointer, system: UnsafeRawPointer,
+    into output: UnsafeMutableRawPointer, scratch: UnsafeMutableRawPointer
+  ) -> Int {
+    typealias GetMemoryMap = @convention(c) (
+      UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer,
+      UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt32>
+    ) -> Status
+    guard let getMemoryMap = boot.load(fromByteOffset: 56, as: GetMemoryMap?.self),
+      let madt = findACPITable(system, signature: 0x4349_5041)  // "APIC"
+    else { return 0 }
+    let madtBytes = Int(madt.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+    guard madtBytes >= 44, madtBytes < 4096 else { return 0 }
+
+    // The memory map after the scratch page: the map of a QEMU machine is
+    // small, but firmware fragments it; three pages are generous.
+    let mapBuffer = scratch.advanced(by: 4096)
+    var mapSize: UInt = 3 * 4096
+    var mapKey: UInt = 0
+    var descriptorSize: UInt = 0
+    var descriptorVersion: UInt32 = 0
+    guard getMemoryMap(&mapSize, mapBuffer, &mapKey, &descriptorSize, &descriptorVersion) == 0,
+      mapSize <= 3 * 4096, descriptorSize >= 40
+    else { return 0 }
+    let memory = machineMemoryBytes(
+      UnsafeRawPointer(mapBuffer), mapBytes: Int(mapSize), stride: Int(descriptorSize))
+    guard memory != 0 else { return 0 }
+
+    var mpidrs = InlineArray<64, UInt64>(repeating: 0)
+    let facts = withUnsafeMutablePointer(to: &mpidrs) { buffer in
+      buffer.withMemoryRebound(to: UInt64.self, capacity: 64) {
+        readMADT(UnsafeRawPointer(madt), bytes: madtBytes, processors: $0, capacity: 64)
+      }
+    }
+    guard facts.processorCount != 0, facts.processorCount <= 64 else { return 0 }
+    return withUnsafePointer(to: mpidrs) { buffer in
+      buffer.withMemoryRebound(to: UInt64.self, capacity: 64) {
+        buildMachineTree(
+          output: output, capacity: 4 * 4096,
+          strings: scratch, stringsCapacity: 4096,
+          memoryBase: 0x4000_0000, memoryBytes: memory,
+          processors: UnsafePointer($0), processorCount: facts.processorCount,
+          facts: facts)
+      }
+    }
+  }
+#endif
 
 func say(_ system: UnsafeRawPointer, _ text: StaticString) {
   typealias OutputString = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt16>) -> Status
@@ -88,9 +168,10 @@ func say(_ system: UnsafeRawPointer, _ text: StaticString) {
   }
 }
 
-/// The FADT reached from the ACPI 2.0 configuration table, when the chain to
-/// it is well formed.
-func findFADT(_ system: UnsafeRawPointer) -> UnsafeMutableRawPointer? {
+/// The ACPI table of the given four-byte signature (as the little-endian
+/// word at the table's start) reached from the ACPI 2.0 configuration
+/// table, when the chain to it is well formed.
+func findACPITable(_ system: UnsafeRawPointer, signature: UInt32) -> UnsafeMutableRawPointer? {
   let acpi20 = guid(0x8868_e871, 0xe4f1, 0x11d3, (0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81))
   let count = system.load(fromByteOffset: 104, as: UInt.self)
   guard let entries = system.load(fromByteOffset: 112, as: UnsafeRawPointer?.self), count < 4096
@@ -112,11 +193,16 @@ func findFADT(_ system: UnsafeRawPointer) -> UnsafeMutableRawPointer? {
       let address = xsdt.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
       offset += 8
       guard let table = UnsafeMutableRawPointer(bitPattern: UInt(address)) else { continue }
-      // "FACP"
-      if table.loadUnaligned(as: UInt32.self) == 0x5043_4146 { return table }
+      if table.loadUnaligned(as: UInt32.self) == signature { return table }
     }
   }
   return nil
+}
+
+/// The FADT reached from the ACPI 2.0 configuration table, when the chain to
+/// it is well formed.
+func findFADT(_ system: UnsafeRawPointer) -> UnsafeMutableRawPointer? {
+  findACPITable(system, signature: 0x5043_4146)  // "FACP"
 }
 
 @_cdecl("efi_main")
@@ -137,7 +223,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeMutableRawPointe
   typealias StartImage =
     @convention(c) (UnsafeRawPointer, UnsafeMutablePointer<UInt>?, UnsafeMutableRawPointer?)
     -> Status
-  guard installPlatformDeviceTree(boot) else { return unsupported }
+  guard installPlatformDeviceTree(boot, system: UnsafeRawPointer(system)) else { return unsupported }
   guard let handleProtocol = boot.load(fromByteOffset: 152, as: HandleProtocol?.self),
     let loadImage = boot.load(fromByteOffset: 200, as: LoadImage?.self),
     let startImage = boot.load(fromByteOffset: 208, as: StartImage?.self),

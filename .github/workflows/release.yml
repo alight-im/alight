@@ -58,7 +58,11 @@ name: Release
 # - after publication the asset set is reconciled to exactly what the plan
 #   promised (stale assets from a superseded attempt are deleted) and every
 #   published asset is downloaded back and compared byte-for-byte with the
-#   build, so a partial or corrupted upload can never pass for a release;
+#   build, so a partial or corrupted upload can never pass for a release.
+#   Publication, reconciliation and round-trip verification are scripts the
+#   automation regression suite exercises against a fake release backend —
+#   including dropped responses after applied mutations — rather than shell
+#   embedded in this workflow, which only a parse check could ever cover;
 # - every release binary is built from scratch in two independent exports of
 #   the tagged commit and the hashes must match, so a release artifact is
 #   always reproducible from its tag rather than depending on checkout paths,
@@ -451,124 +455,23 @@ jobs:
           # or been created at another commit while the binaries were built.
           bash .github/scripts/check_release_tag.sh "$TAG" "$GITHUB_SHA"
 
-          publish_release() {
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              # A previous attempt can create the release and then fail while
-              # uploading. Resuming at the same commit replaces every generated
-              # asset instead of being permanently blocked by the tag. Assets a
-              # superseded plan left behind are reconciled below.
-              echo "release $TAG exists; replacing its generated assets"
-              gh release upload "$TAG" dist/* --clobber || return
-            elif [ -n "$NOTES_FILE" ]; then
-              gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
-                --notes-file "$NOTES_FILE" dist/* || return
-            else
-              gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
-                --generate-notes dist/* || return
-            fi
-          }
-
-          # Publication is idempotent: creation includes the deterministic
-          # notes and asset bytes, while upload uses --clobber. If the network
-          # drops a response after GitHub applied the mutation, the retry sees
-          # the release and completes the upload rather than either missing
-          # that partial success or masking a persistent failure as green.
-          if ! publish_release; then
-            echo "publication attempt failed; retrying once after a backoff" >&2
-            sleep 20
-            publish_release
+          # Publication — create or resume, idempotently retried — is a
+          # script the automation regression suite exercises against a fake
+          # release backend rather than shell embedded in this workflow.
+          args=("$TAG" dist "$GITHUB_SHA")
+          if [ -n "$NOTES_FILE" ]; then
+            args+=("$NOTES_FILE")
           fi
+          bash .github/scripts/publish_release.sh "${args[@]}"
       - name: Reconcile the published asset set
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          set -euo pipefail
-          # A resumed publication can carry assets an earlier revision of the
-          # plan generated but this run did not. The release must hold exactly
-          # the planned artifact set, so anything not in dist is deleted.
-          assets=
-          fetched=0
-          for attempt in 1 2; do
-            if assets=$(gh release view "$TAG" --json assets \
-                --jq '.assets[].name'); then
-              fetched=1
-              break
-            fi
-            echo "asset-list attempt $attempt failed" >&2
-            [ "$attempt" -lt 2 ] && sleep 10
-          done
-          [ "$fetched" -eq 1 ] || {
-            echo "could not list published assets" >&2; exit 1; }
-
-          delete_asset() {
-            asset=$1
-            if gh release delete-asset "$TAG" "$asset" --yes; then
-              return 0
-            fi
-            # The delete mutation is small enough that a dropped response can
-            # mean GitHub nevertheless applied it. Treat that as success only
-            # after a fresh read proves the asset is gone; if it remains, the
-            # first failure was real and one retry is safe.
-            echo "delete of $asset failed; checking whether it was applied" >&2
-            sleep 10
-            remaining=$(gh release view "$TAG" --json assets \
-              --jq '.assets[].name') || return
-            if ! printf '%s\n' "$remaining" | grep -Fxq -- "$asset"; then
-              echo "delete of $asset was applied despite the failed response"
-              return 0
-            fi
-            gh release delete-asset "$TAG" "$asset" --yes
-          }
-
-          while IFS= read -r asset; do
-            [ -n "$asset" ] || continue
-            if [ ! -f "dist/$asset" ]; then
-              echo "deleting stale asset $asset"
-              delete_asset "$asset"
-            fi
-          done <<<"$assets"
+          bash .github/scripts/reconcile_release_assets.sh "$TAG" dist
       - name: Verify the published assets round-trip
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          set -euo pipefail
-          # Publishing is only proven when the assets GitHub serves download
-          # back byte-identical to what was built. A failed or partial upload
-          # that `gh` did not flag surfaces here instead of in a user's
-          # broken download.
-          mkdir -p verify
-          if ! gh release download "$TAG" --dir verify --skip-existing; then
-            # A partial download is not a clean base for --skip-existing:
-            # retrying over it could preserve a truncated file and condemn an
-            # otherwise good upload. Discard it before the one retry.
-            echo "asset download failed; discarding partial files" \
-              "and retrying once" >&2
-            sleep 15
-            rm -rf verify
-            mkdir -p verify
-            gh release download "$TAG" --dir verify --skip-existing
-          fi
-          failed=0
-          for f in dist/*; do
-            name=$(basename "$f")
-            if [ ! -f "verify/$name" ]; then
-              echo "published release is missing asset $name" >&2
-              failed=1
-              continue
-            fi
-            if ! cmp -s "$f" "verify/$name"; then
-              echo "published asset $name differs from the built binary" >&2
-              failed=1
-            fi
-          done
-          for f in verify/*; do
-            name=$(basename "$f")
-            if [ ! -f "dist/$name" ]; then
-              echo "published release carries unplanned asset $name" >&2
-              failed=1
-            fi
-          done
-          [ "$failed" -eq 0 ] || exit 1
-          echo "all published assets verified byte-identical"
+          bash .github/scripts/verify_release_assets.sh "$TAG" dist verify

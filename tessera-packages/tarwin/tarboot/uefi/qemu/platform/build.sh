@@ -27,7 +27,7 @@ if [ -z "$pe" ]; then
   machine="-Xcc -mstrict-align -Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax -Xllvm -max-jump-table-size=0"
   # shellcheck disable=SC2086
   nice -n 10 "$swiftc" $flags $machine -module-name PlatformStandIn -c \
-    -o "$out/platform.o" "$here/Main.swift"
+    -o "$out/platform.o" "$here/Main.swift" "$here/DeviceTree.swift"
   # shellcheck disable=SC2086
   nice -n 10 "$swiftc" $flags $machine -module-name PlatformRuntime -c \
     -o "$out/platform-runtime.o" "$here/../../../soc/Runtime.swift"
@@ -42,7 +42,7 @@ if [ -z "$pe" ]; then
 fi
 # shellcheck disable=SC2086
 nice -n 10 "$swiftc" $flags -module-name PlatformStandIn -emit-ir -o "$out/platform.ll" \
-  "$here/Main.swift"
+  "$here/Main.swift" "$here/DeviceTree.swift"
 # shellcheck disable=SC2086
 nice -n 10 "$swiftc" $flags -module-name PlatformRuntime -emit-ir -o "$out/platform-runtime.ll" \
   "$here/../../../soc/Runtime.swift"

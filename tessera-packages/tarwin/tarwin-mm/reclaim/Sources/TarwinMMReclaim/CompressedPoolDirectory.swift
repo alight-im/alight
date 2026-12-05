@@ -46,6 +46,11 @@ public struct SegmentRecord {
   /// the last access: the segment-level coldness summary swap ordering
   /// reads, so that ordering never walks blocks.
   public var coldestAge: UInt8
+  /// The smallest reclaim-path LZ4 block age reported at the last aging
+  /// epoch. This is separate from `coldestAge` because swap ordering covers
+  /// every compressed block while zstd recompression may select only blocks
+  /// still in the reclaim-path codec. 255 means no live LZ4 block.
+  public var coldestLZ4Age: UInt8
   /// Epoch at which the segment was last the victim of a compaction or
   /// swap-out attempt, so the compactor never churns one segment twice
   /// while others wait.
@@ -57,6 +62,7 @@ public struct SegmentRecord {
     liveBytes = 0
     pageCount = 0
     coldestAge = 0
+    coldestLZ4Age = 255
     lastVictimEpoch = 0
   }
 }
@@ -276,6 +282,38 @@ public struct CompressedPoolDirectory: ~Copyable {
   public mutating func noteColdestAge(_ segment: Int, age: UInt8) {
     guard records.indices.contains(segment), records[segment].state != .free else { return }
     records[segment].coldestAge = age
+  }
+
+  /// The aging epoch's codec-specific report of one segment's coldest live
+  /// reclaim-path LZ4 block. Keeping this beside the all-block coldness is
+  /// what lets background recompression choose a segment from fixed pool
+  /// records rather than probing every segment's block index.
+  public mutating func noteColdestLZ4Age(_ segment: Int, age: UInt8) {
+    guard records.indices.contains(segment), records[segment].state != .free else { return }
+    records[segment].coldestLZ4Age = age
+  }
+
+  /// The zstd recompression victim: the active-or-sealed segment whose
+  /// coldest reclaim-path LZ4 block reaches the coldest threshold, coldest
+  /// first and ties toward the lowest index. Compacting segments are excluded
+  /// because shrinking blocks that are already being moved would pay for
+  /// maintenance whose bytes are about to move; swapped segments no longer
+  /// hold compressed memory. The scan is over fixed segment records only.
+  public borrowing func pickRecompressionVictim(thresholds: ColdnessThresholds) -> Int? {
+    var victim = -1
+    var victimAge: UInt8 = 255
+    for i in records.indices {
+      let state = records[i].state
+      if state != .active && state != .sealed { continue }
+      if records[i].pageCount == 0 { continue }
+      let age = records[i].coldestLZ4Age
+      if !recompressionCandidate(age: age, thresholds: thresholds) { continue }
+      if victim < 0 || age < victimAge {
+        victim = i
+        victimAge = age
+      }
+    }
+    return victim < 0 ? nil : victim
   }
 
   /// Mark a segment written out wholesale.

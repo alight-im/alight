@@ -3293,3 +3293,115 @@ private func withMemorySpace(
     }
   }
 }
+
+/// §13.5 backing coordination (MM-245): the memory owner exposes the exact
+/// storage generation, sharing state and compressed-block identity behind
+/// every object page. Copy-on-write aliases must agree while they share a
+/// frame, and compression must replace the resident-frame generation rather
+/// than leave coordination keyed to storage that no longer owns the data.
+@Test func backingIdentityTracksExactStorageGenerations() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("create")
+      return
+    }
+    guard let hole = space.backingIdentity(of: parent, page: 0) else {
+      Issue.record("hole identity")
+      return
+    }
+    #expect(hole.storage == .demandZero)
+    #expect(hole.frame == -1)
+    #expect(hole.compressed == nil)
+    #expect(space.backingIdentity(of: parent, page: 1) == nil)
+
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer { inputMemory.deallocate() }
+    for i in 0..<4096 { inputMemory[i] = 0x5a }
+    let written = space.write(
+      parent, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+    #expect(written)
+    guard let resident = space.backingIdentity(of: parent, page: 0) else {
+      Issue.record("resident identity")
+      return
+    }
+    #expect(resident.storage == .residentFrame)
+    #expect(resident.frame >= 0)
+    #expect(resident.exclusive)
+
+    guard let clone = space.clone(parent) else {
+      Issue.record("clone")
+      return
+    }
+    guard let sharedParent = space.backingIdentity(of: parent, page: 0),
+      let sharedClone = space.backingIdentity(of: clone, page: 0)
+    else {
+      Issue.record("shared identities")
+      return
+    }
+    #expect(sharedParent == sharedClone)
+    #expect(sharedParent.frame == resident.frame)
+    #expect(!sharedParent.exclusive)
+
+    // A private write breaks copy-on-write sharing before compression. The
+    // parent receives a new resident generation while the clone keeps the
+    // original frame, and both frames are now exclusively owned.
+    inputMemory[0] = 0x5b
+    let copied = space.write(
+      parent, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+    #expect(copied)
+    guard let privateParent = space.backingIdentity(of: parent, page: 0),
+      let privateClone = space.backingIdentity(of: clone, page: 0)
+    else {
+      Issue.record("post-copy identities")
+      return
+    }
+    #expect(privateParent.storage == .residentFrame)
+    #expect(privateClone.storage == .residentFrame)
+    #expect(privateParent.exclusive && privateClone.exclusive)
+    #expect(privateParent.frame != privateClone.frame)
+    #expect(privateClone.frame == resident.frame)
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 73, storage: poolStorage, slots: slotBuffer) else {
+          Issue.record("compressed pool")
+          return
+        }
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+        defer { scratchMemory.deallocate() }
+        let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+        var table = TestTable()
+        // Compression replaces the parent's private resident generation with
+        // a compressed generation while the clone remains backed by the
+        // original resident frame. Their identities must now differ.
+        let compressed = space.compressPage(
+          parent, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+        #expect(compressed)
+        guard let compressedParent = space.backingIdentity(of: parent, page: 0),
+          let residentClone = space.backingIdentity(of: clone, page: 0)
+        else {
+          Issue.record("post-compression identities")
+          return
+        }
+        #expect(compressedParent.storage == .compressedBlock)
+        #expect(compressedParent.compressed != nil)
+        #expect(compressedParent.tagged)
+        #expect(residentClone.storage == .residentFrame)
+        #expect(residentClone.exclusive)
+        #expect(compressedParent != residentClone)
+        if let compressedBlock = compressedParent.compressed {
+          #expect(compressedBlock.segmentIdentity == 73)
+          #expect(compressedBlock.mutationSerial != 0)
+          #expect(compressedBlock.slotIndex >= 0)
+          #expect(compressedBlock.storedBytes != 0)
+        }
+
+        let parentDestroy = space.destroy(parent, compressedPool: &pool)
+        let cloneDestroy = space.destroy(clone, compressedPool: &pool)
+        #expect(parentDestroy && cloneDestroy)
+      }
+    }
+  }
+}

@@ -2,8 +2,8 @@
 // IMAGE-WIRE.md orders it and signed with the probe's identity: one
 // executable page, one writable data page fragment whose slots, TLS offset
 // and feature byte the loader binds, the loader-record directory describing
-// those bindings, a small PT_TLS template and the notes of an initial user
-// process.
+// those bindings, a small PT_TLS template, two ordered native initializers
+// and the notes of an initial user process.
 import TarwinLoader
 
 /// The code of the image: the indirect-branch landing pad the machine's
@@ -135,6 +135,19 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   // layout supplies the signed TP-relative block offset when binding.
   let featureBytes = little(UInt64(dataAt + 0x28), 8) + text(optionalFeature)
   let tlsOffsets = little(UInt64(dataAt + 0x30), 8) + little(4, 8)
+
+  // Two native initializers of the image's typed local entries. Their order
+  // is the canonical `(priority, function index)` order, deliberately not
+  // the order of the entries in the text: the guest proves that the loader
+  // emits exactly the signed order and none before the load is sealed.
+  func initializerRecord(_ entry: UInt64, priority: UInt64, index: UInt64) -> [UInt8] {
+    little(UInt64(codeAt) + entry, 8) + little(firstTag, 4) + little(priority, 2)
+      + little(0, 2) + little(index, 4)
+  }
+  let initializerBytes = [0x54, 0x49, 0x4e, 0x49] + little(1, 2) + little(0, 2)
+    + little(2, 4) + little(0, 4)
+    + initializerRecord(0x30, priority: 4, index: 9)
+    + initializerRecord(0x10, priority: 4, index: 11)
   let tables = [
     relative, authenticated, functionImport, runtime, dispatch, tlsOffsets, little(0, 4), featureBytes,
   ]
@@ -150,7 +163,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   for table in tables { directory += table }
 
-  let names = Array("\0.text\0.data\0.tirimport\0.tirfeat\0.note.tessera\0.tirload\0.data.rel.ro\0.tdata\0.tbss\0.shstrtab\0".utf8)
+  let names = Array("\0.text\0.data\0.tirimport\0.tirfeat\0.note.tessera\0.tirload\0.data.rel.ro\0.tdata\0.tbss\0.tirinit\0.shstrtab\0".utf8)
   let chain = identity.chain
   let envelope = Array("TSG1".utf8) + little(UInt64(chain.count), 4) + chain
     + [UInt8](repeating: 0, count: 64 + 3309)
@@ -161,16 +174,17 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
     + note(7, [1, 0]) + note(2, envelope)
 
   let directoryAt = metadataAt
-  let namesAt = directoryAt + directory.count
+  let initializerAt = directoryAt + directory.count
+  let namesAt = initializerAt + initializerBytes.count
   let sectionsAt = (namesAt + names.count + 7) & ~7
-  let notesAt = sectionsAt + 11 * 64
+  let notesAt = sectionsAt + 12 * 64
 
   var file = [UInt8](repeating: 0, count: notesAt + notes.count)
   func put(_ bytes: [UInt8], _ at: Int) { file.replaceSubrange(at..<at + bytes.count, with: bytes) }
   put([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0)
   put(little(3, 2) + little(UInt64(machine), 2) + little(1, 4) + little(UInt64(codeAt), 8)
     + little(64, 8) + little(UInt64(sectionsAt), 8) + little(0, 4) + little(64, 2)
-    + little(56, 2) + little(5, 2) + little(64, 2) + little(11, 2) + little(10, 2), 16)
+    + little(56, 2) + little(5, 2) + little(64, 2) + little(12, 2) + little(11, 2), 16)
   func program(
     _ index: Int, _ kind: UInt64, _ flags: UInt64, _ offset: Int, _ address: Int, _ bytes: Int,
     _ alignment: UInt64
@@ -200,6 +214,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   put(little(UInt64(codeAt + 0x20), 8), dataAt + 0x208)
   put([0x54, 0x4c, 0x53, 0x31, 0x32, 0x33, 0x34, 0x35], dataAt + 0x300)
   put(directory, directoryAt)
+  put(initializerBytes, initializerAt)
   put(names, namesAt)
   func section(
     _ index: Int, _ name: Int, _ kind: UInt64, _ flags: UInt64, _ address: Int, _ offset: Int,
@@ -218,7 +233,8 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   section(7, 76, 8, 0x403, dataAt + 0x308, dataAt + 0x308, 8, 8)
   section(8, 33, 7, 0, 0, notesAt, notes.count, 4)
   section(9, 47, 1, 0, 0, directoryAt, directory.count, 8)
-  section(10, 82, 3, 0, 0, namesAt, names.count, 1)
+  section(10, 82, 1, 0, 0, initializerAt, initializerBytes.count, 1)
+  section(11, 91, 3, 0, 0, namesAt, names.count, 1)
   put(notes, notesAt)
 
   // The build identifier covers the laid-out image; the signatures cover the
@@ -248,5 +264,14 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   else { return nil }
   put(identity.ed25519.sign(message) + identity.mldsa65.sign(message),
     signature.upperBound - (64 + 3309))
+  // Admission itself does not consume `.tirinit`; do not write a fixture whose
+  // initializer table the execution probe cannot validate.
+  guard file.withUnsafeBytes({ bytes in
+    guard let plan = inspectImageInitializers(
+      signed, file: bytes, machine: machine, context: .processMainThread)
+    else { return false }
+    return plan.count == 2
+  })
+  else { return nil }
   return file
 }

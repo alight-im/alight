@@ -65,6 +65,20 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   uses the same flat PE32+ form as tarboot's rv64 application (decision
   BO-094), and the rv64 validation machines need a Secure Boot EDK II build
   QEMU does not ship.
+  On aarch64 the stand-in's published device tree describes the machine
+  (`platform/DeviceTree.swift`): the RAM size from the memory map, every
+  processor and the GIC distributor, redistributor region and translation
+  service from the machine's own MADT, the architectural timer, PSCI, the
+  console UART and the firmware configuration device — what a kernel
+  composition reading its interrupt controller and processors from the
+  device tree needs of the machine it really runs on. What the machine
+  cannot tell leaves the tree the empty root node it was before, as it
+  stays on x64 and rv64. `platform/check-tree.sh` compiles the same source
+  on the host, builds the tree of a synthetic machine and requires the
+  description in it after a strict structural read; the generated tree
+  is also accepted by `armFirmwareInterrupts(deviceTree:)` in
+  tarwin-arch-aarch64, the kernel composition's own reader, finding the
+  distributor and every timer interrupt.
 - Device-tree overlays: UEFI's required description is ACPI, but firmware
   may also publish a flattened device tree. When it does and the measured
   boot set carries overlays, the application merges them into a loader-owned

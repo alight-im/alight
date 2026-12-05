@@ -721,6 +721,260 @@ else
     echo "skipped detect_dirty.swift tests: no swift toolchain on PATH"
 fi
 
+echo "== publish_release.sh / reconcile_release_assets.sh / verify_release_assets.sh =="
+
+# A fake gh release backend exercises the publication scripts end to end:
+# state is one directory per tag holding the asset files, so fixtures can
+# seed, inspect and corrupt the backend directly. Failure injection uses
+# GH_STUB_FAIL, a comma-separated list of once-only failures — upload,
+# create-applied, delete, delete-applied, download-partial — where the
+# *-applied variants apply the mutation and then drop the response, the
+# failure mode idempotent retry exists for.
+export RELEASE_RETRY_BACKOFF=0
+
+ghbin="$work/gh-bin"
+mkdir -p "$ghbin"
+cat > "$ghbin/gh" <<'GHSTUB'
+#!/bin/bash
+set -euo pipefail
+state=$GH_STUB_STATE
+[ "${1:-}" = release ] || exit 2
+op=${2:-}
+shift 2 || exit 2
+
+fired() {
+    key=$1
+    case ",${GH_STUB_FAIL:-}," in
+        *",$key,"*) ;;
+        *) return 1 ;;
+    esac
+    marker="$state/.fired-$key"
+    if [ -e "$marker" ]; then
+        return 1
+    fi
+    touch "$marker"
+    return 0
+}
+
+asset_args() {
+    # Copy the positional (non-flag) file arguments into the release. Flags
+    # that take a value consume the following argument so e.g. the notes file
+    # is never mistaken for an asset.
+    dest=$1; shift
+    skip=0
+    for a in "$@"; do
+        if [ "$skip" = 1 ]; then skip=0; continue; fi
+        case $a in
+            --target|--title|--notes-file|--jq|--repo) skip=1 ;;
+            --*) ;;
+            *) [ -f "$a" ] && cp "$a" "$dest/" ;;
+        esac
+    done
+}
+
+case $op in
+    view)
+        tag=$1; shift
+        [ -d "$state/$tag" ] || exit 1
+        for a in "$@"; do
+            if [ "$a" = "--json" ]; then
+                ls "$state/$tag"
+                exit 0
+            fi
+        done
+        exit 0
+        ;;
+    create)
+        tag=$1; shift
+        mkdir -p "$state/$tag"
+        asset_args "$state/$tag" "$@"
+        if fired create-applied; then
+            exit 1
+        fi
+        ;;
+    upload)
+        tag=$1; shift
+        [ -d "$state/$tag" ] || exit 1
+        if fired upload; then
+            exit 1
+        fi
+        asset_args "$state/$tag" "$@"
+        ;;
+    delete-asset)
+        tag=$1
+        asset=$2
+        if fired delete; then
+            exit 1
+        fi
+        if fired delete-applied; then
+            rm -f "$state/$tag/$asset"
+            exit 1
+        fi
+        rm -f "$state/$tag/$asset"
+        ;;
+    download)
+        tag=$1; shift
+        [ -d "$state/$tag" ] || exit 1
+        dir=.
+        while [ "$#" -gt 0 ]; do
+            case $1 in
+                --dir) dir=$2; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        if fired download-partial; then
+            # A truncated first asset is the dangerous partial: a retry that
+            # does not discard it preserves the corruption through
+            # --skip-existing and condemns the whole release.
+            first=$(ls "$state/$tag" | head -1)
+            [ -n "$first" ] && echo truncated > "$dir/$first"
+            exit 1
+        fi
+        for f in "$state/$tag"/*; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f")
+            [ -e "$dir/$name" ] || cp "$f" "$dir/"
+        done
+        ;;
+    *) exit 2 ;;
+esac
+GHSTUB
+chmod +x "$ghbin/gh"
+export PATH="$ghbin:$PATH"
+
+pub_state="$work/gh-state"
+pub_dist="$work/pub-dist"
+pub_tag=pkg-26.1.0
+export GH_STUB_STATE="$pub_state"
+
+new_pub_fixture() {
+    # The verify scratch directory is reset too: --skip-existing legitimately
+    # preserves files across downloads, so a stale correct byte copy from a
+    # previous fixture would mask a missing or corrupt published asset.
+    rm -rf "$pub_state" "$pub_dist" "$work/verify"
+    mkdir -p "$pub_state" "$pub_dist"
+    echo "linux-binary-bytes" > "$pub_dist/tool-linux-arm64"
+    echo "macos-binary-bytes" > "$pub_dist/tool-macos-arm64"
+    printf 'stored notes\n' > "$work/pub-notes.md"
+    GH_STUB_FAIL=
+}
+
+new_pub_fixture
+check "fresh create publishes" 0 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef "$work/pub-notes.md"
+check "create landed the linux asset" 0 \
+    cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
+check "create landed the macos asset" 0 \
+    cmp "$pub_state/$pub_tag/tool-macos-arm64" "$pub_dist/tool-macos-arm64"
+
+new_pub_fixture
+check "create without notes uses generated notes" 0 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+
+new_pub_fixture
+check "missing arguments rejected" 2 \
+    bash "$scripts/publish_release.sh" "$pub_tag"
+
+new_pub_fixture
+mkdir "$work/empty-dist"
+check "empty dist refused" 1 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$work/empty-dist" deadbeef
+
+new_pub_fixture
+echo stale > "$pub_state/.keep"
+mkdir -p "$pub_state/$pub_tag"
+echo old-bytes > "$pub_state/$pub_tag/tool-linux-arm64"
+check "existing release resumes through clobber upload" 0 \
+    bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef "$work/pub-notes.md"
+check "resume replaced the stale asset" 0 \
+    cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+check "dropped upload response retried" 0 \
+    env GH_STUB_FAIL=upload bash "$scripts/publish_release.sh" "$pub_tag" "$pub_dist" deadbeef
+check "retried upload landed the assets" 0 \
+    cmp "$pub_state/$pub_tag/tool-macos-arm64" "$pub_dist/tool-macos-arm64"
+
+new_pub_fixture
+check "create applied then response dropped resumes" 0 \
+    env GH_STUB_FAIL=create-applied bash "$scripts/publish_release.sh" \
+        "$pub_tag" "$pub_dist" deadbeef "$work/pub-notes.md"
+check "resumed create carries both assets" 0 \
+    bash -c "cmp '$pub_state/$pub_tag/tool-linux-arm64' '$pub_dist/tool-linux-arm64' && cmp '$pub_state/$pub_tag/tool-macos-arm64' '$pub_dist/tool-macos-arm64'"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo superseded > "$pub_state/$pub_tag/old-asset"
+check "stale asset reconciled away" 0 \
+    bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+check "stale asset is gone" 1 \
+    test -e "$pub_state/$pub_tag/old-asset"
+check "planned asset survives reconciliation" 0 \
+    cmp "$pub_state/$pub_tag/tool-linux-arm64" "$pub_dist/tool-linux-arm64"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo superseded > "$pub_state/$pub_tag/old-asset"
+check "dropped delete response retried" 0 \
+    env GH_STUB_FAIL=delete bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+check "retried delete removed the asset" 1 \
+    test -e "$pub_state/$pub_tag/old-asset"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo superseded > "$pub_state/$pub_tag/old-asset"
+check "delete applied despite dropped response is success" 0 \
+    env GH_STUB_FAIL=delete-applied bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+
+new_pub_fixture
+check "unlistable release refused" 1 \
+    bash "$scripts/reconcile_release_assets.sh" "$pub_tag" "$pub_dist"
+expect_in "unlistable refusal names the cause" "could not list published assets"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+check "round-trip verification passes" 0 \
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+expect_in "verification announces byte-identity" "byte-identical"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist/tool-linux-arm64" "$pub_state/$pub_tag/"
+check "missing published asset refused" 1 \
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+expect_in "missing refusal names the asset" "missing asset tool-macos-arm64"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo corrupted > "$pub_state/$pub_tag/tool-linux-arm64"
+check "differing published asset refused" 1 \
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+expect_in "differing refusal names the asset" "differs from the built binary"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+echo unplanned > "$pub_state/$pub_tag/extra-asset"
+check "unplanned published asset refused" 1 \
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+expect_in "unplanned refusal names the asset" "unplanned asset extra-asset"
+
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+check "truncated partial download discarded and retried" 0 \
+    env GH_STUB_FAIL=download-partial bash "$scripts/verify_release_assets.sh" \
+        "$pub_tag" "$pub_dist" "$work/verify"
+expect_in "partial retry still proves byte-identity" "byte-identical"
+
+new_pub_fixture
+
 echo "== release.yml structural checks =="
 
 structural_failed=0

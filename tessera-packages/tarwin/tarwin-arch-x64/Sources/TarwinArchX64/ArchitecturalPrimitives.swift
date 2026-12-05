@@ -345,9 +345,10 @@
   }
 
   /// Enter user execution with a complete validated frame, installing the
-  /// user TCB in FS base and the thread's user shadow-stack pointer first.
-  /// The transition is noreturn; a return means the composition linked a
-  /// corrupt primitive.
+  /// user TCB in FS base, arming Tarwin's mandatory user shadow-stack and
+  /// indirect-branch controls, and publishing the thread's user shadow-stack
+  /// pointer first. The transition is noreturn; a return means the composition
+  /// linked a corrupt primitive.
   @_semantics("tarwin.context.any")
   @unsafe public func enterX64UserFrame(
     frame: UInt64, kernelStackTop: UInt64, fsBase: UInt64, userShadowStackPointer: UInt64,
