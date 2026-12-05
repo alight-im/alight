@@ -45,6 +45,7 @@ let package = Package(
     .package(path: "../../tarwin-trace"),
     .package(path: "../../tarwin-update"),
     .package(path: "../../tarwin-image"),
+    .package(path: "../../tarwin-hv"),
     .package(path: "../../trfs"),
   ],
   targets: [
@@ -93,6 +94,7 @@ let package = Package(
         .product(name: "TarwinUpdateHosted", package: "tarwin-update"),
         .product(name: "TarwinImage", package: "tarwin-image"),
         .product(name: "TarwinImageLink", package: "tarwin-image"),
+        .product(name: "TarwinHV", package: "tarwin-hv"),
         .product(name: "TRFS", package: "TRFS"),
         .product(name: "TarbootSet", package: "Tarboot"),
         .product(name: "KCore", package: "kcore"),

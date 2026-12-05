@@ -52,8 +52,10 @@ public struct DebugTransport: ~Copyable {
   /// breakpoint. The stub publishes the protocol stop reply only after the
   /// session state proves that this event belongs to a machine the debugger
   /// had resumed; after it, stopped-machine packets are honored again. Pass
-  /// the exact trap cause whenever the architecture knows it. Nil means the
-  /// transport's own evidence: a stop requested by the protocol interrupt
+  /// the exact trap cause whenever the architecture knows it, with `thread`
+  /// the processor that raised a breakpoint or watchpoint cause; later
+  /// thread-stop answers attribute that cause only to its owner. Nil means
+  /// the transport's own evidence: a stop requested by the protocol interrupt
   /// byte, or an otherwise unexplained trap.
   public mutating func machineStopped(
     thread: UInt64 = 0, cause: DebugStopCause? = nil, send: (UInt8) -> Void
@@ -98,7 +100,7 @@ public struct DebugTransport: ~Copyable {
     send: (UInt8) -> Void
   ) -> Bool {
     let exactCause = cause ?? (interruptRequested ? DebugStopCause.interrupt : .trap)
-    guard connected, stop.stopEvent(cause: exactCause) else { return false }
+    guard connected, stop.stopEvent(cause: exactCause, thread: thread) else { return false }
     interruptRequested = false
     replyStop(
       thread: thread, cause: exactCause,
