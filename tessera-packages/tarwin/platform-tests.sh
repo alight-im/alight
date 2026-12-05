@@ -249,11 +249,84 @@ swift_suite_selected() {
     return 1
 }
 
+# Host SwiftPM execution evidence. A zero-test suite, a mistyped filter that
+# selects nothing or a suite every case of which the host skips exits green at
+# the command layer on several SwiftPM versions while carrying no integration
+# evidence at all. The harness therefore requires positive execution evidence
+# before it accepts a green exit. XCTest is the serial runner's evidence in
+# its own result lines (`Test Case ... passed`; skipped cases do not carry
+# that verdict), while Swift Testing writes xUnit beside it. Swift Testing
+# writes the sibling `<name>-swift-testing.xml` when a package mixes the two
+# test libraries; count both files. The count is a tag scan rather than XML
+# deserialization: the harness needs only whether test-case evidence exists,
+# and concatenating the two independent documents is sufficient for that
+# count. XCTest's own xUnit output exists only in SwiftPM's parallel runner,
+# so switching every suite to parallel execution merely for accounting would
+# change the behavior under test rather than measure it.
+swift_suite_xunit_tag_counts() {
+    swift_xunit_file=$1
+    swift_testing_xunit_file=${swift_xunit_file%.xml}-swift-testing.xml
+    swift_xunit_present=
+    for swift_xunit_input in "$swift_xunit_file" "$swift_testing_xunit_file"; do
+        if [ -f "$swift_xunit_input" ]; then
+            swift_xunit_present=yes
+        fi
+    done
+    if [ -z "$swift_xunit_present" ]; then
+        printf '0 0\n'
+        return 0
+    fi
+    {
+        if [ -f "$swift_xunit_file" ]; then
+            cat "$swift_xunit_file"
+        fi
+        if [ -f "$swift_testing_xunit_file" ]; then
+            cat "$swift_testing_xunit_file"
+        fi
+    } | awk '
+        function count_tag(text, tag, count, position) {
+            count = 0
+            while ((position = index(text, tag)) != 0) {
+                count += 1
+                text = substr(text, position + length(tag))
+            }
+            return count
+        }
+        {
+            cases += count_tag($0, "<testcase")
+            skipped += count_tag($0, "<skipped")
+        }
+        END { printf "%d %d\n", cases + 0, skipped + 0 }
+    '
+}
+
+verify_swift_suite_execution_evidence() {
+    evidence_package=$1
+    evidence_xunit=$2
+    evidence_log=$3
+    evidence_counts=$(swift_suite_xunit_tag_counts "$evidence_xunit")
+    evidence_xctest_passed=$(grep -c "^Test Case '.*' passed" "$evidence_log" 2>/dev/null || true)
+    # The counts are numeric fields, deliberately word split here.
+    # shellcheck disable=SC2086
+    set -- $evidence_counts
+    evidence_cases=${1:-0}
+    evidence_skipped=${2:-0}
+    if [ "$evidence_xctest_passed" -eq 0 ] &&
+        { [ "$evidence_cases" -eq 0 ] || [ "$evidence_cases" -le "$evidence_skipped" ]; }; then
+        echo "swift suite $evidence_package: swift test exited green with no non-skipped test-case execution evidence ($evidence_xctest_passed XCTest pass line(s), $evidence_cases xUnit test case(s), $evidence_skipped skipped)" >&2
+        return 1
+    fi
+    return 0
+}
+
 # The host SwiftPM suites are gates exactly like the scripts below: a
 # failing test target is the failure of that package's evidence, never a
 # reason the remaining packages lose theirs. The failure record names the
 # package path the invocation ran so the summary identifies the suite
-# rather than a command line.
+# rather than a command line. A green command without non-skipped test-case
+# evidence fails closed for the same reason: execution accounting is what
+# makes the suite evidence rather than merely a successful build.
+swift_suite_output_sequence=0
 run_swift_gate() {
     gate_package=
     gate_previous=
@@ -267,9 +340,41 @@ run_swift_gate() {
         return 0
     fi
     record_gate_line gate-executed "swift suite $gate_package"
-    if ! run_swiftq "$@"; then
+    gate_sequence=$swift_suite_output_sequence
+    swift_suite_output_sequence=$((swift_suite_output_sequence + 1))
+    gate_xunit=$out/swift-suite-$gate_sequence.xml
+    gate_log=$out/swift-suite-$gate_sequence.log
+    gate_status_file=$out/swift-suite-$gate_sequence.status
+    rm -f "$gate_status_file"
+    # Stream the suite's merged diagnostics while keeping a copy for execution
+    # accounting. POSIX shell pipeline status is tee's rather than the test
+    # command's, so the subshell records the command status itself; a missing
+    # or malformed status is harness breakage and fails closed rather than
+    # passing as evidence.
+    (
+        run_swiftq "$@" --xunit-output "$gate_xunit"
+        printf '%s\n' "$?" > "$gate_status_file"
+    ) 2>&1 | tee "$gate_log"
+    if [ ! -s "$gate_status_file" ]; then
+        echo "swift suite $gate_package: swift test status accounting could not be written" >&2
         note_gate_failure "swift suite $gate_package"
+        return 0
     fi
+    gate_status=$(tr -d '[:space:]' < "$gate_status_file")
+    case $gate_status in
+        ''|*[!0-9]*)
+            echo "swift suite $gate_package: swift test status accounting is malformed" >&2
+            note_gate_failure "swift suite $gate_package"
+            ;;
+        0)
+            if ! verify_swift_suite_execution_evidence "$gate_package" "$gate_xunit" "$gate_log"; then
+                note_gate_failure "swift suite $gate_package"
+            fi
+            ;;
+        *)
+            note_gate_failure "swift suite $gate_package"
+            ;;
+    esac
     return 0
 }
 
