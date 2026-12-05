@@ -64,6 +64,8 @@ Implemented suites so far:
 | `allocator.failure` | Invalid-shape refusal, clean exhaustion without phantom charging, single-attempt contexts and externally driven reclamation retry |
 | `power.10000-cycles` | The production suspend-cycle suite at its full 10,000-cycle count over real hosted-CPU parking, memory self-refresh, device-plane ordering and wake-alarm interruption |
 | `power.connected-standby` | Connected-standby admission, maintenance wake handling and return to Running over the same production suspend path |
+| `power.wake` | Wake-source ownership and authority, fixed network-pattern validation, sleep arming rollback and deferred process teardown |
+| `power.thermal` | Thermal-zone band selection, fail-closed frequency actuation, escalation allowances and scheduler-class protection |
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog
 keys, because the catalog's syscall coverage cases require the full valid and

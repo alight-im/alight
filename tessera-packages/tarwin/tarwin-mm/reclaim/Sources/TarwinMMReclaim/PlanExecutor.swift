@@ -20,26 +20,29 @@ public typealias RungStep = (_ rung: ReclaimRung, _ pages: UInt64) -> UInt64
 /// Execute one plan in ladder order. The executor walks the assignments in
 /// the order the plan carries them — which is the ladder's, because the
 /// planner assigns in ladder order and the executor never reorders — asks
-/// each rung for exactly its assignment, and stops the moment the pass's
-/// goal is met: memory reclaimed beyond the goal is memory compressed or
-/// written out for nothing, since every rung but the first costs the owner
-/// something at the next touch. Underproduction is not inherited within the
-/// pass: the plan already capped each rung at its candidates, so a rung
-/// that underproduces is evidence of pinned or in-flight memory, and the
-/// next pass replans against fresh availability rather than this one
-/// improvising.
+/// each rung for no more than the deficit still owed, and stops the moment
+/// the pass's goal is met: memory reclaimed beyond the goal is memory
+/// compressed or written out for nothing, since every rung but the first
+/// costs the owner something at the next touch. Underproduction inherits
+/// down the ladder inside the same serialized pass. The ordering remains
+/// strict because every cheaper rung is attempted to its whole upper bound
+/// before the next mechanism is invoked; what it could not produce is
+/// exactly the debt the next rung may repay.
 public func executePlan(plan: ReclaimPlan, step: RungStep) -> ReclaimOutcome {
   var outcome = ReclaimOutcome()
   var produced: UInt64 = 0
   for index in 0..<plan.count {
     if produced >= plan.goal { break }
     guard let assignment = plan.assignment(index) else { continue }
-    let got = step(assignment.rung, assignment.pages)
+    let deficit = plan.goal - produced
+    let ask = assignment.pages < deficit ? assignment.pages : deficit
+    if ask == 0 { continue }
+    let got = step(assignment.rung, ask)
     // A step may never report more than it was asked for; if a mechanism
-    // does, the pass counts only the assignment, because over-production
+    // does, the pass counts only the ask, because over-production
     // accounting would let a buggy mechanism silently overshoot the goal
     // arithmetic every other part of the pass relies on.
-    let counted = got > assignment.pages ? assignment.pages : got
+    let counted = got > ask ? ask : got
     switch assignment.rung {
     case .purgeVolatile: outcome.purged += counted
     case .evictCleanFile: outcome.evicted += counted

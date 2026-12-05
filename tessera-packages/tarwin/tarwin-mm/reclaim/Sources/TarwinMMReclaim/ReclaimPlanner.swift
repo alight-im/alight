@@ -49,44 +49,41 @@ public struct ReclaimPlan: Sendable {
 }
 
 /// How a pass divides its goal among the rungs (decision RC-013): every
-/// rung is asked for the full remaining goal, capped at what it can
-/// produce, before the next rung is asked at all. The ladder is strict —
-/// purging a volatile page is always cheaper than compressing an anonymous
-/// one, so a pass never compresses while purgeable memory it was assigned
-/// remains — but the plan still assigns lower rungs their share, because
-/// the executor's attempts are best-effort: a purgeable object may survive
-/// pinned, and the pass must not stall short of its goal for it. What a
-/// rung cannot produce, the next rung inherits.
+/// productive rung receives an upper bound of the whole pass goal, capped at
+/// what it can produce. The assignments are not a pre-division of the debt;
+/// the ladder's order and the executor's deficit cap are the strictness. A
+/// pass therefore never compresses before trying every purgeable page it
+/// owes, but a rung that underproduces — a volatile page pinned in flight, a
+/// translation revocation refused — passes the unmet deficit to the next
+/// rung of the same pass rather than stalling until a replan. Because every
+/// mechanism is invoked only for the deficit still owed and execution stops
+/// at the goal, carrying these upper bounds costs no memory and never
+/// reclaims beyond the pass's need.
 public func planReclaimPass(
   goal: UInt64, availability: ReclaimAvailability
 ) -> ReclaimPlan {
   var plan = ReclaimPlan()
   plan.goal = goal
   if goal == 0 { return plan }
-  var remaining = goal
   if availability.purgeVolatile.candidates != 0 {
-    let ask = remaining < availability.purgeVolatile.candidates
-      ? remaining : availability.purgeVolatile.candidates
+    let ask = goal < availability.purgeVolatile.candidates
+      ? goal : availability.purgeVolatile.candidates
     plan.assign(rung: .purgeVolatile, pages: ask)
-    remaining = remaining > ask ? remaining - ask : 0
   }
-  if remaining != 0 && availability.evictCleanFile.candidates != 0 {
-    let ask = remaining < availability.evictCleanFile.candidates
-      ? remaining : availability.evictCleanFile.candidates
+  if availability.evictCleanFile.candidates != 0 {
+    let ask = goal < availability.evictCleanFile.candidates
+      ? goal : availability.evictCleanFile.candidates
     plan.assign(rung: .evictCleanFile, pages: ask)
-    remaining = remaining > ask ? remaining - ask : 0
   }
-  if remaining != 0 && availability.compressAnonymous.candidates != 0 {
-    let ask = remaining < availability.compressAnonymous.candidates
-      ? remaining : availability.compressAnonymous.candidates
+  if availability.compressAnonymous.candidates != 0 {
+    let ask = goal < availability.compressAnonymous.candidates
+      ? goal : availability.compressAnonymous.candidates
     plan.assign(rung: .compressAnonymous, pages: ask)
-    remaining = remaining > ask ? remaining - ask : 0
   }
-  if remaining != 0 && availability.swapEnabled && availability.swapCompressed.candidates != 0 {
-    let ask = remaining < availability.swapCompressed.candidates
-      ? remaining : availability.swapCompressed.candidates
+  if availability.swapEnabled && availability.swapCompressed.candidates != 0 {
+    let ask = goal < availability.swapCompressed.candidates
+      ? goal : availability.swapCompressed.candidates
     plan.assign(rung: .swapCompressed, pages: ask)
-    remaining = remaining > ask ? remaining - ask : 0
   }
   return plan
 }

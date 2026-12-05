@@ -289,4 +289,18 @@ final class SuiteExecutionTests: XCTestCase {
         $0 == "power-behavior\tconnected-standby\tcompleted-passed"
       })
   }
+
+  func testWakeSourcesHold() {
+    let result = run("power.wake")
+    XCTAssertEqual(result.outcome.status, .pass, "wake sources wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "power-behavior\twake-sources\tcompleted-passed" })
+  }
+
+  func testThermalPolicyHolds() {
+    let result = run("power.thermal")
+    XCTAssertEqual(result.outcome.status, .pass, "thermal policy wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "power-behavior\tthermal-policy\tcompleted-passed" })
+  }
 }
