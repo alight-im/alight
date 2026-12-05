@@ -93,6 +93,12 @@ public struct KernelMemoryPressureState: ~Copyable {
   /// without exhausting cold LZ4 owners. Only the pressure thread, under its
   /// turn, consumes or publishes this continuation state.
   var compactionWorkPending = false
+  /// Victim-shard evacuation continuation of the compressed pool. The victim
+  /// index is valid only while `evacuationWorkPending` is true; keeping it
+  /// here lets the next bounded pass finish the same evacuation rather than
+  /// selecting a newer low-utilization shard and never emptying either one.
+  var evacuationWorkPending = false
+  var evacuationVictim = -1
 
   /// `victimSlots` holds one slot for each process record handed to
   /// `KernelMemoryPressure`; `events` is the jetsam evidence kept until its
@@ -106,6 +112,28 @@ public struct KernelMemoryPressureState: ~Copyable {
     service = MemoryPressureService(thresholds: thresholds)
     victims = unsafe PressureVictimIndex(slots: victimSlots)
     self.events = unsafe JetsamEventLedger(entries: events)
+  }
+}
+
+/// Exact evidence of one compressed-pool victim-shard evacuation pass,
+/// copied into the pressure step's sendable report. Movement preserves every
+/// compressed-page identity; these counts describe cost, progress and whether
+/// capacity rather than the victim list stopped the bounded pass.
+public struct KernelMemoryEvacuationReport: Equatable, Sendable {
+  public let attempted: UInt32
+  public let moved: UInt32
+  public let failed: UInt32
+  public let bytesMoved: UInt64
+  public let exhaustedVictim: Bool
+  public let targetExhausted: Bool
+
+  init(_ report: CompactionPassReport) {
+    attempted = report.attempted
+    moved = report.moved
+    failed = report.failed
+    bytesMoved = report.bytesMoved
+    exhaustedVictim = report.exhaustedVictim
+    targetExhausted = report.targetExhausted
   }
 }
 
@@ -144,14 +172,56 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   /// fixed quantum rather than either spinning inside one memory-lock hold or
   /// abandoning cold LZ4 memory until another aging epoch.
   public let compactionWorkRemains: Bool
+  /// The bounded victim-shard evacuation taken in this step, if any. Moving a
+  /// compressed block preserves its identity, so object owners need no
+  /// retargeting; the report is exact evidence of movement, failure and pool
+  /// capacity rather than a success boolean.
+  public let evacuation: KernelMemoryEvacuationReport?
+  /// The byte shard being emptied by `evacuation`, or nil when no evacuation
+  /// ran. A continuation keeps the same victim until it is empty or blocked.
+  public let evacuationVictim: Int?
+  /// Whether a full victim-evacuation quantum ended with unattempted movable
+  /// occupants still in the victim. Capacity-blocked or failed movement is not
+  /// treated as immediately repeatable work.
+  public let evacuationWorkRemains: Bool
 
   /// Whether the thread has nothing to do until it is woken. A step that only
   /// aged or compacted rests; one that left aging epochs, compaction quanta or
   /// footprint-limit terminations pending does not.
   public var rests: Bool {
     pressure.rests && settled == 0 && !maintenancePending && !compactionWorkRemains
-      && !footprintLimitScanPending
+      && !evacuationWorkRemains && !footprintLimitScanPending
   }
+}
+
+/// The compressed-pool byte shard whose evacuation repays the most storage:
+/// the non-empty shard with the lowest utilization, but only when that
+/// utilization is at or below half. Every shard of one segment has the same
+/// byte capacity, so greatest free bytes is exact lowest utilization and the
+/// fixed shard geometry — never compressed-block or object history — is the
+/// whole scan. Empty shards are already reclaimed storage, and a one-shard
+/// pool has no evacuation target at all.
+private func compressedPoolEvacuationVictim(
+  pool: borrowing CompressedSegment
+) -> Int? {
+  var shardCount = 0
+  var victim = -1
+  var victimFree = -1
+  var shard = 0
+  while let used = pool.shardUsedBytes(shard),
+    let free = pool.shardFreeBytes(shard),
+    let occupancy = pool.shardOccupancyCount(shard)
+  {
+    shardCount += 1
+    let capacity = used + free
+    if occupancy != 0, capacity != 0, used * 2 <= capacity, free > victimFree {
+      victim = shard
+      victimFree = free
+    }
+    shard += 1
+  }
+  guard shardCount > 1 else { return nil }
+  return victim >= 0 ? victim : nil
 }
 
 /// The kernel's memory-pressure thread over `KernelMemorySpace` (Tarwin
@@ -778,6 +848,9 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     var compaction: BackgroundCompactionOutcome? = nil
     var compactionReport: ObjectRecompressionBatchReport? = nil
     var compactionWorkRemains = false
+    var evacuation: KernelMemoryEvacuationReport? = nil
+    var evacuationVictim: Int? = nil
+    var evacuationWorkRemains = false
     var takeEpoch = false
     while !takeEpoch {
       let pending = agingEpochs.loadSeqCst()
@@ -785,11 +858,15 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       takeEpoch = agingEpochs.compareExchangeSeqCst(expected: pending, desired: pending - 1).exchanged
     }
     let continueCompaction = unsafe state.pointee.compactionWorkPending
+    let continueEvacuation = unsafe state.pointee.evacuationWorkPending
+    let continuedEvacuationVictim = unsafe state.pointee.evacuationVictim
     compactionWorkRemains = continueCompaction
-    if takeEpoch || continueCompaction {
+    evacuationWorkRemains = continueEvacuation
+    if takeEpoch || continueCompaction || continueEvacuation {
       let maintenance: (
         aged: Bool, outcome: BackgroundCompactionOutcome?,
-        report: ObjectRecompressionBatchReport?, workPending: Bool
+        report: ObjectRecompressionBatchReport?, workPending: Bool,
+        evacuation: CompactionPassReport?, evacuationVictim: Int, evacuationPending: Bool
       )? = unsafe memory.pointee.serialized {
         var didAge = false
         if takeEpoch, host.collectMemoryAccesses() {
@@ -798,6 +875,11 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
         var outcome: BackgroundCompactionOutcome? = nil
         var batchReport: ObjectRecompressionBatchReport? = nil
         var workPending = false
+        var evacuationReport: CompactionPassReport? = nil
+        var evacuationVictim = -1
+        var evacuationPending = false
+        var blocksRemaining = recompressionExecutionLimit()
+        var mayEvacuate = true
         // An aging epoch starts one fixed owner-aware recompression quantum,
         // and a full prior quantum continues in this step without waiting for
         // another epoch. The reclaim executor owns the exact cursor/failure
@@ -823,21 +905,71 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
             workPending = objectRecompressionBatchWorkRemains(
               batch, budget: recompressionExecutionLimit())
             batchReport = batch
+            blocksRemaining = batch.attempted >= blocksRemaining
+              ? 0 : blocksRemaining - batch.attempted
+            mayEvacuate = batch.failed == 0 && !workPending
           } else {
             outcome = .noComposition
+            mayEvacuate = false
+          }
+        }
+        // Recompression has priority because it shrinks blocks in place. What
+        // it leaves of the same fixed 32-operation maintenance quantum may
+        // empty one low-utilization byte shard into best-fit targets; movement
+        // preserves compressed identities, so no object-owner retargeting or
+        // translation work is needed. A failure or an unfinished recompression
+        // quantum takes the whole step rather than hiding it behind movement.
+        if mayEvacuate, didAge || continueEvacuation, blocksRemaining != 0,
+          let providers = unsafe memory.pointee.memory.backingProviders
+        {
+          let victim: Int
+          if continueEvacuation {
+            victim = continuedEvacuationVictim
+          } else if let selected = unsafe compressedPoolEvacuationVictim(
+            pool: providers.compressedPool.pointee)
+          {
+            victim = selected
+          } else {
+            victim = -1
+          }
+          if victim >= 0 {
+            let moved = unsafe executeBestFitCompactionPass(
+              segment: &providers.compressedPool.pointee, victim: victim,
+              blocks: blocksRemaining)
+            evacuationReport = moved
+            evacuationVictim = victim
+            let effective = blocksRemaining < compactionExecutionLimit()
+              ? blocksRemaining : compactionExecutionLimit()
+            // Only a clean full-budget pass continues immediately: moved
+            // occupants leave the victim list, so the next pass resumes with
+            // unattempted occupants. A failed occupant would be reselected
+            // before them, and capacity exhaustion is not cured by spinning.
+            evacuationPending = moved.attempted == effective && !moved.exhaustedVictim
+              && moved.failed == 0
           }
         }
         return (
-          aged: didAge, outcome: outcome, report: batchReport, workPending: workPending)
+          aged: didAge, outcome: outcome, report: batchReport, workPending: workPending,
+          evacuation: evacuationReport, evacuationVictim: evacuationVictim,
+          evacuationPending: evacuationPending)
       }
       if let maintenance {
         aged = maintenance.aged
         compaction = maintenance.outcome
         compactionReport = maintenance.report
         compactionWorkRemains = maintenance.workPending
+        evacuationWorkRemains = maintenance.evacuationPending
         unsafe state.pointee.compactionWorkPending = maintenance.workPending
+        unsafe state.pointee.evacuationWorkPending = maintenance.evacuationPending
+        unsafe state.pointee.evacuationVictim = maintenance.evacuationPending
+          ? maintenance.evacuationVictim : -1
+        if let moved = maintenance.evacuation {
+          evacuation = KernelMemoryEvacuationReport(moved)
+          evacuationVictim = maintenance.evacuationVictim >= 0 ? maintenance.evacuationVictim : nil
+        }
         // Recompression changes the compressed-size term of the footprint of
-        // every process that maps the page (section 13.13).
+        // every process that maps the page (section 13.13). Victim evacuation
+        // preserves both identity and size, so it has no footprint effect.
         unsafe memory.pointee.takeFootprintChanges { slot, map, bytes in
           host.memoryFootprintChanged(slot: slot, addressSpace: map, bytes: bytes)
         }
@@ -848,7 +980,9 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       aged: aged, compaction: compaction, compactionReport: compactionReport,
       maintenancePending: agingEpochs.loadSeqCst() != 0,
       footprintLimitScanPending: loweredLimit.pending,
-      compactionWorkRemains: compactionWorkRemains)
+      compactionWorkRemains: compactionWorkRemains,
+      evacuation: evacuation, evacuationVictim: evacuationVictim,
+      evacuationWorkRemains: evacuationWorkRemains)
   }
 
   /// The body of the pressure thread (Tarwin section 14.5: jetsam "runs in

@@ -5,8 +5,9 @@
 # publish something nobody planned or validated. Either is refused here
 # rather than published. Every artifact is then re-validated for object
 # format and machine architecture — the artifact round-trip does not
-# preserve executable bits and proves nothing about content — and the set
-# gains a checksums.txt so downloads can be verified.
+# preserve executable bits and proves nothing about content — and Linux
+# artifacts are revalidated for a portable runtime dependency closure before
+# the set gains a checksums.txt so downloads can be verified.
 #
 # Usage: check_release_artifacts.sh <dist-dir> <artifacts-json>
 # <artifacts-json> is the plan's artifacts output: a JSON array of the exact
@@ -88,6 +89,15 @@ for file in "$dist"/*; do
            exit 1 ;;
     esac
     bash "$scripts/validate_binary.sh" "$file" "$platform"
+    case "$platform" in
+        linux-*)
+            # The release job runs on Ubuntu, so the Linux runtime closure is
+            # inspectable here as well as on the builder. macOS dependency
+            # inspection requires otool on the macOS builder; its pre-upload
+            # validation there is the artifact's platform-runtime evidence.
+            bash "$scripts/validate_runtime_dependencies.sh" "$file" "$platform"
+            ;;
+    esac
 done
 
 if command -v sha256sum >/dev/null 2>&1; then

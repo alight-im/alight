@@ -7,6 +7,15 @@ import XCTest
 
 @testable import TarwinMemoryKernel
 
+/// Host-side byte storage used to seed compressed-pool fragmentation directly.
+private struct PressureTestBytes: ByteBuffer {
+  var data: [UInt8]
+  var size: UInt64
+  func byteCount() -> UInt64 { size }
+  func byteAt(_ offset: UInt64) -> UInt8 { data[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { data[Int(offset)] = value }
+}
+
 /// The kernel's pressure thread over a host's memory space, with its storage.
 final class Pressure: @unchecked Sendable {
   let host: Host
@@ -467,6 +476,132 @@ final class PressureTests: XCTestCase {
       XCTAssertEqual(
         client.read(object, offset: UInt64(page) * Host.pageSize, count: 1), [UInt64(page) + 1])
     }
+  }
+
+  /// Seed `occupants` tiny compressed blocks in shard 1 of the host's
+  /// four-shard pool. The blocks have no object owner: they exercise pool
+  /// movement itself, while owner-aware recompression correctly finds no
+  /// candidate.
+  private func seedSecondShardVictim(_ host: Host, occupants: Int) -> [CompressedPage] {
+    guard let providers = unsafe host.composition.pointee.backingProviders else {
+      XCTFail("backing providers")
+      return []
+    }
+    let sparse = PressureTestBytes(data: Array(repeating: 0, count: Int(Host.pageSize)), size: Host.pageSize)
+    var references: [CompressedPage] = []
+    // Store tiny valid blocks wherever the max-free allocator places them,
+    // then use the public compaction primitive to gather them in shard 1.
+    // That leaves exactly one sparse low-utilization victim shard and empty
+    // target shards without reaching into compressed-pool internals.
+    for _ in 0..<occupants {
+      guard let reference = unsafe providers.compressedPool.pointee.store(
+        sparse, tagged: false, table: &providers.matchTable.pointee)
+      else {
+        XCTFail("sparse occupant")
+        return []
+      }
+      references.append(reference)
+    }
+    for reference in references {
+      if unsafe providers.compressedPool.pointee.storageShard(of: reference) != 1 {
+        XCTAssertTrue(
+          unsafe providers.compressedPool.pointee.moveCompressedBlock(reference, toShard: 1))
+      }
+    }
+    XCTAssertTrue(references.allSatisfy {
+      unsafe providers.compressedPool.pointee.storageShard(of: $0) == 1
+    })
+    XCTAssertEqual(unsafe providers.compressedPool.pointee.shardOccupancyCount(1), occupants)
+    return references
+  }
+
+  func testAnAgingEpochEvacuatesALowUtilizationCompressedShard() {
+    let host = Host(
+      objects: 2, pages: 8, pagesPerObject: 8,
+      compressedSlots: 4 * 64, compressedShards: 4)
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    let references = seedSecondShardVictim(host, occupants: 1)
+    XCTAssertEqual(references.count, 1)
+    guard let reference = references.first,
+      let providers = unsafe host.composition.pointee.backingProviders
+    else { return }
+
+    pressure.value.kickAgingEpoch()
+    let maintenance = pressure.step()
+    XCTAssertTrue(maintenance.aged)
+    XCTAssertEqual(maintenance.compaction, .noCandidate)
+    XCTAssertEqual(maintenance.evacuationVictim, 1)
+    XCTAssertEqual(maintenance.evacuation?.attempted, 1)
+    XCTAssertEqual(maintenance.evacuation?.moved, 1)
+    XCTAssertEqual(maintenance.evacuation?.failed, 0)
+    XCTAssertEqual(maintenance.evacuation?.exhaustedVictim, true)
+    XCTAssertFalse(maintenance.evacuationWorkRemains)
+    XCTAssertEqual(unsafe providers.compressedPool.pointee.shardUsedBytes(1), 0)
+    XCTAssertNotEqual(unsafe providers.compressedPool.pointee.storageShard(of: reference), 1)
+
+    var output = PressureTestBytes(
+      data: Array(repeating: 0, count: Int(Host.pageSize)), size: Host.pageSize)
+    XCTAssertTrue(
+      unsafe providers.compressedPool.pointee.restore(reference, into: &output, tagged: false))
+    XCTAssertTrue(output.data.allSatisfy { $0 == 0 })
+  }
+
+  func testCompressedShardEvacuationContinuesAfterItsBoundedQuantum() {
+    let host = Host(
+      objects: 2, pages: 8, pagesPerObject: 8,
+      compressedSlots: 4 * 64, compressedShards: 4)
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    let references = seedSecondShardVictim(host, occupants: 33)
+    XCTAssertEqual(references.count, 33)
+    guard let providers = unsafe host.composition.pointee.backingProviders else { return }
+
+    pressure.value.kickAgingEpoch()
+    let maintenance = pressure.step()
+    XCTAssertTrue(maintenance.aged)
+    XCTAssertEqual(maintenance.evacuationVictim, 1)
+    XCTAssertEqual(maintenance.evacuation?.attempted, 32)
+    XCTAssertEqual(maintenance.evacuation?.moved, 32)
+    XCTAssertEqual(maintenance.evacuation?.failed, 0)
+    XCTAssertEqual(maintenance.evacuation?.exhaustedVictim, false)
+    XCTAssertTrue(maintenance.evacuationWorkRemains)
+    XCTAssertFalse(maintenance.rests)
+
+    let continuation = pressure.step()
+    XCTAssertFalse(continuation.aged)
+    XCTAssertNil(continuation.compaction)
+    XCTAssertEqual(continuation.evacuationVictim, 1)
+    XCTAssertEqual(continuation.evacuation?.attempted, 1)
+    XCTAssertEqual(continuation.evacuation?.moved, 1)
+    XCTAssertEqual(continuation.evacuation?.failed, 0)
+    XCTAssertEqual(continuation.evacuation?.exhaustedVictim, true)
+    XCTAssertFalse(continuation.evacuationWorkRemains)
+    XCTAssertEqual(unsafe providers.compressedPool.pointee.shardUsedBytes(1), 0)
+    for reference in references {
+      XCTAssertNotEqual(unsafe providers.compressedPool.pointee.storageShard(of: reference), 1)
+      var output = PressureTestBytes(
+        data: Array(repeating: 0xa5, count: Int(Host.pageSize)), size: Host.pageSize)
+      XCTAssertTrue(
+        unsafe providers.compressedPool.pointee.restore(reference, into: &output, tagged: false))
+      XCTAssertTrue(output.data.allSatisfy { $0 == 0 })
+    }
+  }
+
+  func testASingleShardCompressedPoolHasNoEvacuationTarget() {
+    let host = Host(objects: 2, pages: 8, pagesPerObject: 8, compressedSlots: 64)
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    guard let providers = unsafe host.composition.pointee.backingProviders else { return }
+    let sparse = PressureTestBytes(data: Array(repeating: 0, count: Int(Host.pageSize)), size: Host.pageSize)
+    XCTAssertNotNil(
+      unsafe providers.compressedPool.pointee.store(
+        sparse, tagged: false, table: &providers.matchTable.pointee))
+
+    pressure.value.kickAgingEpoch()
+    let maintenance = pressure.step()
+    XCTAssertTrue(maintenance.aged)
+    XCTAssertEqual(maintenance.compaction, .noCandidate)
+    XCTAssertNil(maintenance.evacuation)
+    XCTAssertNil(maintenance.evacuationVictim)
+    XCTAssertFalse(maintenance.evacuationWorkRemains)
   }
 
   // MARK: Waiting allocations (section 14.5)
