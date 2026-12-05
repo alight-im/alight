@@ -169,6 +169,8 @@ import Testing
                   #expect(!handedOff)
                   #expect(Array(UnsafeRawBufferPointer(start: storage, count: 8192)) == beforeHandoff)
                   let owned = [
+                    FirmwareRegion(base: 4096, length: 4096, type: 0, attributes: 8),
+                    FirmwareRegion(base: 8192, length: 4096, type: 6, attributes: 8),
                     FirmwareRegion(base: handoff.base, length: handoff.length, type: 2, attributes: 8),
                     FirmwareRegion(base: archivePages.base, length: archivePages.length, type: 2, attributes: 8),
                     FirmwareRegion(base: kernelPages.base, length: kernelPages.length, type: 2, attributes: 8),

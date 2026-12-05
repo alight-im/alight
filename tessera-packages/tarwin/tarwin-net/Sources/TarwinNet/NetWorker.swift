@@ -2886,7 +2886,11 @@ public final class NetWorker {
       streamReceiveBuffers[koid] = bytes
       return true
     }
-    guard bytes <= 16 * 1024 * 1024 else { return false }
+    // A stream's output memory is fixed at connection creation (NET-107).
+    // Refuse a budget that memory can never honestly hold instead of
+    // storing it and failing connect, or worse reporting it while the
+    // connection runs smaller.
+    guard Int(bytes) <= TcpConnection.outputByteCapacity else { return false }
     streamSendBuffers[koid] = bytes
     if case .stream(let connection, let session)? = endpoints[koid] {
       if let session {

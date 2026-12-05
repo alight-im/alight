@@ -304,6 +304,14 @@ final class SuiteExecutionTests: XCTestCase {
       }, "CPU admission wrong: \(result.outcome.summary)")
   }
 
+  func testSecurityGatedWriterHolds() {
+    let result = run("security.gated-writer")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tpage-table-tampering-through-gated-writer\tcompleted-passed"
+      }, "gated writer wrong: \(result.outcome.summary)")
+  }
+
   func testSecurityKeyIsolationHolds() {
     let result = run("security.key-isolation")
     XCTAssertTrue(

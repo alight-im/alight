@@ -44,6 +44,27 @@ private func discoveryLocalAPIC(uid: UInt8, id: UInt8) -> [UInt8] {
   [0, 8, uid, id, 1, 0, 0, 0]
 }
 
+private func discoveryWakeupMailbox(
+  mailbox: UInt64 = 0x1000, resetVector: UInt64 = 0x9000, version: UInt16 = 1,
+  length: UInt8 = 24, reserved: UInt32 = 0
+) -> [UInt8] {
+  var record = [0x10, length, UInt8(version & 255), UInt8(version >> 8)]
+  for index in 0..<4 { record.append(UInt8((reserved >> UInt32(8 * index)) & 255)) }
+  for shift in stride(from: 0, through: 56, by: 8) {
+    record.append(UInt8((mailbox >> UInt64(shift)) & 255))
+  }
+  for shift in stride(from: 0, through: 56, by: 8) {
+    record.append(UInt8((resetVector >> UInt64(shift)) & 255))
+  }
+  return record
+}
+
+private func wakeupResult(
+  _ memory: ACPIMemory
+) -> Result<ACPIMultiprocessorWakeupMailbox?, ACPIX64WakeupMailboxDiscoveryFailure> {
+  admitACPIX64WakeupMailbox(memory, rsdp: ACPIFixture.rsdp)
+}
+
 private func discoveryMADT(_ records: [UInt8]) -> [UInt8] {
   var table = Array(repeating: UInt8(0), count: 44) + records
   table.replaceSubrange(0..<4, with: "APIC".utf8)
@@ -203,4 +224,84 @@ private func inventoryResult(
     return nil
   }
   #expect(failure == .inventory(.processorScratchTooSmall(processorIndex: 1, provided: 1)))
+}
+
+@Test func acpiWakeupMailboxIsAdmittedWithItsResetVectorEvidence() throws {
+  let records = discoveryLocalAPIC(uid: 11, id: 11) + discoveryLocalAPIC(uid: 22, id: 22)
+    + discoveryWakeupMailbox(resetVector: 0x1a000)
+  let fixture = ACPIFixture(madtRecords: records)
+  guard case .success(let admitted) = wakeupResult(fixture.memory) else {
+    Issue.record("valid wakeup mailbox evidence was refused")
+    return
+  }
+  let mailbox = try #require(admitted)
+  #expect(
+    mailbox.mailboxAddress == 0x1000 && mailbox.resetVector == 0x1a000
+      && mailbox.madtRecordOffset == 60)
+}
+
+@Test func absentWakeupMailboxMeansOnlyThatTheMechanismIsAbsent() {
+  let fixture = ACPIFixture()
+  guard case .success(let mailbox) = wakeupResult(fixture.memory) else {
+    Issue.record("a MADT without type-0x10 evidence was refused")
+    return
+  }
+  #expect(mailbox == nil)
+}
+
+@Test func malformedWakeupEvidenceNeverLetsALaterRecordBeGuessedAt() {
+  let malformed = discoveryWakeupMailbox(length: 23)
+  let records = malformed + discoveryWakeupMailbox()
+  let fixture = ACPIFixture(madtRecords: records)
+  #expect(
+    wakeupResult(fixture.memory)
+      == .failure(.table(.invalidWakeupRecordLength(offset: 44, length: 23))))
+}
+
+@Test func nullWakeupMailboxAddressIsExactEvidence() {
+  let fixture = ACPIFixture(madtRecords: discoveryWakeupMailbox(mailbox: 0))
+  #expect(
+    wakeupResult(fixture.memory)
+      == .failure(.table(.nullWakeupMailboxAddress(offset: 44))))
+}
+
+@Test func nonzeroWakeupMailboxReservedBytesAreExactEvidence() {
+  let fixture = ACPIFixture(madtRecords: discoveryWakeupMailbox(reserved: 1))
+  #expect(
+    wakeupResult(fixture.memory)
+      == .failure(.table(.nonzeroWakeupMailboxReserved(offset: 44))))
+}
+
+@Test func unsupportedWakeupMailboxVersionIsExactEvidence() {
+  let fixture = ACPIFixture(madtRecords: discoveryWakeupMailbox(version: 2))
+  #expect(
+    wakeupResult(fixture.memory)
+      == .failure(.table(.unsupportedWakeupMailboxVersion(offset: 44, version: 2))))
+}
+
+@Test func wakeupMailboxPageMustBeAlignedAndInsideThePinnedWindow() {
+  let misaligned = ACPIFixture(madtRecords: discoveryWakeupMailbox(mailbox: 0x1800))
+  #expect(
+    wakeupResult(misaligned.memory)
+      == .failure(.table(.misalignedWakeupMailboxAddress(offset: 44, address: 0x1800))))
+
+  let outside = ACPIFixture(madtRecords: discoveryWakeupMailbox(mailbox: 0x2000))
+  #expect(
+    wakeupResult(outside.memory)
+      == .failure(.table(.wakeupMailboxOutsideWindow(
+        offset: 44, address: 0x2000, requiredBytes: 4096, windowBytes: 0x2400))))
+}
+
+@Test func duplicateWakeupMailboxEvidenceIsExactEvidence() {
+  let fixture = ACPIFixture(
+    madtRecords: discoveryWakeupMailbox() + discoveryWakeupMailbox())
+  #expect(
+    wakeupResult(fixture.memory)
+      == .failure(.table(.duplicateWakeupMailbox(offset: 68))))
+}
+
+@Test func wakeupMailboxAdmissionRevalidatesTheMADTChecksum() {
+  var fixture = ACPIFixture(madtRecords: discoveryWakeupMailbox())
+  fixture.memory.putByte(ACPIFixture.madt + 44, value: 0xff)
+  #expect(wakeupResult(fixture.memory) == .failure(.firmware(.madtChecksumMismatch)))
 }

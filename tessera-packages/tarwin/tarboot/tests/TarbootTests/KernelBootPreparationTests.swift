@@ -333,7 +333,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.month = 11
       initial.week = 1
       initial.rsdp = page
-      initial.uefiTable = 5 * page
+      initial.uefiTable = 7 * page
       initial.security = 2
 
       var handoff = [UInt8](repeating: 0xaa, count: 8192)
@@ -405,7 +405,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.month = 11
       initial.week = 1
       initial.rsdp = page
-      initial.uefiTable = 5 * page
+      initial.uefiTable = 7 * page
       let handoffArchiveLength = archiveLength
 
       func attempt(
@@ -473,7 +473,7 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.uefiTable = 0
       let noUEFITable = attempt(kernel: exact)
       #expect(!noUEFITable.published && noUEFITable.bytes.allSatisfy { $0 == 0xaa })
-      initial.uefiTable = 5 * page
+      initial.uefiTable = 7 * page
 
       let unmeasured = attempt(kernel: exact, preparation: .measurementFailed)
       #expect(!unmeasured.published && unmeasured.bytes.allSatisfy { $0 == 0xaa })
@@ -515,7 +515,7 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
       initial.month = 11
       initial.week = 1
       initial.rsdp = page
-      initial.uefiTable = 5 * page
+      initial.uefiTable = 7 * page
       var handoffBytes = [UInt8](repeating: 0, count: 8192)
       handoffBytes.withUnsafeMutableBytes { handoffMemory in
         [handoffTestRegion(page, 40 * page)].withUnsafeBufferPointer { regions in
@@ -596,7 +596,7 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
         initial.month = 11
         initial.week = 1
         initial.rsdp = page
-        initial.uefiTable = 5 * page
+        initial.uefiTable = 7 * page
         initial.security = 2
         initial.panicRecord = stated
         var handoff = [UInt8](repeating: 0xaa, count: 8192)

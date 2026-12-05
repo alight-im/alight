@@ -123,9 +123,9 @@ public func firmwareMemoryDeviceBytes(
   _ locations: FirmwareTableLocations, in map: UnsafeBufferPointer<FirmwareRegion>
 ) -> UInt64? {
   func devices(_ entry: UInt64) -> UInt64? {
-    guard entry != 0, let header = view(entry, acpi: false, in: map),
+    guard entry != 0, let header = view(entry, in: map),
       let table = smbiosStructureTable(header),
-      let bytes = view(table.address, acpi: false, in: map), bytes.length >= table.length
+      let bytes = view(table.address, in: map), bytes.length >= table.length
     else { return nil }
     return smbiosMemoryDeviceBytes(TableBytes(data: bytes.data, length: table.length))
   }

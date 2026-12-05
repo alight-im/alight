@@ -1,10 +1,12 @@
 import TarwinArchHostedMachine
+import TarwinArchHostedSecurity
 import TarwinSecurity
+import TarwinSecurityKernel
 
 // Acceptance Security-suite cases over the hosted machine. Unlike the
 // supplemental `hosted.security.*` mechanism cases, these use exact catalog
-// keys because they execute tarwin-security's production admission and key
-// lifecycle predicates themselves. The evidence still names the
+// keys because they execute tarwin-security's production admission, key
+// lifecycle and protected-data gate themselves. The evidence still names the
 // `tarwin-hosted` system in its index, so it remains development evidence
 // rather than native acceptance.
 
@@ -20,14 +22,14 @@ private struct HostedSecurityChecks {
   }
 }
 
-private func hostedAcceptanceSecurityCase(
+private func hostedAcceptanceSecurityMachineCase(
   key: String, behavior: String, title: String,
-  body: @escaping @Sendable (inout HostedSecurityChecks) -> Bool
+  body: @escaping @Sendable (HostedMachine, inout HostedSecurityChecks) -> Bool
 ) -> HostedCase {
   HostedCase(key: key, suite: HostedSuiteName.security, title: title) { context in
     guard let result = context.onCPU(0, {
       var checks = HostedSecurityChecks()
-      let completed = body(&checks)
+      let completed = body(context.machine, &checks)
       return (completed, checks.failureCount, checks.failures)
     }) else {
       return .notVerified("the hosted machine refused the security case CPU")
@@ -42,8 +44,17 @@ private func hostedAcceptanceSecurityCase(
     let rows = ["security-behavior\t\(behavior)\t\(outcome)"]
       + failures.map { "security-observation\t" + $0 }
     return outcome == "completed-passed"
-      ? .passed("the production security admission behavior held on the hosted CPU", rows: rows)
-      : .failed("the production security admission behavior did not complete exactly", rows: rows)
+      ? .passed("the production security behavior held on the hosted CPU", rows: rows)
+      : .failed("the production security behavior did not complete exactly", rows: rows)
+  }
+}
+
+private func hostedAcceptanceSecurityCase(
+  key: String, behavior: String, title: String,
+  body: @escaping @Sendable (inout HostedSecurityChecks) -> Bool
+) -> HostedCase {
+  hostedAcceptanceSecurityMachineCase(key: key, behavior: behavior, title: title) { _, checks in
+    body(&checks)
   }
 }
 
@@ -322,6 +333,122 @@ private func speculationAdmission(_ checks: inout HostedSecurityChecks) -> Bool 
   return true
 }
 
+// MARK: security.gated-writer
+
+private func x64GatedEntry(
+  address: UInt64, writable: Bool = false, user: Bool = false, executable: Bool = false
+) -> UInt64 {
+  var word = address | 1
+  if writable { word |= 2 }
+  if user { word |= 4 }
+  if !executable { word |= UInt64(1) << 63 }
+  return word
+}
+
+/// The production protected-data composition over the hosted machine's
+/// protection keys. Every store is judged from the exact x64 hardware word
+/// inside tarwin-security's gated writer; a direct store to the keyed page is
+/// the machine's protection fault and changes nothing.
+@Sendable private func gatedWriter(_ machine: HostedMachine, _ checks: inout HostedSecurityChecks) -> Bool {
+  guard machine.installProtectionKeys(count: 8) else { return false }
+  guard
+    let resources = ResourceRightsDirectoryLayout(
+      slotCount: 8, kindCount: 4, maximumRights: 0xff),
+    let data = HostedKeyedProtectedData(
+      machine: machine, key: 3, imageCapacity: 8, processCapacity: 8,
+      resources: resources, pageTablePageCount: 2)
+  else {
+    checks.expect(false, "protected data with a translation-table region boots on keyed memory")
+    return true
+  }
+
+  checks.expect(
+    data.closeKeyOnThisCPU(),
+    "the hosted CPU closes its protection key before protected-data access")
+  let layout = data.kernel.layout
+  checks.expect(
+    layout.pageTableWordCount == 2 * layout.pageWordCount
+      && layout.wordCount == layout.pageTableFirstWord + layout.pageTableWordCount,
+    "the protected translation tables occupy whole pages after the fixed records")
+
+  let frame: UInt64 = 0x4000_0000
+  let entry = x64GatedEntry(address: frame, writable: true, user: true)
+  checks.expect(
+    data.kernel.writeProtectedPageTableEntry(
+      3, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+      targetRole: { _, _ in .anonymous }) == .written,
+    "a valid writable user data entry is written through the gate")
+  checks.expect(
+    data.kernel.readPageTableEntry(3) == entry
+      && data.memory.loadWord(at: (layout.pageTableFirstWord + 3) * 8) == entry,
+    "the written entry is readable only as the exact protected word")
+  checks.expect(
+    !data.key.writesOpen,
+    "the writer closes the hosted CPU's key before ordinary execution continues")
+
+  let writableExecutable = x64GatedEntry(
+    address: frame, writable: true, user: true, executable: true)
+  checks.expect(
+    data.kernel.writeProtectedPageTableEntry(
+      3, value: writableExecutable, architecture: .x64, depthFromLeaf: 0, space: .user,
+      targetRole: { _, _ in .anonymous }) == .invalid
+      && data.kernel.readPageTableEntry(3) == entry,
+    "a hardware word that is both writable and executable writes nothing")
+  checks.expect(
+    data.kernel.writeProtectedPageTableEntry(
+      4, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+      targetRole: { _, _ in .signedImageCode }) == .invalid,
+    "a writable mapping of signed image code is refused")
+  checks.expect(
+    data.kernel.writeProtectedPageTableEntry(
+      4, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+      targetRole: { _, _ in nil }) == .invalid
+      && data.kernel.readPageTableEntry(4) == 0,
+    "a mapping of an unknown physical extent is refused")
+  checks.expect(
+    data.kernel.writeProtectedPageTableEntry(
+      layout.pageTableWordCount, value: entry, architecture: .x64, depthFromLeaf: 0,
+      space: .user, targetRole: { _, _ in .anonymous }) == .invalid,
+    "an index outside the translation-table region never reaches record memory")
+
+  let secondPage = layout.pageWordCount + 7
+  checks.expect(
+    data.kernel.writeProtectedPageTableEntry(
+      secondPage, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+      targetRole: { _, _ in .anonymous }) == .written,
+    "the same CPU's key gate writes the second protected table page")
+  checks.expect(
+    data.kernel.clearProtectedPageTablePage(0) == .written
+      && data.kernel.readPageTableEntry(3) == 0
+      && data.kernel.readPageTableEntry(secondPage) == entry,
+    "clearing one protected table page zeros only that page")
+
+  let offset = (layout.pageTableFirstWord + secondPage) * 8
+  let faultsBefore = machine.protectionKeyFaultCount
+  checks.expect(
+    !data.memory.storeWord(~0, at: offset)
+      && machine.protectionKeyFaultCount == faultsBefore + 1
+      && machine.takeProtectionKeyFault()?.write == true
+      && data.kernel.readPageTableEntry(secondPage) == entry,
+    "a direct store outside the gate is a protection-key fault and changes nothing")
+
+  var nested: GatedWriteOutcome?
+  let outer = data.kernel.writeProtectedPageTableEntry(
+    5, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+    targetRole: { _, _ in
+      nested = data.kernel.createResource(kind: 1, object: 99, rights: 1)
+      return .anonymous
+    })
+  checks.expect(
+    outer == .written && nested == .busy
+      && data.kernel.resourceRights(kind: 1, object: 99) == 0
+      && data.kernel.readPageTableEntry(5) == entry,
+    "a nested protected store from the role lookup is busy while the outer write completes")
+  checks.expect(
+    !data.key.writesOpen && !data.kernel.aliasLeftOpen,
+    "every gated write leaves the key closed and accounted for")
+  return true
+}
 
 // MARK: security.key-isolation
 
@@ -441,7 +568,6 @@ private func keyIsolation(_ checks: inout HostedSecurityChecks) -> Bool {
   return true
 }
 
-
 /// The implemented acceptance security cases, in catalog order.
 func securityAcceptanceCases() -> [HostedCase] {
   [
@@ -458,6 +584,10 @@ func securityAcceptanceCases() -> [HostedCase] {
       key: "security.cpu-admission", behavior: "cpu-admission",
       title: "mandatory architecture feature and SMP-set admission",
       body: cpuAdmission),
+    hostedAcceptanceSecurityMachineCase(
+      key: "security.gated-writer", behavior: "page-table-tampering-through-gated-writer",
+      title: "protected page-table writes through the keyed gated writer",
+      body: gatedWriter),
     hostedAcceptanceSecurityCase(
       key: "security.key-isolation", behavior: "key-isolation",
       title: "sealed, locked, ready and retired kernel key isolation",

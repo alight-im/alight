@@ -526,21 +526,162 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
     run_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh"
 fi
 
+# Firmware interop probes: tarboot's FirmwareProbe, tarwin-syscall's
+# ExecutionProbe and tarwin-device's FirmwarePCI each build a disposable EFI
+# application and boot it under QEMU's EDK II firmware, exercising the real
+# firmware-table handoff, the syscall boundary and the PCI configuration
+# space of the booted machine. They hard-require machine-local harness
+# equipment no portable default exists for: the swift.org Embedded toolchain
+# (EMBEDDED_SWIFTC), the QEMU firmware data directory (QEMU_FIRMWARE) holding
+# the edk2 code and variable-store images of each ISA, and for rv64 the
+# built edk2 BaseTools (EDK_BASETOOLS) whose GenFw assembles the RISC-V EFI
+# application. A host without the firmware harness is reported rather than
+# failed, exactly as a missing emulator is.
+firmware_probe_archs=""
+if [ -n "${EMBEDDED_SWIFTC:-}" ] && [ -n "${QEMU_FIRMWARE:-}" ]; then
+    for fw_arch in aarch64 x86_64 riscv64; do
+        case $fw_arch in
+            aarch64) fw_qemu=qemu-system-aarch64; fw_code=aarch64; fw_vars=arm ;;
+            x86_64) fw_qemu=qemu-system-x86_64; fw_code=x86_64; fw_vars=i386 ;;
+            riscv64) fw_qemu=qemu-system-riscv64; fw_code=riscv; fw_vars=riscv ;;
+        esac
+        have "$fw_qemu" || continue
+        [ -f "$QEMU_FIRMWARE/edk2-$fw_code-code.fd" ] || continue
+        [ -f "$QEMU_FIRMWARE/edk2-$fw_vars-vars.fd" ] || continue
+        if [ "$fw_arch" = riscv64 ]; then
+            { [ -n "${EDK_BASETOOLS:-}" ] && [ -x "${EDK_BASETOOLS}/Source/C/bin/GenFw" ]; } || continue
+        fi
+        firmware_probe_archs="$firmware_probe_archs $fw_arch"
+    done
+    firmware_probe_archs=${firmware_probe_archs# }
+fi
+if [ -n "$firmware_probe_archs" ]; then
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    run_script "$root/tarboot/tests/FirmwareProbe/run.sh" $firmware_probe_archs
+    # shellcheck disable=SC2086
+    run_script "$root/tarwin-syscall/tests/ExecutionProbe/run.sh" $firmware_probe_archs
+    # shellcheck disable=SC2086
+    run_script "$root/tarwin-device/tests/FirmwarePCI/run.sh" $firmware_probe_archs
+else
+    echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI): not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images or per-ISA QEMU is missing)" >&2
+fi
+
+# tarboot's x64 and rv64 transfer probes boot tarboot's real UEFI application
+# under EDK II and prove the transfer into the stand-in kernel on every
+# processor. They read EDK2_CODE/EDK2_VARS as direct image paths; where a
+# developer exports only the QEMU_FIRMWARE data directory, the harness
+# derives the per-ISA images from its edk2 layout. The probes need mtools,
+# openssl, python3, truncate, the LLVM linker tools and a work directory;
+# all machine-local harness equipment detected here rather than failed on.
+transfer_probe_tools=yes
+for tool in mformat mcopy mmd openssl python3 truncate nice clang; do
+    if ! have "$tool"; then
+        transfer_probe_tools=
+    fi
+done
+if [ -n "$transfer_probe_tools" ]; then
+    if have qemu-system-x86_64 && have lld-link; then
+        x64_code=
+        x64_vars=
+        if [ -n "${QEMU_FIRMWARE:-}" ]; then
+            # The data directory's per-ISA layout is unambiguous, so it
+            # wins over EDK2_CODE/EDK2_VARS, which name one image pair for
+            # a single ISA at a time.
+            x64_code=$QEMU_FIRMWARE/edk2-x86_64-code.fd
+            x64_vars=$QEMU_FIRMWARE/edk2-i386-vars.fd
+        fi
+        if [ ! -f "$x64_code" ]; then
+            x64_code=${EDK2_CODE:-}
+        fi
+        if [ ! -f "$x64_vars" ]; then
+            x64_vars=${EDK2_VARS:-}
+        fi
+        if [ -f "$x64_code" ] && [ -f "$x64_vars" ]; then
+            x64_transfer_work=$out/x64-transfer
+            mkdir "$x64_transfer_work"
+            ( export EDK2_CODE="$x64_code" EDK2_VARS="$x64_vars"
+              run_script "$root/tarboot/tests/X64TransferProbe/run.sh" "$x64_transfer_work" )
+        else
+            echo "x64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 x64 images)" >&2
+        fi
+    else
+        echo "x64 transfer probe: not run on this host (qemu-system-x86_64 or lld-link is not on PATH)" >&2
+    fi
+    if have qemu-system-riscv64 && have ld.lld && have llvm-objcopy; then
+        rv64_code=
+        rv64_vars=
+        if [ -n "${QEMU_FIRMWARE:-}" ]; then
+            # The data directory's per-ISA layout is unambiguous, so it
+            # wins over EDK2_CODE/EDK2_VARS, which name one image pair for
+            # a single ISA at a time.
+            rv64_code=$QEMU_FIRMWARE/edk2-riscv-code.fd
+            rv64_vars=$QEMU_FIRMWARE/edk2-riscv-vars.fd
+        fi
+        if [ ! -f "$rv64_code" ]; then
+            rv64_code=${EDK2_CODE:-}
+        fi
+        if [ ! -f "$rv64_vars" ]; then
+            rv64_vars=${EDK2_VARS:-}
+        fi
+        if [ -f "$rv64_code" ] && [ -f "$rv64_vars" ]; then
+            rv64_transfer_work=$out/rv64-transfer
+            mkdir "$rv64_transfer_work"
+            ( export EDK2_CODE="$rv64_code" EDK2_VARS="$rv64_vars"
+              run_script "$root/tarboot/tests/RV64TransferProbe/run.sh" "$rv64_transfer_work" )
+        else
+            echo "rv64 transfer probe: not run on this host (no EDK2_CODE/EDK2_VARS or QEMU_FIRMWARE edk2 riscv images)" >&2
+        fi
+    else
+        echo "rv64 transfer probe: not run on this host (qemu-system-riscv64, ld.lld or llvm-objcopy is not on PATH)" >&2
+    fi
+else
+    echo "x64/rv64 transfer probes: not run on this host (mtools, openssl, python3, truncate, nice or clang is not on PATH)" >&2
+fi
+
+# The stop guest boots the conformance guest under QEMU and drives the debug
+# image's stop-all stub with LLDB over a serial socket: processors as
+# threads, memory and register access, breakpoints, single-stepping and
+# interruption of the running machine. LLDB is machine-local harness
+# equipment, so the gate reproduces the script's own discovery (TARWIN_LLDB,
+# the debugger beside the Swift toolchain, then PATH) and reports the plan
+# rather than failing it where no debugger exists.
+lldb_available=
+if [ -n "${TARWIN_LLDB:-}" ] && [ -x "${TARWIN_LLDB}" ]; then
+    lldb_available=yes
+elif have swiftc; then
+    lldb_resources=$(swiftc -print-target-info 2>/dev/null | sed -n 's/.*"runtimeResourcePath": "\(.*\)".*/\1/p')
+    if [ -n "$lldb_resources" ] && [ -x "$lldb_resources/../../bin/lldb" ]; then
+        lldb_available=yes
+    fi
+fi
+if [ -z "$lldb_available" ] && have lldb; then
+    lldb_available=yes
+fi
+if [ -n "$lldb_available" ] && [ -n "$guest_archs" ] && have timeout && have nice; then
+    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$root/conformance/check-stop-guest.sh" )
+else
+    echo "stop guest: not run on this host (no LLDB, QEMU system emulator, timeout or nice)" >&2
+fi
+
+# The Metal presentation guest builds the metal-integration checker against
+# this Mac's Metal queue and runs it inside the monitor harness on each ISA.
+# It names all three ISAs unconditionally, so like the GPU guest it gates on
+# the host covering every emulator; the host Metal queue makes it a
+# macOS-only integration path.
+if [ "$(uname -s)" = Darwin ] && have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
+    run_script "$root/conformance/check-metal-guest.sh"
+else
+    echo "metal guest: not run on this host (requires macOS with a Metal queue, all three QEMU system emulators, timeout and nice)" >&2
+fi
+
 # Deliberately not wired here:
 #
-# - tarboot's FirmwareProbe, the x64/rv64 transfer probes, tarwin-syscall's
-#   ExecutionProbe, tarwin-device's FirmwarePCI probe and the virtio guest
-#   controller probe hard-require machine-local firmware images
-#   (QEMU_FIRMWARE, EDK2_CODE/EDK2_VARS, built edk2 BaseTools) that no
-#   portable default exists for, so they run where a developer sets that
-#   environment up rather than in every platform-tests invocation.
+# - the virtio guest controller probe hard-requires machine-local firmware
+#   images that no portable default exists for, so it runs where a developer
+#   sets that environment up rather than in every platform-tests invocation.
 # - tarwin-hv's StageTwoHarness is the parameterized monitor harness behind
 #   conformance/check-guest-entry.sh, whose full matrix additionally needs
 #   Bochs for the VMX/EPT diagnostic; the portable stage-two probes of each
-#   ISA are wired above instead.
-# - conformance/check-stop-guest.sh needs a working LLDB beside the Swift
-#   toolchain driving the debug image's stop-all stub; conformance's
-#   check-metal-guest.sh builds and runs the Metal presentation integration
-#   against a host Metal queue inside the monitor harness. Both are
-#   machine-local toolchains rather than portable gates, so they run where a
-#   developer sets them up rather than in every platform-tests invocation.
+#   ISA are wired above instead, and the Metal presentation plan of the
+#   harness is wired above on macOS hosts.

@@ -1,4 +1,99 @@
 # Tarwin specification audit
+Round 120, second increment, at 16383: fold the Tarwin-affecting landed
+changes of 16339 to 16383. They are 16340 (cluster frequency utilization
+weighted by each CPU's machine-reference capacity, with exact 192-bit
+aggregation and division so heterogeneous busy and idle capacity cannot be
+clamped into a false frequency decision; sections 12 and 26), 16342
+(hosted security acceptance evidence for speculation-model admission,
+capability-only authority, CPU admission and key isolation; sections 25
+and 34), 16345 (USB mass-storage Bulk-Only transport over the USB device
+ring session, with session-region bounce memory, tag-matched completion,
+bounded caller pumping and removal detachment; sections 19 and 20), 16346
+(device-tree PCI interrupt-map evidence parsed once, resolved through
+bounded nexus substitution and decoded fail-closed into GIC, PLIC and
+APLIC end specifiers; section 19), 16348 (kernel power transition, thermal
+and frequency-ceiling outcomes composed into the kernel log and power
+trace at the exact state-machine and service-result points, recorded
+centrally as PW-131; sections 26 and 28), 16351 (macOS audio PCM ring
+copies made span-contiguous and audio/HID hot paths given constant-cost
+scale benchmarks; section 19), 16352 (NVMe I/O commands bounded by per-command
+deadlines, terminal timeout quarantining the queue without claiming that
+DMA has stopped; section 20), 16354 (the aarch64 user-mode return and
+system-call boundary executed on QEMU, proving EL0 entry, SVC syndrome,
+frame capture and exact user-register restoration; sections 10 and 34),
+16357 (hosted kernel randomness reseeded through the machine's checked
+entropy instruction under the trusted generation, with starvation,
+off-CPU, health failure and generation loss fail closed; sections 5, 25
+and 31), 16359 (keyring sealed storage as the canonical TSD1 wire format
+with nonce-and-context-bound keys, constant-time authentication before
+plaintext and write-nothing refusal, recorded centrally as SE-072;
+sections 9 and 25), 16360 (an accepted port-block reply ending hardware-queue
+occupancy and overlap ordering immediately while terminal status, buffer
+retirement and the port credit remain in the client slot; section 20),
+16361 (rv64 Zicbom cache-block clean, flush and invalidate primitives over
+the fixed 64-byte block, with invalidate restricted to whole owned blocks
+and ordered by fences; section 5), 16362 (release packaging validation and
+the remaining security, trace, network, loader, storage, preemption, GPU,
+device and debug-dump conformance gates wired into platform tests;
+section 34), 16363 (TCP stream output moved to fixed creation-time slab
+storage, with the send budget bounded by the byte ring, referenced writes
+admitted only while range records remain and withdrawal overflow refused
+rather than truncated, recorded centrally as NET-107; section 21), 16369
+(hosted executable image memory copied into verified page-rounded JIT
+memory, instruction-cache invalidated, sealed read-execute and captured as
+a shared memory entry whose maximum access excludes write; sections 7, 13
+and 25), 16371 (Tarwin packaging tools added to the release matrix and
+publication gated on the registered image and train-package behavioural
+suites in a Linux Swift container before the build matrix starts, with
+zero-test, skipped-test and known-issue evidence rejected; section 29),
+16372 (the loader execution probe binding signed RELR, authenticated,
+function-import and runtime records and rolling every earlier write back
+when an import or runtime resolution is absent; sections 7, 25 and 34),
+16373 (nested ARM and RISC-V stage-one translation edges made exact,
+including reserved leaf and table encodings, access and dirty updates,
+superpage alignment, LPA2 output shapes, Svnapot
+and the shadow-stack encoding's refusal of ordinary writes; section 23),
+16374 (translation shootdowns started from explicit target lists captured in
+caller-pinned scratch, published only after every target operation is
+accepted and completed by scanning the captured targets rather than the
+machine, recorded centrally as SY-036; sections 13 and 15), 16377 (NVMe
+completion evidence reaped before timeout judgement, with validated
+completions buffered before terminal timeout or protocol fault drained
+without further controller access; section 20), 16380 (ACPI processor
+inventories admitted through a checksum-valid RSDP, XSDT and exactly one
+MADT inside the pinned physical window before MADT processor parsing,
+recorded centrally as BO-107; sections 5 and 6), 16381 (NVMe fuzz oracle
+coverage of Write Zeroes support and ceilings, including WZSL as the sole
+support indication, conservative fallback after command-set-limit refusal
+and requests under, at and beyond the ceiling; sections 20 and 34) and
+16383 (train package archives validated end to end by cryptographic archive
+verification, digest-bound extraction, installation-trust publication
+validation and archive-header cross-checking; section 29). Sequence 16368
+is a merged repetition of the platform-test wiring already folded at
+16362; its rebased revision lists no remaining file change. Sequence 16370
+is this audit's round-120 first-increment landing and has no implementation
+change. Sequences 16339 and 16355 repair host benchmark or source
+compatibility, while 16349 and 16379 change host-build floors; none changes
+a Tarwin rule. Sequences 16341, 16343, 16344, 16347, 16350, 16353, 16356,
+16358, 16364 to 16367, 16375, 16376, 16378 and 16382 have no Tarwin
+implementation change in their landed paths. Sequences from 16384 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: PW-131 and SE-072 are
+copied from their package rows. The unnumbered tarwin-boot bullet for ACPI
+processor inventory admission is recorded centrally as BO-107. NET-107 is
+reconstructed centrally from the implementation contract its sources
+already cite; tarwin-net carries no package decision log of its own. The
+translation-shootdown decision arrived as SY-028 in
+`tarwin-sync/decisions.md`, but that identifier already names edge-exact
+condition waiting centrally; it is therefore recorded centrally as SY-036.
+The package copy still uses the colliding SY-028 because that path is
+outside this request's owned paths. Distinct colliding identifiers AR-045,
+RC-014 and SY-001 still require implementer renumbering, and the new
+SY-028 collision now requires the same implementer repair.
+
 Round 120, first increment, at 16338: fold the Tarwin-affecting landed
 changes of 16313 to 16338. They are 16313 (hosted block write-zeroes and
 discard execution coverage, including partial-range and past-end refusal;

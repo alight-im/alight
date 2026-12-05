@@ -1616,6 +1616,11 @@ final class EndpointDatagramProviderTests: XCTestCase {
     XCTAssertEqual(setOption(endpoint.first, 6, 12_345).status, 0)
     XCTAssertEqual(optionValue(endpoint.first, 5), 32_768)
     XCTAssertEqual(optionValue(endpoint.first, 6), 12_345)
+    // Fixed output memory is the honest ceiling (NET-107). A larger budget
+    // is refused immediately and is not stored to poison the later connect.
+    XCTAssertNotEqual(
+      setOption(endpoint.first, 6, UInt32(TcpConnection.outputByteCapacity + 1)).status, 0)
+    XCTAssertEqual(optionValue(endpoint.first, 6), 12_345)
 
     ctx.userMemory[0x2000] = netAddress(0, 80, [192, 0, 2, 1])
     XCTAssertEqual(invoke(TarwinCall.endpointConnect, [endpoint.first, 0x2000, 55, 99]).status, 0)

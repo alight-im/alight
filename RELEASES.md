@@ -1,0 +1,121 @@
+# Weekly release notes
+
+Alight is a monorepo. Its Tessera OS package directories under
+`tessera-packages/` (including the `tessera` system integration directory)
+each own a `RELEASE.md`, but share a single
+`tessera-packages/RELEASE_TEMPLATE.md` and the single
+`tools/start_release_week.py` rotation script. Do not copy the template or script
+into individual Tessera packages.
+
+Existing release-tracked projects in `apps/`, `kira-packages/`, `languages/`
+and `swift-packages/` retain their current templates and release-note
+conventions.
+
+## Tarwin development trains
+
+The Tarwin kernel packages under `tessera-packages/tarwin/` are SwiftPM
+packages, not Kira packages: they carry no `package.kira` and no per-package
+`RELEASE.md`, and the weekly rotation script never touches them. Their release
+record is the single `tessera-packages/tarwin/TARWIN-CHANGES.md`, one section
+per development train (`YY.month.week-of-month`, for example `26.11.1`) with
+the train's additions, removals and semantic changes. A train is appended when
+it is cut, not rotated weekly; until a train is certified the file says so in
+its heading. Keep every claim there tied to source changes and validation
+actually performed, the same standard as the weekly notes.
+
+### Train package and metadata records
+
+Release automation ships a train as the reproducible `TPK1` package archive
+produced by `tarwin-package-pack pack`. Beside it,
+`tarwin-package-pack metadata` writes the canonical `TRM1` release metadata
+record: the train and security versions, target system root, kernel and
+system-call-table digests, package size and digest, and every image edition's
+base root, image size and digest. A mirror or device can make an update
+decision from that small record without downloading the archive.
+
+Emission verifies the archive end to end, decodes the signed manifests it
+carries and cross-checks every claimed image size and digest against the
+archive index. `tarwin-package-pack metacheck` byte-compares a served
+archive/metadata pair, so reproduction is part of release validation. `TRM1`
+binds digests only; authenticating the train's signers against enrolled roots
+remains `tarwin-package-check`'s contract. `TARWIN-CHANGES.md` stays the
+human-readable release record and `TRM1` the machine-read artifact record;
+neither replaces the other.
+
+- **`RELEASE.md`** describes actual changes for the release week, not a
+  cumulative changelog. Keep claims tied to source changes and validation
+  actually performed. Historical notes are available in Cairn history.
+- **`RELEASE_TEMPLATE.md`** provides Markdown placeholders for the weekly
+  heading and dates, and the shared Tessera template additionally supplies
+  `{{PROJECT}}` from the package name or its previous notes.
+
+## CI releases and package versions
+
+**Do not bump `package.kira` versions to rotate release notes.** Release-note
+rotation never changes a package manifest and never publishes anything.
+
+The open-source mirror publishes binary releases only through the manual
+`.github/workflows/release.yml` workflow. The person running it supplies a
+package path registered in `.github/scripts/detect_dirty.swift`'s
+`releaseProducts` and a tag of the form
+`<package>-<major>.<minor>[.patch]`. The plan refuses unknown or unmirrored
+packages, malformed or conflicting tags, missing executable products and any
+local dependency absent from the mirror checkout. Registered Tarwin packages
+run their release validation suites before the build matrix starts.
+
+Every release product is built twice from scratch in the same checkout and the
+two hashes must match before the binary is staged. The release job validates
+object format and machine architecture, requires exactly the planned artifact
+set, publishes `checksums.txt`, reconciles the uploaded asset set and downloads
+it back for a byte-for-byte comparison. A tag already pointing at the same
+commit resumes publication; the same tag at any other commit is a conflict.
+
+Tarwin packages carry no manifest version: the numeric version in their tag
+must have a nonempty train section in
+`tessera-packages/tarwin/TARWIN-CHANGES.md`, and the GitHub release cites that
+section at the released commit. Other packages use their stored `RELEASE.md`
+when one exists; otherwise the GitHub release uses generated notes.
+
+SwiftPM has no version field, so Swift projects with their own versioned
+release automation declare `let version: String = "…"` at the top of every
+`Package.swift` in the project. That variable feeds those project-specific
+workflows; it is not what the open-source mirror workflow uses to choose or
+validate a tag. MeshScale is pre-1.0 at `0.1.0`; the open Swift libraries that
+follow the repository release train remain at `26.10.4` until a release is
+explicitly authorised. Projects published through their own mirrors keep their
+own release automation. Changing any manifest version is an explicit release
+action, never part of documentation rollover.
+
+## Start a new release week
+
+Release weeks run **Monday–Sunday, Europe/Paris**. The heading uses the
+`YY.month.week-of-month` convention, with weeks capped at 4.
+
+1. Preview the rollover from the monorepo root:
+
+   ```bash
+   python3 tools/start_release_week.py
+   ```
+
+2. When ready, create the new weekly Markdown drafts:
+
+   ```bash
+   python3 tools/start_release_week.py --apply
+   ```
+
+3. Replace template comments with completed work and remove empty sections.
+   Check the notes, independently of CI manifest versions:
+
+   ```bash
+   python3 tools/start_release_week.py --check
+   ```
+
+Use `--date 2026-11-09` to preview the following week. The script leaves
+already-current `RELEASE.md` files unchanged and refuses to write anything
+when template checks fail. It never resets Cairn, touches source files,
+updates package manifests, or publishes a release.
+
+When a new Tessera package directory with `package.kira` is added, the script
+will discover it automatically and create its `RELEASE.md` from the shared
+template during the next week rollover. The `tessera` system integration
+directory is also tracked even though it has no root `package.kira`.

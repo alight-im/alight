@@ -21,19 +21,29 @@ final class KeyedProtectedDataTests: XCTestCase {
   }
 
   private func data(
-    _ machine: HostedMachine, images: Int = 8, processes: Int = 8
+    _ machine: HostedMachine, images: Int = 8, processes: Int = 8, pageTablePages: Int = 0
   ) throws -> HostedKeyedProtectedData {
     let layout = try XCTUnwrap(
       ResourceRightsDirectoryLayout(slotCount: 8, kindCount: 4, maximumRights: 0xff))
     return try XCTUnwrap(
       HostedKeyedProtectedData(
         machine: machine, key: key, imageCapacity: images, processCapacity: processes,
-        resources: layout))
+        resources: layout, pageTablePageCount: pageTablePages))
   }
 
   /// Every word of the protected pages, read off any CPU.
   private func words(_ data: HostedKeyedProtectedData) -> [UInt64] {
     stride(from: 0, to: data.memory.byteCount, by: 8).map { data.memory.loadWord(at: $0) ?? 0 }
+  }
+
+  private func x64Entry(
+    address: UInt64, writable: Bool = false, user: Bool = false, executable: Bool = false
+  ) -> UInt64 {
+    var word = address | 1
+    if writable { word |= 2 }
+    if user { word |= 4 }
+    if !executable { word |= UInt64(1) << 63 }
+    return word
   }
 
   func testTheKernelsStoresGoThroughAndLeaveTheKeyClosed() throws {
@@ -191,6 +201,7 @@ final class KeyedProtectedDataTests: XCTestCase {
       XCTAssertFalse(port.closeAlias(), "nothing to close")
       XCTAssertTrue(port.openAlias(forWord: 1))
       XCTAssertFalse(port.openAlias(forWord: other), "one page at a time")
+      XCTAssertTrue(port.settleOpenFailure(forWord: other), "the outer open is untouched")
       XCTAssertTrue(port.store(0, 5))
       XCTAssertFalse(port.store(other, 6), "another page")
       XCTAssertFalse(port.store(port.wordCount, 7))
@@ -201,6 +212,59 @@ final class KeyedProtectedDataTests: XCTestCase {
       XCTAssertEqual(port.load(port.wordCount), 0)
     }
     XCTAssertEqual(machine.protectionKeyFaultCount, 0, "the port refused before the hardware had to")
+  }
+
+
+  func testProtectedPageTablesUseTheSameKeyedGate() throws {
+    let machine = try machine()
+    let data = try data(machine, pageTablePages: 2)
+    machine.run(cpu: 0) {
+      XCTAssertTrue(data.closeKeyOnThisCPU())
+      let layout = data.kernel.layout
+      XCTAssertEqual(layout.pageTableWordCount, 2 * layout.pageWordCount)
+      XCTAssertEqual(layout.wordCount, layout.pageTableFirstWord + layout.pageTableWordCount)
+
+      let frame: UInt64 = 0x4000_0000
+      let entry = x64Entry(address: frame, writable: true, user: true)
+      XCTAssertEqual(
+        data.kernel.writeProtectedPageTableEntry(
+          3, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.kernel.readPageTableEntry(3), entry)
+      XCTAssertEqual(data.memory.loadWord(at: (layout.pageTableFirstWord + 3) * 8), entry)
+      XCTAssertFalse(data.key.writesOpen)
+
+      let writableExecutable = x64Entry(address: frame, writable: true, user: true, executable: true)
+      XCTAssertEqual(
+        data.kernel.writeProtectedPageTableEntry(
+          3, value: writableExecutable, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(data.kernel.readPageTableEntry(3), entry)
+      XCTAssertEqual(
+        data.kernel.writeProtectedPageTableEntry(
+          layout.pageTableWordCount, value: entry, architecture: .x64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .invalid)
+
+      let secondPage = layout.pageWordCount + 7
+      XCTAssertEqual(
+        data.kernel.writeProtectedPageTableEntry(
+          secondPage, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.kernel.clearProtectedPageTablePage(0), .written)
+      XCTAssertEqual(data.kernel.readPageTableEntry(3), 0)
+      XCTAssertEqual(data.kernel.readPageTableEntry(secondPage), entry)
+
+      let offset = (layout.pageTableFirstWord + secondPage) * 8
+      XCTAssertFalse(data.memory.storeWord(~0, at: offset), "a direct store is closed")
+      XCTAssertEqual(machine.takeProtectionKeyFault()?.write, true)
+      XCTAssertEqual(data.kernel.readPageTableEntry(secondPage), entry)
+      XCTAssertFalse(data.key.writesOpen)
+      XCTAssertFalse(data.kernel.aliasLeftOpen)
+    }
   }
 
   private func best(_ repetitions: Int, _ body: () -> Void) -> UInt64 {

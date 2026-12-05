@@ -68,31 +68,43 @@ func validXSDT<S: ByteSource>(_ bytes: S) -> Bool {
   return true
 }
 
-// Only firmware data in a single validated, identity-mapped descriptor is
-// readable, never an address from the ESP. Call before reclaiming any pages.
-func view(_ address: UInt64, acpi: Bool, in map: UnsafeBufferPointer<FirmwareRegion>)
+// Only firmware data covered by validated, identity-mapped memory is
+// readable, never an address from the ESP. Coverage may continue across
+// adjacent descriptors because their physical bytes are contiguous. Call
+// before reclaiming any pages. Backing admission is the published-memory
+// rule both table kinds share.
+func view(_ address: UInt64, in map: UnsafeBufferPointer<FirmwareRegion>)
   -> TableBytes?
 {
   guard address != 0, let p = UnsafeRawPointer(bitPattern: UInt(address)) else { return nil }
-  for r in map where address >= r.base && address - r.base < r.length {
-    guard r.attributes & 0x2000 == 0 else { return nil }
-    // ACPI objects may not live in reclaimable boot-services storage: child
-    // table lifetimes extend beyond the handoff. The FDT is self-contained.
-    guard
-      r.type == 9 || r.type == 10 || r.type == 6
-        || (!acpi && (r.type == 2 || r.type == 4))
-    else { return nil }
-    let remaining = r.length - (address - r.base)
-    return TableBytes(data: p, length: min(min(remaining, UInt64(Int.max)), UInt64.max - address))
+  var covered = false
+  var end: UInt64 = 0
+  for r in map {
+    guard validExtent(r.base, length: r.length) else { return nil }
+    let regionEnd = r.base + r.length
+    if !covered {
+      if regionEnd <= address { continue }
+      // The memory inventory used by firmware discovery is sorted. A base
+      // beyond the address before any containing descriptor is a hole.
+      guard r.base <= address, r.firmwareTableBacking else { return nil }
+      covered = true
+      end = regionEnd
+      continue
+    }
+    if r.base < end { return nil }
+    if r.base > end || !r.firmwareTableBacking { break }
+    end = regionEnd
   }
-  return nil
+  guard covered else { return nil }
+  let remaining = end - address
+  return TableBytes(data: p, length: min(min(remaining, UInt64(Int.max)), UInt64.max - address))
 }
 
 private func rootDirectory(_ rsdp: UInt64, in map: UnsafeBufferPointer<FirmwareRegion>)
   -> TableBytes?
 {
-  guard let root = view(rsdp, acpi: true, in: map), let addr = xsdtAddress(root),
-    let xsdt = view(addr, acpi: true, in: map), validXSDT(xsdt)
+  guard let root = view(rsdp, in: map), let addr = xsdtAddress(root),
+    let xsdt = view(addr, in: map), validXSDT(xsdt)
   else { return nil }
   return xsdt
 }
@@ -132,7 +144,7 @@ private func disjointProcessorScratch(_ scratch: Range<UInt>, _ pointer: UnsafeR
       UInt64(map.count * MemoryLayout<FirmwareRegion>.stride))
   else { return nil }
   if locations.rsdp == 0 {
-    guard let tree = view(locations.deviceTree, acpi: false, in: map), tree.length >= 40 else { return nil }
+    guard let tree = view(locations.deviceTree, in: map), tree.length >= 40 else { return nil }
     var size: UInt64 = 0
     for i in 4..<8 { size = (size << 8) | UInt64(tree.byteAt(UInt64(i))) }
     guard size >= 40, size <= tree.length, disjointProcessorScratch(range, tree.data, size)
@@ -158,7 +170,7 @@ private func childTable(_ rsdp: UInt64, signature: UInt64, in map: UnsafeBufferP
   var result: TableBytes?
   var p: UInt64 = 36
   while p < n {
-    guard let child = view(little(root, at: p, bytes: 8), acpi: true, in: map),
+    guard let child = view(little(root, at: p, bytes: 8), in: map),
       child.length >= 36
     else { return nil }
     if little(child, at: 0, bytes: 4) == signature && matching(child) {
@@ -312,7 +324,7 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
 ) -> Bool {
   for index in 0..<words.count { words[index] = 0 }
   if locations.rsdp == 0 {
-    guard let tree = view(locations.deviceTree, acpi: false, in: map), tree.length >= 40 else {
+    guard let tree = view(locations.deviceTree, in: map), tree.length >= 40 else {
       return false
     }
     return treeRV64ProcessorEvidence(
@@ -334,7 +346,7 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
   in map: UnsafeBufferPointer<FirmwareRegion>
 ) -> RV64InterruptEvidence {
   if locations.rsdp == 0 {
-    guard let tree = view(locations.deviceTree, acpi: false, in: map), tree.length >= 40 else {
+    guard let tree = view(locations.deviceTree, in: map), tree.length >= 40 else {
       return .none
     }
     return treeRV64InterruptEvidence(tree, hardwareID: processor.hardwareID)
@@ -345,8 +357,8 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
   return madtRV64InterruptEvidence(madt, hardwareID: processor.hardwareID)
 }
 
-/// Call before reclaiming any pages. Only firmware data in a single validated,
-/// identity-mapped descriptor is readable, never an address from the ESP.
+/// Call before reclaiming any pages. Only firmware data in validated,
+/// identity-mapped backing is readable, never an address from the ESP.
 @unsafe public func inspectFirmwareTables(
   _ locations: FirmwareTableLocations,
   in map: UnsafeBufferPointer<FirmwareRegion>
@@ -357,7 +369,7 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
   }
   var size: UInt64 = 0
   if locations.deviceTree != 0 {
-    guard let blob = view(locations.deviceTree, acpi: false, in: map) else { return nil }
+    guard let blob = view(locations.deviceTree, in: map) else { return nil }
     var cursor = openTree(blob)
     while !cursor.failed && !cursor.ended { _ = nextItem(blob, c: &cursor) }
     guard cursor.ended && !cursor.failed else { return nil }
