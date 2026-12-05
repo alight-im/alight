@@ -54,6 +54,20 @@ public struct MmioApertureList: Equatable {
   }
 }
 
+/// Firmware's textual match evidence for one hardware node, carried as the
+/// exact bytes enumeration decoded. The allocation-free registry never stores
+/// this variable-length evidence inside a hardware record; the interpreter
+/// carries it beside the inventory and the manager validates it as strict
+/// UTF-8 before publishing `acpi.*` or `dt.*` properties.
+public enum FirmwareMatchEvidence: Equatable, Sendable {
+  /// ACPI `_HID`, `_CID`, `_UID` and `_ADR`. A nil `_HID` is legal for a
+  /// device matched only through its compatible identifiers.
+  case acpi(hardwareID: [UInt8]?, compatibleIDs: [[UInt8]], uniqueID: [UInt8]?, address: UInt64?)
+  /// The canonical device-tree path and complete compatible string list,
+  /// most specific first.
+  case deviceTree(path: [UInt8], compatibleIDs: [[UInt8]])
+}
+
 public struct HardwareDevice: Equatable {
   public let location: DeviceLocation, parent: DeviceLocation?, stable: StableDeviceID
   public let identity: UInt64, deviceClass: UInt32, revision: UInt8, group: UInt64?

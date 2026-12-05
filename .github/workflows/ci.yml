@@ -26,7 +26,11 @@ name: CI
 #   fails whenever any leg fails or is cancelled, so a red run can never
 #   read as green. Matrix fan-out is bounded so one uncancelled burst cannot
 #   occupy every public runner at once; the bound only orders legs, never
-#   omits or abandons one.
+#   omits or abandons one. Release binary matrices are grouped by package
+#   and architecture: a package with several executables pays one container,
+#   checkout and incremental release compile rather than one per product,
+#   while the upload fanout still publishes one `<product>-linux-<arch>`
+#   artifact per product.
 # - SwiftPM caches are keyed with the toolchain's own version fingerprint
 #   (`swift:` image tags are mutable) and split per purpose, so a debug
 #   build never restores release objects or vice versa and a container
@@ -319,6 +323,54 @@ jobs:
               }
           }
 
+          // Release products of one package on one runner share the package's
+          // object tree. Fanning them out as one job per product would pay the
+          // same container startup, checkout and dependency compile once for
+          // every executable, so group them here and let the job build them
+          // against one `.build` tree. The per-product fields remain because
+          // the published artifacts stay one `<product>-linux-<arch>` each.
+          func groupedReleaseProducts(_ entries: [[String: Any]]) -> [[String: Any]] {
+              var order: [String] = []
+              var grouped: [String: [String: Any]] = [:]
+              var products: [String: [String]] = [:]
+              for entry in entries {
+                  let path = entry["path"] as? String ?? ""
+                  let runner = entry["runner"] as? String ?? ""
+                  let arch = entry["arch"] as? String ?? ""
+                  guard let product = entry["product"] as? String, !product.isEmpty
+                  else { continue }
+                  let key = [path, runner, arch].joined(separator: "\u{1f}")
+                  if grouped[key] == nil {
+                      var copy = entry
+                      copy.removeValue(forKey: "product")
+                      grouped[key] = copy
+                      order.append(key)
+                  }
+                  var list = products[key] ?? []
+                  if !list.contains(product) {
+                      list.append(product)
+                      products[key] = list
+                  }
+              }
+              return order.compactMap { key in
+                  guard var entry = grouped[key], let list = products[key]
+                  else { return nil }
+                  // Five covers the largest registered Linux product set. Refuse
+                  // a larger one rather than silently building a product whose
+                  // artifact has no upload step below; widening the upload fanout
+                  // is a deliberate workflow edit.
+                  if list.count > 5 {
+                      let package = (entry["path"] as? String) ?? "package"
+                      fatalError("\(package) has \(list.count) Linux products; grouped upload supports at most 5")
+                  }
+                  entry["products"] = list.joined(separator: " ")
+                  for index in 0..<5 {
+                      entry["product\(index + 1)"] = index < list.count ? list[index] : ""
+                  }
+                  return entry
+              }
+          }
+
           let inputs: [(name: String, entries: [[String: Any]])] = [
               (name: "linux", entries: matrix("MATRIX_LINUX")),
               (name: "binaries-linux", entries: matrix("MATRIX_BINARIES_LINUX")),
@@ -335,7 +387,9 @@ jobs:
                       omitted[path] = missing
                   }
               }
-              writeOutput(input.name, complete)
+              writeOutput(input.name,
+                          input.name == "binaries-linux"
+                              ? groupedReleaseProducts(complete) : complete)
           }
 
           if !omitted.isEmpty {
@@ -455,7 +509,7 @@ jobs:
           fi
 
   binaries-linux:
-    name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
+    name: ${{ matrix.bin.name }} binaries (Linux ${{ matrix.bin.arch }})
     needs: detect
     if: needs.detect.result == 'success' && needs.detect.outputs.binaries-linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
@@ -488,73 +542,173 @@ jobs:
           restore-keys: |
             v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}-
             v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
-      - name: Build ${{ matrix.bin.product }}
+      - name: Build release products
         working-directory: ${{ matrix.bin.path }}
+        env:
+          PRODUCTS: ${{ matrix.bin.products }}
         run: |
           set -o pipefail
-          log="$RUNNER_TEMP/swift-build-release.log"
-          if swift build -c release --product "${{ matrix.bin.product }}" 2>&1 | tee "$log"; then
-            exit 0
-          fi
-          # Same corrupted-cache isolation as the debug legs: a poisoned
-          # release cache must not red-mark a sound push, while a genuine
-          # compile error matches no corruption signature and stays red.
-          if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
-            echo "failure matches a corrupted incremental cache;" \
-              "rebuilding once from a clean tree" >&2
-            rm -rf .build
-            swift build -c release --product "${{ matrix.bin.product }}"
-          elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
-            echo "failure matches a transient network outage;" \
-              "retrying once after a backoff" >&2
-            sleep 20
-            swift build -c release --product "${{ matrix.bin.product }}"
-          else
-            exit 1
-          fi
-      - name: Stage the binary
+          build_all_from_clean_tree() {
+            rm -rf .build || return 1
+            for rebuild in $PRODUCTS; do
+              swift build -c release --product "$rebuild" || return 1
+            done
+          }
+          build_product() {
+            product=$1
+            log="$RUNNER_TEMP/swift-build-release-$product.log"
+            # Exact product builds keep unrelated executables out of the
+            # artifact leg while sharing the package's incremental object
+            # tree inside this one job.
+            if swift build -c release --product "$product" 2>&1 | tee "$log"; then
+              return 0
+            fi
+            # Same corrupted-cache isolation as the debug legs: a poisoned
+            # release cache must not red-mark a sound push, while a genuine
+            # compile error matches no corruption signature and stays red.
+            # Rebuild the whole group after cleaning so products that linked
+            # before the corruption was discovered are still present when the
+            # group succeeds.
+            if grep -qiE 'missing required module|malformed module|compiled with swift .* cannot be imported|failed to load module|module file .* is (corrupt|invalid|out of date)' "$log"; then
+              echo "$product failure matches a corrupted incremental cache;" \
+                "rebuilding the group once from a clean tree" >&2
+              build_all_from_clean_tree
+              return $?
+            fi
+            if grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
+              echo "$product failure matches a transient network outage;" \
+                "retrying once after a backoff" >&2
+              sleep 20
+              swift build -c release --product "$product"
+              return $?
+            fi
+            return 1
+          }
+          for product in $PRODUCTS; do
+            if ! build_product "$product"; then
+              echo "release product $product did not build" >&2
+              exit 1
+            fi
+          done
+          exit 0
+      - name: Stage the binaries
         working-directory: ${{ matrix.bin.path }}
+        env:
+          PRODUCTS: ${{ matrix.bin.products }}
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/out"
-          # Locate the product through SwiftPM's own bin-path answer rather
+          # Locate products through SwiftPM's own bin-path answer rather
           # than a `find` over `.build`: a restored cache can hold stale
           # binaries of the same name at other release paths, and `find` has
-          # no way to tell the artifact this build just linked from those.
+          # no way to tell the artifacts this build just linked from those.
           binpath=$(swift build -c release --show-bin-path)
-          bin="$binpath/${{ matrix.bin.product }}"
-          [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
-          cp "$bin" "$GITHUB_WORKSPACE/out/${{ matrix.bin.product }}"
+          for product in $PRODUCTS; do
+            bin="$binpath/$product"
+            [ -f "$bin" ] || {
+              echo "no release binary produced for $product" >&2
+              exit 1
+            }
+            cp "$bin" "$GITHUB_WORKSPACE/out/$product"
+          done
       # Byte-level object format and machine validation, the same check
       # release.yml applies before publishing: a cross-arch or truncated
       # artifact must fail here rather than ship as the newest main binary.
-      - name: Validate the binary
+      - name: Validate the binaries
+        env:
+          PRODUCTS: ${{ matrix.bin.products }}
         run: |
-          bash .github/scripts/validate_binary.sh \
-            "out/${{ matrix.bin.product }}" "linux-${{ matrix.bin.arch }}"
-      # Artifact upload retried once after a backoff: the upload crosses the
-      # network twice the build never does, and a transient outage here would
-      # otherwise red-mark a leg whose compile and validation both passed.
-      # A genuine failure — the artifact service itself is down — fails the
-      # retry exactly as it failed the first attempt.
-      - id: upload-first
+          set -euo pipefail
+          for product in $PRODUCTS; do
+            bash .github/scripts/validate_binary.sh \
+              "out/$product" "linux-${{ matrix.bin.arch }}"
+          done
+      # Artifact upload is retried once after a backoff: the upload crosses
+      # the network twice the build never does, and a transient outage here
+      # would otherwise red-mark a leg whose compile and validation both
+      # passed. The artifact contract stays one artifact per product, so the
+      # grouped job fans out only at this final step. A genuine failure — the
+      # artifact service itself is down — fails the retry exactly as it
+      # failed the first attempt.
+      - id: upload-first-1
+        if: matrix.bin.product1 != ''
         uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
-          name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
-          path: out/
+          name: ${{ matrix.bin.product1 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product1 }}
           retention-days: 30
-      - if: steps.upload-first.outcome == 'failure'
+      - id: upload-first-2
+        if: matrix.bin.product2 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product2 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product2 }}
+          retention-days: 30
+      - id: upload-first-3
+        if: matrix.bin.product3 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product3 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product3 }}
+          retention-days: 30
+      - id: upload-first-4
+        if: matrix.bin.product4 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product4 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product4 }}
+          retention-days: 30
+      - id: upload-first-5
+        if: matrix.bin.product5 != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ matrix.bin.product5 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product5 }}
+          retention-days: 30
+      - if: steps.upload-first-1.outcome == 'failure' || steps.upload-first-2.outcome == 'failure' || steps.upload-first-3.outcome == 'failure' || steps.upload-first-4.outcome == 'failure' || steps.upload-first-5.outcome == 'failure'
         run: sleep 15
-      - if: steps.upload-first.outcome == 'failure'
+      - if: steps.upload-first-1.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
-          path: out/
+          name: ${{ matrix.bin.product1 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product1 }}
           retention-days: 30
           # A dropped connection mid-upload can leave a truncated artifact
           # registered under the name; the retry replaces it rather than
           # failing on the collision.
+          overwrite: true
+      - if: steps.upload-first-2.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product2 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product2 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-3.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product3 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product3 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-4.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product4 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product4 }}
+          retention-days: 30
+          overwrite: true
+      - if: steps.upload-first-5.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product5 }}-linux-${{ matrix.bin.arch }}
+          path: out/${{ matrix.bin.product5 }}
+          retention-days: 30
           overwrite: true
 
   # One stable check name over the detection step and the whole dynamic

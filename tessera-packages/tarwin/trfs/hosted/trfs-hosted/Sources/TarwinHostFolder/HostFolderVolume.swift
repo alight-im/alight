@@ -645,10 +645,36 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       return (.ok, 0)
       #else
-      if !zero { return (.unsupported, 0) }
       let fd = openFile(path, O_WRONLY)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
+      if punch {
+        // macOS has an exact hole-punching operation, but only for complete
+        // file-system blocks. A range it cannot deallocate exactly is
+        // unsupported rather than silently widened over bytes outside the
+        // request. Zero-length intersections with EOF are no-ops, as on
+        // Linux and TRFS.
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
+        guard info.st_size > off_t(r.offset) else { return (.ok, 0) }
+        let end = min(UInt64(info.st_size), r.offset + length)
+        let block = UInt64(max(info.st_blksize, 1))
+        guard r.offset % block == 0, (end - r.offset) % block == 0 else {
+          return (.unsupported, 0)
+        }
+        var hole = fpunchhole_t(
+          fp_flags: 0, reserved: 0, fp_offset: off_t(r.offset),
+          fp_length: off_t(end - r.offset))
+        guard fcntl(fd, F_PUNCHHOLE, &hole) == 0 else {
+          // EINVAL here is the filesystem rejecting this hole's alignment:
+          // the request itself was already range-checked. That is a
+          // capability of the backing filesystem, not caller damage.
+          if errno == ENOTSUP || errno == ENOSYS || errno == EINVAL { return (.unsupported, 0) }
+          return (Self.status(errno), 0)
+        }
+        return (.ok, 0)
+      }
+      if !zero { return (.unsupported, 0) }
       // Zeroing is an ordinary write of zeros, but only inside the file:
       // like the Linux keep-size modes and TRFS itself, the range beyond
       // EOF has no bytes to change and the length never grows.
@@ -663,8 +689,8 @@ public final class HostFolderVolume: @unchecked Sendable {
           pwrite(fd, $0.baseAddress!, Int(piece), off_t(r.offset) + off_t(at))
         }
         if n < 0, errno == EINTR { continue }
-        guard n == Int(piece) else { return (Self.status(errno), 0) }
-        at += piece
+        guard n > 0 else { return (Self.status(errno), 0) }
+        at += UInt64(n)
       }
       zeros.removeAll()
       return (.ok, 0)

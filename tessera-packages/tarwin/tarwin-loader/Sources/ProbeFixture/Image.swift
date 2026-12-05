@@ -1,8 +1,9 @@
 // A complete signed Tessera native image for one machine, laid out as
 // IMAGE-WIRE.md orders it and signed with the probe's identity: one
-// executable page, one writable data page fragment whose slots and feature
-// byte the loader binds, the loader-record directory describing those
-// bindings and the notes of an initial user process.
+// executable page, one writable data page fragment whose slots, TLS offset
+// and feature byte the loader binds, the loader-record directory describing
+// those bindings, a small PT_TLS template and the notes of an initial user
+// process.
 import TarwinLoader
 
 /// The code of the image: the indirect-branch landing pad the machine's
@@ -94,7 +95,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let codeAt = 0x4000
   let dataAt = 0x8000
   let metadataAt = 0xc000
-  let dataBytes = 0x210
+  let dataBytes = 0x310
   let firstTag: UInt64 = 0xd441_5060
   let secondTag: UInt64 = 0xd8d1_d4c7
 
@@ -103,10 +104,11 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
 
   // The loader-record directory: two explicit RELR slots, two authenticated
-  // slots, one function import, one runtime entry, one dispatch set and one
-  // CPU feature byte. Import, runtime and dispatch slots live in the image's
-  // sealed `.tirimport` area; the feature byte is the whole sealed `.tirfeat`
-  // section. The GPU table is present only to carry its required zero count.
+  // slots, one function import, one runtime entry, one dispatch set, one TLS
+  // offset and one CPU feature byte. Import, runtime and dispatch slots live
+  // in the image's sealed `.tirimport` area; the feature byte is the whole
+  // sealed `.tirfeat` section and the TLS slot is sealed `.data.rel.ro`. The
+  // GPU table is present only to carry its required zero count.
   let relative = little(UInt64(dataAt + 0x100), 8) + little(UInt64(dataAt + 0x108), 8)
   let authenticated =
     little(UInt64(dataAt + 0x200), 8) + little(firstTag, 4)
@@ -128,12 +130,15 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
     + little(UInt64(codeAt + 0x10), 8) + featureSet([])
   // The feature byte follows the exactly-sized import slot area. Its name is
   // the same optional CPU feature as the preferred dispatch candidate, so a
-  // CPU snapshot determines both independent forms of dispatch state.
+  // CPU snapshot determines both independent forms of dispatch state. The TLS
+  // slot names symbol offset four of the image's PT_TLS template; the process
+  // layout supplies the signed TP-relative block offset when binding.
   let featureBytes = little(UInt64(dataAt + 0x28), 8) + text(optionalFeature)
+  let tlsOffsets = little(UInt64(dataAt + 0x30), 8) + little(4, 8)
   let tables = [
-    relative, authenticated, functionImport, runtime, dispatch, [], little(0, 4), featureBytes,
+    relative, authenticated, functionImport, runtime, dispatch, tlsOffsets, little(0, 4), featureBytes,
   ]
-  let counts: [UInt64] = [2, 2, 1, 1, 1, 0, 1, 1]
+  let counts: [UInt64] = [2, 2, 1, 1, 1, 1, 1, 1]
   let total = 144 + tables.reduce(0) { $0 + $1.count }
   var directory = little(0x3144_4c54, 4) + little(1, 2) + little(8, 2) + little(UInt64(total), 4)
     + little(0, 4)
@@ -145,7 +150,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   for table in tables { directory += table }
 
-  let names = Array("\0.text\0.data\0.tirimport\0.tirfeat\0.note.tessera\0.tirload\0.shstrtab\0".utf8)
+  let names = Array("\0.text\0.data\0.tirimport\0.tirfeat\0.note.tessera\0.tirload\0.data.rel.ro\0.tdata\0.tbss\0.shstrtab\0".utf8)
   let chain = identity.chain
   let envelope = Array("TSG1".utf8) + little(UInt64(chain.count), 4) + chain
     + [UInt8](repeating: 0, count: 64 + 3309)
@@ -158,14 +163,14 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let directoryAt = metadataAt
   let namesAt = directoryAt + directory.count
   let sectionsAt = (namesAt + names.count + 7) & ~7
-  let notesAt = sectionsAt + 8 * 64
+  let notesAt = sectionsAt + 11 * 64
 
   var file = [UInt8](repeating: 0, count: notesAt + notes.count)
   func put(_ bytes: [UInt8], _ at: Int) { file.replaceSubrange(at..<at + bytes.count, with: bytes) }
   put([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0)
   put(little(3, 2) + little(UInt64(machine), 2) + little(1, 4) + little(UInt64(codeAt), 8)
     + little(64, 8) + little(UInt64(sectionsAt), 8) + little(0, 4) + little(64, 2)
-    + little(56, 2) + little(4, 2) + little(64, 2) + little(8, 2) + little(7, 2), 16)
+    + little(56, 2) + little(5, 2) + little(64, 2) + little(11, 2) + little(10, 2), 16)
   func program(
     _ index: Int, _ kind: UInt64, _ flags: UInt64, _ offset: Int, _ address: Int, _ bytes: Int,
     _ alignment: UInt64
@@ -176,18 +181,24 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   program(0, 1, 5, codeAt, codeAt, code.count, imagePage(machine))
   program(1, 1, 6, dataAt, dataAt, dataBytes, imagePage(machine))
-  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x29, 8)
-  program(3, 4, 4, notesAt, 0, notes.count, 4)
+  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x38, 8)
+  // Eight file-backed initializer bytes in a sixteen-byte TLS template.
+  put(little(7, 4) + little(4, 4) + little(UInt64(dataAt + 0x300), 8)
+    + little(UInt64(dataAt + 0x300), 8) + little(UInt64(dataAt + 0x300), 8)
+    + little(8, 8) + little(0x10, 8) + little(8, 8), 64 + 3 * 56)
+  program(4, 4, 4, notesAt, 0, notes.count, 4)
   put(code, codeAt)
   // Original words of the relocation slots: RVAs that become virtual
   // addresses when the image's load bias is added. Import, runtime and
   // dispatch slots start zero; binding installs their selected addresses. The
-  // feature byte's signed zero is likewise input state, not CPU evidence.
+  // feature byte's signed zero is likewise input state, not CPU evidence;
+  // the TLS slot's zero is not yet a thread-layout offset.
   put(little(1, 4) + little(0, 4) + little(1, 4) + little(1, 4), dataAt)
   put(little(UInt64(codeAt), 8), dataAt + 0x100)
   put(little(UInt64(codeAt + 4), 8), dataAt + 0x108)
   put(little(UInt64(codeAt + 0x10), 8), dataAt + 0x200)
   put(little(UInt64(codeAt + 0x20), 8), dataAt + 0x208)
+  put([0x54, 0x4c, 0x53, 0x31, 0x32, 0x33, 0x34, 0x35], dataAt + 0x300)
   put(directory, directoryAt)
   put(names, namesAt)
   func section(
@@ -201,10 +212,13 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   section(1, 1, 1, 6, codeAt, codeAt, code.count, 16)
   section(2, 13, 1, 3, dataAt, dataAt, 0x28, 8)
   section(3, 24, 1, 3, dataAt + 0x28, dataAt + 0x28, 1, 1)
-  section(4, 7, 1, 3, dataAt + 0x100, dataAt + 0x100, 0x110, 8)
-  section(5, 33, 7, 0, 0, notesAt, notes.count, 4)
-  section(6, 47, 1, 0, 0, directoryAt, directory.count, 8)
-  section(7, 56, 3, 0, 0, namesAt, names.count, 1)
+  section(4, 56, 1, 3, dataAt + 0x30, dataAt + 0x30, 8, 8)
+  section(5, 7, 1, 3, dataAt + 0x100, dataAt + 0x100, 0x110, 8)
+  section(6, 69, 1, 0x403, dataAt + 0x300, dataAt + 0x300, 8, 8)
+  section(7, 76, 8, 0x403, dataAt + 0x308, dataAt + 0x308, 8, 8)
+  section(8, 33, 7, 0, 0, notesAt, notes.count, 4)
+  section(9, 47, 1, 0, 0, directoryAt, directory.count, 8)
+  section(10, 82, 3, 0, 0, namesAt, names.count, 1)
   put(notes, notesAt)
 
   // The build identifier covers the laid-out image; the signatures cover the

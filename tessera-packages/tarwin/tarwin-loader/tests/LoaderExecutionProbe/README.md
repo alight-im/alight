@@ -23,9 +23,9 @@ root as its only trust anchor.
 - x64 and rv64: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
   image of the machine (one executable page holding a landing pad and a
   return, a writable data fragment with RELR, authenticated, function-import,
-  runtime-entry and dispatch slots and one CPU feature byte, the
-  loader-record directory for those slots, dispatch candidates and feature
-  byte, and the machine's baseline target note) and
+  runtime-entry, dispatch and TLS slots and one CPU feature byte, a small
+  PT_TLS template, the loader-record directory for those slots, candidates,
+  offset and byte, and the machine's baseline target note) and
   signs it with the kernel's own
   Ed25519 and ML-DSA-65 code under a probe-only root (decision LD-128). It
   writes nothing unless the loader admits the image on the host.
@@ -36,7 +36,7 @@ root as its only trust anchor.
 | `loader-expiry` | expired delivery unit, expired certificate, revoked build identifier |
 | `loader-target` | later train, missing CPU feature, other architectures, altered and expired together |
 | `loader-page` | page verified at page-in; outside the segment; altered after load (code and padding); image stays invalid afterwards |
-| `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch and feature records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
+| `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS and feature records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -52,9 +52,11 @@ count of admission, a refusal, one page-in and each relocation pass
   so on those two machines signer and verifier share an implementation; only
   the aarch64 image has an independent signer. Their import resolution input
   is the probe's trusted constant, not a framework loaded through a dependency
-  closure; TLS and GPU tables remain absent. Dispatch and feature-byte state
-  are exercised against a trusted CPU snapshot both with and without the
-  optional feature, plus a refusal when feature observations are unavailable.
+  closure; GPU records remain absent. Dispatch and feature-byte state are
+  exercised against a trusted CPU snapshot both with and without the optional
+  feature, plus a refusal when feature observations are unavailable. The
+  initial TLS block is reserved through the loader's real layout code, but
+  thread memory initialization and later-image TLS remain outside this probe.
   The independent aarch64 image has no
   relocation write before its import, so its
   rollback case proves a refusal leaves that slot in its signed state;

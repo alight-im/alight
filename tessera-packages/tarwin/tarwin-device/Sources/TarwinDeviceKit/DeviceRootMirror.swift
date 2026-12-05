@@ -25,10 +25,18 @@ public struct HardwareRemovalPlan: Equatable {
 public struct HardwareReconciliationPlan: Equatable {
   public var removals: [HardwareRemovalPlan] = []
   public var additions: [RegistryNode] = []
+  /// Firmware match evidence for the additions, keyed by the hardware
+  /// location MachineInventory reports. It travels beside the fixed records
+  /// because those records must remain fixed-size and allocation-free.
+  public var firmwareEvidence: [DeviceLocation: FirmwareMatchEvidence] = [:]
 
-  public init(removals: [HardwareRemovalPlan] = [], additions: [RegistryNode] = []) {
+  public init(
+    removals: [HardwareRemovalPlan] = [], additions: [RegistryNode] = [],
+    firmwareEvidence: [DeviceLocation: FirmwareMatchEvidence] = [:]
+  ) {
     self.removals = removals
     self.additions = additions
+    self.firmwareEvidence = firmwareEvidence
   }
 
   public var isEmpty: Bool { removals.isEmpty && additions.isEmpty }
@@ -39,8 +47,10 @@ extension DeviceKitRegistry {
   /// identifier is also the manager registry identifier: it is the same
   /// identifier `DeviceRoot.createSlot` later names, while the stable
   /// identity remains the salted cross-boot identity.
-  public mutating func insertHardwareNode(_ node: RegistryNode) -> RegistryRejection? {
-    let projection = projectHardwareNode(node.device)
+  public mutating func insertHardwareNode(
+    _ node: RegistryNode, firmwareEvidence: FirmwareMatchEvidence? = nil
+  ) -> RegistryRejection? {
+    let projection = projectHardwareNode(node.device, firmwareEvidence: firmwareEvidence)
     return insert(
       id: node.id,
       stableID: StableNodeID(high: node.device.stable.high, low: node.device.stable.low),
@@ -80,6 +90,18 @@ private func compactRemovalRoots(_ removed: Set<UInt64>, registry: DeviceKitRegi
   return removed.filter { !hasRemovedAncestor(of: $0) }.sorted()
 }
 
+private func evidence(
+  for additions: [RegistryNode], from inventory: [DeviceLocation: FirmwareMatchEvidence]
+) -> [DeviceLocation: FirmwareMatchEvidence] {
+  var result: [DeviceLocation: FirmwareMatchEvidence] = [:]
+  for addition in additions {
+    if let evidence = inventory[addition.device.location] {
+      result[addition.device.location] = evidence
+    }
+  }
+  return result
+}
+
 /// The manager-side mirror of the hardware nodes it has inserted from
 /// DeviceRoot. Driver-published nodes never enter this set; removal of their
 /// hardware provider still removes their whole registry subtree.
@@ -100,7 +122,8 @@ public struct DeviceRootInventoryMirror {
   /// snapshot itself is malformed (zero or duplicate identifiers, or a parent
   /// that does not precede its child); no registry mutation has occurred.
   public func planSnapshot(
-    _ snapshot: [RegistryNode], registry: DeviceKitRegistry
+    _ snapshot: [RegistryNode], registry: DeviceKitRegistry,
+    firmwareEvidence: [DeviceLocation: FirmwareMatchEvidence] = [:]
   ) -> HardwareReconciliationPlan? {
     var seen: Set<UInt64> = []
     var present: Set<UInt64> = []
@@ -125,7 +148,9 @@ public struct DeviceRootInventoryMirror {
         root: $0, ordering: .surprise, script: registry.removalScript(root: $0, ordering: .surprise))
     }
     let additions = snapshot.filter { !nodes.contains($0.id) }
-    return HardwareReconciliationPlan(removals: removals, additions: additions)
+    return HardwareReconciliationPlan(
+      removals: removals, additions: additions,
+      firmwareEvidence: evidence(for: additions, from: firmwareEvidence))
   }
 
   /// Plan the retained events of one DeviceRoot revision. The batch is the
@@ -137,7 +162,8 @@ public struct DeviceRootInventoryMirror {
   /// an addition whose added parent does not precede it, or inconsistent
   /// orderly/surprise evidence inside one removed subtree.
   public func planEvents(
-    _ events: [RegistryEvent], registry: DeviceKitRegistry
+    _ events: [RegistryEvent], registry: DeviceKitRegistry,
+    firmwareEvidence: [DeviceLocation: FirmwareMatchEvidence] = [:]
   ) -> HardwareReconciliationPlan? {
     var kinds: [UInt64: Unplug] = [:]
     var additions: [RegistryNode] = []
@@ -182,15 +208,19 @@ public struct DeviceRootInventoryMirror {
           script: registry.removalScript(root: root, ordering: ordering)))
     }
     let newAdditions = additions.filter { !nodes.contains($0.id) }
-    return HardwareReconciliationPlan(removals: removals, additions: newAdditions)
+    return HardwareReconciliationPlan(
+      removals: removals, additions: newAdditions,
+      firmwareEvidence: evidence(for: newAdditions, from: firmwareEvidence))
   }
 
   /// Convenience for a revision containing one event. Multi-event revisions
   /// must use `planEvents` so orderly subtree removal remains two-phase.
   public func planEvent(
-    _ event: RegistryEvent, registry: DeviceKitRegistry
+    _ event: RegistryEvent, registry: DeviceKitRegistry,
+    firmwareEvidence: [DeviceLocation: FirmwareMatchEvidence] = [:]
   ) -> HardwareReconciliationPlan {
-    planEvents([event], registry: registry) ?? HardwareReconciliationPlan()
+    planEvents([event], registry: registry, firmwareEvidence: firmwareEvidence)
+      ?? HardwareReconciliationPlan()
   }
 
   /// Commit a plan after the shell has executed its removal scripts. The
@@ -213,7 +243,9 @@ public struct DeviceRootInventoryMirror {
     }
     for addition in plan.additions {
       guard !nodes.contains(addition.id) else { continue }
-      if let rejection = registry.insertHardwareNode(addition) { return rejection }
+      if let rejection = registry.insertHardwareNode(
+        addition, firmwareEvidence: plan.firmwareEvidence[addition.device.location])
+      { return rejection }
       nodes.insert(addition.id)
     }
     return nil

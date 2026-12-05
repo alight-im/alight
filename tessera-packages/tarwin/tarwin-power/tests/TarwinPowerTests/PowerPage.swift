@@ -121,4 +121,77 @@ final class PowerPageTests: XCTestCase {
     XCTAssertEqual(published.percent, baseline.percent)
     XCTAssertEqual(published.updated, 140)
   }
+
+  func testServicePublicationPreservesTheKernelThermalFields() throws {
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    var writer = PowerPageWriter(initializing: page)!
+    var notifications = 0
+
+    // The first baseline takes the thermal band it is stamped with and no
+    // CPU throttle; the service never states either.
+    XCTAssertTrue(
+      writer.publishServiceState(
+        percent: 88, state: 2, external: 1, lowPower: false, timeToEmpty: 3_000,
+        timeToFull: 0, drawMilliwatts: 4_000, gpuThrottle: 9, thermal: .critical,
+        updated: 100) { notifications += 1 })
+    XCTAssertEqual(notifications, 1)
+    var published = try XCTUnwrap(readPowerPage(UnsafeRawBufferPointer(page)))
+    XCTAssertEqual(published.percent, 88)
+    XCTAssertEqual(published.thermal, .critical)
+    XCTAssertEqual(published.cpuThrottle, 0)
+    XCTAssertEqual(published.gpuThrottle, 9)
+
+    // The thermal revision's band and throttle survive the next service
+    // publication, whose own facts replace the earlier ones.
+    XCTAssertTrue(writer.publishThermalState(.fair, cpuThrottle: 30, updated: 200) {})
+    XCTAssertTrue(
+      writer.publishServiceState(
+        percent: 60, state: 1, external: 0, lowPower: true, timeToEmpty: 1_000,
+        timeToFull: 500, drawMilliwatts: 2_000, gpuThrottle: 3, thermal: .nominal,
+        updated: 300) { notifications += 1 })
+    published = try XCTUnwrap(readPowerPage(UnsafeRawBufferPointer(page)))
+    XCTAssertEqual(published.thermal, .fair)
+    XCTAssertEqual(published.cpuThrottle, 30)
+    XCTAssertEqual(published.percent, 60)
+    XCTAssertEqual(published.lowPower, true)
+    XCTAssertEqual(published.updated, 300)
+    XCTAssertEqual(notifications, 2)
+
+    // Out-of-range fields and a regressing clock change nothing.
+    for bad in [(percent: UInt32(101), gpu: UInt32(9)), (percent: UInt32(88), gpu: UInt32(101))] {
+      XCTAssertFalse(
+        writer.publishServiceState(
+          percent: bad.percent, state: 2, external: 1, lowPower: false, timeToEmpty: 0,
+          timeToFull: 0, drawMilliwatts: 0, gpuThrottle: bad.gpu, thermal: .nominal,
+          updated: 400) { notifications += 1 })
+    }
+    XCTAssertFalse(
+      writer.publishServiceState(
+        percent: 88, state: 5, external: 1, lowPower: false, timeToEmpty: 0,
+        timeToFull: 0, drawMilliwatts: 0, gpuThrottle: 0, thermal: .nominal,
+        updated: 400) { notifications += 1 })
+    XCTAssertFalse(
+      writer.publishServiceState(
+        percent: 88, state: 2, external: 5, lowPower: false, timeToEmpty: 0,
+        timeToFull: 0, drawMilliwatts: 0, gpuThrottle: 0, thermal: .nominal,
+        updated: 400) { notifications += 1 })
+    XCTAssertFalse(
+      writer.publishServiceState(
+        percent: 88, state: 2, external: 1, lowPower: false, timeToEmpty: 0,
+        timeToFull: 0, drawMilliwatts: 0, gpuThrottle: 0, thermal: .nominal,
+        updated: 299) { notifications += 1 })
+    XCTAssertEqual(notifications, 2)
+    published = try XCTUnwrap(readPowerPage(UnsafeRawBufferPointer(page)))
+    XCTAssertEqual(published.percent, 60)
+    XCTAssertEqual(published.updated, 300)
+
+    // The unknown battery percentage is representable.
+    XCTAssertTrue(
+      writer.publishServiceState(
+        percent: .max, state: 2, external: 1, lowPower: false, timeToEmpty: 0,
+        timeToFull: 0, drawMilliwatts: 0, gpuThrottle: 0, thermal: .nominal,
+        updated: 400) { notifications += 1 })
+    XCTAssertEqual(readPowerPage(UnsafeRawBufferPointer(page))?.percent, .max)
+  }
 }

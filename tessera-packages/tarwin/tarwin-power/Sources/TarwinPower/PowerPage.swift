@@ -133,6 +133,41 @@ public struct PowerPageWriter: ~Copyable {
     else { return false }
     return publish(revised, notify: notify)
   }
+
+  /// Publish the power service's contribution — the battery or supply
+  /// percentage, power state, external supply, low-power mode, time and
+  /// rate fields and the GPU throttle — while preserving the kernel's
+  /// thermal band and CPU throttle already on the page. The service and
+  /// the thermal policy are different producers of one process-visible
+  /// record; revising the record through the one serialized writer is what
+  /// keeps either producer from erasing the other's facts. Before the first
+  /// valid publication there is nothing to preserve: the baseline's thermal
+  /// band is `thermal` (the state in force the kernel answers with, never a
+  /// fact the service invents) and its CPU throttle zero, which the thermal
+  /// policy's first revision replaces. False, changing nothing and not
+  /// notifying, when a field is outside the ABI's range (a percentage above
+  /// 100 that is not the unknown value, a state or external supply above 4,
+  /// a GPU throttle above 100) or `updated` regresses the page's clock.
+  @discardableResult
+  public mutating func publishServiceState(
+    percent: UInt32, state: UInt32, external: UInt32, lowPower: Bool,
+    timeToEmpty: UInt64, timeToFull: UInt64, drawMilliwatts: UInt32, gpuThrottle: UInt32,
+    thermal: ThermalBand, updated: UInt64, notify: () -> Void
+  ) -> Bool {
+    guard percent <= 100 || percent == .max, state <= 4, external <= 4, gpuThrottle <= 100
+    else { return false }
+    let existing = current()
+    let band = existing?.thermal ?? thermal
+    let cpuThrottle = existing?.cpuThrottle ?? 0
+    guard
+      let revised = PowerSample(
+        percent: percent, state: state, external: external, thermal: band,
+        lowPower: lowPower, timeToEmpty: timeToEmpty, timeToFull: timeToFull,
+        drawMilliwatts: drawMilliwatts, cpuThrottle: cpuThrottle, gpuThrottle: gpuThrottle,
+        updated: updated)
+    else { return false }
+    return publish(revised, notify: notify)
+  }
 }
 /// One consistent read of the nine page words (the record's eight and the
 /// sequence) under the sequence word. Matches the ABI reader's eight retries

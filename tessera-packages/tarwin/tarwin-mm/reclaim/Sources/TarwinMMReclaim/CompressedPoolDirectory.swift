@@ -165,6 +165,29 @@ public struct CompressedPoolDirectory: ~Copyable {
     return best < 0 ? nil : best
   }
 
+  /// The overflow store segment: the active segment with the most free
+  /// space, ties toward the lowest index, or nil when no active segment has
+  /// any free byte at all. This is the fallback a store attempt takes when
+  /// best-fit can no longer prove a segment adequate for a worst-case
+  /// frame: compressed output is data-dependent and almost always far below
+  /// the frame it came from, so the fullest-free segment is the one store
+  /// attempt that can still succeed when every segment is nearly full. If
+  /// even it cannot hold the output, no other active segment can.
+  public borrowing func pickOverflowStoreSegment() -> Int? {
+    var best = -1
+    var bestFree: UInt64 = 0
+    for i in records.indices {
+      if records[i].state != .active { continue }
+      let free = UInt64(records[i].capacity) - UInt64(records[i].liveBytes)
+      if free == 0 { continue }
+      if best < 0 || free > bestFree {
+        best = i
+        bestFree = free
+      }
+    }
+    return best < 0 ? nil : best
+  }
+
   /// Accounting of one store the segment accepted. The composition reports
   /// the segment's new totals rather than deltas, so a lost update can never
   /// drift the directory from the segment it describes.

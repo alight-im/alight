@@ -107,4 +107,5 @@ public enum HostedSuiteName {
   public static let time = "time"
   public static let security = "security"
   public static let power = "power"
+  public static let trace = "trace"
 }
