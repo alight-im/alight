@@ -213,6 +213,39 @@ public func prepareImageSignature(
     ed25519LeafKey: keys.ed25519, mldsa65LeafKey: keys.mldsa65, envelope: signing.envelope)
 }
 
+/// Validate the hybrid proof of an already inspected signing candidate. The
+/// caller's candidate inspection has already validated the structure and
+/// canonical signing identifier; repeating that whole-image proof here would
+/// make every release verification pay for the same image twice.
+func imageSignatureProofIsValid(
+  _ raw: UnsafeRawBufferPointer, inspected: InspectedImage
+) -> Bool {
+  guard
+    let note = inspected.notes.signature,
+    let envelope = HybridEnvelope(raw, descriptor: note),
+    envelope.chain.lowerBound >= 0, envelope.chain.upperBound <= raw.count,
+    let keys = certificateChainLeafKeys(Array(raw[envelope.chain])),
+    let messageLength = nativeSigningMessageByteCount(raw, notes: inspected.notes)
+  else { return false }
+  var message = [UInt8](repeating: 0, count: messageLength)
+  guard let messageCount = message.withUnsafeMutableBytes({
+    nativeSigningMessage(raw, notes: inspected.notes, into: $0)
+  }) else { return false }
+  return message.withUnsafeBytes { messageBytes in
+    keys.ed25519.withUnsafeBytes { edKey in
+      keys.mldsa65.withUnsafeBytes { mlKey in
+        var work = [Int32](repeating: 0, count: 2048)
+        return work.withUnsafeMutableBufferPointer { workBuffer in
+          verifyHybridSignature(
+            message: .init(rebasing: messageBytes[..<messageCount]),
+            envelope: .init(rebasing: raw[note]),
+            ed25519Key: edKey, mldsa65Key: mlKey, work: workBuffer)
+        }
+      }
+    }
+  }
+}
+
 /// Whether a signed image's own hybrid proof verifies over the exact bytes it
 /// carries. This is cryptographic integrity evidence only: it validates the
 /// image structure, recomputed signing identifier, transcript and both
@@ -235,31 +268,9 @@ public func imageSignatureProofIsValid(
       guard
         let inspected = inspectSigningCandidate(
           raw, machine: machine, addressLimit: .max, finalized: false,
-          requiresEntry: role.hasEntry, scratch: scratchBuffer),
-        let note = inspected.notes.signature,
-        let envelope = HybridEnvelope(raw, descriptor: note),
-        envelope.chain.lowerBound >= 0, envelope.chain.upperBound <= raw.count,
-        let keys = certificateChainLeafKeys(Array(raw[envelope.chain]))
+          requiresEntry: role.hasEntry, scratch: scratchBuffer)
       else { return false }
-      guard let messageLength = nativeSigningMessageByteCount(raw, notes: inspected.notes)
-      else { return false }
-      var message = [UInt8](repeating: 0, count: messageLength)
-      guard let messageCount = message.withUnsafeMutableBytes({
-        nativeSigningMessage(raw, notes: inspected.notes, into: $0)
-      }) else { return false }
-      return message.withUnsafeBytes { messageBytes in
-        keys.ed25519.withUnsafeBytes { edKey in
-          keys.mldsa65.withUnsafeBytes { mlKey in
-            var work = [Int32](repeating: 0, count: 2048)
-            return work.withUnsafeMutableBufferPointer { workBuffer in
-              verifyHybridSignature(
-                message: .init(rebasing: messageBytes[..<messageCount]),
-                envelope: .init(rebasing: raw[note]),
-                ed25519Key: edKey, mldsa65Key: mlKey, work: workBuffer)
-            }
-          }
-        }
-      }
+      return imageSignatureProofIsValid(raw, inspected: inspected)
     }
   }
 }

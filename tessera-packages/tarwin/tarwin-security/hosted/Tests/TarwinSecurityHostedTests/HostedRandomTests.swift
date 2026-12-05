@@ -20,12 +20,15 @@ final class HostedRandomTests: XCTestCase {
 
   private func machineRandom(
     machine: HostedMachine,
-    generation: RandomEpoch = .virtualMachine(low: 9, high: 10)
+    generation: RandomEpoch = .virtualMachine(low: 9, high: 10),
+    generationPageBytes: Int? = nil
   ) throws -> HostedKernelRandom {
     var made: HostedKernelRandom?
     bootSeed { seed in
       _ = machine.run(cpu: 0) {
-        made = HostedKernelRandom(machine: machine, bootSeed: seed, generation: generation)
+        made = HostedKernelRandom(
+          machine: machine, bootSeed: seed, generation: generation,
+          generationPageBytes: generationPageBytes)
       }
     }
     return try XCTUnwrap(made)
@@ -83,6 +86,90 @@ final class HostedRandomTests: XCTestCase {
       XCTAssertNotEqual(invoke(context, address: UInt64(address)).status, 0)
       XCTAssertEqual(Array(UnsafeRawBufferPointer(start: memory, count: 32)), [UInt8](repeating: 0, count: 32))
     }
+  }
+
+  func testGenerationPageIsPublishedAtSharedAddressAndMappedReadOnly() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let space = HostedAddressSpace(machine: machine)
+    let random = try machineRandom(machine: machine, generationPageBytes: space.pageBytes)
+    guard let reader = random.generationPageReader(), let address = random.generationPageAddress
+    else {
+      XCTFail("an enabled random service publishes its generation page")
+      return
+    }
+
+    XCTAssertEqual(reader.current(), .virtualMachine(low: 9, high: 10))
+    XCTAssertEqual(
+      address,
+      UInt64(HostedAddressSpace.userLimit) - (UInt64(1) << 36) + UInt64(space.pageBytes))
+
+    _ = machine.run(cpu: 0) {
+      XCTAssertTrue(machine.activate(space))
+      XCTAssertTrue(random.mapGenerationPage(into: space))
+      let copy = HostedUserCopy(machine: machine)
+      XCTAssertNotNil(copy.loadUserWord(from: address))
+      XCTAssertFalse(copy.storeUserWord(1, to: address))
+    }
+  }
+
+  func testGenerationPageFollowsRestorePublicationExactly() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let space = HostedAddressSpace(machine: machine)
+    let random = try machineRandom(machine: machine, generationPageBytes: space.pageBytes)
+    guard let reader = random.generationPageReader() else {
+      XCTFail("an enabled random service publishes its generation page")
+      return
+    }
+
+    XCTAssertEqual(reader.current(), .virtualMachine(low: 9, high: 10))
+    random.noteMachineRestored(to: .virtualMachine(low: 0x51, high: 0x7a))
+    XCTAssertNil(reader.current())
+
+    _ = machine.run(cpu: 0) {
+      XCTAssertEqual(random.reseed(), .reseeded)
+    }
+    XCTAssertEqual(reader.current(), .virtualMachine(low: 0x51, high: 0x7a))
+
+    random.noteGenerationLost()
+    XCTAssertNil(reader.current())
+    _ = machine.run(cpu: 0) {
+      XCTAssertEqual(random.reseed(), .generationUnavailable)
+    }
+    XCTAssertNil(reader.current())
+  }
+
+  func testRoutineReseedDoesNotOpenTheGenerationPage() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let space = HostedAddressSpace(machine: machine)
+    let random = try machineRandom(machine: machine, generationPageBytes: space.pageBytes)
+    guard let address = random.generationPageAddress else {
+      XCTFail("an enabled random service has a generation page address")
+      return
+    }
+
+    _ = machine.run(cpu: 0) {
+      XCTAssertTrue(machine.activate(space))
+      XCTAssertTrue(random.mapGenerationPage(into: space))
+      let copy = HostedUserCopy(machine: machine)
+      guard let before = copy.loadUserWord(from: address) else {
+        XCTFail("the mapped generation sequence is readable")
+        return
+      }
+      XCTAssertEqual(random.reseed(), .reseeded)
+      XCTAssertEqual(copy.loadUserWord(from: address), before)
+    }
+  }
+
+  func testGenerationPageMapsOnlyTheOwningMachineAndOnlyOncePerSpace() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let other = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let space = HostedAddressSpace(machine: machine)
+    let otherSpace = HostedAddressSpace(machine: other)
+    let random = try machineRandom(machine: machine, generationPageBytes: space.pageBytes)
+
+    XCTAssertFalse(random.mapGenerationPage(into: otherSpace))
+    XCTAssertTrue(random.mapGenerationPage(into: space))
+    XCTAssertFalse(random.mapGenerationPage(into: space))
   }
 
   func testRestoredGenerationRefusesOutputUntilFreshReseed() throws {

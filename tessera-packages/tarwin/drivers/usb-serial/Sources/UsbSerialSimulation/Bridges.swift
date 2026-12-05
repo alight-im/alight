@@ -281,9 +281,20 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
   override func inputsChanged() { statusOwed = true }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
-    // Vendor requests to the device; the port is the index's low byte.
+    // Vendor requests to the device. The FT232H is of the channelled
+    // generation: its one channel, 1, is the low byte of every request's
+    // index. The chips before channels are asked at index 0, except the
+    // baud rate request whose index is the divisor's high bits.
     guard setup.requestType == 0x40 else {
       noteProtocolError("a request that is not a vendor request to the device")
+      return .stall
+    }
+    if setup.request != 3, setup.index & 0xff != (highSpeed ? 1 : 0) {
+      noteProtocolError("a request to a channel the chip does not have")
+      return .stall
+    }
+    if setup.request == 3, highSpeed, setup.index & 0xff != 1 {
+      noteProtocolError("a baud rate for a channel the chip does not have")
       return .stall
     }
     let before = line
@@ -707,5 +718,230 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
       return .data(take(length))
     default: return .stall
     }
+  }
+}
+
+/// An FTDI multi-port chip: the FT2232C (full speed, two ports), the
+/// FT2232H (high speed, two) or the FT4232H (high speed, four). Every port
+/// is one vendor interface with a bulk pair of its own, and every request
+/// names its port in the index's low byte: the channel, one more than the
+/// interface number. The divisor's bits 16 and up, which the chips before
+/// channels put in the index's low bits, move to its high byte.
+public final class SimulatedFTDIMulti: SimulatedSerialBridge {
+  /// One port of the chip: a UART and what the host did to it.
+  public final class Port {
+    /// The line as the port's registers have it.
+    public internal(set) var line = Line()
+    /// Bytes the host sent on this port, in order, and how many it had
+    /// sent when each change of the line arrived.
+    public internal(set) var sent: [UInt8] = []
+    public internal(set) var lineChangedAfter: [Int] = []
+    /// The far end's lines into the port.
+    public internal(set) var inputs = Inputs()
+    /// Errors the UART saw since it last told: bit 1 overrun, 2 parity,
+    /// 3 framing, 4 break.
+    public var lineErrors: UInt8 = 0 { didSet { if lineErrors != 0 { statusOwed = true } } }
+    public internal(set) var flowControl: UInt16 = 0
+    public internal(set) var resets = 0
+    var statusOwed = false
+    var incoming: [UInt8] = []
+    var incomingHead = 0
+
+    var bytesWaiting: Int { incoming.count - incomingHead }
+
+    func take(_ count: Int) -> [UInt8] {
+      let count = min(count, bytesWaiting)
+      let bytes = Array(incoming[incomingHead..<incomingHead + count])
+      incomingHead += count
+      if incomingHead == incoming.count {
+        incoming.removeAll(keepingCapacity: true)
+        incomingHead = 0
+      }
+      return bytes
+    }
+  }
+
+  public let highSpeed: Bool
+  /// bcdDevice, by which hosts tell the chips apart.
+  public let release: UInt16
+  public private(set) var ports: [Port]
+  private let packet: Int
+
+  /// A chip of `count` ports: two or four, the only counts the family
+  /// sells. The full-speed two-port chip is the FT2232C; the high-speed
+  /// ones the FT2232H and the FT4232H.
+  public init(ports count: Int, highSpeed: Bool) {
+    precondition(count == 2 || count == 4, "the family has chips of two and of four ports")
+    self.highSpeed = highSpeed
+    release = highSpeed ? (count == 2 ? 0x0700 : 0x0800) : 0x0500
+    packet = highSpeed ? 512 : 64
+    ports = (0..<count).map { _ in Port() }
+    var interfaces: [SimulatedInterface] = []
+    for port in 0..<UInt8(count) {
+      interfaces.append(
+        SimulatedInterface(
+          number: port, classCode: 0xff, subclass: 0xff, interfaceProtocol: 0xff,
+          endpoints: [
+            SimulatedEndpoint(
+              address: 0x81 + 2 * port, attributes: 2, maxPacket: UInt16(highSpeed ? 512 : 64),
+              interval: 0),
+            SimulatedEndpoint(
+              address: 0x02 + 2 * port, attributes: 2, maxPacket: UInt16(highSpeed ? 512 : 64),
+              interval: 0),
+          ]))
+    }
+    super.init(
+      speed: highSpeed ? .high : .full,
+      configurations: [SimulatedConfiguration(interfaces: interfaces)],
+      usbVersion: highSpeed ? 0x0200 : 0x0110)
+    vendor = 0x0403
+    product = count == 4 ? 0x6011 : 0x6010
+    // The UARTs run from power-on.
+    enabled = true
+  }
+
+  public override func deviceDescriptor() -> [UInt8] {
+    var bytes = super.deviceDescriptor()
+    bytes[12] = UInt8(release & 0xff)
+    bytes[13] = UInt8(release >> 8)
+    return bytes
+  }
+
+  public override func reset() {
+    super.reset()
+    enabled = true
+    for port in ports {
+      port.line = Line()
+      port.sent = []
+      port.lineChangedAfter = []
+    }
+  }
+
+  /// Bytes arrive on one port's line.
+  public func receive(_ bytes: [UInt8], port: Int) {
+    ports[port].incoming += bytes
+  }
+
+  /// The far end moves one port's lines.
+  public func setInputs(_ inputs: Inputs, port: Int) {
+    let port = ports[port]
+    guard inputs != port.inputs else { return }
+    port.inputs = inputs
+    port.statusOwed = true
+  }
+
+  public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    // Vendor requests to the device, every one naming its port in the
+    // index's low byte.
+    guard setup.requestType == 0x40 else {
+      noteProtocolError("a request that is not a vendor request to the device")
+      return .stall
+    }
+    let channel = setup.index & 0xff
+    guard channel >= 1, Int(channel) <= ports.count else {
+      noteProtocolError("a request to a channel the chip does not have")
+      return .stall
+    }
+    let port = ports[Int(channel) - 1]
+    let before = port.line
+    defer {
+      if port.line != before { port.lineChangedAfter.append(port.sent.count) }
+    }
+    switch setup.request {
+    case 0:  // Reset
+      guard setup.value <= 2 else {
+        noteProtocolError("a reset of something the chip does not have")
+        return .stall
+      }
+      port.resets += 1
+      return .ack
+    case 1:  // Modem control: levels below, which to change above
+      guard setup.value & ~0x0303 == 0 else {
+        noteProtocolError("a modem control with reserved bits")
+        return .stall
+      }
+      if setup.value & 0x0100 != 0 { port.line.dataTerminalReady = setup.value & 1 != 0 }
+      if setup.value & 0x0200 != 0 { port.line.requestToSend = setup.value & 2 != 0 }
+      return .ack
+    case 2:  // Flow control
+      port.flowControl = setup.index & 0xff00
+      return .ack
+    case 3:  // Baud rate, the divisor's bits 16 and up in the high byte
+      let high = UInt32(setup.index >> 8)
+      guard high & ~(highSpeed ? 0b11 : 0b1) == 0 else {
+        noteProtocolError("a divisor with bits the chip does not have")
+        return .stall
+      }
+      let divisor = UInt32(setup.value) | (high & 1) << 16
+      let whole = divisor & 0x3fff
+      // The code of the fraction, in eighths.
+      let eighths: [UInt32] = [0, 4, 2, 1, 3, 5, 6, 7]
+      var scaled = whole * 8 + eighths[Int(divisor >> 14 & 7)]
+      if divisor == 0 { scaled = 8 } else if divisor == 1 { scaled = 12 }
+      guard scaled >= 8, scaled < 16 ? scaled == 8 || scaled == 12 : true else {
+        noteProtocolError("a divisor between one and two that is not one and a half")
+        return .stall
+      }
+      // 3 MHz, or with bit 17 the high speed chip's 12 MHz.
+      let clock: UInt32 = highSpeed && high & 2 != 0 ? 12_000_000 : 3_000_000
+      port.line.bitsPerSecond = clock * 8 / scaled
+      return .ack
+    case 4:  // Data characteristics
+      let bits = setup.value & 0xff
+      let parity = setup.value >> 8 & 7
+      let stop = setup.value >> 11 & 3
+      guard bits == 7 || bits == 8, parity <= 4, stop <= 2, setup.value >> 15 == 0 else {
+        noteProtocolError("data characteristics the chip does not have")
+        return .stall
+      }
+      port.line.dataBits = UInt8(bits)
+      port.line.parity = UInt8(parity)
+      port.line.stopHalves = UInt8(stop) + 2
+      return .ack
+    case 9:  // Latency timer
+      return .ack
+    default:
+      noteProtocolError("request \(setup.request), which this model of the chip does not have")
+      return .stall
+    }
+  }
+
+  /// The port whose bulk OUT endpoint `endpoint` is.
+  private func outputPort(_ endpoint: UInt8) -> Int? {
+    guard endpoint >= 0x02, endpoint < 0x02 + 2 * ports.count, endpoint & 1 == 0 else { return nil }
+    return Int(endpoint - 0x02) / 2
+  }
+
+  /// The port whose bulk IN endpoint `endpoint` is.
+  private func inputPort(_ endpoint: UInt8) -> Int? {
+    guard endpoint >= 0x81, endpoint < 0x81 + 2 * ports.count, endpoint & 1 == 1 else { return nil }
+    return Int(endpoint - 0x81) / 2
+  }
+
+  public override func output(endpoint: UInt8, data: [UInt8], stream: UInt16) -> SimulatedResponse {
+    guard let port = outputPort(endpoint).map({ ports[$0] }) else { return .stall }
+    if stallNext.remove(endpoint) != nil { return .stall }
+    if holdsOutput { return .nak }
+    port.sent += data
+    return .ack
+  }
+
+  public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    guard let port = inputPort(endpoint).map({ ports[$0] }) else { return .stall }
+    if stallNext.remove(endpoint) != nil { return .stall }
+    guard port.bytesWaiting > 0 || port.statusOwed, length >= 2 else { return .nak }
+    // Every packet starts with the modem status and the line status
+    // (AN232B-04); the errors are told once.
+    var bytes: [UInt8] = []
+    repeat {
+      let modem: UInt8 =
+        0x01 | (port.inputs.dataSetReady ? 0x20 : 0) | (port.inputs.ring ? 0x40 : 0)
+        | (port.inputs.carrier ? 0x80 : 0)
+      bytes += [modem, 0x60 | port.lineErrors]
+      port.lineErrors = 0
+      bytes += port.take(min(packet - 2, length - bytes.count))
+    } while port.bytesWaiting > 0 && length - bytes.count > 2 && bytes.count % packet == 0
+    port.statusOwed = false
+    return .data(bytes)
   }
 }

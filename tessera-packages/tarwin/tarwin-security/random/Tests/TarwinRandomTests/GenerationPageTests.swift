@@ -104,6 +104,20 @@ final class GenerationPageTests: XCTestCase {
     }
   }
 
+  func testGenerationPageFollowsTheTimePageOnlyInSupportedUserRanges() {
+    XCTAssertEqual(
+      RandomGenerationPageReader.address(userRangeBits: 47, pageSize: 4096),
+      0x0000_7ff0_0000_1000)
+    XCTAssertEqual(
+      RandomGenerationPageReader.address(userRangeBits: 47, pageSize: 16_384),
+      0x0000_7ff0_0000_4000)
+    XCTAssertEqual(
+      RandomGenerationPageReader.address(userRangeBits: 56, pageSize: 4096),
+      0x00ff_fff0_0000_1000)
+    XCTAssertNil(RandomGenerationPageReader.address(userRangeBits: 48, pageSize: 4096))
+    XCTAssertNil(RandomGenerationPageReader.address(userRangeBits: 47, pageSize: 8192))
+  }
+
   func testMalformedVersionIsNoAnswer() {
     let backing = allocatePage()
     defer { backing.deallocate() }

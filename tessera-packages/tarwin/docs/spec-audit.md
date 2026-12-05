@@ -1,4 +1,53 @@
 # Tarwin specification audit
+Round 142, first increment, at 17235: fold the Tarwin-affecting landed
+changes of 17226 to 17235. They are 17226 (the hosted Boot and update
+suite gained `boot.rollback`: production anti-rollback admission and
+confirmed-slot floor advancement drive tarwin-boot's secure-element
+mailbox against the hosted non-volatile monotonic counter. Authentication
+failure, an unconfirmed slot, unauthenticated confirmation or malformed
+slot state never moves the counter; a confirmed authentic boot advances
+exactly to its security version, equality and later versions remain
+admissible, an older image spends the rolled-back slot's tries without
+being entered until the confirmed fallback is selected, the floor
+persists across warm reset, never decreases and advances again only for
+a later confirmed authentic train. This is host-machine conformance
+evidence through the real production state machine and mailbox driver,
+not secure-element hardware evidence; sections 6, 29 and 34), 17227
+(loader linkage validation now authenticates TLS and dispatch operands
+rather than only their write destinations: TLS records require the
+image's PT_TLS template and each symbol offset must be inside its memory
+extent, dispatch candidates must be valid tagged local entries with a
+featureless fallback, dispatch slots and fields are strictly ordered,
+a field must name a dispatch slot, stay outside TLS and originally carry
+that set's fallback RVA. Malformed operands refuse before any image
+write; section 7), and 17230 (`HostMachTransport` implements the hosted
+layer's simple Mach message ownership primitive beneath user-mode gates
+and task-host command channels: borrowed send and receive rights,
+exactly-once send-once reply ownership under success, failure,
+cancellation and destruction, port-set membership, combined request and
+reply, local rejection of sizes Mach cannot represent, no half-parsing
+of complex descriptor messages, audit-trailer sender identity at Mach's
+rounded boundary, and fail-closed Linux stubs rather than file-descriptor
+imitation. This is a macOS hosted transport primitive, not yet the
+composed Tarwin system-call gate; sections 10, 34 and 36).
+
+Sequences 17228, 17229, 17233, 17234 and 17235 are KiOS work with no
+Tarwin implementation change in their landed paths. Sequence 17231 is
+shared Kten serialization work with no Tarwin-owned path in its landing;
+it does not change Tarwin implementation. Sequence 17232 is this
+audit system's own previous landing. Sequences from 17236 remain
+unaudited. Run here: nothing; every fold is read-only source evidence.
+No status word changed. No specification text changed; no
+implementation-decision repair was needed.
+
+The tarwin-time TS numbering collision recorded in round 122 and the
+distinct colliding identifiers AR-045, RC-014, SY-001 and SY-028 still
+require implementer renumbering. The tarboot panic-record variable
+attribute regression identified in round 141 still requires an
+implementer correction; the audited implementation remains negative
+evidence rather than proof of the non-volatile boot-services-only
+handoff.
+
 Round 141, first increment, at 17225: fold the Tarwin-affecting landed
 changes of 17188 to 17225. They are 17188 (memory reclamation availability
 became exact over real memory: `MemoryObjectSpace.compressionReclaimCandidateCount`
@@ -7471,6 +7520,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §6 Boot — Partial
 
+- Folded at 17235 (the change of 17226; read, not run), §6.5 with §29
+  and §34. The hosted `boot.rollback` conformance case drives production
+  anti-rollback admission and confirmed-slot floor advancement through
+  tarwin-boot's secure-element mailbox driver over the hosted non-volatile
+  monotonic counter. Only a confirmed slot whose boot-set authentication
+  succeeds advances the floor; unconfirmed, unauthenticated or malformed
+  state does not. An older authenticated image is rollback, spends its
+  slot's tries without being entered and falls back to the confirmed slot,
+  while the floor persists across a warm reset, never decreases and later
+  moves only upward. This exercises the production state machine and mailbox
+  transport on a host model. It is not secure-element hardware evidence
+  and does not close the missing physical boot acceptance. No status
+  change.
+
 - Folded at 16204 (the changes of 16201 and 16204; read, not run), §6.3 and
   §6.7. tarboot now implements the train 26.11.1 command-option signing policy
   already recorded as BO-095: release and user-platform boot-set signers may
@@ -8481,6 +8544,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   boundary remains composition-unbuildable, and the boot-set/target gaps
   of section 6 stand.
 ### §7 Images and the loader — Mechanism
+
+- Folded at 17235 (the change of 17227; read, not run), §7.2 step 3.
+  `validateLinkImage` now validates TLS and dispatch operands against the
+  same immutable image before any write: a TLS record requires a PT_TLS
+  template and an offset inside its memory extent; dispatch candidates
+  must be valid tagged local entries with a featureless fallback; slots
+  and fields are strictly ordered; and every field names a dispatch slot,
+  stays outside TLS and originally carries that set's fallback RVA. This
+  closes operand substitution inside the already validated write set, but
+  remains host package mechanism rather than a booted process loader. No
+  status change.
 
 - Folded at 16204 (the change of 16186; read, not run), §7.1 and §7.5.
   Producer-side image tools now reject a malformed canonical certificate-chain
@@ -10638,6 +10712,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     this is still Mechanism rather than a running kernel path.
 
 ### §10 System calls — Mechanism
+
+- Folded at 17235 (the change of 17230; read, not run), hosted user-mode
+  evidence for HS-004's gate shape. `HostMachTransport` now owns simple
+  Mach message transport beneath the hosted gate and task-host command
+  channel: sending borrows a send right and copies it, a request can make
+  a send-once reply right from a borrowed receive right, and received
+  reply-right ownership ends exactly once: a successful answer moves the
+  right into the reply, while failure, cancellation or destruction releases
+  it. Port sets receive through borrowed members, complex descriptor
+  messages are rejected before payload bytes are trusted, audit trailers
+  expose the sender process identity at Mach's rounded boundary, and Linux fails
+  closed. This is a real macOS primitive with host tests, not yet the
+  composed Tarwin system-call gate, dispatcher evidence or target
+  acceptance. No status change.
 
 - Folded at 16204 (the changes of 16202 and 16203; read, not run), §10.2 and
   §10.3. The rv64 preemption probe now exercises user-copy fault recovery at

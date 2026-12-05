@@ -513,4 +513,44 @@ final class PortBlockTests: XCTestCase {
     XCTAssertEqual(ports.b.cancel(key: 1) { otherToken = $0 }, 1)
     XCTAssertEqual(q.cancel(port: 8, operation: otherToken!), other)
   }
+
+  func testSubmissionOwnerReachesPortCancellation() {
+    let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
+    let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    a.initialize(repeating: PortSlot())
+    b.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: 2)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    defer {
+      a.deinitialize()
+      a.deallocate()
+      b.deinitialize()
+      b.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
+    var q = PortBlockQueue(limits: limits(64), queueCount: 1, depth: 4, slots: slots)!
+    func read(_ lba: UInt64) -> BlockCommand {
+      BlockCommand(op: .read, lba: lba, blocks: 1, qos: .interactive, queue: 0)
+    }
+    let firstOwner = OperationHandle(process: 44, name: 91)!
+    let secondOwner = OperationHandle(process: 44, name: 92)!
+    let first = q.submit(read(0), object: 9, key: 1, owner: firstOwner, port: 7, ports: &ports)
+    let second = q.submit(read(1), object: 10, key: 2, owner: secondOwner, port: 7, ports: &ports)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertNotEqual(second, 0)
+
+    var token: PortOperation?
+    XCTAssertEqual(ports.a.cancel(owner: secondOwner) { token = $0 }, 1)
+    XCTAssertEqual(q.cancel(port: 7, operation: token!), second)
+    XCTAssertTrue(q.release(id: second, at: 20, ports: &ports, retireBuffers: { _ in true }))
+    XCTAssertEqual(ports.a.take()?.error, 26)
+
+    XCTAssertEqual(ports.a.cancel(owner: firstOwner) { token = $0 }, 1)
+    XCTAssertEqual(q.cancel(port: 7, operation: token!), first)
+    XCTAssertTrue(q.release(id: first, at: 21, ports: &ports, retireBuffers: { _ in true }))
+    XCTAssertEqual(ports.a.take()?.error, 26)
+    XCTAssertEqual(ports.retained, 0)
+  }
 }

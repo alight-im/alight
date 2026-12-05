@@ -211,6 +211,35 @@ final class AudioTests: XCTestCase {
     processor.running.store(false, ordering: .releasing)
     input.withUnsafeBufferPointer { XCTAssertEqual(processor.capture($0, frames: 8, timestampNs: 78), 0) }
   }
+  func testHardwareTimestampConversion() {
+    let absolute = mach_absolute_time()
+    let now = AudioWire.nowNs()
+    let converted = AudioWire.hardwareNanos(hostTime: absolute)
+    // Converting the current awake counter lands at the present continuous
+    // instant: neither ahead of it nor more than milliseconds behind it.
+    XCTAssertLessThanOrEqual(converted, now)
+    XCTAssertLessThan(now - converted, 20_000_000)
+    // A valid batch end pairs the post-batch position with the hardware
+    // instant the batch's last frame reaches the converter.
+    let ticks = mach_absolute_time()
+    let base = AudioWire.hardwareNanos(hostTime: ticks)
+    let end = AudioWire.batchEndNanos(hostTime: ticks, valid: true, frames: 480, sampleRate: 48000)
+    // Each conversion measures the continuous/awake offset with a fresh
+    // counter pair, so the two conversions differ by tens of nanoseconds of
+    // sampling noise; the batch arithmetic itself must be exact within that.
+    let batch = end - base
+    XCTAssertLessThan(batch, 10_100_000)
+    XCTAssertGreaterThan(batch, 9_900_000)
+    // Without a valid stamp the previous reception-clock snapshot remains.
+    let fallback = AudioWire.batchEndNanos(hostTime: ticks, valid: false, frames: 480, sampleRate: 48000)
+    let clock = AudioWire.nowNs()
+    XCTAssertLessThanOrEqual(fallback, clock)
+    XCTAssertLessThan(clock - fallback, 20_000_000)
+    let noRate = AudioWire.batchEndNanos(hostTime: ticks, valid: true, frames: 480, sampleRate: 0)
+    let after = AudioWire.nowNs()
+    XCTAssertLessThanOrEqual(noRate, after)
+    XCTAssertLessThan(after - noRate, 20_000_000)
+  }
   func testSharedLinkSignalHALOrOffline() throws {
     let useHAL = ProcessInfo.processInfo.environment["TARWIN_AUDIO_HAL"] == "1"
     if useHAL {
