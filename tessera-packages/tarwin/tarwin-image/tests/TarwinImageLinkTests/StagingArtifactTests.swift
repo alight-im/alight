@@ -34,6 +34,52 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
   ])
 }
 
+private func stagingEmptyRevocations() -> [UInt8] {
+  // Canonical TRV1 wire header: train 26.11.1, no build or serial entries.
+  var bytes = [UInt8](repeating: 0, count: 20)
+  bytes.replaceSubrange(0..<7, with: [0x54, 0x52, 0x56, 0x31, 26, 11, 1])
+  return bytes
+}
+
+private func stagingSigningRoot() throws -> [UInt8] {
+  let chain = try testChain().chain
+  let object = try JSONSerialization.jsonObject(with: Data(chain)) as? [String: Any]
+  let certificates = object?["ed25519"] as? [String]
+  guard let encoded = certificates?.last, let root = Data(base64Encoded: encoded) else {
+    Issue.record("the signing-chain fixture does not carry a decodable root")
+    return []
+  }
+  return [UInt8](root)
+}
+
+private func stagingSignImage(_ bytes: [UInt8], role: ImageRole) throws -> [UInt8] {
+  let prepared = try prepareImageSignature(
+    bytes, architecture: .aarch64, role: role, chain: testChain().chain)
+  let proof = testSignatures(prepared.message)
+  return try completeImageSignature(
+    prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+}
+
+private func stagingSignedBootSet() throws -> (
+  archive: [UInt8], kernel: [UInt8], envelope: [UInt8], root: [UInt8], revocations: [UInt8]
+) {
+  let kernel = try stagingSignImage(bootSetImage(.kernel), role: .kernel)
+  let fixture = try verificationBootSet(
+    driver: stagingSignImage(bootSetImage(.driver), role: .driver),
+    kernel: kernel,
+    initProcess: stagingSignImage(bootSetImage(.systemExecutable), role: .systemExecutable),
+    deviceKitManager: stagingSignImage(bootSetImage(.systemExecutable), role: .systemExecutable),
+    libTessera: stagingSignImage(bootSetImage(.systemFramework), role: .systemFramework))
+  let prepared = try prepareBootSetDetachedSignature(
+    archive: fixture.archive, chain: testChain().chain)
+  let proof = testSignatures(prepared.message)
+  let envelope = try completeBootSetDetachedSignature(
+    prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+  return (
+    fixture.archive, kernel, envelope, try stagingSigningRoot(), stagingEmptyRevocations()
+  )
+}
+
 private func stagedTestSHA256(_ bytes: [UInt8], chunkBytes: Int) -> InlineArray<32, UInt8>? {
   var stream = StagedMeasurementSHA256Stream()
   bytes.withUnsafeBytes { raw in
@@ -549,6 +595,56 @@ private final class StagingBulkCountingBytes: BulkByteSource {
         && replay != nil
         && fileSize == expectedFileSize
         && fileSize <= ramBytes)
+  }
+
+  /// Signed staging is the production artifact boundary rather than a debug
+  /// convenience: the detached archive proof, the kernel member's own proof,
+  /// their common enrolled signer and every non-kernel native-image proof all
+  /// authenticate before the memory image exists, while one changed signature
+  /// byte refuses staging without leaving an output artifact.
+  @Test func stagingCommandAuthenticatesSignedBootSetAndRefusesTamperedProof() throws {
+    let fixture = try stagingSignedBootSet()
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-image-stage-signed-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    func write(_ bytes: [UInt8], _ name: String) throws -> String {
+      let url = directory.appendingPathComponent(name)
+      try Data(bytes).write(to: url)
+      return url.path
+    }
+    let archive = try write(fixture.archive, "boot-set.tira")
+    let kernel = try write(fixture.kernel, "kernel.timg")
+    let envelope = try write(fixture.envelope, "boot-set.tsg1")
+    let root = try write(fixture.root, "root.der")
+    let revocations = try write(fixture.revocations, "revocations.trv1")
+    let output = directory.appendingPathComponent("memory.image").path
+
+    _ = try runImageToolSuccessfully("tarwin-image-stage", arguments: [
+      "aarch64", kernel, output,
+      "--load", "0x100000", "--ram", "0x100000:0x4000000",
+      "--seed", String(repeating: "ff", count: 64),
+      "--boot-set", archive, "--driver", bootDriverPath,
+      "--signature", envelope, "--enrolled-root", "release=\(root)",
+      "--revocations", revocations, "--at", String(testChainValidAt),
+    ])
+    #expect(FileManager.default.fileExists(atPath: output))
+
+    var tampered = fixture.envelope
+    tampered[tampered.count - 1] ^= 1
+    let tamperedEnvelope = try write(tampered, "tampered.tsg1")
+    let refusedOutput = directory.appendingPathComponent("refused.image").path
+    let result = try runImageToolProcess("tarwin-image-stage", arguments: [
+      "aarch64", kernel, refusedOutput,
+      "--load", "0x100000", "--ram", "0x100000:0x4000000",
+      "--seed", String(repeating: "ff", count: 64),
+      "--boot-set", archive, "--driver", bootDriverPath,
+      "--signature", tamperedEnvelope, "--enrolled-root", "release=\(root)",
+      "--revocations", revocations, "--at", String(testChainValidAt),
+    ])
+    #expect(result.exitStatus != 0)
+    #expect(!result.stderr.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: refusedOutput))
   }
 
   /// The staged log is not a label-only artifact: the kernel consumer's own

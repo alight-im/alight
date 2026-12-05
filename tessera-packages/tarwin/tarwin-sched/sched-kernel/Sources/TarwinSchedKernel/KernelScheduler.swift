@@ -595,6 +595,16 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   @_semantics("tarwin.context.any")
   @discardableResult
   public func settle(_ cpu: Int, startedAt: UInt64? = nil) -> Bool {
+    settleWake(cpu, startedAt: startedAt, publicationOnly: false)
+  }
+
+  // Invariant: as `settle`; `publicationOnly` is true only inside a split
+  // comparator interrupt whose owner will make the final hardware program.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  private func settleWake(
+    _ cpu: Int, startedAt: UInt64? = nil, publicationOnly: Bool
+  ) -> Bool {
     let counter = Platform.counterTicks()
     let now = time(at: counter)
     settleCore(cpu, now: now.monotonic, from: cpu)
@@ -611,8 +621,10 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       timerWake: timers(cpu).pointee.nextWake(
         clock: clocks.pointee, counter: counter, preparingSleep: false),
       at: now)
-    switch Platform.programWake(on: cpu, schedulerWake: schedulerWake, at: now)
-    {
+    let wakeResult = publicationOnly
+      ? Platform.publishWake(on: cpu, schedulerWake: schedulerWake, at: now)
+      : Platform.programWake(on: cpu, schedulerWake: schedulerWake, at: now)
+    switch wakeResult {
     case .programmed(let deadline):
       unsafe processor(cpu).pointee.programmedDeadline = deadline
     case .refused:
@@ -730,6 +742,28 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   // the caller's.
   @_semantics("tarwin.context.any")
   public func interruptThreadWork() {
+    interruptThreadWork(publishesWakeOnly: false)
+  }
+
+  /// The scheduler-owned part of a split deep-comparator interrupt. This is
+  /// the same bounded thread work as `interruptThreadWork`, except completion
+  /// publishes the scheduler deadline source without writing the comparator:
+  /// the interrupt owner calls the lane's finish operation after every
+  /// implicated owner drains, and that finish makes the one architectural
+  /// program from the final center. Call it only when the pre-drain center
+  /// root was the scheduler source and the pass is inside the same CPU's
+  /// serialized split interrupt.
+  // Invariant: as `interruptThreadWork`; the caller owns the surrounding
+  // comparator begin/finish pairing.
+  @_semantics("tarwin.context.any")
+  public func splitComparatorInterruptThreadWork() {
+    interruptThreadWork(publishesWakeOnly: true)
+  }
+
+  // Invariant: as the accessors above and `setResident`; the processor is
+  // the caller's.
+  @_semantics("tarwin.context.any")
+  private func interruptThreadWork(publishesWakeOnly: Bool) {
     let counter = Platform.counterTicks()
     _ = lock()
     let cpu = Platform.currentCPU()
@@ -770,7 +804,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     Platform.fireTimerObjects(on: cpu, at: now)
     runClusterPassIfDue(cpu, now: now.monotonic)
     _ = unsafe heart(cpu).pointee.dispatch(now: now.monotonic)
-    settle(cpu, startedAt: counter)
+    settleWake(cpu, startedAt: counter, publicationOnly: publishesWakeOnly)
     unlock()
   }
 

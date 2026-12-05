@@ -10,6 +10,8 @@ import TarwinImageStage
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
 //     [--device-tree <file>] [--boot-set <file>]
 //     [--driver <archive-path>...]
+//     [--signature <tsg1> --enrolled-root <class>=<der>...
+//      --revocations <trv1> --at <unix-time>]
 //     [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]
 //     [--machine-clint <address>] [--debug-console]
 //
@@ -56,9 +58,14 @@ import TarwinImageStage
 // archive and that exact canonical
 // configuration are recorded in PCR 8 then PCR 9 order in the handed-off TCG
 // event log; --developer-mode adds the measured developer-mode statement and
-// its security-state bit. The staging tool does not enroll chains or
-// authenticate the archive's detached signature, which remain tarboot and
-// platform-policy work.
+// its security-state bit. With --signature the archive is not interpreted
+// until its detached TSG1 proof authenticates against independently supplied
+// enrolled roots, canonical revocations and a trusted Unix instant; the kernel
+// member's embedded proof must authenticate to the same signer class, and
+// every non-kernel native image's embedded proof authenticates during
+// inventory verification. The tool enrolls nothing itself: without those
+// independent policy inputs a boot set remains internal bring-up evidence
+// rather than boot authority.
 //
 // --panic-record reserves that many bytes at the end of --ram as the memory
 // map's panic-record extent (§28.4). The staged image does not cover it, so
@@ -94,6 +101,19 @@ func fail(_ message: String) -> Never {
   exit(1)
 }
 
+func authenticationEvidenceMessage(
+  _ rejection: BootSetArchiveAuthenticationEvidenceRejection
+) -> String {
+  switch rejection {
+  case .unreadableFile(let path): return "cannot read \(path)"
+  case .missingRevocations: return "--signature needs --revocations"
+  case .invalidAuthenticationTime: return "--signature needs --at as a decimal trusted Unix time"
+  case .noEnrolledRoots: return "--signature needs at least one --enrolled-root"
+  case .malformedEnrolledRoot: return "--enrolled-root needs <class>=<der-file>"
+  case .unknownEnrolledRootClass(let className): return "unknown enrolled-root class \(className)"
+  }
+}
+
 func number(_ text: String) -> UInt64? {
   text.hasPrefix("0x") ? UInt64(text.dropFirst(2), radix: 16) : UInt64(text)
 }
@@ -121,6 +141,7 @@ func writeBytes(_ bytes: [UInt8], at offset: UInt64, to output: FileHandle) -> B
 var positional: [String] = []
 var options: [String: String] = [:]
 var driverNames: [String] = []
+var enrolledRootArguments: [String] = []
 var arguments = CommandLine.arguments.dropFirst().makeIterator()
 while let argument = arguments.next() {
   if argument.hasPrefix("--") {
@@ -133,6 +154,8 @@ while let argument = arguments.next() {
     guard let value = arguments.next() else { fail("\(argument) needs a value") }
     if argument == "--driver" {
       driverNames.append(value)
+    } else if argument == "--enrolled-root" {
+      enrolledRootArguments.append(value)
     } else {
       options[String(argument.dropFirst(2))] = value
     }
@@ -142,7 +165,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file> [--driver <archive-path>...]] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console] [--developer-mode]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file> [--driver <archive-path>...] [--signature <tsg1> --enrolled-root <class>=<der>... --revocations <trv1> --at <unix-time>]] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console] [--developer-mode]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -152,13 +175,19 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "boot-set", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console", "developer-mode"]
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "boot-set", "signature", "revocations", "at", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console", "developer-mode"]
   .contains(key) {
   fail("unknown option --\(key)")
 }
 guard driverNames.isEmpty || options["boot-set"] != nil else {
   fail("--driver needs --boot-set")
 }
+guard options["signature"] == nil || options["boot-set"] != nil else {
+  fail("--signature needs --boot-set")
+}
+guard options["boot-set"] != nil
+  || (options["revocations"] == nil && options["at"] == nil && enrolledRootArguments.isEmpty)
+else { fail("--enrolled-root, --revocations and --at need --boot-set --signature") }
 let page = architecture.pageBytes
 guard let load = options["load"].flatMap(number), load % page == 0, load != 0 else {
   fail("--load needs a page-aligned address")
@@ -245,10 +274,55 @@ if let path = options["boot-set"] {
   guard let source = ArchiveFileByteSource.open(path), source.byteCount() != 0 else {
     fail("cannot read \(path)")
   }
+  var authenticatedSigner: BootSignerClass?
+  var nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput?
+  if let signaturePath = options["signature"] {
+    let evidence: BootSetArchiveAuthenticationEvidence
+    do {
+      evidence = try loadBootSetArchiveAuthenticationEvidence(
+        signaturePath: signaturePath, revocationsPath: options["revocations"],
+        authenticationTimeText: options["at"], enrolledRootArguments: enrolledRootArguments)
+    } catch let rejection {
+      fail(authenticationEvidenceMessage(rejection))
+    }
+    let archiveSigner: BootSignerClass
+    do {
+      archiveSigner = try verifyBootSetDetachedSignature(
+        archive: source, envelope: evidence.envelope,
+        revocations: evidence.revocations, at: evidence.at,
+        enrolledRoots: evidence.enrolledRoots)
+    } catch let rejection {
+      if source.failed { fail("cannot read \(path)") }
+      fail("boot-set detached signature does not authenticate: \(rejection)")
+    }
+    guard !source.failed else { fail("cannot read \(path)") }
+    let kernelSigner: BootSignerClass
+    do {
+      kernelSigner = try verifyBootKernelImageSignature(
+        archive: source, architecture: architecture,
+        revocations: evidence.revocations, at: evidence.at,
+        enrolledRoots: evidence.enrolledRoots)
+    } catch let rejection {
+      if source.failed { fail("cannot read \(path)") }
+      fail("kernel image signature does not authenticate: \(rejection)")
+    }
+    guard !source.failed else { fail("cannot read \(path)") }
+    guard kernelSigner == archiveSigner else {
+      fail("kernel image signer is not the boot-set signer")
+    }
+    authenticatedSigner = archiveSigner
+    nonKernelImageAuthentication = BootSetNonKernelImageAuthenticationInput(
+      revocations: evidence.revocations, at: evidence.at,
+      enrolledRoots: evidence.enrolledRoots)
+  } else {
+    guard options["revocations"] == nil, options["at"] == nil, enrolledRootArguments.isEmpty
+    else { fail("--enrolled-root, --revocations and --at need --signature") }
+  }
   do {
     let admitted = try VerifiedStagedBootSet(
       archive: source, kernelImage: fileBytes, architecture: architecture,
-      driverNames: driverNames)
+      driverNames: driverNames, authenticatedSigner: authenticatedSigner,
+      nonKernelImageAuthentication: nonKernelImageAuthentication)
     guard !source.failed else { fail("cannot read \(path)") }
     verifiedBootSet = admitted
     bootSetExactBytes = admitted.staged.archiveBytes

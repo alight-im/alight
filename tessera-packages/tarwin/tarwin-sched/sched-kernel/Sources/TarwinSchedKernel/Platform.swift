@@ -122,6 +122,16 @@ public protocol KernelSchedulerPlatform {
     on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
   ) -> KernelSchedulerWakeResult
 
+  /// Publish this processor's wake during a split deep-comparator interrupt.
+  /// The final comparator write belongs to the interrupt's finish operation,
+  /// so a deadline-center implementation publishes the scheduler source and
+  /// computes idle evidence without programming hardware. Compositions with
+  /// no split interrupt use the normal programming path.
+  @_semantics("tarwin.context.any")
+  static func publishWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult
+
   /// Switch this processor's registers from one thread to another; thread
   /// zero is the processor's idle context. Returns in the context of
   /// `from`, on whichever processor next switches to it.
@@ -268,6 +278,15 @@ extension KernelSchedulerPlatform {
     }
     guard setDeadline(programmed) else { return .refused }
     return .programmed(programmed)
+  }
+
+  /// A direct-comparator composition has no separate publication state, so
+  /// its publication-only form is exactly its normal program.
+  @_semantics("tarwin.context.any")
+  public static func publishWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    programWake(on: cpu, schedulerWake: schedulerWake, at: now)
   }
 
   @_semantics("tarwin.context.any")

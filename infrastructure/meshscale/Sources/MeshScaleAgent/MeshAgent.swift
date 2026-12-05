@@ -294,11 +294,8 @@ public actor MeshAgent {
       atPath: configuration.stateDir.appending(path: "acs-bootstrap").path()) {
       startACSCompletionLoop()
     }
-    if let authority = acsAuthority(),
-       let device = loadACSDevice()?.keyDevice(authorityURL: authority) {
-      let broker = PairKeyBroker(device: device, engine: engine)
-      self.broker = broker
-      await broker.start()
+    if let authority = acsAuthority(), let device = loadACSDevice() {
+      await activatePairKeyBroker(device, authority: authority)
     }
 
     let registry = NameRegistry()
@@ -361,6 +358,11 @@ public actor MeshAgent {
   private func bringDown() async {
     for task in loopTasks { task.cancel() }
     loopTasks = []
+    let activeBroker = broker
+    broker = nil
+    let activeEngine = engine
+    engine = nil
+    await activeBroker?.stop()
     if let signal {
       do { try await signal.close() } catch {
         #log(.notice, "signal close failed", in: "meshscale.agent") { "error" => "\(error)" }
@@ -373,8 +375,7 @@ public actor MeshAgent {
       }
     }
     relay = nil
-    if let engine { await engine.close() }
-    engine = nil
+    await activeEngine?.close()
     if let dnsServer {
       do { try await dnsServer.close() } catch {
         #log(.notice, "dns close failed", in: "meshscale.agent") { "error" => "\(error)" }
@@ -793,8 +794,9 @@ public actor MeshAgent {
         organization: acsEnrollment.organization,
         deviceKeyHex: acsEnrollment.key.map { String(format: "%02x", $0) }.joined())
       try JSONEncoder().encode(state).write(
-        to: configuration.stateDir.appending(path: "acs-device.json"))
+        to: configuration.stateDir.appending(path: "acs-device.json"), options: .atomic)
       try FileManager.default.removeItem(at: bootstrapPath)
+      await activatePairKeyBroker(state, authority: acsAuthority() ?? authorityURL)
       #log(.info, "acs enrollment complete; transport keys rotate hourly", in: "meshscale.agent") {
         "device" => acsEnrollment.device
       }
@@ -803,6 +805,17 @@ public actor MeshAgent {
         "error" => "\(error)"
       }
     }
+  }
+
+  /// An enrollment can finish after the engine has already begun following
+  /// the map. Give the running engine the pair keys for those known peers.
+  private func activatePairKeyBroker(_ state: ACSDeviceState, authority: URL) async {
+    guard broker == nil, let engine, let enrollment,
+          let device = state.keyDevice(authorityURL: authority) else { return }
+    let broker = PairKeyBroker(device: device, engine: engine)
+    self.broker = broker
+    await broker.start()
+    await broker.updatePeers(lastPeerList.filter { $0.id != enrollment.peerID })
   }
 
   // MARK: - State

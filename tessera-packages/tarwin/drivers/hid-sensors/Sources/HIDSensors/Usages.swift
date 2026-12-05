@@ -22,6 +22,10 @@ public enum SensorKind: UInt32, Equatable, Hashable, Sendable {
   case humidity = 12
   case heartRate = 13
   case hinge = 14
+  /// Orientation as rotation about the X, Y and Z axes, in radians.
+  case orientation = 15
+  /// The significant-motion trigger: a sample of one when motion is detected.
+  case significant = 16
 }
 
 /// The shape of one sample (LibTessera.md 16.2, `sampleFormat`).
@@ -43,11 +47,11 @@ public enum SensorSampleFormat: UInt32, Equatable, Sendable {
 extension SensorKind {
   public var format: SensorSampleFormat {
     switch self {
-    case .accelerometer, .gyroscope, .magnetometer, .gravity, .linearAcceleration:
+    case .accelerometer, .gyroscope, .magnetometer, .gravity, .linearAcceleration, .orientation:
       return .vector3F32
     case .rotationVector: return .quaternionF32
     case .barometer, .ambientLight, .proximity, .temperature, .humidity, .stepCounter,
-      .stepDetector, .heartRate, .hinge:
+      .stepDetector, .heartRate, .hinge, .significant:
       return .scalarF32
     }
   }
@@ -67,10 +71,13 @@ enum SensorUsage {
   static let ambientLight: UInt16 = 0x41
   static let accelerometer3D: UInt16 = 0x73
   static let gyrometer3D: UInt16 = 0x76
+  static let motionDetector: UInt16 = 0x77
   static let gravityVector: UInt16 = 0x7b
   static let linearAccelerometer: UInt16 = 0x7c
   static let compass3D: UInt16 = 0x83
+  static let inclinometer3D: UInt16 = 0x86
   static let deviceOrientation: UInt16 = 0x8a
+  static let inclinometer: UInt16 = 0x8c
   static let pedometer: UInt16 = 0xb4
   static let stepDetection: UInt16 = 0xb5
   static let hingeAngleSensor: UInt16 = 0xe4
@@ -95,8 +102,10 @@ enum SensorUsage {
   static let atmosphericPressure: UInt16 = 0x431
   static let relativeHumidity: UInt16 = 0x433
   static let environmentalTemperature: UInt16 = 0x434
+  static let motionState: UInt16 = 0x451
   static let accelerationX: UInt16 = 0x453
   static let angularVelocityX: UInt16 = 0x457
+  static let tiltX: UInt16 = 0x47f
   static let quaternion: UInt16 = 0x483
   static let magneticFluxX: UInt16 = 0x485
   static let humanPresence: UInt16 = 0x4b1

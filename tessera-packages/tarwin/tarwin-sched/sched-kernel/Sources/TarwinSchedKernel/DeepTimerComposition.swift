@@ -46,6 +46,28 @@ public func publishKernelSchedulerWake(
     source, publication: kernelSchedulerDeepDeadlinePublication(schedulerWake))
 }
 
+/// Publish the scheduler source inside a split comparator interrupt and
+/// return the same idle wake evidence a normal program would have produced,
+/// without writing the architectural comparator. The comparator is written
+/// once by `finishKernelSchedulerComparatorInterrupt` after every implicated
+/// owner has drained. `counter` is the lane hardware's counter sampled in the
+/// same serialized interrupt pass; re-reading a clock is not part of the
+/// publication.
+// Invariant: as `publishKernelSchedulerWake`; `counter` belongs to the
+// clock's epoch and is sampled under the same lane serialization.
+@_semantics("tarwin.context.any")
+public func publishKernelSchedulerWakeResult(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  schedulerWake: SchedulerWakeProgramming, clock: SystemClocks, counter: UInt64
+) -> KernelSchedulerWakeResult? {
+  guard publishKernelSchedulerWake(
+    lane: &lane, source: source, schedulerWake: schedulerWake)
+  else { return nil }
+  guard let deadline = monotonicDeadline(in: lane, clock: clock, counter: counter)
+  else { return .unavailable }
+  return .programmed(deadline)
+}
+
 // Invariant: `clock` is the composition's clock and `counter` a counter in
 // its epoch, sampled after the lane mutation under the same serialization.
 @_semantics("tarwin.context.any")

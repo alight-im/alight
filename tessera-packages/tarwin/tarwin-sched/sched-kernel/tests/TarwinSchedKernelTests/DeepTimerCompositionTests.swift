@@ -197,6 +197,30 @@ final class DeepTimerCompositionTests: XCTestCase {
     }
   }
 
+  /// The publication-only result carries the same center-derived idle
+  /// evidence as a normal program while leaving the comparator untouched for
+  /// the split interrupt's single finish write.
+  func testPublicationResultReportsCenterWakeWithoutProgramming() throws {
+    try withLane { lane in
+      let scheduler = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, token: 7))
+      let timerObjects = try XCTUnwrap(lane.registerDeadlineSource(token: 8, domain: .monotonic))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware(counter: 20)
+      XCTAssertTrue(lane.publishDeadlineSource(timerObjects, publication: .windowEnd(90)))
+
+      let result = try XCTUnwrap(
+        publishKernelSchedulerWakeResult(
+          lane: &lane, source: scheduler, schedulerWake: .atMonotonic(120),
+          clock: clock, counter: hardware.counter))
+
+      XCTAssertEqual(result, .programmed(90))
+      XCTAssertEqual(hardware.programs, 0)
+      XCTAssertNil(hardware.programmed)
+      let now = try XCTUnwrap(clock.read(counter: hardware.counter))
+      XCTAssertEqual(lane.nextDeadline(at: now)?.source, timerObjects)
+    }
+  }
+
   func testSplitInterruptDoesNotScanBehindAnotherOwnersDueRoot() throws {
     try withLane { lane in
       let scheduler = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, token: 7))

@@ -155,3 +155,78 @@ final class HIDSensorWearableTests: XCTestCase {
     XCTAssertEqual(found[0].values[0], Float.pi, accuracy: 1e-3)
   }
 }
+
+final class HIDSensorOrientationAndMotionTests: XCTestCase {
+  private func samples(_ consumer: inout RingEndpoint) -> [SensorSample] {
+    var found: [SensorSample] = []
+    var record = RingRecord()
+    while case .transferred = consumer.pop(into: &record) {
+      if let sample = SensorSample(record) { found.append(sample) } else { XCTFail("bad record") }
+    }
+    return found
+  }
+
+  func testFindsAnInclinometerAndAMotionDetector() throws {
+    let descriptor = try HIDReportDescriptor(bytes: Fixtures.motionOrientation())
+    XCTAssertTrue(HIDSensorLayout.describesSensors(descriptor))
+    let layout = HIDSensorLayout(descriptor)
+    XCTAssertEqual(layout.sensors.map(\.kind), [.orientation, .significant])
+    XCTAssertEqual(layout.unserved, [])
+    XCTAssertEqual(
+      layout.sensors.map(\.inputReportID), [Fixtures.inclinometerReport, Fixtures.motionReport])
+  }
+
+  func testTiltBecomesOrientationInRadians() throws {
+    let memory = RingMemory()
+    var hub = try HIDSensorHub(
+      transport: SimulatedHub(descriptor: Fixtures.motionOrientation()), writer: memory.writer())
+    var consumer = memory.consumer()
+    XCTAssertEqual(hub.sensors.map(\.kind), [.orientation, .significant])
+    XCTAssertEqual(hub.sensors[0].minimum, -Float.pi, accuracy: 1e-5)
+    XCTAssertEqual(hub.sensors[0].maximum, Float.pi, accuracy: 1e-5)
+    _ = try hub.configure(sensor: 0, SensorRequest(rateHz: 20)).get()
+    XCTAssertNil(hub.received(Fixtures.tilt(900, -450, 1800), timestampNanoseconds: 1).failure)
+    let found = samples(&consumer)
+    XCTAssertEqual(found.map(\.kind), [.orientation])
+    XCTAssertEqual(found[0].values.count, 3)
+    XCTAssertEqual(found[0].values[0], Float.pi / 2, accuracy: 1e-5)
+    XCTAssertEqual(found[0].values[1], -Float.pi / 4, accuracy: 1e-5)
+    XCTAssertEqual(found[0].values[2], Float.pi, accuracy: 1e-5)
+  }
+
+  func testOnlyTrueMotionIsTheSignificantMotionTrigger() throws {
+    let memory = RingMemory()
+    var hub = try HIDSensorHub(
+      transport: SimulatedHub(descriptor: Fixtures.motionOrientation()), writer: memory.writer())
+    var consumer = memory.consumer()
+    _ = try hub.configure(sensor: 1, SensorRequest(rateHz: 1)).get()
+    XCTAssertEqual(hub.received(Fixtures.motion(false), timestampNanoseconds: 1).failure, .noValue)
+    XCTAssertNil(hub.received(Fixtures.motion(true), timestampNanoseconds: 2).failure)
+    XCTAssertEqual(hub.received(Fixtures.motion(false), timestampNanoseconds: 3).failure, .noValue)
+    XCTAssertNil(hub.received(Fixtures.motion(true), timestampNanoseconds: 4).failure)
+    let found = samples(&consumer)
+    XCTAssertEqual(found.map(\.kind), [.significant, .significant])
+    XCTAssertEqual(found.map(\.values), [[1], [1]])
+    XCTAssertEqual(found.map(\.timestampNanoseconds), [2, 4])
+  }
+
+  func testAMotionDetectorWithoutItsStateIsNotServed() throws {
+    var d = DescriptorWriter()
+    d.usagePage(0x20)
+    d.usage(0x01)
+    d.collection(0x01)
+    d.reportID(1)
+    d.usage(0x77)
+    d.collection(0x00)
+    d.usage(0x45f)
+    d.range(0, 100)
+    d.size(8)
+    d.unit(0x17)
+    d.input()
+    d.end()
+    d.end()
+    let layout = HIDSensorLayout(try HIDReportDescriptor(bytes: d.bytes))
+    XCTAssertTrue(layout.sensors.isEmpty)
+    XCTAssertEqual(layout.unserved.map(\.type.id), [0x77])
+  }
+}

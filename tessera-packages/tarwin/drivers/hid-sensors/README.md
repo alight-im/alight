@@ -36,12 +36,16 @@ light (illuminance), proximity (a range, or presence only), gravity,
 linear acceleration, step counter (a pedometer's count of steps since its
 reset), step detector, heart rate, hinge (the interior angle of a
 foldable's two panels), rotation vector (device orientation as a
-quaternion), temperature and humidity.
+quaternion), orientation (the rotations of a three-axis inclinometer),
+significant motion, temperature and humidity.
 Samples are single-precision values in m/s², rad/s, µT, hPa, lux, cm, °C,
-percent, steps, beats a minute and radians; a hinge in degrees, as the
-usage tables write it, is radians here, as every angular quantity is. A
-step detector's sample is always one: the HID report carries the kind of
+percent, steps, beats a minute and radians; a hinge or tilt in degrees, as
+the usage tables write it, is radians here, as every angular quantity is.
+A step detector's sample is always one: the HID report carries the kind of
 footstep, while the service's kind carries only that a step was detected.
+A motion detector's false state is not a sample either: significant motion
+is the trigger, so each true report carries one and reports of the motion
+subsiding stay inside the driver.
 Temperatures in kelvin or degrees Fahrenheit are shifted into degrees
 Celsius at any unit
 exponent, and a resolution, being a width rather than a value, is scaled
@@ -74,8 +78,8 @@ real hardware.
 - The bus bindings: `drivers/i2c-hid` (`I2CHIDSensorDevice`) and
   `drivers/usb` (`UsbHIDSensorDriver`) hand a hub to this package and
   register `SensorsFamily`.
-- Inclinometers (the sensor service has no kind for a tilt meter), activity
-  and device-position sensors, significant motion, orientation beyond the
-  rotation vector, and the colour channels of a light sensor.
+- Activity and device-position sensors, orientation representations other
+  than the rotation vector and three-axis inclinometer, and the colour
+  channels of a light sensor.
 - The sensor service's side: permissions and rate limits for applications
   (DeviceKit.md 13.3 item 4).
