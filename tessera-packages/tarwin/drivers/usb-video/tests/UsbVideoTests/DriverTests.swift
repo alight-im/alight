@@ -102,7 +102,8 @@ final class DriverTests: XCTestCase {
   /// the camera sent, in order.
   private func checkFrames(
     _ options: SimulatedCamera.Options, _ format: CameraStreamFormat, _ mode: SimulatedCamera.Mode,
-    frames: Int = 6, file: StaticString = #filePath, line: UInt = #line
+    frames: Int = 6, uncompressed: SimulatedCamera.UncompressedFormat = .yuy2,
+    file: StaticString = #filePath, line: UInt = #line
   ) throws {
     let rig = try Rig(options)
     try rig.start()
@@ -112,7 +113,8 @@ final class DriverTests: XCTestCase {
     for (index, frame) in rig.client.taken.enumerated() {
       XCTAssertEqual(frame.number, UInt64(index + 1), file: file, line: line)
       XCTAssertTrue(
-        frame.bytes == SimulatedCamera.frame(index + 1, mode: mode), "frame \(index + 1)",
+        frame.bytes == SimulatedCamera.frame(index + 1, mode: mode, uncompressed: uncompressed),
+        "frame \(index + 1)",
         file: file, line: line)
     }
     XCTAssertEqual(rig.client.missed, 0, file: file, line: line)
@@ -127,6 +129,18 @@ final class DriverTests: XCTestCase {
   func testUncompressedFramesArriveWholeOverIsochronousTransfers() throws {
     try checkFrames(.init(), small, smallMode)
     try checkFrames(.init(), large, largeMode)
+  }
+
+  func testAdditionalUncompressedLayoutsArriveWhole() throws {
+    let layouts: [(SimulatedCamera.UncompressedFormat, CameraPixelFormat)] = [
+      (.uyvy, .uyvy), (.i420, .i420), (.yv12, .yv12), (.monochrome8, .monochrome8),
+    ]
+    for (simulated, pixel) in layouts {
+      var options = SimulatedCamera.Options()
+      options.uncompressed = simulated
+      let format = CameraStreamFormat(pixel: pixel, width: 160, height: 120, interval: 333_333)
+      try checkFrames(options, format, smallMode, frames: 3, uncompressed: simulated)
+    }
   }
 
   func testMotionJpegFramesOfVaryingLengthArriveWhole() throws {

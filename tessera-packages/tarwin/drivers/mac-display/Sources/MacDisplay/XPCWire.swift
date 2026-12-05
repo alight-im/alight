@@ -1,4 +1,5 @@
 import Dispatch
+import HostedDeviceWire
 import HostedMetalGPU
 import IOSurface
 import Metal
@@ -235,6 +236,14 @@ public final class MacDisplayXPCPeer: @unchecked Sendable {
   private let connection: xpc_connection_t
   private let queue = DispatchQueue(label: "tarwin.display.xpc.receive", qos: .userInteractive)
   private var started = false
+
+  /// Construct a display peer only after XPC accepts the peer code-signing
+  /// requirement. As with the shared device channel, failure is fail-closed:
+  /// no object exists and the caller must not treat the connection as trusted.
+  public convenience init?(connection: xpc_connection_t, requiring requirement: HostedXPCPeerRequirement) {
+    guard requirement.apply(to: connection) else { return nil }
+    self.init(connection: connection)
+  }
 
   public init(connection: xpc_connection_t) {
     self.connection = connection

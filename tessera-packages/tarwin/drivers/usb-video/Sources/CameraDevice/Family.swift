@@ -21,12 +21,21 @@ public enum CameraPixelFormat: UInt8, Sendable {
   case hevc = 5
   case vp8 = 6
   case vp9 = 7
+  /// Packed 4:2:2, two bytes a pixel: U0 Y0 V0 Y1.
+  case uyvy = 8
+  /// Planar 4:2:0, twelve bits a pixel: Y, then the U plane, then V.
+  case i420 = 9
+  /// Planar 4:2:0, twelve bits a pixel: Y, then the V plane, then U.
+  case yv12 = 10
+  /// One byte of luma a pixel.
+  case monochrome8 = 11
 
   /// Bytes in a frame of this size; nil for a format whose frames vary.
   public func frameBytes(width: UInt16, height: UInt16) -> Int? {
     switch self {
-    case .yuy2: return Int(width) * Int(height) * 2
-    case .nv12: return Int(width) * Int(height) * 3 / 2
+    case .yuy2, .uyvy: return Int(width) * Int(height) * 2
+    case .nv12, .i420, .yv12: return Int(width) * Int(height) * 3 / 2
+    case .monochrome8: return Int(width) * Int(height)
     case .mjpeg, .h264, .hevc, .vp8, .vp9: return nil
     }
   }

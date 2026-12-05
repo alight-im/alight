@@ -10,6 +10,9 @@ public struct RV64InterruptEvidence: Equatable, Sendable {
   /// IMSIC. Never true without `interruptFile`.
   public let wiredDomain: Bool
 
+  /// Record one hart's AIA evidence. A wired domain cannot exist without an
+  /// interrupt file, so `wiredDomain` is normalized to false whenever
+  /// `interruptFile` is false rather than carrying contradictory evidence.
   public init(interruptFile: Bool, wiredDomain: Bool) {
     self.interruptFile = interruptFile
     self.wiredDomain = interruptFile && wiredDomain

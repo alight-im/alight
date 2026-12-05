@@ -10,6 +10,49 @@ import UsbSimulation
 /// Entities: 1 the camera terminal, 2 the processing unit, 3 the USB
 /// output terminal. Interfaces: 0 control, 1 streaming.
 public final class SimulatedCamera: SimulatedUsbDevice {
+  /// The uncompressed pixel layout the camera's first format carries.
+  public enum UncompressedFormat: Sendable, Equatable {
+    /// Packed 4:2:2, Y first: Y0 U Y1 V.
+    case yuy2
+    /// Packed 4:2:2, chroma first: U Y0 V Y1.
+    case uyvy
+    /// Planar 4:2:0: Y, then U, then V.
+    case i420
+    /// Planar 4:2:0: Y, then V, then U.
+    case yv12
+    /// One byte of luma a pixel.
+    case monochrome8
+
+    /// The four-character compression of the format's GUID.
+    var code: [UInt8] {
+      switch self {
+      case .yuy2: return [0x59, 0x55, 0x59, 0x32]  // YUY2
+      case .uyvy: return [0x55, 0x59, 0x56, 0x59]  // UYVY
+      case .i420: return [0x49, 0x34, 0x32, 0x30]  // I420
+      case .yv12: return [0x59, 0x56, 0x31, 0x32]  // YV12
+      case .monochrome8: return [0x59, 0x38, 0x20, 0x20]  // Y8, space padded
+      }
+    }
+
+    var bitsPerPixel: Int {
+      switch self {
+      case .yuy2, .uyvy: return 16
+      case .i420, .yv12: return 12
+      case .monochrome8: return 8
+      }
+    }
+
+    /// Bytes of a frame, whose dimensions the driver requires to be even
+    /// where the colour is subsampled.
+    func frameBytes(width: Int, height: Int) -> Int {
+      switch self {
+      case .yuy2, .uyvy: return width * height * 2
+      case .i420, .yv12: return width * height * 3 / 2
+      case .monochrome8: return width * height
+      }
+    }
+  }
+
   public struct Options: Sendable {
     /// bcdUVC: 0x0100, 0x0110 or 0x0150.
     public var version: UInt16 = 0x0110
@@ -20,6 +63,8 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     public var mjpeg = true
     /// A frame-based format, H.264.
     public var h264 = false
+    /// The pixel layout of the first, uncompressed format.
+    public var uncompressed: UncompressedFormat = .yuy2
     /// Whether the terminals have controls.
     public var controls = true
     /// Whether the control interface has a status endpoint.
@@ -182,11 +227,14 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       for interval in Self.intervals { d += le32(Int(interval)) }
       return d
     }
-    formats += [27, 0x24, 4, 1, 2, 0x59, 0x55, 0x59, 0x32]
+    let uncompressedHead: [UInt8] = [27, 0x24, 4, 1, 2]
+    formats += uncompressedHead + options.uncompressed.code
     formats += [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
-    formats += [16, 1, 0, 0, 0, 0]
-    formats += frame(5, 1, 160, 120, 160 * 120 * 2)
-    formats += frame(5, 2, 320, 240, 320 * 240 * 2)
+    formats += [UInt8(options.uncompressed.bitsPerPixel), 1, 0, 0, 0, 0]
+    formats += frame(
+      5, 1, 160, 120, options.uncompressed.frameBytes(width: 160, height: 120))
+    formats += frame(
+      5, 2, 320, 240, options.uncompressed.frameBytes(width: 320, height: 240))
     if options.mjpeg {
       formats += [11, 0x24, 6, 2, 1, 1, 1, 0, 0, 0, 0]
       formats += frame(7, 1, 640, 480, Self.mjpegMost)
@@ -276,7 +324,9 @@ public final class SimulatedCamera: SimulatedUsbDevice {
 
   /// The bytes of frame `number` (from one) of a mode: what a host that
   /// delivers the frame whole has to deliver.
-  public static func frame(_ number: Int, mode: Mode) -> [UInt8] {
+  public static func frame(
+    _ number: Int, mode: Mode, uncompressed: UncompressedFormat = .yuy2
+  ) -> [UInt8] {
     if mode.h264 {
       // One picture's bitstream, the start code of its first unit first,
       // shorter or longer as compressed frames are.
@@ -299,7 +349,7 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       }
       return bytes + [0xff, 0xd9]
     }
-    let count = mode.width * mode.height * 2
+    let count = uncompressed.frameBytes(width: mode.width, height: mode.height)
     var bytes = [UInt8](repeating: 0, count: count)
     for index in 0..<count { bytes[index] = UInt8(truncatingIfNeeded: index &* 31 &+ number &* 7) }
     return bytes
@@ -320,8 +370,14 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     func le32(_ value: Int) -> [UInt8] {
       [UInt8(value & 0xff), UInt8(value >> 8 & 0xff), UInt8(value >> 16 & 0xff), UInt8(value >> 24 & 0xff)]
     }
-    let frameBytes =
-      mode.h264 ? Self.h264Most : mode.mjpeg ? Self.mjpegMost : mode.width * mode.height * 2
+    let frameBytes: Int
+    if mode.h264 {
+      frameBytes = Self.h264Most
+    } else if mode.mjpeg {
+      frameBytes = Self.mjpegMost
+    } else {
+      frameBytes = options.uncompressed.frameBytes(width: mode.width, height: mode.height)
+    }
     let payload: Int
     if options.bulk {
       payload = options.bulkPayloadBytes
@@ -356,7 +412,7 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       triggered = false
       stillsSent += 1
     }
-    var bytes = Self.frame(frameNumber, mode: mode)
+    var bytes = Self.frame(frameNumber, mode: mode, uncompressed: options.uncompressed)
     if case .short? = fault { bytes.removeLast(bytes.count / 3) }
     let most = (options.bulk ? options.bulkPayloadBytes : word(committed!, 22)) - headerBytes
     let interval = word(committed!, 4)

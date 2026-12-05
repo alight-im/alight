@@ -20,8 +20,14 @@ public enum X64InitSipiSipiStartFailure: Error, Equatable {
 /// same startup vector and differ only in their positions in the issue
 /// sequence, so the object carries one command encoding.
 public struct X64InitSipiSipiCommands: Equatable, Sendable {
+  /// Encoded x2APIC interrupt-command value for the level-triggered,
+  /// asserted INIT delivery to the target processor.
   public let initCommand: UInt64
+  /// Encoded x2APIC interrupt-command value for one SIPI delivery; both
+  /// startup writes use this same encoding.
   public let startupCommand: UInt64
+  /// The real-mode startup vector: the trampoline page's frame number,
+  /// which the SIPI writes deliver.
   public let startupVector: UInt8
 
   fileprivate init(initCommand: UInt64, startupCommand: UInt64, startupVector: UInt8) {

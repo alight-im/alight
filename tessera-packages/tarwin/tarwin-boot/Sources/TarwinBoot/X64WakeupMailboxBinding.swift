@@ -43,6 +43,8 @@ public enum X64WakeupMailboxBindingFailure: Error, Equatable {
 /// composition that owns the firmware mapping performs the architectural
 /// write, release ordering and bounded acknowledgment poll.
 public struct X64WakeupMailboxBinding: Equatable, Sendable {
+  /// The admitted MADT multiprocessor-wakeup mailbox descriptor: its
+  /// physical page address and the mailbox shape proven at admission.
   public let mailbox: ACPIMultiprocessorWakeupMailbox
 
   private init(mailbox: ACPIMultiprocessorWakeupMailbox) {

@@ -84,6 +84,9 @@ private struct RawStream {
 }
 
 private let guidTail: [UInt8] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
+// Apple's built-in iSight cameras wrote the same YUY2 GUID with zero in
+// the byte that is AA in every other camera's tail.
+private let isightGuidTail: [UInt8] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x38, 0x9b, 0x71]
 
 public struct UsbVideoFunction: Equatable, Sendable {
   public let controlInterface: UInt8
@@ -100,7 +103,8 @@ public struct UsbVideoFunction: Equatable, Sendable {
   /// The function whose VideoControl interface is `controlInterface`: nil
   /// when that interface is not one, its descriptors are malformed, or
   /// none of its streaming interfaces captures in a format this driver
-  /// delivers (YUY2, NV12 or Motion-JPEG).
+  /// delivers (one of the uncompressed layouts of `CameraPixelFormat`,
+  /// Motion-JPEG, or a frame-based compressed format it names).
   public init?(
     configuration: UsbConfigurationDescription, bytes: [UInt8], controlInterface: UInt8
   ) {
@@ -185,10 +189,18 @@ public struct UsbVideoFunction: Equatable, Sendable {
         case 4:
           guard size >= 27 else { return nil }
           var pixel: CameraPixelFormat?
-          if Array(d[9..<21]) == guidTail {
+          let tail = Array(d[9..<21])
+          if tail == guidTail || tail == isightGuidTail {
             switch Array(d[5..<9]) {
             case [0x59, 0x55, 0x59, 0x32] where d[21] == 16: pixel = .yuy2
-            case [0x4e, 0x56, 0x31, 0x32] where d[21] == 12: pixel = .nv12
+            case [0x55, 0x59, 0x56, 0x59] where d[21] == 16 && tail == guidTail: pixel = .uyvy
+            case [0x4e, 0x56, 0x31, 0x32] where d[21] == 12 && tail == guidTail: pixel = .nv12
+            case [0x49, 0x34, 0x32, 0x30] where d[21] == 12 && tail == guidTail: pixel = .i420
+            case [0x59, 0x56, 0x31, 0x32] where d[21] == 12 && tail == guidTail: pixel = .yv12
+            case [0x59, 0x38, 0x30, 0x30] where d[21] == 8 && tail == guidTail:
+              pixel = .monochrome8
+            case [0x59, 0x38, 0x20, 0x20] where d[21] == 8 && tail == guidTail:
+              pixel = .monochrome8
             default: break
             }
           }
@@ -232,8 +244,10 @@ public struct UsbVideoFunction: Equatable, Sendable {
           // halves its colour, is no frame.
           guard d[3] > 0, le16(d, 5) > 0, le16(d, 7) > 0 else { break }
           let pixel = stream.formats[stream.formats.count - 1].pixel
-          if pixel == .yuy2 || pixel == .nv12, le16(d, 5) % 2 != 0 { break }
-          if pixel == .nv12, le16(d, 7) % 2 != 0 { break }
+          let packedSubsampled = pixel == .yuy2 || pixel == .uyvy
+          let planarSubsampled = pixel == .nv12 || pixel == .i420 || pixel == .yv12
+          if packedSubsampled || planarSubsampled, le16(d, 5) % 2 != 0 { break }
+          if planarSubsampled, le16(d, 7) % 2 != 0 { break }
           stream.formats[stream.formats.count - 1].frames.append(
             UsbVideoFrame(index: d[3], width: le16(d, 5), height: le16(d, 7), intervals: intervals))
         default: break

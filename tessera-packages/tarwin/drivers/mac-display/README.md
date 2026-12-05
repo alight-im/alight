@@ -74,10 +74,15 @@ authenticated XPC/IOSurface transport across process boundaries.
 
 `MacDisplayXPCPeer` carries the scanout boundary over one already accepted and
 authenticated XPC connection. H7/Tessera.app still owns service registration,
-peer authentication, connection handoff and restart policy. Supply the
-connection before activating it, construct the scanout or driver binding, and
-let that binding start it. Malformed dictionaries are dropped before touching
-output or GPU state.
+peer policy selection, connection handoff and restart policy. For a real
+cross-process connection construct the peer with
+`MacDisplayXPCPeer(connection:requiring:)` and a `HostedXPCPeerRequirement`
+from `mac-hid`'s shared HostedDeviceWire; installation happens before the peer
+starts the connection and failure produces no peer. The unauthenticated
+connection initializer is only for a connection whose trust the surrounding
+composition has already established. Supply the connection before activating
+it, construct the scanout or driver binding, and let that binding start it.
+Malformed dictionaries are dropped before touching output or GPU state.
 
 `MacDisplayXPCScanoutTransport` is the output-side `MacDisplayTransport`: mode,
 removal, timing and presentation callbacks become XPC messages, while incoming

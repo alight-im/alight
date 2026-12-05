@@ -6,11 +6,20 @@ import KCore
 /// maps: validation never follows a table pointer into memory outside the
 /// caller's pinned window.
 public enum ACPIFirmwareTableLayout {
+  /// Byte length of the extended (revision-2) RSDP: 20 original bytes plus
+  /// the 16-byte extended area.
   public static let rsdpBytes: UInt64 = 36
+  /// The RSDP's eight signature bytes, "RSD PTR " as a little-endian word.
   public static let rsdpSignature: UInt64 = 0x2052_5450_2044_5352
+  /// Byte length of the standard ACPI system-description-table header that
+  /// prefixes every XSDT child table.
   public static let sdtHeaderBytes: UInt64 = 36
+  /// Smallest byte length a MADT may carry: header plus the 8-byte
+  /// interrupt-controller fields.
   public static let madtMinimumBytes: UInt64 = 44
+  /// The XSDT's four signature bytes, "XSDT" little-endian.
   public static let xsdtSignature: UInt32 = 0x5444_5358
+  /// The MADT's four signature bytes, "APIC" little-endian.
   public static let madtSignature: UInt32 = 0x4349_5041
 }
 
@@ -53,11 +62,19 @@ public enum ACPIFirmwareDiscoveryFailure: Error, Equatable {
 /// location proof consumed, so memory-ownership binding never has to
 /// re-read mutable table memory to learn how long the chain was.
 public struct ACPIMADTLocation: Equatable, Sendable {
+  /// Physical address of the MADT's first byte.
   public let physicalAddress: UInt64
+  /// Byte length carried by the MADT header; covers the record stream the
+  /// inventory parser consumes.
   public let byteCount: UInt64
+  /// Index of the XSDT entry that named this MADT, for exact failure and
+  /// deduplication evidence.
   public let xsdtEntryIndex: Int
+  /// Physical address of the checksum-valid RSDP the chain started from.
   public let rsdpAddress: UInt64
+  /// Physical address of the checksum-valid XSDT.
   public let xsdtAddress: UInt64
+  /// Byte length of the XSDT exactly as its header declared it.
   public let xsdtBytes: UInt64
 
   init(
@@ -208,10 +225,18 @@ public func locateACPIMADT<S: ByteSource>(
 /// is carried as ACPI evidence for returning a processor to mailbox polling,
 /// but Tarwin's one-shot boot startup does not use it.
 public struct ACPIMultiprocessorWakeupMailbox: Equatable, Sendable {
+  /// Byte length of one mailbox page; the mailbox address must be aligned
+  /// to this size.
   public static let mailboxBytes: UInt64 = 4096
 
+  /// Physical base address of the 4 KiB wakeup-mailbox page.
   public let mailboxAddress: UInt64
+  /// Physical address firmware jumps to when returning a processor to
+  /// mailbox polling; carried as ACPI evidence but unused by Tarwin's
+  /// one-shot startup.
   public let resetVector: UInt64
+  /// Byte offset of the type-0x10 record inside its MADT, so failure and
+  /// ownership evidence can name the exact record.
   public let madtRecordOffset: UInt64
 
   init(mailboxAddress: UInt64, resetVector: UInt64, madtRecordOffset: UInt64) {
@@ -397,7 +422,10 @@ public enum ACPIProcessorDiscoveryFailure: Error, Equatable {
 /// chain, carrying the exact chain extents so the composition can bind the
 /// complete evidence to immutable memory ownership without a second parse.
 public struct ACPIProcessorInventoryEvidence: Equatable, Sendable {
+  /// Number of enabled processors admitted into inventory scratch.
   public let processorCount: Int
+  /// The located MADT and the checksum-covered root-chain extents the
+  /// inventory was parsed through.
   public let madt: ACPIMADTLocation
 
   init(processorCount: Int, madt: ACPIMADTLocation) {

@@ -15,10 +15,13 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
   driver and without a lock.
 - `UsbVideo` is the driver. `UsbVideoFunction` reads a function out of the
   configuration descriptor: the VideoControl interface's terminals and
-  units, and each VideoStreaming interface's formats (YUY2, NV12, MJPEG
-  and the frame-based compressed formats H.264, HEVC, VP8 and VP9),
-  frames and settings, with the camera terminal and processing unit on the
-  path to the stream. `UsbVideoDriver` runs it over a `UsbDevice` ring
+  units, and each VideoStreaming interface's formats, frames and settings.
+  The uncompressed layouts served are YUY2, UYVY, NV12, I420, YV12 and
+  8-bit monochrome; the compressed ones are MJPEG and frame-based H.264,
+  HEVC, VP8 and VP9. Both GUID spellings of 8-bit monochrome, and the
+  damaged GUID tail Apple iSight cameras put on YUY2, name the layouts
+  they are. The path to a stream carries its camera terminal and
+  processing unit. `UsbVideoDriver` runs it over a `UsbDevice` ring
   session: it reads which controls the camera has and their ranges,
   negotiates a format with the probe and commit controls, selects the
   smallest isochronous setting that carries the agreed payload (or reads

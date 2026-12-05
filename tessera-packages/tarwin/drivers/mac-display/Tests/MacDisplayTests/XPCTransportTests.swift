@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import HostedDeviceWire
 import HostedMetalGPU
 @testable import MacDisplay
 import IOSurface
@@ -63,6 +64,20 @@ private final class AnonymousXPCPair {
 }
 
 final class XPCTransportTests: XCTestCase {
+  func testAuthenticatedPeerInitializerInstallsRequirementBeforeStart() throws {
+    let entitlement = try XCTUnwrap(
+      HostedPeerEntitlementQuery.bool("dev.tessera.tarwin.display", is: true))
+    let requirement = try XCTUnwrap(HostedXPCPeerRequirement(
+      teamIdentifier: "8XCUU22SN2", signingIdentifier: "dev.tessera.tarwind",
+      entitlements: [entitlement]))
+    let connection = xpc_connection_create_mach_service(
+      "dev.tessera.tarwind.display-peer-requirement-test.invalid", nil, 0)
+    let peer = MacDisplayXPCPeer(connection: connection, requiring: requirement)
+    XCTAssertNotNil(peer)
+    peer?.start()
+    peer?.close()
+  }
+
   private func makeSurface(width: Int = 16, height: Int = 16) throws -> IOSurface {
     try XCTUnwrap(IOSurface(properties: [
       .width: width, .height: height, .bytesPerElement: 4, .pixelFormat: 0x42475241,

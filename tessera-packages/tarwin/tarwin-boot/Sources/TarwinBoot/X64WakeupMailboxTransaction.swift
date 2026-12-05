@@ -42,13 +42,23 @@ public enum X64WakeupMailboxStartFailure: Error, Equatable {
 /// polled with volatile loads until firmware clears it. The object performs
 /// no allocation and owns neither the mapping nor the trampoline.
 public enum X64WakeupMailboxTransaction {
+  /// Byte length of the architectural mailbox page.
   public static let bytes = 4096
+  /// Byte offset of the little-endian 16-bit command word; written last and
+  /// cleared by firmware as its acknowledgment.
   public static let commandOffset = 0
+  /// Byte offset of the two bytes ACPI reserves beside the command word.
   public static let commandReservedOffset = 2
+  /// Byte offset of the little-endian 32-bit target x2APIC identifier.
   public static let apicIDOffset = 4
+  /// Byte offset of the little-endian 64-bit wakeup vector: the physical
+  /// address of the trampoline's ACPI entry point.
   public static let wakeupVectorOffset = 8
+  /// Byte offset of the operating system's reserved area in the mailbox.
   public static let osReservedOffset = 16
+  /// Byte offset of the firmware-reserved area in the mailbox.
   public static let firmwareReservedOffset = 2048
+  /// The command value requesting that firmware wake the target processor.
   public static let commandWake: UInt16 = 1
   /// IM-039's processor-online budget. IM-056 deliberately uses the same
   /// budget for firmware's mailbox acknowledgment rather than inventing a

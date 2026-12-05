@@ -2,12 +2,20 @@
 /// The boot path supplies these values atomically at handoff; cached or later
 /// reads are not entry evidence.
 public struct AArch64KernelEntryEvidence {
+  /// Raw `CurrentEL` value; the exception-level field is bits 3:2.
   public let currentEL: UInt64
+  /// Raw `SCTLR_EL2` value; bit 0 clear means the EL2 stage-1 MMU is off.
   public let sctlrEL2: UInt64
+  /// Raw `DAIF` mask bits; bits 7:6 set mean IRQ and FIQ are masked.
   public let daif: UInt64
+  /// General-purpose register `x0` at the entry instruction.
   public let x0: UInt64
+  /// Physical base address of the Tarwin boot information block the boot
+  /// path claims to have handed over; must be page-aligned.
   public let tbibPhysical: UInt64
 
+  /// Capture one atomic entry-state sample. The caller supplies raw register
+  /// values; validation of every invariant is `aarch64KernelEntryStateValid`.
   public init(
     currentEL: UInt64, sctlrEL2: UInt64, daif: UInt64, x0: UInt64, tbibPhysical: UInt64
   ) {
