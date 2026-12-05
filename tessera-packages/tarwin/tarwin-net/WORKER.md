@@ -753,6 +753,34 @@ not per-subflow mechanism state. `MpFactsStore` is the intermediate
 hosted owner exactly as in NET-122 through NET-126; the checker compiles
 `MpFacts` allocation-free for all three targets.
 
+NET-128 finishes the pipe's hosted memory conversion with the two
+wire-order composition FIFOs. `MpControlQueue` stores typed control
+events directly in fixed owner-supplied words: address addition carries
+the exact `NetAddress` and optional port, removal carries the same packed
+identifier list the wire allows, and reset/fail/fast-close/priority facts
+are bit-packed rather than represented by a growing enum array.
+`MpAddressEchoQueue` stores ADD_ADDR echo obligations as bounded wire
+bodies, deduplicating an identical obligation without moving it. Echo
+publication peeks the first body and drops it only after the subflow
+accepts the write, so egress refusal remains retry rather than loss.
+Fast-close and infinite fallback end multipath address operation and clear
+those obligations rather than letting one now-unpublishable echo block all
+later service behind it.
+
+The important semantic change is admission before destructive input. A
+subflow control ring is wire evidence already accepted from the peer, so
+`MpPipe` no longer drains it first and then tries to find room. Before
+taking control evidence it conservatively reserves one control-event slot
+for each queued control/reset/checksum/acknowledgment fact plus protocol
+reset fallback, and one echo slot for each queued control option. If the
+pipe surfaces lack that room, the evidence remains in the subflow rings,
+the data acknowledgment is synchronized, and input returns: full owner
+memory is composition backpressure rather than silent loss, reordering or
+growth. `MpControlEventStore` and `MpAddressEchoStore` are the last
+intermediate hosted owners in `MpPipe`; when the pipe layout exists their
+words become composition owner supply. The checker compiles `MpControl`
+allocation-free for all three targets.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted

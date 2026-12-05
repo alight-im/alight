@@ -10,6 +10,7 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../mac-hid"),
+    .package(path: "../mac-power"),
     .package(path: "../metal-gpu"),
     .package(path: "../tvgpu"),
     .package(path: "../../tarwin-gpu"),
@@ -20,6 +21,7 @@ let package = Package(
       dependencies: [
         .product(name: "HostedMetalGPU", package: "metal-gpu"),
         .product(name: "MacHIDCapture", package: "mac-hid"),
+        .product(name: "MacPowerHost", package: "mac-power"),
       ]),
     .executableTarget(
       name: "MacDisplayDemo",

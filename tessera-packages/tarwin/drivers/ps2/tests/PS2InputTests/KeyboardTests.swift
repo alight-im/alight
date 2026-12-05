@@ -73,7 +73,7 @@ final class KeyboardTests: XCTestCase {
     }
   }
 
-  func testConsumerKeysHeldTogetherAreIndependent() throws {
+  func testTypingAndConsumerKeysHeldTogetherAreIndependent() throws {
     let chip = Chip()
     let controller = try I8042Controller(ports: chip, delay: chip)
     var listener = Listener()
@@ -87,13 +87,16 @@ final class KeyboardTests: XCTestCase {
       }
       return listener.events()
     }
+    let a = HIDUsage(page: 0x07, id: 0x04).rawValue
     let next = HIDUsage(page: 0x0c, id: 0x00b5).rawValue
     let play = HIDUsage(page: 0x0c, id: 0x00cd).rawValue
-    let both = try feed([0xe0, 0x4d, 0xe0, 0x34])
-    XCTAssertEqual(try both.last.map { try usages($0.report, layout) }, [next, play])
+    let all = try feed([0x1c, 0xe0, 0x4d, 0xe0, 0x34])
+    XCTAssertEqual(try all.last.map { try usages($0.report, layout) }, [a, next, play])
     let nextUp = try feed([0xe0, 0xf0, 0x4d])
-    XCTAssertEqual(try nextUp.last.map { try usages($0.report, layout) }, [play])
+    XCTAssertEqual(try nextUp.last.map { try usages($0.report, layout) }, [a, play])
     let playUp = try feed([0xe0, 0xf0, 0x34])
-    XCTAssertEqual(try playUp.last.map { try usages($0.report, layout) }, [])
+    XCTAssertEqual(try playUp.last.map { try usages($0.report, layout) }, [a])
+    let aUp = try feed([0xf0, 0x1c])
+    XCTAssertEqual(try aUp.last.map { try usages($0.report, layout) }, [])
   }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import HostedMetalGPU
+import MacPowerHost
 import Metal
 
 /// Makes the window that holds one physical output's view. The service owns
@@ -27,36 +28,60 @@ public final class MacDisplayScreenService {
   public private(set) var windows: [UInt64: NSWindow] = [:]
   public private(set) var rejectedScreenCount = 0
   public private(set) var running = false
+  /// Whether this service currently owns the scanout user-idle display power
+  /// assertion. When a release failure occurs this remains true so the next
+  /// reconciliation or stop retries the exact assertion rather than dropping it.
+  public private(set) var scanoutPowerAssertionActive = false
+  public private(set) var scanoutPowerAssertionFailureCount = 0
+  public private(set) var lastScanoutPowerAssertionError: (any Error)?
 
   private let device: any MTLDevice
   private weak var transport: (any MacDisplayTransport)?
+  private let powerAssertions: any MacDisplayScanoutPowerAssertions
   private let screenProvider: MacDisplayScreenProvider
   private let windowFactory: MacDisplayWindowFactory
   private var screenObserver: NSObjectProtocol?
   private var retiredGenerations: [UInt64: UInt64] = [:]
 
+  /// Create the physical screen service. Pass the shared
+  /// `MacPowerHost.assertions` controller when the host composition has one;
+  /// without one the service owns a controller for its scanout assertion. The
+  /// assertion is acquired only after a real output object exists and released
+  /// after the last output is retired.
   public convenience init(
     device: any MTLDevice,
     transport: any MacDisplayTransport,
+    powerAssertions: (any MacDisplayScanoutPowerAssertions)? = nil,
     windowFactory: @escaping MacDisplayWindowFactory = {
       MacDisplayScreenService.makeFullScreenWindow(for: $0)
     }
   ) {
     self.init(
-      device: device, transport: transport, screenProvider: { NSScreen.screens },
-      windowFactory: windowFactory)
+      device: device, transport: transport, powerAssertions: powerAssertions,
+      screenProvider: { NSScreen.screens }, windowFactory: windowFactory)
   }
 
   init(
     device: any MTLDevice,
     transport: any MacDisplayTransport,
+    powerAssertions: (any MacDisplayScanoutPowerAssertions)? = nil,
     screenProvider: @escaping MacDisplayScreenProvider,
     windowFactory: @escaping MacDisplayWindowFactory
   ) {
     self.device = device
     self.transport = transport
+    self.powerAssertions = powerAssertions ?? MacPowerAssertionController()
     self.screenProvider = screenProvider
     self.windowFactory = windowFactory
+  }
+
+  isolated deinit {
+    // Host shutdown must not strand a user-idle display assertion when the
+    // owner forgets stop(). A failure here remains owned by the injected
+    // controller, whose own teardown is the final release boundary.
+    if scanoutPowerAssertionActive {
+      try? powerAssertions.setScanoutPowerAssertionActive(false)
+    }
   }
 
   /// The borderless full-screen policy used when the host does not inject one.
@@ -105,13 +130,13 @@ public final class MacDisplayScreenService {
   }
 
   public func stop() {
-    guard running else { return }
     running = false
     if let screenObserver {
       NotificationCenter.default.removeObserver(screenObserver)
       self.screenObserver = nil
     }
     for id in outputs.keys.sorted() { retireOutput(id) }
+    updateScanoutPowerAssertion()
   }
 
   /// Apply the current screen inventory immediately. The screen-parameters
@@ -171,6 +196,26 @@ public final class MacDisplayScreenService {
       window.orderFrontRegardless()
       window.contentView?.layoutSubtreeIfNeeded()
       output.refreshMode()
+    }
+    updateScanoutPowerAssertion()
+  }
+
+  /// Hold the host display awake exactly while at least one physical hosted
+  /// output exists. No output state change calls IOKit when the desired state
+  /// is unchanged, so hotplug reconciliation does not churn power management.
+  /// Transition failure is diagnostic rather than scanout failure; because the
+  /// power owner is all-or-nothing, the unchanged active bit makes the next
+  /// reconciliation retry the exact transition.
+  private func updateScanoutPowerAssertion() {
+    let needed = running && !outputs.isEmpty
+    guard needed != scanoutPowerAssertionActive else { return }
+    do {
+      try powerAssertions.setScanoutPowerAssertionActive(needed)
+      scanoutPowerAssertionActive = needed
+      lastScanoutPowerAssertionError = nil
+    } catch {
+      scanoutPowerAssertionFailureCount += 1
+      lastScanoutPowerAssertionError = error
     }
   }
 

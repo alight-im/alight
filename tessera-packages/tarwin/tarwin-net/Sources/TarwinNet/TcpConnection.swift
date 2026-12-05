@@ -561,6 +561,7 @@ private struct MpSubflowEventSlab: ~Copyable {
     _ = withEvents { $0.appendControl(subtype: subtype, body: body) }
   }
 
+  func count(_ kind: MpSubflowEventKind) -> Int { withEvents { $0.count(kind) } }
   func peekInbound() -> MpInboundMapping? { withEvents { $0.peekInbound() } }
   func takeInbound() -> MpInboundMapping? { withEvents { $0.takeInbound() } }
   func takeReset() -> MpSubflowReset? { withEvents { $0.takeReset() } }
@@ -2475,6 +2476,16 @@ public struct TcpConnection: ~Copyable {
     guard sendResetSegment(emit, { option.write(to: &$0) }) else { return false }
     abort()
     return true
+  }
+
+  /// Control options the session pipe has not drained. The pipe uses the
+  /// count to reserve fixed echo memory before taking wire evidence.
+  var multipathControlEventCount: Int { mpEvents.count(.control) }
+  /// A conservative upper bound on the pipe surface events the queued
+  /// control, reset, checksum and acknowledgment facts can generate.
+  var multipathSurfaceEventUpperBound: Int {
+    mpEvents.count(.control) + mpEvents.count(.reset) + mpEvents.count(.acknowledgment)
+      + mpEvents.count(.checksumFailure)
   }
 
   /// The oldest inbound control option (subtypes 3–7), in wire order: its

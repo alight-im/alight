@@ -17,7 +17,7 @@ enum PS2KeyboardFormat {
   /// Fifteen media, browser and application keys in the next whole bytes.
   static let consumerBitOffset = systemBitOffset + 8
   static let consumerBitCount = 15
-  static let reportBytes = (consumerBitOffset + 16) / 8
+  static let reportBytes = (consumerBitOffset + consumerBitCount + 7) / 8
 
   /// The Consumer-page usages at `consumerBitOffset`, in report order.
   static let consumerUsages: [UInt16] = [

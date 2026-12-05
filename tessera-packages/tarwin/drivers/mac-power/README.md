@@ -77,7 +77,11 @@ or hardware safety policy. State changes are idempotent; creation failure
 leaves no assertion, release failure keeps the exact assertion identifier
 tracked for a later retry, and `stop()` releases every owned assertion. Keep
 policy arbitration above this host object rather than taking competing
-assertions in independent components.
+assertions in independent components. `MacDisplayScreenService` in
+`../mac-display` uses this boundary for `.userIdleDisplaySleep` exactly while
+a physical hosted scanout output exists; pass the shared controller from the
+host composition rather than letting display code construct competing IOKit
+assertions.
 
 ## Family 3 wire format
 

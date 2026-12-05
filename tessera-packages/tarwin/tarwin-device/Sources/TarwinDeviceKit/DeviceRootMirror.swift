@@ -223,14 +223,14 @@ public struct DeviceRootInventoryMirror {
       ?? HardwareReconciliationPlan()
   }
 
-  /// Commit a plan after the shell has executed its removal scripts. The
-  /// first registry rejection stops application and is returned; hardware
-  /// entries committed before it remain mirrored, so the caller can diagnose
-  /// or retry exact remaining work rather than double-inserting them.
-  @discardableResult
-  public mutating func apply(
+  /// Commit only the removal half of a plan after the shell has executed its
+  /// removal scripts. Physical removal can never be vetoed by addition-side
+  /// policy or capacity evidence, so whole-batch composition commits this half
+  /// before deciding whether the additions may be published. The operation is
+  /// idempotent for an already committed retry.
+  public mutating func applyRemovals(
     _ plan: HardwareReconciliationPlan, to registry: inout DeviceKitRegistry
-  ) -> RegistryRejection? {
+  ) {
     for removal in plan.removals {
       // Removal scripts are computed before mutation, but the subtree is
       // still present here under the manager's serialization. Drop every
@@ -241,6 +241,16 @@ public struct DeviceRootInventoryMirror {
       for id in subtree { nodes.remove(id) }
       nodes.remove(removal.root)
     }
+  }
+
+  /// Commit only the addition half of a plan. The first registry rejection
+  /// stops application and is returned; hardware entries committed before it
+  /// remain mirrored, so the caller can diagnose or retry exact remaining
+  /// work rather than double-inserting them.
+  @discardableResult
+  public mutating func applyAdditions(
+    _ plan: HardwareReconciliationPlan, to registry: inout DeviceKitRegistry
+  ) -> RegistryRejection? {
     for addition in plan.additions {
       guard !nodes.contains(addition.id) else { continue }
       if let rejection = registry.insertHardwareNode(
@@ -249,5 +259,17 @@ public struct DeviceRootInventoryMirror {
       nodes.insert(addition.id)
     }
     return nil
+  }
+
+  /// Commit a plan after the shell has executed its removal scripts. The
+  /// first registry rejection stops addition application and is returned;
+  /// hardware entries committed before it remain mirrored, so the caller can
+  /// diagnose or retry exact remaining work rather than double-inserting them.
+  @discardableResult
+  public mutating func apply(
+    _ plan: HardwareReconciliationPlan, to registry: inout DeviceKitRegistry
+  ) -> RegistryRejection? {
+    applyRemovals(plan, to: &registry)
+    return applyAdditions(plan, to: &registry)
   }
 }
