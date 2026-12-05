@@ -35,7 +35,7 @@ final class HostFolderWatcher: @unchecked Sendable {
   /// batch; the driver drains it and steps the server.
   let wakeupFD: Int32
   private let writeFD: Int32
-  private let pending = Mutex(false)
+  private let state = Mutex((pending: false, batch: UInt64(0)))
   #if os(macOS)
   private var stream: FSEventStreamRef?
   private let queue = DispatchQueue(label: "trfs.host-folder-watch")
@@ -125,7 +125,10 @@ final class HostFolderWatcher: @unchecked Sendable {
   /// One outside-change batch, coalesced: raise the pending state and hint
   /// the driver. Runs on the stream's dispatch queue.
   private func raise() {
-    pending.withLock { $0 = true }
+    state.withLock {
+      $0.pending = true
+      $0.batch += 1
+    }
     var byte: UInt8 = 1
     // A full pipe only means the driver already holds a wakeup it has not
     // drained; the pending state carries the truth.
@@ -136,10 +139,18 @@ final class HostFolderWatcher: @unchecked Sendable {
   /// outside changes since the last take, never losing a batch: a change
   /// that arrives while a record is being written raises the state again.
   func takeEvents() -> Bool {
-    pending.withLock { pending in
-      let raised = pending
-      pending = false
+    state.withLock { state in
+      let raised = state.pending
+      state.pending = false
       return raised
     }
   }
+
+  /// The number of outside-change batches the host has reported since the
+  /// stream started, monotonic and never consumed: a reader that observes
+  /// the same count twice knows the host reported nothing in between, and
+  /// a reader that observes it advance knows something may have changed.
+  /// Non-consuming, so it can validate cached answers without disturbing
+  /// the watch pending state.
+  var batchCount: UInt64 { state.withLock { $0.batch } }
 }

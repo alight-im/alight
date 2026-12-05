@@ -64,6 +64,12 @@ public struct AddressSpaceRecord: ~Copyable {
   /// since it was last reported.
   var footprintChanged = false
   var footprintChangedNext = -1
+  /// Membership in the chain aging scans: live address spaces, and dying
+  /// ones whose teardown is still memory work to do. Aging follows this
+  /// chain, so an epoch never inspects free or retired capacity.
+  var scanLinked = false
+  var scanPrevious = -1
+  var scanNext = -1
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -138,8 +144,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   private let spaces: MemorySlab<UserAddressSpace>
   private let spaceFreeHead = Atomic<Int>(-1)
   private let spaceWorkHead = Atomic<Int>(-1)
+  private let spaceScanHead = Atomic<Int>(-1)
   private let liveSpaces = Atomic<Int>(0)
   private let pendingSpaces = Atomic<Int>(0)
+  private let accessCollectionProbes = Atomic<Int>(0)
 
   private let shares: MemorySlab<ObjectMappingRecord>
   private let pairHeads: MemorySlab<Int>
@@ -247,6 +255,13 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// Address spaces in use, dying ones not yet settled included.
   public var addressSpaceCount: Int { liveSpaces.load(ordering: .relaxed) }
 
+  /// Address-space records inspected by the latest access-evidence aging
+  /// pass. This is scale evidence: the pass follows the scan chain rather
+  /// than visiting free or retired table capacity.
+  public var lastAccessCollectionSlotProbes: Int {
+    accessCollectionProbes.load(ordering: .relaxed)
+  }
+
   /// Whether `header` is a Memory object of this space.
   // Invariant: The address is only located in the slab.
   @_semantics("tarwin.context.any")
@@ -335,6 +350,35 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
 
   // MARK: Address spaces
 
+  // Invariant: under `gate`; `slot` is not already scan-linked. Insertion
+  // changes only the head and the new node, never a node already in the
+  // chain, so a memory-lock scan can follow it while processes are made.
+  @_semantics("tarwin.context.any")
+  private func linkScanSpace(_ slot: Int) {
+    let head = spaceScanHead.load(ordering: .relaxed)
+    spaceRecords[slot].scanLinked = true
+    spaceRecords[slot].scanPrevious = -1
+    spaceRecords[slot].scanNext = head
+    if head != -1 { spaceRecords[head].scanPrevious = slot }
+    spaceScanHead.store(slot, ordering: .relaxed)
+  }
+
+  // Invariant: under `gate`, with the memory lock held. Removal therefore
+  // cannot tear a chain an aging scan is following.
+  @_semantics("tarwin.context.any")
+  private func unlinkScanSpace(_ slot: Int) {
+    guard spaceRecords[slot].scanLinked else { return }
+    let previous = spaceRecords[slot].scanPrevious
+    let next = spaceRecords[slot].scanNext
+    if previous == -1 { spaceScanHead.store(next, ordering: .relaxed) } else {
+      spaceRecords[previous].scanNext = next
+    }
+    if next != -1 { spaceRecords[next].scanPrevious = previous }
+    spaceRecords[slot].scanLinked = false
+    spaceRecords[slot].scanPrevious = -1
+    spaceRecords[slot].scanNext = -1
+  }
+
   /// Make an empty address space over `storage` and return its name, the
   /// value a process is created over (`ProcessCallState.initialMap`). nil
   /// when every address-space slot is in use or the storage is not one an
@@ -363,6 +407,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     spaceRecords[slot].footprintCompressedBytes = 0
     gate.lock()
     spaceRecords[slot].state = AddressSpaceRecord.live
+    linkScanSpace(slot)
     let generation = spaceRecords[slot].generation
     gate.unlock()
     liveSpaces.wrappingAdd(1, ordering: .relaxed)
@@ -711,18 +756,25 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   ) -> Bool {
     let complete: Bool? = serialized {
       var complete = true
-      for slot in 0..<spaceRecords.count {
+      var probes = 0
+      var slot = spaceScanHead.load(ordering: .acquiring)
+      while slot != -1 {
         gate.lock()
         let live = spaceRecords[slot].state == AddressSpaceRecord.live
+        let next = spaceRecords[slot].scanNext
         gate.unlock()
-        guard live else { continue }
-        switch translations.collectAccessed(slot: slot, objects: memory.objects, addressSpace: spaces[slot]) {
-        case .done, .unchanged:
-          continue
-        case .noMemory, .invalid, .refused:
-          complete = false
+        probes += 1
+        if live {
+          switch translations.collectAccessed(slot: slot, objects: memory.objects, addressSpace: spaces[slot]) {
+          case .done, .unchanged:
+            break
+          case .noMemory, .invalid, .refused:
+            complete = false
+          }
         }
+        slot = next
       }
+      accessCollectionProbes.store(probes, ordering: .relaxed)
       return complete
     }
     return complete ?? false
@@ -1144,6 +1196,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       }
       let storage = spaceRecords[slot].storage.take()
       gate.lock()
+      unlinkScanSpace(slot)
       spaceRecords[slot].state = AddressSpaceRecord.free
       spaceRecords[slot].generation =
         spaceRecords[slot].generation == UInt32.max ? 1 : spaceRecords[slot].generation + 1

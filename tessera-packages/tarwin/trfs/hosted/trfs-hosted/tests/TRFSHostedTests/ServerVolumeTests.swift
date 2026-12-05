@@ -393,8 +393,15 @@ final class ServerVolumeTests: XCTestCase {
     // The server answers attributes of another node than the one asked.
     mount.link.forge = { output in output[0] ^= 0x40 }
     XCTAssertEqual(volume.attributes(of: file), .failure(.damaged))
-    mount.link.forge = { output in for index in 0..<8 { output[index] = 0 } }
-    XCTAssertEqual(volume.make(volume.root, "zero"), .failure(.damaged))
+    // Damage ends the volume for good: an answer the protocol does not
+    // allow means the server cannot be trusted, so the second scenario
+    // runs on a fresh mount rather than the damaged one.
+    XCTAssertEqual(volume.attributes(of: file), .failure(.unmounted))
+    let remounted = FolderMount()
+    var second = remounted.mount(dir)
+    remounted.link.forge = { output in for index in 0..<8 { output[index] = 0 } }
+    XCTAssertEqual(second.make(second.root, "zero"), .failure(.damaged))
+    XCTAssertEqual(second.make(second.root, "zero"), .failure(.unmounted))
   }
 
   /// A call costs the same whatever the folder holds and however many
