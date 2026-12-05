@@ -1,0 +1,536 @@
+import Foundation
+import TarwinBoot
+import TarwinUpdate
+
+// The train package archive (TPK1): the single-file reproducible artifact
+// release automation produces from a validated publication directory. The
+// same publication bytes pack to the same archive bytes on every host and
+// every run: entries are ordered by path bytes, no timestamps, permissions,
+// host paths or enumeration order enter the output, and every object is
+// concatenated in record order with no padding.
+//
+// | Offset | Field |
+// | --- | --- |
+// | 0 | magic `54 50 4B 31` ("TPK1"), `u32` format version 1 |
+// | 8 | `u64` entry count (1...4096) |
+// | 16 | `u8` year, month, week of the train; 5 zero bytes |
+// | 24 | `u64` security version |
+// | 32 | target system root of the train |
+// | 64 | entry records, sorted by path bytes ascending |
+//
+// Each entry record is 256 bytes: `u64` object size, object SHA-256,
+// `u64` offset in the data section, `u16` path byte count, path bytes zero
+// padded to 206. The data section starts at 64 + count x 256; objects are
+// concatenated in record order so each offset is the cumulative size of the
+// objects before it. The archive ends with a 32-byte trailer: the SHA-256
+// of every byte before it.
+
+public let trainPackageHeaderBytes = 64
+public let trainPackageRecordBytes = 256
+public let trainPackageTrailerBytes = 32
+public let trainPackageMaximumEntries = 4096
+let trainPackagePathCapacity = 206
+
+/// The first way a train package archive or its input publication fails the
+/// packaging contract.
+public enum TrainPackageArchiveError: Error, Equatable, CustomStringConvertible {
+  case unreadable(String)
+  case unwritable(String)
+  case notPublication(String)
+  case partialObject(String)
+  case invalidObjectPath(String)
+  case nonRegularObject(String)
+  case malformedArchive(String)
+  case objectDigestMismatch(String)
+  case packageDigestMismatch
+  case extractionConflict(String)
+
+  public var description: String {
+    switch self {
+    case .unreadable(let path): return "cannot read \(path)"
+    case .unwritable(let path): return "cannot write \(path)"
+    case .notPublication(let detail): return "not a train publication: \(detail)"
+    case .partialObject(let path): return "incomplete publication object \(path)"
+    case .invalidObjectPath(let path): return "invalid object path \(path)"
+    case .nonRegularObject(let path): return "publication object is not a regular file \(path)"
+    case .malformedArchive(let detail): return "malformed train package archive: \(detail)"
+    case .objectDigestMismatch(let path): return "object digest mismatch: \(path)"
+    case .packageDigestMismatch: return "package digest mismatch"
+    case .extractionConflict(let path): return "extraction target exists: \(path)"
+    }
+  }
+}
+
+/// One object a train package carries.
+public struct TrainPackageEntry: Equatable {
+  public var path: String
+  public var size: UInt64
+  public var digest: Digest256
+  public var dataOffset: UInt64
+
+  public init(path: String, size: UInt64, digest: Digest256, dataOffset: UInt64) {
+    self.path = path
+    self.size = size
+    self.digest = digest
+    self.dataOffset = dataOffset
+  }
+}
+
+/// What a packed or verified train package establishes.
+public struct TrainPackageContents: Equatable {
+  public var train: TarwinTrainVersion
+  public var securityVersion: UInt64
+  public var systemRoot: Digest256
+  public var entries: [TrainPackageEntry]
+  /// SHA-256 of every archive byte before the trailer: the artifact's name
+  /// in release metadata and the tag reproduction is checked against.
+  public var packageDigest: Digest256
+  public var packageBytes: UInt64
+
+  public init(
+    train: TarwinTrainVersion, securityVersion: UInt64, systemRoot: Digest256,
+    entries: [TrainPackageEntry], packageDigest: Digest256, packageBytes: UInt64
+  ) {
+    self.train = train
+    self.securityVersion = securityVersion
+    self.systemRoot = systemRoot
+    self.entries = entries
+    self.packageDigest = packageDigest
+    self.packageBytes = packageBytes
+  }
+}
+
+private func writeWord(_ bytes: inout [UInt8], at offset: Int, value: UInt64, count: Int) {
+  for index in 0..<count { bytes[offset + index] = UInt8((value >> UInt64(index * 8)) & 0xFF) }
+}
+
+private func readWord(_ bytes: UnsafeRawBufferPointer, at offset: Int, count: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<count { value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
+  return value
+}
+
+/// Object paths are portable relative names: no empty or dot components, no
+/// separators a host could reinterpret, no bytes a shell or wire format
+/// treats specially. One rule set serves packing and extraction, so an
+/// archive can never write outside its target directory.
+func validTrainPackageObjectPath(_ path: String) -> Bool {
+  let bytes = Array(path.utf8)
+  guard !bytes.isEmpty, bytes.count <= trainPackagePathCapacity else { return false }
+  if bytes.contains(0) || bytes.contains(0x5C) { return false }
+  for component in path.split(separator: "/", omittingEmptySubsequences: false) {
+    if component.isEmpty || component == "." || component == ".." { return false }
+  }
+  return true
+}
+
+private func objectFileURL(_ root: URL, _ path: String) -> URL {
+  var url = root
+  for component in path.split(separator: "/") { url.appendPathComponent(String(component)) }
+  return url
+}
+
+private func fileSize(_ path: String) -> UInt64? {
+  guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+    let size = attributes[.size] as? NSNumber
+  else { return nil }
+  return size.uint64Value
+}
+
+private func readChunk(_ handle: FileHandle, count: Int) throws -> Data {
+  var result = Data()
+  while result.count < count {
+    guard let piece = try handle.read(upToCount: count - result.count), !piece.isEmpty else {
+      break
+    }
+    result.append(piece)
+  }
+  return result
+}
+
+/// Enumerate the publication's regular files as archive-order paths. The
+/// filesystem's enumeration order never enters the result: paths are sorted
+/// by their UTF-8 bytes, which is also the ordering a reader demands.
+private func publicationObjectPaths(_ root: URL) throws -> [String] {
+  var paths: [String] = []
+  let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey]
+  // The path enumerator yields object paths relative to the root, so no
+  // spelling of the root itself - resolved or unresolved, symlinked system
+  // directory or not - ever enters the archive's object names.
+  guard let enumerator = FileManager.default.enumerator(atPath: root.path)
+  else { throw TrainPackageArchiveError.unreadable(root.path) }
+  while let relative = enumerator.nextObject() as? String {
+    let url = objectFileURL(root, relative)
+    let values = try url.resourceValues(forKeys: Set(keys))
+    guard values.isSymbolicLink != true else {
+      throw TrainPackageArchiveError.nonRegularObject(relative)
+    }
+    guard values.isRegularFile == true else {
+      if values.isDirectory != true {
+        throw TrainPackageArchiveError.nonRegularObject(relative)
+      }
+      continue
+    }
+    if relative.hasSuffix(".partial") {
+      throw TrainPackageArchiveError.partialObject(relative)
+    }
+    guard validTrainPackageObjectPath(relative) else {
+      throw TrainPackageArchiveError.invalidObjectPath(relative)
+    }
+    paths.append(relative)
+  }
+  paths.sort { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
+  return paths
+}
+
+private func publicationTrain(_ root: URL) throws -> TrainManifest {
+  let manifestURL = root.appendingPathComponent("TRAIN-A.MAN")
+  guard let size = fileSize(manifestURL.path), size == UInt64(trainManifestBytes),
+    let data = FileManager.default.contents(atPath: manifestURL.path),
+    let manifest = data.withUnsafeBytes({ TrainManifest(decoding: $0) })
+  else { throw TrainPackageArchiveError.notPublication("TRAIN-A.MAN is not one train manifest") }
+  return manifest
+}
+
+private func streamDigest(_ handle: FileHandle) throws -> (Digest256, UInt64) {
+  var hash = SHA256()
+  var total: UInt64 = 0
+  while true {
+    let piece = try readChunk(handle, count: 1024 * 1024)
+    if piece.isEmpty { break }
+    piece.withUnsafeBytes { hash.update($0) }
+    total += UInt64(piece.count)
+  }
+  return (hash.finish(), total)
+}
+
+private func writeStream(
+  _ output: FileHandle, source: FileHandle, hash: inout SHA256
+) throws {
+  while true {
+    let piece = try readChunk(source, count: 1024 * 1024)
+    if piece.isEmpty { return }
+    piece.withUnsafeBytes { hash.update($0) }
+    try output.write(contentsOf: piece)
+  }
+}
+
+/// Pack a publication directory into one reproducible train package
+/// archive. The publication's objects are hashed once and copied once, each
+/// in a streaming pass; no image object is ever held whole. The train
+/// metadata in the header comes from the root edition's decoded manifest,
+/// so the artifact is self-describing without trusting its filename.
+@discardableResult
+public func packTrainPublication(directory: String, output: String) throws -> TrainPackageContents {
+  let root = URL(fileURLWithPath: directory, isDirectory: true)
+  let manifest = try publicationTrain(root)
+  let paths = try publicationObjectPaths(root)
+  guard !paths.isEmpty, paths.count <= trainPackageMaximumEntries else {
+    throw TrainPackageArchiveError.notPublication("object count is outside the archive's capacity")
+  }
+
+  var entries: [TrainPackageEntry] = []
+  entries.reserveCapacity(paths.count)
+  var dataOffset: UInt64 = 0
+  for path in paths {
+    let url = objectFileURL(root, path)
+    guard let handle = try? FileHandle(forReadingFrom: url) else {
+      throw TrainPackageArchiveError.unreadable(path)
+    }
+    let hashed: (Digest256, UInt64)
+    do {
+      hashed = try streamDigest(handle)
+      try handle.close()
+    } catch {
+      try? handle.close()
+      throw TrainPackageArchiveError.unreadable(path)
+    }
+    entries.append(
+      TrainPackageEntry(path: path, size: hashed.1, digest: hashed.0, dataOffset: dataOffset))
+    dataOffset += hashed.1
+  }
+
+  FileManager.default.createFile(atPath: output, contents: nil)
+  guard let outputHandle = try? FileHandle(forWritingTo: URL(fileURLWithPath: output)) else {
+    throw TrainPackageArchiveError.unwritable(output)
+  }
+  var written: UInt64 = 0
+  do {
+    var hash = SHA256()
+    var header = [UInt8](repeating: 0, count: trainPackageHeaderBytes)
+    header[0] = 0x54
+    header[1] = 0x50
+    header[2] = 0x4B
+    header[3] = 0x31
+    writeWord(&header, at: 4, value: 1, count: 4)
+    writeWord(&header, at: 8, value: UInt64(entries.count), count: 8)
+    header[16] = manifest.train.year
+    header[17] = manifest.train.month
+    header[18] = manifest.train.week
+    writeWord(&header, at: 24, value: manifest.securityVersion, count: 8)
+    for index in 0..<32 { header[32 + index] = manifest.targetRoot.byte(index) }
+    var indexBytes = header
+    for entry in entries {
+      var record = [UInt8](repeating: 0, count: trainPackageRecordBytes)
+      writeWord(&record, at: 0, value: entry.size, count: 8)
+      for index in 0..<32 { record[8 + index] = entry.digest.byte(index) }
+      writeWord(&record, at: 40, value: entry.dataOffset, count: 8)
+      let pathBytes = Array(entry.path.utf8)
+      writeWord(&record, at: 48, value: UInt64(pathBytes.count), count: 2)
+      for index in 0..<pathBytes.count { record[50 + index] = pathBytes[index] }
+      indexBytes += record
+    }
+    indexBytes.withUnsafeBytes { hash.update($0) }
+    try outputHandle.write(contentsOf: indexBytes)
+    written += UInt64(indexBytes.count)
+
+    for entry in entries {
+      let url = objectFileURL(root, entry.path)
+      guard let source = try? FileHandle(forReadingFrom: url) else {
+        throw TrainPackageArchiveError.unreadable(entry.path)
+      }
+      do {
+        try writeStream(outputHandle, source: source, hash: &hash)
+        try source.close()
+      } catch {
+        try? source.close()
+        throw TrainPackageArchiveError.unreadable(entry.path)
+      }
+      written += entry.size
+    }
+    var trailer = [UInt8](repeating: 0, count: trainPackageTrailerBytes)
+    let packageDigest = hash.finish()
+    for index in 0..<32 { trailer[index] = packageDigest.byte(index) }
+    try outputHandle.write(contentsOf: trailer)
+    try outputHandle.close()
+    written += UInt64(trainPackageTrailerBytes)
+    return TrainPackageContents(
+      train: manifest.train, securityVersion: manifest.securityVersion,
+      systemRoot: manifest.targetRoot, entries: entries, packageDigest: packageDigest,
+      packageBytes: written)
+  } catch let error as TrainPackageArchiveError {
+    try? outputHandle.close()
+    throw error
+  } catch {
+    try? outputHandle.close()
+    throw TrainPackageArchiveError.unwritable(output)
+  }
+}
+
+private struct ParsedArchive {
+  var contents: TrainPackageContents
+  var dataStart: UInt64
+}
+
+private func parseTrainPackage(path: String) throws -> ParsedArchive {
+  let url = URL(fileURLWithPath: path)
+  guard let totalBytes = fileSize(path),
+    totalBytes >= UInt64(trainPackageHeaderBytes + trainPackageTrailerBytes)
+  else { throw TrainPackageArchiveError.malformedArchive("short archive") }
+  guard let handle = try? FileHandle(forReadingFrom: url) else {
+    throw TrainPackageArchiveError.unreadable(path)
+  }
+  defer { try? handle.close() }
+
+  guard let headerData = try? readChunk(handle, count: trainPackageHeaderBytes),
+    headerData.count == trainPackageHeaderBytes
+  else { throw TrainPackageArchiveError.malformedArchive("short header") }
+  let parsed = headerData.withUnsafeBytes { bytes -> (UInt64, UInt8, UInt8, UInt8, UInt64, Digest256) in
+    guard bytes[0] == 0x54, bytes[1] == 0x50, bytes[2] == 0x4B, bytes[3] == 0x31,
+      readWord(bytes, at: 4, count: 4) == 1
+    else { return (0, 0, 0, 0, 0, .zero) }
+    return (
+      readWord(bytes, at: 8, count: 8), bytes[16], bytes[17], bytes[18],
+      readWord(bytes, at: 24, count: 8), Digest256(bytes, at: 32))
+  }
+  guard parsed.0 != 0, parsed.0 <= UInt64(trainPackageMaximumEntries) else {
+    throw TrainPackageArchiveError.malformedArchive("header")
+  }
+  let count = Int(parsed.0)
+  let indexBytes = UInt64(trainPackageHeaderBytes + count * trainPackageRecordBytes)
+  guard totalBytes >= indexBytes + UInt64(trainPackageTrailerBytes) else {
+    throw TrainPackageArchiveError.malformedArchive("short index")
+  }
+  guard let recordsData = try? readChunk(handle, count: count * trainPackageRecordBytes),
+    recordsData.count == count * trainPackageRecordBytes
+  else { throw TrainPackageArchiveError.malformedArchive("short index") }
+
+  var entries: [TrainPackageEntry] = []
+  entries.reserveCapacity(count)
+  var expectedOffset: UInt64 = 0
+  recordsData.withUnsafeBytes { bytes in
+    for entryIndex in 0..<count {
+      let base = entryIndex * trainPackageRecordBytes
+      let size = readWord(bytes, at: base, count: 8)
+      let digest = Digest256(bytes, at: base + 8)
+      let offset = readWord(bytes, at: base + 40, count: 8)
+      let pathCount = Int(readWord(bytes, at: base + 48, count: 2))
+      guard pathCount >= 1, pathCount <= trainPackagePathCapacity else { return }
+      var pathBytes = [UInt8]()
+      pathBytes.reserveCapacity(pathCount)
+      var zeroPadded = true
+      for index in 0..<trainPackagePathCapacity {
+        let byte = bytes[base + 50 + index]
+        if index < pathCount {
+          pathBytes.append(byte)
+        } else if byte != 0 {
+          zeroPadded = false
+        }
+      }
+      // A NUL inside the path bytes is rejected by path validation below.
+      guard zeroPadded, let path = String(bytes: pathBytes, encoding: .utf8),
+        validTrainPackageObjectPath(path)
+      else { return }
+      entries.append(
+        TrainPackageEntry(path: path, size: size, digest: digest, dataOffset: offset))
+    }
+  }
+  guard entries.count == count else {
+    throw TrainPackageArchiveError.malformedArchive("index")
+  }
+  // Canonical archives order records by path bytes and pack objects back to
+  // back; anything else is not an output of this packaging and the reader
+  // must not guess at its layout.
+  for index in 0..<entries.count {
+    let entry = entries[index]
+    guard entry.dataOffset == expectedOffset else {
+      throw TrainPackageArchiveError.malformedArchive("non-canonical data offsets")
+    }
+    expectedOffset += entry.size
+    if index != 0 {
+      let before = Array(entries[index - 1].path.utf8)
+      let after = Array(entry.path.utf8)
+      guard before.lexicographicallyPrecedes(after) else {
+        throw TrainPackageArchiveError.malformedArchive("non-canonical ordering")
+      }
+    }
+  }
+  guard totalBytes == indexBytes + expectedOffset + UInt64(trainPackageTrailerBytes) else {
+    throw TrainPackageArchiveError.malformedArchive("size")
+  }
+  guard let train = TarwinTrainVersion(year: parsed.1, month: parsed.2, week: parsed.3) else {
+    throw TrainPackageArchiveError.malformedArchive("train version")
+  }
+  return ParsedArchive(
+    contents: TrainPackageContents(
+      train: train, securityVersion: parsed.4, systemRoot: parsed.5, entries: entries,
+      packageDigest: .zero, packageBytes: totalBytes),
+    dataStart: indexBytes)
+}
+
+/// Verify a train package archive in one streaming pass over its bytes: the
+/// whole-package digest of the trailer and every object digest of the index
+/// are checked against the same read, so verification cost is exactly the
+/// archive's size. Returns the archive's contents with its digest filled in.
+@discardableResult
+public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
+  let parsed = try parseTrainPackage(path: path)
+  let url = URL(fileURLWithPath: path)
+  guard let handle = try? FileHandle(forReadingFrom: url) else {
+    throw TrainPackageArchiveError.unreadable(path)
+  }
+  defer { try? handle.close() }
+
+  let objectEnd = parsed.contents.packageBytes - UInt64(trainPackageTrailerBytes)
+  var hash = SHA256()
+  var position: UInt64 = 0
+  while position < objectEnd {
+    let amount = min(UInt64(1024 * 1024), objectEnd - position)
+    let piece: Data
+    do { piece = try readChunk(handle, count: Int(amount)) } catch {
+      throw TrainPackageArchiveError.unreadable(path)
+    }
+    guard UInt64(piece.count) == amount else {
+      throw TrainPackageArchiveError.malformedArchive("short read")
+    }
+    piece.withUnsafeBytes { hash.update($0) }
+    position += amount
+  }
+  guard let trailerData = try? readChunk(handle, count: trainPackageTrailerBytes),
+    trailerData.count == trainPackageTrailerBytes
+  else { throw TrainPackageArchiveError.malformedArchive("short trailer") }
+  let trailerDigest = trailerData.withUnsafeBytes { Digest256($0, at: 0) }
+  let packageDigest = hash.finish()
+  guard packageDigest == trailerDigest else {
+    throw TrainPackageArchiveError.packageDigestMismatch
+  }
+
+  // Per-object digests are verified object by object, streaming, so a
+  // corrupt object is named exactly rather than failing the whole archive.
+  for entry in parsed.contents.entries {
+    do { try handle.seek(toOffset: parsed.dataStart + entry.dataOffset) } catch {
+      throw TrainPackageArchiveError.unreadable(path)
+    }
+    var objectHash = SHA256()
+    var remaining = entry.size
+    while remaining != 0 {
+      let amount = min(UInt64(1024 * 1024), remaining)
+      guard let piece = try? readChunk(handle, count: Int(amount)),
+        UInt64(piece.count) == amount
+      else { throw TrainPackageArchiveError.malformedArchive("short object " + entry.path) }
+      piece.withUnsafeBytes { objectHash.update($0) }
+      remaining -= amount
+    }
+    guard objectHash.finish() == entry.digest else {
+      throw TrainPackageArchiveError.objectDigestMismatch(entry.path)
+    }
+  }
+  var contents = parsed.contents
+  contents.packageDigest = packageDigest
+  return contents
+}
+
+/// Verify an archive and extract its objects into a directory, reproducing
+/// the original publication tree byte for byte. The directory must not
+/// exist: extraction never merges into or overwrites existing content.
+@discardableResult
+public func extractTrainPackage(path: String, directory: String) throws -> TrainPackageContents {
+  let contents = try verifyTrainPackage(path: path)
+  let root = URL(fileURLWithPath: directory, isDirectory: true)
+  guard !FileManager.default.fileExists(atPath: root.path) else {
+    throw TrainPackageArchiveError.extractionConflict(directory)
+  }
+  do {
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  } catch { throw TrainPackageArchiveError.unwritable(directory) }
+
+  guard let source = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
+    throw TrainPackageArchiveError.unreadable(path)
+  }
+  defer { try? source.close() }
+  let dataStart = UInt64(trainPackageHeaderBytes + contents.entries.count * trainPackageRecordBytes)
+  for entry in contents.entries {
+    let target = objectFileURL(root, entry.path)
+    do {
+      try FileManager.default.createDirectory(
+        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+    } catch { throw TrainPackageArchiveError.unwritable(entry.path) }
+    guard FileManager.default.createFile(atPath: target.path, contents: nil),
+      let output = try? FileHandle(forWritingTo: target)
+    else { throw TrainPackageArchiveError.unwritable(entry.path) }
+    do { try source.seek(toOffset: dataStart + entry.dataOffset) } catch {
+      try? output.close()
+      throw TrainPackageArchiveError.unreadable(path)
+    }
+    var remaining = entry.size
+    do {
+      while remaining != 0 {
+        let amount = min(UInt64(1024 * 1024), remaining)
+        let piece = try readChunk(source, count: Int(amount))
+        guard UInt64(piece.count) == amount else {
+          throw TrainPackageArchiveError.malformedArchive("short object " + entry.path)
+        }
+        try output.write(contentsOf: piece)
+        remaining -= amount
+      }
+      try output.close()
+    } catch let error as TrainPackageArchiveError {
+      try? output.close()
+      throw error
+    } catch {
+      try? output.close()
+      throw TrainPackageArchiveError.unwritable(entry.path)
+    }
+  }
+  return contents
+}

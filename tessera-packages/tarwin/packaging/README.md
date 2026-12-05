@@ -50,9 +50,42 @@ The command exits nonzero and names the first contract violation. On success it
 prints the train, target system root, security version and validated edition
 count.
 
+## Train package archives
+
+`tarwin-package-pack` produces the single-file artifact release automation
+ships: one canonical archive of the validated publication directory.
+
+```
+tarwin-package-pack pack --publication <directory> --output <archive>
+tarwin-package-pack verify --package <archive>
+tarwin-package-pack contents --package <archive>
+tarwin-package-pack extract --package <archive> --directory <directory>
+```
+
+The format (`TPK1`, documented at the top of `TrainPackageArchive.swift`) is
+reproducible: the same publication bytes pack to the same archive bytes on
+every host and every run. Entries are ordered by path bytes, objects are
+concatenated in record order with no padding, and no timestamps, permissions
+or host paths enter the output. The header carries the train version,
+security version and target system root decoded from the publication's root
+manifest, so the artifact is self-describing without trusting its filename.
+A 32-byte SHA-256 trailer over every preceding byte is the artifact's digest;
+release metadata names the artifact by it and reproduction is checked
+against it. Object paths are portable relative names with no dot components
+or host separators, so extraction can never write outside its target
+directory; extraction refuses a directory that already exists.
+
+Packing hashes each object once and copies it once in streaming passes;
+verification checks the trailer and every object digest against the archive's
+bytes without holding an image in memory. `pack` refuses incomplete
+`*.partial` objects, non-regular publication entries and directories whose
+`TRAIN-A.MAN` is not one decodable train manifest.
+
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
-`TrainPublicationValidationError` cases a caller can present. The packaging
+`TrainPublicationValidationError` cases a caller can present, plus
+`packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage` for
+the reproducible artifact. The packaging
 rules are implemented in the package rather than shell so the same validation
 runs on macOS, Linux and Windows-hosted release tooling.

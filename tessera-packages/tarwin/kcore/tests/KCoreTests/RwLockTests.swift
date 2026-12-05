@@ -1,3 +1,4 @@
+import Foundation
 import KCore
 import Testing
 
@@ -143,4 +144,234 @@ private func addWriterGeneration(_ lock: UInt, _ word: UInt) {
   #expect(lockExclusive())
   #expect(backend.waitsRW.count == 2)
   lock.unlockExclusive()
+}
+
+/// A hosted wait-on-address scheduler for the reader-writer lock, keyed by
+/// word address the way the kernel's wait tables are: a wake on one
+/// generation word can never be consumed by a waiter of the other. Each
+/// word's NSCondition makes the compare-and-queue step atomic with the wake,
+/// which is the backend contract the lock's generation protocol depends on.
+/// A wait that outlives its deadline is test evidence of a missed wake; it
+/// broadcasts only so a broken chain cannot leak threads into the rest of
+/// the test process.
+private final class ConditionRwLockBackend: KernelRwLockBackend, @unchecked Sendable {
+  private let tableLock = NSLock()
+  private var conditions: [UInt: NSCondition] = [:]
+  private var queuedPerWord: [UInt: Int] = [:]
+  private var tokens: [ObjectIdentifier: UInt32] = [:]
+  private var nextToken: UInt32 = 1
+  private var timeouts = 0
+  private var sharedAcquisitions = 0
+  private var exclusiveAcquisitions = 0
+  private var sharedReleases = 0
+  private var exclusiveReleases = 0
+  private var activeReaders = 0
+  private var writerActive = false
+  private var overlapViolations = 0
+
+  private func locked<R>(_ body: () -> R) -> R {
+    tableLock.lock()
+    defer { tableLock.unlock() }
+    return body()
+  }
+
+  private func condition(for word: UInt) -> NSCondition {
+    if let existing = conditions[word] { return existing }
+    let created = NSCondition()
+    conditions[word] = created
+    return created
+  }
+
+  func currentOwnerToken() -> UInt32? {
+    locked {
+      let thread = ObjectIdentifier(Thread.current)
+      if let token = tokens[thread] { return token }
+      guard nextToken & 0x8000_0000 == 0 else { return nil }
+      let token = nextToken
+      nextToken += 1
+      tokens[thread] = token
+      return token
+    }
+  }
+
+  func ownerCanSpin(_ ownerToken: UInt32) -> Bool { false }
+  func spinPause() {}
+  func wait32(wordAddress: UInt, expected: UInt32, ownerToken: UInt32) -> Bool { false }
+  func wait64(wordAddress: UInt, expected: UInt64) -> Bool { false }
+
+  func wake(wordAddress: UInt, count: UInt32) -> UInt32 {
+    let condition = locked { condition(for: wordAddress) }
+    condition.lock()
+    let queued = locked { queuedPerWord[wordAddress] ?? 0 }
+    var woken: UInt32 = 0
+    if count == UInt32.max {
+      condition.broadcast()
+      woken = UInt32(queued)
+    } else {
+      while woken < count && woken < queued {
+        condition.signal()
+        woken += 1
+      }
+    }
+    condition.unlock()
+    return woken
+  }
+
+  func rwLockDidAcquire(lockAddress: UInt, ownerToken: UInt32, shared: Bool) {
+    locked {
+      if shared {
+        sharedAcquisitions += 1
+        activeReaders += 1
+      } else {
+        exclusiveAcquisitions += 1
+        writerActive = true
+      }
+      if writerActive, activeReaders != 0 { overlapViolations += 1 }
+    }
+  }
+
+  func rwLockDidRelease(lockAddress: UInt, ownerToken: UInt32, shared: Bool) {
+    locked {
+      if shared {
+        sharedReleases += 1
+        activeReaders -= 1
+      } else {
+        exclusiveReleases += 1
+        writerActive = false
+      }
+    }
+  }
+
+  func waitRW(lockAddress: UInt, wordAddress: UInt, expected: UInt64) -> Bool {
+    let condition = locked { condition(for: wordAddress) }
+    let word = UnsafeMutablePointer<UInt64>(bitPattern: wordAddress)!
+    condition.lock()
+    guard word.pointee == expected else {
+      condition.unlock()
+      return false
+    }
+    locked { queuedPerWord[wordAddress, default: 0] += 1 }
+    let signalled = condition.wait(until: Date().addingTimeInterval(2))
+    locked { queuedPerWord[wordAddress, default: 1] -= 1 }
+    if !signalled {
+      locked { timeouts += 1 }
+      condition.broadcast()
+    }
+    condition.unlock()
+    return true
+  }
+
+  func queuedCount() -> Int {
+    locked { queuedPerWord.values.reduce(0, +) }
+  }
+
+  func waitForQueued(_ target: Int, timeout: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if queuedCount() >= target { return true }
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+    return queuedCount() >= target
+  }
+
+  func timeoutCount() -> Int { locked { timeouts } }
+  func overlapCount() -> Int { locked { overlapViolations } }
+  func pairing() -> (shared: Bool, exclusive: Bool) {
+    locked {
+      (shared: sharedAcquisitions == sharedReleases && activeReaders == 0,
+        exclusive: exclusiveAcquisitions == exclusiveReleases && !writerActive)
+    }
+  }
+}
+
+private final class RwLockBox<Backend: KernelRwLockBackend>: @unchecked Sendable {
+  let lock: KernelRwLock<Backend>
+  init(backend: Backend) { lock = KernelRwLock(backend: backend) }
+}
+
+private func joinAll(_ threads: [Thread]) {
+  for thread in threads {
+    while !thread.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+  }
+}
+
+@Test func kernelRwLockWriterWakeChainReachesEveryQueuedWriter() {
+  let backend = ConditionRwLockBackend()
+  let box = RwLockBox(backend: backend)
+  func lockExclusive() -> Bool { box.lock.lockExclusive() }
+  #expect(lockExclusive())
+
+  let writerCount = 4
+  var threads: [Thread] = []
+  for _ in 0..<writerCount {
+    let thread = Thread {
+      guard box.lock.lockExclusive() else { return }
+      box.lock.unlockExclusive()
+    }
+    thread.start()
+    threads.append(thread)
+  }
+  #expect(backend.waitForQueued(writerCount, timeout: 5))
+  box.lock.unlockExclusive()
+  joinAll(threads)
+
+  #expect(backend.timeoutCount() == 0)
+  let pairing = backend.pairing()
+  #expect(pairing.exclusive)
+}
+
+@Test func kernelRwLockQueuedReadersAllWakeWhenTheLastWriterLeaves() {
+  let backend = ConditionRwLockBackend()
+  let box = RwLockBox(backend: backend)
+  func lockExclusive() -> Bool { box.lock.lockExclusive() }
+  #expect(lockExclusive())
+
+  let readerCount = 3
+  var threads: [Thread] = []
+  for _ in 0..<readerCount {
+    let thread = Thread {
+      guard box.lock.lockShared() else { return }
+      box.lock.unlockShared()
+    }
+    thread.start()
+    threads.append(thread)
+  }
+  #expect(backend.waitForQueued(readerCount, timeout: 5))
+  box.lock.unlockExclusive()
+  joinAll(threads)
+
+  #expect(backend.timeoutCount() == 0)
+  let pairing = backend.pairing()
+  #expect(pairing.shared)
+}
+
+@Test func kernelRwLockChurnNeverOverlapsSharedAndExclusiveOwnership() {
+  let backend = ConditionRwLockBackend()
+  let box = RwLockBox(backend: backend)
+  let iterations = 100
+
+  var threads: [Thread] = []
+  for index in 0..<5 {
+    let writer = index < 2
+    let thread = Thread {
+      for _ in 0..<iterations {
+        if writer {
+          guard box.lock.lockExclusive() else { continue }
+          box.lock.unlockExclusive()
+        } else {
+          guard box.lock.lockShared() else { continue }
+          box.lock.unlockShared()
+        }
+      }
+    }
+    thread.start()
+    threads.append(thread)
+  }
+  joinAll(threads)
+
+  #expect(backend.timeoutCount() == 0)
+  #expect(backend.overlapCount() == 0)
+  let pairing = backend.pairing()
+  #expect(pairing.shared)
+  #expect(pairing.exclusive)
 }

@@ -28,8 +28,7 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   with the profile's exact uncompressed linear BGRA8 source texture admitted
   before publication.
 
-Command buffers, pipelines, compute, video sessions and capture are not
-implemented here; buffers exist (below) but no encoder names them yet, and no KMetal family in `kios/KMetal` uses these
+Pipelines, compute, video sessions and capture are not implemented here, and no KMetal family in `kios/KMetal` uses these
 modules yet: KMetal has no `tessera.tvgpu` family, so nothing here has run
 beneath KMetal's `MTL4Driver`.
 
@@ -48,6 +47,28 @@ or interrupts. The conformance guest (`tarwin/conformance/guest`, case
 nice -n 10 swift test -j 2 --filter TarwinKMetalTests
 sh check-embedded.sh
 ```
+
+## Command buffers
+
+`KMetalCommandBuffer` is the command buffer of Tarwin.md sections 22.5, 22.6
+and 22.8 over the buffers of one driver-managed address space. Encoding
+validates API-visible state before anything is recorded — the live context
+and its render class, every range against the buffer table with the device
+access the command needs, and a copy's disjointness under one binding — and
+records the validated private copy (binding, GPU address, exact bytes) into
+fixed caller-owned storage; nothing executes because bytes were written.
+`commit` is the explicit submission: every named buffer is validated again
+against the live context and epoch and counts one use per command that names
+it, refused whole with nothing counted when one stopped resolving. The
+family executor publishes the frozen records to its device and answers
+`finish` when exactly that work completed or was discarded, ending each use,
+so a buffer closed in flight releases its memory and addresses only when the
+device no longer names them. An uncommitted buffer counts nothing and
+`discard` frees its storage. `KMetalCommandBufferTests` runs the recorded
+commands through a memory executor keyed by GPU address and checks the
+bytes, the refusals and the drain, plus flat encode/commit/finish cost over
+thousands of retired batches. Run `nice -n 10 swift test -j 2 --filter
+KMetalCommandBuffer`.
 
 ## Exported shared events
 
