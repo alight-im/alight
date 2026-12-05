@@ -253,13 +253,14 @@ public struct RingChannelExecutor<
     process: UInt64, object: UInt64, message: ChannelMessageSubmission,
     key: UInt64, table: inout HandleTable, at now: UInt64
   ) -> RingOperationOutcome {
-    guard message.byteCount <= UInt64(Int.max), message.handleCount <= UInt64(UInt32.max)
-    else {
-      return .finished(error: 6, result0: 0, result1: 0, aux: 0, detail: 0)
-    }
-    let byteCount = Int(message.byteCount)
-    let handleCount = Int(message.handleCount)
-    if handleCount != 0 && message.handlesAddress & 7 != 0 {
+    // Read sizes are output capacities, not message sizes: the kernel can
+    // never write more than one legal whole message, so wider capacities are
+    // narrowed before pinning instead of making the pin or its refusal grow
+    // with caller-controlled width. A write's fields are input dimensions and
+    // remain malformed when they exceed the same message limits.
+    let byteCount = Int(min(message.byteCount, 65_536))
+    let handleCount = Int(min(message.handleCount, 64))
+    if message.handleCount != 0 && message.handlesAddress & 7 != 0 {
       // The object still must be resolved first; defer this error until the
       // lookup has authorized the endpoint, preserving handle-error ordering.
     }

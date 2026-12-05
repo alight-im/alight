@@ -147,6 +147,33 @@ public struct ThreadParker: ~Copyable {
     }
   }
 
+  /// Interrupt-safe parking for a parker whose unpark, timeout or cancellation
+  /// can run in interrupt context on the same CPU. The atomic-token fast path
+  /// remains outside the mask because it takes no queue gate; once admission
+  /// must enter the queue, the edge queue's masked two-phase form preserves
+  /// exactly the same token/insertion/commit ordering as `park`.
+  @_semantics("tarwin.context.any")
+  public borrowing func parkInterrupts(
+    thread: UInt64, context: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> ParkAdmission {
+    guard thread != 0, context != 0 else { return .invalid }
+    if consumeToken() { return .notified }
+    switch queue.prepareInterrupts(
+      thread: thread, context: context, selector: 0,
+      mask: mask, restore: restore,
+      sample: {
+        if consumeToken() { return UInt64(1) }
+        return nil
+      }
+    ) {
+    case .queued(let ticket): return .queued(ParkTicket(ticket))
+    case .satisfied: return .notified
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
   /// Park with a monotonic-clock deadline. The edge queue samples the token
   /// before and after insertion and the clock before insertion and before
   /// commit. A token observed at either sample completes as notification even
@@ -174,6 +201,34 @@ public struct ThreadParker: ~Copyable {
     }
   }
 
+  /// Interrupt-safe timed parking. The deadline clock and token samples stay
+  /// inside the edge queue's one masked admission section, exactly as in
+  /// `parkTimed`; a token observed there still wins over a deadline reached
+  /// inside the same bounded commit.
+  @_semantics("tarwin.context.any")
+  public borrowing func parkTimedInterrupts(
+    thread: UInt64, context: UInt64, deadline: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    now: () -> UInt64
+  ) -> ParkAdmission {
+    guard thread != 0, context != 0 else { return .invalid }
+    if consumeToken() { return .notified }
+    switch queue.prepareTimedInterrupts(
+      thread: thread, context: context, selector: 0, deadline: deadline,
+      mask: mask, restore: restore, now: now,
+      sample: {
+        if consumeToken() { return UInt64(1) }
+        return nil
+      }
+    ) {
+    case .queued(let ticket): return .queued(ParkTicket(ticket))
+    case .satisfied: return .notified
+    case .timeout: return .timedOut
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
   /// Publish one coalesced token and wake one queued owner, if admission had
   /// already committed one. The ready callback is the scheduler's exact wake
   /// transition; this function does not itself switch threads.
@@ -181,6 +236,20 @@ public struct ThreadParker: ~Copyable {
   public borrowing func unpark(ready: (EdgeWake) -> Void) -> ParkUnparkOutcome {
     let present = publishToken()
     let woken = queue.wake(count: 1, snapshot: 1, ready: ready)
+    return ParkUnparkOutcome(tokenWasPresent: present, woken: woken)
+  }
+
+  /// Interrupt-safe unpark publication. Token publication is the same atomic
+  /// release operation as `unpark`; masking begins only for the queue-gated
+  /// FIFO wake and the scheduler ready edge it publishes.
+  @_semantics("tarwin.context.any")
+  public borrowing func unparkInterrupts(
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    ready: (EdgeWake) -> Void
+  ) -> ParkUnparkOutcome {
+    let present = publishToken()
+    let woken = queue.wakeInterrupts(
+      count: 1, snapshot: 1, mask: mask, restore: restore, ready: ready)
     return ParkUnparkOutcome(tokenWasPresent: present, woken: woken)
   }
 
@@ -212,6 +281,27 @@ public struct ThreadParker: ~Copyable {
     return ParkWakeConsumption(edge: edge, tokenConsumed: consumedToken)
   }
 
+  /// Interrupt-safe owner-side consumption. The queue slot transition is
+  /// masked and restored first; the token compare-exchange remains an atomic
+  /// operation outside the gate exactly as in the unmasked form, so no second
+  /// notification can be consumed and no unrelated token becomes evidence for
+  /// this wake.
+  @_semantics("tarwin.context.any")
+  public borrowing func consumeWakeInterrupts(
+    _ ticket: ParkTicket,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> ParkWakeConsumption {
+    let edge = queue.consumeWakeInterrupts(ticket.edge, mask: mask, restore: restore)
+    let consumedToken: Bool
+    switch edge {
+    case .consumed:
+      consumedToken = consumeToken()
+    case .alreadyConsumed, .notWoken, .stale, .invalid:
+      consumedToken = false
+    }
+    return ParkWakeConsumption(edge: edge, tokenConsumed: consumedToken)
+  }
+
   /// Resolve a deadline or cancellation for a live ticket. The edge queue's
   /// gate linearizes this against wake publication. A lost race consumes the
   /// notification token now; a won race deliberately leaves any token whose
@@ -220,6 +310,24 @@ public struct ThreadParker: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func finish(_ ticket: ParkTicket, as end: EdgeWaitEnd) -> ParkFinish {
     switch queue.finish(ticket.edge, as: end) {
+    case .ended:
+      return .ended(tokenLeft: token.load(ordering: .acquiring))
+    case .alreadyWoken:
+      return .notified(tokenConsumed: consumeToken())
+    case .stale: return .stale
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe timeout or cancellation. The edge queue's masked gate is
+  /// the same exactly-once linearization point as in `finish`; token handling
+  /// stays outside the gate and follows the same won/lost-race ownership rule.
+  @_semantics("tarwin.context.any")
+  public borrowing func finishInterrupts(
+    _ ticket: ParkTicket, as end: EdgeWaitEnd,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> ParkFinish {
+    switch queue.finishInterrupts(ticket.edge, as: end, mask: mask, restore: restore) {
     case .ended:
       return .ended(tokenLeft: token.load(ordering: .acquiring))
     case .alreadyWoken:

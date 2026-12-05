@@ -516,12 +516,19 @@ final class HostedMetalGPUTests: XCTestCase {
       &emptyPixel, bytesPerRow: 4, from: MTLRegionMake2D(0, 3, 1, 1), mipmapLevel: 0)
     XCTAssertEqual(emptyPixel, 0xff00_0000)
     XCTAssertTrue(gpu.finishPresentation(.presented(emptyFrame.id, time: 1)))
+    XCTAssertNil(gpu.importSurface(
+      emptyFrame.surface, client: 3, context: 4, compositor: 7, epoch: 1, surface: 7),
+      "a latched scanout backing became an importable copy source")
 
     let next = HostedImportedPlacement(surface: replacement, x: 0, y: 0)
     XCTAssertTrue(gpu.compose(output: 1, generation: 1, compositor: 7, importedPlacements: [next]))
     let newMode = try XCTUnwrap(
       HostedOutputMode(output: 1, generation: 2, width: 32, height: 24, scale: 1, refreshHz: 60))
     XCTAssertTrue(gpu.configure(newMode, compositor: 7))
+    let drainedImport = try XCTUnwrap(gpu.importSurface(
+      emptyFrame.surface, client: 3, context: 4, compositor: 7, epoch: 1, surface: 7),
+      "a scanout backing whose generation retired stayed import-protected")
+    XCTAssertTrue(gpu.retireSurface(drainedImport))
     let stale = try await poll { gpu.collect(output: 1) }
     XCTAssertNil(stale.frame)
     XCTAssertEqual(stale.importedReceipts.map(\.phase), [.released])

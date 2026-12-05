@@ -259,6 +259,133 @@ final class EdgeWaitQueueTests: XCTestCase {
     XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
   }
 
+  /// Interrupt-safe admission masks exactly around the gate-serialized edge
+  /// samples. The atomic edge cannot move outside the mask without reopening
+  /// the same-CPU deadlock window.
+  func testInterruptPrepareMasksAcrossBothEdgeSamples() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    var events: [String] = []
+    let result = rig.queue.pointee.prepareInterrupts(
+      thread: 1, context: 2,
+      mask: {
+        events.append("mask")
+        return 71
+      },
+      restore: { events.append("restore:\($0)") },
+      sample: {
+        events.append("sample")
+        return nil
+      })
+    let ticket = try XCTUnwrap(ticket(result))
+    XCTAssertEqual(events, ["mask", "sample", "sample", "restore:71"])
+    XCTAssertEqual(rig.queue.pointee.finish(ticket, as: .cancelled), .ended)
+  }
+
+  /// Timed interrupt admission keeps both clock samples and both condition
+  /// samples in the same masked commit critical section.
+  func testInterruptTimedPrepareMasksWholeCommitEdge() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    var events: [String] = []
+    let result = rig.queue.pointee.prepareTimedInterrupts(
+      thread: 1, context: 2, deadline: 100,
+      mask: {
+        events.append("mask")
+        return 72
+      },
+      restore: { events.append("restore:\($0)") },
+      now: {
+        events.append("now")
+        return 10
+      },
+      sample: {
+        events.append("sample")
+        return nil
+      })
+    let ticket = try XCTUnwrap(timedTicket(result))
+    XCTAssertEqual(events, ["mask", "sample", "now", "sample", "now", "restore:72"])
+    XCTAssertEqual(rig.queue.pointee.finish(ticket, as: .cancelled), .ended)
+  }
+
+  /// Every interrupt-safe queue operation uses the caller's exact token around
+  /// its gate critical section, while the observable edge results remain those
+  /// of the unmasked forms.
+  func testInterruptWakeFinishConsumeAndSnapshotOrdering() throws {
+    let rig = EdgeQueueRig(capacity: 2)
+    let ticket = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    var events: [String] = []
+    let woken = rig.queue.pointee.wakeInterrupts(
+      count: 1, snapshot: 91,
+      mask: {
+        events.append("mask")
+        return 73
+      },
+      restore: { events.append("restore:\($0)") }
+    ) { wake in
+      events.append("ready:\(wake.thread)")
+    }
+    XCTAssertEqual(woken, 1)
+    XCTAssertEqual(events, ["mask", "ready:1", "restore:73"])
+
+    events.removeAll()
+    XCTAssertEqual(
+      rig.queue.pointee.finishInterrupts(
+        ticket, as: .timeout,
+        mask: {
+          events.append("mask")
+          return 74
+        },
+        restore: { events.append("restore:\($0)") }),
+      .alreadyWoken(91))
+    XCTAssertEqual(events, ["mask", "restore:74"])
+
+    events.removeAll()
+    XCTAssertEqual(
+      rig.queue.pointee.wakeSnapshotInterrupts(
+        ticket,
+        mask: {
+          events.append("mask")
+          return 75
+        },
+        restore: { events.append("restore:\($0)") }),
+      91)
+    XCTAssertEqual(events, ["mask", "restore:75"])
+
+    events.removeAll()
+    XCTAssertEqual(
+      rig.queue.pointee.consumeWakeInterrupts(
+        ticket,
+        mask: {
+          events.append("mask")
+          return 76
+        },
+        restore: { events.append("restore:\($0)") }),
+      .consumed(91))
+    XCTAssertEqual(events, ["mask", "restore:76"])
+  }
+
+  /// Selective interrupt wake keeps nonmatching waiters queued while masking
+  /// the bounded scan and publication sequence.
+  func testInterruptMatchingWakeLeavesOtherWaitersQueued() throws {
+    let rig = EdgeQueueRig(capacity: 2)
+    let first = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 1, selector: 1) { nil }))
+    let second = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 2, context: 2, selector: 2) { nil }))
+    var events: [String] = []
+    XCTAssertEqual(
+      rig.queue.pointee.wakeMatchingInterrupts(
+        count: .max, bits: 1, snapshot: 44,
+        mask: {
+          events.append("mask")
+          return 78
+        },
+        restore: { events.append("restore:\($0)") }
+      ) { events.append("ready:\($0.thread)") },
+      1)
+    XCTAssertEqual(events, ["mask", "ready:1", "restore:78"])
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+    XCTAssertEqual(rig.queue.pointee.finish(first, as: .cancelled), .alreadyWoken(44))
+    XCTAssertEqual(rig.queue.pointee.finish(second, as: .cancelled), .ended)
+  }
+
   /// Prepare/wake turnover is a bounded linked-list operation at every
   /// capacity, not a scan of free or completed slots.
   func testPrepareWakeTurnoverBenchmark() {

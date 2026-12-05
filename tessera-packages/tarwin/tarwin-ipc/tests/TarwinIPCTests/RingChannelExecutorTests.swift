@@ -105,7 +105,7 @@ private final class RingChannelFixture: RingChannelLookup {
   let transferSlots = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
   let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 10)
   let scratch = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 64)
-  let userMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 20 * 1024, alignment: 4096)
+  let userMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 70 * 1024, alignment: 4096)
   var pair: ChannelPair
   var table: HandleTable
   var finished = false
@@ -377,6 +377,41 @@ final class RingChannelExecutorTests: XCTestCase {
     XCTAssertFalse(fixture.table.close(movable) { _ in })
     XCTAssertNil(fixture.pair.peek(at: .b))
     XCTAssertTrue(fixture.table.close(endA) { _ in })
+  }
+
+  /// A read's sizes are capacities. Anything past one maximum legal message
+  /// is never accessed, so an attacker cannot make the pin's cost or failure
+  /// depend on width the transport cannot write.
+  func testRingReadClampsWideCapacitiesBeforePinning() {
+    let fixture = RingChannelFixture()
+    defer { fixture.finish() }
+    let endA = fixture.install(0)
+    let endB = fixture.install(1)
+    let object = fixture.install(2, rights: TarwinRights.transfer)
+    var executor = makeExecutor(fixture)
+    fixture.writeUserBytes([41], at: 0)
+    fixture.writeUserWord(object, at: 64)
+    let write = ChannelMessageSubmission(
+      bytesAddress: fixture.userBase, byteCount: 1,
+      handlesAddress: fixture.userBase + 64, handleCount: 1)
+    XCTAssertEqual(
+      executor.writeChannel(process: 1, object: endA, message: write, key: 1, table: &fixture.table, at: 0),
+      .success(result0: 1, result1: 1))
+
+    let handles = fixture.userBase + UInt64(fixture.userMemory.count) - 512
+    let read = ChannelMessageSubmission(
+      bytesAddress: fixture.userBase + 128, byteCount: 100_000,
+      handlesAddress: handles, handleCount: 65)
+    XCTAssertEqual(
+      executor.readChannel(process: 1, object: endB, message: read, key: 2, table: &fixture.table, at: 1),
+      .success(result0: 1, result1: 1))
+    let moved = fixture.userMemory.baseAddress!
+      .advanced(by: fixture.userMemory.count - 512)
+      .assumingMemoryBound(to: UInt64.self).pointee
+    XCTAssertNotEqual(moved, 0)
+    XCTAssertTrue(fixture.table.close(moved) { _ in })
+    XCTAssertTrue(fixture.table.close(endA) { _ in })
+    XCTAssertTrue(fixture.table.close(endB) { _ in })
   }
 
   func testRingExecutorWriteReadCostDoesNotGrowAtScale() {

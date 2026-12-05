@@ -11,8 +11,10 @@ public func collectPanic(
   _ put: (UInt64, UInt8) -> Void,
   _ persist: () -> Void
 ) -> Bool {
-  let size = panicSize(capacity, get)
-  if size == 0 || !beginArchive(size) { return false }
+  guard let validation = validatePanicRecordEvidence(capacity, get),
+    beginArchive(validation.length)
+  else { return false }
+  let size = validation.length
   var index: UInt64 = 0
   while index < size {
     if !archiveByte(index, get(index)) { return false }

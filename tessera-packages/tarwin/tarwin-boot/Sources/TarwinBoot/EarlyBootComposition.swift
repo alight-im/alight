@@ -40,6 +40,25 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   case runtimeServicesAlreadyAdmitted
   /// The unchanged failure evidence of total UEFI table validation.
   case runtimeServicesAdmission(UEFIRuntimeServicesFailure)
+  /// Processor publication requires the architecture firmware inventory as
+  /// composition evidence. Discovery is one-shot and bound to the handoff's
+  /// immutable root, never to a caller-supplied table address.
+  case processorInventoryNotAdmitted
+  /// x64 has no device-tree processor inventory format in Tarwin. Without
+  /// the ACPI root there is no firmware processor inventory to publish.
+  case processorInventoryAbsentInHandoff
+  /// The complete processor inventory artifact already exists. Re-discovery
+  /// cannot replace it because publication is bound to the first validated
+  /// inventory, not whichever bytes a later caller pins.
+  case processorInventoryAlreadyAdmitted
+  /// The unchanged failure evidence of ACPI root-chain and MADT validation.
+  case processorInventoryAdmission(ACPIProcessorDiscoveryFailure)
+  /// The startup controller's population is not the admitted firmware
+  /// inventory's population.
+  case processorInventoryPopulationMismatch(admittedProcessors: Int, startupProcessors: Int)
+  /// One startup-controller entry does not carry the admitted inventory's
+  /// exact hardware and ACPI identities at the same immutable index.
+  case processorInventoryIdentityMismatch(inventoryIndex: Int)
 }
 
 /// The kernel's early-boot composition: the one machine-reaching sequence
@@ -49,8 +68,9 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
 /// real artifacts of the boot through it: the admitted boot information
 /// block, the checksum-valid UEFI runtime services of a UEFI boot, the
 /// physical memory inventory's usable-memory total computed from the same
-/// pinned map bytes admission validated, the all-or-nothing CPU publication
-/// of the firmware inventory, the completed machine-wide capability
+/// pinned map bytes admission validated, the ACPI processor inventory
+/// admitted through the immutable RSDP root on x64, the all-or-nothing CPU
+/// publication of that inventory, the completed machine-wide capability
 /// reduction and finally the heap layout whose sizing derives from the
 /// admitted inventory rather than from any caller assertion.
 ///
@@ -71,6 +91,12 @@ public struct EarlyBootComposition {
   public private(set) var runtimeServices: UEFIRuntimeServiceTable?
   /// Total bytes of usable (kind 0) memory in the admitted inventory.
   public private(set) var usableMemoryBytes: UInt64?
+  /// The number of processors ACPI discovery wrote in immutable firmware
+  /// order. The buffer below is the caller-pinned artifact those entries
+  /// occupy; publication compares the startup controller against exactly
+  /// these identities before any publication write.
+  public private(set) var admittedACPIProcessorCount: Int?
+  private var acpiProcessorInventory: UnsafeBufferPointer<FirmwareProcessor>?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The established heap layout, present once the heap is established.
@@ -122,6 +148,32 @@ public struct EarlyBootComposition {
     case .success(let table):
       runtimeServices = table
       return .success(table)
+    }
+  }
+
+  /// Admit the machine's ACPI processor inventory through the immutable
+  /// handoff RSDP root. `source` is stable caller-pinned memory indexed by
+  /// physical address; `storage` is caller-pinned inventory scratch whose
+  /// first returned entries become the composition's immutable publication
+  /// evidence. Discovery changes no machine state and is therefore not an
+  /// IM-044 phase, but x64 publication cannot occur without this artifact.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitACPIProcessorInventory<S: ByteSource>(
+    _ source: S, family: ProcessorFamily,
+    into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+  ) -> Result<Int, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard info.rsdp != 0 else { return .failure(.processorInventoryAbsentInHandoff) }
+    guard acpiProcessorInventory == nil else {
+      return .failure(.processorInventoryAlreadyAdmitted)
+    }
+    switch TarwinBoot.admitACPIProcessors(source, rsdp: info.rsdp, family: family, into: storage) {
+    case .failure(let failure):
+      return .failure(.processorInventoryAdmission(failure))
+    case .success(let count):
+      acpiProcessorInventory = UnsafeBufferPointer(rebasing: storage[..<count])
+      admittedACPIProcessorCount = count
+      return .success(count)
     }
   }
 
@@ -178,8 +230,10 @@ public struct EarlyBootComposition {
   }
 
   /// Publish the machine's processor population through the startup
-  /// controller's all-or-nothing publication. The composition does not count
-  /// entries itself: the count it records is the controller's own publication
+  /// controller's all-or-nothing publication. On x64 the controller is first
+  /// compared against the composition's admitted ACPI inventory: publication
+  /// writes nothing for an absent, unadmitted or substituted inventory. The
+  /// count the composition records remains the controller's own publication
   /// evidence, so a partially entered machine cannot reach machine-security
   /// activation through this composition at all.
   @unsafe public mutating func publishProcessorPopulation(
@@ -192,6 +246,27 @@ public struct EarlyBootComposition {
     }
     guard publishedProcessorCount == nil else {
       return .failure(.ordering(.processorPopulationAlreadyPublished))
+    }
+    if controller.family == .x64 {
+      guard let info = bootInfo, info.rsdp != 0 else {
+        return .failure(.processorInventoryAbsentInHandoff)
+      }
+      guard let inventory = acpiProcessorInventory else {
+        return .failure(.processorInventoryNotAdmitted)
+      }
+      guard inventory.count == controller.processorCount else {
+        return .failure(
+          .processorInventoryPopulationMismatch(
+            admittedProcessors: inventory.count, startupProcessors: controller.processorCount))
+      }
+      for index in inventory.indices {
+        let processor = inventory[index]
+        guard controller.inventoryEntryMatches(
+          index, hardwareID: processor.hardwareID, acpiUID: processor.acpiUID)
+        else {
+          return .failure(.processorInventoryIdentityMismatch(inventoryIndex: index))
+        }
+      }
     }
     switch controller.publishKernelEnteredCPUs(into: publication) {
     case .failure(let failure):

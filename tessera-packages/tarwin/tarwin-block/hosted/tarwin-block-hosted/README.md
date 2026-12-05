@@ -8,15 +8,24 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   `create` never reuses a file (O_EXCL), `open` refuses symlinks and sizes
   that are not whole blocks, and an exclusive `flock` keeps a second tarwind
   out. `flush` is `F_FULLFSYNC`; `discard`/`zero` punch holes so the image
-  stays sparse.
+  stays sparse. An image created with an atomic unit also carries a
+  write-ahead journal in a `<image>.journal` sidecar: one unit-sized
+  aligned write is crash-atomic (journaled, committed, copied, then
+  cleared, with the unit recovered from the tear-proof file size and an
+  interrupted commit replayed exactly once at the next open). The raw
+  image stays byte-for-byte the guest-visible medium; the journal is
+  host-internal crash-consistency state.
 - `HostedBlockDriver`: serves `TarwinBlockWire` requests (read, write, FUA,
-  flush, discard, zero) against the image. tarwind passes the request, its
+  flush, discard, zero, atomic) against the image. tarwind passes the request, its
   private vector snapshot and a `map` that returns pinned host memory for
   each granted range, including the vector list; the driver validates shape,
   directions and pairwise-disjoint vectors before DMA-copying. Vector
   boundaries may split image blocks: block-aligned requests use direct I/O,
   while split requests preserve the vector list's byte order through one-block
-  staging. `serveRecord` is the wire boundary: it decodes one A.4 record,
+  staging. Atomic writes gather their vectors in logical order into one
+  contiguous unit and complete through the device's journal, durable before
+  the completion is published. `serveRecord` is the wire boundary: it decodes
+  one A.4 record,
   snapshots and validates the vector elements (reserved words included) once,
   and only then touches data. A malformed record has no trusted identity and
   returns no completion. A refused range fails the request. Flushing

@@ -458,6 +458,14 @@ Cancelled. Completions carry what the calls return: byte and handle counts
 in the two result words, and for BufferTooSmall the bytes the message needs
 in the detail word and its handles in the second result word.
 
+A read's byte and handle counts are output capacities, not input dimensions:
+the drain narrows them to one maximum legal message (65,536 bytes and 64
+handles) before pinning, exactly as the system-call form does. Bytes past
+those limits are never accessed, so a wide capacity cannot make the pin's
+cost or refusal depend on transport width the kernel can never write. A
+write's counts are input dimensions instead; an oversized write remains
+malformed rather than being truncated.
+
 A copy-on-write payload follows the same operation boundary as a synchronous
 large message. The drain prepares its capture before pinning and entering the
 channel pair, the channel commit consumes that capture exactly once, and the

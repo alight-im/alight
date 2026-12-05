@@ -69,70 +69,6 @@ func panicEvidenceStatus(_ value: UInt8) -> PanicCaptureStatus? {
   return .captured(source)
 }
 
-func panicTraceTailItemCPU(
-  length: UInt64, fromNewest index: UInt64, byte: (UInt64) -> UInt8
-) -> UInt32 {
-  let start = length - (index + 1) * PanicTraceTailLayout.itemBytes
-  var cpu: UInt32 = 0
-  var at: UInt64 = 0
-  while at < PanicTraceTailLayout.cpuBytes {
-    cpu |= UInt32(byte(start + at)) << UInt32(at * 8)
-    at += 1
-  }
-  return cpu
-}
-
-func panicTraceTailItemHasZeroRecord(
-  length: UInt64, fromNewest index: UInt64, byte: (UInt64) -> UInt8
-) -> Bool {
-  let start = length - (index + 1) * PanicTraceTailLayout.itemBytes
-  var at = PanicTraceTailLayout.cpuBytes
-  while at < PanicTraceTailLayout.itemBytes {
-    if byte(start + at) != 0 { return false }
-    at += 1
-  }
-  return true
-}
-
-/// Validate every complete tail record before any evidence is delivered.
-/// Leading partial bytes are not evidence: both tail formats are defined to
-/// lose bytes at their front when a small reserved region cuts them. Every
-/// complete log record must parse. Every complete trace item must occupy the
-/// CPU position the row format assigns from the tail's end; an all-zero
-/// record payload is the documented absent-history placeholder, while any
-/// other unparsable payload is invalid evidence.
-func validPanicEvidenceTails(
-  cpuCount: UInt64, tails: PanicRecordTails, byte: (UInt64) -> UInt8
-) -> Bool {
-  var logIndex = panicLogTailEntries(length: tails.logBytes)
-  while logIndex > 0 {
-    logIndex -= 1
-    guard panicLogTailEntry(
-      length: tails.logBytes, fromNewest: logIndex,
-      byte: { byte(tails.logOffset + $0) }) != nil
-    else { return false }
-  }
-
-  var traceIndex = panicTraceTailItems(length: tails.traceBytes)
-  while traceIndex > 0 {
-    traceIndex -= 1
-    let tailByte = { byte(tails.traceOffset + $0) }
-    let expectedCPU = cpuCount - 1 - (traceIndex % cpuCount)
-    guard UInt64(panicTraceTailItemCPU(
-      length: tails.traceBytes, fromNewest: traceIndex, byte: tailByte)) == expectedCPU
-    else { return false }
-    if panicTraceTailItemHasZeroRecord(
-      length: tails.traceBytes, fromNewest: traceIndex, byte: tailByte)
-    {
-      continue
-    }
-    guard panicTraceTailItem(
-      length: tails.traceBytes, fromNewest: traceIndex, byte: tailByte) != nil
-    else { return false }
-  }
-  return true
-}
-
 /// Validate one committed panic record through the canonical interpretation,
 /// optionally delivering its typed evidence after the whole record has
 /// validated. No closure is invoked for invalid evidence.
@@ -144,12 +80,11 @@ func panicEvidence(
   logEntry: (KernelLogEntry) -> Void,
   traceItem: (PanicTraceTailItem) -> Void
 ) -> PanicRecordEvidence? {
-  guard let validation = validatePanicRecord(capacity, byte) else { return nil }
+  guard let validation = validatePanicRecordEvidence(capacity, byte) else { return nil }
   let length = validation.length
   let cause = validation.cause
   let tails = validation.tails
   let cpuCount = validation.cpuCount
-  guard validPanicEvidenceTails(cpuCount: cpuCount, tails: tails, byte: byte) else { return nil }
 
   var at = PanicLayout.header + PanicLayout.causeRecordBytes
   var cpuIndex: UInt64 = 0

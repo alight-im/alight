@@ -20,7 +20,8 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   shared events as timelines that
   advance only on exact completion or failure (section 22.9), serial
   presentation queues with work-interval deadlines and separate GPU
-  completion and compositor release (sections 22.8 and 22.9), performance
+  completion and compositor release (sections 22.8 and 22.9), verified
+  device-program admission (sections 22.5, 22.7 and 22.11), performance
   counters as device resources and ordered logging control (section 22.10).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
@@ -73,6 +74,28 @@ commands through a memory executor keyed by GPU address and checks the
 bytes, the refusals and the drain, plus flat encode/commit/finish cost over
 thousands of retired batches. Run `nice -n 10 swift test -j 2 --filter
 KMetalCommandBuffer`.
+
+## Verified programs
+
+`KMetalProgramTable` is the driver-side admission boundary for device
+programs on GPUs, NPUs and other accelerators (Tarwin.md sections 22.5,
+22.6, 22.7 and 22.11). Source text, intermediate code and unverified
+machine code are refused by form. A program exists only when the verified
+module record carries a nonzero verifier identity and digest, matches the
+adapter's exact family, revision and one supported engine, the live context
+holds exactly the render or exactly the compute class, and the evidence's
+byte count resolves as an executable, device-readable extent of a buffer of
+that same context. Admission holds that buffer's memory until the program is
+released, so closing the buffer cannot reuse memory the program still names.
+Every use resolves the generation ticket again against the live context and
+epoch. Closing a program ends the client reference at once while its slot and
+evidence drain behind submitted execution uses and the family/platform's
+device-translation evidence, so a stale or reused generation cannot admit new
+work and physical memory cannot be reused while the device may still fetch
+the binary. The table records admission only; verification, compilation and
+pipeline or dispatch construction remain the loader and family backend's
+work. Tests: `KMetalProgramTests`; scale evidence:
+`KMetalProgramScaleBenchmarkTests`.
 
 ## Performance counters
 

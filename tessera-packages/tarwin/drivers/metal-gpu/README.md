@@ -54,9 +54,12 @@ outstanding. Retiring does not wait for presentation of the private output copy.
 An empty imported placement list is a valid opaque black frame, matching an
 empty guest composition. A live private output backing handed to the display
 transport is refused as an import source rather than allowing scanout backing
-to alias a later copy target. Imports share the output's generation and
-presentation rules, but do not expose guest hit targets or mix with guest
-placements in a single composition.
+to alias a later copy target. That registration follows exact logical backing
+lifetime: output-pool membership plus an undrained copy, presentation or latch.
+Generation retirement and composition drain unregister the one backing directly,
+so mode invalidation does not scan backing history. Imports share the output's
+generation and presentation rules, but do not expose guest hit targets or mix
+with guest placements in a single composition.
 
 Open the host service slots via `HostedGraphicsDeviceProvider.Kind` in the
 hosted kernel's `HostDeviceRegistry` (`gpu` and `display`). The binding can

@@ -114,6 +114,79 @@ public func panicLogTailEntry(
   return parseKernelLogRecord { byte(start + $0) }
 }
 
+private func panicTraceTailZeroRecord(
+  length: UInt64, fromNewest index: UInt64, byte: (UInt64) -> UInt8
+) -> Bool {
+  let start = length - (index + 1) * PanicTraceTailLayout.itemBytes
+  var at = PanicTraceTailLayout.cpuBytes
+  while at < PanicTraceTailLayout.itemBytes {
+    if byte(start + at) != 0 { return false }
+    at += 1
+  }
+  return true
+}
+
+/// Validate the canonical contents of one panic record's log and trace tails.
+/// Leading partial bytes are not evidence: both tail formats are defined to
+/// lose bytes at their front when a small reserved region cuts them. Every
+/// complete log record must parse. Every complete trace item must occupy the
+/// CPU position the row format assigns from the tail's end; an all-zero
+/// record payload is the documented absent-history placeholder, while any
+/// other unparsable payload is invalid evidence.
+func validatePanicTailEvidence(
+  cpuCount: UInt64, tails: PanicRecordTails, byte: (UInt64) -> UInt8
+) -> Bool {
+  guard cpuCount != 0 else { return false }
+  var logIndex = panicLogTailEntries(length: tails.logBytes)
+  while logIndex > 0 {
+    logIndex -= 1
+    guard panicLogTailEntry(
+      length: tails.logBytes, fromNewest: logIndex,
+      byte: { byte(tails.logOffset + $0) }) != nil
+    else { return false }
+  }
+
+  var traceIndex = panicTraceTailItems(length: tails.traceBytes)
+  while traceIndex > 0 {
+    traceIndex -= 1
+    let expectedCPU = cpuCount - 1 - (traceIndex % cpuCount)
+    var cpu: UInt64 = 0
+    let start = tails.traceBytes - (traceIndex + 1) * PanicTraceTailLayout.itemBytes
+    var at: UInt64 = 0
+    while at < PanicTraceTailLayout.cpuBytes {
+      cpu |= UInt64(byte(tails.traceOffset + start + at)) << (at * 8)
+      at += 1
+    }
+    guard cpu == expectedCPU else { return false }
+    if panicTraceTailZeroRecord(
+      length: tails.traceBytes, fromNewest: traceIndex,
+      byte: { byte(tails.traceOffset + $0) })
+    {
+      continue
+    }
+    guard panicTraceTailItem(
+      length: tails.traceBytes, fromNewest: traceIndex,
+      byte: { byte(tails.traceOffset + $0) }) != nil
+    else { return false }
+  }
+  return true
+}
+
+/// Validate a committed panic record as exact evidence: the fixed capture
+/// structure and every complete log and trace tail record. The result carries
+/// the same fixed facts as `validatePanicRecord`; unlike `panicSize`, nil
+/// means the bytes must not be archived as a boot-failure record even when
+/// their checksum is correct.
+public func validatePanicRecordEvidence(
+  _ capacity: UInt64, _ byte: (UInt64) -> UInt8
+) -> PanicRecordValidation? {
+  guard let validation = validatePanicRecord(capacity, byte),
+    validatePanicTailEvidence(
+      cpuCount: validation.cpuCount, tails: validation.tails, byte: byte)
+  else { return nil }
+  return validation
+}
+
 /// Where a committed panic record keeps its log and trace tails: the offset
 /// of each tail's first byte in the record and its length.
 public struct PanicRecordTails: Equatable, Sendable {

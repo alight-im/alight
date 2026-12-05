@@ -10,6 +10,7 @@ let package = Package(
     .executable(name: "tarwin-image-link", targets: ["tarwin-image-link"]),
     .executable(name: "tarwin-image-sign", targets: ["tarwin-image-sign"]),
     .executable(name: "tarwin-image-stage", targets: ["tarwin-image-stage"]),
+    .executable(name: "tarwin-image-verify", targets: ["tarwin-image-verify"]),
   ],
   dependencies: [
     .package(path: "../kcore"),
@@ -34,6 +35,9 @@ let package = Package(
     .executableTarget(name: "tarwin-image-link", dependencies: ["TarwinImageLink"]),
     // Hosted: adds the signature note to a linked image; holds no key.
     .executableTarget(name: "tarwin-image-sign", dependencies: ["TarwinImageLink"]),
+    // Hosted: verifies a linked or signed image against the loader's own
+    // consumer inspections and reports exactly what verification established.
+    .executableTarget(name: "tarwin-image-verify", dependencies: ["TarwinImageLink"]),
     // Hosted staging artifact proofs shared by the tool and its tests.
     .target(
       name: "TarwinImageStage",
