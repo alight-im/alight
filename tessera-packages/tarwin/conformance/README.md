@@ -130,9 +130,10 @@ That is direct user-mode kernel evidence distinct from
 
 `integration.hosted-kernel-conformance` is the end-to-end evidence path for
 the sibling `tarwin-arch-hosted/conformance` driver. It builds the real
-`tarwin-hosted-conformance` executable through the compile queue, boots nine
-fresh hosted kernel compositions across objects/IPC, syscall dispatch,
-scheduling, memory, loader integrity, security admission, boot fallback and
+`tarwin-hosted-conformance` executable through the compile queue, boots
+twenty-seven fresh hosted kernel compositions across objects/IPC, syscall
+dispatch and user-copy isolation, scheduling, the time cases, memory, loader
+integrity, security admission, the whole boot-and-update behavior set and
 exact limits, then validates the strict `tarwin-hosted-conformance` index and
 one `tarwin-hosted-case` capture per key. The host-suite runner publishes that
 index and every capture from the entry work directory. The supplemental

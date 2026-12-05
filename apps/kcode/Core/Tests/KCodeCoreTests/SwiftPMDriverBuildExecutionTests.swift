@@ -34,7 +34,7 @@ struct SwiftPMDriverBuildExecutionTests {
     #expect(invocations.count == 2)
     #expect(invocations.first?.hasPrefix("package dump-package ") == true)
     #expect(invocations.last?.hasPrefix("build --package-path ") == true)
-    #expect(invocations.last?.contains("-module-alias SwiftUI=KwiftUI") == true)
+    #expect(invocations.last?.contains("-Xswiftc -module-alias -Xswiftc SwiftUI=KwiftUI") == true)
     #expect(invocations.last?.contains("-Xswiftc -enable-library-evolution") == true)
   }
 

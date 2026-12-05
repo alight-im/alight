@@ -47,22 +47,43 @@ if [ ! -f "$package/Package.swift" ]; then
   exit 2
 fi
 
-# Object enforcement, IPC rings, syscall dispatch origin validation,
-# scheduling, memory protection, loader integrity, security admission, boot
-# fallback and exact limits are the cross-suite smoke population. The driver
-# itself can run the complete hosted registry; this gate keeps the recurring
-# integration evidence bounded while still booting one fresh kernel
-# composition per case.
+# Object enforcement, the IPC channel/port/ring/call population, syscall
+# dispatch origin and user-copy validation, scheduling fairness, inheritance
+# and precedence, the clock page and timer deadlines, memory protection,
+# tagging and file mappings, loader image and page integrity, security
+# admission, the whole boot-and-update behavior set and exact limits are the
+# cross-suite population. The driver itself can run the complete hosted
+# registry; this gate keeps the recurring integration evidence bounded while
+# still booting one fresh kernel composition per case and covering every
+# suite user-mode Tarwin on macOS answers for.
 cases='objects.handle-lifetime
+objects.types-rights-signals
 ipc.ring
+ipc.channel
+ipc.port
+ipc.call
+ipc.cancel
+ipc.peer-death
 hosted.syscall.dispatch-origin-arguments
+hosted.syscall.user-copy-fault-isolation
 sched.precedence-starvation
+sched.fairness
+sched.inheritance-donation
+time.clock-page
+time.timer-deadlines
 memory.cow
+memory.file
+memory.tags
 loader.image-integrity
+loader.page-integrity
 security.cpu-admission
 boot.ab-fallback
+boot.rollback
+boot.recovery
+boot.soft-reboot
+boot.live-update
 limits.cpus'
-case_count=9
+case_count=27
 
 # SwiftPM's normal package build directory is deliberate here, exactly as for
 # the host-suite Swift entries: this large dependency graph must not be
