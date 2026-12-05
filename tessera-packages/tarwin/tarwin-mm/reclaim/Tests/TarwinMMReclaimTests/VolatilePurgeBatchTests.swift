@@ -113,6 +113,37 @@ private func writeVolatilePage(
   }
 }
 
+@Test func volatilePurgeStepResultCertifiesOnlyTheDiscardedObjectBoundary() {
+  withVolatileBatchFixture(objectCount: 1, pageCapacity: 4, pageSlotCount: 3) {
+    space, pool, poolSegment, directory, ledger in
+    guard let object = space.create(kind: .anonymous, pages: 3)
+    else {
+      Issue.record("create")
+      return
+    }
+    for page in 0..<3 {
+      var value = UInt8(page + 1)
+      let written = withUnsafeBytes(of: &value) {
+        space.write(object, offset: page * 4096, from: $0)
+      }
+      #expect(written)
+    }
+    #expect(space.markPurgeable(object, volatile: true) == true)
+
+    let report = executeVolatilePurgeBatch(
+      space: space, pages: 1, pool: &pool, poolSegment: poolSegment,
+      directory: &directory, ledger: &ledger, unpinFilePage: nil
+    ) { _, _ in true }
+    let production = volatilePurgeStepResult(report, ask: 1)
+
+    // The one-page assignment selected a three-page volatile object. Its
+    // whole backing is gone, but only the two pages past that assignment are
+    // certified atomic overshoot; they are not mechanism overreporting.
+    #expect(report.pagesDiscarded == 3)
+    #expect(production == RungStepResult(produced: 3, atomicOvershoot: 2))
+  }
+}
+
 @Test func volatilePurgeBatchRetiresCompressedBackingAndPublishesExactAccounting() {
   withVolatileBatchFixture { space, pool, poolSegment, directory, ledger in
     guard let object = space.create(kind: .anonymous, pages: 1)

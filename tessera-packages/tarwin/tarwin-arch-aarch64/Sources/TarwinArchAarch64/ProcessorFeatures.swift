@@ -3,9 +3,9 @@
 // single CPU's result says nothing about other cores, PSCI, firmware trust,
 // GIC topology or applied security controls.
 public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
-  public let rawValue: UInt16
+  public let rawValue: UInt32
   @_semantics("tarwin.context.any")
-  public init(rawValue: UInt16) { self.rawValue = rawValue }
+  public init(rawValue: UInt32) { self.rawValue = rawValue }
 
   public static let mte2 = Self(rawValue: 1 << 0)
   public static let mte3 = Self(rawValue: 1 << 1)
@@ -23,6 +23,11 @@ public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
   public static let stage1PermissionIndirection = Self(rawValue: 1 << 13)
   public static let tlbiRange = Self(rawValue: 1 << 14)
   public static let stage1PermissionOverlay = Self(rawValue: 1 << 15)
+  /// FEAT_HAFDBS hardware update of the descriptor access flag.
+  public static let hardwareAccessFlag = Self(rawValue: 1 << 16)
+  /// FEAT_HAFDBS hardware update of dirty bit state. Every implementation
+  /// with this capability also has the access-flag update.
+  public static let hardwareDirtyState = Self(rawValue: 1 << 17)
 
   /// FEAT_LPA2 usable by both Tarwin's stage-one tables and the hypervisor's
   /// stage-two tables. Section 5.1 makes the feature useful only as a pair.
@@ -145,6 +150,13 @@ public struct ArmProcessorFeatures {
     if optionalField(15, 0) == 1 { optional.insert(.translationControl2) }
     if optionalField(15, 8) == 1 { optional.insert(.stage1PermissionIndirection) }
     if optionalField(15, 16) == 1 { optional.insert(.stage1PermissionOverlay) }
+    // ID_AA64MMFR1.HAFDBS is monotonic: zero is software management,
+    // nonzero is hardware access-flag update, and two or later adds dirty
+    // bit state. Later architectural extensions therefore do not erase the
+    // baseline evidence.
+    let hardwareUpdate = field(7, 0)
+    if hardwareUpdate != 0 { optional.insert(.hardwareAccessFlag) }
+    if hardwareUpdate >= 2 { optional.insert(.hardwareDirtyState) }
     // ID_AA64ISAR0.TLB encoding 2 is FEAT_TLBIRANGE. Encoding 1 is only
     // FEAT_TLBIOS and does not make the range instructions architected.
     if field(3, 56) == 2 { optional.insert(.tlbiRange) }

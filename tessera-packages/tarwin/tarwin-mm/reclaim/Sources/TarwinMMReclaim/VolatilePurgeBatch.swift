@@ -106,6 +106,18 @@ public func executeVolatilePurgeBatch(
   return report
 }
 
+/// Convert one volatile-purge batch into measured rung production. The batch
+/// never starts another object once its page count has crossed the assignment,
+/// so every page above `ask` belongs to the indivisible object that crossed it.
+/// Certifying exactly that excess lets the measured plan stop instead of
+/// treating the object's real production as mechanism overreporting.
+public func volatilePurgeStepResult(
+  _ report: VolatilePurgeBatchReport, ask: UInt64
+) -> RungStepResult {
+  let overshoot = report.pagesDiscarded > ask ? report.pagesDiscarded - ask : 0
+  return RungStepResult(produced: report.pagesDiscarded, atomicOvershoot: overshoot)
+}
+
 /// True when another volatile-purge batch may immediately have useful work:
 /// this batch produced the whole assignment, did not stop at a refusal, and
 /// did not prove the indexed class empty. A blocked batch needs changed pin,

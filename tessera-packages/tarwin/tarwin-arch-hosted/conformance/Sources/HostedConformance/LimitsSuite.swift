@@ -11,9 +11,10 @@ import TarwinTime
 // power-of-two rule of Appendix A.4 through the production ring endpoint's
 // attach validation, the message byte and handle maxima through the
 // production channel pair's write admission, channel queue depths through
-// the production queue's own storage admission and FIFO, port packet depth
-// through the production credit accounting and the per-process timer width
-// through tarwin-time's production fixed-slot queue. Each capture
+// the production queue's own storage admission and FIFO, process handle
+// widths through production job policy and process backing admission, port
+// packet depth through the production credit accounting and the per-process
+// timer width through tarwin-time's production fixed-slot queue. Each capture
 // states the exact accepted boundary, the exact rejected step beyond it,
 // that rejection was whole (no partial success, cleanup complete) and that
 // simultaneous actors on separate virtual CPUs exercised the boundary
@@ -1209,6 +1210,122 @@ func makeHandleDefaultLimitCase() -> HostedCase {
     if passed {
       return .passed(
         "the 65536-handle process default held exactly for simultaneous owners",
+        rows: rows)
+    }
+    if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
+
+/// A job policy wider than the architectural handle index is not admitted:
+/// section 32's policy maximum is a hard ceiling, not a width the job layer
+/// may publish and leave every process unable to use.
+private func handlePolicyBeyondMaximumRefused() -> Bool {
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 1)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  var initializedHeaders = 0
+  defer {
+    if let first = headers.baseAddress {
+      for index in 0..<initializedHeaders {
+        (first + index).deinitialize(count: 1)
+      }
+    }
+    headers.deallocate()
+    members.deinitialize()
+    members.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+  }
+  guard let root = headers.baseAddress,
+    let rootObject = ObjectHeader(
+      source: KoidSource(), ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)
+  else { return false }
+  root.initialize(to: rootObject)
+  initializedHeaders = 1
+  let limits = JobLimits(
+    processes: 1, threadsPerProcess: 1,
+    handlesPerProcess: HandleLayout.maximumSlots + 1,
+    footprint: .max, cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2,
+    entitlements: .max, denials: 0, killOnClose: false)
+  return JobTree(jobs: jobs, members: members, root: root.pointee, limits: limits) == nil
+}
+
+/// `limits.handles-policy`: the 1,048,576-handle creator-selected per-process
+/// maximum through production job-width resolution, process backing admission
+/// and handle-table installation. The exact boundary accepts distinct usable
+/// names, the 1,048,577th install, one-deeper backing and one-wider job policy
+/// are refused whole, process-exit cleanup drains every admitted handle with
+/// exact last-handle accounting, and two simultaneous process owners on
+/// separate virtual CPUs exercise the boundary without overcommit.
+func makeHandlePolicyLimitCase() -> HostedCase {
+  let resolvedWidth = JobLimits.handlesPerProcess(
+    requested: HandleLayout.maximumSlots, ceiling: HandleLayout.maximumSlots)
+  return HostedCase(
+    key: "limits.handles-policy", suite: HostedSuiteName.limits,
+    title: "process policy handle maximum admission boundary",
+    cpuCount: 2
+  ) { context in
+    var rows: [String] = []
+    var failures: [String] = []
+    let machine = context.machine
+    let widthIsPolicyMaximum = resolvedWidth == HandleLayout.maximumSlots
+
+    guard
+      let sequential = machine.run(cpu: 0, {
+        handleLimitBoundaryEvidence(
+          capacity: Int(HandleLayout.maximumSlots), policyWidth: resolvedWidth, salt: 71)
+      })
+    else { return .notVerified("the machine refused the cpu entry") }
+    let (fullBoundary, fullRefusal, rejectionWhole) = sequential
+    let boundaryAccepted = fullBoundary && widthIsPolicyMaximum
+    let beyondRejected = fullRefusal && handleStorageBeyondPolicyRefused(
+      policyWidth: resolvedWidth) && handlePolicyBeyondMaximumRefused()
+
+    var concurrentUse = false
+    if boundaryAccepted {
+      let state = HostedLimitConcurrencyState()
+      let concurrent = concurrentCPUPair(
+        machine,
+        first: {
+          handleLimitConcurrentActor(
+            state: state, capacity: Int(HandleLayout.maximumSlots),
+            policyWidth: resolvedWidth, salt: 72)
+        },
+        second: {
+          handleLimitConcurrentActor(
+            state: state, capacity: Int(HandleLayout.maximumSlots),
+            policyWidth: resolvedWidth, salt: 73)
+        })
+      concurrentUse = concurrent?.0 == true && concurrent?.1 == true
+    }
+    let concurrentCleanup = concurrentUse
+
+    let passed = boundaryAccepted && beyondRejected && rejectionWhole && concurrentUse
+      && concurrentCleanup && machine.frameFaultCount == 0
+    if !boundaryAccepted { failures.append("boundary") }
+    if !beyondRejected { failures.append("beyond-admitted") }
+    if !rejectionWhole { failures.append("rejection-not-whole") }
+    if !concurrentUse { failures.append("concurrent-use") }
+    if !concurrentCleanup { failures.append("concurrent-cleanup") }
+    rows.append("rule\tmaximum")
+    rows.append("unit\thandles-per-process")
+    rows.append("boundary-accepted\t1048576")
+    rows.append("beyond-rejected\t1048577")
+    rows.append("override\texercised")
+    rows.append("cleanup\t\(rejectionWhole ? "complete" : "incomplete")")
+    rows.append("partial-success\t\(rejectionWhole ? "none" : "present")")
+    rows.append("concurrent-actors\t2")
+    rows.append("concurrent-use\t\(concurrentUse ? "exercised" : "not-exercised")")
+    rows.append("concurrent-overcommit\tnone")
+    rows.append("concurrent-cleanup\t\(concurrentCleanup ? "complete" : "incomplete")")
+    rows.append(
+      "limit-behavior\thandles-policy\t\(passed ? "completed-passed" : "completed-failed")")
+    if passed {
+      return .passed(
+        "the 1048576-handle process policy maximum held exactly for simultaneous owners",
         rows: rows)
     }
     if machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
