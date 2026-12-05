@@ -83,6 +83,17 @@ func panicEvidence(
   guard let validation = validatePanicRecordEvidence(capacity, byte) else { return nil }
   let length = validation.length
   let cause = validation.cause
+  // The tail validator proves only the terminal record's shape; the cause
+  // payload belongs to this package. Decode it and tie its panic code back
+  // to the fixed cause section before any byte is called evidence.
+  guard
+    let terminal = panicLogTailEntry(
+      length: validation.tails.logBytes, fromNewest: 0,
+      byte: { byte(validation.tails.logOffset + $0) }),
+    let terminalCause = PanicCauseEncoding.decode(
+      byteCount: Int(terminal.length), { terminal.bytes[$0] }),
+    panicRecordDiagnostic(terminalCause.cause.code) == cause
+  else { return nil }
   let tails = validation.tails
   let cpuCount = validation.cpuCount
 

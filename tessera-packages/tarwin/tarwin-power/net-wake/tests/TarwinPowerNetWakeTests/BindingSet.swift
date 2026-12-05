@@ -55,6 +55,8 @@ private final class BindingMachine {
   var kicks = 0
   var askedDevices: [UInt64] = []
   var woke: [WakeEvent] = []
+  var boardArmed: [UInt64] = []
+  var boardDisarmed: [UInt64] = []
 
   init?(
     endpointDevices: [UInt64], sources: Int = 16, bindingSlots slotCount: Int = 4,
@@ -150,23 +152,35 @@ private final class BindingMachine {
   }
 
   /// Admit a sleep's gate and arm every registered source for it through
-  /// the same table dispatch a kernel composition uses.
+  /// the binding set's registry dispatch, as a kernel composition does.
   func sleep() -> UInt64? {
     guard let token = gate.pointee.arm() else { return nil }
     var scratch = [UInt64](repeating: 0, count: max(registry.count, 1))
     let armed = scratch.withUnsafeMutableBufferPointer { scratch in
-      registry.armForSleep(
-        token: token, scratch: scratch,
-        arm: { [unowned self] source, token in armBinding(source, token) },
-        disarm: { [unowned self] source, token in _ = disarmBinding(source, token) })
+      set.armForSleep(
+        registry: &registry, token: token, scratch: scratch,
+        kick: { [unowned self] in kicks += 1 },
+        match: { [unowned self] device, sleep, count, byteAt in
+          askedDevices.append(device)
+          return registry.matchPacket(device: device, token: sleep, count: count, byteAt: byteAt)
+        },
+        woke: { [unowned self] in woke.append($0) },
+        armOther: { [unowned self] source, _ in
+          boardArmed.append(source.id)
+          return true
+        },
+        disarmOther: { [unowned self] source, _ in
+          boardDisarmed.append(source.id)
+        })
     }
     guard armed else { return nil }
     return token
   }
 
   func resume(_ token: UInt64) -> Bool {
-    registry.disarmForSleep(token: token) { [unowned self] source, token in
-      disarmBinding(source, token)
+    set.disarmForSleep(registry: &registry, token: token) { [unowned self] source, _ in
+      boardDisarmed.append(source.id)
+      return true
     }
   }
 
@@ -297,6 +311,26 @@ private final class BindingMachine {
   #expect(machine.endpoints[0].worker.packetFilterCount(.ingress) == 1)
   #expect(machine.resume(token))
   #expect(machine.removeTableDevice(device))
+}
+
+@Test func registryDispatchRoutesBindingsAndBoardSourcesToTheirOwners() throws {
+  let device: UInt64 = 0x700
+  let machine = try #require(BindingMachine(endpointDevices: [device]))
+  #expect(machine.wakeOnPort(5000, owner: 41, device: device) != 0)
+  let interrupt = machine.registry.register(
+    owner: 42, device: device, kind: .interrupt, pattern: nil)
+  let timer = machine.registry.register(owner: 43, device: 0, kind: .timer, pattern: nil)
+  #expect(interrupt != 0 && timer != 0)
+
+  let token = try #require(machine.sleep())
+  #expect(machine.boardArmed == [interrupt, timer])
+  #expect(machine.endpoints[0].worker.packetFilterCount(.ingress) == 1)
+  #expect(machine.endpoints[0].binding.pointee.armedPatternCount == 1)
+
+  #expect(machine.resume(token))
+  #expect(machine.boardDisarmed == [interrupt, timer])
+  #expect(machine.endpoints[0].worker.packetFilterCount(.ingress) == 0)
+  #expect(machine.endpoints[0].binding.pointee.armedPatternCount == 0)
 }
 
 @Test func rollbackUntapsEachDeviceOnlyAfterItsLastSharedPattern() throws {

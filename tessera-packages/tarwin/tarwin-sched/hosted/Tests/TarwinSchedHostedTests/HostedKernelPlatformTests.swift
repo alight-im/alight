@@ -14,6 +14,9 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
   let targetMeters: [SchedulerTargetMeter]
   let timerLanes: HostedKernelTimerLanes
   let clockStorage: UnsafeMutablePointer<SystemClocks>
+  let accountingLanes: UnsafeMutableBufferPointer<CPUTimeLane>
+  let processClock: UnsafeMutablePointer<ProcessCPUTime>
+  let threadClocks: UnsafeMutablePointer<ThreadCPUTime>
 
   private static func require<T>(_ value: T?, _ fact: String) -> T {
     guard let value else { preconditionFailure(fact) }
@@ -83,9 +86,27 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
     clockStorage.initialize(to: Self.require(
       SystemClocks(frequency: machine.counterFrequency, counter: machine.counter()),
       "the fixed machine's clock is valid"))
+
+    accountingLanes = UnsafeMutableBufferPointer<CPUTimeLane>.allocate(capacity: machine.cpuCount)
+    accountingLanes.initialize(repeating: CPUTimeLane())
+    processClock = UnsafeMutablePointer<ProcessCPUTime>.allocate(capacity: 1)
+    processClock.initialize(
+      to: ProcessCPUTime(id: 1, frequency: machine.counterFrequency, lanes: accountingLanes)!)
+    threadClocks = UnsafeMutablePointer<ThreadCPUTime>.allocate(capacity: records.count)
+    for index in 1..<records.count {
+      threadClocks.advanced(by: index).initialize(
+        to: ThreadCPUTime(id: UInt64(index), process: 1)!)
+    }
   }
 
   deinit {
+    for index in 1..<records.count {
+      threadClocks.advanced(by: index).deinitialize(count: 1)
+    }
+    threadClocks.deallocate()
+    processClock.deinitialize(count: 1)
+    processClock.deallocate()
+    accountingLanes.deallocate()
     records.baseAddress!.deinitialize(count: records.count)
     records.deallocate()
     targetStorage.baseAddress!.deinitialize(count: targetStorage.count)
@@ -115,6 +136,19 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
   static func thermalCeilingHz(cluster: UInt32) -> UInt64 { .max }
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 { 0 }
   static func workIntervalThreadExited(_ thread: UInt64) {}
+
+  static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
+    guard thread > 0, thread < UInt64(fixture.records.count) else { return nil }
+    return fixture.processClock.pointee.begin(
+      &fixture.threadClocks[Int(thread)], on: cpu, counter: counter)
+  }
+
+  static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool {
+    guard run.thread > 0, run.thread < UInt64(fixture.records.count) else { return false }
+    return fixture.processClock.pointee.end(
+      run, thread: &fixture.threadClocks[Int(run.thread)], counter: counter)
+  }
+
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan { .none }
   static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
@@ -258,6 +292,35 @@ final class HostedKernelPlatformTests: XCTestCase {
         machine: { cpu in HostedTestPlatform.machine(on: cpu) })
     }
     XCTAssertNotNil(composed)
+  }
+
+  /// The composed machine charges the scheduler's accounting subject to the
+  /// owner-owned ThreadCpu and ProcessCpu objects at the exact execution
+  /// boundary. The executing thread and charged subject differ under
+  /// synchronous-IPC donation; only the subject's clock advances.
+  func testHostedMachineBoundaryChargesExactCPUAccounts() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    var boundary = HostedTestPlatform.machine(on: 0)
+
+    try XCTUnwrap(machine.run(cpu: 0) {
+      boundary.beginCPUAccounting(executing: 7, charging: 3)
+      XCTAssertTrue(machine.advanceCounter(by: 42))
+      boundary.endCPUAccounting(executing: 7, charging: 3)
+    })
+
+    XCTAssertFalse(boundary.accountingFailed)
+    XCTAssertEqual(machine.cpuTicks(ofThread: 3), 42)
+    XCTAssertNil(machine.cpuTicks(ofThread: 7))
+    XCTAssertEqual(
+      fixture.processClock.pointee.threadNanoseconds(
+        fixture.threadClocks[3], sample: { _ in machine.counter() }), 42)
+    XCTAssertEqual(
+      fixture.processClock.pointee.threadNanoseconds(
+        fixture.threadClocks[7], sample: { _ in machine.counter() }), 0)
+    XCTAssertEqual(
+      fixture.processClock.pointee.processNanoseconds(sample: { _ in machine.counter() }), 42)
+    XCTAssertEqual(fixture.machine.frameFaultCount, 0)
   }
 
   /// Platform hooks act on the virtual CPU's real comparator, interrupt

@@ -1,4 +1,172 @@
 # Tarwin specification audit
+Round 143, first increment, at 17290: fold the Tarwin-affecting landed
+changes of 17236 to 17290. They are 17240 (compressed-pool candidate
+availability is exact cardinality rather than another history scan: the
+segment carries fixed per-age counts for the all-block and LZ4 classes,
+recompression preserves age while leaving the LZ4 class, restoration warms
+only the block used, sharing is one compressed-storage candidate until its
+final reference drops, and discard leaves the age index exactly once;
+section 13), 17241 (train-release metadata emission is bound to both
+slots: every edition must carry complete manifest, signature and image
+object pairs for slot A and slot B, each slot's manifest is cross-checked
+against that slot's archived boot-set pair, kernel digest and image object,
+both slots must describe one train and image identity, and a missing or
+divergent slot-B object refuses emission rather than being overlooked;
+sections 29 and 36), 17242 (aarch64 processor publication gained the
+PSCI CPU_ON transaction and its composition gate, recorded centrally as
+BO-124: canonical MPIDR and entry-point validation are total before any
+monitor call, already-written transition fields are release-fenced, exactly
+one SMC64 CPU_ON is issued, every DEN0022 return is named terminal evidence
+and never retried, device-tree admission distinguishes absent, duplicated,
+malformed, non-SMC and disabled evidence, fixed-ACPI admission revalidates
+the table chain and exact ARM boot flags, the device tree is authoritative
+when both firmware shapes exist, and publication or startup without the
+admitted artifact fails before a machine-visible transition; section 6),
+17243 (DeviceKit gained the section 10.3 low-speed bus admission decision
+core: exclusive epoch-checked GPIO lines with capability-checked direction
+and interrupt arming and indexed hot-unplug revocation, plus fail-closed
+I2C, I3C, SPI, UART and SDIO configuration and transfer validation, while
+controller drivers retain the wire, clocking, asynchronous engine and
+completion transport; sections 19 and 20), 17244 (`platform-tests.sh`
+now wires the aarch64 hard-lockup, SME/SVE first-use, processor-admission,
+user-fault and rv64 syscall-entry probes into the host platform matrix;
+section 34), 17245 (virtio-net transmit ownership became definite:
+a backend `.wait` is pre-transfer backpressure, the device retains the
+validated chain and packet snapshot, retries it before younger work on the
+same queue, publishes nothing and treats reset as cancellation, while
+malformed or failing ring handling breaks that queue deterministically;
+section 24), 17246 (the hosted scheduler machine boundary now
+carries section 12.10 lazy-vector masks into the hosted frame machine:
+first use admits the trapping unit only after the mask's units, kernel
+floating-point brackets preserve user contents, a switch saves exactly the
+admitted state and switching back restores it without a second trap;
+section 12), 17248 (network-pattern wake dispatch gained PW-142's fixed
+caller-pinned multi-device table: worker, watch and binding slots plus
+power-of-two intrusive hash chains route only the device's collision chain,
+arm/disarm forward to the device's counted binding, removal is refused
+while armed and lookup cost is independent of unrelated interfaces and
+empty capacity; section 26), 17249 (nested virtualization reserves the
+outer `enterGuest` quantum before inner execution, so inner instructions
+cannot overrun the caller's budget; reflected completion still advances the
+outer instruction count once while inner machine work consumes only budget;
+section 23), 17250 (the virtio-blk multi-queue QEMU fixture now initializes
+its DMA vector tables, tracks simultaneous lane operations in client
+reference accounting and reports scheduler, ring, port and packet failure
+as separate evidence; sections 20 and 34), 17251 (x64 first-entry machine
+state now seeds reset MXCSR: zero XSTATE_BV initializes the x87, XMM, AVX
+and AVX-512 components, but standard-form XRSTOR still consumes MXCSR from
+the legacy image, so machine contexts, trap frames and eager-vector images
+carry 0x1f80 rather than entering a thread with MXCSR zero; section 11),
+17252 (usb-bluetooth carries SCO/eSCO voice over HCI synchronous packets
+and the second interface's isochronous endpoints: settings are selected by
+bandwidth, frames carry whole packets only, empty frames preserve cadence,
+uncontrolled overflow and suspend gaps are loss rather than later replay,
+and the tests exercise voice traffic across a suspend/resume boundary;
+section 19),
+17253 (aarch64 wired GIC SPI routing is implemented for ordinary and
+extended SPIs, with exact implemented-range, trigger, priority, group,
+target, pending, active and enable register geometry, installation ordering
+and a QEMU probe taking software-injected edge wires and the PL031 level
+wire through the production distributor operations and exception entry;
+sections 6, 19 and 34), 17257 (compression backing transfer is completed
+as an ownership epoch composition: tarwin-mm records the pre-revocation
+backing snapshot, requires translations revoked before copying, completes
+the epoch only when the object genuinely moved to compressed storage,
+cancels it when compression fails and treats completion/cancellation
+refusal as a coordination-invariant stop; the virtual-memory director
+drains reverse-index consumers in fixed bounded quanta without rescanning
+history, so a 33-consumer fan-out requires a later quantum rather than an
+unbounded critical section; section 13), 17262 (the root platform harness
+also wires the aarch64 wired-interrupt probe and the hosted network-wake
+binding integration package; section 34), 17263 (deep awake clock
+transitions gained a fixed-storage machine rendezvous, recorded centrally
+as TS-182 after renumbering: explicit target CPU lists, odd tickets in
+atomic mailboxes, local refresh before remote acceptance and completion
+only after every captured target acknowledges the same ticket; UTC step,
+slew and leap machine forms require the initiator in the target set and
+have interrupt-safe forms, with cost proportional to captured targets
+rather than unrelated CPUs; section 17), 17264 (rv64 IMSIC geometry
+validation widens firmware-supplied width and shift arithmetic before
+addition, so extreme untrusted facts fail validation instead of overflowing
+the validator while boundary-legal group layouts still encode; sections 5
+and 19), 17267 (coverage-guided syscall dispatch fuzz now seeds both
+successful terminal exits and validates the exact stop-caller contract:
+successful Process.exit and Thread.exit stop rather than return, refused
+terminal calls return, and no non-terminal call may stop; sections 10 and
+34), 17268 (`TcpConnection` entered the network kernel-profile compiled
+list, recorded centrally as NET-113: the current toolchain's diagnostics
+identified real capture-box heap traffic in nested functions used by
+`RssKey.hash` and `TcpConnection.nextDeadline`; both are capture-free, the
+whole converted set compiles allocation-free for all three targets and the
+shaped-list machinery is retired, while the pump/worker object graph,
+listener, MPTCP pipe, Ethernet link and endpoint mailboxes remain
+unconverted; sections 8 and 21), 17270 (the tarboot QEMU platform
+stand-in's machine device tree is checked byte-exactly against the tree
+QEMU itself writes for the same virt machine, with only the generated
+chosen seeds absent from the stand-in and the SMBIOS-decided installed
+memory size allowed to differ by design; a fabricated seed is failure and
+the negative control fails; sections 6 and 34), 17271 (macOS audio
+positions are sample-accurate synchronized clock pairs: the HAL batch
+timestamp names the first frame at the converter, the published instant is
+the continuous-time batch end converted through the mach timebase and sleep
+offset, and invalid stamps fall back to reception time; sections 19 and
+36), 17274 (the hosted random service publishes the machine-generation
+page, recorded centrally as SE-084: it initially publishes before exposure,
+invalidates before restore or witness-loss transitions, republishes only
+after a fresh checked hardware sample for the replacement identity, leaves
+routine same-generation reseeds readable, latches publication failure and
+maps the page read-only only at the canonical address in the same hosted
+machine and page size; sections 10, 25 and 31), 17275 (block completion
+port reservations can carry the submitting operation handle's owner through
+`PortBlockQueue` and the QoS boundary, so owner teardown cancellation
+reaches the same block operation rather than only cancellation by key;
+sections 10 and 20), 17280 (`tarwin-image-verify --authenticate` now runs
+production native-image authentication over the embedded proof after one
+structural inspection: it validates the hybrid proof, certificate chains,
+validity at the trusted instant, canonical revocations and independently
+supplied enrolled roots, reports the enrolled signer class and never lets
+artifact bytes enroll themselves; sections 7, 25 and 36), 17289
+(usb-serial understands the channelled FT2232C, FT2232H and FT4232H FTDI
+generations: every request names its port channel, divisor high bits move
+into the index as the wire requires, a multi-port chip is one device driver
+publishing one child serial endpoint per vendor interface, and ports share
+bring-up, suspend and resume without cross-port line answers; section 19),
+and 17290 (virtio-balloon memory ownership became definite like network
+transmit: inflate, deflate and free-page-report `.wait` answers are
+pre-transfer backpressure, the device retains validated page or extent
+snapshots, preserves queue order, treats reset as cancellation and never
+lets a memory service answer wait after consuming a transfer; section 24).
+
+Sequence 17261 is a Tarwin package documentation correction only: it makes
+the packet-wake README state that the fixed table exists and is tested but
+no production kernel composition consumes it from the sleep path. It adds
+no implementation evidence.
+
+Sequences 17236, 17237, 17238, 17239, 17247, 17254, 17259, 17260, 17265,
+17266, 17269, 17272, 17273, 17276, 17277, 17279, 17281, 17283, 17284,
+17285, 17286, 17287 and 17288 are KiOS work with no Tarwin implementation
+change in their landed paths. Sequences 17255, 17256, 17258 and 17282 are
+continuous-integration, release automation or release documentation; none
+changes Tarwin implementation. Sequence 17278 is this audit system's own
+previous landing. Sequences from 17291 remain unaudited. Run here: nothing;
+every fold is read-only source evidence. No status word changed. No
+specification text changed; the implementation-decision repair is recorded
+below.
+
+Decision-log integrity repaired in this increment: BO-124, PW-142 and
+SE-084 are copied from their package rows, and NET-113 is recorded from
+the network package's worker ledger, all into central decisions. The deep
+clock-rendezvous decision arrived as TS-181 in `tarwin-time/decisions.md`,
+but central TS-181 already names the CPU-accounting queue boundary recorded
+in round 139; it is therefore recorded centrally as TS-182. The package
+copy still uses the divergent spelling because that path is outside this
+lane's owned paths. The tarwin-time TS numbering collision recorded in
+round 122 and the distinct colliding identifiers AR-045, RC-014, SY-001
+and SY-028 still require implementer renumbering. The tarboot panic-record
+variable attribute regression identified in round 141 still requires an
+implementer correction; the audited implementation remains negative
+evidence rather than proof of the non-volatile boot-services-only handoff.
+
 Round 142, first increment, at 17235: fold the Tarwin-affecting landed
 changes of 17226 to 17235. They are 17226 (the hosted Boot and update
 suite gained `boot.rollback`: production anti-rollback admission and

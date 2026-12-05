@@ -7,7 +7,7 @@ import PackageDescription
 // previous kernel's panic record (`tarwin-trace`). It is a package of its own
 // so that `TarwinPanic` keeps depending on nothing but `kcore` (decisions
 // PN-001, PN-044, PN-052); exact panic-evidence validation comes from the
-// trace format owner.
+// trace format owner and this package's use of the panic encoding.
 let package = Package(
   name: "TarwinPanicRecovery",
   platforms: [.macOS("26.0")],

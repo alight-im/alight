@@ -8,6 +8,7 @@ let package = Package(
     .library(name: "PlatformClocks", targets: ["PlatformClocks"]),
     .library(name: "PlatformBuses", targets: ["PlatformBuses"]),
     .library(name: "PlatformGPIO", targets: ["PlatformGPIO"]),
+    .library(name: "PlatformI2C", targets: ["PlatformI2C"]),
     .library(name: "PlatformPower", targets: ["PlatformPower"]),
     .library(name: "PlatformPins", targets: ["PlatformPins"]),
   ],
@@ -25,6 +26,9 @@ let package = Package(
         "PlatformDevices", .product(name: "GPIOBus", package: "gpio"),
         .product(name: "DesignWareGPIO", package: "gpio"),
       ]),
+    .target(
+      name: "PlatformI2C",
+      dependencies: ["PlatformDevices", .product(name: "I2CBus", package: "i2c-hid")]),
     .target(
       name: "PlatformPower",
       dependencies: ["PlatformDevices"]),
@@ -50,8 +54,8 @@ let package = Package(
     .testTarget(
       name: "PlatformDevicesTests",
       dependencies: [
-        "PlatformDevices", "PlatformClocks", "PlatformBuses", "PlatformGPIO", "PlatformPower",
-        "PlatformPins",
+        "PlatformDevices", "PlatformClocks", "PlatformBuses", "PlatformGPIO", "PlatformI2C",
+        "PlatformPower", "PlatformPins",
         .product(name: "GPIOBus", package: "gpio"), .product(name: "PL061GPIO", package: "gpio"),
         .product(name: "PL061Simulation", package: "gpio"),
         .product(name: "DesignWareGPIO", package: "gpio"),

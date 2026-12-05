@@ -129,14 +129,24 @@ private func panicTraceTailZeroRecord(
 /// Validate the canonical contents of one panic record's log and trace tails.
 /// Leading partial bytes are not evidence: both tail formats are defined to
 /// lose bytes at their front when a small reserved region cuts them. Every
-/// complete log record must parse. Every complete trace item must occupy the
-/// CPU position the row format assigns from the tail's end; an all-zero
-/// record payload is the documented absent-history placeholder, while any
-/// other unparsable payload is invalid evidence.
+/// complete log record must parse, and the newest one must be the panic
+/// cause record the writer appends after the ring's own entries: category
+/// `panic`, level `fault`, and the 56-byte cause payload whose semantic
+/// encoding belongs to the panic package. Every complete trace item must
+/// occupy the CPU position the row format assigns from the tail's end; an
+/// all-zero record payload is the documented absent-history placeholder,
+/// while any other unparsable payload is invalid evidence.
 func validatePanicTailEvidence(
   cpuCount: UInt64, tails: PanicRecordTails, byte: (UInt64) -> UInt8
 ) -> Bool {
   guard cpuCount != 0 else { return false }
+  guard
+    let terminal = panicLogTailEntry(
+      length: tails.logBytes, fromNewest: 0,
+      byte: { byte(tails.logOffset + $0) }),
+    terminal.category == .panic, terminal.level == .fault,
+    terminal.length == 56, !terminal.truncated
+  else { return false }
   var logIndex = panicLogTailEntries(length: tails.logBytes)
   while logIndex > 0 {
     logIndex -= 1
