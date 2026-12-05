@@ -79,7 +79,8 @@ private struct RawStream {
   var terminal: UInt8 = 0
   var trigger = false
   var sawHeader = false
-  var formats: [(index: UInt8, pixel: CameraPixelFormat?, frames: [UsbVideoFrame])] = []
+  var formats: [(index: UInt8, pixel: CameraPixelFormat?, frames: [UsbVideoFrame], based: Bool)] =
+    []
 }
 
 private let guidTail: [UInt8] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
@@ -191,20 +192,39 @@ public struct UsbVideoFunction: Equatable, Sendable {
             default: break
             }
           }
-          stream.formats.append((d[3], pixel, []))
+          stream.formats.append((d[3], pixel, [], false))
         case 6:
           guard size >= 11 else { return nil }
-          stream.formats.append((d[3], .mjpeg, []))
-        case 5, 7:
+          stream.formats.append((d[3], .mjpeg, [], false))
+        case 0x10:
+          // A frame-based format: the compressed bitstream of one
+          // picture a frame, the format's GUID its codec.
+          guard size >= 28 else { return nil }
+          var pixel: CameraPixelFormat?
+          if Array(d[9..<21]) == guidTail {
+            switch Array(d[5..<9]) {
+            case [0x48, 0x32, 0x36, 0x34]: pixel = .h264
+            case [0x48, 0x32, 0x36, 0x35]: pixel = .hevc
+            case [0x56, 0x50, 0x38, 0x30]: pixel = .vp8
+            case [0x56, 0x50, 0x39, 0x30]: pixel = .vp9
+            default: break
+            }
+          }
+          stream.formats.append((d[3], pixel, [], true))
+        case 5, 7, 0x11:
           guard size >= 26, !stream.formats.isEmpty else { return nil }
+          // The interval type sits one word earlier in a frame-based
+          // frame, whose line size takes the place of the greatest frame
+          // size an uncompressed frame carries.
+          let typeAt = stream.formats[stream.formats.count - 1].based ? 21 : 25
           let intervals: CameraFrameIntervals
-          if d[25] == 0 {
+          if d[typeAt] == 0 {
             guard size >= 38 else { return nil }
             intervals = .stepped(minimum: le32(d, 26), maximum: le32(d, 30), step: le32(d, 34))
             guard le32(d, 26) > 0, le32(d, 26) <= le32(d, 30) else { break }
           } else {
-            guard size >= 26 + 4 * Int(d[25]) else { return nil }
-            let list = (0..<Int(d[25])).map { le32(d, 26 + 4 * $0) }.filter { $0 > 0 }.sorted()
+            guard size >= 26 + 4 * Int(d[typeAt]) else { return nil }
+            let list = (0..<Int(d[typeAt])).map { le32(d, 26 + 4 * $0) }.filter { $0 > 0 }.sorted()
             guard !list.isEmpty else { break }
             intervals = .discrete(list)
           }

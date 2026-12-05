@@ -359,4 +359,242 @@ public struct DeepUTCTimerQueue: ~Copyable {
     }
     return drained
   }
+
+  // MARK: Mutation-and-replan composition
+  //
+  // A UTC arm, rearm or cancellation that ends before the projection is
+  // republished and the owning CPU's comparator reprogrammed leaves the
+  // lane programmed for a window that no longer exists, or unprogrammed for
+  // one that now does. These forms make the queue mutation, the projection
+  // publication and the comparator replanning the one serialized operation
+  // the lane already requires of its own queues. The registration is
+  // validated as a live Boot-domain source before any mutation, so a
+  // wrong-lane or reused key fails closed with the queue untouched; after
+  // that validation the serialized publication itself cannot fail.
+
+  /// Arm a one-shot wall-clock timer, republish its projected Boot window
+  /// and reprogram the owning CPU's comparator in the one serialized
+  /// operation. `comparator` is nil exactly when nothing changed: the key
+  /// is not a live Boot registration of the lane, or UTC is unavailable, or
+  /// the queue is full.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .boot,
+      let armed = arm(
+        deadlineUTC: deadlineUTC, clock: clock, counter: counter,
+        tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: nil, comparator: nil) }
+    let replanned = lane.publishDeadlineSourceAndReplan(
+      key, publication: publication(clock: clock, counter: counter),
+      clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: armed, comparator: replanned.comparator)
+  }
+
+  /// Arm a periodic wall-clock timer, republish and reprogram in the one
+  /// serialized operation, exactly as `armAndReplan`.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    firstUTC: UInt64, period: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    cookie: UInt64, wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<TimerKey?> {
+    guard lane.deadlineSourceDomain(key) == .boot,
+      let armed = armPeriodic(
+        firstUTC: firstUTC, period: period, clock: clock, counter: counter,
+        tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: nil, comparator: nil) }
+    let replanned = lane.publishDeadlineSourceAndReplan(
+      key, publication: publication(clock: clock, counter: counter),
+      clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: armed, comparator: replanned.comparator)
+  }
+
+  /// Change a live one-shot UTC deadline, republish and reprogram in the
+  /// one serialized operation. Failure leaves the old projection and the
+  /// old comparator belief untouched.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .boot,
+      rearm(
+        timer, deadlineUTC: deadlineUTC, clock: clock, counter: counter,
+        tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let replanned = lane.publishDeadlineSourceAndReplan(
+      key, publication: publication(clock: clock, counter: counter),
+      clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: true, comparator: replanned.comparator)
+  }
+
+  /// Replace a live arming with a periodic UTC phase, republish and
+  /// reprogram in the one serialized operation.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, firstUTC: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .boot,
+      rearmPeriodic(
+        timer, firstUTC: firstUTC, period: period, clock: clock, counter: counter,
+        tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let replanned = lane.publishDeadlineSourceAndReplan(
+      key, publication: publication(clock: clock, counter: counter),
+      clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: true, comparator: replanned.comparator)
+  }
+
+  /// Cancel a live UTC timer, republish and reprogram in the one serialized
+  /// operation. Cancellation of the earliest timer must never leave the CPU
+  /// programmed for a wall-clock deadline that no longer exists when a
+  /// later one is known.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, clock: SystemClocks, counter: UInt64, hardware: inout Hardware
+  ) -> DeepTimerReplanResult<Bool> {
+    guard lane.deadlineSourceDomain(key) == .boot, cancel(timer)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let replanned = lane.publishDeadlineSourceAndReplan(
+      key, publication: publication(clock: clock, counter: counter),
+      clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: true, comparator: replanned.comparator)
+  }
+
+  // MARK: Interrupt-safe forms
+  //
+  // The queue, its lane registration and the lane's comparator are one
+  // per-CPU serialization domain shared with comparator-interrupt service.
+  // Masking interrupts is the complete same-CPU exclusion for it: each form
+  // masks before the queue mutation begins and restores the exact caller
+  // token only after the mutation, the projection publication and the
+  // comparator program have all completed, including when the mutation
+  // itself is refused. An interrupt firing inside an unmasked composition
+  // would drain this queue, republish the projection and reprogram the
+  // comparator underneath the interrupted mutation, which then resumes
+  // with stale state. The unmasked forms remain for callers that already
+  // hold outer interrupt exclusion; remote-CPU mutation remains governed
+  // by the lane's remote-kick evidence because one CPU's mask never
+  // excludes another CPU.
+
+  /// Interrupt-safe form of `armAndReplan`: `mask` runs before the queue
+  /// mutation and `restore` runs with the exact ticket only after the
+  /// comparator program completes.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<TimerKey?> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return armAndReplan(
+      into: &lane, key: key, deadlineUTC: deadlineUTC, clock: clock, counter: counter,
+      hardware: &hardware, tolerance: tolerance, slack: slack, cookie: cookie,
+      wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `armPeriodicAndReplan` with the same masking
+  /// contract as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    firstUTC: UInt64, period: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    cookie: UInt64, wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<TimerKey?> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return armPeriodicAndReplan(
+      into: &lane, key: key, firstUTC: firstUTC, period: period, clock: clock,
+      counter: counter, hardware: &hardware, tolerance: tolerance, slack: slack,
+      cookie: cookie, wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `rearmAndReplan` with the same masking contract
+  /// as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return rearmAndReplan(
+      into: &lane, key: key, timer, deadlineUTC: deadlineUTC, clock: clock,
+      counter: counter, hardware: &hardware, tolerance: tolerance, slack: slack,
+      wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `rearmPeriodicAndReplan` with the same masking
+  /// contract as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, firstUTC: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return rearmPeriodicAndReplan(
+      into: &lane, key: key, timer, firstUTC: firstUTC, period: period,
+      clock: clock, counter: counter, hardware: &hardware, tolerance: tolerance,
+      slack: slack, wakeSource: wakeSource)
+  }
+
+  /// Interrupt-safe form of `cancelAndReplan` with the same masking
+  /// contract as `armAndReplanInterrupts`.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return cancelAndReplan(
+      into: &lane, key: key, timer, clock: clock, counter: counter, hardware: &hardware)
+  }
+
+  /// Interrupt-safe form of `migrateTimersAndReplan`. The mask covers the
+  /// registration validation, every destructive export and import, both
+  /// republications and the destination comparator program on the calling
+  /// CPU. As with the lane form, masking is only the same-CPU half of
+  /// migration serialization: the source queue's CPU is offline or
+  /// separately quiescent exactly as the unmasked composition requires.
+  // Invariant: as `migrateTimersAndReplan`.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    from source: inout DeepUTCTimerQueue,
+    sourceLane: inout DeepTimerLane, sourceKey: DeepDeadlineKey,
+    into destinationLane: inout DeepTimerLane, key destinationKey: DeepDeadlineKey,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    output: UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<DeepUTCTimerMigrationBatch> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unsafe migrateTimersAndReplan(
+      from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
+      into: &destinationLane, key: destinationKey,
+      clock: clock, counter: counter, hardware: &hardware, output: output)
+  }
 }

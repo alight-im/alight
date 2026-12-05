@@ -637,8 +637,28 @@ for name, job in jobs.items():
             failures.append(
                 f"{label}: dispatch inputs interpolated into shell source")
 
-if workflow.get("permissions", {}).get("contents") != "write":
-    failures.append("release publication needs explicit contents: write")
+if workflow.get("permissions", {}).get("contents") != "read":
+    failures.append("workflow default token is not read-only")
+if jobs.get("release", {}).get("permissions", {}).get("contents") != "write":
+    failures.append("release publication lacks explicit contents: write")
+for name, job in jobs.items():
+    if name != "release" and job.get("permissions", {}).get("contents") == "write":
+        failures.append(f"job {name} carries unnecessary contents: write")
+
+release_jobs = ["plan", "validate-linux", "validate-macos",
+                "build-macos", "build-linux", "release"]
+for name in release_jobs:
+    condition = jobs.get(name, {}).get("if", "")
+    if "github.event_name == 'workflow_dispatch'" not in condition:
+        failures.append(f"release job {name} is not limited to manual dispatch")
+
+automation = jobs.get("automation-test", {})
+if automation.get("if") != "github.event_name != 'workflow_dispatch'":
+    failures.append("automation-test does not run only for push/pull validation")
+automation_steps = automation.get("steps", [])
+if not any("test_release_scripts.sh" in step.get("run", "")
+           for step in automation_steps):
+    failures.append("push/pull validation does not regression-test the automation")
 
 plan_steps = jobs.get("plan", {}).get("steps", [])
 if not any("test_release_scripts.sh" in step.get("run", "")
@@ -648,6 +668,13 @@ if not any("test_release_scripts.sh" in step.get("run", "")
 on = workflow.get(True) or workflow.get("on", {})
 if "workflow_dispatch" not in on:
     failures.append("release.yml is not manually dispatched")
+for event in ["push", "pull_request"]:
+    paths = on.get(event, {}).get("paths", [])
+    if ".github/workflows/release.yml" not in paths or \
+            ".github/scripts/**" not in paths:
+        failures.append(f"{event} does not validate release automation changes")
+if on.get("push", {}).get("branches") != ["main"]:
+    failures.append("push validation is not limited to main")
 
 if failures:
     for failure in failures:

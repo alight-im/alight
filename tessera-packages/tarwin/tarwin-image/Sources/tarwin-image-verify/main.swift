@@ -1,9 +1,11 @@
 import Foundation
+import Tarboot
 import TarwinImage
 import TarwinImageLink
 
 // tarwin-image-verify <aarch64|x64|rv64> [--role <kernel|system-executable|system-framework|driver>] <image>
-// tarwin-image-verify <aarch64|x64|rv64> --boot-set --driver <path> [--driver <path>...] <archive>
+// tarwin-image-verify <aarch64|x64|rv64> --boot-set --driver <path> [--driver <path>...]
+//     [--signature <tsg1> --enrolled-root <class>=<der>... --revocations <trv1> --at <unix-time>] <archive>
 //
 // Verifies image artifacts against the loader's own consumer inspections
 // (Tarwin §7.1, §7.5) and reports what verification established as stable
@@ -14,11 +16,12 @@ import TarwinImageLink
 //
 // Boot-set verification composes tarboot's complete TIRA inventory scan,
 // exact member digests and canonical boot configuration with those image
-// proofs for the kernel and every early native image (§6.3). TIRA carries
-// no detached platform signature: archive-signature authentication, chain
-// enrollment, signer policy, train admission and CPU admission remain the
-// consumer's platform decisions and must be verified separately before the
-// artifact is boot authority.
+// proofs for the kernel and every early native image (§6.3). With
+// --signature, tarboot's detached TSG1 authentication runs first over the
+// complete archive digest; the enrolled roots, revocation member and trusted
+// instant are independent command-line evidence, never derived from the
+// artifact. Signer policy, train admission and CPU admission remain the
+// consumer's platform decisions.
 
 func fail(_ message: String) -> Never {
   FileHandle.standardError.write(Data("tarwin-image-verify: \(message)\n".utf8))
@@ -27,6 +30,22 @@ func fail(_ message: String) -> Never {
 
 func hex(_ bytes: [UInt8]) -> String {
   bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+func readFile(_ path: String) -> [UInt8] {
+  guard let contents = FileManager.default.contents(atPath: path), !contents.isEmpty else {
+    fail("cannot read \(path)")
+  }
+  return [UInt8](contents)
+}
+
+func signerName(_ signer: BootSignerClass) -> String {
+  switch signer {
+  case .tesseraRelease: return "release"
+  case .device: return "device"
+  case .developer: return "developer"
+  case .userPlatform: return "user-platform"
+  }
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -42,12 +61,18 @@ guard arguments.count >= 2, let architecture else {
     "usage: tarwin-image-verify <aarch64|x64|rv64>"
       + " [--role <kernel|system-executable|system-framework|driver>] <image>"
       + " or tarwin-image-verify <aarch64|x64|rv64> --boot-set"
-      + " --driver <path> [--driver <path>...] <archive>")
+      + " --driver <path> [--driver <path>...]"
+      + " [--signature <tsg1> --enrolled-root <class>=<der>..."
+      + " --revocations <trv1> --at <unix-time>] <archive>")
 }
 var role = ImageRole.kernel
 var roleGiven = false
 var bootSetMode = false
 var driverNames: [String] = []
+var signaturePath: String?
+var revocationsPath: String?
+var authenticationTimeText: String?
+var enrolledRootArguments: [String] = []
 var positional: [String] = []
 var index = 1
 while index < arguments.count {
@@ -67,20 +92,81 @@ while index < arguments.count {
       fail("--driver needs an archive path")
     }
     driverNames.append(arguments[index])
+  case "--signature":
+    index += 1
+    guard index < arguments.count, !arguments[index].isEmpty, signaturePath == nil else {
+      fail("--signature needs one detached TSG1 file")
+    }
+    signaturePath = arguments[index]
+  case "--revocations":
+    index += 1
+    guard index < arguments.count, !arguments[index].isEmpty, revocationsPath == nil else {
+      fail("--revocations needs one canonical TRV1 file")
+    }
+    revocationsPath = arguments[index]
+  case "--at":
+    index += 1
+    guard index < arguments.count, !arguments[index].isEmpty, authenticationTimeText == nil else {
+      fail("--at needs one trusted Unix time")
+    }
+    authenticationTimeText = arguments[index]
+  case "--enrolled-root":
+    index += 1
+    guard index < arguments.count, !arguments[index].isEmpty else {
+      fail("--enrolled-root needs <class>=<der-file>")
+    }
+    enrolledRootArguments.append(arguments[index])
   default:
     positional.append(arguments[index])
   }
   index += 1
 }
 guard positional.count == 1 else { fail("exactly one artifact file") }
-guard let contents = FileManager.default.contents(atPath: positional[0]), !contents.isEmpty else {
-  fail("cannot read \(positional[0])")
-}
-let artifact = [UInt8](contents)
+let artifact = readFile(positional[0])
 
 if bootSetMode {
   guard !roleGiven else { fail("--role is for one image, not --boot-set") }
   guard !driverNames.isEmpty else { fail("--boot-set needs at least one --driver") }
+
+  var authenticatedSigner: BootSignerClass?
+  if let signaturePath {
+    guard let revocationsPath else { fail("--signature needs --revocations") }
+    guard let authenticationTimeText, let authenticationTime = Int64(authenticationTimeText)
+    else { fail("--signature needs --at as a decimal trusted Unix time") }
+    guard !enrolledRootArguments.isEmpty else {
+      fail("--signature needs at least one --enrolled-root")
+    }
+    var enrolledRoots: [BootSetEnrolledRoot] = []
+    for argument in enrolledRootArguments {
+      guard let equals = argument.firstIndex(of: "=") else {
+        fail("--enrolled-root needs <class>=<der-file>")
+      }
+      let className = String(argument[..<equals])
+      let path = String(argument[argument.index(after: equals)...])
+      let signerClass: BootSignerClass
+      switch className {
+      case "release": signerClass = .tesseraRelease
+      case "device": signerClass = .device
+      case "developer": signerClass = .developer
+      case "user-platform": signerClass = .userPlatform
+      default: fail("unknown enrolled-root class \(className)")
+      }
+      enrolledRoots.append(
+        BootSetEnrolledRoot(certificate: readFile(path), signerClass: signerClass))
+    }
+    do {
+      authenticatedSigner = try verifyBootSetDetachedSignature(
+        archive: artifact, envelope: readFile(signaturePath),
+        revocations: readFile(revocationsPath), at: authenticationTime,
+        enrolledRoots: enrolledRoots)
+    } catch let rejection {
+      fail("boot-set detached signature does not authenticate: \(rejection)")
+    }
+  } else {
+    guard revocationsPath == nil, authenticationTimeText == nil, enrolledRootArguments.isEmpty
+    else { fail("--enrolled-root, --revocations and --at need --signature") }
+  }
+
   let verification: BootSetVerification
   do {
     verification = try verifyBootSetArtifact(
@@ -97,7 +183,12 @@ if bootSetMode {
   lines.append("artifact=boot-set")
   lines.append("architecture=\(arguments[0])")
   lines.append("verification=inventory-and-native-image-proofs-valid")
-  lines.append("archive-signature=external-policy-required")
+  if let authenticatedSigner {
+    lines.append("archive-signature=detached-tsg1-authenticated")
+    lines.append("archive-signer=\(signerName(authenticatedSigner))")
+  } else {
+    lines.append("archive-signature=external-policy-required")
+  }
   lines.append("archive-bytes=\(verification.archiveBytes)")
   lines.append("slot=\(verification.slot)")
   lines.append("security-version=\(verification.securityVersion)")
@@ -124,6 +215,9 @@ if bootSetMode {
 }
 
 guard driverNames.isEmpty else { fail("--driver is for --boot-set") }
+guard signaturePath == nil, revocationsPath == nil, authenticationTimeText == nil,
+  enrolledRootArguments.isEmpty
+else { fail("detached boot-set signature options are for --boot-set") }
 let verification: ImageVerification
 do {
   verification = try verifyImageArtifact(artifact, architecture: architecture, role: role)

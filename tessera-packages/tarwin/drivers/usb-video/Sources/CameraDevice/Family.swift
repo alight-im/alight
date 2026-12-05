@@ -15,13 +15,19 @@ public enum CameraPixelFormat: UInt8, Sendable {
   case nv12 = 2
   /// One JPEG image a frame.
   case mjpeg = 3
+  /// One compressed video frame a frame, of the frame-based formats: the
+  /// bitstream of one picture, length varying frame to frame.
+  case h264 = 4
+  case hevc = 5
+  case vp8 = 6
+  case vp9 = 7
 
   /// Bytes in a frame of this size; nil for a format whose frames vary.
   public func frameBytes(width: UInt16, height: UInt16) -> Int? {
     switch self {
     case .yuy2: return Int(width) * Int(height) * 2
     case .nv12: return Int(width) * Int(height) * 3 / 2
-    case .mjpeg: return nil
+    case .mjpeg, .h264, .hevc, .vp8, .vp9: return nil
     }
   }
 }

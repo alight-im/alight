@@ -37,6 +37,9 @@ sockets, no name lookups (addresses are numeric).
   needed to place host multicast egress without interface-name lookups.
 - Filtered peers are closed at `accept`, and UDP datagrams from denied
   sources are dropped unless the app sent to that peer first. A denied flow
-  never reaches `socket()`.
+  never reaches `socket()`. Endpoint addresses hold their four or sixteen
+  bytes inline, and datagram ancillary-data room is fixed inline storage:
+  receive, destination-evidence decoding, normalization and filtering do not
+  allocate address or control storage for each datagram.
 
 Run `swift test` here.

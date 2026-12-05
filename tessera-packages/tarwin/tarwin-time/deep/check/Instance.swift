@@ -74,3 +74,74 @@ public func checkDeepTimekeepingInstance(
   if center.count == 0 { seen += 1_024 }
   return seen
 }
+
+// Instantiate the lane and UTC-queue interrupt-safe mutation-and-replan
+// composition with heap allocation disabled. `memory` carries, in order,
+// `slotCount` Monotonic timer slots, `slotCount` Boot timer slots,
+// `slotCount` center slots (at least two live registrations) and
+// `slotCount` UTC timer slots. This function is where the Embedded
+// compiler proves the generic masking composition and its closure
+// passes allocate nothing.
+// Invariant: `memory` is pinned backing for the four regions, exclusively
+// held for the lane and queue this compile-time instance represents.
+public func checkDeepTimerLaneInterruptInstance(
+  _ memory: UnsafeMutableRawPointer, _ slotCount: Int, _ clocks: UnsafePointer<SystemClocks>
+) -> UInt64 {
+  let timerStride = MemoryLayout<TimerSlot>.stride
+  let centerStride = MemoryLayout<DeepDeadlineSlot>.stride
+  let monotonicBase = unsafe memory.bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let monotonicSlots = unsafe UnsafeMutableBufferPointer(start: monotonicBase, count: slotCount)
+  let bootBase = unsafe (memory + timerStride * slotCount).bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let bootSlots = unsafe UnsafeMutableBufferPointer(start: bootBase, count: slotCount)
+  let centerBase = unsafe (memory + timerStride * slotCount * 2)
+    .bindMemory(to: DeepDeadlineSlot.self, capacity: slotCount)
+  let centerSlots = unsafe UnsafeMutableBufferPointer(start: centerBase, count: slotCount)
+  let utcBase = unsafe (memory + timerStride * slotCount * 2 + centerStride * slotCount)
+    .bindMemory(to: TimerSlot.self, capacity: slotCount)
+  let utcSlots = unsafe UnsafeMutableBufferPointer(start: utcBase, count: slotCount)
+  for index in monotonicSlots.indices { unsafe monotonicSlots.initializeElement(at: index, to: TimerSlot()) }
+  for index in bootSlots.indices { unsafe bootSlots.initializeElement(at: index, to: TimerSlot()) }
+  for index in centerSlots.indices { unsafe centerSlots.initializeElement(at: index, to: DeepDeadlineSlot()) }
+  for index in utcSlots.indices { unsafe utcSlots.initializeElement(at: index, to: TimerSlot()) }
+  guard let identities = DeepTimerLaneIdentities(monotonicQueue: 1, bootQueue: 2, center: 3),
+    var lane = unsafe DeepTimerLane(
+      monotonicStorage: monotonicSlots, bootStorage: bootSlots,
+      centerStorage: centerSlots, identities: identities, wakesSystem: true),
+    var queue = unsafe DeepUTCTimerQueue(storage: utcSlots, identity: 4, wakesSystem: true)
+  else { return 0 }
+  let clock = unsafe clocks.pointee
+  var hardware = DeepCheckHardware()
+  var seen: UInt64 = 1
+  let mask = { UInt64(1) }
+  let restore = { (_: UInt64) in }
+  let armed = lane.armAndReplanInterrupts(
+    on: .monotonic, deadline: 1_000, clock: clock, counter: 0,
+    hardware: &hardware, tolerance: .strict, cookie: 7,
+    mask: mask, restore: restore)
+  if armed.mutation != nil { seen += 2 }
+  if armed.comparator != nil { seen += 4 }
+  if let key = lane.registerDeadlineSource(token: 5, domain: .boot) {
+    let utc = queue.armAndReplanInterrupts(
+      into: &lane, key: key, deadlineUTC: 2_000, clock: clock, counter: 0,
+      hardware: &hardware, tolerance: .strict, cookie: 8,
+      mask: mask, restore: restore)
+    if utc.mutation != nil { seen += 8 }
+    if let timer = utc.mutation {
+      let cancelled = queue.cancelAndReplanInterrupts(
+        into: &lane, key: key, timer, clock: clock, counter: 0,
+        hardware: &hardware, mask: mask, restore: restore)
+      if cancelled.mutation { seen += 16 }
+    }
+    if let laneTimer = armed.mutation {
+      let laneCancelled = lane.cancelAndReplanInterrupts(
+        laneTimer, clock: clock, counter: 0, hardware: &hardware,
+        mask: mask, restore: restore)
+      if laneCancelled.mutation { seen += 32 }
+    }
+  }
+  _ = lane.replanComparatorInterrupts(
+    clock: clock, hardware: &hardware, mask: mask, restore: restore)
+  _ = lane.refreshPublicationsInterrupts(clock: clock, counter: 0, mask: mask, restore: restore)
+  _ = lane.disarmComparatorInterrupts(hardware: &hardware, mask: mask, restore: restore)
+  return seen
+}

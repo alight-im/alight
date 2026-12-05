@@ -1299,9 +1299,13 @@ public final class UsbVideoDriver {
     if whole {
       if stream.exact {
         whole = stream.buffer.filled == stream.frameBytes
-      } else {
+      } else if stream.format?.pixel == .mjpeg {
         // A JPEG image begins with its start marker.
         whole = stream.buffer.prefix(2) == [0xff, 0xd8]
+      } else {
+        // A compressed bitstream frame has no fixed shape: whole is
+        // having come to its end with something in it.
+        whole = stream.buffer.filled > 0
       }
     }
     if whole {

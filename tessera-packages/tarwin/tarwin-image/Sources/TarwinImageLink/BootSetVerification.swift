@@ -11,7 +11,7 @@ import TarwinImage
 // policy remain the release pipeline's separate decision, exactly as chain
 // enrollment does for one image.
 
-private struct BootSetBytes: ByteSource {
+struct BootSetBytes: ByteSource {
   let bytes: UnsafeRawBufferPointer
 
   func byteCount() -> UInt64 { UInt64(bytes.count) }

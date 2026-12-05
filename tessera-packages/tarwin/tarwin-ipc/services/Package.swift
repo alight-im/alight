@@ -15,19 +15,24 @@ let package = Package(
   dependencies: [
     .package(name: "TarwinIPC", path: ".."),
     .package(path: "../../tarwin-syscall"),
+    .package(path: "../../tarwin-object"),
   ],
   targets: [
     .target(
       name: "TarwinIPCServices",
       dependencies: [
         .product(name: "TarwinIPC", package: "TarwinIPC"),
+        .product(name: "TarwinIPCChannels", package: "TarwinIPC"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinIPCServicesTests",
       dependencies: [
         "TarwinIPCServices",
         .product(name: "TarwinIPC", package: "TarwinIPC"),
+        .product(name: "TarwinIPCChannels", package: "TarwinIPC"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
       ]),
   ])
