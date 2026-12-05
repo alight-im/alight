@@ -26,6 +26,36 @@ public struct PowerSample: Equatable {
   }
 }
 private func pair(_ lo: UInt32, _ hi: UInt32) -> UInt64 { UInt64(lo) | UInt64(hi) << 32 }
+
+private func powerSample(words: InlineArray<8, UInt64>) -> PowerSample? {
+  let a = words[0]
+  let b = words[1]
+  let mode = words[2]
+  let rates = words[5]
+  let gpu = words[6]
+  let percent = UInt32(truncatingIfNeeded: a)
+  let state = UInt32(a >> 32)
+  let external = UInt32(truncatingIfNeeded: b)
+  let cpuThrottle = UInt32(rates >> 32)
+  guard mode <= 1, percent <= 100 || percent == .max, state <= 4, external <= 4,
+    cpuThrottle <= 100, gpu <= 100
+  else { return nil }
+  let band: ThermalBand
+  switch b >> 32 {
+  case 0: band = .nominal
+  case 1: band = .fair
+  case 2: band = .serious
+  case 3: band = .critical
+  default: return nil
+  }
+  return PowerSample(
+    percent: percent, state: state,
+    external: external, thermal: band, lowPower: mode == 1,
+    timeToEmpty: words[3], timeToFull: words[4],
+    drawMilliwatts: UInt32(truncatingIfNeeded: rates),
+    cpuThrottle: cpuThrottle, gpuThrottle: UInt32(gpu), updated: words[7])
+}
+
 /// One serialized writer for a fresh, pinned, coherent 4096-byte ABI page.
 /// Initialize before giving clients read-only (never writable) mappings.
 /// All words are atomic; a slow reader cannot hold up the producer.
@@ -64,6 +94,45 @@ public struct PowerPageWriter: ~Copyable {
     notify()
     return true
   }
+
+  /// The last published sample as this serialized writer holds it. A page
+  /// whose sequence has never published, or whose contents do not validate,
+  /// has no baseline to revise.
+  private func current() -> PowerSample? {
+    for _ in 0..<8 {
+      let seq = words[8].load(ordering: .sequentiallyConsistent)
+      guard seq != 0, seq & 1 == 0 else { continue }
+      var record = InlineArray<8, UInt64>(repeating: 0)
+      for index in 0..<8 { record[index] = words[index].load(ordering: .sequentiallyConsistent) }
+      guard words[8].load(ordering: .sequentiallyConsistent) == seq else { continue }
+      return powerSample(words: record)
+    }
+    return nil
+  }
+
+  /// Publish the kernel thermal policy's contribution while preserving the
+  /// power supply, low-power mode, rate, GPU and time fields already on the
+  /// page. The thermal policy and the power service are different producers
+  /// of one process-visible record; revising the record through the one
+  /// serialized writer is what keeps either producer from erasing the other's
+  /// facts. False, changing nothing and not notifying, before a valid baseline
+  /// publication, when `cpuThrottle` is outside 0...100, or when `updated`
+  /// regresses the page's clock.
+  @discardableResult
+  public mutating func publishThermalState(
+    _ thermal: ThermalBand, cpuThrottle: UInt32, updated: UInt64, notify: () -> Void
+  ) -> Bool {
+    guard cpuThrottle <= 100, let current = current() else { return false }
+    guard
+      let revised = PowerSample(
+        percent: current.percent, state: current.state, external: current.external,
+        thermal: thermal, lowPower: current.lowPower,
+        timeToEmpty: current.timeToEmpty, timeToFull: current.timeToFull,
+        drawMilliwatts: current.drawMilliwatts, cpuThrottle: cpuThrottle,
+        gpuThrottle: current.gpuThrottle, updated: updated)
+    else { return false }
+    return publish(revised, notify: notify)
+  }
 }
 /// One consistent read of the nine page words (the record's eight and the
 /// sequence) under the sequence word. Matches the ABI reader's eight retries
@@ -91,32 +160,7 @@ func readPowerPageWords(
 public func readPowerPage(_ page: UnsafeRawBufferPointer) -> PowerSample? {
   var sample: PowerSample?
   _ = readPowerPageWords(page) { words in
-    let a = words[0]
-    let b = words[1]
-    let mode = words[2]
-    let rates = words[5]
-    let gpu = words[6]
-    let percent = UInt32(truncatingIfNeeded: a)
-    let state = UInt32(a >> 32)
-    let external = UInt32(truncatingIfNeeded: b)
-    let cpuThrottle = UInt32(rates >> 32)
-    guard mode <= 1, percent <= 100 || percent == .max, state <= 4, external <= 4,
-      cpuThrottle <= 100, gpu <= 100
-    else { return }
-    let band: ThermalBand
-    switch b >> 32 {
-    case 0: band = .nominal
-    case 1: band = .fair
-    case 2: band = .serious
-    case 3: band = .critical
-    default: return
-    }
-    sample = PowerSample(
-      percent: percent, state: state,
-      external: external, thermal: band, lowPower: mode == 1,
-      timeToEmpty: words[3], timeToFull: words[4],
-      drawMilliwatts: UInt32(truncatingIfNeeded: rates),
-      cpuThrottle: cpuThrottle, gpuThrottle: UInt32(gpu), updated: words[7])
+    sample = powerSample(words: words)
   }
   return sample
 }

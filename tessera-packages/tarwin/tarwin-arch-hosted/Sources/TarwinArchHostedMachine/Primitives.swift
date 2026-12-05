@@ -66,15 +66,22 @@ public struct HostedProcessorFeatures: Sendable, Equatable {
 public func hostedFillEntropy(_ buffer: UnsafeMutableRawBufferPointer) -> Bool {
   guard var cursor = buffer.baseAddress else { return true }
   var remaining = buffer.count
-  // The host call takes at most 256 bytes at a time.
   while remaining > 0 {
-    let chunk = min(remaining, 256)
-    guard getentropy(cursor, chunk) == 0 else {
-      buffer.initializeMemory(as: UInt8.self, repeating: 0)
-      return false
-    }
-    cursor += chunk
-    remaining -= chunk
+    #if canImport(Darwin)
+      // arc4random_buf is the same kernel entropy source and cannot fail;
+      // getentropy is not part of the Darwin Swift module.
+      arc4random_buf(cursor, remaining)
+      remaining = 0
+    #else
+      // The host call takes at most 256 bytes at a time.
+      let chunk = min(remaining, 256)
+      guard getentropy(cursor, chunk) == 0 else {
+        buffer.initializeMemory(as: UInt8.self, repeating: 0)
+        return false
+      }
+      cursor += chunk
+      remaining -= chunk
+    #endif
   }
   return true
 }

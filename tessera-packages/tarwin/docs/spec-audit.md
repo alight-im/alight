@@ -1,4 +1,116 @@
 # Tarwin specification audit
+Round 116, first increment, at 16161: fold the Tarwin-affecting landed changes
+of 15880 to 16161. They are 15897 (deep timer mutation/replanning and
+remote-kick evidence, introduced behind a duplicate TS-169 identifier and
+restored in this increment as TS-173; sections 17 and 26), 15910 (kernel
+scheduler composition on TarwinSchedKernel, IM-058 and IM-059; sections 12, 13
+and 34), 15911 (launch service calls composed into lifecycle; section 11),
+15912 (USB configuration fallback across bandwidth refusals, PD-135; section
+19), 15913 (atomic startup endpoint consumption; section 16), 15916 (exact
+launch and job edge validation; sections 10, 11 and 34), 15922 (firmware-table
+backing validation in the handoff, BO-099; sections 5 and 6), 15927
+(asynchronous ring calls routed through a fixed table; section 16), 15929
+(end-to-end validation of the hard-lockup boot probe; sections 6, 30 and 34),
+15930 (TCP passive opens and SYN cookies; section 21), 15931 (scale conformance
+for TCP connections and probes; sections 21, 27 and 34), 15932 and 15934 (x64
+AVX10.2 and APX boot admission evidence, BO-100; sections 5 and 7), 15935
+(large channel write captures prepared outside object locks; section 16), 15936
+(block-scheduler fuzz conformance; sections 20 and 34), 15938
+(protection-change revocation with exact write/execute consumer counts; section
+13), 15941 (serialized lifecycle standing publication; section 11), 15944 (RFC
+6724 IPv6 source selection; section 21), 15945 (verified-probe sealing and
+verification storage hardening; sections 25 and 27), 15948 (virtio-iommu
+control state in tvmm snapshots; section 24), 15949 (stream connection slab
+layout; section 21), 15956 (exact vector-state edge conformance; sections 10
+and 34), 15957 (noncopyable scheduler machines and incremental preemption-trace
+checking, TS-170 and TS-171; sections 12 and 34), 15964 (paired TCP traffic
+scale conformance; sections 21 and 34), 15966 (corrected user-trap probe
+train-edge evidence; sections 10 and 34), 15968 (exact call-observer edge
+tests; sections 10 and 34), 15974 (extent-covering boot-handoff ownership,
+BO-101; section 6), 15976 (successor unpark-token preservation; section 15),
+15978 (kernel scheduler composition integration repaired; section 12), 15981
+(hosted memory-catalog keys and power-cycle conformance; sections 13, 26 and
+34), 15982 (UP-064, UP-065 and UP-066 recorded in the central decisions log; no
+new code), 15984 (memory publication proof validation and ranged teardown
+composition; section 13), 15985 (large IPC captures prepared outside channel
+operations; section 16), 15991 (TRFS block issuer QoS enforcement; section 20),
+15992 (USB over-current recovery, PD-136; section 19), 15993 (x64 ACPI and rv64
+SBI terminal reset primitives, AR-077 and AR-078; sections 5 and 26), 15995
+(process I/O ceilings projected into block QoS; sections 11 and 20), 15996
+(PR-057, PR-061, OB-092, OB-093 and OB-101 through OB-106 recorded centrally;
+no new code), 15997 (blocking IPC parks outside memory serialization; section
+16), 15998 (persistent large-message precapture ownership tested; section 16),
+15999 (virtio-blk multi-queue composition; sections 19 and 20), 16000 (TRFS
+journal writeback epochs and torn power-cut recovery; section 20), 16001 (this
+audit's round-114 increment landing; no implementation change), 16002 (CPU
+bring-up probes validated end to end; sections 5, 6 and 34), 16005 (exact
+thread-control-block edge validation; sections 10, 11 and 34), 16007 (live PCR
+reads, the TPM backend and attestation-service binding, SE-071; sections 6 and
+25), 16010 (content-aware energy placement classes and bounded board-member
+placement, EN-101 and EN-102; section 12), 16052 (memory publication permission
+proof; section 13), 16073 (driver-restart runtime and shell handoff, DV-148;
+section 19), 16079 (deep timer interrupt routing and UTC drain composition,
+TS-172; section 17), 16115 (fixed-index exact-handle revocation routing,
+RV-003; section 9), 16116 (lifecycle policy projection; section 11), 16117
+(LibTessera UTF-8 name and path validation; section 31), 16118 (expanded
+on-target security conformance cases; sections 25 and 34), 16119 (snapshot
+bus-master state validation in tvmm; section 24), 16125 (boot-service
+object-identity admission, capacity preflight and exact boot failure outcomes,
+IP-101; sections 6, 11 and 16), 16127 (hosted power wake and thermal
+conformance; sections 26 and 34), 16128 (reclamation underproduction
+inheritance plus compression and aging execution, RC-023 through RC-025;
+section 13), 16131, 16132 and 16136 (power-port test layout normalisation; no
+rule change), 16134 (boot and hosted platform integration wired into platform
+tests; sections 6 and 34), 16135 (block-QoS test layout normalisation; no rule
+change), 16139 (this audit's round-115 increment landing; no implementation
+change), 16140 (owner-aware recompression batches; section 13), 16141 (the rv64
+user-mode system-call entry probe; sections 10 and 34), 16142 (nested entry
+reflection semantics corrected; section 23), 16143 (boot-evidence evaluator
+memory scans repaired; sections 6 and 34), 16144 (virtio PCI multi-queue
+transport establishment and MSI-X vector binding; sections 19 and 24), 16145
+(the tarboot TCG developer-mode measurement test and host floor corrected;
+sections 6 and 34), 16146 (loader memory composed with validated linkage;
+sections 7 and 13), 16147 (scheduler wakes composed through deadline centres;
+sections 12 and 17), 16148 and 16150 (block-QoS test-case layout normalisation;
+no rule change), 16149 (isolated hosted conformance cases; section 34), 16152
+(boot-chain integration wired into platform tests; sections 6 and 34), 16153
+(Adreno KMetal device facts; sections 19 and 22), 16154 (the x64 system-call
+entry user roundtrip probe; sections 10 and 34), 16155 (hosted exception
+lifecycle and termination; sections 11, 18 and 34), 16156 (TarwinSyncAdvanced
+held to the kernel profile; sections 8 and 15), 16157 (image artifact
+reproducibility invariants; sections 7 and 34), 16158 (embedded generic loader
+probes completed; sections 7 and 34), 16159 (KCore atomic ordering forms
+completed; section 15), 16160 (the xHCI mass-storage boot transport; sections
+6, 19 and 20) and 16161 (the virtio-gpu stopped-state record at the
+host-resource-free boundary; sections 22 and 24). The other sequences of the
+interval have no Tarwin implementation change in their landed paths. Sequences
+from 16162 remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: five rows on main were
+physically truncated. DV-082 is restored byte for byte from its last complete
+landed state at 2188 (truncated by 2189), DV-120 from 11392 (truncated by
+11393), GP-066 from 11966 (truncated by 11967), AX-069 from 13854 (truncated by
+13855), and EX-200 from 15764 (truncated by 15765). Byte-identical duplicate
+rows are reduced to one copy for SY-005, EX-106, MM-239, RC-017, RC-018,
+NET-102, IM-058, IM-059 and BO-101; removing those copies changes no decision.
+The distinct colliding identifiers AR-045, RC-014 and SY-001 still name
+different decisions and remain for their implementers to renumber. The interval
+repeated the evidence-loss pattern this file has already recorded: 15912
+dropped AA-085, FZ-046, FZ-047, HV-034, RC-020, RC-021 and RC-022 and lost the
+deep-timer half of duplicate TS-169; 15957 restored the first set while
+dropping PD-135, BO-099 and BO-100 and duplicating several recent rows; 15992
+restored those three while dropping TS-170 and TS-171; 15993 duplicated BO-101;
+and 16007 restored TS-170 and TS-171 while duplicating BO-101 again plus IM-058
+and IM-059. The final implementation loss was the deep-timer decision of 15897:
+it had been added as a second TS-169 even though TS-169 already named
+capacity-weighted frequency scheduling at 15794, and later conflict repair kept
+only the frequency row. That row is restored unchanged as TS-173, the first
+unused timer identifier after TS-172. `TARWIN-CHANGES.md` still cites TS-169
+for the deep-timer change; correcting that change-log reference is outside this
+request's owned paths.
+
 Round 115, first increment, at 15879: fold the Tarwin-affecting
 landed changes of 15784 to 15879. They are 15785 (live verified-probe
 train revocation trust, PR-060; sections 25 and 27), 15788 (mutable
@@ -3140,6 +3252,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §5 Hardware requirements — Partial
 
+- Folded at 16161 (the changes of 15922, 15932, 15934, 15993 and 16002; read,
+  not run), §5.1 and §5.2. Firmware-table roots in the boot handoff now carry
+  format-specific alignment and backed structural-prefix evidence instead of
+  being believed from one base address (BO-099). The x64 processor-evidence
+  snapshot widens once to prove the complete AVX10.2 and APX publication
+  closures, including their XSAVE state, and leaves rows beyond a processor's
+  reported leaf coverage inadmissible (BO-100). rv64 terminal power-off/reset
+  is the mandatory SBI SRST primitive and x64 terminal reset the validated ACPI
+  FADT reset register, both fail-closed when firmware does not describe an
+  exact primitive (AR-077, AR-078). CPU bring-up probe composition is also
+  checked end to end in the boot-evidence harness. These are architecture and
+  harness mechanisms; no new physical-processor admission evidence is claimed.
+  No status change.
+
 - Folded at 15879 (the change of 15854, AA-085; read, not run), the
   aarch64 architecture primitive needed by loaders and debugger
   instruction writes. Written-instruction cache synchronization is now
@@ -3754,6 +3880,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composed entropy fill. Status unchanged.
 
 ### §6 Boot — Partial
+
+- Folded at 16161 (the changes of 15922, 15929, 15974, 16002, 16125, 16134,
+  16143, 16145, 16152 and 16160; read, not run), §6.1 and §6.6 with Appendix A.
+  Boot-handoff ownership is now an extent-covering proof: the boot set,
+  boot-information block, memory-map bytes and event log may be covered
+  piecewise by adjacent map entries, while the independently owned extents
+  remain pairwise disjoint (BO-101). The boot-evidence composition validates
+  the hard-lockup probe, CPU bring-up scenarios and memory scans; separately,
+  boot-service registration refuses duplicate live process or endpoint
+  object identities, preflights registry capacity and preserves exact failure
+  outcomes (IP-101). Platform integration scripts wire more of this evidence
+  together, the tarboot TCG measurement test was corrected without changing the
+  production measurement rule, and the xHCI mass-storage boot transport now
+  composes storage pipes for a boot device. Most evidence is host or emulator
+  composition; no certified physical boot or accepted train chain is claimed.
+  No status change.
 
 - Folded at 15783 (the change of 15760, AR-076; read, not run),
   §6.7. rv64 boot admission is fail-closed for supervisor control-flow
@@ -4733,6 +4875,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   of section 6 stand.
 ### §7 Images and the loader — Mechanism
 
+- Folded at 16161 (the changes of 15932, 15934, 16146, 16157 and 16158; read,
+  not run), §7.2 and §7.5. tarboot's x64 target admission now uses the complete
+  AVX10.2/APX evidence closure of section 5 rather than a partial feature bit.
+  Loader-memory composition installs images only through validated linkage, so
+  catalog-provided image bytes, linkage validation and process image
+  installation are one composable boundary rather than three separately trusted
+  steps. Image artifact reproducibility invariants are pinned by tests, and the
+  embedded generic probes now cover binding installation and kernel-image trust
+  at the freestanding boundary. These are host and embedded-profile mechanisms;
+  no booted production loader yet composes the whole chain. No status change.
+
 - Folded at 15879 (the change of 15801; read, not run), §7.2 step 3.
   Batch closure resolution now treats dependency order as exact edge
   evidence: the input closure remains strictly module-name ordered,
@@ -5356,6 +5509,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   failure path; §7's target loader gaps stand.
 
 ### §8 The Swift kernel profile — Partial
+
+- Folded at 16161 (the changes of 16156 and 16159; read, not run), §8.
+  `TarwinSyncAdvanced` is now held to the freestanding kernel-profile compile
+  boundary instead of being only host-tested Swift, closing one
+  architecture-gated instantiation hole in the synchronization package. KCore's
+  atomic pointer forms cover the missing ordering combinations, so
+  kernel-profile code no longer has to weaken or over-order an operation
+  because the portable vocabulary lacks the exact form. This is
+  compile/mechanism evidence, not proof that every package using those forms is
+  itself allocation-free or instantiated in a kernel. No status change.
 
 - Folded at 15225 (the changes of 15176 and 15214; read, not run).
   `tarwin-ipc/tests/check-kernel-profile.sh` compiles `TarwinIPC`,
@@ -6364,6 +6527,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §9 Objects, handles and rights — Mechanism
 
+- Folded at 16161 (the change of 16115, RV-003; read, not run), §9.3 with
+  LibTessera §3.5. Exact-handle cancellation no longer scans objects:
+  revocation routing records the owning object koid and operation count for
+  each exact process/handle edge in a fixed index, admission is
+  reserve-publish-or-roll-back, close uses a read-only edge lookup before
+  withdrawal, and a revoked edge finds exactly the operations admitted through
+  it. This preserves the exact-cancellation rule at cost independent of the
+  object population. Host behavior and scale benchmarks only; no linked kernel
+  object space composes the router. No status change.
+
 - Folded at 15879 (the change of 15793, RV-001 and RV-002; read, not
   run), §9.1 with LibTessera §3.5. The new `tarwin-object/revoke`
   package makes rights transitions and revocation exact fixed-capacity
@@ -6832,6 +7005,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     this is still Mechanism rather than a running kernel path.
 
 ### §10 System calls — Mechanism
+
+- Folded at 16161 (the changes of 15916, 15956, 15966, 15968, 16005, 16141 and
+  16154; read, not run), §10.1 and §10.2 with §34. Launch/job, vector-state,
+  thread-control-block and call-observer inputs now have exact edge oracles
+  rather than only happy-path provider tests, and the user-trap probe's
+  train-edge expectation was corrected to the ABI distinction it runs under.
+  The x64 and rv64 user-mode entry probes now exercise the architectural
+  system-call instruction boundary in both directions on their emulators. This
+  is meaningful entry evidence, but it does not replace the missing
+  three-architecture linked-kernel syscall suite or provider composition. No
+  status change.
 
 - Folded at 15783 (the changes of 15747, 15750, 15756 and 15780;
   read, not run), §10.1 to §10.3 and §11. The hosted registry now
@@ -7573,6 +7757,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §11 Processes, jobs and threads — Mechanism
 
+- Folded at 16161 (the changes of 15911, 15916, 15941, 15995, 16005, 16116,
+  16125 and 16155; read, not run), §11.1 through §11.3. Lifecycle composition
+  now routes launch service calls, serializes standing publication and projects
+  the newest process standing into fixed caller-pinned scheduler/I/O records
+  indexed by koid; overflow is composition failure rather than displacement of
+  another process. Process I/O ceilings are projected into block QoS, exact
+  launch/job and thread-control-block edge inputs are refused before providers
+  act, and hosted exception lifecycle evidence now includes process
+  termination. Boot-service registration preserves object identity while a
+  consumed startup endpoint remains live. Host composition evidence only; no
+  booted job tree or production service manager exercised the projection. No
+  status change.
+
 - Folded at 15783 (the changes of 15756 and 15780, EX-203, EX-206,
   TL-006 and TL-007; read, not run), §11.1, §11.4 and §11.5. The edge
   oracle now states the process/thread cases exactly: an absent,
@@ -8216,6 +8413,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only at 13194 (section 38).
 
 ### §12 Scheduling — Mechanism
+
+- Folded at 16161 (the changes of 15910, 15957, 15978, 16010 and 16147; read,
+  not run), §12.6 through §12.10. The kernel scheduler composition is now
+  machine-wide and ownership-preserving: kernel threads are not named by a
+  processor-local namespace (IM-058), shootdown evidence is read in the target
+  processor's remote-call interrupt rather than deferred to a thread placement
+  cannot pin (IM-059), and scheduler machines plus adapters are consumed as
+  noncopyable values (TS-170). Preemption trace checking is incremental fixed
+  per-CPU validation (TS-171). Energy placement classes compare normalized
+  performance-state content rather than storage positions (EN-101), and
+  board-indexed wake placement uses bounded unloaded probes plus a bounded
+  rotating loaded-member sample (EN-102). Scheduler wake composition now passes
+  through deep deadline centres. No SMP target acceptance or frequency hardware
+  evidence is claimed. No status change.
 
 - Folded at 15879 (the change of 15794, TS-169; read, not run), §12.6
   and §12.7. Energy frequency coordination now represents a
@@ -9106,6 +9317,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   linked-kernel lazy-vector/composition gaps of the section stand.
   Status unchanged.
 ### §13 Virtual memory — Mechanism
+
+- Folded at 16161 (the changes of 15938, 15981, 15984, 16052, 16128, 16140 and
+  16146; read, not run), §13.6, §13.10 and §13.11. Protection-change revocation
+  now uses exact write/execute consumer counts; publication proof validation,
+  permission proof and ranged teardown compose the memory owner/director
+  boundary more exactly. Reclamation execution now inherits underproduction
+  down a serialized ladder (RC-023), compresses a bounded coldest-first batch
+  with translations revoked before copying and tags preserved (RC-024), and
+  ages resident plus compressed state atomically enough for later ladder
+  decisions (RC-025). Recompression batches are owner-aware, and loader-memory
+  composition uses validated linkage when installing process images. Hosted
+  memory-catalog keys and power-cycle evidence exercise part of the boundary.
+  Host scale tests only; no linked kernel pressure thread or page-table
+  composition completed end to end. No status change.
 
 - Folded at 15783 (the change of 15723, RC-020; read, not run),
   §13.6. Compressed-pool victim evacuation is now a bounded pass:
@@ -10413,6 +10638,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §15 Synchronization — Mechanism
 
+- Folded at 16161 (the changes of 15976, 15997, 16156 and 16159; read, not
+  run), §15. Successor unpark tokens are preserved rather than collapsing a
+  handoff into the wrong waiter generation, and blocking IPC evidence now
+  proves the park occurs outside memory serialization. TarwinSyncAdvanced is
+  checked under the kernel profile and KCore supplies the complete
+  atomic-ordering forms needed to express exact publication/acquisition
+  ordering. These are mechanism and compile checks; no target lockup or
+  contention suite accepted the synchronization subsystem. No status change.
+
 - Folded at 15783 (the changes of 15720 and 15777, SY-034; read, not
   run), §15.1. Edge-queue wake completion is now two edges in code:
   publisher removal from the FIFO, then owner-side `consumeWake`. A
@@ -10811,6 +11045,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     periods are still driven only on demand.
 
 ### §16 Inter-process communication — Mechanism
+
+- Folded at 16161 (the changes of 15913, 15927, 15935, 15985, 15997, 15998 and
+  16125; read, not run), §16. Startup endpoint consumption is atomic in the
+  boot service table, asynchronous ring calls route through a fixed table
+  rather than ad hoc provider lookup, and large-message capture preparation is
+  moved outside object locks and channel operations. Blocking IPC is proven to
+  park outside memory serialization, persistent large-message precapture
+  ownership is tested, and boot wiring now proves registry capacity and
+  object-identity admission before startup writes. This narrows ordering and
+  capture hazards in the mechanism. No booted channel population or
+  cross-service throughput gate changed. No status change.
 
 - Folded at 15783 (the change of 15744; read, not run), §16.1 and
   §34.1. The hosted channel-message case now publishes the exact
@@ -11757,6 +12002,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §17 Time and timers — Partial
 
+- Folded at 16161 (the changes of 15897, 16079 and 16147; read, not run),
+  §17.2. Deep timer mutation is now mutation-and-replan: owning-CPU arm, rearm,
+  cancellation, publication and withdrawal reprogram the same lane's comparator
+  before returning, while a remote publisher kicks only for exact
+  earlier-or-unproven deadline evidence (restored as TS-173). Comparator
+  interrupt service is split so lane-owned queues drain before external owners
+  drain and republish their own queues ahead of the single comparator write
+  (TS-172). Scheduler wake composition now uses those deadline centres. Host
+  tests and embedded composition evidence only; no architectural timer hardware
+  ran the complete scheduler. No status change.
+
 - Folded at 15710 (the changes of 15654, 15688 and 15693; read, not
   run), §17.2. The deep-timer package composes clock publication with
   per-CPU lane propagation in one serialized transition (the TS-166
@@ -12384,6 +12640,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   or "precise". The status stays Partial.
 
 ### §18 Interrupts, exceptions and traps — Partial
+
+- Folded at 16161 (the change of 16155; read, not run), §18. The hosted
+  architecture now composes exception lifecycle through termination instead of
+  treating exception delivery as an isolated report: the hosted probe can
+  enter, observe and end a faulting execution with the same state transitions a
+  kernel composition must preserve. This is hosted mechanism evidence only; the
+  real interrupt controllers, trap admission and target exception suites of the
+  section remain incomplete. No status change.
 
 - Folded at 15365 (the change of 15321, AA-085; read, not run), §18.3.
   Stage-one aarch64 invalidation now distinguishes ASID-tagged user
@@ -13046,6 +13310,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   running §18.3/§23.1 path. Status unchanged.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
+
+- Folded at 16161 (the changes of 15912, 15992, 15999, 16073, 16144, 16153 and
+  16160; read, not run), §19 with DeviceKit §§8.5 and 10.2. USB configuration
+  selection now falls back across bandwidth-refused configurations in
+  deterministic power-plus-bandwidth order (PD-135), and over-current retracts
+  the device, refuses further reset/enumeration while the condition persists
+  and recovers when it clears (PD-136). Driver restart state zeroing is an
+  exact-token idempotent asynchronous operation whose manager-side failure is
+  shell invariant failure rather than driver failure (DV-148). virtio-blk
+  multi-queue composition, virtio PCI transport establishment with MSI-X vector
+  binding, Adreno device facts and the xHCI mass-storage boot transport add
+  mechanism coverage. None is physical-device evidence. No status change.
 
 - Folded at 15879 (the change of 15836, PD-134; read, not run), USB
   power budgeting in DeviceKit §10.2. A bus-powered hub's upstream
@@ -14839,6 +15115,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   section's enumeration/composition gaps stand. Status unchanged.
 ### §20 Storage — Partial
 
+- Folded at 16161 (the changes of 15936, 15991, 15995, 15999, 16000 and 16160;
+  read, not run), §20.2 and §20.3. Block-scheduler fuzzing now exercises the
+  scheduler as a hostile-input surface, process I/O ceilings project into QoS,
+  and TRFS block composition enforces issuer QoS. virtio-blk multi-queue
+  composition and the xHCI mass-storage boot transport extend the device path.
+  TRFS journal writeback now has mutation epochs and torn power-cut recovery
+  oracles over authenticated reads, rewrites and reservation boundaries. The
+  block-QoS case-layout normalisations of 16135, 16148 and 16150 are mechanical
+  test-tree repairs with no rule change. Host and fixture evidence only; no
+  mounted-volume crash or device performance gate is newly accepted.
+  No status change.
+
 - Folded at 15879 (the changes of 15788, ST-087, and 15799; read, not
   run), §20.2 and §20.3. Block QoS thread reporting is explicitly one
   mutable atomic snapshot: producing the effective class may first fold
@@ -15472,6 +15760,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rescans, as ST-078 records. Status unchanged.
 
 ### §21 Networking — Partial
+
+- Folded at 16161 (the changes of 15930, 15931, 15944, 15949 and 15964; read,
+  not run), §21.1. TCP now has passive opens and SYN-cookie behavior in the
+  transport core, including exact listener admission behavior under hostile SYN
+  pressure. IPv6 source selection follows RFC 6724 ordering, stream connections
+  use a fixed slab layout, and scale conformance covers connection/probe
+  populations plus paired TCP traffic. These are transport mechanism and scale
+  measurements; the conformance machines still lack the reference device and
+  external-network evidence required for the section's stronger rows. No status
+  change.
 
 - Folded at 15879 (the change of 15795; read, not run), §21 with
   §34.1. `net.packetdrill` is now an on-target guest case on each
@@ -16591,6 +16889,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Open exchange ran on a target, and §21 remains Partial.
 ### §22 GPU and accelerator support — Partial
 
+- Folded at 16161 (the changes of 16153 and 16161; read, not run), §22 with
+  §24.3. Adreno KMetal discovery now carries exact device facts for the GMEM
+  extent, counter width and placement evidence instead of treating the hardware
+  as a generic renderer. tvmm's virtio-gpu stopped state now records the
+  host-resource-free boundary, making snapshot ownership explicit where a host
+  GPU resource can disappear independently of the device model. No physical
+  Adreno/KMetal composition or guest graphics conformance ran. No status
+  change.
+
 - Folded at 15879 (the change of 15791, GP-085; read, not run), §22.1
   and §22.7. KMetal memory composition now validates the memory
   manager's exact object rather than a driver-restated one. System-memory
@@ -17386,6 +17693,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §23 The hypervisor — Partial
 
+- Folded at 16161 (the change of 16142; read, not run), §23.6. Nested entry
+  reflection semantics are corrected at the instruction boundary: a reflected
+  inner exit completes the guest hypervisor's `enterGuest`, an outer-consumed
+  exit does not, and outer machine work is not counted as outer guest
+  instructions. This makes the HV-034 register-page contract match the
+  trap-and-redirect semantics it already claimed. Host execution of the exact
+  TVISA engine only; no hardware nested virtualization port ran. No status
+  change.
+
 - Folded at 15879 (the change of 15824, HV-034; read, not run), §23.6.
   `tarwin-hv/nested` now implements one architecture-neutral
   trap-and-redirect nested-virtualization contract. A guest hypervisor's
@@ -17920,6 +18236,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   remain unproven end to end.
 
 ### §24 The reference virtual machine monitor — Partial
+
+- Folded at 16161 (the changes of 15948, 16119, 16144 and 16161; read, not
+  run), §24.4. tvmm snapshots now include virtio-iommu control state and
+  validate snapshot bus-master state across the PCI function models, so
+  restoration cannot silently resume a device whose DMA authority or control
+  queue epoch does not match the saved machine. virtio PCI multi-queue
+  transport establishment and MSI-X vector binding improve the guest-device
+  transport composition, and virtio-gpu stopped state now records the
+  host-resource-free boundary. These are model/wire mechanisms; no migration or
+  physical passthrough acceptance changed. No status change.
 
 - Folded at 15783 (the change of 15731; read, not run), §24.2 and
   §24.3. `tvmm/devices` gains transport-independent virtio-vsock and
@@ -18869,6 +19195,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §25 Security — Partial
 
+- Folded at 16161 (the changes of 15945, 16007, 16118 and 16145; read, not
+  run), §25.3 and §25.6. Verified-probe sealing now synchronizes instruction
+  fetch before writable-to-executable publication and treats verification
+  storage as untrusted input rather than a safe side copy. Live PCR validation
+  uses one exact TPM2_PCR_Read selection for SHA-256 PCRs 8 through 12,
+  validates the complete response shape and binds the allocation-free
+  measurement state into the hosted attestation-service adapter (SE-071).
+  On-target security conformance cases expanded, and the tarboot TCG
+  developer-mode measurement test was corrected. No production measured-boot
+  chain or physical TPM acceptance is claimed. No status change.
+
 - Folded at 15783 (the change of 15768, SE-070; read, not run),
   §25.2.1. `tarwin-security/hosted` now composes the protection-key
   form of the gated writer as `HostedKeyedProtectedData`:
@@ -19637,6 +19974,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   reads or attests the byte in a linked boot, and the signer/attestation
   composition gaps stand. Status unchanged.
 ### §26 Power and thermal management — Mechanism
+
+- Folded at 16161 (the changes of 15897, 15981, 15993 and 16127; read, not
+  run), §26.1 and §26.2. Deep timer idle evidence now fails closed when
+  deadline state is unproven, so idle selection does not confuse absence of
+  evidence with an infinite sleep. Terminal power-off/reset primitives are
+  exact on rv64 SBI and x64 ACPI, hosted memory catalog power-cycle conformance
+  exercises state replacement, and hosted conformance now covers wake and
+  thermal policy paths. The power-port test-tree normalisations of 16131, 16132
+  and 16136 are mechanical and add no behavior. No board power plane or
+  physical thermal actuator evidence changed. No status change.
 
 - Folded at 15879 (the change of 15792, TH-004 and TH-005; read, not
   run), §26.4. Thermal propagation is now multi-cluster and ordered as
@@ -20549,6 +20896,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   or linked kernel performs the transition. Status unchanged.
 ### §27 Probes — Partial
 
+- Folded at 16161 (the changes of 15931, 15945 and 15996; read, not run), §27.2
+  and §27.4. Probe populations are now part of scale conformance, and
+  probe-image sealing/verification storage is hardened as recorded in section
+  25. The central log now records PR-057's canonical shared-ring memory
+  implementation and PR-061's instruction-fetch-synchronization rule; those
+  rows document existing mechanism rather than adding a new compile-service
+  path in this interval. No end-to-end signed-probe production composition or
+  physical performance-counter acceptance changed. No status change.
+
 - Folded at 15879 (the change of 15785, PR-060; read, not run), §27.4
   with §25.3. Live verified-probe train trust is now a two-slot
   canonical-wire revocation directory: an authenticated train member is
@@ -21100,6 +21456,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   site; those gaps of this section stand unchanged.
 
 ### §28 Observability and debugging — Partial
+
+- Folded at 16161 (the change of 15996; read, not run), §28.4 and §28.5. The
+  central decision log now records OB-092, OB-093 and OB-101 through OB-106:
+  service-owned Perfetto track UUID allocation, the per-CPU probe instruction
+  meter, exact polled Ethernet/IPv4/TCP wire forms, one-connection
+  stop-and-wait debugger transport, network and serial composition boundaries,
+  exact control-C ownership and canonical kernel trace/log ring consumption.
+  These are centralizations of decisions for mechanism already implemented
+  elsewhere in the tree, not new target evidence in this sequence. The missing
+  production debug-service composition and live target debugging evidence
+  stand. No status change.
 
 - Folded at 15710 (the change of 15629; read, not run), §28.1. The
   kernel log and trace rings gain composed consumers: output
@@ -21977,6 +22344,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   itself was already folded at 5684 and stands; nothing in source or
   target behavior changed here.
 ### §29 Updates and soft reboot — Mechanism
+
+- Folded at 16161 (the change of 15982; read, not run), §29.2 and §29.3. UP-065
+  and UP-066 are now central: system-service restart orders stops and starts
+  while preserving exact binding ownership across failures, and staged
+  train-download bytes restore only the authenticated prefix the checkpoint
+  covers rather than scanning or trusting the whole staging file. The
+  corresponding implementation changes were already folded when they landed;
+  this sequence repairs the central evidence record. No update-service behavior
+  changed. No status change.
 
 - Folded at 15783 (the change of 15779, UP-066; read, not run),
   §29.1. A download store now restores staged bytes as well as the
@@ -22991,6 +23367,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §30 Panics, watchdogs and recovery — Partial
 
+- Folded at 16161 (the changes of 15929 and 16002; read, not run), §30.2 with
+  §34. The boot-chain evidence harness now validates the hard-lockup boot probe
+  and CPU bring-up probe plans end to end as composition evidence. This checks
+  that the probes the kernel expects are present and consistently wired; it is
+  not a live hardware watchdog timeout, a physical panic-record capture or a
+  reference-ISA recovery acceptance. No status change.
+
 - Folded at 15879 (the change of 15789, PN-066 and PN-067; read, not
   run), §30.3 with §6.5 rule 4 and §6.6. x64 recovery evidence catches
   up with the other two architectures in two distinct forms. The live
@@ -23727,6 +24110,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   register still use the legacy sequence, and the panic path's other
   composition gaps stand.
 ### §31 LibTessera on Tarwin — Partial
+
+- Folded at 16161 (the change of 16117; read, not run), §31. LibTessera's
+  user-side wire validators now treat service, object and thread names plus
+  namespace paths as UTF-8 before entry, reject malformed input at the first
+  bad byte and enforce the namespace component/path syntax rather than passing
+  arbitrary bytes into kernel calls. Unicode names remain valid and ordered by
+  their exact wire bytes. This is user-side validation only; it does not widen
+  any kernel wire format or prove the linked syscall boundary. No status
+  change.
 
 - Folded at 15783 (the change of 15781, LT-069; read, not run),
   §31.1. The native user library no longer decides the
@@ -24674,6 +25066,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §33 Versioning — Mechanism
 
+- Folded at 16161 (the change of 15982; read, not run), §33.5. UP-064 is now
+  central: a deprecated hypervisor declaration remains directly resolvable for
+  at least four years after deprecation and only then resolves through the
+  compatibility shim, with the exact transition version declared and validated
+  rather than inferred. The corresponding implementation was already folded
+  when it landed; this sequence repairs the central evidence record. No status
+  change.
+
 - Folded at 15526 (the change of 15415; read, not run), §33. The
   deprecated hypervisor declarations are versioned: a hypervisor-domain
   declaration's availability is answered per introduction train and
@@ -24918,6 +25318,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   status change.
 
 ### §34 Conformance and performance — Gap
+
+- Folded at 16161 (the conformance changes of the interval; read, not run),
+  §34.1. The interval adds exact edge oracles for launch/job, vector state,
+  thread-control blocks and call observers; target probes for x64 and rv64
+  user-mode system-call entry; hard-lockup and CPU bring-up composition
+  validation; expanded on-target security cases; hosted power wake/thermal and
+  exception lifecycle suites; TCP connection, paired-traffic and probe scale
+  populations; block-scheduler fuzzing; image reproducibility and embedded
+  loader probes; boot-chain/platform integration wiring; and mechanical
+  case-layout normalisation for power ports and block QoS. Each is useful
+  narrow evidence, and several now run on emulated targets, but no §34 suite
+  result or performance gate has been accepted on a reference ISA and the
+  release-blocking conformance rows still stand. No status change.
 
 - Folded at 15879 (the change of 15879, FZ-046 and FZ-047; read, not
   run), §34.1. The central decision log now defines what the TRFS
@@ -26241,6 +26654,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Repaired at 16161 in this increment. Five physically truncated central rows
+  were restored byte for byte from their last complete landed states: DV-082
+  from 2188, DV-120 from 11392, GP-066 from 11966, AX-069 from 13854 and EX-200
+  from 15764. Byte-identical duplicate copies of SY-005, EX-106, MM-239,
+  RC-017, RC-018, NET-102, IM-058, IM-059 and BO-101 were removed. The
+  deep-timer decision introduced at 15897 had collided with the unrelated
+  capacity-weighted frequency decision already named TS-169 and was later lost
+  by conflict repair; its text is restored unchanged as TS-173. The row scan
+  after repair finds no truncated row and no byte-identical duplicate row.
+  Distinct colliding identifiers AR-045, RC-014 and SY-001 still require
+  implementer renumbering, and `TARWIN-CHANGES.md` still cites TS-169 for the
+  deep-timer change because that file is outside this request's owned paths. No
+  specification text changed.
 
 - Rechecked at 15432. Some rows lost in round 107 are present again
   (TL-003, AC-048 and GP-082 are at `docs/decisions.md:2600`, `:2624`

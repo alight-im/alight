@@ -74,13 +74,18 @@ Implemented suites so far:
 | `power.thermal` | Thermal-zone band selection, fail-closed frequency actuation, escalation allowances and scheduler-class protection |
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog
-keys, because the catalog's syscall coverage cases require the full valid and
-invalid call populations):
+keys: the syscall coverage cases require the full valid and invalid call
+populations, and the security cases below prove the hosted machine mechanism
+rather than the kernel security composition the acceptance keys require):
 
 | Key | Content |
 | --- | --- |
 | `hosted.syscall.dispatch-origin-arguments` | LibTessera origin enforcement, assigned-number and signature refusals, x64 argument tails, observer pairing, process-exit handoff and ISA result discipline |
 | `hosted.syscall.user-copy-fault-isolation` | Byte-granular copies, argument-word alignment and endianness, range preflight, failed-input zeroing and primitive-backed dispatcher composition |
+| `hosted.security.user-memory` | Hosted execution controls: open kernel access before enablement, exact privileged faults after it and the checked user-copy window still open |
+| `hosted.security.control-flow` | Landing-pad enforcement in declared kernel code plus exact key/modifier/signature pointer authentication |
+| `hosted.security.shadow-stack` | Strict call/return matching, mismatch non-consumption and user-fault versus kernel-panic disposition |
+| `hosted.security.speculation` | Per-model entry history clearing and exact same-job versus cross-job prediction-barrier behavior |
 
 Build and test with the usual capped commands, for example
 `nice -n 10 swift test -j 2 --filter RunnerTests` from this directory.

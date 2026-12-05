@@ -51,7 +51,7 @@ let linuxInfra: Set<String> = [
 let releaseProducts: [String: [String: [String]]] = [
     "apps/kcode/CLI": ["macos": ["kcode"]],
     "infrastructure/cairn-swift": [
-        "macos": ["cairnd", "cairn", "cairn-bench", "cairn-file-provider"],
+        "macos": ["cairnd", "cairn", "cairn-bench", "CairnFileSystem"],
         "linux": ["cairn", "cairnd", "cairn-bench"],
     ],
     "infrastructure/meshscale": [
@@ -59,6 +59,10 @@ let releaseProducts: [String: [String: [String]]] = [
                   "meshscale-signal", "meshscale-relay"],
         "linux": ["meshscaled", "meshscale", "meshscale-management",
                   "meshscale-signal", "meshscale-relay"],
+    ],
+    "tessera-packages/tarwin/tarwin-image": [
+        "macos": ["tarwin-image-link", "tarwin-image-sign", "tarwin-image-stage"],
+        "linux": ["tarwin-image-link", "tarwin-image-sign", "tarwin-image-stage"],
     ],
 ]
 
@@ -116,7 +120,10 @@ func coveredPlatforms(_ path: String) -> Set<String>? {
     case "apps": return macos
     case "infrastructure": return linuxInfra.contains(path) ? macosLinux : macos
     case "languages": return macosLinux
-    case "tessera-packages": return macos
+    case "tessera-packages":
+        // tarwin-image publishes Linux host tools, so its tests run there
+        // too rather than letting the release matrix be the first Linux build.
+        return path == "tessera-packages/tarwin/tarwin-image" ? macosLinux : macos
     default: return nil
     }
 }
@@ -270,6 +277,30 @@ if let releaseInfo = releaseInfoPath {
     guard FileManager.default.fileExists(atPath: manifestPath) else {
         releaseError("\(releaseInfo) has no Package.swift in this checkout")
     }
+    // The workflow runs on the public mirror. Even with a checkout missing
+    // an unmirrored package (caught above), keep the boundary explicit so a
+    // mirrored-path mistake cannot turn release automation into a way to
+    // publish a private package's binaries.
+    let allowListPath = (root as NSString)
+        .appendingPathComponent("GITHUB_MIRROR_ALLOW_LIST.txt")
+    guard let allowList = try? String(contentsOfFile: allowListPath,
+                                      encoding: .utf8) else {
+        releaseError("GITHUB_MIRROR_ALLOW_LIST.txt is missing from this checkout")
+    }
+    var mirrorPublished = false
+    for rawLine in allowList.split(separator: "\n") {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if line.isEmpty || line.hasPrefix("#") { continue }
+        guard let entry = line.split(separator: " ").first.map(String.init)
+        else { continue }
+        if releaseInfo == entry || releaseInfo.hasPrefix(entry + "/") {
+            mirrorPublished = true
+            break
+        }
+    }
+    if !mirrorPublished {
+        releaseError("\(releaseInfo) is not published to the GitHub mirror")
+    }
     // A release tag is `<package-word>-<numeric version>`, e.g.
     // `meshscale-26.11.4`. Refusing a malformed tag here — before any
     // builder starts — keeps a typo from burning the whole matrix only to
@@ -285,17 +316,31 @@ if let releaseInfo = releaseInfoPath {
                 "tag '\(tag)' is not <package>-<major>.<minor>[.patch]")
         }
     }
+    // Release products are a hand-maintained allowlist. Check each one
+    // against the package manifest before any builder starts: a renamed or
+    // removed executable must fail the plan, not the last matrix job.
+    let declaredExecutables = Set(groups(
+        "\\.executable\\s*\\(\\s*name:\\s*\"([^\"]+)\"",
+        in: manifests[releaseInfo] ?? ""))
+    for platform in products.keys.sorted() {
+        for product in products[platform] ?? [] {
+            if !declaredExecutables.contains(product) {
+                releaseError(
+                    "\(releaseInfo) does not declare executable product '\(product)'")
+            }
+        }
+    }
     let base: [String: Any] = [
         "name": names[releaseInfo] ?? releaseInfo,
         "path": releaseInfo,
         "slug": slug(releaseInfo),
     ]
-    emit("macos", (products["macos"] ?? []).map { product -> [String: Any] in
+    let macosEntries = (products["macos"] ?? []).map { product -> [String: Any] in
         var entry = base
         entry["product"] = product
         return entry
-    })
-    emit("linux", (products["linux"] ?? []).flatMap { product in
+    }
+    let linuxEntries = (products["linux"] ?? []).flatMap { product in
         linuxRunners.map { runner -> [String: Any] in
             var entry = base
             entry["product"] = product
@@ -303,7 +348,22 @@ if let releaseInfo = releaseInfoPath {
             entry["arch"] = runner["arch"]
             return entry
         }
-    })
+    }
+    var artifactNames: [String] = []
+    for entry in macosEntries {
+        if let product = entry["product"] as? String {
+            artifactNames.append("\(product)-macos-arm64")
+        }
+    }
+    for entry in linuxEntries {
+        if let product = entry["product"] as? String,
+           let arch = entry["arch"] as? String {
+            artifactNames.append("\(product)-linux-\(arch)")
+        }
+    }
+    emit("macos", macosEntries)
+    emit("linux", linuxEntries)
+    emit("artifacts", artifactNames)
     exit(0)
 }
 

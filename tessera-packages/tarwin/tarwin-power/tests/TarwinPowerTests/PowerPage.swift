@@ -79,4 +79,46 @@ final class PowerPageTests: XCTestCase {
     XCTAssertFalse(writer.publish(sample(43)) { XCTFail() })
     XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(rebasing: page[1...])))
   }
+
+  func testThermalPublicationPreservesTheRestOfThePowerSample() throws {
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    var writer = PowerPageWriter(initializing: page)!
+    var notifications = 0
+
+    // The thermal producer never invents the power-service baseline.
+    XCTAssertFalse(
+      writer.publishThermalState(.critical, cpuThrottle: 80, updated: 1) { notifications += 1 })
+    XCTAssertEqual(notifications, 0)
+    XCTAssertNil(readPowerPage(UnsafeRawBufferPointer(page)))
+
+    let baseline = sample(100)
+    XCTAssertTrue(writer.publish(baseline) {})
+    XCTAssertTrue(
+      writer.publishThermalState(.fair, cpuThrottle: 12, updated: 140) {
+        notifications += 1
+        XCTAssertEqual(
+          readPowerPage(UnsafeRawBufferPointer(page)),
+          PowerSample(
+            percent: baseline.percent, state: baseline.state, external: baseline.external,
+            thermal: .fair, lowPower: baseline.lowPower,
+            timeToEmpty: baseline.timeToEmpty, timeToFull: baseline.timeToFull,
+            drawMilliwatts: baseline.drawMilliwatts, cpuThrottle: 12,
+            gpuThrottle: baseline.gpuThrottle, updated: 140))
+      })
+    XCTAssertEqual(notifications, 1)
+
+    // A bad throttle or an older evaluation cannot erase the good page.
+    XCTAssertFalse(
+      writer.publishThermalState(.critical, cpuThrottle: 101, updated: 141) { notifications += 1 })
+    XCTAssertFalse(
+      writer.publishThermalState(.critical, cpuThrottle: 80, updated: 139) { notifications += 1 })
+    XCTAssertEqual(notifications, 1)
+    let published = try XCTUnwrap(readPowerPage(UnsafeRawBufferPointer(page)))
+    XCTAssertEqual(published.thermal, .fair)
+    XCTAssertEqual(published.cpuThrottle, 12)
+    XCTAssertEqual(published.gpuThrottle, baseline.gpuThrottle)
+    XCTAssertEqual(published.percent, baseline.percent)
+    XCTAssertEqual(published.updated, 140)
+  }
 }

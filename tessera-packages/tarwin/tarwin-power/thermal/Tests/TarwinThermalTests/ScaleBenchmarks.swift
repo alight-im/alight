@@ -175,4 +175,30 @@ final class ThermalPressureScaleBenchmarkTests: XCTestCase {
       large, small * 3,
       "thermal-evidence-refresh cost grew from \(small) to \(large) ns per batch when capacity grew")
   }
+
+  /// A thermal revision reads and republishes the same fixed nine-word page
+  /// however many evaluations came before it; history must not become cost.
+  func testPowerPageThermalRevisionCostDoesNotGrowAtScale() throws {
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    var writer = PowerPageWriter(initializing: page)!
+    let baseline = PowerSample(
+      percent: 80, state: 1, external: 0, thermal: .nominal, lowPower: false,
+      timeToEmpty: 0, timeToFull: 0, drawMilliwatts: 1_000, cpuThrottle: 0,
+      gpuThrottle: 0, updated: 0)!
+    XCTAssertTrue(writer.publish(baseline, notify: {}))
+    let evaluation = ThermalZoneEvaluation(
+      band: .serious, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: true)
+    var failures = 0
+    let measured = Self.batches(iterations: 8_000, batch: 1_000) { iteration in
+      let time = UInt64(iteration + 1)
+      if !writer.publishThermalEvaluation(evaluation, cpuThrottle: 33, at: time, notify: {})
+        || readPowerPage(UnsafeRawBufferPointer(page))?.updated != time
+      {
+        failures &+= 1
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    Self.checkScale(measured, batch: 1_000, iterations: 8_000, "power-page thermal revision")
+  }
 }

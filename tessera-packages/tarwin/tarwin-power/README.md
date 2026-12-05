@@ -32,7 +32,7 @@ For a zone described by firmware, build its `ThermalTrip` table (devicetree mill
 
 ClusterGovernor programs a board-supplied frequency ceiling before admitting dispatches, either from caller-pinned zone snapshots or directly from a `ThermalZoneEvaluation`. Share one serialized governor per cluster. Its fixed-window CPU-ns reservations are pooled across the cluster's CPUs, charged to the class cap even when admitted before a band change, and stop at the window boundary. The worst applicable firmware/sensor zone wins. A failed actuator denies new dispatch slices. The platform must enforce the ceiling on already running CPUs, preempt at the admitted slice boundary, and supply certified OPPs and budget parameters. `thermalThrottlePolicy` exports the same escalation to the scheduler: frequency-only pressure in Fair, Background/Utility restriction in Serious, an added UserInitiated cap in Critical, and never a quota for UserInteractive or Deadline work.
 
-The single-writer PowerPageWriter publishes the existing LibTessera §18.1 64-byte PowerInfo record and the 64-bit refresh sequence at offset 64 of a fresh, pinned 4096-byte page. Give clients read-only mappings only after the first sample. Publication precedes notification; readers retry at most eight times and never accept an interrupted refresh. Native scheduler dispatch, sensor/actuator hardware, read-only mapping grants and physical 10,000-cycle endurance are not demonstrated by the package tests.
+The single-writer PowerPageWriter publishes the existing LibTessera §18.1 64-byte PowerInfo record and the 64-bit refresh sequence at offset 64 of a fresh, pinned 4096-byte page. Give clients read-only mappings only after the first sample. Publication precedes notification; readers retry at most eight times and never accept an interrupted refresh. `publishThermalState` revises only the thermal band, CPU throttle and update time of that published baseline, so the thermal producer cannot erase power-service facts; `PowerPageWriter.publishThermalEvaluation` in `TarwinThermal` applies the zone registry's fail-closed visibility rule before calling it. Native scheduler dispatch, sensor/actuator hardware, read-only mapping grants and physical 10,000-cycle endurance are not demonstrated by the package tests.
 
 ### Power system calls (LibTessera §18.2)
 
@@ -588,8 +588,19 @@ exited.
 - `Power.thermalState(power)`: the state in force (`ThermalStateWord`: the
   state, whether every applicable zone had a fresh sample, how many had
   none, how many apply) and the Boot time of the evaluation that set it.
-  The service publishes it in the power page. It is a stored answer: a
-  sample changes it at the kernel's next poll.
+  It is a stored answer: a sample changes it at the kernel's next poll.
+
+The service-facing PowerInfo page is revised, never reconstructed by the
+thermal producer. After the power service has published the baseline power
+sample, `PowerPageWriter.publishThermalEvaluation` writes the evaluation's
+fail-closed visible band and the machine-wide CPU throttle chosen by the
+composition while preserving the battery, supply, low-power-mode, time,
+power-draw and GPU fields already present. An incomplete evaluation is
+Critical to processes just as it is to the cluster governors. The revision
+fails before a baseline publication rather than inventing power-service
+facts, refuses a throttle outside the ABI range or a regressing Boot time,
+changes nothing in either case and notifies only after a coherent page is
+visible to readers.
 
 `swift test --filter PowerThermalCallTests` runs them through the real
 handle tables and resource directory; its benchmarks hold a sample, a

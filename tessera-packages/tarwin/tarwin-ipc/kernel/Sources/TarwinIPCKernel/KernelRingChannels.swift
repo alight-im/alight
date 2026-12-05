@@ -356,6 +356,7 @@ public struct KernelRingPortContext<
     var memory = self.memory
     var transfers = self.transfers
     var lifecycle = self.lifecycle
+    var preparedCapture = false
     defer { self.transfers = transfers }
     if count > 64 {
       refusal = 6
@@ -368,8 +369,16 @@ public struct KernelRingPortContext<
         && channelCopyOnWriteEligible(
           address: address, byteCount: Int(length), pageSize: transfers.pageSize)
       // An eligible large payload is never copied into capture storage: its
-      // pages are transferred (Tarwin §16.1).
+      // pages are transferred (Tarwin §16.1). Its sleeping capture is
+      // prepared before the channel and port locks below; the commit only
+      // consumes the prepared token. The submission turn already proved the
+      // channel's Write right for this asynchronous operation, and the final
+      // resolution below still decides whether it remained valid.
       let bytes = copyOnWrite ? nil : byteSpan
+      preparedCapture = copyOnWrite
+      if copyOnWrite {
+        transfers.prepareChannelCapture(address: address, byteCount: Int(length))
+      }
       let captured = unsafe memory.withCaptured(names: names, bytes: bytes) {
         handles, data -> CallResult in
         guard handles.count == Int(count) else {
@@ -464,6 +473,9 @@ public struct KernelRingPortContext<
     if !settled {
       let error = refusal ?? 1
       finish(operation, port: koid) { failed(error) }
+    }
+    if preparedCapture {
+      transfers.finishChannelCapture()
     }
   }
 

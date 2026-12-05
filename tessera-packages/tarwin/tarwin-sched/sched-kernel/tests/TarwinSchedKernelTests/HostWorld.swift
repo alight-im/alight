@@ -27,6 +27,11 @@ struct HostMachine: SchedulerMachine {
     }
     return context.world.noteVectorEnable(unit, thread: thread, mask: mask)
   }
+
+  mutating func schedulerMeasure(_ measure: SchedulerMeasure) {
+    guard let context = Thread.current.threadDictionary["context"] as? HostContext else { return }
+    context.world.noteSchedulerMeasure(measure)
+  }
 }
 
 /// The target meter's clock in the host world. The world's scheduler threads
@@ -96,6 +101,7 @@ final class HostWorld: @unchecked Sendable {
   private var ceiling = UInt64.max
   private var intervalExits: [UInt64] = []
   private var vectorEnables: [(unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8)] = []
+  private var measures: [SchedulerMeasure] = []
   private var enabledVectorUnits = UInt8.max
 
   /// The first-use enable calls the machine model received.
@@ -110,6 +116,24 @@ final class HostWorld: @unchecked Sendable {
   func setEnabledVectorUnits(_ mask: UInt8) {
     power.lock()
     enabledVectorUnits = mask
+    power.unlock()
+  }
+
+  var schedulerMeasures: [SchedulerMeasure] {
+    power.lock()
+    defer { power.unlock() }
+    return measures
+  }
+
+  func clearSchedulerMeasures() {
+    power.lock()
+    measures.removeAll()
+    power.unlock()
+  }
+
+  func noteSchedulerMeasure(_ measure: SchedulerMeasure) {
+    power.lock()
+    measures.append(measure)
     power.unlock()
   }
 

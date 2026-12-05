@@ -85,8 +85,15 @@ final class HostedBlockTests: XCTestCase {
     let p = page(1)
     defer { p.deallocate() }
     XCTAssertFalse(d.write(0, from: .init(p)))
-    XCTAssertFalse(d.flush())
+    XCTAssertTrue(d.flush(), "a read-only image has no dirty write to commit")
     XCTAssertTrue(d.read(0, into: p))
+    let flush = BlockRequest(
+      id: 1, epoch: 1, lba: 0, blocks: 0, queue: 0, op: .flush,
+      qos: .standard, payload: .init())!
+    XCTAssertEqual(
+      HostedBlockDriver(device: d).serve(
+        flush, vectors: .init(start: nil, count: 0), map: { _, _, _ in nil }
+      ).status, .ok)
   }
 
   func testDisksDirectory() throws {
@@ -114,11 +121,15 @@ final class HostedBlockTests: XCTestCase {
     let w = BlockRequest(id: 1, epoch: 1, lba: 10, blocks: 3, queue: 0, op: .fua,
       qos: .standard, payload: pay)!
     XCTAssertEqual(vecs.withUnsafeBufferPointer { drv.serve(w, vectors: $0, map: map) }.status, .ok)
-    XCTAssertEqual(mapped.map(\.1), [false, false], "device reads memory on write")
+    XCTAssertTrue(mapped.contains { $0.0 == 0x8000 && !$0.1 }, "the vector list is a read grant")
+    XCTAssertFalse(mapped.contains { $0.0 != 0x8000 && $0.1 }, "device reads memory on write")
     mem.initializeMemory(as: UInt8.self, repeating: 0)
+    mapped = []
     let r = BlockRequest(id: 2, epoch: 1, lba: 10, blocks: 3, queue: 0, op: .read,
       qos: .standard, payload: pay)!
     XCTAssertEqual(vecs.withUnsafeBufferPointer { drv.serve(r, vectors: $0, map: map) }.status, .ok)
+    XCTAssertTrue(mapped.contains { $0.0 == 0x8000 && !$0.1 }, "the vector list remains device-read")
+    XCTAssertFalse(mapped.contains { $0.0 != 0x8000 && !$0.1 }, "device writes memory on read")
     XCTAssertEqual([mem[0], mem[4096], mem[8192]], [1, 2, 3])
     let big = BlockRequest(id: 3, epoch: 1, lba: 62, blocks: 3, queue: 0, op: .read,
       qos: .standard, payload: pay)!
@@ -130,6 +141,95 @@ final class HostedBlockTests: XCTestCase {
     let f = BlockRequest(id: 4, epoch: 1, lba: 0, blocks: 0, queue: 0, op: .flush,
       qos: .standard, payload: .init())!
     XCTAssertEqual(drv.serve(f, vectors: .init(start: nil, count: 0), map: map).status, .ok)
+  }
+
+  func testDriverPreservesByteOrderAcrossVectorsSplitInsideBlocks() throws {
+    let dev = try HostedBlockDevice.create(path: dir + "/split.img", blocks: 64)
+    let drv = HostedBlockDriver(device: dev)
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * 4096, alignment: 16)
+    let expected = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * 4096, alignment: 16)
+    let list = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 16, alignment: 16)
+    defer {
+      backing.deallocate()
+      expected.deallocate()
+      list.deallocate()
+    }
+    for i in 0..<backing.count {
+      backing[i] = UInt8(truncatingIfNeeded: i &* 33 &+ i / 17)
+      expected[i] = backing[i]
+    }
+    let base = UInt64(UInt(bitPattern: backing.baseAddress!))
+    let sizes: [UInt32] = [1500, 3000, 500, 3192]
+    var vectors: [BlockDmaVector] = []
+    var offset: UInt64 = 0
+    for size in sizes {
+      vectors.append(BlockDmaVector(address: base + offset, bytes: size))
+      offset += UInt64(size)
+    }
+    let listAddress = UInt64(UInt(bitPattern: list.baseAddress!))
+    let map: HostedBlockDriver.Map = { address, bytes, _ in
+      if address == listAddress {
+        return bytes == UInt64(list.count) ? list : nil
+      }
+      var position: UInt64 = 0
+      for vector in vectors {
+        if address == vector.address, bytes == UInt64(vector.bytes) {
+          return UnsafeMutableRawBufferPointer(
+            start: backing.baseAddress! + Int(position), count: Int(bytes))
+        }
+        position += UInt64(vector.bytes)
+      }
+      return nil
+    }
+    let payload = BlockPayload(list: listAddress, vectors: UInt32(vectors.count))
+    let write = BlockRequest(
+      id: 1, epoch: 1, lba: 20, blocks: 2, queue: 0, op: .write,
+      qos: .standard, payload: payload)!
+    XCTAssertEqual(
+      vectors.withUnsafeBufferPointer { drv.serve(write, vectors: $0, map: map) }.status, .ok)
+    let direct = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * 4096, alignment: 16)
+    defer { direct.deallocate() }
+    XCTAssertTrue(dev.read(20, into: direct))
+    XCTAssertEqual(Array(direct), Array(expected), "the image itself holds vector-order bytes")
+    backing.initializeMemory(as: UInt8.self, repeating: 0)
+    let read = BlockRequest(
+      id: 2, epoch: 1, lba: 20, blocks: 2, queue: 0, op: .read,
+      qos: .standard, payload: payload)!
+    XCTAssertEqual(
+      vectors.withUnsafeBufferPointer { drv.serve(read, vectors: $0, map: map) }.status, .ok)
+    XCTAssertEqual(Array(backing), Array(expected))
+  }
+
+  func testDriverRefusesOverlappingVectors() throws {
+    let dev = try HostedBlockDevice.create(path: dir + "/overlap.img", blocks: 64)
+    let drv = HostedBlockDriver(device: dev)
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * 4096, alignment: 16)
+    let list = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * 16, alignment: 16)
+    defer {
+      backing.deallocate()
+      list.deallocate()
+    }
+    backing.initializeMemory(as: UInt8.self, repeating: 0)
+    let base = UInt64(UInt(bitPattern: backing.baseAddress!))
+    let vectors = [
+      BlockDmaVector(address: base, bytes: 4096),
+      BlockDmaVector(address: base + 2048, bytes: 4096),
+    ]
+    let listAddress = UInt64(UInt(bitPattern: list.baseAddress!))
+    let map: HostedBlockDriver.Map = { address, bytes, _ in
+      if address == listAddress { return bytes == UInt64(list.count) ? list : nil }
+      guard address >= base, bytes <= UInt64(backing.count),
+        address - base <= UInt64(backing.count) - bytes
+      else { return nil }
+      return UnsafeMutableRawBufferPointer(
+        start: backing.baseAddress! + Int(address - base), count: Int(bytes))
+    }
+    let write = BlockRequest(
+      id: 1, epoch: 1, lba: 20, blocks: 2, queue: 0, op: .write, qos: .standard,
+      payload: BlockPayload(list: listAddress, vectors: UInt32(vectors.count)))!
+    XCTAssertEqual(
+      vectors.withUnsafeBufferPointer { drv.serve(write, vectors: $0, map: map) }.status,
+      .unsupported)
   }
 }
 

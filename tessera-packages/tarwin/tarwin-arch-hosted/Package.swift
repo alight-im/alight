@@ -31,7 +31,7 @@ targets += [
 #endif
 
 let package = Package(
-  name: "TarwinArchHosted", platforms: [.macOS(.v15)],
+  name: "TarwinArchHosted", platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinArchHosted", targets: ["TarwinArchHosted"]),
     .library(name: "TarwinArchHostedMachine", targets: ["TarwinArchHostedMachine"]),

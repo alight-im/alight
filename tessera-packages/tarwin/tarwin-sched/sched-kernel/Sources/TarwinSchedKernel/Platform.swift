@@ -8,8 +8,12 @@ public struct KernelSchedulerThread {
   /// The processor whose run queue holds the thread.
   public internal(set) var resident: Int
   /// The timer that ends the thread's sleep, while it sleeps to a deadline,
-  /// and the processor whose timer queue holds it.
+  /// the deadline it was armed for, and the processor whose timer queue holds
+  /// it. The deadline is kept because the timer may fire late inside its
+  /// slack: section 12.11 measures the wake from when it was owed, not from
+  /// the late interrupt that drained it.
   var sleepTimer: TimerKey?
+  var sleepDeadline: UInt64
   var sleepCPU: Int
   /// The timer is the deadline of a direct operation (`direct`), not of a
   /// sleep: when it fires the platform is asked to end the wait.
@@ -22,6 +26,7 @@ public struct KernelSchedulerThread {
   public init() {
     resident = 0
     sleepTimer = nil
+    sleepDeadline = .max
     sleepCPU = 0
     directWait = false
     directEnd = .resumed

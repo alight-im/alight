@@ -14,6 +14,24 @@ import XCTest
 typealias RingPorts = KernelRingPortContext<
   Host.Machine, Channels, Memory, KernelRetirement<Host.Machine>, ChannelWriteNoPageTransfers
 >
+typealias SnapshotRingPorts = KernelRingPortContext<
+  Host.Machine, Channels, Memory, KernelRetirement<Host.Machine>, HostSnapshotTransfers
+>
+
+private func snapshotRingEnter(
+  _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0
+) -> PortEnterCalls<SnapshotRingPorts> {
+  var channels = Channels(
+    calls: host.context(process, thread: thread, objectWait: true),
+    channels: UnsafePointer(host.channels), transfers: ChannelWriteNoPageTransfers())
+  let context = SnapshotRingPorts(
+    ports: Ports(
+      calls: host.context(process, thread: thread, objectWait: true),
+      ports: UnsafePointer(host.ports), polling: host.polling.map { UnsafePointer($0) }),
+    space: channels, memory: Memory(host: host), lifecycle: channels.retirement(),
+    transfers: HostSnapshotTransfers(host: host))
+  return PortEnterCalls(context: context)
+}
 
 /// One completion as the process reads it from its completion ring.
 struct RingCompletion: Equatable {
@@ -193,6 +211,58 @@ final class RingChannelTests: XCTestCase {
     XCTAssertEqual(user.completions().map(\.error), [0])
     XCTAssertEqual(user.kernel.take(a).bytes, [1, 2])
     XCTAssertEqual(user.enter(), timedOut)
+  }
+
+  /// §16.1: a copy-on-write ring write prepares its sleeping capture before
+  /// the channel commit, consumes that preparation exactly once, and releases
+  /// the operation state after the completion is published.
+  func testRingCopyOnWriteWriteConsumesOnePreparedCapture() {
+    let host = Host(
+      channels: 2, messages: 4, queueBytes: 65_536, userWords: 8192, channelTransfers: true)
+    let process = host.process(handles: 16)
+    let user = ChannelRingUser(host, process)
+    var enterCalls = snapshotRingEnter(host, process)
+    let (a, b) = user.kernel.createPair()
+    user.write(key: 1, a, offset: 4096, count: 16 * 1024)
+    user.read(key: 2, b, offset: 40_960, capacity: 16 * 1024)
+
+    let words: [UInt64] = [user.port, 0]
+    let status = words.withUnsafeBufferPointer {
+      enterCalls.invoke(number: TarwinCall.portEnter, words: $0)
+    }.status
+
+    XCTAssertEqual(status, 0)
+    XCTAssertEqual(
+      user.completions(),
+      [
+        RingCompletion(key: 1, error: 0, result0: 16 * 1024, result1: 0, detail: 0),
+        RingCompletion(key: 2, error: 0, result0: 16 * 1024, result1: 0, detail: 0),
+      ])
+    XCTAssertEqual(host.snapshotBox.events, ["prepare", "capture", "finish"])
+  }
+
+  /// A write refused after its preparation — here by a handle without the
+  /// Transfer right — never consumes the prepared capture; finishing the
+  /// operation releases it exactly once.
+  func testRingCopyOnWriteRefusalReleasesItsPreparedCapture() {
+    let host = Host(
+      channels: 2, messages: 4, queueBytes: 65_536, userWords: 8192, channelTransfers: true)
+    let process = host.process(handles: 16)
+    let user = ChannelRingUser(host, process)
+    var enterCalls = snapshotRingEnter(host, process)
+    let (a, _) = user.kernel.createPair()
+    user.write(key: 1, a, offset: 4096, count: 16 * 1024, names: [0])
+
+    let words: [UInt64] = [user.port, 0]
+    let status = words.withUnsafeBufferPointer {
+      enterCalls.invoke(number: TarwinCall.portEnter, words: $0)
+    }.status
+
+    XCTAssertEqual(status, 0)
+    XCTAssertEqual(
+      user.completions(), [RingCompletion(key: 1, error: 2, result0: 0, result1: 0, detail: 0)])
+    XCTAssertEqual(host.snapshotBox.events, ["prepare", "finish"])
+    XCTAssertTrue(host.snapshotBox.snapshots.isEmpty)
   }
 
   /// §16.1: messages of one channel arrive in the order they were written,

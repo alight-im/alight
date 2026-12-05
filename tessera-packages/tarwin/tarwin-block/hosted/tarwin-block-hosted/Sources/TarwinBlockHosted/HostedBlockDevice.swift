@@ -119,8 +119,10 @@ public final class HostedBlockDevice: @unchecked Sendable {
     return true
   }
 
-  /// Stable-storage barrier: all earlier completed writes are durable.
-  public func flush() -> Bool { !readOnly && Self.fullSync(fd) }
+  /// Stable-storage barrier: all earlier completed writes are durable. A
+  /// read-only image has no writes to commit, so its flush is a successful
+  /// no-op exactly as the block wire's read-only media rule allows.
+  public func flush() -> Bool { readOnly || Self.fullSync(fd) }
 
   /// Returns blocks to the host file system; they read back as zeros.
   public func discard(_ block: UInt64, count: UInt64) -> Bool {
