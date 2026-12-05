@@ -25,7 +25,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Ports.swift`, `PortRings.swift` | Ports and completions; waiting through the mapped rings |
 | `Submissions.swift` | Writing operations to a port's submission ring (section 10.5): waits, timers, channel operations, file and endpoint operations (LT-036), and every other asynchronous call by its number |
 | `Memory.swift` | Memory objects and mappings |
-| `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance) |
+| `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance, exact 31-bit owner identities and wake chaining) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
 | `Time.swift` | Clocks, the time page (`Time.read` of its three clocks never enters the kernel, LT-049), timers |
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |

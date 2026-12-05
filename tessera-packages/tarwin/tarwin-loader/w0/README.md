@@ -63,8 +63,10 @@ machine-specific receipt under the protected system pin and trusted clock.
 The accepted TIRA has four disjoint, uncompressed, hash-verified members:
 `boot.json`, `kernel`, `tessera.init` and `LibTessera`. Each native image has
 its own verified TSG1. The userspace subset has one file-backed RX load per
-image, no grants, TLS, runtime lookups or dispatch slots; init has one eager
-function import inside RELRO, and the framework has no entry or imports.
+image, no grants, TLS, runtime lookups, dispatch slots or initializer tables;
+init has one eager function import inside RELRO, and the framework has no
+entry or imports. A `.tirinit` table is outside the restricted intake rather
+than work the handoff may skip.
 The result borrows the same immutable member bytes, gives the exact RX
 intervals **as RVAs**, and resolves an import slot to a tagged export RVA.
 `archiveSHA256` covers the complete TIRA (excluding its detached signature);
@@ -111,7 +113,9 @@ the published log prefix, derives the transaction from the authenticated
 `initSHA256`, measures the pinned init member through TarwinBoot's TPM event
 sequence, and appends one `tessera.init` event. A mismatch is refused before
 any TPM command or log mutation; a transaction failure stops the measurement
-log and is never retried for entry.
+log and is never retried for entry. Success returns an opaque
+`W1InitMeasurementProof` bound to the exact archive; copying the digest does
+not make one.
 `set.installUserImages(plan:processMemory:libraryMemory:signer:)` stages the
 two verified ELF members into exact, disjoint private reservations indexed by
 image RVA. It validates the plan, reservation sizes, overlap, RELRO slot and
@@ -147,6 +151,19 @@ mapping. On success the frame alone carries the verified page, file bytes up
 to the end of the segment and zeros beyond it, and the outcome names the
 exact page-aligned fault address and image; publishing it, installing the
 PTE and the entry handoff remain the caller's.
+
+`set.admitInitialUserEntry(plan:measurement:processProtections:bootstrapChannel:)`
+is the loader gate after staging, measurement, page protection and RELRO
+sealing. It requires the measurement proof returned for the same archive,
+revalidates the fixed-tag startup landing pad in the immutable signed init
+ELF, requires both restricted images to be initializer-free, checks exact
+one-byte-per-page protection evidence independent of the images, requires
+the entry page present/read/executable and nonwritable, requires every
+writable-import page sealed present/read-only/nonexecutable, and derives the
+exact LibTessera system-call interval at its placed base. Admission returns
+only the initial PC, bootstrap-channel argument, fixed type tag and
+system-call interval for the thread machine. It neither installs a PTE nor
+enters user mode.
 
 `InteropW1` is **host test data, not a boot set for execution**. Its two
 fresh public pins, UUID, ABI hash, entry tag, export and stub bodies are

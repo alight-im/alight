@@ -188,11 +188,19 @@ public enum OwnerLock {
   public static let waiters: UInt32 = 1 << 31
   public static let ownerMask: UInt32 = waiters - 1
 
-  /// True when the word was free and now names `thread` as owner.
+  @inline(__always)
+  private static func validThread(_ thread: UInt32) -> Bool {
+    thread != 0 && thread & waiters == 0
+  }
+
+  /// True when the word was free and now names `thread` as owner. A thread
+  /// identifier outside bits 0–30 is refused rather than truncated: accepting
+  /// it could make one thread's ownership indistinguishable from another's.
   @inline(__always)
   public static func tryLock(_ word: UnsafePointer<Atomic<UInt32>>, thread: UInt32) -> Bool {
-    word.pointee.compareExchange(
-      expected: 0, desired: thread & ownerMask, ordering: .sequentiallyConsistent
+    guard validThread(thread) else { return false }
+    return word.pointee.compareExchange(
+      expected: 0, desired: thread, ordering: .sequentiallyConsistent
     ).exchanged
   }
 
@@ -202,8 +210,8 @@ public enum OwnerLock {
     _ word: UnsafePointer<Atomic<UInt32>>, thread: UInt32, deadline: UInt64 = Deadline.never,
     kernel: inout LibTessera<G>
   ) throws(TesseraError) {
-    let me = thread & ownerMask
-    guard me != 0, me == thread else { throw TesseraError(.invalidArgument) }
+    guard validThread(thread) else { throw TesseraError(.invalidArgument) }
+    let me = thread
     // Once this thread has slept on the word, others may still be asleep
     // behind it: it then takes the word with the waiters flag kept, so its
     // own unlock wakes the next one.
@@ -231,18 +239,28 @@ public enum OwnerLock {
   }
 
   /// Releases a word `thread` owns, waking one waiter only when the
-  /// waiters flag says there is one.
+  /// waiters flag says there is one. Release is one compare-exchange loop:
+  /// a waiter may publish the flag while the owner is leaving, and dropping
+  /// that publication would break the wake chain.
   public static func unlock<G: NativeGate>(
     _ word: UnsafePointer<Atomic<UInt32>>, thread: UInt32, kernel: inout LibTessera<G>
   ) throws(TesseraError) {
-    let me = thread & ownerMask
-    let (released, seen) = word.pointee.compareExchange(
-      expected: me, desired: 0, ordering: .sequentiallyConsistent)
-    if released { return }
-    guard seen & ownerMask == me, me != 0 else { throw TesseraError(.badState) }
-    // Contended: free the word, then wake one. A woken waiter re-marks the
-    // flag itself if it loses the race, so no wake is lost.
-    word.pointee.store(0, ordering: .sequentiallyConsistent)
-    _ = try kernel.syncWake(address: address(word), count: 1)
+    guard validThread(thread) else { throw TesseraError(.invalidArgument) }
+    let me = thread
+    while true {
+      // The uncontended release remains the single compare-exchange it was
+      // before a waiter arrived. A miss can only mean the waiters flag was
+      // published: no other thread can change the owner field while `me`
+      // owns the word.
+      let (released, seen) = word.pointee.compareExchange(
+        expected: me, desired: 0, ordering: .sequentiallyConsistent)
+      if released { return }
+      guard seen & ownerMask == me else { throw TesseraError(.badState) }
+      guard word.pointee.compareExchange(
+        expected: seen, desired: 0, ordering: .sequentiallyConsistent
+      ).exchanged else { continue }
+      _ = try kernel.syncWake(address: address(word), count: 1)
+      return
+    }
   }
 }

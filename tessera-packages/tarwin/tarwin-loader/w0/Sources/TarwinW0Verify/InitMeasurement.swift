@@ -68,18 +68,22 @@ extension W1BootSet {
   /// `log` is the writable protected log allocation whose first `state.used`
   /// bytes are the published prefix verified with `evidence`; the rest is
   /// exclusive spare capacity. The event label is the member name
-  /// `tessera.init`. False means the measurement did not complete and the
-  /// image must not be entered. If the evidence and prefix do not belong
-  /// together, nothing is attempted and `state` is unchanged. Once the TPM
-  /// transaction begins, failure follows `measureEarlyProcess`: the log is
-  /// stopped rather than continued behind a measurement of unknown outcome.
+  /// `tessera.init`. Nil means the measurement did not complete and the image
+  /// must not be entered. If the evidence and prefix do not belong together,
+  /// nothing is attempted and `state` is unchanged. Once the TPM transaction
+  /// begins, failure follows `measureEarlyProcess`: the log is stopped rather
+  /// than continued behind a measurement of unknown outcome. A successful
+  /// result is opaque typestate proof bound to this archive; the initial-entry
+  /// gate requires that value, not a digest supplied beside the log.
   @available(macOS 26, *)
   @unsafe public func measureInitForEntry<P: TpmPort>(
     evidence: W1FirmwareMeasurementEvidence, port: inout P,
     state: inout MeasurementLog, log: UnsafeMutableRawBufferPointer
-  ) -> Bool {
-    w1MeasureInitForEntry(
+  ) -> W1InitMeasurementProof? {
+    guard w1MeasureInitForEntry(
       image: process.bytes, imageSHA256: initSHA256, evidence: evidence,
       port: &port, state: &state, log: log)
+    else { return nil }
+    return W1InitMeasurementProof(archiveSHA256: archiveSHA256)
   }
 }

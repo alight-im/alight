@@ -191,14 +191,19 @@ profile. Those rows remain compile/profile evidence only: neither links nor
 boots a kernel.
 
 On macOS the gate also executes `conformance/check-hosted-kernel-conformance.sh`
-after the hosted conformance package suites. That driver builds the real
+and `conformance/check-hosted-kernel-extended-conformance.sh` after the
+hosted conformance package suites. Each driver builds the real
 `tarwin-hosted-conformance` product through the compile queue, boots one
-fresh production `TarwinArchHostedMachine` for each case in the registry's
-current cross-suite population and validates the driver-owned evidence
-envelope of every boot. The script and host-suite registry own that changing
-case list; this guide deliberately does not freeze a count. It is stronger
-hosted wiring evidence than the package tests alone, but it remains
-`tarwin-hosted` development evidence rather than reference-ISA acceptance.
+fresh production `TarwinArchHostedMachine` for every case in its registry
+population and validates the driver-owned evidence envelope of every boot.
+The core script carries the bounded cross-suite population; the extended
+script carries the more expensive device, power, probe, deep-limit and
+trace population. Both share `hosted-kernel-conformance-common.sh`, so
+index, capture, binding and pass-row rules cannot drift apart. The scripts
+and host-suite registry own the changing case lists; this guide deliberately
+does not freeze a count. They are stronger hosted wiring evidence than the
+package tests alone, but remain `tarwin-hosted` development evidence rather
+than reference-ISA acceptance.
 
 The gate wires several architecture boundaries individually rather than
 through a package-local aggregate. Its user-mode probe inventory includes the
@@ -268,6 +273,17 @@ first-stage timeout evidence and refusal to service after that warning. It is
 watchdog device-model evidence, not physical watchdog or platform-reset
 acceptance. Missing QEMU is missing harness evidence; a QEMU or probe failure
 is a failed probe, not a pass.
+
+The aarch64 hardware dirty-state probe at
+`tarwin-arch-aarch64/tests/HardwareDirtyProbe/run.sh` is wired into the same
+root gate. On QEMU `-cpu max` it runs the production translation code and
+requires the machine's FEAT_HAFDBS evidence: TCR_EL2 has both HA and HD
+programmed, a read through a clean dirty-tracked user leaf leaves the leaf
+clean, the first write completes while the page-table walker publishes the
+exact dirty DBM encoding, and software can consume, invalidate, re-arm and
+observe a second write. A positive verdict is QEMU walker evidence for the
+production dirty-state contract, not physical-hardware acceptance; missing
+QEMU or missing feature evidence is not a pass.
 
 `tarwin-arch-rv64/tests/check-conformance.sh` is intentionally not invoked by
 the root gate: it is the package-local parallel aggregate of the rv64 compile,
@@ -401,13 +417,15 @@ The hosted implementation is real, but its scope is exact:
   registry rather than this guide and currently spans object enforcement,
   IPC, syscall dispatch/user-copy isolation, scheduling and time behavior,
   memory, allocator, loader, security, boot/update behavior and exact CPU
-  limits. The host-suite registry also has an end-to-end
-  `integration.hosted-kernel-conformance` row: it builds the real runner
-  through the compile queue, executes the registry's current cross-suite
-  population with one fresh hosted kernel composition per case, and publishes
-  a strict index plus one capture per key. The root integration gate invokes
-  this driver as well as the conformance package tests. Those captures remain
-  hosted development evidence.
+  limits. A separate extended population covers device, power, probe,
+  deep-limit and trace behavior. The host-suite registry has end-to-end
+  `integration.hosted-kernel-conformance` and
+  `integration.hosted-kernel-extended-conformance` rows: each builds the real
+  runner through the compile queue, executes its population with one fresh
+  hosted kernel composition per case, and publishes a strict index plus one
+  capture per key. The root integration gate invokes both drivers as well as
+  the conformance package tests. Those captures remain hosted development
+  evidence.
 - The hosted I/O preflight builds the real sandboxed `tarwin-task`, boots
   Tarwind over a fresh disposable data disk and a generated read-only TRFS
   fixture, checks ordered boot/measurement witnesses, receives the task
@@ -657,11 +675,17 @@ and renamed only when all three outputs are complete. `releasebundlecheck`
 validates `release/` exactly as `releasecheck` and then both transports end
 to end, requiring each transport's authenticated release report to equal the
 layout's report exactly; a valid transport from a different release
-therefore fails closed beside the wrong layout. Foreign, missing or wrongly
-typed bundle entries fail before validation, while `.DS_Store` and `._*`
-names at the bundle root are ignored as macOS metadata. The transports
-remain transport forms: installation trust still comes only from the signed
-train and recovery boot set inside `release/`.
+therefore fails closed beside the wrong layout. The bundle's `release.trb`
+TRB1 inventory is canonical fixed-width transport evidence: it names the
+train, security version and target system root and binds
+`release/release.trl`, `release.zip` and `release.dmg` in that order by size
+and SHA-256, with a trailing digest of the inventory itself. Validation
+rejects malformed, substituted or mismatched inventory and object evidence.
+Foreign, missing or wrongly typed bundle entries fail before validation,
+while `.DS_Store` and `._*` names at the bundle root are ignored as macOS
+metadata. The transports and TRB1 remain transport forms: installation trust
+still comes only from the signed train and recovery boot set inside
+`release/`.
 
 Every operator-visible packaging output, whether one artifact or a staged
 directory tree, is durability ordered. It is written below a private

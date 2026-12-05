@@ -19,6 +19,9 @@ public struct EarlyUserImage {
 
 /// Restricted QEMU W1 input to the loader, never authority to run. The single
 /// private RELRO segment in init exists solely for its eager framework import.
+/// The restricted intake has no initializer execution machine, so both images
+/// must be initializer-free: a present `.tirinit` is outside this profile, not
+/// a table to skip.
 public func inspectEarlyUserImage(
   _ file: UnsafeRawBufferPointer, role: EarlyUserRole,
   machine: UInt16, train: (UInt8, UInt8, UInt8), tir: (UInt8, UInt8, UInt8), addressLimit: UInt64,
@@ -91,7 +94,11 @@ public func inspectEarlyUserImage(
     default: return nil
     }
   }
-  guard let rx, note else { return nil }
+  guard let rx, note,
+    let initializers = inspectImageInitializers(
+      image, file: file, machine: machine, context: .processMainThread),
+    initializers.count == 0
+  else { return nil }
   if let tag = entryTag {
     var hint: Int?
     guard let w = writable, let h = relro,

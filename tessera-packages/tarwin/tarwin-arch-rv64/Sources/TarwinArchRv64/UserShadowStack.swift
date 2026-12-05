@@ -66,21 +66,70 @@ public struct RvInitialControlStack {
   public let threadStackBytes: UInt64
 
   @_semantics("tarwin.context.any")
+  private static func validatedBytes(
+    tables: borrowing RvUserTranslation, shadow: Range<UInt64>, stackBytes: UInt64
+  ) -> UInt64? {
+    let page: UInt64 = 4096
+    let limit: UInt64 = UInt64(1) << (tables.sv57 ? 56 : 47)
+    let bytes = shadow.upperBound - shadow.lowerBound
+    guard let required = rvUserShadowStackBytes(stackBytes: stackBytes),
+      bytes == required, shadow.lowerBound >= (UInt64(1) << 32) + page,
+      shadow.upperBound <= limit - page,
+      (shadow.lowerBound | shadow.upperBound) & (page - 1) == 0,
+      rvUserPageUnmapped(tables: tables, shadow.lowerBound - page),
+      rvUserPageUnmapped(tables: tables, shadow.upperBound)
+    else { return nil }
+    return bytes
+  }
+
+  /// Validate backing supplied as one exact physical page for each virtual
+  /// page, in virtual-address order. Shadow memory is ordinary 4 KiB physical
+  /// memory to the allocator; requiring one contiguous extent can make a
+  /// first-thread allocation fail under routine physical fragmentation even
+  /// though the page tables already carry the exact independent backing.
+  // Invariant: `physicalPages.count` is checked against the validated virtual
+  // page count before indexing. The caller of this safe initializer owns the
+  // pinned backing list for the call; only indices below that count are read.
+  @_semantics("tarwin.context.any")
+  public init?(
+    tables: borrowing RvUserTranslation, shadow: Range<UInt64>,
+    physicalPages: UnsafeBufferPointer<UInt64>, stackBytes: UInt64
+  ) {
+    let page: UInt64 = 4096
+    let physicalLimit = UInt64(1) << 56
+    guard let bytes = Self.validatedBytes(tables: tables, shadow: shadow, stackBytes: stackBytes),
+      UInt64(physicalPages.count) == bytes / page
+    else { return nil }
+    var offset: UInt64 = 0
+    var index = 0
+    while offset < bytes {
+      let physical = unsafe physicalPages[index]
+      guard physical != 0, physical & (page - 1) == 0, physical < physicalLimit,
+        tables.leaf(shadow.lowerBound + offset) == rvUserShadowStackPage(physical)
+      else { return nil }
+      offset += page
+      index += 1
+    }
+    root = tables.physicalRoot
+    pointer = shadow.upperBound
+    self.shadow = shadow
+    threadStackBytes = stackBytes
+  }
+
+  /// Contiguous-backing form of the exact per-page proof. This remains the
+  /// compact form for early boot memory, which is physically contiguous; the
+  /// general memory composition uses `physicalPages` so fragmented backing is
+  /// admissible without weakening any leaf validation.
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing RvUserTranslation, shadow: Range<UInt64>, physical: UInt64,
     stackBytes: UInt64
   ) {
     let page: UInt64 = 4096
-    let limit: UInt64 = UInt64(1) << (tables.sv57 ? 56 : 47)
-    let bytes = shadow.upperBound - shadow.lowerBound
     let physicalLimit = UInt64(1) << 56
-    guard let required = rvUserShadowStackBytes(stackBytes: stackBytes),
-      bytes == required, shadow.lowerBound >= (UInt64(1) << 32) + page,
-      shadow.upperBound <= limit - page,
-      (shadow.lowerBound | shadow.upperBound | physical) & (page - 1) == 0,
-      bytes <= physicalLimit, physical != 0, physical <= physicalLimit - bytes,
-      rvUserPageUnmapped(tables: tables, shadow.lowerBound - page),
-      rvUserPageUnmapped(tables: tables, shadow.upperBound)
+    guard let bytes = Self.validatedBytes(tables: tables, shadow: shadow, stackBytes: stackBytes),
+      physical & (page - 1) == 0,
+      bytes <= physicalLimit, physical != 0, physical <= physicalLimit - bytes
     else { return nil }
     var offset: UInt64 = 0
     while offset < bytes {

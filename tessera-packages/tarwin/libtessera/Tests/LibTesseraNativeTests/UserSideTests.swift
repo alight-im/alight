@@ -1044,6 +1044,39 @@ let elsewhere: [UInt64: UInt32] = [
   }
 }
 
+@Test func ownerLockRefusesThreadIdentifiersOutsideTheOwnerField() throws {
+  try onEveryISA(raw: elsewhere) { tessera, _ in
+    let word = UnsafeMutablePointer<Atomic<UInt32>>.allocate(capacity: 1)
+    defer { word.deallocate() }
+    word.initialize(to: Atomic(0))
+
+    // Zero and every identifier with bit 31 set are malformed, never
+    // truncated into another thread's identity.
+    #expect(!OwnerLock.tryLock(word, thread: 0))
+    #expect(!OwnerLock.tryLock(word, thread: OwnerLock.waiters))
+    #expect(!OwnerLock.tryLock(word, thread: 7 | OwnerLock.waiters))
+    #expect(word.pointee.load(ordering: .sequentiallyConsistent) == 0)
+    #expect(refusal { try OwnerLock.lock(word, thread: 0, kernel: &tessera) } == .invalidArgument)
+    #expect(
+      refusal { try OwnerLock.lock(word, thread: 7 | OwnerLock.waiters, kernel: &tessera) }
+        == .invalidArgument)
+
+    // The largest owner-field identifier is valid and distinct from the
+    // malformed word with the waiters bit set.
+    #expect(OwnerLock.tryLock(word, thread: OwnerLock.ownerMask))
+    #expect(word.pointee.load(ordering: .sequentiallyConsistent) == OwnerLock.ownerMask)
+    #expect(
+      refusal {
+        try OwnerLock.unlock(
+          word, thread: OwnerLock.ownerMask | OwnerLock.waiters, kernel: &tessera)
+      } == .invalidArgument)
+    #expect(word.pointee.load(ordering: .sequentiallyConsistent) == OwnerLock.ownerMask)
+    try OwnerLock.unlock(word, thread: OwnerLock.ownerMask, kernel: &tessera)
+    #expect(word.pointee.load(ordering: .sequentiallyConsistent) == 0)
+    #expect(tessera.gate.entries == 0)
+  }
+}
+
 @Test func aContendedOwnerLockSleepsOnTheOwnerAndWakesOneWaiter() throws {
   try onEveryISA(raw: elsewhere) { tessera, seen in
     let word = UnsafeMutablePointer<Atomic<UInt32>>.allocate(capacity: 1)
