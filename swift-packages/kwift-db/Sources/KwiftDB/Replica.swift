@@ -592,6 +592,123 @@ public actor Replica {
     loaded = true
   }
 
+  /// Reconciles one server hold with the replica's stored rows. When the
+  /// hold's pairs and the storage scan have the same key order, the merge
+  /// streams both sides and retains only the differences it must write; the
+  /// whole stored range is never materialized beside the pairs the wire already
+  /// carries. An unordered or catalog-spanning hold uses the order-independent
+  /// form, preserving the protocol's behavior for peers that do not order pairs.
+  private func reconcileHold(
+    range: KeyRange,
+    storageRange: KeyRange,
+    pairs: [KeyValue]
+  ) async throws -> (operations: [WriteOperation], changed: [KeyRange], storedCount: Int) {
+    if !tableCatalogIsolation || CatalogKeySpace.translationPreservesOrder(in: range),
+       let ordered = try await reconcileOrderedHold(storageRange: storageRange, pairs: pairs) {
+      return ordered
+    }
+    return try await reconcileUnorderedHold(storageRange: storageRange, pairs: pairs)
+  }
+
+  /// The streaming hold merge. Its answer is nil when the supplied pairs are
+  /// not ordered, in which case its caller discards the partial difference and
+  /// reconciles order-independently.
+  private func reconcileOrderedHold(
+    storageRange: KeyRange,
+    pairs: [KeyValue]
+  ) async throws -> (operations: [WriteOperation], changed: [KeyRange], storedCount: Int)? {
+    let isolateCatalog = tableCatalogIsolation
+    var pairIndex = 0
+    var pairKey: [UInt8]?
+    if let first = pairs.first {
+      pairKey = isolateCatalog ? CatalogKeySpace.remoteKey(first.key) : first.key
+    }
+    var storedCount = 0
+    var ordered = true
+    var holdBatch = WriteBatch()
+    var holdChanged: [KeyRange] = []
+    try await database.scan(from: storageRange.start, to: storageRange.end) { item in
+      storedCount += 1
+      var matched = false
+      while pairIndex < pairs.count, let currentPairKey = pairKey {
+        let order = KeyOrder.compare(currentPairKey, item.key)
+        if order > 0 { break }
+        let pair = pairs[pairIndex]
+        if order == 0 {
+          matched = true
+          if pair.value != item.value {
+            holdBatch.put(pair.value, for: currentPairKey)
+            holdChanged.append(KeyRange(start: currentPairKey, end: currentPairKey + [0]))
+          }
+        } else {
+          holdBatch.put(pair.value, for: currentPairKey)
+          holdChanged.append(KeyRange(start: currentPairKey, end: currentPairKey + [0]))
+        }
+        pairIndex += 1
+        if pairIndex < pairs.count {
+          let nextKey = isolateCatalog ? CatalogKeySpace.remoteKey(pairs[pairIndex].key) : pairs[pairIndex].key
+          if KeyOrder.precedes(nextKey, currentPairKey) {
+            ordered = false
+            return false
+          }
+          pairKey = nextKey
+        } else {
+          pairKey = nil
+        }
+      }
+      if !matched {
+        holdBatch.delete(item.key)
+        holdChanged.append(KeyRange(start: item.key, end: item.key + [0]))
+      }
+      return true
+    }
+    while ordered, pairIndex < pairs.count, let currentPairKey = pairKey {
+      let pair = pairs[pairIndex]
+      holdBatch.put(pair.value, for: currentPairKey)
+      holdChanged.append(KeyRange(start: currentPairKey, end: currentPairKey + [0]))
+      pairIndex += 1
+      if pairIndex < pairs.count {
+        let nextKey = isolateCatalog ? CatalogKeySpace.remoteKey(pairs[pairIndex].key) : pairs[pairIndex].key
+        if KeyOrder.precedes(nextKey, currentPairKey) {
+          ordered = false
+        }
+        pairKey = nextKey
+      } else {
+        pairKey = nil
+      }
+    }
+    guard ordered else { return nil }
+    return (holdBatch.operations, holdChanged, storedCount)
+  }
+
+  /// The order-independent hold reconciliation used where key translation
+  /// can reorder a mixed catalog range or a peer did not send ordered pairs.
+  private func reconcileUnorderedHold(
+    storageRange: KeyRange,
+    pairs: [KeyValue]
+  ) async throws -> (operations: [WriteOperation], changed: [KeyRange], storedCount: Int) {
+    let isolateCatalog = tableCatalogIsolation
+    var storedCount = 0
+    var stored: [[UInt8]: [UInt8]] = [:]
+    try await database.scanEach(from: storageRange.start, to: storageRange.end) { item in
+      storedCount += 1
+      stored[item.key] = item.value
+    }
+    var holdBatch = WriteBatch()
+    var holdChanged: [KeyRange] = []
+    for pair in pairs {
+      let storageKey = isolateCatalog ? CatalogKeySpace.remoteKey(pair.key) : pair.key
+      if stored.removeValue(forKey: storageKey) == pair.value { continue }
+      holdBatch.put(pair.value, for: storageKey)
+      holdChanged.append(KeyRange(start: storageKey, end: storageKey + [0]))
+    }
+    for key in stored.keys {
+      holdBatch.delete(key)
+      holdChanged.append(KeyRange(start: key, end: key + [0]))
+    }
+    return (holdBatch.operations, holdChanged, storedCount)
+  }
+
   private func applyTransition(
     version serverVersion: Number,
     applied: Number,
@@ -622,27 +739,23 @@ public actor Replica {
         // a reconnect re-runs no query whose rows did not move.
         let storageRange = tableCatalogIsolation ? CatalogKeySpace.remoteRange(range) : range
         let scanning = ContinuousClock.now
-        var stored: [[UInt8]: [UInt8]] = [:]
-        for item in try await database.scanKeys(from: storageRange.start, to: storageRange.end) {
-          stored[item.key] = item.value
+        let reconciliation = try await reconcileHold(range: range, storageRange: storageRange, pairs: pairs)
+        for operation in reconciliation.operations {
+          switch operation {
+          case .put(let key, let value): batch.put(value, for: key)
+          case .delete(let key): batch.delete(key)
+          }
         }
-        note("hold-scan(stored=\(stored.count),sent=\(pairs.count))", since: scanning)
-        for pair in pairs {
-          let storageKey = tableCatalogIsolation ? CatalogKeySpace.remoteKey(pair.key) : pair.key
-          if stored.removeValue(forKey: storageKey) == pair.value { continue }
-          batch.put(pair.value, for: storageKey)
-          changed.append(KeyRange(start: storageKey, end: storageKey + [0]))
-        }
-        for key in stored.keys {
-          batch.delete(key)
-          changed.append(KeyRange(start: key, end: key + [0]))
-        }
+        changed.append(contentsOf: reconciliation.changed)
+        note("hold-scan(stored=\(reconciliation.storedCount),sent=\(pairs.count))", since: scanning)
         holds.append(storageRange)
       case .release(let range):
         let storageRange = tableCatalogIsolation ? CatalogKeySpace.remoteRange(range) : range
         switch retention {
         case .exact:
-          for item in try await database.scanKeys(from: storageRange.start, to: storageRange.end) { batch.delete(item.key) }
+          try await database.scanEach(from: storageRange.start, to: storageRange.end) { item in
+            batch.delete(item.key)
+          }
         case .keepReleased:
           staleAdded.append(storageRange)
         }
@@ -661,7 +774,9 @@ public actor Replica {
       switch retention {
       case .exact:
         for range in Self.subtract(nextStale, nextHeld) {
-          for item in try await database.scanKeys(from: range.start, to: range.end) { batch.delete(item.key) }
+          try await database.scanEach(from: range.start, to: range.end) { item in
+            batch.delete(item.key)
+          }
         }
         nextStale = []
       case .keepReleased:

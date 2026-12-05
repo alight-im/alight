@@ -17,6 +17,8 @@
 
 - Point reads are no longer CPU-bound on stores of a few hundred MiB: the point-read cache keeps 2,048 blocks (64 MiB) instead of 256 (8 MiB). At 256, nearly every lookup missed and decoded a whole 32 KiB block, which took over half of Cairn's CPU and made its listings take minutes.
 
+- Replica sync transitions reconcile ordered holds with a streaming merge and stream release deletions instead of materializing each stored range first. A large unchanged hold now retains only the differences it must write rather than a second copy of every row in the range.
+
 ## Added
 
 - `Replica.keepLingering(_:)`: keeps up to a given number of queries subscribed after `unsubscribe`, newest kept. Subscribing again with the same name and arguments takes the lingering query back with its current result and readiness, so a page opened again shows at once with no round trip. Lingering queries report no events; the oldest past the limit are unsubscribed for real. The default, 0, keeps the spec's behaviour. `names` limits it to some queries, so one-off subscriptions (a search per keystroke) end at once instead of pushing the others out.
