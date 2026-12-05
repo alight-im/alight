@@ -2,15 +2,18 @@ name: CI
 
 # Monorepo CI, Swift only. The `detect` job diffs the push and works out
 # which Swift packages are dirty — packages that changed plus everything that
-# depends on them through local `.package(path:)` edges — and the matrix jobs
-# build and test only those, each against its own restored SwiftPM cache.
+# depends on them through local `.package(path:)` edges — and the Linux matrix
+# jobs build and test only those, each against its own restored SwiftPM cache.
 # A push that touches no Swift package starts no build job.
 #
-# Binaries: packages listed in detect_dirty.swift's releaseProducts also get
-# their executable products built release-mode and uploaded as Actions
-# artifacts (`<product>-<platform>`), so the latest binaries are always on
-# the newest main run — no tagged release is made. Tagged releases are
-# release.yml's job, triggered by hand.
+# This high-frequency mirror workflow intentionally uses no macOS runners:
+# neither macOS jobs nor iOS simulator jobs run here. Tagged releases and
+# macOS packaging are release.yml's job, triggered by hand.
+#
+# Linux binaries: packages listed in detect_dirty.swift's releaseProducts
+# also get their executable products built release-mode and uploaded as
+# Actions artifacts (`<product>-linux-<arch>`), so the latest binaries are
+# always on the newest main run — no tagged release is made.
 
 on:
   push:
@@ -27,10 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     container: swift:6.4.2-noble
     outputs:
-      macos: ${{ steps.dirty.outputs.macos }}
-      ios: ${{ steps.dirty.outputs.ios }}
       linux: ${{ steps.dirty.outputs.linux }}
-      binaries-macos: ${{ steps.dirty.outputs.binaries-macos }}
       binaries-linux: ${{ steps.dirty.outputs.binaries-linux }}
     steps:
       - uses: actions/checkout@v4
@@ -47,98 +47,6 @@ jobs:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
           AFTER: ${{ github.sha }}
         run: swift .github/scripts/detect_dirty.swift --before "$BEFORE" --after "$AFTER"
-
-  macos:
-    name: macOS ${{ matrix.pkg.name }}
-    needs: detect
-    if: needs.detect.outputs.macos != '[]'
-    runs-on: xcode-27
-    strategy:
-      fail-fast: false
-      matrix:
-        pkg: ${{ fromJSON(needs.detect.outputs.macos) }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Use the newest Xcode 27
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
-      - uses: actions/cache@v4
-        with:
-          path: ${{ matrix.pkg.path }}/.build
-          key: v1-macos-${{ matrix.pkg.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
-          restore-keys: v1-macos-${{ matrix.pkg.slug }}-
-      - name: Build
-        working-directory: ${{ matrix.pkg.path }}
-        run: swift build
-      - name: Test
-        if: matrix.pkg.tests
-        working-directory: ${{ matrix.pkg.path }}
-        run: swift test
-
-  ios:
-    name: iOS ${{ matrix.pkg.name }}
-    needs: detect
-    if: needs.detect.outputs.ios != '[]'
-    runs-on: xcode-27
-    strategy:
-      fail-fast: false
-      matrix:
-        pkg: ${{ fromJSON(needs.detect.outputs.ios) }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Use the newest Xcode 27
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
-      - uses: actions/cache@v4
-        with:
-          path: ${{ matrix.pkg.path }}/.build
-          key: v1-ios-${{ matrix.pkg.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.pkg.path)) }}
-          restore-keys: v1-ios-${{ matrix.pkg.slug }}-
-      - name: Build for the iOS simulator
-        working-directory: ${{ matrix.pkg.path }}
-        run: swift build --build-tests --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" --triple arm64-apple-ios27.0-simulator
-      - name: Test on the iOS simulator
-        if: matrix.pkg.tests
-        working-directory: ${{ matrix.pkg.path }}
-        # SwiftPM only, no xcodebuild: run each test bundle on a booted
-        # iPhone with xctest. Every matrix job creates its own iOS 27 device:
-        # matrix jobs run concurrently, and sharing whichever simulator happens
-        # to be newest makes their state and boot lifecycle interfere.
-        run: |
-          set -euo pipefail
-          platform=$(xcrun --sdk iphonesimulator --show-sdk-platform-path)
-          runtimes=$(xcrun simctl list runtimes -j)
-          runtime=$(jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable and (.version | startswith("27.")))] | last | .identifier' <<<"$runtimes")
-          device_type=$(jq -r --arg runtime "$runtime" '.runtimes[] | select(.identifier == $runtime) | [.supportedDeviceTypes[] | select(.productFamily == "iPhone")] | first | .identifier' <<<"$runtimes")
-          if [ "$runtime" = null ] || [ "$device_type" = null ]; then
-            echo "an available iOS 27 runtime with an iPhone device type is required" >&2
-            exit 1
-          fi
-          name="ci-${{ matrix.pkg.slug }}-${{ github.run_id }}-${{ github.run_attempt }}-$RANDOM"
-          device=$(xcrun simctl create "$name" "$device_type" "$runtime")
-          cleanup() {
-            xcrun simctl shutdown "$device" &>/dev/null || true
-            xcrun simctl delete "$device" &>/dev/null || true
-          }
-          trap cleanup EXIT
-          xcrun simctl bootstatus "$device" -b
-          export SIMCTL_CHILD_DYLD_FRAMEWORK_PATH="$platform/Developer/Library/Frameworks"
-          export SIMCTL_CHILD_DYLD_LIBRARY_PATH="$platform/Developer/usr/lib"
-          found=0
-          failures=0
-          while IFS= read -r -d '' bundle; do
-            found=$((found + 1))
-            echo "Running $bundle on simulator $device"
-            if ! xcrun simctl spawn "$device" "$platform/Developer/Library/Xcode/Agents/xctest" "$PWD/$bundle"; then
-              failures=$((failures + 1))
-            fi
-          done < <(find .build -maxdepth 5 -name '*.xctest' -print0)
-          if [ "$found" -eq 0 ]; then
-            echo "no iOS simulator test bundle was produced" >&2
-            exit 1
-          fi
-          if [ "$failures" -ne 0 ]; then
-            echo "$failures of $found iOS test bundles failed" >&2
-            exit 1
-          fi
 
   linux:
     name: Linux ${{ matrix.pkg.name }} (${{ matrix.pkg.arch }})
@@ -164,41 +72,6 @@ jobs:
         if: matrix.pkg.tests
         working-directory: ${{ matrix.pkg.path }}
         run: swift test
-
-  binaries-macos:
-    name: ${{ matrix.bin.product }} (macOS)
-    needs: detect
-    if: needs.detect.outputs.binaries-macos != '[]'
-    runs-on: xcode-27
-    strategy:
-      fail-fast: false
-      matrix:
-        bin: ${{ fromJSON(needs.detect.outputs.binaries-macos) }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Use the newest Xcode 27
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
-      - uses: actions/cache@v4
-        with:
-          path: ${{ matrix.bin.path }}/.build
-          key: v1-macos-${{ matrix.bin.slug }}-${{ hashFiles(format('{0}/Package.resolved', matrix.bin.path)) }}
-          restore-keys: v1-macos-${{ matrix.bin.slug }}-
-      - name: Build ${{ matrix.bin.product }}
-        working-directory: ${{ matrix.bin.path }}
-        run: swift build -c release --product "${{ matrix.bin.product }}"
-      - name: Stage the binary
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
-            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
-          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
-          cp "$bin" "out/${{ matrix.bin.product }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.bin.product }}-macos-arm64
-          path: out/
-          retention-days: 30
 
   binaries-linux:
     name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})

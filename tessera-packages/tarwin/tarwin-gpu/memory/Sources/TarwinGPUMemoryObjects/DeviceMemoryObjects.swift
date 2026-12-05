@@ -35,6 +35,38 @@ public struct GpuDeviceMemoryObjectProof: Equatable {
   }
 }
 
+/// The kernel object allocator as device-memory publication uses it. The
+/// methods are nonmutating so a kernel can conform through pinned storage.
+/// `mintMemory` makes a live Memory kernel object header with its initial
+/// reference; nothing has been installed in a client handle table.
+/// Publication transfers that reference to the caller's serialized memory
+/// composition. `discardMintedMemory` consumes one such header that was
+/// never published and never answered to a caller.
+public protocol GpuDeviceMemoryObjectAllocator {
+  func mintMemory(maximumRights: UInt64) -> UnsafePointer<ObjectHeader>?
+  func discardMintedMemory(_ memory: UnsafePointer<ObjectHeader>)
+}
+
+/// One registered aperture span whose physical Memory object and kernel
+/// identity were published as one serialized operation. The initial
+/// reference of `memory` belongs to the caller's serialized memory
+/// composition and must survive until the object's terminal destruction;
+/// this copyable value is evidence of that ownership, not a lifetime owner
+/// itself.
+public struct GpuRegisteredDeviceMemoryObject {
+  public let object: MemoryObjectHandle
+  public let memory: UnsafePointer<ObjectHeader>
+  public let koid: UInt64
+
+  fileprivate init(
+    object: MemoryObjectHandle, memory: UnsafePointer<ObjectHeader>, koid: UInt64
+  ) {
+    self.object = object
+    self.memory = memory
+    self.koid = koid
+  }
+}
+
 /// Construction and exact validation of the physical Memory objects that
 /// describe device-local GPU memory to the kernel (Tarwin §22.1 rule 1).
 ///
@@ -44,6 +76,22 @@ public struct GpuDeviceMemoryObjectProof: Equatable {
 /// GPU-specific nonoverlap and resizable-BAR admission. Neither side trusts
 /// a driver-supplied size or object identity after creation.
 public enum GpuDeviceMemoryObjects {
+  // Destroying a fresh physical object cannot encounter compressed, swapped
+  // or file backing. When destruction itself reports failure, keep the
+  // unpublished binding retired rather than cancelling it: the memory worker
+  // can retry through `reclaimRetiredBindings`, and the aperture registration
+  // is left untouched above rather than reused beneath live metadata.
+  @discardableResult
+  private static func destroyUnpublished(
+    composition: inout MemoryComposition, binding: Int, object: MemoryObjectHandle
+  ) -> Bool {
+    if composition.objects.destroy(object) {
+      composition.cancelEmptyReservation(binding)
+      return true
+    }
+    composition.abandonBinding(binding)
+    return false
+  }
   /// Register one aperture span and create its physical Memory object as one
   /// operation. The returned handle is not yet publishable by itself: the
   /// kernel composition still mints its Memory kernel object and publishes
@@ -67,6 +115,74 @@ public enum GpuDeviceMemoryObjects {
       return nil
     }
     return object
+  }
+
+  /// Register one aperture span, create its physical Memory object, mint its
+  /// Memory kernel object and publish the memory koid binding as one
+  /// serialized operation. The caller must already hold the composition's
+  /// serialization domain; no other thread can observe the intermediate
+  /// reservation. Every failure before publication unwinds the exact pieces
+  /// acquired so far: the aperture registration is removed, the minted
+  /// header is discarded while still unpublished, the fresh physical object
+  /// is destroyed and its binding reservation is cancelled. If destruction
+  /// of a fresh physical object unexpectedly fails, the unpublished binding
+  /// is retired for `reclaimRetiredBindings` and the aperture stays
+  /// registered so it cannot be reused beneath live memory metadata.
+  ///
+  /// The binding is device-shareable. Device-local apertures are inherently
+  /// contiguous because the object kind is `.physical`; user-memory
+  /// contiguous-allocation entitlement is not part of this kernel-internal
+  /// composition.
+  public static func createRegisteredPublished<Allocator: GpuDeviceMemoryObjectAllocator>(
+    composition: inout MemoryComposition,
+    table: inout DeviceMemoryTable,
+    base: UInt64, bytes: UInt64, cpuVisible: Bool,
+    maximumRights: UInt64,
+    allocator: borrowing Allocator
+  ) -> GpuRegisteredDeviceMemoryObject? {
+    let pageBytes = UInt64(composition.objects.pageSize)
+    guard bytes != 0, base % pageBytes == 0, bytes % pageBytes == 0 else { return nil }
+    let pages = bytes / pageBytes
+    guard pages <= UInt64(Int.max),
+      let binding = composition.reserveBinding(options: MemoryCallConstants.optionDeviceShareable)
+    else { return nil }
+
+    guard let object = composition.objects.create(
+      kind: .physical, pages: Int(pages), physicalBase: base, physicalUse: .mmioRange)
+    else {
+      composition.cancelEmptyReservation(binding)
+      return nil
+    }
+    composition.attachReservedObject(binding, object: object)
+
+    guard let memory = allocator.mintMemory(maximumRights: maximumRights) else {
+      destroyUnpublished(composition: &composition, binding: binding, object: object)
+      return nil
+    }
+
+    let kind = unsafe memory.pointee.kind
+    let koid = unsafe memory.pointee.koid
+    guard kind == TarwinKind.memory, koid != 0 else {
+      allocator.discardMintedMemory(memory)
+      destroyUnpublished(composition: &composition, binding: binding, object: object)
+      return nil
+    }
+
+    guard table.register(base: base, bytes: bytes, cpuVisible: cpuVisible) else {
+      allocator.discardMintedMemory(memory)
+      destroyUnpublished(composition: &composition, binding: binding, object: object)
+      return nil
+    }
+
+    guard composition.publishBinding(binding, koid: koid) else {
+      allocator.discardMintedMemory(memory)
+      if destroyUnpublished(composition: &composition, binding: binding, object: object) {
+        _ = table.unregister(base: base, bytes: bytes)
+      }
+      return nil
+    }
+
+    return GpuRegisteredDeviceMemoryObject(object: object, memory: memory, koid: koid)
   }
 
   /// Whether `memoryObject` is the exact physical object of `base...base +
